@@ -31,9 +31,10 @@
 //!   instance binding ([`read_instance_identity`], its errors
 //!   [`RemoteError`]: exit 1 for a refusal, exit 6 for every other failure,
 //!   never exit 5, a read changing nothing).
-//! - S9b, PR 1a, the reads: a [`Session`] that sends its requests one after
-//!   the other on one connection, the instance read first;
-//!   [`read_route`]; the routes of the operations and the trust sources
+//! - S9b, PR 1a, the reads: [`read_route`], one connection whose requests
+//!   are sent one after the other, the instance read first and the
+//!   command's request only after a matching one (the connection itself is
+//!   not public, so nothing else can be sent on it); the routes of the operations and the trust sources
 //!   ([`Request`], each built from checked [`PathValue`]s, with its 2xx
 //!   cap, [`MAX_OBJECT_BODY_BYTES`] or [`MAX_PAGE_BODY_BYTES`]); and their
 //!   200 bodies, each checked against its route's exact shape before
@@ -64,7 +65,7 @@ mod tls;
 
 #[cfg(unix)]
 pub use client::{
-    Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Session, Step, Waits,
+    Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
     read_instance_identity, read_route,
 };
 pub use config::{

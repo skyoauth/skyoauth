@@ -244,9 +244,12 @@ fn a_trust_source_is_exactly_its_shape() {
 
 /// A page is its array and `next`, in that order and nothing else; each
 /// element of its shape and of the routes' tenant; `next` `null` or an ID
-/// the client can send back. An empty page may have a `next`.
-// Mutant: `next` taken whatever it holds; an element not checked; the
-// array's name or the members' order not checked.
+/// the client can send back (a path value the command line takes as
+/// `--after`'s value: not starting with `--`). An empty page may have a
+/// `next`.
+// Mutant: `next` taken whatever it holds, or one starting with `--` taken;
+// an element not checked; the array's name or the members' order not
+// checked.
 #[test]
 fn a_page_is_its_objects_and_its_cursor() {
     let instance = operation("op_1", "null");
@@ -271,12 +274,22 @@ fn a_page_is_its_objects_and_its_cursor() {
 
     let long = format!(r#""{}""#, "a".repeat(128));
     assert!(Page::operations(page("", &long).as_bytes(), None).is_ok());
+    // One leading `-`, or `--` past the start, is a value the command line
+    // takes.
+    for next in ["-x", "-", "a--", "x--y"] {
+        let read = Page::operations(page("", &format!(r#""{next}""#)).as_bytes(), None).unwrap();
+        assert_eq!(read.next().map(PathValue::as_str), Some(next));
+    }
     let too_long = format!(r#""{}""#, "a".repeat(129));
     let bad = [
         page(&instance, r#""Op_1""#),
         page(&instance, r#""op 1""#),
         page(&instance, r#""op/1""#),
         page(&instance, r#""""#),
+        page(&instance, r#""--x""#),
+        page(&instance, r#""--""#),
+        page(&instance, r#""---""#),
+        page("", r#""--after""#),
         page(&instance, &too_long),
         page(&instance, "1"),
         page(&instance, "false"),

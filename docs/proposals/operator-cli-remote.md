@@ -1176,10 +1176,18 @@ PR 1a decided **(pick)**:
   and the stream must not end after it, else exit 6 ("the server closed
   the connection, or said it would, after a response that was not the
   connection's last") and the command's request is never sent
-  (`keep-alive, close` says `close`; `closed` does not). The command's
+  (`keep-alive, close` says `close`; `closed` does not). The instance
+  read's response is classified first: a catalogue refusal (a 401
+  `unauthenticated` with `Connection: close`, say) is exit 1 and another
+  instance ID is exit 1 whether or not the response closes; the
+  connection must stay open only after a matching 200 that a request
+  follows, and `remote status`, which sends no other request, takes a
+  matching 200 that closes. The command's
   request carries `Connection: close`;
   after its 200 the client sends `close_notify`, best effort, as
-  `remote status` does. The connect budget per address and the recording
+  `remote status` does. The session itself is not public in the
+  library: a request is sent only through `read_route`, after a matching
+  instance read. The connect budget per address and the recording
   of the server's end-entity certificate are left to PR 1b, which has
   the first command with a second connection.
 - **Bodies**: a 200 is parsed as the service's writer writes it:
@@ -1203,7 +1211,10 @@ PR 1a decided **(pick)**:
   `get`'s `id` is the `--operation` or the `--source`. Anything else is
   exit 6, as a body of another shape.
 - **`next`**: `null`, or a string that is a path value, which the next
-  invocation can send back as `--after`; anything else is exit 6. It is
+  invocation can send back as `--after`; anything else is exit 6. A path
+  value that starts with `--` is refused too (exit 6): the command line
+  reads such a value as a flag (`--after --x` is exit 2), so it could
+  not be sent back, and the parse is not weakened to take it. It is
   not compared with the page's last ID: an empty page with a `next` is
   taken.
 - **Output**: text as D2's `status` pages, `operations: N` (or
@@ -1229,8 +1240,10 @@ PR 1a decided **(pick)**:
   `http.rs`, `route.rs`, `json.rs`, `reads.rs`); the commands share
   `remote status`'s binary file, so no new binary file is added.
 - **Also in PR 1a**, from the review of S9a PR B: a key's public key BIT
-  STRING whose unused bits are not zero is refused (DER, X.690 11.2), in
-  the PKCS#8 and the SEC1 wrapper alike; and a test reads the error
+  STRING whose unused bits are not zero is refused (DER, X.690 11.2), as
+  is one that has no octet but declares unused bits (`[1]` or `[7]` with
+  no octet after it, X.690 8.6.2.3), in the PKCS#8 and the SEC1 wrapper
+  alike; and a test reads the error
   catalogue's fixture (`tests/conformance/fixtures/_wire/errors.v1.json`)
   and fails when the client's table of codes and statuses differs from
   it.

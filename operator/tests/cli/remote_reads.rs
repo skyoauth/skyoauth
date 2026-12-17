@@ -9,11 +9,13 @@
 //! request on the same connection: the request's exact bytes (the
 //! instance's or the tenant's path, `after` alone as its query, never a
 //! `limit`), the page or the object printed (`--json` too, its strings
-//! escaped), `next`, and each failure's exit code: 1 for the server's
-//! catalogue and another instance, 6 for a body not of its route's shape,
-//! a `next` that is no ID, a body over 1 MiB, the instance read's
-//! `Connection: close`. Every run is checked as `super::remote::remote`
-//! checks one: the endpoint, the server name, a path and the key file
+//! escaped, each list's output parsed as JSON), `next` (sent back as
+//! `--after`), and each failure's exit code: 1 for the server's catalogue
+//! and another instance (whether or not the instance read closes), 6 for a
+//! body not of its route's shape, a `next` that is no ID or that the
+//! command line would read as a flag, a body over 1 MiB, a matching
+//! instance read's `Connection: close`. Every run is checked as
+//! `super::remote::remote` checks one: the endpoint, the server name, a path and the key file
 //! never printed.
 
 use std::ffi::OsString;
@@ -285,6 +287,8 @@ fn a_family_takes_list_or_get_and_the_help() {
 mod unix {
     use std::ffi::OsString;
 
+    use serde_json::Value;
+
     use super::{INSTANCE, read};
     use crate::{
         cli::{
@@ -386,6 +390,29 @@ mod unix {
         }
     }
 
+    /// A `--json` list's output, parsed: one line, a JSON object of
+    /// exactly the page's array `name` (`count` objects), `next` (`null`
+    /// or a string) and `"result":"ok"`. The array's elements and `next`.
+    fn listed(run: &Run, name: &str, count: usize) -> (Vec<Value>, Value) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+        let line = run.stdout.strip_suffix('\n').unwrap();
+        assert!(!line.contains('\n'), "{line}");
+        let value: Value = serde_json::from_str(line).unwrap();
+        let members = value.as_object().unwrap();
+        let mut keys: Vec<&str> = members.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = [name, "next", "result"];
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "{line}");
+        assert_eq!(members["result"], "ok", "{line}");
+        let elements = members[name].as_array().unwrap().clone();
+        assert_eq!(elements.len(), count, "{line}");
+        assert!(elements.iter().all(Value::is_object), "{line}");
+        let next = members["next"].clone();
+        assert!(next.is_null() || next.is_string(), "{line}");
+        (elements, next)
+    }
+
     // Mutants: the path built wrong (the tenant's for the instance's, or
     // the other way round); `after` not sent, or a `limit` sent; a page's
     // length, an element's member, `next` or `result` printed in another
@@ -418,6 +445,22 @@ mod unix {
         );
         assert_eq!(seen.requests[1], request(&host, "/admin/v1/operations"));
 
+        // The same page with `--json`: its elements comma-separated.
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &page)),
+            "operations",
+            "list",
+            &["--json"],
+        );
+        assert_eq!(
+            run,
+            ok(format!("{},\"result\":\"ok\"}}\n", &page[..page.len() - 1]))
+        );
+        let (elements, next) = listed(&run, "operations", 2);
+        assert_eq!([&elements[0]["id"], &elements[1]["id"]], ["op_1", "op_2"]);
+        assert_eq!(next, "op_2");
+
         let page = format!(
             r#"{{"operations":[{}],"next":null}}"#,
             operation("op_3", r#""ten_a""#)
@@ -433,6 +476,9 @@ mod unix {
             run,
             ok(format!("{},\"result\":\"ok\"}}\n", &page[..page.len() - 1]))
         );
+        let (elements, next) = listed(&run, "operations", 1);
+        assert_eq!(elements[0]["tenant_id"], "ten_a");
+        assert!(next.is_null());
         assert_eq!(
             seen.requests[1],
             request(&host, "/admin/v1/tenants/ten_a/operations?after=op_2")
@@ -554,6 +600,9 @@ mod unix {
             run,
             ok(format!("{},\"result\":\"ok\"}}\n", &page[..page.len() - 1]))
         );
+        let (elements, next) = listed(&run, "sources", 1);
+        assert_eq!(elements[0]["name"], "ci");
+        assert_eq!(next, "src_1");
         assert_eq!(
             seen.requests[1],
             request(&host, "/admin/v1/tenants/ten_a/trust-sources?after=src_0")
@@ -583,6 +632,46 @@ mod unix {
                 "{next}"
             );
         }
+    }
+
+    // Mutants: `next` printed in a form `--after` does not take back (its
+    // quotes kept, escaped); a value with one leading `-` refused by the
+    // command line or by the page check.
+    #[test]
+    fn a_pages_next_is_sent_back_as_after() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let first = format!(
+            r#"{{"operations":[{}],"next":"-op_2"}}"#,
+            operation("op_1", "null")
+        );
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &first)),
+            "operations",
+            "list",
+            &["--json"],
+        );
+        let (_, next) = listed(&run, "operations", 1);
+        let next = next.as_str().unwrap().to_owned();
+        let last = format!(
+            r#"{{"operations":[{}],"next":null}}"#,
+            operation("op_2", "null")
+        );
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &last)),
+            "operations",
+            "list",
+            &["--after", &next, "--json"],
+        );
+        let (elements, next) = listed(&run, "operations", 1);
+        assert_eq!(elements[0]["id"], "op_2");
+        assert!(next.is_null());
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/operations?after=-op_2")
+        );
     }
 
     // Mutants: a step line left out or out of order; the request's step
@@ -659,6 +748,9 @@ mod unix {
             list(&good, r#""op/2""#),
             list(&good, &format!(r#""{}""#, "a".repeat(129))),
             list(&good, "2"),
+            // A path value, but `--after --x` is a usage error: it could
+            // not be sent back.
+            list(&good, r#""--x""#),
             format!(r#"{{"operations":[{good}],"next":null,"limit":100}}"#),
             format!(r#"{{"operations":[{good}], "next":null}}"#),
             "[]".to_owned(),
@@ -714,6 +806,9 @@ mod unix {
         );
         assert_eq!(run.code, 0);
         assert_eq!(run.stdout.len(), 1024 * 1024 + ",\"result\":\"ok\"\n".len());
+        let (elements, next) = listed(&run, "sources", 1);
+        assert_eq!(elements[0]["id"], "src_1");
+        assert!(next.is_null());
         let over = padded(1024 * 1024 + 1);
         let (run, _, _) = ask(
             &files,
@@ -771,19 +866,37 @@ mod unix {
             )
         );
 
-        // The instance read: another instance (exit 1) or a response that
-        // says `Connection: close` (exit 6); the request never sent.
+        // The instance read, classified before the close is looked at:
+        // another instance or a refusal is exit 1, with `Connection: close`
+        // or without; only a matching response that says
+        // `Connection: close` is exit 6. The request is never sent.
+        let mismatch = failed(
+            1,
+            "remote operations list: the server's instance_id is not --instance-id: this \
+             endpoint is not the expected installation, or --instance-id is wrong",
+        );
+        for first in [kept_identity(OTHER_INSTANCE), identity(OTHER_INSTANCE)] {
+            let server = Server::start(Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![first, Vec::new()]),
+            ));
+            let (run, seen, _) = ask(&files, server, "operations", "list", &[]);
+            assert_eq!(run, mismatch);
+            assert_eq!(seen.requests.len(), 1);
+        }
         let server = Server::start(Script::Tls(
             good_server(&fixture),
-            Reply::Exchanges(vec![kept_identity(OTHER_INSTANCE), Vec::new()]),
+            Reply::Exchanges(vec![
+                response("401 Unauthorized", "{\"error\":\"unauthenticated\"}"),
+                Vec::new(),
+            ]),
         ));
         let (run, seen, _) = ask(&files, server, "operations", "list", &[]);
         assert_eq!(
             run,
             failed(
                 1,
-                "remote operations list: the server's instance_id is not --instance-id: this \
-                 endpoint is not the expected installation, or --instance-id is wrong"
+                "remote operations list: refused by the server: unauthenticated"
             )
         );
         assert_eq!(seen.requests.len(), 1);

@@ -14,7 +14,9 @@
 //! - A trust source: its 21 members, `tenant_id` the `--tenant`.
 //! - A page: `{"operations":[...],"next":...}` or
 //!   `{"sources":[...],"next":...}`, each element as above, `next` `null`
-//!   or an ID the client can send back as `--after` (a [`PathValue`]).
+//!   or an ID the client can send back as `--after` (a [`PathValue`] that
+//!   does not start with `--`, which the command line would read as a
+//!   flag).
 //! - A `get`'s object has the `id` asked for.
 //!
 //! A body that is not of its shape is [`ReadFailure::Shape`] of the request:
@@ -259,7 +261,12 @@ fn page(
     }
     let next = match next {
         Value::Null => None,
-        Value::String(next) => Some(PathValue::parse(&next).map_err(|_| SHAPE)?),
+        // The command line reads a value that starts with `--` as a flag
+        // (`--after --x` is a usage error), so such a `next` could not be
+        // sent back as `--after`.
+        Value::String(next) if !next.starts_with("--") => {
+            Some(PathValue::parse(&next).map_err(|_| SHAPE)?)
+        }
         _ => return Err(SHAPE),
     };
     let objects = elements

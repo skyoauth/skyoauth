@@ -315,7 +315,8 @@ pub(crate) enum Reply {
     /// closes it.
     Pieces(Vec<Vec<u8>>),
     /// Writes the first reply, then for each further reply reads the next
-    /// request up to its empty line and writes it; then `close_notify`.
+    /// request up to its empty line and writes it; then `close_notify`, and
+    /// reads the client's stream to its end ([`Seen::close_notify`]).
     /// Every request read is kept in [`Seen::requests`].
     Exchanges(Vec<Vec<u8>>),
 }
@@ -342,6 +343,9 @@ pub(crate) struct Seen {
     pub(crate) request: Vec<u8>,
     /// For [`Reply::Exchanges`], each request read whole, in order.
     pub(crate) requests: Vec<Vec<u8>>,
+    /// For [`Reply::Exchanges`], whether the client sent `close_notify`
+    /// after the last reply, before the end of its stream.
+    pub(crate) close_notify: bool,
     /// What a plain socket read after its answer.
     pub(crate) after: Vec<u8>,
 }
@@ -509,9 +513,24 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
             }
             connection.send_close_notify();
             let _ = flush(&mut connection, socket);
+            seen.close_notify = closed_cleanly(&mut connection, socket);
         }
     }
     drain(socket);
+}
+
+/// Reads the client's stream to its end: whether it ended with
+/// `close_notify` (a clean end of the TLS stream), not with the end of TCP
+/// alone or an error.
+fn closed_cleanly(connection: &mut ServerConnection, socket: &mut TcpStream) -> bool {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match rustls::Stream::new(connection, socket).read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Writes `bytes`, as many records as they need (the connection buffers

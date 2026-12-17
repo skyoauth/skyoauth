@@ -44,8 +44,10 @@
 //! request's cap ([`MAX_INSTANCE_IDENTITY_BODY_BYTES`](super::MAX_INSTANCE_IDENTITY_BODY_BYTES)
 //! for the instance read). The client looks only at bytes it has already
 //! received: a byte after the body is malformed, and it does not wait for
-//! the end of the stream once the body is complete. A response to a
-//! request that is not the connection's last must not say
+//! the end of the stream once the body is complete. The response is
+//! classified first: a refusal, or an instance read naming another
+//! instance, is that outcome whatever the connection does after it. Only a
+//! success that a request follows on the connection must not say
 //! `Connection: close` (a token of the field's list), and the stream must
 //! not have ended after it ([`ReadFailure::Closed`]). A 200 of the instance
 //! read must be exactly `{"instance_id":"<UUID>"}`, the UUID lowercase and
@@ -512,7 +514,11 @@ impl fmt::Debug for Body {
 /// that is not the last must not say `Connection: close`, and the stream
 /// must not end after it. `--total-wait` is one deadline for the whole
 /// session. `Debug` prints the type's name only.
-pub struct Session {
+///
+/// Not public: outside the crate, a connection is used only through
+/// [`read_instance_identity`] and [`read_route`], so no request is sent on
+/// it but after a matching instance read.
+pub(crate) struct Session {
     connection: ClientConnection,
     socket: TcpStream,
     deadline: Deadline,
@@ -576,7 +582,10 @@ impl Session {
     }
 
     /// Sends the instance read, the connection's last request when `last`,
-    /// and compares its `instance_id` with `instance_id`.
+    /// and compares its `instance_id` with `instance_id`. The reply is
+    /// classified first: a refusal or another instance is that outcome
+    /// whatever the connection does after it; only a matching 200 to a read
+    /// that is not the last must leave the connection open.
     ///
     /// # Errors
     ///
@@ -598,11 +607,11 @@ impl Session {
         if last {
             self.close();
         }
-        if identity.as_bytes() == instance_id.as_str().as_bytes() {
-            Ok(InstanceIdentity(identity))
-        } else {
-            Err(RemoteError::InstanceMismatch)
+        if identity.as_bytes() != instance_id.as_str().as_bytes() {
+            return Err(RemoteError::InstanceMismatch);
         }
+        open(phase, last, &response)?;
+        Ok(InstanceIdentity(identity))
     }
 
     /// Sends `request`, the connection's last when `last`: its 200's body,
@@ -628,6 +637,7 @@ impl Session {
             201..=299 => return Err(phase.failed(ReadFailure::Shape)),
             status => return Err(refusal(phase, status, response.body)),
         }
+        open(phase, last, &response)?;
         let body = Body(response.body.to_vec());
         if last {
             self.close();
@@ -635,9 +645,9 @@ impl Session {
         Ok(body)
     }
 
-    /// Sends `request` and reads its response whole into `received`. A
-    /// response to a request that is not the last must not say
-    /// `Connection: close`, and the stream must not have ended after it.
+    /// Sends `request` and reads its response whole into `received`; the
+    /// caller classifies it, then checks with [`open`] that the connection
+    /// stays open when a request follows.
     fn exchange<'a>(
         &mut self,
         phase: Phase,
@@ -652,18 +662,14 @@ impl Session {
             &self.deadline,
             &request.bytes(&self.host, last),
         )?;
-        let response = receive(
+        receive(
             phase,
             &mut self.connection,
             &mut self.socket,
             &self.deadline,
             received,
             request.success_cap(),
-        )?;
-        if !last && (response.close || response.ended) {
-            return Err(phase.failed(ReadFailure::Closed));
-        }
-        Ok(response)
+        )
     }
 
     /// Best effort: the last response is complete, whatever happens to the
@@ -726,6 +732,16 @@ impl Phase {
             Blocked::Io(kind) => self.failed(ReadFailure::Io(kind)),
         }
     }
+}
+
+/// A successful `response` to a request that is not the connection's last
+/// (`last` false) must not say `Connection: close`, and the stream must not
+/// have ended after it: a request follows on the same connection.
+fn open(phase: Phase, last: bool, response: &Received<'_>) -> Result<(), RemoteError> {
+    if !last && (response.close || response.ended) {
+        return Err(phase.failed(ReadFailure::Closed));
+    }
+    Ok(())
 }
 
 /// The error of a complete response of `status`, not a 2xx, with `body`:

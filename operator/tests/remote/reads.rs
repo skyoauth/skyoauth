@@ -6,9 +6,13 @@
 //! - each route's request bytes exactly: its path (the instance's or the
 //!   tenant's), `after` alone as its query, never a `limit`;
 //! - the steps, `request` and its response after the instance read's;
-//! - an instance read answered with `Connection: close` (a token of the
-//!   field's list) is exit 6 and the command's request is never sent; one
-//!   answered for another instance is exit 1, the request never sent;
+//! - a matching instance read answered with `Connection: close` (a token
+//!   of the field's list), or after which the stream ended, is exit 6 and
+//!   the command's request is never sent; one answered for another
+//!   instance, or refused, is exit 1 whether or not it closes, the request
+//!   never sent;
+//! - the client ends the connection with `close_notify` after the last
+//!   response;
 //! - the page cap, 1 MiB, taken and one byte over refused (exit 6);
 //! - the catalogue's errors after the request are refusals (exit 1),
 //!   `server_error` and `auth_unavailable` included; another 2xx, an
@@ -39,12 +43,14 @@ struct Read {
 
 /// Runs `request` against a server that answers `replies` in turn.
 fn read(request: &Request, replies: Vec<Vec<u8>>) -> Read {
+    read_from(request, Reply::Exchanges(replies))
+}
+
+/// Runs `request` against a server that answers with `reply`.
+fn read_from(request: &Request, reply: Reply) -> Read {
     let fixture = fixture();
     let tls = client(&fixture, "client_ed25519");
-    let server = Server::start(Script::Tls(
-        good_server(&fixture),
-        Reply::Exchanges(replies),
-    ));
+    let server = Server::start(Script::Tls(good_server(&fixture), reply));
     let host = server.endpoint();
     let endpoint = Endpoint::parse(&host).unwrap();
     let mut steps = Vec::new();
@@ -105,7 +111,8 @@ const PAGE: &str = r#"{"operations":[],"next":null}"#;
 // other way round, a segment left out); `after` not sent, sent as another
 // name or with a `limit`; the instance read sent with `Connection: close`
 // or the request without; a step left out or out of order; the body not
-// returned as received.
+// returned as received; no `close_notify` after the last response
+// (`Session::close` a no-op).
 #[test]
 fn each_read_sends_the_instance_read_then_its_request() {
     let tenant = id("ten_a");
@@ -161,6 +168,9 @@ fn each_read_sends_the_instance_read_then_its_request() {
             !run.seen.requests.concat().windows(5).any(|w| w == b"limit"),
             "{target}"
         );
+        // The connection ends with the client's `close_notify`, not the
+        // end of TCP alone.
+        assert!(run.seen.close_notify, "{target}");
         assert_eq!(
             run.steps,
             [
@@ -179,9 +189,12 @@ fn each_read_sends_the_instance_read_then_its_request() {
 }
 
 // Mutants: `Connection: close` on the instance read's response taken (the
-// request then sent on a connection the server closes); the field compared
-// whole, not as a token list; another instance taken, or the request sent
-// before the comparison.
+// request then sent on a connection the server closes); the stream's end
+// after it taken (`|| response.ended` dropped, or a clean end of the TLS
+// stream not recorded as an end); the field compared whole, not as a token
+// list; another instance taken, or the request sent before the comparison;
+// the close checked before the reply is classified (a refusal or another
+// instance that closes then reported as exit 6).
 #[test]
 fn the_request_is_never_sent_after_a_closing_or_other_instance_read() {
     let request = Request::operations_list(None, None);
@@ -217,9 +230,47 @@ fn the_request_is_never_sent_after_a_closing_or_other_instance_read() {
         run.result.unwrap_err(),
         RemoteError::ReadFailed(ReadFailure::Closed)
     );
-    let run = read(&request, vec![kept_identity(OTHER_INSTANCE), page]);
+    // The matching response, no `Connection` field, then `close_notify` in
+    // the same flush: the stream has ended, the request is never sent.
+    let run = read_from(&request, Reply::Whole(kept_identity(INSTANCE)));
+    assert_eq!(
+        run.result.unwrap_err(),
+        RemoteError::ReadFailed(ReadFailure::Closed)
+    );
+    assert_eq!(run.seen.request, instance_read(&run.host));
+    let run = read(&request, vec![kept_identity(OTHER_INSTANCE), page.clone()]);
     assert_eq!(run.result.unwrap_err(), RemoteError::InstanceMismatch);
     assert_eq!(run.seen.requests.len(), 1);
+
+    // The reply is classified before the close is looked at: a refusal or
+    // another instance stays exit 1 whether it says `Connection: close`,
+    // ends the stream, or both.
+    let refused = |status: &str, code: &str| {
+        let body = format!("{{\"error\":\"{code}\"}}");
+        [response(status, &body), kept(status, &body)]
+    };
+    for (status, code) in [
+        ("401 Unauthorized", "unauthenticated"),
+        ("503 Service Unavailable", "auth_unavailable"),
+    ] {
+        let [closing, open] = refused(status, code);
+        let run = read(&request, vec![closing.clone(), page.clone()]);
+        assert_eq!(run.result.unwrap_err(), RemoteError::Refused(code));
+        assert_eq!(run.seen.requests.len(), 1, "{code}");
+        for reply in [closing, open] {
+            let run = read_from(&request, Reply::Whole(reply));
+            assert_eq!(run.result.unwrap_err(), RemoteError::Refused(code));
+            assert_eq!(run.seen.request, instance_read(&run.host), "{code}");
+        }
+    }
+    let run = read(&request, vec![identity(OTHER_INSTANCE), page]);
+    assert_eq!(run.result.unwrap_err(), RemoteError::InstanceMismatch);
+    assert_eq!(run.seen.requests.len(), 1);
+    for reply in [identity(OTHER_INSTANCE), kept_identity(OTHER_INSTANCE)] {
+        let run = read_from(&request, Reply::Whole(reply));
+        assert_eq!(run.result.unwrap_err(), RemoteError::InstanceMismatch);
+        assert_eq!(run.seen.request, instance_read(&run.host));
+    }
 }
 
 /// A body of `length` bytes (not JSON: the session does not parse it).
