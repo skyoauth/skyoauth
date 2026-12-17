@@ -51,6 +51,7 @@ use skyoauth_service::{
     },
 };
 
+use super::a49_wire::{assert_no_audit_sink, assert_policy_members};
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_2_REF, CLIENT_CA_REF, DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, ServedListener,
@@ -257,24 +258,11 @@ fn assert_ok(answer: &Answer, what: &str) -> Value {
 /// members, the sink's two present and `null`, not single-actor.
 #[track_caller]
 fn assert_gate_on(policy: &Value, what: &str) {
-    let members: Vec<&String> = policy.as_object().expect("an object").keys().collect();
-    let mut expected = [
-        "audit_sink_config_digest",
-        "audit_sink_validated_at",
-        "instance_id",
-        "revision",
-        "single_actor_mode",
-        "widening_second_approver",
-    ];
-    expected.sort_unstable();
-    let mut got: Vec<&str> = members.iter().map(|member| member.as_str()).collect();
-    got.sort_unstable();
-    assert_eq!(got, expected, "{what}: {policy}");
+    assert_policy_members(policy, what);
+    assert_no_audit_sink(policy, what);
     assert_eq!(policy["instance_id"], INSTANCE_ID, "{what}");
     assert_eq!(policy["widening_second_approver"], true, "{what}");
     assert_eq!(policy["single_actor_mode"], false, "{what}");
-    assert_eq!(policy["audit_sink_config_digest"], Value::Null, "{what}");
-    assert_eq!(policy["audit_sink_validated_at"], Value::Null, "{what}");
     assert_eq!(policy["revision"], 2, "{what}");
 }
 
@@ -365,6 +353,33 @@ async fn a22_pos_a_gated_operator_write_is_202_pending_and_a_second_admin_approv
     let json = assert_ok(&applied, "the approval");
     assert_eq!(json["result"], "applied", "{json}");
     assert_gate_on(&json["object"], "the approval's policy");
+    assert_eq!(json["operation_id"], id, "the approval names the operation");
+    // Who approved what: the toggle's operation is applied, and the one
+    // approval row that approves it is SECOND's.
+    let outcome: String =
+        sqlx::query_scalar("SELECT outcome FROM administrative_operation WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&stage.pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome, "applied", "the requested operation");
+    let approvals: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT kind, actor_id, outcome FROM administrative_operation \
+         WHERE approves_operation_id = $1",
+    )
+    .bind(&id)
+    .fetch_all(&stage.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        approvals,
+        [(
+            "approve".to_owned(),
+            format!("adm_{SECOND}"),
+            "success".to_owned()
+        )],
+        "the approval row"
+    );
     let approved = ledger(&stage.pool).await;
     assert_eq!(
         changed_tables(&requested, &approved),
