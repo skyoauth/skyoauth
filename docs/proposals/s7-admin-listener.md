@@ -860,8 +860,10 @@ The acceptor's flow, in order:
    `the_serve_loop_serves_the_verified_peer` and S7a-4's
    `a_stalled_handshake_closes_at_its_bound` count the lines).
 3. **`ServerConfig`** (S7b-3; the provider is in the tree since #356): built once at start
-   by `ServerConfig::builder_with_provider` with the listener's provider
-   (below), `with_protocol_versions(&[&rustls::version::TLS13])` (item 13,
+   by `ServerConfig::builder_with_details(provider, clock)` with the
+   listener's provider (below) and the acceptor's clock (the system
+   clock in production, a fixed one in the tests; the acceptor computes
+   the set of references at the same clock), `with_protocol_versions(&[&rustls::version::TLS13])` (item 13,
    ruled: TLS 1.3 only; the `tls12` feature stays for the audit sink's
    client), `with_client_cert_verifier` with 7.2's wrapper (client
    authentication mandatory), `with_single_cert` from
@@ -1020,10 +1022,20 @@ The acceptor's flow, in order:
 - **Inner verifiers:** one `WebPkiClientVerifier` per configured
   reference (7.3), each `builder_with_provider(bundle_roots, provider)`
   with the narrowed provider below, no CRLs, no `allow_unauthenticated`.
-- `verify_client_cert(end_entity, intermediates, now)`: at least one
+- `verify_client_cert(end_entity, intermediates, now)`: at most 4
+  intermediates (`MAX_INTERMEDIATES`), else refused before any inner
+  verifier is called (Cost, below); at least one
   inner verifier accepts the chain (else its error: no bundle is
   `UnknownIssuer`, alert `unknown_ca`; an expired leaf
-  `certificate_expired`); then `canonical_public_identity_with_algorithm`
+  `certificate_expired`; a `webpki` budget error ends the loop at once).
+  The inner verifiers check the chain for client authentication with
+  `webpki`'s `KeyUsage::client_auth()`, which is required only if
+  present: a certificate of the path (the leaf and each intermediate)
+  that has an extended key usage extension must list `clientAuth` (a
+  `serverAuth`-only leaf is refused, `InvalidPurposeContext`), and one
+  with no extended key usage extension passes; requiring the extension
+  is an open owner choice (tasks, "optionally require the `clientAuth`
+  EKU"). Then `canonical_public_identity_with_algorithm`
   on the leaf's SPKI; a refusal is
   `CertificateError::ApplicationVerificationFailure` (alert
   `access_denied`, read in `rustls` `error.rs`; which alert is the
@@ -1185,7 +1197,29 @@ second is the acceptor's reference collection after the handshake
 references (the cap above), that is at most 16 + 16 = 32 verifier calls
 per handshake, plus the one CertificateVerify signature check. They are
 bounded by the handshake sub-budget and the per-source cap below, and
-`webpki`'s own path budget bounds each call (to verify). The alternative, one verifier over the
+`webpki`'s path budget bounds each call: 200,000 path-build calls and
+100 signature checks per call, per inner verifier, run synchronously on
+the shared runtime. That budget alone is not enough (review of PR
+#393, measured): a chain of 40 same-subject CA certificates and a leaf
+cost about 65 ms of handshake CPU with 1 bundle and about 1 s with 16,
+since each inner verifier spends its own budget and the bundle loop
+went on after `webpki` returned `MaximumPathBuildCallsExceeded`. So
+(S7b-3): `verify_client_cert` refuses a chain of more than 4
+intermediates (`MAX_INTERMEDIATES`) before any inner verifier is called
+(`Refusal::ChainTooLong`, one DEBUG line of class "client chain over
+the intermediate cap"), and a `webpki` budget error (signature checks,
+path-build calls or name-constraint comparisons; `rustls` passes them
+on as `CertificateError::Other`) ends the bundle loop at once. With at
+most 4 intermediates a call builds at most 64 partial paths (4 + 12 +
+24 + 24: `webpki` uses an intermediate once per path), and at most the
+budget's 100 signature checks (a chain crafted at the cap against
+several same-named anchors reaches that budget, as the unit test
+`a_budget_error_ends_the_bundle_loop` does, and the loop then stops at
+that bundle); the fixtures' longest chain
+sends 2 intermediates (the cross-certified one), and a deployment's
+chain of a root, one or two issuing CAs and the leaf sends at most 2.
+The collection after the handshake runs only on a chain that passed
+the cap. The alternative, one verifier over the
 union and the path's anchor, needs `webpki`'s `VerifiedPath`, which
 `rustls` does not return (a direct `rustls-webpki` edge), and yields one
 path, hence one reference.
@@ -1628,10 +1662,21 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    issuer; the test re-encodes a fixture leaf until then); the database
    tests through the real acceptor, including the anchored check of a
    credential stored under either reference of the cross-certified chain
-   (S7b-4, as `service/tests` integration tests); a test of an RSA chain
-   key outside 2048 to 8192 bits (no such fixture, and `aws-lc-rs` signs
-   with no RSA key outside those sizes, so none is built in the test; the
-   pin of the 19 pairs is the guard); and the Q15 WARN (the policy slice).
+   (S7b-4, as `service/tests` integration tests); and the Q15 WARN (the
+   policy slice). The RSA size bound (review of #393): the pin of the 19
+   pairs cannot see a key size, since no algorithm identifier carries
+   one; the 2048 to 8192 bit bound is the provider's, whose table
+   (`rustls`'s `SUPPORTED_SIG_ALGS`, `crypto/aws_lc_rs/mod.rs`) holds
+   `webpki`'s `RSA_*_2048_8192_*` algorithms only (`aws-lc-rs` also has
+   `RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY`, under the same
+   identifiers). `the_rsa_key_size_bound_is_the_providers` pins it with
+   fixed OpenSSL vectors (no RSA key outside 2048 to 8192 bits can be
+   made or used in process): both selected SHA-256 PKCS#1 algorithms
+   accept a 2048-bit key's signature and refuse a 1024-bit and an
+   8200-bit one's. Also done (review of #393): the cap of 4 intermediates
+   and the budget stop (7.2, Cost), the leaf rule called directly on the
+   verifier, the acceptor's own clock, and the refusal kept after an
+   `UnknownIssuer`.
 5. **S7b-4, wiring and the S6 fold** (code and docs). `serve()` reads the
    configuration, binds, serves; the dead-code guards go; the doc and
    comment edits of 7.4 that are not TEST's. The wiring binds exactly

@@ -46,10 +46,18 @@
 //!
 //! # The client certificate
 //!
-//! [`AdminClientVerifier::verify_client_cert`], in the handshake: the chain
-//! must verify, for client authentication at the handshake's time, under at
-//! least one configured bundle (the inner verifiers, in reference order;
-//! else the first refusal that is not `UnknownIssuer`, or `UnknownIssuer`);
+//! [`AdminClientVerifier::verify_client_cert`], in the handshake: at most
+//! [`MAX_INTERMEDIATES`] intermediates, else refused before any bundle is
+//! tried ([`ChainTooLong`]); the chain must verify, for client
+//! authentication at the handshake's time, under at least one configured
+//! bundle (the inner verifiers, in reference order; else the first refusal
+//! that is not `UnknownIssuer`, or `UnknownIssuer`; a `webpki` budget error
+//! ends the loop at once). "For client authentication" is `webpki`'s
+//! `KeyUsage::client_auth()`, required only if present, on the leaf and
+//! on each intermediate of the path: a certificate with an extended key
+//! usage extension must list `clientAuth` (a `serverAuth`-only leaf is
+//! refused), and one with no such extension passes (requiring it is an
+//! open owner choice);
 //! then the leaf's key must be an identity key, Ed25519 or ECDSA P-256 in
 //! its one form (`canonical_public_identity_with_algorithm`), else
 //! `ApplicationVerificationFailure` (alert `access_denied`). Client
@@ -80,7 +88,7 @@
 
 use std::{
     collections::BTreeSet,
-    io,
+    fmt, io,
     pin::Pin,
     sync::{Arc, LazyLock},
 };
@@ -89,7 +97,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        CertificateError, DigitallySignedStruct, DistinguishedName, Error, NamedGroup,
+        CertificateError, DigitallySignedStruct, DistinguishedName, Error, NamedGroup, OtherError,
         PeerIncompatible, RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
         client::danger::HandshakeSignatureValid,
         crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls13_signature},
@@ -119,6 +127,68 @@ pub(in crate::admin_http) const KX_GROUPS: [NamedGroup; 2] =
 
 /// The one ALPN protocol the listener serves.
 const HTTP_1_1: &[u8] = b"http/1.1";
+
+/// The most intermediate certificates a client may send after its leaf.
+/// A longer chain is refused before any bundle's verifier sees it
+/// ([`ChainTooLong`]): each inner verifier's path build tries every
+/// ordering of the intermediates whose names match, within `webpki`'s
+/// budget of 200,000 path-build calls and 100 signature checks per call,
+/// so a chain of 40 same-subject CA certificates cost about 65 ms of
+/// handshake CPU under one bundle and about 1 s under 16 (measured in the
+/// review of PR #393). With 4 at most, a call builds at most 64 partial
+/// paths (4 + 4·3 + 4·3·2 + 4·3·2·1). The fixtures' longest chain sends 2
+/// (the cross-certified one).
+pub(in crate::admin_http) const MAX_INTERMEDIATES: usize = 4;
+
+/// `webpki`'s budget errors, which end its path build at once. `rustls` has
+/// no variant for them: it passes them on as [`CertificateError::Other`],
+/// whose text is the `webpki` error's name (a unit test pins it on a real
+/// one).
+const BUDGET_ERRORS: [&str; 3] = [
+    "MaximumSignatureChecksExceeded",
+    "MaximumPathBuildCallsExceeded",
+    "MaximumNameConstraintComparisonsExceeded",
+];
+
+/// Whether `error` is one of [`BUDGET_ERRORS`].
+fn is_budget(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::InvalidCertificate(CertificateError::Other(other))
+            if BUDGET_ERRORS.contains(&other.to_string().as_str())
+    )
+}
+
+/// The verifier's refusal of a chain of more than [`MAX_INTERMEDIATES`]
+/// intermediates, as the inner error of a [`CertificateError::Other`]
+/// (alert `certificate_unknown`); [`Refusal::of`] gives it as
+/// [`Refusal::ChainTooLong`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::admin_http) struct ChainTooLong;
+
+impl fmt::Display for ChainTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the client sent more intermediate certificates than the listener takes")
+    }
+}
+
+impl std::error::Error for ChainTooLong {}
+
+impl ChainTooLong {
+    /// The verifier's error.
+    fn error() -> Error {
+        Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(Self))))
+    }
+
+    /// Whether `error` is the verifier's error.
+    fn is(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::InvalidCertificate(CertificateError::Other(other))
+                if other.0.downcast_ref::<Self>().is_some()
+        )
+    }
+}
 
 /// `sha256WithRSAEncryption` with its parameters absent, which RFC 4055
 /// requires a verifier to accept as well as the `NULL` form
@@ -310,7 +380,10 @@ impl AdminClientVerifier {
     /// The chain check: `Ok` when the chain verifies under at least one
     /// bundle at `now`; else the first refusal that is not `UnknownIssuer`
     /// (an expired leaf, a chain signature outside the families, a leaf not
-    /// for client authentication), or `UnknownIssuer`.
+    /// for client authentication), or `UnknownIssuer`. A `webpki` budget
+    /// error ([`BUDGET_ERRORS`]) ends the loop at once: the next bundles
+    /// are not tried, so a chain that exhausts one verifier's budget costs
+    /// one budget, not one per bundle.
     fn verify_chain(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -325,6 +398,7 @@ impl AdminClientVerifier {
                 .verify_client_cert(end_entity, intermediates, now)
             {
                 Ok(_) => return Ok(()),
+                Err(error) if is_budget(&error) => return Err(error),
                 Err(error) if refusal == unknown => refusal = error,
                 Err(_) => {}
             }
@@ -376,6 +450,10 @@ impl ClientCertVerifier for AdminClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
+        // The cap, before any bundle's verifier is called.
+        if intermediates.len() > MAX_INTERMEDIATES {
+            return Err(ChainTooLong::error());
+        }
         self.verify_chain(end_entity, intermediates, now)?;
         let spki = ParsedCertificate::try_from(end_entity)?.subject_public_key_info();
         // The leaf rule: an identity key (Ed25519 or ECDSA P-256 in its one
@@ -426,6 +504,9 @@ pub(in crate::admin_http) enum Refusal {
     /// leaf refused, no client certificate, no protocol, group or ALPN
     /// protocol in common.
     Tls(Error),
+    /// The client sent more than [`MAX_INTERMEDIATES`] intermediates: the
+    /// verifier's [`ChainTooLong`], refused before any bundle was tried.
+    ChainTooLong,
     /// The stream failed outside TLS (a reset, an early end).
     Io(io::ErrorKind),
     /// The negotiated ALPN protocol is not `http/1.1`, or there is none.
@@ -448,6 +529,7 @@ impl Refusal {
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<Error>())
         {
+            Some(tls) if ChainTooLong::is(tls) => Self::ChainTooLong,
             Some(tls) => Self::Tls(tls.clone()),
             None => Self::Io(error.kind()),
         }
@@ -460,6 +542,7 @@ impl Refusal {
             | Self::NoCertificate
             | Self::NoReference
             | Self::Identity(_) => "client certificate refused",
+            Self::ChainTooLong => "client chain over the intermediate cap",
             Self::Tls(_) => "TLS handshake failed",
             Self::Io(_) => "stream failed during the handshake",
             Self::NotHttp11 => "ALPN protocol is not http/1.1",
@@ -638,7 +721,10 @@ impl AdminTls {
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
 
@@ -1108,6 +1194,167 @@ mod tests {
         assert!(verifier.client_auth_mandatory());
         assert!(verifier.root_hint_subjects().is_empty());
         assert_eq!(verifier.supported_verify_schemes(), VERIFY_SCHEMES);
+    }
+
+    // Fixed RSA vectors: no RSA key outside 2048 to 8192 bits can be made
+    // or used in process (`aws-lc-rs` neither generates nor signs with
+    // one), so they were made once with OpenSSL 3.0:
+    //
+    //   printf 'skyoauth admin listener RSA bound' > message
+    //   for bits in 1024 2048 8200; do
+    //     openssl genrsa -out key$bits.pem $bits
+    //     openssl rsa -in key$bits.pem -RSAPublicKey_out -outform DER \
+    //       -out pub$bits.der
+    //     openssl dgst -sha256 -sign key$bits.pem -out sig$bits.bin message
+    //   done
+    //
+    // and each `pub*.der` and `sig*.bin` written here in hex. The keys
+    // were thrown away.
+
+    /// The message each key signed.
+    const RSA_MESSAGE: &[u8] = b"skyoauth admin listener RSA bound";
+
+    /// The `RSAPublicKey` (DER) of the 1024-bit key.
+    const RSA_1024_PUBLIC_KEY: &str = "\
+        30818902818100c18ef5ed37f1cef0cdf0803188d23aa45e46b6475492e7596bba25e9dfc2289dd6aaf8f1ab\
+        f287fa634a969f0b7268d2f727134eb2836dee1fa2ce8869d896956a47428dd8bead6ed678b6df21ccb7e590\
+        78f24af58668d3698e93dfb0ef0b8a2095f34ee6383f41cfadae825799e1bc827db917f4b4cbf127dd18cbcd\
+        bc8bb70203010001";
+
+    /// The 1024-bit key's PKCS#1 v1.5 SHA-256 signature of [`RSA_MESSAGE`].
+    const RSA_1024_SIGNATURE: &str = "\
+        77e08b67a070da48fd6c218566866c32da7b56237884432f47539bcb77a6fdb21278361a5bd8c89cc51827fb\
+        7139ed801b72b37a91f2c20aa436ef7cd9cb80296cb98f07d8986a4ffb59fca35e3c26df7fd8a2055d52d537\
+        b6fd0bbb46a023e9e4fd6c19c56cb0662fc371945e3b2f53b65150dc0a933011f10d19ac0235cf6c";
+
+    /// The `RSAPublicKey` (DER) of the 2048-bit key.
+    const RSA_2048_PUBLIC_KEY: &str = "\
+        3082010a0282010100cfc73089da789d1bd35e8da41748ebaa7c4b21ee553c2e3bc10cdb0054b0ce02a646c5\
+        c56d25b47b7bf7e2918aa108b5d0d7c73bc47a4c8cf076d71dd4cefa8ea2621adf9c0987ff8f6adfdbd697cd\
+        ea22964f44d6e5077b968d6401b3aaa3055607858d3e488614004a3a5bd9a0e500e966076da5b7963e6eca48\
+        84068112ee40b781459989b124e365c3710f2d7bf864af3d52cb19ddb40d26ed013ce548765b48212f358286\
+        97e2fe2ffb2702525bcdcdc849226d70e10955bf223b7369077a7cd36c743ee34f5bcdce26ec5b6a3f93091e\
+        ae5f8cd678c02632d7333069beba356bdcd32f550d81e2eeda4c9deeda9e29f1bbdaf5d75beeeaf7134b1f5d\
+        7b0203010001";
+
+    /// The 2048-bit key's PKCS#1 v1.5 SHA-256 signature of [`RSA_MESSAGE`].
+    const RSA_2048_SIGNATURE: &str = "\
+        7467294d3f3e577304d56251285a6a596bee3912922c69fe81822851fe8e073587a6d07a5ac677aa0609191d\
+        66d42ef0f2b660fe140c961d47d7f63b0f9be26f8baecc31ba9edcbd607621220803442ee3d0d7fbb82c0b7d\
+        52fe047eee586f4d55d2b4221f3a140f5edb72e119cb2f45eb555af1718d6bdd246f02eff3eb67d4dc5a5d2b\
+        3881b3ee992cc4a177a2dbb163b8cc93215c6bb7467254756bed0b6d8c692f6e0176eac4ca7ec0704257394a\
+        e1d57b1ca9c26f4d5c6d42efc12dfa24f679c2c182e3ba11135f6235112866587d5eeb21a40faa7ffabfffa6\
+        196341b25bb887d6c5a3d57a2cb40ad761b6dda913170a9bf0de36709b70f13351792c8e";
+
+    /// The `RSAPublicKey` (DER) of the 8200-bit key.
+    const RSA_8200_PUBLIC_KEY: &str = "\
+        3082040b0282040200b794571155c11af76859e5be035f340658f3e931f5994d137a8d78de50c5ea1f82585e\
+        4b208842ca2a339afd58d3865908b0fb75d3368ccc57f4e8655f5193fbb9a7ead9f773bafe64aa59165c326b\
+        664f10e51002776b557a602bf495f906ea992bd75ab6485d33274be016bcd05ae22213155bb4b7efc5c0e7b9\
+        8ed1e8cf78ec43f1f66ffd3ca83a48b78577f5a41c10c7b411cc174c4ff1ef878d686efcf9787c932158bd83\
+        09f875b62f6994a2a3efb9111ddb4c7726c99165cd2ff66a6ce60a61ffbe11df4e36527cb7ebef6e026e4f74\
+        1de055ec5dad082f8776471eb60860785471ec74a657ab9182ec97abdd608eac90a626146329fdeceea2f1a8\
+        2cbec4b3ea0f3b4d6046b66d7e155c13d33551ae425bc962323b3887ef8b7b33f477e51a57740261df10a77e\
+        252daeacc64c3c831174a79108385670b6a34dab429e002a5d3d999b6c05d4ff77a9fcb16ed1e3690768dd67\
+        3c847b667da79d0fc8a41293ed7d6def491d58050421bd6641650008602056c7f39464a0bc211349a4e0d163\
+        81669bc5504100317863f71396aa58fcd4dd95a6ace84ef2382668a44b6a548afbb01acdb209ea44188d4170\
+        1b74e86638382b313a43b054508266873d5f4892593bb9f61e8b7cfd09a418de058053e603cecc5c6b093367\
+        f1410d7e038127585ebd2040592b3e39853323b7addc8ad2a46f6d0b9a4f32422c17e42ae812f2d0fe6729c5\
+        2a947e03b5f38772cbb734eb179ef1e7cb074aa279f86ae85d1a64fdba18cb62df6bc5873997959a13ebceaf\
+        2026b9602f10321279d9d6ef4f2186ee2f308cd5205e00bb5245d059cf17fab30de1364c332db47949035cb4\
+        4525ec6fb869aa22994dba53071214d4a91c53a147760320d4a913fbb62d3616c29b2c7e9312b78967884f7e\
+        b4f40683a521969e60e693d439df813cfc489dcec6dd743b2fdfc6a4eef9401842289b64b2b54102e4a884fc\
+        206840eb63fd87e0ec2d51282952dc5f8ce5b385d4dc528a618c8e04a4e9ec0cfa16c0cdee4ffed6e7608c66\
+        dd55748b448ae8a5a920df087f9219ccdeca4a38ff1c9925225d1e6226bc4b91bf195d36b981d0d5253a209d\
+        1004ee1e1d7a885ffeb0146ff402e160a7e495de5ab3a4d8b9167ea7dc9d1ba9e44a9c678ca18b8013b20b1d\
+        e003cc9a262c7d3c599a533d0aeae2e2b1878d25db52f0b111dc18d0a9bcf92c95e342723669785151e73fcc\
+        671109f133d55b4d7a32b9161213291ae5e663c9586c64b708cbd687b7591bf25f1fca02fd43f91a8d008602\
+        9f9de6896a0fda1194c884550f6d5d62f0319aeb557e0901b71813f3d2c6d7ff96f5bd128c82b31ffcbab5c3\
+        6c3907e73bbb8b739635ef3bbf8ef0310d73cd725da2324d5dcbc76564cc261c97d5526b73b04eca59adf925\
+        535ab189a6c570808efd4330a4d536085f36cf8f3ecf0203010001";
+
+    /// The 8200-bit key's PKCS#1 v1.5 SHA-256 signature of [`RSA_MESSAGE`].
+    const RSA_8200_SIGNATURE: &str = "\
+        6f3d095934aa86592e95a3d5c6482fbbf08b1b03e8fca9a3ae3149093c1a7ae2ca5db757f95d080cdae8cce7\
+        0a11c863b32bf9b55c7d76fedf92983d441828dc1bfcaa1f0732ccad2248b50bb63ce524790df0b3a212b43d\
+        1376cc9e723a17f6d1c9c5ea9cbb963d0480a90aabf06de34a9ed5df3d3cd833293f52f9d65537b89aa4780b\
+        827eedc6f3b7a75dad9181594f77c7ea0deef990e28ffb8caeabce6a9f30dfe664ca52ada365de099bf658de\
+        9895e7d5d95c04f55809c821848e4966e09916bc8a8f68f210082723e57c9210943a949a06c113c319024a17\
+        591236080a41fb0fff3871b4c09cfedbdb506d7e980a3f08f67859e9f309ea644a6a76617f57155cf62c0513\
+        f2502a169b2d533668c1d84bd595ab4b7a93228806e6954ae585c4e8ecc1c6a8d813331742809ff14fe4d1a1\
+        45a5d37056bb7f4a529be371e1dd7a0b119787dfcdc52220d13f6c77341bb0d9b45968f57c4f8b413cb1ecbd\
+        132bbcce9a33b15c6eb8700aac22a27b2957acaef9708978804a6bb6dbb0181c42a466c57746fec4f617f164\
+        854628604ed04f4656edb1c6b173f45c41cf9dde619ca0cacc929a808774b33b833beb06cc9301ef7e60b5b1\
+        5bd4e20959c7d3c881a7854b0dee29113ee9e32543149d14db8d5fa5483527821bf015816734ea0ec333e604\
+        82f75ff933824ac0f7a0e1d8a8ac0396fc17a8553e6a25fd26ab25ad66584a076ae26d7c10d71f3f77ff2a3e\
+        c38a6408b38294de2c32a54b25c5557437b6c8453df32d4df4b496acae82e3c0522f04098d08f28f3b796bfc\
+        1fb7c84705517cdab43150258ffef35d87b07667d085a094f6d08049790cf0d0a65acf9c86f8b89120a39fc1\
+        dc87e510cd81c1aa5fe439a90580e92481e6a9d60324f36b98e13d74a39dea53d6a11b366c1eab244fa1a376\
+        28cd0fd01f2b3214b610aa977bae8cbb9cec44a2c7e9ae51e01038b3aaa0872b7db0c1fee03fd8028d474bd9\
+        f58a907341994c6bf7a4f8fe93157e58bea7b69f7fea31ad6408bd6e1f49e0e44ef7fadc735db4ed13fd60b2\
+        f72e2ab9d8899148699ec712b458ab1e90b5a3fce09187bbe9b9c6549b8dd808f946ddee248e1429d40a3f37\
+        8359a1c7c6d4f19b5944e469413dfbda9423afff5fe185de7d1120b409a9302d0f5ff884dcef0bc9946e1197\
+        d38226817d01f464eadb1792d5e82524b57f202d2c094bbef0f72847f6326d71621c789075869fa2c6fb3833\
+        6f18e43d4ba9b8036a7520f53831a6878b3a6e38eb96f25baa34bf78c4cb0bdb6d27bfc82a38dbdd6ee95d27\
+        25045ffc1b5c6f8bb9e56fb7b0e8049491d0a4db410f2737c2395f9cb52fece72ce3c935aa265d2d2601f714\
+        0b22751e34377adcaf2a9bfc174f553c03978e70d15b1119f5943baac16c37d6f6cef3547ebc39c70337f1bb\
+        e095ae6ccfac950ca739b8febf";
+
+    /// The bytes of the lowercase hex `text`.
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// The RSA key size bound is the provider's, not the pin's: the pairs
+    /// of [`CHAIN_ALGORITHMS`] name no key size, and an algorithm of the
+    /// same identifiers can take other sizes (`aws-lc-rs` has a PKCS#1
+    /// SHA-256 verification of 1024 to 8192 bits,
+    /// `RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY`). The provider's
+    /// table (`rustls`'s `SUPPORTED_SIG_ALGS`) holds `webpki`'s
+    /// `RSA_*_2048_8192_*` ones only, and the selection takes those: both
+    /// selected PKCS#1 SHA-256 algorithms (the `NULL` and the
+    /// absent-parameters form) accept the 2048-bit key's signature and
+    /// refuse the 1024-bit and the 8200-bit key's, each a valid PKCS#1
+    /// v1.5 SHA-256 signature of the same message (OpenSSL verified them).
+    /// No mutant of this crate's code moves the bound: a provider whose
+    /// table held another size would fail this test.
+    #[test]
+    fn the_rsa_key_size_bound_is_the_providers() {
+        let sha256: Vec<&dyn SignatureVerificationAlgorithm> = VERIFY_ALGORITHMS
+            .all
+            .iter()
+            .copied()
+            .filter(|algorithm| {
+                algorithm.public_key_alg_id() == alg_id::RSA_ENCRYPTION
+                    && [alg_id::RSA_PKCS1_SHA256, RSA_PKCS1_SHA256_ABSENT_PARAMS]
+                        .contains(&algorithm.signature_alg_id())
+            })
+            .collect();
+        assert_eq!(sha256.len(), 2);
+        for algorithm in sha256 {
+            for (bits, key, signature, accepted) in [
+                (1024, RSA_1024_PUBLIC_KEY, RSA_1024_SIGNATURE, false),
+                (2048, RSA_2048_PUBLIC_KEY, RSA_2048_SIGNATURE, true),
+                (8200, RSA_8200_PUBLIC_KEY, RSA_8200_SIGNATURE, false),
+            ] {
+                let verified =
+                    algorithm.verify_signature(&unhex(key), RSA_MESSAGE, &unhex(signature));
+                assert_eq!(verified.is_ok(), accepted, "{bits} bits, {algorithm:?}");
+            }
+            // The 2048-bit signature is checked, not waved through.
+            assert!(
+                algorithm
+                    .verify_signature(
+                        &unhex(RSA_2048_PUBLIC_KEY),
+                        b"another message",
+                        &unhex(RSA_2048_SIGNATURE)
+                    )
+                    .is_err()
+            );
+        }
     }
 
     /// An Ed25519 and a P-256 client leaf under a configured bundle are
@@ -1642,6 +1889,324 @@ mod tests {
         );
     }
 
+    /// An inner verifier of the tests: counts its calls and accepts every
+    /// chain.
+    #[derive(Debug, Default)]
+    struct Counting {
+        calls: AtomicUsize,
+    }
+
+    impl ClientCertVerifier for Counting {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: UnixTime,
+        ) -> Result<ClientCertVerified, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Err(Error::PeerIncompatible(PeerIncompatible::Tls12NotOffered))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            VERIFY_SCHEMES.to_vec()
+        }
+    }
+
+    /// The fields of `certificate`'s TBS, each as its tag and contents
+    /// (version, serial, signature algorithm, issuer, validity, subject,
+    /// key, extensions).
+    fn tbs_fields(certificate: &CertificateDer<'_>) -> Vec<(u8, Vec<u8>)> {
+        let [(0x30, outer)] = &elements(certificate.as_ref())[..] else {
+            panic!("a certificate is one SEQUENCE");
+        };
+        let parts = elements(outer);
+        let tbs = elements(&parts[0].1);
+        assert_eq!(tbs[0].0, 0xa0, "a v3 certificate");
+        tbs
+    }
+
+    /// `template` with its issuer, subject and key replaced by those
+    /// fields of other certificates; the signature is unchanged, so it no
+    /// longer verifies under any key.
+    fn crafted(
+        template: &CertificateDer<'_>,
+        issuer: &(u8, Vec<u8>),
+        subject: &(u8, Vec<u8>),
+        key: &(u8, Vec<u8>),
+    ) -> CertificateDer<'static> {
+        let [(0x30, outer)] = &elements(template.as_ref())[..] else {
+            panic!("a certificate is one SEQUENCE");
+        };
+        let mut parts = elements(outer);
+        let mut tbs = tbs_fields(template);
+        tbs[3] = issuer.clone();
+        tbs[5] = subject.clone();
+        tbs[6] = key.clone();
+        parts[0].1 = encode(&tbs);
+        CertificateDer::from(tlv(0x30, &encode(&parts)))
+    }
+
+    /// A chain of more than [`MAX_INTERMEDIATES`] intermediates is refused
+    /// before any bundle's verifier is called, with its own refusal and
+    /// one DEBUG line of its own class; a chain at the cap is verified.
+    /// Copies of the client CA's certificate make the chain: under the
+    /// client CA's bundle the leaf verifies whatever follows it, so only
+    /// the cap refuses it. Mutant "the cap removed" (the length check of
+    /// `verify_client_cert` deleted): the counting verifier is called and
+    /// the chain of 5 is accepted, which fails this test.
+    #[tokio::test]
+    async fn a_chain_over_the_cap_is_refused_before_any_bundle() {
+        let fixture = Fixture::load();
+        let leaf = certificates(&fixture, &["client_ed25519"]).remove(0);
+        let ca = certificates(&fixture, &["client_ca"]).remove(0);
+        let chain = |intermediates: usize| {
+            let mut chain = vec![leaf.clone()];
+            chain.extend(std::iter::repeat_n(ca.clone(), intermediates));
+            chain
+        };
+
+        // The verifier: at the cap, one bundle is asked; over it, none.
+        let counting = Arc::new(Counting::default());
+        let verifier = AdminClientVerifier {
+            inner: vec![InnerVerifier {
+                reference: "ops-a".to_owned(),
+                verifier: Arc::clone(&counting) as Arc<dyn ClientCertVerifier>,
+            }],
+        };
+        let at_cap = chain(MAX_INTERMEDIATES);
+        assert!(
+            verifier
+                .verify_client_cert(&leaf, &at_cap[1..], at(CLOCK))
+                .is_ok()
+        );
+        assert_eq!(counting.calls.load(Ordering::SeqCst), 1);
+        let over = chain(MAX_INTERMEDIATES + 1);
+        let error = verifier
+            .verify_client_cert(&leaf, &over[1..], at(CLOCK))
+            .expect_err("refused");
+        assert!(ChainTooLong::is(&error), "{error:?}");
+        assert!(!is_budget(&error));
+        assert_eq!(counting.calls.load(Ordering::SeqCst), 1, "no bundle tried");
+        assert_eq!(MAX_INTERMEDIATES, 4);
+
+        // The acceptor: the chain of 5 refused with its own refusal, the
+        // chain of 4 accepted under its reference.
+        let tls = server();
+        let key = || private_key(&fixture, "client_ed25519");
+        assert_eq!(
+            refused(&tls, Client::presenting(over.clone(), key())).await,
+            Refusal::ChainTooLong
+        );
+        assert_eq!(
+            peer_and_references(&tls, Client::presenting(at_cap, key())).await,
+            (identity_of("client_ed25519"), references(&["ops-a"]))
+        );
+
+        // The serve loop's handshake logs it once, with its class.
+        let capture = crate::audit_sink::test_logs::Capture::start();
+        let (config, _) = Client::presenting(over, key()).config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handshake = tls.handshake();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handshake(stream).await
+        };
+        let client = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let _ = TlsConnector::from(config)
+                .connect(ServerName::try_from("localhost").unwrap(), stream)
+                .await;
+        };
+        let (accepted, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("the handshake ends");
+        assert!(accepted.is_none());
+        let logs = capture.logs();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("handshake"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert!(lines[0].contains("DEBUG"), "{logs}");
+        assert!(
+            lines[0].contains(
+                "an admin TLS handshake was refused class=\"client chain over the intermediate cap\""
+            ),
+            "{logs}"
+        );
+    }
+
+    /// A `webpki` budget error ends the bundle loop: the next bundle is
+    /// not tried. The chain: `client_ed25519` and 4 intermediates named as
+    /// the client CA (issuer and subject), each with another key, made
+    /// from `cross_root_a` (pathlen 1); the first bundle holds 8 anchors
+    /// named as the client CA with other keys, so every partial path ends
+    /// at 8 anchors whose signature checks fail, and the path build passes
+    /// `webpki`'s 100 signature checks (17 paths of at most 2
+    /// intermediates, 8 checks each). The second bundle, the client CA,
+    /// verifies the leaf directly. This also pins the text `rustls` gives
+    /// a real budget error ([`BUDGET_ERRORS`]). Mutant "the loop goes on
+    /// after a budget error" (the `is_budget` arm of `verify_chain`
+    /// deleted): the second bundle accepts the chain, which fails this
+    /// test.
+    #[test]
+    fn a_budget_error_ends_the_bundle_loop() {
+        let fixture = Fixture::load();
+        let fields = |name: &str| tbs_fields(&certificates(&fixture, &[name]).remove(0));
+        let client_ca = fields("client_ca");
+        let name = &client_ca[5];
+        let key_of = |name: &str| fields(name)[6].clone();
+        let template = certificates(&fixture, &["cross_root_a"]).remove(0);
+        let intermediates: Vec<CertificateDer<'static>> = [
+            "client_ca_p384",
+            "client_ca_rsa",
+            "client_rsa2048",
+            "client_p384",
+        ]
+        .iter()
+        .map(|other| crafted(&template, name, name, &key_of(other)))
+        .collect();
+        let anchor_template = certificates(&fixture, &["client_ca_2"]).remove(0);
+        let mut anchors = RootCertStore::empty();
+        let (added, ignored) = anchors.add_parsable_certificates(
+            [
+                "client_ca_2",
+                "unrelated_ca",
+                "server_ca",
+                "cross_root_a",
+                "cross_root_b",
+                "client_cross_ca",
+                "client_p256",
+                "server_localhost",
+            ]
+            .iter()
+            .map(|other| crafted(&anchor_template, name, name, &key_of(other))),
+        );
+        assert_eq!((added, ignored), (8, 0));
+        let leaf = certificates(&fixture, &["client_ed25519"]).remove(0);
+        let budget = |error: &Error| match error {
+            Error::InvalidCertificate(CertificateError::Other(other)) => other.to_string(),
+            other => panic!("not a budget error: {other:?}"),
+        };
+
+        let provider = provider();
+        let one = AdminClientVerifier::new([("ops-x", &anchors)], &provider);
+        let error = one
+            .verify_chain(&leaf, &intermediates, at(CLOCK))
+            .expect_err("refused");
+        assert!(is_budget(&error), "{error:?}");
+        assert_eq!(budget(&error), "MaximumSignatureChecksExceeded");
+
+        let client_ca = roots(&fixture, "client_ca");
+        let two = AdminClientVerifier::new([("ops-x", &anchors), ("ops-a", &client_ca)], &provider);
+        let error = two
+            .verify_chain(&leaf, &intermediates, at(CLOCK))
+            .expect_err("the loop ends at the budget error");
+        assert_eq!(budget(&error), "MaximumSignatureChecksExceeded");
+        // The second bundle alone accepts the same chain.
+        let alone = AdminClientVerifier::new([("ops-a", &client_ca)], &provider);
+        assert!(alone.verify_chain(&leaf, &intermediates, at(CLOCK)).is_ok());
+    }
+
+    /// The leaf rule is the verifier's own: each non-identity leaf under
+    /// the client CA is refused by `verify_client_cert` itself, called
+    /// directly (the handshake refuses them in the CertificateVerify too,
+    /// so a handshake test alone would not see the rule removed); the
+    /// identity leaves pass. Mutant "the leaf rule removed" (the
+    /// `canonical_public_identity_with_algorithm` check of
+    /// `verify_client_cert` deleted): the four are accepted, which fails
+    /// this test.
+    #[test]
+    fn the_leaf_rule_is_the_verifiers_own() {
+        let verifier = server().verifier;
+        let fixture = Fixture::load();
+        for name in [
+            "client_p384",
+            "client_rsa2048",
+            "client_p521",
+            "client_rsa8192",
+        ] {
+            let leaf = certificates(&fixture, &[name]).remove(0);
+            assert_eq!(
+                verifier.verify_client_cert(&leaf, &[], at(CLOCK)).err(),
+                Some(Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure
+                )),
+                "{name}"
+            );
+        }
+        for name in ["client_ed25519", "client_p256"] {
+            let leaf = certificates(&fixture, &[name]).remove(0);
+            assert!(
+                verifier.verify_client_cert(&leaf, &[], at(CLOCK)).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    /// The acceptor's set of references is computed at the acceptor's
+    /// clock, not the system's: at 2026-01-15, `client_expired` (valid
+    /// 2026-01-01 to 2026-02-01) is accepted, its peer carrying its
+    /// reference. Mutant "the system clock" (`UnixTime::now()` for the
+    /// clock in `AdminTls::accept`): no reference at today's date, the
+    /// connection refused with `NoReference`, which fails this test.
+    #[tokio::test]
+    async fn the_acceptor_reads_its_own_clock() {
+        let tls = server_with(&[("ops-a", "client_ca")], 1_768_435_200);
+        assert_eq!(
+            peer_and_references(&tls, Client::of("client_expired")).await,
+            (identity_of("client_expired"), references(&["ops-a"]))
+        );
+    }
+
+    /// The refusal kept is the first that is not `UnknownIssuer`, whatever
+    /// the bundles' order: the unrelated CA's bundle first (`UnknownIssuer`),
+    /// then the client CA's, under which a leaf its issuer did not sign is
+    /// `BadSignature`. Mutant "the first error wins" (the loop keeps the
+    /// first refusal of any kind): `UnknownIssuer`, which fails this test.
+    #[tokio::test]
+    async fn a_refusal_past_an_unknown_issuer_is_kept() {
+        let fixture = Fixture::load();
+        let tls = server_with(&[("ops-b", "unrelated_ca"), ("ops-a", "client_ca")], CLOCK);
+        let leaf = certificates(&fixture, &["client_ed25519"]).remove(0);
+        assert_eq!(
+            refused(
+                &tls,
+                Client::presenting(
+                    vec![with_bad_signature(&leaf)],
+                    private_key(&fixture, "client_ed25519")
+                )
+            )
+            .await,
+            invalid(CertificateError::BadSignature)
+        );
+    }
+
     /// A refused handshake's error, as `tokio-rustls` gives it, keeps
     /// `rustls`'s error; another one keeps its kind.
     #[test]
@@ -1782,6 +2347,11 @@ mod tests {
         assert_eq!(config.max_early_data_size, 0);
         assert!(!config.session_storage.can_cache());
         assert!(!config.ticketer.enabled());
+        // No certificate decompression (RFC 8879): empty only because no
+        // crate of the build enables `rustls`'s `brotli` or `zlib`
+        // feature, which would fill the default; pinned so that one that
+        // does is seen here.
+        assert!(config.cert_decompressors.is_empty());
     }
 
     /// One request over TLS through the serve loop, with
@@ -1875,8 +2445,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buffer))
                     .await
                     .expect("the server closes the connection");
-            assert!(read.is_err() || buffer.is_empty());
-            assert!(buffer.is_empty());
+            assert!(buffer.is_empty(), "{read:?}");
         }
         assert_eq!(
             request(address, Client::of("client_ed25519")).await,

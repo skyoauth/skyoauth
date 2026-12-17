@@ -1367,6 +1367,11 @@ mod tests {
     /// A PKCS#8 key of version 0 that carries the `[1] publicKey` of
     /// version 1 is refused, naming the key variable: `client_ed25519`'s
     /// key with its own public key appended.
+    ///
+    /// This test passes even with the kind check's version 0 refusal
+    /// mutated away: `aws-lc-rs` refuses that encoding too when the key is
+    /// loaded. `server_key`'s `each_form_is_read_whole` is the test that
+    /// isolates the kind check.
     #[test]
     fn a_version_0_key_with_a_public_key_is_refused() {
         let fixture = Fixture::load();
