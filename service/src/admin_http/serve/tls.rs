@@ -135,15 +135,26 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 /// budget of 200,000 path-build calls and 100 signature checks per call,
 /// so a chain of 40 same-subject CA certificates cost about 65 ms of
 /// handshake CPU under one bundle and about 1 s under 16 (measured in the
-/// review of PR #393). With 4 at most, a call builds at most 64 partial
-/// paths (4 + 4·3 + 4·3·2 + 4·3·2·1). The fixtures' longest chain sends 2
-/// (the cross-certified one).
-pub(in crate::admin_http) const MAX_INTERMEDIATES: usize = 4;
+/// review of PR #393). With 3 at most, a call builds at most 16 partial
+/// paths (the leaf alone, then 3 + 3·2 + 3·2·1), each ending in one
+/// signature check per anchor of the name it reaches (at a cap of 4 it
+/// was 65; S7 note 7.2, Cost, has the measured figures). The fixtures'
+/// longest chain sends 2 (the cross-certified one), and a deployment's
+/// root, two issuing CAs and leaf sends at most 2 as well.
+pub(in crate::admin_http) const MAX_INTERMEDIATES: usize = 3;
 
 /// `webpki`'s budget errors, which end its path build at once. `rustls` has
 /// no variant for them: it passes them on as [`CertificateError::Other`],
-/// whose text is the `webpki` error's name (a unit test pins it on a real
-/// one).
+/// and [`is_budget`] matches the text of that error, which is `webpki`'s
+/// one `Display` (the variant's name); a downcast to `webpki::Error` would
+/// need a direct `webpki` dependency, which the service does not have.
+/// Only the first of the three is pinned by a real error, in a unit test
+/// (`a_budget_error_ends_the_bundle_loop`): the path-build budget (200,000
+/// calls) cannot be reached within [`MAX_INTERMEDIATES`], and the
+/// name-constraint budget is spent only once a path's signatures verify up
+/// to a CA, which a crafted chain cannot reach without a CA's signature.
+/// The other two are `webpki`'s names for its other budgets, read in its
+/// source (0.103), not seen here.
 const BUDGET_ERRORS: [&str; 3] = [
     "MaximumSignatureChecksExceeded",
     "MaximumPathBuildCallsExceeded",
@@ -425,6 +436,8 @@ impl AdminClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<BTreeSet<String>, Error> {
+        // Only a chain that passed the handshake, and so the cap, gets here.
+        debug_assert!(intermediates.len() <= MAX_INTERMEDIATES);
         let mut references = BTreeSet::new();
         for inner in &self.inner {
             match inner
@@ -1351,9 +1364,12 @@ mod tests {
     /// selected PKCS#1 SHA-256 algorithms (the `NULL` and the
     /// absent-parameters form) accept the 2048-bit key's signature and
     /// refuse the 1024-bit and the 8200-bit key's, each a valid PKCS#1
-    /// v1.5 SHA-256 signature of the same message (OpenSSL verified them).
-    /// No mutant of this crate's code moves the bound: a provider whose
-    /// table held another size would fail this test.
+    /// v1.5 SHA-256 signature of the same message (OpenSSL verified them),
+    /// and accept the 8192-bit `client_rsa8192` fixture key's signature of
+    /// it, made in process, so both ends of the range are pinned. No
+    /// mutant of this crate's code moves the bound: a provider whose table
+    /// held another size (one capped at 4096 bits included) would fail
+    /// this test.
     #[test]
     fn the_rsa_key_size_bound_is_the_providers() {
         let sha256: Vec<&dyn SignatureVerificationAlgorithm> = VERIFY_ALGORITHMS
@@ -1367,6 +1383,7 @@ mod tests {
             })
             .collect();
         assert_eq!(sha256.len(), 2);
+        let (rsa_8192_key, rsa_8192_signature) = rsa_8192_key_and_signature();
         for algorithm in sha256 {
             for (bits, key, signature, accepted) in [
                 (1024, RSA_1024_PUBLIC_KEY, RSA_1024_SIGNATURE, false),
@@ -1387,7 +1404,49 @@ mod tests {
                     )
                     .is_err()
             );
+            // The top of the range: an 8192-bit key's signature is
+            // accepted, so a table capped below 8192 bits (at 4096, say)
+            // fails here too.
+            assert!(
+                algorithm
+                    .verify_signature(&rsa_8192_key, RSA_MESSAGE, &rsa_8192_signature)
+                    .is_ok(),
+                "8192 bits, {algorithm:?}"
+            );
+            assert!(
+                algorithm
+                    .verify_signature(&rsa_8192_key, b"another message", &rsa_8192_signature)
+                    .is_err()
+            );
         }
+    }
+
+    /// The `client_rsa8192` fixture's public key (the `RSAPublicKey` of its
+    /// certificate, as a verification algorithm takes it) and its PKCS#1
+    /// v1.5 SHA-256 signature of [`RSA_MESSAGE`], made in process with its
+    /// private key by `aws-lc-rs`.
+    fn rsa_8192_key_and_signature() -> (Vec<u8>, Vec<u8>) {
+        let fixture = Fixture::load();
+        let certificate = certificates(&fixture, &["client_rsa8192"]).remove(0);
+        let (0x30, spki) = &tbs_fields(&certificate)[6] else {
+            panic!("a SubjectPublicKeyInfo is a SEQUENCE");
+        };
+        let [(0x30, _), (0x03, bits)] = &elements(spki)[..] else {
+            panic!("an algorithm and a BIT STRING");
+        };
+        let [0x00, key @ ..] = &bits[..] else {
+            panic!("no unused bits");
+        };
+        let signing = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(private_key(&fixture, "client_rsa8192"))
+            .unwrap();
+        let signer = signing
+            .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256])
+            .expect("an RSA key signs PKCS#1 SHA-256");
+        let signature = signer.sign(RSA_MESSAGE).unwrap();
+        assert_eq!(signature.len(), 1024, "an 8192-bit signature");
+        (key.to_vec(), signature)
     }
 
     /// An Ed25519 and a P-256 client leaf under a configured bundle are
@@ -2076,9 +2135,12 @@ mod tests {
     /// one DEBUG line of its own class; a chain at the cap is verified.
     /// Copies of the client CA's certificate make the chain: under the
     /// client CA's bundle the leaf verifies whatever follows it, so only
-    /// the cap refuses it. Mutant "the cap removed" (the length check of
+    /// the cap refuses it. The cap is written here as numbers (3 taken, 4
+    /// refused), not as [`MAX_INTERMEDIATES`], so a change of the constant
+    /// fails this test. Mutant "the cap removed" (the length check of
     /// `verify_client_cert` deleted): the counting verifier is called and
-    /// the chain of 5 is accepted, which fails this test.
+    /// the chain of 4 intermediates is accepted, which fails this test.
+    /// Mutant "the cap back at 4" (`MAX_INTERMEDIATES = 4`): the same.
     #[tokio::test]
     async fn a_chain_over_the_cap_is_refused_before_any_bundle() {
         let fixture = Fixture::load();
@@ -2098,24 +2160,23 @@ mod tests {
                 verifier: Arc::clone(&counting) as Arc<dyn ClientCertVerifier>,
             }],
         };
-        let at_cap = chain(MAX_INTERMEDIATES);
+        let at_cap = chain(3);
         assert!(
             verifier
                 .verify_client_cert(&leaf, &at_cap[1..], at(CLOCK))
                 .is_ok()
         );
         assert_eq!(counting.calls.load(Ordering::SeqCst), 1);
-        let over = chain(MAX_INTERMEDIATES + 1);
+        let over = chain(4);
         let error = verifier
             .verify_client_cert(&leaf, &over[1..], at(CLOCK))
             .expect_err("refused");
         assert!(ChainTooLong::is(&error), "{error:?}");
         assert!(!is_budget(&error));
         assert_eq!(counting.calls.load(Ordering::SeqCst), 1, "no bundle tried");
-        assert_eq!(MAX_INTERMEDIATES, 4);
 
-        // The acceptor: the chain of 5 refused with its own refusal, the
-        // chain of 4 accepted under its reference.
+        // The acceptor: 4 intermediates refused with their own refusal, 3
+        // accepted under the reference.
         let tls = server();
         let key = || private_key(&fixture, "client_ed25519");
         assert_eq!(
@@ -2165,13 +2226,14 @@ mod tests {
     }
 
     /// A chain and a bundle on which `webpki` runs out of its budget: the
-    /// leaf `client_ed25519`, 4 intermediates named as the client CA
-    /// (issuer and subject), each with another key, made from
-    /// `cross_root_a` (pathlen 1), and 8 anchors named as the client CA
-    /// with other keys, so every partial path ends at 8 anchors whose
+    /// leaf `client_ed25519`, 3 intermediates (the cap) named as the
+    /// client CA (issuer and subject), each with another key, made from
+    /// `cross_root_a` (pathlen 1), and 12 anchors named as the client CA
+    /// with other keys, so every partial path ends at 12 anchors whose
     /// signature checks fail, and the path build passes `webpki`'s 100
-    /// signature checks (17 paths of at most 2 intermediates, 8 checks
-    /// each). The client CA's bundle verifies the leaf directly.
+    /// signature checks (10 paths of at most 2 intermediates, 1 + 3 + 3·2,
+    /// 12 checks each, 120). The client CA's bundle verifies the leaf
+    /// directly.
     fn over_budget(
         fixture: &Fixture,
     ) -> (
@@ -2184,15 +2246,11 @@ mod tests {
         let name = &client_ca[5];
         let key_of = |name: &str| fields(name)[6].clone();
         let template = certificates(fixture, &["cross_root_a"]).remove(0);
-        let intermediates: Vec<CertificateDer<'static>> = [
-            "client_ca_p384",
-            "client_ca_rsa",
-            "client_rsa2048",
-            "client_p384",
-        ]
-        .iter()
-        .map(|other| crafted(&template, name, name, &key_of(other)))
-        .collect();
+        let intermediates: Vec<CertificateDer<'static>> =
+            ["client_ca_p384", "client_ca_rsa", "client_rsa2048"]
+                .iter()
+                .map(|other| crafted(&template, name, name, &key_of(other)))
+                .collect();
         let anchor_template = certificates(fixture, &["client_ca_2"]).remove(0);
         let mut anchors = RootCertStore::empty();
         let (added, ignored) = anchors.add_parsable_certificates(
@@ -2205,11 +2263,16 @@ mod tests {
                 "client_cross_ca",
                 "client_p256",
                 "server_localhost",
+                "server_sentinel",
+                "server_unrelated_ca",
+                "client_rsa_ca_p256",
+                "client_p384_ca_p256",
             ]
             .iter()
             .map(|other| crafted(&anchor_template, name, name, &key_of(other))),
         );
-        assert_eq!((added, ignored), (8, 0));
+        assert_eq!((added, ignored), (12, 0));
+        assert!(intermediates.len() <= MAX_INTERMEDIATES, "within the cap");
         let leaf = certificates(fixture, &["client_ed25519"]).remove(0);
         (leaf, intermediates, anchors)
     }

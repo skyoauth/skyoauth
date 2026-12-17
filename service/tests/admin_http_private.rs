@@ -19,8 +19,11 @@
 //!   its two private fields are the identity and the references, and the
 //!   unchecked peer of `with_admin_peer` (no anchored check) is compiled
 //!   only under `cfg(any(test, feature = "test-support"))`;
-//!   its one derive is `Clone`, its `impl`s are the three of `peer.rs` (no
-//!   `Default`, `From`, `FromStr` or `Deserialize`); `from_peer_spki` is
+//!   its one derive is `Clone`, its `impl`s outside `cfg(test)` are the
+//!   three of `peer.rs` before its unit tests (no `Default`, `From`,
+//!   `FromStr` or `Deserialize`; the unit tests' module adds a test-only
+//!   inherent `impl`, the `references` accessor, which the count leaves
+//!   out with the rest of that module); `from_peer_spki` is
 //!   `pub(in crate::admin_http)`, named outside `peer.rs` once, by the
 //!   rustls acceptor (`serve/tls.rs`), and carries the `expect(dead_code)`
 //!   that a build without `cfg(test)` turns into a warning once anything

@@ -1022,7 +1022,7 @@ The acceptor's flow, in order:
 - **Inner verifiers:** one `WebPkiClientVerifier` per configured
   reference (7.3), each `builder_with_provider(bundle_roots, provider)`
   with the narrowed provider below, no CRLs, no `allow_unauthenticated`.
-- `verify_client_cert(end_entity, intermediates, now)`: at most 4
+- `verify_client_cert(end_entity, intermediates, now)`: at most 3
   intermediates (`MAX_INTERMEDIATES`), else refused before any inner
   verifier is called (Cost, below); at least one
   inner verifier accepts the chain (else its error: no bundle is
@@ -1205,19 +1205,48 @@ the shared runtime. That budget alone is not enough (review of PR
 cost about 65 ms of handshake CPU with 1 bundle and about 1 s with 16,
 since each inner verifier spends its own budget and the bundle loop
 went on after `webpki` returned `MaximumPathBuildCallsExceeded`. So
-(S7b-3): `verify_client_cert` refuses a chain of more than 4
+(S7b-3): `verify_client_cert` refuses a chain of more than 3
 intermediates (`MAX_INTERMEDIATES`) before any inner verifier is called
 (`Refusal::ChainTooLong`, one DEBUG line of class "client chain over
 the intermediate cap"), and a `webpki` budget error (signature checks,
 path-build calls or name-constraint comparisons; `rustls` passes them
-on as `CertificateError::Other`) ends the bundle loop at once. With at
-most 4 intermediates a call builds at most 64 partial paths (4 + 12 +
-24 + 24: `webpki` uses an intermediate once per path), and at most the
-budget's 100 signature checks (a chain crafted at the cap against
-several same-named anchors reaches that budget, as the unit test
+on as `CertificateError::Other`, matched by `webpki`'s error text, of
+which only the signature-check one is pinned by a real error: the
+path-build budget cannot be reached at the cap, and the name-constraint
+budget is spent only once a path's signatures verify up to a CA) ends
+the bundle loop at once.
+
+The cap was 4 until the second review of PR #393, which measured what a
+chain at that cap costs. An attacker who knows a configured anchor's
+subject name X sends a leaf issued by X and 4 crafted intermediates
+whose subject and issuer are both X, each with its own key: `webpki`
+builds every partial path (the leaf alone, then 4 + 4·3 + 4·3·2 +
+4·3·2·1, 65 in all; it uses an intermediate once per path), and each
+ends in one signature check against the anchor X, which fails: 65
+signature checks per bundle, and with up to 16 bundles that hold an
+anchor of that name, one each, about 1,040 per handshake. Measured per
+call (release build, 4 vCPUs), for 16 bundles: 51 to 68 ms with a P-256
+anchor key, 217 ms with P-384, 352 ms with P-521, 22 ms with RSA-2048
+and 278 ms with RSA-8192; plus 16 to 322 ms for the collection of the
+references after the handshake; 1.5 to 22 ms with the name in a single
+bundle. For comparison: a normal verification costs 0.055 ms, a chain
+whose names match no anchor 1.06 ms over 16 bundles, and a chain over
+the cap 0 ms (refused before any bundle). With the cap at 3, a call
+builds at most 16 partial paths (the leaf alone, then 3 + 3·2 + 3·2·1),
+so the same attack costs at most 16 signature checks per bundle with
+one anchor of the name, at most 256 over 16 bundles; a bundle with
+several anchors of one name is still bounded by `webpki`'s 100 per call,
+and reaching that budget ends the loop (a chain crafted at the cap
+against 12 same-named anchors reaches it, as the unit test
 `a_budget_error_ends_the_bundle_loop` does, and the loop then stops at
-that bundle). The collection of the references after the handshake
-stops at a budget error as well (review of PR #393, second round), so
+that bundle). The residual is bounded by bundles × 16 partial paths;
+offloading the verification to `spawn_blocking` or limiting same-name
+anchors across bundles is an S7b-4 decision after measurement (a task
+row of `docs/skyoauth-tasks.md`); the configuration does not refuse
+same-name anchors across bundles today.
+
+The collection of the references after the handshake stops at a budget
+error as well (review of PR #393, second round), so
 the bundles' order cannot change the outcome: with one bundle that
 accepts a chain and one that runs out of its budget on it, the
 handshake's pass stops at the budget error when that bundle comes first
@@ -1691,8 +1720,11 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    fixed OpenSSL vectors (no RSA key outside 2048 to 8192 bits can be
    made or used in process): both selected SHA-256 PKCS#1 algorithms
    accept a 2048-bit key's signature and refuse a 1024-bit and an
-   8200-bit one's. Also done (review of #393): the cap of 4 intermediates
-   and the budget stop (7.2, Cost), the leaf rule called directly on the
+   8200-bit one's, and (second review of #393) accept the 8192-bit
+   `client_rsa8192` fixture key's signature, made in process with its
+   private key, so a table capped below 8192 bits fails it too. Also
+   done (review of #393): the cap on intermediates (4, then 3 after the
+   second review's measurement) and the budget stop (7.2, Cost), the leaf rule called directly on the
    verifier, the acceptor's own clock, and the refusal kept after an
    `UnknownIssuer`.
 5. **S7b-4, wiring and the S6 fold** (code and docs). `serve()` reads the
