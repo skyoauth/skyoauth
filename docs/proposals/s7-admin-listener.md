@@ -477,7 +477,9 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   mirror; serve after the mirror and the sink task's start, as the socket's
   decided order ([binding slice](local-socket-binding.md), "Order in
   `serve()`"); an early end stops the server as the HTTP listener's does
-  (`Ended`, main.rs:464-472).
+  (`Ended`, main.rs:464-472); an admin task that ends early (a panic)
+  stops the server and exits 1, like the local socket's (the lead's default,
+  2026-12-17, for the owner to confirm).
 - **Limits** (proposed): `max_buf_size` set explicitly (64 KiB) to bound a
   request head; bodies are bounded on raw bytes after the peer check
   (write.rs:42-49).
@@ -1810,6 +1812,8 @@ The instance-identity route (section 6, step 5) is independent of these.
     store) is an unknown outcome, exit 5 (lead, 2026-12-12); the client
     never replays a write automatically; its waits need cover only the
     class's D (7.3).
+    The cap's size is `max(1, pool max connections - 2)` (S7b-4b): the
+    lead's default (2026-12-17) for the owner to confirm.
 12. **ML-DSA and the chain algorithms on the listener.** **Ruled (lead,
     2026-12-12; wording corrected the same day):** leaf identity keys
     Ed25519 and ECDSA P-256 only; P-384, P-521 and RSA (2048 to 8192
