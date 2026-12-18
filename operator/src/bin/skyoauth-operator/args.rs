@@ -553,9 +553,10 @@ proof), list the instance's open operations (remote operations list
 without --tenant) with --json (decode the plan), then read the entry
 (enable, disable) or look for a create among the allowlist's entries by
 its purpose and exact_destination: the service has no idempotency key,
-but an applied create makes a repeat a conflict, a pending one does not.
-A write with --acknowledge-widening is run again only once the request is
-confirmed to have neither applied nor queued it.
+and a repeated create may be refused (conflict, when the gate applies it)
+or queue another open operation (202, when it is pending), even when the
+entry exists. A write with --acknowledge-widening is run again only once
+the request is confirmed to have neither applied nor queued it.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

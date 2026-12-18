@@ -576,6 +576,24 @@ fn a_keyset_versions_page_is_of_its_keyset_and_ends_at_next() {
     assert!(!Object::is_keyset_version(&empty, Some(&id("ten_a"))));
     let named = crate::remote::json::parse(version("kver_1").as_bytes()).unwrap();
     assert!(Object::is_keyset_version(&named, Some(&id("ten_a"))));
+    // An ID of 255 bytes, the column's bound, and none of 256: in a page,
+    // and in a get's shape (a get's `--version` is at most 128 bytes, so
+    // the shape is checked as a write's answer checks it).
+    let longest = format!("kver_{}", "a".repeat(250));
+    let longer = format!("{longest}a");
+    assert_eq!((longest.len(), longer.len()), (255, 256));
+    let two_long = format!("{},{}", version("kver_1"), version(&longest));
+    assert_eq!(read(&page(&two_long, "null")).unwrap().objects().len(), 2);
+    let two_longer = format!("{},{}", version("kver_1"), version(&longer));
+    assert_eq!(read(&page(&two_longer, "null")).unwrap_err(), SHAPE);
+    for (name, fits) in [(&longest, true), (&longer, false)] {
+        let object = crate::remote::json::parse(version(name).as_bytes()).unwrap();
+        assert_eq!(
+            Object::is_keyset_version_in(&object, &id("ten_a"), &id("kset_1")),
+            fits
+        );
+        assert_eq!(Object::is_keyset_version(&object, Some(&id("ten_a"))), fits);
+    }
     // The tenant and the keyset are the request's.
     let good = page(&two, "null");
     assert_eq!(

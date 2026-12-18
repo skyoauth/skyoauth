@@ -816,12 +816,15 @@ mod tests {
             ],
             Some("egr_2".into()),
         );
-        // A pending egress allowlist create (its destination with
-        // characters the writer escapes twice, as the plan's text in a JSON
-        // string, and a non-ASCII one) and a pending enable of the page's
-        // disabled `egr_1` at its revision 1, each plan the service's own
-        // five members.
+        // A pending egress allowlist create (a destination the service's
+        // rule takes, as every queued create's) and a pending enable of the
+        // page's disabled `egr_1` at its revision 1, each plan the
+        // service's own five members.
         let egress_plan = |entry_id: &str, purpose, destination: &str, status, credential: &str| {
+            assert!(
+                crate::admin::is_valid_destination(destination),
+                "{destination}"
+            );
             serde_json::Value::Object(
                 crate::operation::egress_plan::EgressEntryPlan {
                     requester_credential_id: credential.into(),
@@ -843,7 +846,7 @@ mod tests {
             &egress_plan(
                 "egr_3",
                 EgressPurpose::Jwks,
-                "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
+                "https://jwks.example/.well-known/jwks.json",
                 Status::Enabled,
                 "crd_3",
             ),

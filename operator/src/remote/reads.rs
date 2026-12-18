@@ -12,8 +12,9 @@
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
 //!   `revision`.
 //! - A trust source: its 21 members, `tenant_id` the `--tenant`.
-//! - A keyset version (S9b PR 2a): `id` (a non-empty string, since S9b PR
-//!   4b, as an egress entry's), `tenant_id` (the `--tenant`),
+//! - A keyset version (S9b PR 2a): `id` (a string of 1 to
+//!   [`MAX_ID_BYTES`] bytes, since S9b PR 4b, as an egress entry's),
+//!   `tenant_id` (the `--tenant`),
 //!   `keyset_id` (the `--keyset`), `fingerprint`, `effective_at` (an
 //!   integer), `expires_at` (an integer or `null`), `status` (`enabled` or
 //!   `disabled`), `provenance` (an object, never `null`) and `revision`
@@ -27,8 +28,8 @@
 //!   (`null`, or a stored time when the digest is not `null`: only a
 //!   configured sink can have been validated) and `revision` (an integer
 //!   of at least 1).
-//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to 255
-//!   bytes, the column's bound; its prefix is not read), `purpose`
+//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to
+//!   [`MAX_ID_BYTES`] bytes, the column's bound; its prefix is not read), `purpose`
 //!   (`oidc_discovery`, `jwks` or `token_review`), `exact_destination` (a
 //!   string the column can hold, as received, since S9b PR 4b
 //!   ([`is_destination`]): 1 to [`MAX_DESTINATION_BYTES`] bytes, no ASCII
@@ -65,8 +66,6 @@ enum Kind {
     Text,
     /// A string or `null`.
     TextOrNull,
-    /// A string of at least one byte.
-    NonEmpty,
     /// A string of at least one byte and at most this many.
     NonEmptyUpTo(usize),
     /// An egress destination as the column stores one ([`is_destination`]).
@@ -147,7 +146,7 @@ const TRUST_SOURCE: [(&str, Kind); 21] = [
 /// The keyset version object's members (`service/src/admin_http/objects.rs`,
 /// `KeysetVersionObject`): never its key set.
 const KEYSET_VERSION: [(&str, Kind); 9] = [
-    ("id", Kind::NonEmpty),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     ("tenant_id", Kind::Text),
     ("keyset_id", Kind::Text),
     ("fingerprint", Kind::Text),
@@ -174,7 +173,7 @@ const POLICY: [(&str, Kind); 6] = [
 /// The egress allowlist entry's members (`service/src/admin_http/objects.rs`,
 /// `EgressEntryObject`): no tenant.
 const EGRESS_ENTRY: [(&str, Kind); 5] = [
-    ("id", Kind::NonEmptyUpTo(MAX_ENTRY_ID_BYTES)),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     (
         "purpose",
         Kind::OneOf(&["oidc_discovery", "jwks", "token_review"]),
@@ -184,12 +183,16 @@ const EGRESS_ENTRY: [(&str, Kind); 5] = [
     ("revision", Kind::Positive),
 ];
 
-/// The longest egress entry `id`, in bytes: the column's bound
-/// (`service/migrations/0005_operator.sql` l.65-66,
+/// The longest stored ID, in bytes, each non-empty too (`CHECK (id <> '')`):
+/// an egress entry's (`service/migrations/0002_foundation.sql` l.311, and
 /// `egress_allowlist_entry_id_octet_length_check`,
-/// `octet_length(id) <= 255`; non-empty by
-/// `service/migrations/0002_foundation.sql` l.310, `CHECK (id <> '')`).
-const MAX_ENTRY_ID_BYTES: usize = 255;
+/// `service/migrations/0005_operator.sql` l.65-66), a keyset version's
+/// (`trust_keyset_version_id_octet_length_check`,
+/// `service/migrations/0004_trust_binding_grant.sql` l.96-98) and an admin
+/// credential's, an egress plan's `requester_credential_id`
+/// (`admin_credential_id_octet_length_check`, `0005_operator.sql`
+/// l.112-114): `octet_length(id) <= 255`.
+pub(super) const MAX_ID_BYTES: usize = 255;
 
 /// The longest `exact_destination`, in bytes: a copy of the service's
 /// `MAX_DESTINATION_BYTES` (`service/src/admin/egress.rs`), the column's
@@ -722,7 +725,6 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
 /// Whether `value` is of `kind`.
 fn is(value: &Value, kind: Kind) -> bool {
     match (kind, value) {
-        (Kind::NonEmpty, Value::String(text)) => !text.is_empty(),
         (Kind::NonEmptyUpTo(most), Value::String(text)) => !text.is_empty() && text.len() <= most,
         (Kind::Destination, Value::String(text)) => is_destination(text),
         (Kind::Text | Kind::TextOrNull, Value::String(_))
