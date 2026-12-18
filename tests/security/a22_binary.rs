@@ -50,27 +50,32 @@ use super::{
     tls_fixture::{CLIENT_CA_REF, PrivateDir},
     wire_fixture::{SeededOperation, seed_operation},
 };
-use crate::harness::local_client_round_trip::{operator_bin, run_checked};
+use crate::harness::{
+    admin_tls::Fixture,
+    local_client_round_trip::{operator_bin, run_checked},
+};
 
 /// The server name the binary checks the listener's certificate for.
 const SERVER_NAME: &str = "localhost";
 
 /// One run of the binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Run {
-    code: i32,
-    stdout: String,
-    stderr: String,
+pub(super) struct Run {
+    pub(super) code: i32,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 /// The operator's workstation for one client leaf: its files, and the
 /// listener's endpoint.
-struct Workstation {
+pub(super) struct Workstation {
     _dir: PrivateDir,
     ca: PathBuf,
     cert: PathBuf,
     key: PathBuf,
     endpoint: String,
+    /// The `--instance-id` of its runs.
+    instance: String,
     /// What no output may hold: the endpoint, the server name and the
     /// paths.
     hidden: Vec<String>,
@@ -80,12 +85,23 @@ impl Workstation {
     /// The workstation of `leaf` (a fixture leaf of the stage's TLS
     /// fixture), the listener of `stage` as its endpoint.
     fn new(stage: &Stage, leaf: &str) -> Self {
+        Self::at(&stage.tls, stage.listener.address(), INSTANCE_ID, leaf)
+    }
+
+    /// The workstation of `leaf` of `tls`'s fixture for the listener at
+    /// `address` of the instance `instance`.
+    pub(super) fn at(
+        tls: &Fixture,
+        address: impl std::fmt::Display,
+        instance: &str,
+        leaf: &str,
+    ) -> Self {
         let dir = PrivateDir::new();
-        let ca = dir.file("ca.pem", stage.tls.certificate_pem("server_ca"));
-        let cert = dir.file("client.pem", stage.tls.certificate_pem(leaf));
-        let key = dir.file("client.key", stage.tls.private_key_pem(leaf));
+        let ca = dir.file("ca.pem", tls.certificate_pem("server_ca"));
+        let cert = dir.file("client.pem", tls.certificate_pem(leaf));
+        let key = dir.file("client.key", tls.private_key_pem(leaf));
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-        let endpoint = stage.listener.address().to_string();
+        let endpoint = address.to_string();
         let hidden = [
             endpoint.clone(),
             SERVER_NAME.to_owned(),
@@ -100,14 +116,15 @@ impl Workstation {
             cert,
             key,
             endpoint,
+            instance: instance.to_owned(),
             hidden,
         }
     }
 
     /// `remote FAMILY COMMAND` of the binary with every connection flag,
     /// then `more`: the run, checked as the module's header says.
-    fn run(&self, words: &[&str], more: &[&str]) -> Run {
-        self.run_as_instance(INSTANCE_ID, words, more)
+    pub(super) fn run(&self, words: &[&str], more: &[&str]) -> Run {
+        self.run_as_instance(&self.instance, words, more)
     }
 
     /// [`Workstation::run`] with `--instance-id` `instance`.
@@ -193,11 +210,12 @@ async fn a22_pos_the_binary_reads_the_instance_operation_the_listener_serves() {
 }
 
 /// The next line of every run that exits 6 (`UNCHANGED_NEXT`).
-const UNCHANGED_NEXT: &str = "Nothing was changed by this command: it may be run again.\n";
+pub(super) const UNCHANGED_NEXT: &str =
+    "Nothing was changed by this command: it may be run again.\n";
 
 /// A refusal of the server's catalogue is exit 1 with its code, nothing on
 /// standard output.
-fn refused(command: &str, code: &str) -> Run {
+pub(super) fn refused(command: &str, code: &str) -> Run {
     Run {
         code: 1,
         stdout: String::new(),
@@ -468,11 +486,11 @@ async fn a22_neg_the_binary_of_a_tenant_trust_admin_on_another_tenant_is_forbidd
 
     let before = ledger(&stage.pool).await;
     for tenant in ["ten_zzz", "ten_b"] {
-        let run = workstation.run(&["trust-sources", "list"], &["--tenant", tenant]);
+        let run = workstation.run(&["trust-sources", "list"], &["--tenant", tenant, "--json"]);
         assert_eq!(run, refused("trust-sources list", "forbidden"), "{tenant}");
         let run = workstation.run(
             &["trust-sources", "get"],
-            &["--tenant", tenant, "--source", "tsrc_a22"],
+            &["--tenant", tenant, "--source", "tsrc_a22", "--json"],
         );
         assert_eq!(run, refused("trust-sources get", "forbidden"), "{tenant}");
     }
