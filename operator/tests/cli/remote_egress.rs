@@ -4,7 +4,7 @@
 //! Portable: their usage errors (exit 2, before any file is read): `--entry`
 //! required by the get, `--after` and `--entry` checked as path values
 //! (either form), each flag of another read refused (`--tenant` and
-//! `--limit` among them), each ID once, no write command; and the help.
+//! `--limit` among them), each ID once, no other command; and the help.
 //! Unix: against `exchange`'s in-process TLS server, the request's exact
 //! path (`after` alone as its query, never a `limit`), the shared
 //! fixture's entry and page printed (`--json` too, the destination as
@@ -149,8 +149,8 @@ fn an_egress_read_takes_its_own_flags_each_once() {
             "{name}"
         );
     }
-    // No write command yet, and no other read.
-    for command in ["create", "enable", "disable", "update", "List", "delete"] {
+    // No other command (the writes are `remote_egress_writes`'s).
+    for command in ["update", "List", "Create", "delete", "approve"] {
         assert_eq!(
             remote(&["remote", "egress-allowlist", command], &[]),
             usage("unknown remote egress-allowlist command (argument 3)"),
@@ -214,7 +214,7 @@ mod unix {
             Run,
             remote::{
                 INSTANCE, UNCHANGED_NEXT, remote,
-                unix::{Files, failed, tls_fixture},
+                unix::{Files, failed, json_ok, ok, request, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -222,19 +222,9 @@ mod unix {
         },
     };
 
-    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`),
-    /// the serializer's bytes: `egress_entry`, a `jwks` entry whose
-    /// destination holds a quote, a backslash and a non-ASCII character;
-    /// `egress_page`, a full page of two entries, its `next` the last ID.
-    fn shared(name: &str) -> String {
-        let text = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
+    // The shared bodies read here: `egress_entry`, a `jwks` entry whose
+    // destination holds a quote, a backslash and a non-ASCII character;
+    // `egress_page`, a full page of two entries, its `next` the last ID.
 
     /// An entry `id` of `purpose`, `exact_destination` as given (JSON
     /// text).
@@ -250,16 +240,6 @@ mod unix {
             r#"{{"egress_allowlist":[{}],"next":{next}}}"#,
             entries.join(",")
         )
-    }
-
-    /// The request line and headers of a read of `target`, the
-    /// connection's last.
-    fn request(host: &str, target: &str) -> Vec<u8> {
-        format!(
-            "GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: \
-             close\r\n\r\n"
-        )
-        .into_bytes()
     }
 
     /// Runs `remote egress-allowlist COMMAND` with `more` after CONN
@@ -280,20 +260,6 @@ mod unix {
         needles.extend(hidden.iter().map(|needle| (*needle).to_owned()));
         let run = remote(&arguments, &needles);
         (run, server.seen(), host)
-    }
-
-    fn ok(stdout: String) -> Run {
-        Run {
-            code: 0,
-            stdout,
-            stderr: String::new(),
-        }
-    }
-
-    /// `body` with `--json`'s `"result":"ok"`, its `é` escaped.
-    fn json_ok(body: &str) -> Run {
-        let escaped = body[..body.len() - 1].replace('\u{e9}', "\\u00e9");
-        ok(format!("{escaped},\"result\":\"ok\"}}\n"))
     }
 
     /// The shared page's text lines.

@@ -12,7 +12,10 @@
 //!   `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
 //!   `.../versions/{version}`;
 //! - the instance's egress allowlist (S9b PR 4a), with no tenant:
-//!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`.
+//!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`;
+//!   and its writes (S9b PR 4b), crate-internal, each body the client's
+//!   own: `POST /admin/v1/egress-allowlist` (a create) and `PATCH
+//!   .../egress-allowlist/{entry}` (an enable or a disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -232,19 +235,39 @@ impl Request {
         expected_revision: ExpectedRevision,
         acknowledge_widening: bool,
     ) -> Self {
-        let status = if enabled { "enabled" } else { "disabled" };
-        let acknowledgement = if acknowledge_widening {
-            ",\"acknowledge_widening\":true"
-        } else {
-            ""
-        };
-        let body = format!(
-            "{{\"status\":\"{status}\",\"expected_revision\":{}{acknowledgement}}}",
-            expected_revision.get()
-        );
+        let body = status_body(enabled, expected_revision, acknowledge_widening);
         let mut segments = versions(tenant, keyset);
         segments.push(Segment::Value(version));
-        Self::patch(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The create of an egress allowlist entry:
+    /// `POST /admin/v1/egress-allowlist` with `body`, the client's own
+    /// ([`EgressWrite::create`](super::EgressWrite::create)).
+    pub(crate) fn egress_allowlist_create(body: Vec<u8>) -> Self {
+        Self::post(
+            &[Segment::Fixed(EGRESS_ALLOWLIST)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The enable (`enabled`) or the disable of the egress allowlist entry
+    /// `entry`: `PATCH /admin/v1/egress-allowlist/{entry}` with exactly
+    /// the keyset version enable's or disable's body
+    /// ([`Self::keyset_version_patch`]), `acknowledge_widening` never given
+    /// to a disable by the caller.
+    pub(crate) fn egress_allowlist_patch(
+        entry: &PathValue,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        Self::patch(
+            &[Segment::Fixed(EGRESS_ALLOWLIST), Segment::Value(entry)],
+            status_body(enabled, expected_revision, acknowledge_widening),
+            MAX_WRITE_BODY_BYTES,
+        )
     }
 
     /// The instance security policy, a single row with no ID:
@@ -320,6 +343,28 @@ fn versions<'a>(tenant: &'a PathValue, keyset: &'a PathValue) -> Vec<Segment<'a>
         Segment::Fixed(VERSIONS),
     ]);
     segments
+}
+
+/// The body of an enable (`enabled`) or a disable: exactly
+/// `{"status":"enabled"|"disabled","expected_revision":N}`,
+/// `,"acknowledge_widening":true` before its `}` for
+/// `acknowledge_widening`.
+fn status_body(
+    enabled: bool,
+    expected_revision: ExpectedRevision,
+    acknowledge_widening: bool,
+) -> Vec<u8> {
+    let status = if enabled { "enabled" } else { "disabled" };
+    let acknowledgement = if acknowledge_widening {
+        ",\"acknowledge_widening\":true"
+    } else {
+        ""
+    };
+    format!(
+        "{{\"status\":\"{status}\",\"expected_revision\":{}{acknowledgement}}}",
+        expected_revision.get()
+    )
+    .into_bytes()
 }
 
 /// A list's query: the cursor alone, or nothing.
@@ -676,6 +721,49 @@ mod tests {
                     "PATCH /admin/v1/instance-security-policy HTTP/1.1\r\nHost: h:1\r\nAccept: \
                      application/json\r\nContent-Type: application/json\r\nContent-Length: \
                      {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+        }
+    }
+
+    // Mutants: an egress write under a tenant, or the entry dropped from
+    // the `PATCH`'s path; the create not a `POST` of its body as given;
+    // the status, the revision or the acknowledgement of the `PATCH`
+    // wrong; the cap not the write's.
+    #[test]
+    fn each_egress_write_is_its_method_path_and_body() {
+        let entry = value("egr_1");
+        let max = ExpectedRevision::parse("9223372036854775807").unwrap();
+        for (request, target, body) in [
+            (
+                Request::egress_allowlist_create(br#"{"a":"\u00e9"}"#.to_vec()),
+                "POST /admin/v1/egress-allowlist",
+                r#"{"a":"\u00e9"}"#,
+            ),
+            (
+                Request::egress_allowlist_patch(&entry, true, max, true),
+                "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"enabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::egress_allowlist_patch(&entry, true, max, false),
+                "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"enabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::egress_allowlist_patch(&entry, false, max, false),
+                "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+        ] {
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "{target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n{body}",
                     body.len()
                 )
             );

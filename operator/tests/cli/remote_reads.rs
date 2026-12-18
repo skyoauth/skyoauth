@@ -349,7 +349,7 @@ mod unix {
             Run,
             remote::{
                 UNCHANGED_NEXT, remote,
-                unix::{Files, failed, tls_fixture},
+                unix::{Files, failed, json_ok, ok, request, tls_fixture},
             },
         },
         remote::exchange::{
@@ -394,15 +394,6 @@ mod unix {
         )
     }
 
-    /// The request of a read, the connection's last.
-    fn request(host: &str, target: &str) -> Vec<u8> {
-        format!(
-            "GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: \
-             close\r\n\r\n"
-        )
-        .into_bytes()
-    }
-
     /// A server answering the instance read, then `answer`.
     fn serve(answer: Vec<u8>) -> Server {
         let fixture = tls_fixture();
@@ -434,14 +425,6 @@ mod unix {
         hidden.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
         let run = remote(&arguments, &hidden);
         (run, server.seen(), host)
-    }
-
-    fn ok(stdout: String) -> Run {
-        Run {
-            code: 0,
-            stdout,
-            stderr: String::new(),
-        }
     }
 
     /// A `--json` list's output, parsed: one line, a JSON object of
@@ -1013,12 +996,6 @@ mod unix {
     /// A version's provenance: an object of any members, an accented
     /// letter in its own UTF-8 as the service writes it.
     const PROVENANCE: &str = "{\"by\":\"ci\",\"n\":[1.5,null,{}],\"s\":\"\u{e9}\"}";
-
-    /// `body` with `--json`'s `"result":"ok"`, its accented letters escaped.
-    fn json_ok(body: &str) -> Run {
-        let escaped = body[..body.len() - 1].replace('\u{e9}', "\\u00e9");
-        ok(format!("{escaped},\"result\":\"ok\"}}\n"))
-    }
 
     /// A keyset version of `ten_a`'s `kset_1`, as the service writes it,
     /// its `expires_at` as given (JSON).

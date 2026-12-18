@@ -176,8 +176,10 @@ A `remote` command family in the existing binary, built on a library
    [as built](#s9b-pr-3-the-instance-security-policy-commands-as-built));
    PR 4a, the egress allowlist reads (`remote egress-allowlist list` and
    `get`; built,
-   [as built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)), its
-   writes a later PR 4b.
+   [as built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)); PR 4b,
+   the egress allowlist writes (`remote egress-allowlist create`,
+   `enable` and `disable`, and the approve's check of an entry; built,
+   [as built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)).
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -323,8 +325,12 @@ get takes no ID flag, and the update's `--widening-second-approver` is
 `true` or `false` exactly. The instance egress allowlist is read by
 `remote egress-allowlist list` and `get` (`--entry ID`) since S9b PR 4a
 ([S9b PR 4a, the egress allowlist reads, as
-built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)); its writes (the
-create, the enable and the disable) have no command yet.
+built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)) and written by
+`remote egress-allowlist create` (`--purpose`, `--exact-destination`,
+`--status`), `enable` and `disable` (`--entry`, `--expected-revision`)
+since S9b PR 4b ([S9b PR 4b, the egress allowlist writes, as
+built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)): each body is
+the client's own, built from the flags, as the policy update's is.
 `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -395,8 +401,9 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   /admin/v1/egress-allowlist` (the page of entries; a create) and `GET`
   and `PATCH /admin/v1/egress-allowlist/{entry}` (one entry; an enable or
   a disable), for an instance `security_admin`. The reads are `remote
-  egress-allowlist list` and `get` since S9b PR 4a; the writes have no
-  command yet (S9b PR 4b).
+  egress-allowlist list` and `get` since S9b PR 4a; the writes are
+  `remote egress-allowlist create`, `enable` and `disable` since S9b PR
+  4b.
 - **Instance identity** (OQ-API-16; tasks §13, "Instance identity
   read"): `GET /admin/v1/instance-identity`, exactly
   `{"instance_id":"<UUIDv7>"}`, for every authenticated operator (any
@@ -753,8 +760,12 @@ and the user's call (open question 5).
 - **Lists** send no `limit` (lead ruling, 2026-12-17): the server's
   default page, `after` when `--after` is given, one page per invocation
   ([Commands](#commands)), under the 1 MiB list cap below. A short page
-  is not the last: only `next` `null` ends a list, and an empty page with
-  a `next` is followed like any other. For the trust sources, the keyset
+  is not the last: only `next` `null` ends a list. For the operations and
+  the trust sources an empty page with a `next` is followed like any
+  other; for the keyset versions and the egress allowlist, whose `next` is
+  the page's last `id`, an empty page with a `next` is refused (exit 6;
+  [S9b PR 2a](#s9b-pr-2a-the-keyset-version-reads-as-built) and [S9b PR
+  4a](#s9b-pr-4a-the-egress-allowlist-reads-as-built)). For the trust sources, the keyset
   versions and the operations ([The S9b routes
   today](#the-s9b-routes-today)) the server bounds a page at 1 MiB of
   body, except a page of one element, listed alone whatever its size,
@@ -1504,12 +1515,15 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   `instance_id` is not compared (the same connection's instance read
   checked the server), nor its `single_actor_mode` beyond its type ([S9b
   PR 3, the instance security policy commands, as
-  built](#s9b-pr-3-the-instance-security-policy-commands-as-built)). The
+  built](#s9b-pr-3-the-instance-security-policy-commands-as-built)).
+  Since S9b PR 4b, for `egress_allowlist_entry_create` and
+  `egress_allowlist_entry_enable` the `object` must be the entry of the
+  plan ([S9b PR 4b, the egress allowlist writes, as
+  built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)). The
   client has no read of the other kinds' objects, so for them the
   `object` need only be a JSON object, shown as received:
   `operator_enroll`, `operator_credential_add`,
-  `operator_role_binding_create`, `operator_role_binding_enable`,
-  `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`
+  `operator_role_binding_create`, `operator_role_binding_enable`
   (and any kind the client does not know). Checking their shapes is left
   to a later task. A malformed answer is exit 5.
 - **The waits**: cancel and reject are of the write class, approve of the
@@ -1842,8 +1856,9 @@ Where the note was silent, PR 2a decided **(pick)**:
   `status` (`enabled` or `disabled`); `provenance` (an object of any
   members, never `null`: the service's member is a `JsonObject`);
   `revision` (an integer from 1: `trust_keyset_version_revision_check`,
-  migration 0007). The version's
-  key set is never a member, so nothing key-like is printed. Its
+  migration 0007). Since S9b PR 4b the `id` is a non-empty string, as an
+  egress entry's (an empty one, in a page or a get, is exit 6). The
+  version's key set is never a member, so nothing key-like is printed. Its
   `tenant_id` must be the `--tenant` and its `keyset_id` the `--keyset`;
   a get's `id` must be the `--version`. The fingerprint is not decoded:
   the client compares nothing with it, and a reconcile reads it as text.
@@ -2359,7 +2374,8 @@ Where the note was silent, PR 3 decided **(pick)**:
   compared: the approve's answer check takes no `--instance-id`, and the
   same connection's instance read compared the server's with it. The
   toggle's operation is the instance's alone (the service refuses its
-  kind under a tenant, `service/src/operation/mod.rs`, `requester_role`),
+  kind under a tenant, `service/src/operation/mod.rs`, `requester_role`;
+  since S9b PR 4b the check covers every such kind, `INSTANCE_KINDS`),
   so an approve, cancel or reject of it with `--tenant` is never sent:
   exit 1 after the review, `Mismatch::Scope` ("the operation's kind is
   the instance's alone, and the decision has --tenant"), checked before
@@ -2445,17 +2461,26 @@ Where the note was silent, PR 4a decided **(pick)**:
   flag --limit`), and the server's default page (100) is read.
 - **The entry's shape**: exactly the five members of the service's
   `EgressEntryObject` (`service/src/admin_http/objects.rs`), in its
-  order: `id` (a non-empty string; its `egr_` prefix is not read, IR-023
-  and IR-024), `purpose` (`oidc_discovery`, `jwks` or `token_review`, the
-  stored names of `EgressPurpose`), `exact_destination` (a string of at
-  most 2048 bytes, the client's copy of the service's
-  `MAX_DESTINATION_BYTES`, `service/src/admin/egress.rs`, and the
-  column's `octet_length` bound in migration 0002), `status` (`enabled` or
-  `disabled`) and `revision` (an integer from 1, as every stored
-  revision). No other check of the destination: the destination rule
-  (`is_valid_destination`) and the column's other checks are the
+  order: `id` (a string of 1 to 255 bytes since S9b PR 4b, the column's
+  bounds: `CHECK (id <> '')`, `service/migrations/0002_foundation.sql`
+  l.310, and `egress_allowlist_entry_id_octet_length_check`,
+  `service/migrations/0005_operator.sql` l.65-66; its `egr_` prefix is not
+  read, IR-023 and IR-024), `purpose` (`oidc_discovery`, `jwks` or
+  `token_review`, the stored names of `EgressPurpose`),
+  `exact_destination` (since S9b PR 4b, a string the column can hold,
+  `service/migrations/0002_foundation.sql` l.321-323: 1 to 2048 bytes,
+  the client's copy of the service's `MAX_DESTINATION_BYTES`,
+  `service/src/admin/egress.rs`, with no ASCII whitespace, the column's
+  `[:space:]` under `COLLATE "C"`, and no control character, its
+  `[:cntrl:]`, U+0000 to U+001F and U+007F to U+009F; `is_destination`
+  in `remote/reads.rs`), `status` (`enabled` or `disabled`) and
+  `revision` (an integer from 1, as every stored revision). No other
+  check of the destination: the URL rule (`is_valid_destination`) is the
   service's, and the client prints the value as received. A get's `id`
-  must be the `--entry`. Anything else is exit 6.
+  must be the `--entry`. A page's `next`, its last `id`, must also be a
+  cursor the client can send back (1 to 128 bytes of `0-9`, `a-z`, `_` and
+  `-`), so a page that ends at an `id` of 129 to 255 bytes with a `next`
+  is refused. Anything else is exit 6.
 - **The page**: `{"egress_allowlist":[...],"next":...}`, each element of
   that shape, under the 1 MiB cap, with the versions page's rule: its IDs
   strictly increasing byte-wise and each above `--after` (the store lists
@@ -2495,7 +2520,121 @@ Where the note was silent, PR 4a decided **(pick)**:
 
 Left open: the writes (S9b PR 4b) and the approve's check of an
 `egress_allowlist_entry_create` or `_enable` object, which `decide.rs`
-does not yet know.
+does not yet know. Both are built since PR 4b ([S9b PR 4b, the egress
+allowlist writes, as
+built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)).
+
+### S9b PR 4b, the egress allowlist writes, as built
+
+Built: `remote egress-allowlist create CONN --purpose P
+--exact-destination URL --status S [--acknowledge-widening]`, `remote
+egress-allowlist enable CONN --entry ID --expected-revision N
+[--acknowledge-widening]` and `remote egress-allowlist disable CONN
+--entry ID --expected-revision N`, over the allowlist's `POST` and the
+entry's `PATCH` (`service/src/admin_http/egress.rs`,
+`service/src/admin/egress.rs`), one connection each as every write's:
+the instance read, then the write with `Connection: close`, the write
+class's waits (`WRITE_IDLE_WAIT`, `MIN_WRITE_WAIT`). Where the note was
+silent, PR 4b decided **(pick)**:
+
+- **The bodies are the client's own**, built from the flags as the policy
+  update's (no `--body` file): a create sends exactly
+  `{"purpose":P,"exact_destination":D,"status":S}`, with
+  `,"acknowledge_widening":true` for the flag; an enable exactly
+  `{"status":"enabled","expected_revision":N}` (and the flag's member), a
+  disable exactly `{"status":"disabled","expected_revision":N}` (no flag:
+  a disable never widens). `--purpose` is `oidc_discovery`, `jwks` or
+  `token_review` and `--status` `enabled` or `disabled`, else exit 2;
+  `--expected-revision` from 1 (0: exit 2). The destination must be UTF-8
+  (else exit 2) and is written as a JSON string with the escapes of the
+  canonical writer (`push_string`), every other character as is; its
+  rule (`is_valid_destination`) is the service's alone, and its 400 is
+  exit 1. A body over 64 KiB (the route's bound) is exit 3 before any file
+  is read or connection made.
+- **No leak of the destination**: no message, hint or reconcile text
+  holds the destination (or any value of the command line); a conflict's
+  hint says to find the entry "by its purpose and exact_destination", the
+  reconcile names the flags. An applied entry is printed as received, as
+  a get prints it.
+- **The order of the service's refusals** (`service/src/admin/egress.rs`,
+  read for this PR): a create is checked by the request layer (400),
+  then authorization (403), then the gate (`widening_mode`): without
+  `acknowledge_widening` every create (a disabled one too) and every
+  enable is refused 422 before any entry is read; then the destination
+  rule (400), then, applied, the unique pair (409 `conflict`) or, gated,
+  the pending operation. An enable reads the entry (404, a stale revision
+  409 `stale_revision`, a stored destination the rule now refuses 409
+  `conflict`) before it writes or queues. A disable is never gated and
+  never acknowledged: 200 applied only.
+- **The answer matrix** (anything else of a 2xx is exit 5 of the route's
+  shape):
+
+  | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
+  |---|---|---|---|---|
+  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` non-empty | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` non-empty |
+  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination a string of at most 2048 bytes |
+  | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
+
+  A contradiction holds whole or cut after the status line, as for the
+  keyset version writes. Not compared: an applied enable's or disable's
+  `purpose` and `exact_destination` (the client read nothing before);
+  a pending enable's plan's other members (the stored entry's, so the
+  approver sees which destination becomes reachable); every plan's
+  `requester_credential_id`.
+- **Refusals** (exit 1): `widening_not_acknowledged` adds the widening
+  hint only to a create or an enable sent without the flag (never to a
+  disable); `conflict` to a create adds "if an earlier create may have
+  committed, find it by its purpose and exact_destination (remote
+  egress-allowlist list)"; `stale_revision` to an enable or a disable
+  adds the hint to read the entry (`remote egress-allowlist get`); 404,
+  400 and an enable's `conflict` (its stored destination refused) add
+  nothing.
+- **Reconcile (exit 5)**, as the keyset version writes' rounds 3 to 5:
+  settle first; a create or an enable without the flag whose answer was
+  lost before a 2xx did nothing; with the flag, list the instance's open
+  operations with `--json` (no `--tenant`) and decode the plan, then read
+  the entry (`remote egress-allowlist get`, an enable, a disable) or look
+  for a create in the allowlist by its purpose and exact_destination. The
+  service has no idempotency key, but the pair is unique: an applied
+  create makes a repeat a `conflict`, a pending one does not. A write
+  with the flag is run again only once the request is confirmed settled
+  and to have neither applied nor queued it. An output that cannot be
+  written after the answer is exit 3 with the line to list the open
+  operations and read the allowlist.
+- **The approve's check** (`decide.rs`): for `egress_allowlist_entry_create`
+  and `_enable`, the approve's `object` must be of the entry's shape, its
+  `id` the plan's `entry_id`, its `purpose` and `exact_destination` the
+  plan's, the plan the exact five members (else exit 5); a create's
+  `status` the plan's and `revision` 1 from `expected_revision` 0; an
+  enable's `status` `enabled` and `revision` the operation's
+  `expected_revision` plus one (from 1, none at 2^63 - 1). An approve
+  refused on the plan (409 `not_approvable`: the destination rule, or the
+  pair another entry's since the request) is exit 1. `Mismatch::Scope`
+  now covers every kind the service makes only without a tenant
+  (`requester_role` in `service/src/operation/mod.rs`): the policy
+  update, the two egress kinds and the four operator kinds
+  (`INSTANCE_KINDS`): a decision of one with `--tenant` is never sent.
+- **The keyset version's `id`** (a fix to PR 2a's shape): a non-empty
+  string, as an entry's, so a page or a get with an empty `id` is exit 6.
+  No shared body or test used an empty keyset version `id`.
+- **The entry's `id` and destination** (a fix to PR 4a's shape, review of
+  PR 4a): an entry's `id` is 1 to 255 bytes and its `exact_destination`
+  one the column can hold (1 to 2048 bytes, no ASCII whitespace, no
+  control character), [as PR 4a's section now
+  says](#s9b-pr-4a-the-egress-allowlist-reads-as-built); an egress plan's
+  `exact_destination` is held to the same rule. Anything else, in a read,
+  a write's answer or an approve's object, is exit 6 or 5 as before.
+- **The shared bodies**: `operation_egress_create` (a pending create at
+  0, its destination with a quote, a backslash and a non-ASCII
+  character) and `operation_egress_enable` (a pending enable of `egr_1`
+  at 1), each plan the service's `EgressEntryPlan::to_plan` and its real
+  digest, compared byte for byte in
+  `the_shared_bodies_are_the_serializers_output`.
+- **Where the code is**: `remote/egress_write.rs` (`EgressWrite`,
+  `EgressPlan`, `write_egress`), the routes in `remote/route.rs`
+  (`egress_allowlist_create`, `egress_allowlist_patch`), the purpose in
+  `remote/config.rs` (`EgressPurpose`), the approve's check in
+  `remote/decide.rs`; the commands share `remote status`'s binary file.
 
 ## S9c, the signer seam
 

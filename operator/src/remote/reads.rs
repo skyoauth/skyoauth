@@ -12,7 +12,8 @@
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
 //!   `revision`.
 //! - A trust source: its 21 members, `tenant_id` the `--tenant`.
-//! - A keyset version (S9b PR 2a): `id`, `tenant_id` (the `--tenant`),
+//! - A keyset version (S9b PR 2a): `id` (a non-empty string, since S9b PR
+//!   4b, as an egress entry's), `tenant_id` (the `--tenant`),
 //!   `keyset_id` (the `--keyset`), `fingerprint`, `effective_at` (an
 //!   integer), `expires_at` (an integer or `null`), `status` (`enabled` or
 //!   `disabled`), `provenance` (an object, never `null`) and `revision`
@@ -26,11 +27,13 @@
 //!   (`null`, or a stored time when the digest is not `null`: only a
 //!   configured sink can have been validated) and `revision` (an integer
 //!   of at least 1).
-//! - An egress allowlist entry (S9b PR 4a): `id` (a non-empty string; its
-//!   prefix is not read), `purpose` (`oidc_discovery`, `jwks` or
-//!   `token_review`), `exact_destination` (a string of at most
-//!   [`MAX_DESTINATION_BYTES`] bytes, as received: the destination rule is
-//!   the service's), `status` (`enabled` or `disabled`) and `revision` (an
+//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to 255
+//!   bytes, the column's bound; its prefix is not read), `purpose`
+//!   (`oidc_discovery`, `jwks` or `token_review`), `exact_destination` (a
+//!   string the column can hold, as received, since S9b PR 4b
+//!   ([`is_destination`]): 1 to [`MAX_DESTINATION_BYTES`] bytes, no ASCII
+//!   whitespace and no control character; the URL rule is the
+//!   service's), `status` (`enabled` or `disabled`) and `revision` (an
 //!   integer of at least 1). It names no tenant: an entry is the
 //!   instance's.
 //! - A page: `{"operations":[...],"next":...}`,
@@ -64,8 +67,10 @@ enum Kind {
     TextOrNull,
     /// A string of at least one byte.
     NonEmpty,
-    /// A string of at most this many bytes.
-    TextUpTo(usize),
+    /// A string of at least one byte and at most this many.
+    NonEmptyUpTo(usize),
+    /// An egress destination as the column stores one ([`is_destination`]).
+    Destination,
     /// One of these strings.
     OneOf(&'static [&'static str]),
     /// An integer that a 64-bit signed integer holds.
@@ -142,7 +147,7 @@ const TRUST_SOURCE: [(&str, Kind); 21] = [
 /// The keyset version object's members (`service/src/admin_http/objects.rs`,
 /// `KeysetVersionObject`): never its key set.
 const KEYSET_VERSION: [(&str, Kind); 9] = [
-    ("id", Kind::Text),
+    ("id", Kind::NonEmpty),
     ("tenant_id", Kind::Text),
     ("keyset_id", Kind::Text),
     ("fingerprint", Kind::Text),
@@ -169,21 +174,43 @@ const POLICY: [(&str, Kind); 6] = [
 /// The egress allowlist entry's members (`service/src/admin_http/objects.rs`,
 /// `EgressEntryObject`): no tenant.
 const EGRESS_ENTRY: [(&str, Kind); 5] = [
-    ("id", Kind::NonEmpty),
+    ("id", Kind::NonEmptyUpTo(MAX_ENTRY_ID_BYTES)),
     (
         "purpose",
         Kind::OneOf(&["oidc_discovery", "jwks", "token_review"]),
     ),
-    ("exact_destination", Kind::TextUpTo(MAX_DESTINATION_BYTES)),
+    ("exact_destination", Kind::Destination),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revision", Kind::Positive),
 ];
 
+/// The longest egress entry `id`, in bytes: the column's bound
+/// (`service/migrations/0005_operator.sql` l.65-66,
+/// `egress_allowlist_entry_id_octet_length_check`,
+/// `octet_length(id) <= 255`; non-empty by
+/// `service/migrations/0002_foundation.sql` l.310, `CHECK (id <> '')`).
+const MAX_ENTRY_ID_BYTES: usize = 255;
+
 /// The longest `exact_destination`, in bytes: a copy of the service's
 /// `MAX_DESTINATION_BYTES` (`service/src/admin/egress.rs`), the column's
-/// bound (`service/migrations/0002_foundation.sql`,
-/// `octet_length(exact_destination) <= 2048`).
-const MAX_DESTINATION_BYTES: usize = 2048;
+/// bound (`service/migrations/0002_foundation.sql` l.323,
+/// `octet_length(exact_destination) <= 2048`); an egress plan's bound too
+/// (`super::egress_write`).
+pub(super) const MAX_DESTINATION_BYTES: usize = 2048;
+
+/// Whether `text` is an `exact_destination` the column can hold
+/// (`service/migrations/0002_foundation.sql` l.321-323): not empty, at most
+/// [`MAX_DESTINATION_BYTES`] bytes, and with no ASCII whitespace
+/// (`[:space:]` under `COLLATE "C"`) and no control character
+/// (`[:cntrl:]`, U+0000 to U+001F and U+007F to U+009F, which
+/// [`char::is_control`] is). The URL rule beyond it is the service's.
+pub(super) fn is_destination(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_DESTINATION_BYTES
+        && !text
+            .chars()
+            .any(|character| character.is_ascii_whitespace() || character.is_control())
+}
 
 /// The earliest time the service takes for a keyset version, in
 /// microseconds from the Unix epoch: a copy of the service's
@@ -380,6 +407,14 @@ impl Object {
         let pinned = pinned.as_ref().map(|id| (INSTANCE_ID, id));
         matches!(value, Value::Object(members)
             if fits(members, &POLICY, pinned.as_slice()) && is_sink(members))
+    }
+
+    /// Whether `value` is an egress allowlist entry object, as a `get`
+    /// reads one (an egress write's applied `object`,
+    /// [`super::egress_write`], and an approve's, [`super::decide`]);
+    /// checked borrowed.
+    pub(crate) fn is_egress_entry(value: &Value) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &EGRESS_ENTRY, &[]))
     }
 
     /// The object's `id`, its first member.
@@ -688,7 +723,8 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
 fn is(value: &Value, kind: Kind) -> bool {
     match (kind, value) {
         (Kind::NonEmpty, Value::String(text)) => !text.is_empty(),
-        (Kind::TextUpTo(most), Value::String(text)) => text.len() <= most,
+        (Kind::NonEmptyUpTo(most), Value::String(text)) => !text.is_empty() && text.len() <= most,
+        (Kind::Destination, Value::String(text)) => is_destination(text),
         (Kind::Text | Kind::TextOrNull, Value::String(_))
         | (
             Kind::TextOrNull

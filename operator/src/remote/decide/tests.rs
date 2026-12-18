@@ -182,6 +182,74 @@ fn a_decision_of_the_instances_toggle_with_tenant_is_never_sent() {
     );
 }
 
+// Mutants: the scope check made the toggle's only, or a kind of the list
+// misspelt or left out; a tenant's kind taken for the instance's.
+#[test]
+fn a_decision_of_any_instance_kind_with_tenant_is_never_sent() {
+    // The service's instance-only kinds as it spells them
+    // (`service/src/operation/mod.rs`, `requester_role`).
+    assert_eq!(
+        INSTANCE_KINDS,
+        [
+            "instance_security_policy_update",
+            "egress_allowlist_entry_create",
+            "egress_allowlist_entry_enable",
+            "operator_enroll",
+            "operator_credential_add",
+            "operator_role_binding_create",
+            "operator_role_binding_enable",
+        ]
+    );
+    let of_kind = |tenant: Option<&str>, kind: &str| {
+        let tenant_id = tenant.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
+        let body = format!(
+            concat!(
+                r#"{{"id":"op_1","tenant_id":{},"actor_id":"adm_1","kind":"{}","#,
+                r#""request_digest":"{}","expected_revision":3,"#,
+                r#""expires_at":1790086400123456,"plan":"{{}}","outcome":"pending","revision":1}}"#
+            ),
+            tenant_id, kind, FIRST
+        );
+        Object::operation(body.as_bytes(), tenant.map(value).as_ref(), &value("op_1")).unwrap()
+    };
+    let with_tenant = |kind| Decision {
+        tenant: Some(value("ten_a")),
+        ..revoke(kind)
+    };
+    let decisions = || {
+        [
+            approve(FIRST, "3").kind,
+            DecisionKind::Cancel,
+            DecisionKind::Reject,
+        ]
+    };
+    for kind in INSTANCE_KINDS {
+        for decision in decisions() {
+            assert_eq!(
+                with_tenant(decision).check(&of_kind(Some("ten_a"), kind)),
+                Err(RemoteError::Mismatch(Mismatch::Scope)),
+                "{kind}"
+            );
+        }
+        for decision in [DecisionKind::Cancel, DecisionKind::Reject] {
+            assert_eq!(revoke(decision).check(&of_kind(None, kind)), Ok(()));
+        }
+    }
+    for kind in TRUST_SOURCE_KINDS
+        .into_iter()
+        .chain(KEYSET_VERSION_KINDS)
+        .chain(["a_kind_not_known"])
+    {
+        for decision in [DecisionKind::Cancel, DecisionKind::Reject] {
+            assert_eq!(
+                with_tenant(decision).check(&of_kind(Some("ten_a"), kind)),
+                Ok(()),
+                "{kind}"
+            );
+        }
+    }
+}
+
 // Mutants: the answer's status, member names, order or count not checked;
 // `result` other than `applied`, another `operation_id` or `id`, a
 // non-object `object`, the other outcome taken; `result` shown.
@@ -340,12 +408,14 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
     // A kind whose read the client lacks: any object, as received.
     for kind in [
         "operator_enroll",
-        "egress_allowlist_entry_create",
+        "operator_credential_add",
         "a_kind_not_known",
     ] {
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
         assert!(!KEYSET_VERSION_KINDS.contains(&kind), "{kind}");
         assert_ne!(kind, POLICY_UPDATE_KIND);
+        assert_ne!(kind, EGRESS_CREATE_KIND);
+        assert_ne!(kind, EGRESS_ENABLE_KIND);
         for object in ["{}", r#"{"a":1}"#, source.as_str()] {
             let shown = tenant_approve.answer(kind, 200, &answer(object)).unwrap();
             assert_eq!(
@@ -823,6 +893,155 @@ fn a_policy_approves_object_is_the_policy_of_its_plan() {
                 &approved(&keyset_version_at("ten_a", "enabled", "4"))
             )
             .map(|_| ()),
+        shape
+    );
+}
+
+/// An egress allowlist entry, as a `get` reads it.
+fn entry_at(id: &str, status: &str, revision: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"id":"{}","purpose":"jwks","#,
+            r#""exact_destination":"https://jwks.example/keys","status":"{}","revision":{}}}"#
+        ),
+        id, status, revision
+    )
+}
+
+/// An egress operation's plan, as the service writes it.
+fn egress_plan(entry_id: &str, status: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"entry_id":"{}","exact_destination":"https://jwks.example/keys","#,
+            r#""purpose":"jwks","requester_credential_id":"crd_1","status":"{}"}}"#
+        ),
+        entry_id, status
+    )
+}
+
+// Mutants: an egress kind's `object` taken as any object (the check
+// dropped, or the kind misspelt); its shape not checked; its `id`,
+// `purpose` or `exact_destination` not compared with the plan's, a
+// create's `status` not compared, an enable's not `enabled`; its revision
+// not 1 from 0 (a create) or not the successor of a stored revision (an
+// enable); the plan taken in another form; the answer without a plan
+// taking an entry.
+#[test]
+fn an_egress_approves_object_is_the_entry_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(EGRESS_CREATE_KIND, "egress_allowlist_entry_create");
+    assert_eq!(EGRESS_ENABLE_KIND, "egress_allowlist_entry_enable");
+    let answer = |kind, expected: &str, plan: &str, object: &str| {
+        approve(FIRST, expected)
+            .answer_planned(kind, plan, 200, &approved(object))
+            .map(|_| ())
+    };
+    // A create of either status, at 1 from 0.
+    for (status, other) in [("enabled", "disabled"), ("disabled", "enabled")] {
+        let plan = egress_plan("egr_1", status);
+        let good = entry_at("egr_1", status, "1");
+        assert_eq!(answer(EGRESS_CREATE_KIND, "0", &plan, &good), Ok(()));
+        for object in [
+            "{}".to_owned(),
+            entry_at("egr_2", status, "1"),
+            entry_at("egr_1", other, "1"),
+            entry_at("egr_1", status, "2"),
+            good.replace("jwks\"", "oidc_discovery\""),
+            good.replace("/keys", "/other"),
+            good.replace(r#","revision":1"#, ""),
+            good.replace(r#""egr_1""#, r#""""#),
+        ] {
+            assert_eq!(
+                answer(EGRESS_CREATE_KIND, "0", &plan, &object),
+                shape,
+                "{object}"
+            );
+        }
+        assert_eq!(answer(EGRESS_CREATE_KIND, "3", &plan, &good), shape);
+        assert_eq!(
+            approve(FIRST, "0")
+                .answer(EGRESS_CREATE_KIND, 200, &approved(&good))
+                .map(|_| ()),
+            shape
+        );
+    }
+    // An enable: `enabled` at the successor, whatever the plan's status
+    // (the stored entry's).
+    for stored in ["enabled", "disabled"] {
+        let plan = egress_plan("egr_1", stored);
+        let good = entry_at("egr_1", "enabled", "4");
+        assert_eq!(answer(EGRESS_ENABLE_KIND, "3", &plan, &good), Ok(()));
+        for object in [
+            entry_at("egr_1", "disabled", "4"),
+            entry_at("egr_2", "enabled", "4"),
+            entry_at("egr_1", "enabled", "3"),
+            entry_at("egr_1", "enabled", "5"),
+            good.replace("jwks\"", "token_review\""),
+            good.replace("/keys", "/other"),
+        ] {
+            assert_eq!(
+                answer(EGRESS_ENABLE_KIND, "3", &plan, &object),
+                shape,
+                "{object}"
+            );
+        }
+    }
+    let plan = egress_plan("egr_1", "disabled");
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "1",
+            &plan,
+            &entry_at("egr_1", "enabled", "2")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "0",
+            &plan,
+            &entry_at("egr_1", "enabled", "1")
+        ),
+        shape
+    );
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "9223372036854775807",
+            &plan,
+            &entry_at("egr_1", "enabled", "9223372036854775807")
+        ),
+        shape
+    );
+    // The plan in another form.
+    let good = entry_at("egr_1", "enabled", "4");
+    for plan in [
+        String::new(),
+        egress_plan("egr_1", "on"),
+        egress_plan("", "enabled"),
+        egress_plan("egr_1", "enabled").replace(r#""requester_credential_id":"crd_1","#, ""),
+        egress_plan("egr_1", "enabled").replace(r#""crd_1""#, r#""""#),
+        format!(
+            "{},\"x\":1}}",
+            egress_plan("egr_1", "enabled").trim_end_matches('}')
+        ),
+        toggle(true),
+    ] {
+        assert_eq!(
+            answer(EGRESS_ENABLE_KIND, "3", &plan, &good),
+            shape,
+            "{plan}"
+        );
+    }
+    // Another kind's object is never taken for an entry.
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "3",
+            &egress_plan("egr_1", "disabled"),
+            &policy_at(true, "4")
+        ),
         shape
     );
 }

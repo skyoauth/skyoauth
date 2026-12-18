@@ -519,6 +519,44 @@ pub(super) mod unix {
         }
     }
 
+    /// The exit 0 of `stdout`, nothing on standard error.
+    pub(in crate::cli) fn ok(stdout: String) -> Run {
+        Run {
+            code: 0,
+            stdout,
+            stderr: String::new(),
+        }
+    }
+
+    /// `body` with `--json`'s `"result":"ok"`, its `é` escaped.
+    pub(in crate::cli) fn json_ok(body: &str) -> Run {
+        let escaped = body[..body.len() - 1].replace('\u{e9}', "\\u00e9");
+        ok(format!("{escaped},\"result\":\"ok\"}}\n"))
+    }
+
+    /// The request line and headers of a read of `target`, the
+    /// connection's last.
+    pub(in crate::cli) fn request(host: &str, target: &str) -> Vec<u8> {
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: \
+             close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// The body `name` of the shared bodies
+    /// (`tests/fixtures/admin_bodies.v1.json`), the service's serializer's
+    /// bytes (compared in its `the_shared_bodies_are_the_serializers_output`).
+    pub(in crate::cli) fn shared(name: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("admin_bodies.v1.json");
+        let text = fs::read_to_string(path).unwrap();
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
     /// The exit 6 of `message`, with its next line.
     fn unchanged(message: &str) -> Run {
         Run {

@@ -96,6 +96,14 @@
 //!   the entry's five members, a page's IDs increasing past `--after` and
 //!   its `next` its last element's ID), read by [`read_route`] as the
 //!   others.
+//! - S9b PR 4b, the egress allowlist writes: [`write_egress`] (`remote
+//!   egress-allowlist create`, `enable` and `disable`, an [`EgressWrite`]),
+//!   one connection as [`write_policy`]'s, each body the client's own (a
+//!   create's from `--purpose` ([`EgressPurpose`]), `--exact-destination`
+//!   and `--status`, at most [`MAX_BODY_BYTES`]). The answer is
+//!   [`Written`]: the applied entry or the pending operation of
+//!   [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`]. A decision of an
+//!   operation of [`INSTANCE_KINDS`] with `--tenant` is never sent.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -111,6 +119,8 @@ mod credential;
 mod decide;
 #[cfg(unix)]
 mod der;
+#[cfg(unix)]
+mod egress_write;
 #[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
@@ -141,8 +151,8 @@ pub use client::{
     read_instance_identity, read_route,
 };
 pub use config::{
-    APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision,
-    Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
+    APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
+    ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
     MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
     MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
     ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
@@ -154,11 +164,15 @@ pub use credential::{
 };
 #[cfg(unix)]
 pub use decide::{
-    Decision, DecisionKind, KEYSET_VERSION_KINDS, Mismatch, Remote, TRUST_SOURCE_KINDS, decide,
-    recomputed_digest,
+    Decision, DecisionKind, INSTANCE_KINDS, KEYSET_VERSION_KINDS, Mismatch, Remote,
+    TRUST_SOURCE_KINDS, decide, recomputed_digest,
 };
 #[cfg(unix)]
 pub use der::KeyKind;
+#[cfg(unix)]
+pub use egress_write::{
+    EGRESS_CREATE_KIND, EGRESS_ENABLE_KIND, EgressBodyTooLarge, EgressWrite, write_egress,
+};
 #[cfg(unix)]
 pub use http::{
     MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,

@@ -769,4 +769,142 @@ mod unix {
             assert!(std::fs::read(&stderr_path).unwrap().is_empty(), "{case}");
         }
     }
+
+    /// The shared pending egress create's digest (`operation_egress_create`,
+    /// at 0) and enable's (`operation_egress_enable`, at 1).
+    const EGRESS_CREATE_DIGEST: &str = "Zio8pNSDTSjkHl3o5yB849lEa8kYCckK34TG5zwsSL0";
+    const EGRESS_ENABLE_DIGEST: &str = "WB6WIkE5A1xuuBH4zyQPs40l5hb97ymXtLgIBALVnU4";
+
+    /// The entry of the shared egress create's plan (`egr_3`, `jwks`, its
+    /// destination as the plan's), `status` at `revision`.
+    fn created_entry(id: &str, status: &str, revision: i64) -> String {
+        format!(
+            r#"{{"id":"{id}","purpose":"jwks","exact_destination":"https://jwks.example/kéys?a=\"b\"&c=\\d","status":"{status}","revision":{revision}}}"#
+        )
+    }
+
+    /// The entry of the shared egress enable's plan (`egr_1`), `status` at
+    /// `revision`.
+    fn enabled_entry(status: &str, revision: i64) -> String {
+        format!(
+            r#"{{"id":"egr_1","purpose":"oidc_discovery","exact_destination":"https://issuer.example/.well-known/openid-configuration","status":"{status}","revision":{revision}}}"#
+        )
+    }
+
+    fn approved_entry(id: &str, entry: &str) -> Vec<u8> {
+        response(
+            "200 OK",
+            &format!(r#"{{"result":"applied","operation_id":"{id}","object":{entry}}}"#),
+        )
+    }
+
+    // Mutants: an approve of an egress create or enable taking any object
+    // (the plan not compared: another entry, purpose, destination or
+    // status, another revision); a refusal of the plan (`not_approvable`,
+    // 409) not exit 1; a decision of an egress operation with `--tenant`
+    // sent.
+    #[test]
+    fn an_egress_approve_answers_the_entry_of_its_plan() {
+        let create = shared("operation_egress_create");
+        let enable = shared("operation_egress_enable");
+        let create_flags = [
+            "--operation",
+            "op_egress_1",
+            "--request-digest",
+            EGRESS_CREATE_DIGEST,
+            "--expected-revision",
+            "0",
+        ];
+        let enable_flags = [
+            "--operation",
+            "op_egress_2",
+            "--request-digest",
+            EGRESS_ENABLE_DIGEST,
+            "--expected-revision",
+            "1",
+        ];
+        for (flags, read, good, bad) in [
+            (
+                &create_flags,
+                &create,
+                created_entry("egr_3", "enabled", 1),
+                vec![
+                    created_entry("egr_4", "enabled", 1),
+                    created_entry("egr_3", "disabled", 1),
+                    created_entry("egr_3", "enabled", 2),
+                    created_entry("egr_3", "enabled", 1).replace("\"jwks\"", "\"token_review\""),
+                    created_entry("egr_3", "enabled", 1).replace("?a=", "?b="),
+                ],
+            ),
+            (
+                &enable_flags,
+                &enable,
+                enabled_entry("enabled", 2),
+                vec![
+                    enabled_entry("disabled", 2),
+                    enabled_entry("enabled", 3),
+                    enabled_entry("enabled", 2).replace("egr_1", "egr_2"),
+                    enabled_entry("enabled", 2).replace("issuer.example", "other.example"),
+                ],
+            ),
+        ] {
+            let id = flags[1];
+            let (printed, seen) = run("approve", flags, read, approved_entry(id, &good), false);
+            assert_eq!(printed.code, 0, "{id}: {printed:?}");
+            assert!(
+                printed.stdout.ends_with("\nresult: applied\n"),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            for entry in bad {
+                let (printed, _) = run("approve", flags, read, approved_entry(id, &entry), false);
+                assert_eq!(printed.code, 5, "{entry}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{printed:?}");
+            }
+            // The plan refused at the approve (its destination, or the
+            // pair another entry's since).
+            let (printed, _) = run(
+                "approve",
+                flags,
+                read,
+                response("409 Conflict", r#"{"error":"not_approvable"}"#),
+                false,
+            );
+            assert_eq!(printed.code, 1, "{id}: {printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("refused by the server: not_approvable\n"),
+                "{printed:?}"
+            );
+            // The same operation as a tenant's read would answer it, its
+            // digest its envelope's: never sent.
+            let placeholder = read.replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#);
+            let tenant = PathValue::parse("ten_a").unwrap();
+            let operation = PathValue::parse(id).unwrap();
+            let object =
+                Object::operation(placeholder.as_bytes(), Some(&tenant), &operation).unwrap();
+            let digest = recomputed_digest(&object).unwrap();
+            let scoped = placeholder.replace(flags[3], &digest);
+            let mut more = flags.to_vec();
+            more[3] = &digest;
+            more.extend(["--tenant", "ten_a"]);
+            for command in ["approve", "cancel", "reject"] {
+                let more: &[&str] = if command == "approve" {
+                    &more
+                } else {
+                    &["--operation", id, "--tenant", "ten_a"]
+                };
+                let (printed, seen) = run(command, more, &scoped, approved_entry(id, &good), false);
+                assert_eq!(printed.code, 1, "{command} {id}: {printed:?}");
+                assert!(
+                    printed
+                        .stderr
+                        .ends_with("the operation's kind is the instance's alone, and the decision has --tenant\n"),
+                    "{printed:?}"
+                );
+                assert!(!seen.handshake, "{command} {id}");
+            }
+        }
+    }
 }

@@ -481,6 +481,43 @@ impl ExpectedRevision {
     }
 }
 
+/// `--purpose` of `remote egress-allowlist create` (S9b PR 4b): one of the
+/// service's three stored names of an egress allowlist entry's purpose
+/// (`EgressPurpose`, `service/src/persistence/registry`), exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EgressPurpose {
+    /// `oidc_discovery`.
+    OidcDiscovery,
+    /// `jwks`.
+    Jwks,
+    /// `token_review`.
+    TokenReview,
+}
+
+impl EgressPurpose {
+    /// The three purposes, in the service's order.
+    pub const ALL: [Self; 3] = [Self::OidcDiscovery, Self::Jwks, Self::TokenReview];
+
+    /// The purpose named `text` exactly, else `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|purpose| purpose.as_str() == text)
+    }
+
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OidcDiscovery => "oidc_discovery",
+            Self::Jwks => "jwks",
+            Self::TokenReview => "token_review",
+        }
+    }
+}
+
 /// Whether `text` is a DNS name: 1 to 253 bytes of labels joined by dots,
 /// each 1 to 63 ASCII letters, digits or hyphens, not beginning or ending
 /// with a hyphen, the last not all digits and not `0x` or `0X` with only hex
