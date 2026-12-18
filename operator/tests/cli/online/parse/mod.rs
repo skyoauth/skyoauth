@@ -505,10 +505,17 @@ fn a_value_may_follow_its_flag_after_an_equals_sign() {
         );
     }
     // The help where a flag is expected, never as the `=` form's value.
-    assert!(!matches!(
-        remote_operations("get", &["--operation=-h"]),
-        Ok(Command::Help)
-    ));
+    match remote_operations("get", &["--operation=-h"]) {
+        Ok(Command::RemoteRead(read)) => {
+            let Read::Operation { tenant, operation } = read.read else {
+                panic!("not the operation get");
+            };
+            assert!(tenant.is_none());
+            assert_eq!(operation.as_str(), "-h");
+        }
+        Ok(_) => panic!("not an operation read"),
+        Err(failure) => panic!("{failure:?}"),
+    }
     assert!(matches!(
         remote_operations("get", &["--operation=op_1", "-h"]),
         Ok(Command::Help)
