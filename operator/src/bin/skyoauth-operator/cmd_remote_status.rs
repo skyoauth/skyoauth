@@ -165,8 +165,12 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::TrustSource { tenant, source } => {
                 object(&Object::trust_source(body, tenant, source)?, conn.json)
             }
-            Read::KeysetVersions { tenant, keyset, .. } => page(
-                &Page::keyset_versions(body, tenant, keyset)?,
+            Read::KeysetVersions {
+                tenant,
+                keyset,
+                after,
+            } => page(
+                &Page::keyset_versions(body, tenant, keyset, after.as_ref())?,
                 conn.json,
                 size,
             ),
@@ -367,14 +371,17 @@ macro_rules! settled {
 /// both are decoded and the body's members compared as JSON values. Each
 /// body member is the plan's member of the same name
 /// (`docs/proposals/second-approver-gated-writes.md`, "The plan"); the
-/// plan adds `$adds`.
+/// plan adds `$adds`. The list is read with `--json`: its text output
+/// escapes a character outside printable ASCII as `\u{fc}`, which is not
+/// JSON, so only `--json`'s `plan` (`\u00fc`) decodes.
 macro_rules! matched {
     ($adds:literal) => {
         concat!(
-            "To match a plan, decode plan (a JSON string) into an object, then its proof_bounds \
-             (JSON text again, where the body has an object), and compare each member of this \
-             body with the plan's member of the same name as JSON values, not as text (the plan \
-             adds ",
+            "To match a plan, list with --json (the text output escapes other characters than \
+             printable ASCII in a form that is not JSON), decode plan (a JSON string) into an \
+             object, then its proof_bounds (JSON text again, where the body has an object), and \
+             compare each member of this body with the plan's member of the same name as JSON \
+             values, not as text (the plan adds ",
             $adds,
             "). "
         )
@@ -393,6 +400,20 @@ macro_rules! other_name {
          another name by an update (the list shows no history), so also look in that list for a \
          source with this body's kind, exact_issuer and audiences under another name: it may be \
          this create (an issuer is not unique): review it before writing."
+    };
+}
+
+/// Why no search settles a create: one update can change both its name
+/// and its audiences, so an applied create matches neither search, on every
+/// round. What is left is a confirmation the command cannot give (the
+/// client has no read of the history or the audit trail).
+macro_rules! unconfirmed {
+    () => {
+        " Neither search is conclusive: an applied create that a later update changed in both \
+         its name and its audiences matches neither. While the settlement, or a change by \
+         another write, remains uncertain, get independent confirmation outside this command \
+         (from the tenant's other operators and approvers) that no such source was created; run \
+         this command again only if neither search finds one and that is confirmed."
     };
 }
 
@@ -427,24 +448,23 @@ macro_rules! found {
 
 /// What to run, after a trust source write's exit 5, before it is run
 /// again ("Reconcile first"): never run by the command itself. Without
-/// `--acknowledge-widening` the service refuses every create and leaves no
-/// update pending (it applies a disable-only one and refuses any other),
-/// so only a write with the flag can have left a pending operation, and
-/// even then an equivalent one may be an earlier command's.
+/// `--acknowledge-widening` the service refuses every create before it
+/// writes anything (`widening_not_acknowledged`) and leaves no update
+/// pending (it applies a disable-only one and refuses any other), so a
+/// create without the flag created nothing, and only a write with the flag
+/// can have left a pending operation, and even then an equivalent one may
+/// be an earlier command's.
 const fn reconcile(write: &SourceWriteFlags) -> &'static str {
     match write {
         SourceWriteFlags::Create {
             acknowledge_widening: false,
             ..
-        } => concat!(
-            settled!(),
-            "find the source by its name in remote trust-sources list --tenant, every page. \
-             Without --acknowledge-widening the service leaves no create pending, so no pending \
-             operation is from this command. ",
-            found!(),
-            other_name!(),
-            " Run it again only if none is found."
-        ),
+        } => {
+            "Without --acknowledge-widening the service refuses every trust source create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
         SourceWriteFlags::Create { .. } => concat!(
             settled!(),
             listed!(),
@@ -455,7 +475,7 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
              page. ",
             found!(),
             other_name!(),
-            " Run it again only if neither is found."
+            unconfirmed!()
         ),
         SourceWriteFlags::Update {
             acknowledge_widening: false,

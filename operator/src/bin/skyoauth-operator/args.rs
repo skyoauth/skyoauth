@@ -289,15 +289,18 @@ its own: operations: N (sources: N, versions: N), the page's length, then
 each element's members as operations[I].NAME: (sources[I].NAME:,
 versions[I].NAME:), then next:,
 the ID to give as --after for the next page, or null after the last page
-(continue only while next is non-null: a short or empty page may carry
-either). A get prints the object asked
+(continue only while next is non-null: a short page may carry either, and
+an empty page of operations or sources too; an empty page of versions
+carries null). A get prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
 --json one JSON object, the response's members and \"result\":\"ok\", every
 character but printable ASCII escaped. The response must be exactly its
 route's shape, at most 1 MiB, its next null or such an ID (a versions
-page's: its last version's), and a get's object the one asked for, of the
---tenant (and the --keyset).
+page's: its last version's, its versions' IDs strictly increasing and each
+above --after, so that paging advances), and a get's object the one asked
+for, of the --tenant (and the --keyset); a version's expires_at, when set,
+after its effective_at, both in the service's range of times.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -321,7 +324,9 @@ decision, its last request (Connection: close): approve sends the digest
 and the expected revision, cancel and reject an empty JSON object. The
 answer must be the route's exact 200 (an approve's object, for a trust
 source operation, a trust source of the tenant, for a keyset version
-create or enable, a keyset version of the tenant), printed as a read's, then
+create or enable, a keyset version of the tenant, a create's at revision
+1, an enable's enabled at one past --expected-revision; else exit 5),
+printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
 1000000000, and the time left must cover --idle-wait just before the
@@ -363,13 +368,18 @@ repeat it with --acknowledge-widening; stale_revision: read the source
 again; conflict: find the source by its name), or auth_unavailable
 answered with Retry-After: 1 (nothing was applied). Exit 6: the write was
 not sent. Exit 5: the write was sent and its outcome is unknown: reconcile
-as the message says before running the command again: wait until the
+as the message says before running the command again. A create without
+--acknowledge-widening created nothing (the service refuses it before
+writing). Otherwise wait until the
 request has settled (a minimum, not proof: repeat the reads before writing
-again); with --acknowledge-widening, list the tenant's open operations (an
+again); with --acknowledge-widening, list the tenant's open operations
+with --json (an
 equivalent pending one may be an earlier command's: check its actor_id and
 expires_at; decode its plan and the plan's proof_bounds, then compare the
-body's members as JSON values); then read or find the source (a create
-also by its values: it may have been given another name).
+body's members as JSON values; the text output's escapes are not JSON);
+then read or find the source (a create also by its values: it may have
+been given another name; as neither search is conclusive, a create is run
+again only with independent confirmation outside this command).
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -1154,7 +1164,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (TRUST_SOURCES, Some(write @ (CREATE | UPDATE | DISABLE))) = (family, command.to_str()) {
         return remote_source_write(write, flags);
     }
-    let (name, ids): (&str, &[&'static str]) = match (family, command.to_str()) {
+    let verb = command.to_str();
+    let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
         (OPERATIONS, Some(GET)) => ("remote operations get", &[TENANT, OPERATION]),
         (TRUST_SOURCES, Some(LIST)) => ("remote trust-sources list", &[TENANT, AFTER]),
@@ -1179,29 +1190,31 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         return Ok(Command::Help);
     };
     let conn = given.conn(READ_IDLE_WAIT, MIN_READ_WAIT)?;
-    let read = match (family, ids.last()) {
-        (OPERATIONS, Some(&AFTER)) => Read::Operations {
+    // On the command as given (matched above to a list or a get of the
+    // family), never on the flags or their order.
+    let read = match (family, verb == Some(LIST)) {
+        (OPERATIONS, true) => Read::Operations {
             tenant: given.path_value(TENANT)?,
             after: given.path_value(AFTER)?,
         },
-        (OPERATIONS, _) => Read::Operation {
+        (OPERATIONS, false) => Read::Operation {
             tenant: given.path_value(TENANT)?,
             operation: given.required_path_value(OPERATION)?,
         },
-        (TRUST_SOURCES, Some(&AFTER)) => Read::TrustSources {
+        (TRUST_SOURCES, true) => Read::TrustSources {
             tenant: given.required_path_value(TENANT)?,
             after: given.path_value(AFTER)?,
         },
-        (TRUST_SOURCES, _) => Read::TrustSource {
+        (TRUST_SOURCES, false) => Read::TrustSource {
             tenant: given.required_path_value(TENANT)?,
             source: given.required_path_value(SOURCE)?,
         },
-        (_, Some(&AFTER)) => Read::KeysetVersions {
+        (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
             keyset: given.required_path_value(KEYSET)?,
             after: given.path_value(AFTER)?,
         },
-        _ => Read::KeysetVersion {
+        (_, false) => Read::KeysetVersion {
             tenant: given.required_path_value(TENANT)?,
             keyset: given.required_path_value(KEYSET)?,
             version: given.required_path_value(VERSION)?,

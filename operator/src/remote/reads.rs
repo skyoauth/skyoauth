@@ -17,7 +17,8 @@
 //!   integer), `expires_at` (an integer or `null`), `status` (`enabled` or
 //!   `disabled`), `provenance` (an object, never `null`) and `revision`
 //!   (an integer of at least 1). It holds no key: the fingerprint names
-//!   them.
+//!   them. Its window is one the service takes: both times in the
+//!   registry's range, `expires_at`, when set, after `effective_at`.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}` or `{"versions":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
@@ -25,7 +26,9 @@
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
 //!   back, and the refusal is lifted in a follow-up PR, lead ruling
 //!   2026-12-18). A versions page's `next` is also its last element's ID,
-//!   as the service writes it (set only when a version follows that one).
+//!   as the service writes it (set only when a version follows that one),
+//!   and its IDs strictly increasing, each above the `--after` cursor, so
+//!   that paging advances.
 //! - A `get`'s object has the `id` asked for.
 //!
 //! A body that is not of its shape is [`ReadFailure::Shape`] of the request:
@@ -127,6 +130,16 @@ const KEYSET_VERSION: [(&str, Kind); 9] = [
     ("revision", Kind::Positive),
 ];
 
+/// The earliest time the service takes for a keyset version, in
+/// microseconds from the Unix epoch: a copy of the service's
+/// `EARLIEST_MICROSECONDS` (`service/src/persistence/registry/model.rs`,
+/// PostgreSQL's earliest `timestamptz`), which the client cannot import.
+const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
+
+/// The latest such time: a copy of the service's `LATEST_MICROSECONDS`
+/// (the same file), `i64::MAX - 1`.
+const LATEST_MICROSECONDS: i64 = i64::MAX - 1;
+
 /// The name of the operations page's array.
 const OPERATIONS: &str = "operations";
 /// The name of the trust sources page's array.
@@ -206,7 +219,7 @@ impl Object {
         let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
         let object = parse(body)
             .and_then(|value| checked(value, &KEYSET_VERSION, &pinned))
-            .filter(|object| object.is(version))
+            .filter(|object| object.is(version) && in_window(object.members()))
             .ok_or(SHAPE)?;
         Ok(object)
     }
@@ -237,6 +250,7 @@ impl Object {
     /// compared: the approve names none.
     pub(crate) fn is_keyset_version(value: &Value, tenant: Option<&PathValue>) -> bool {
         is_of(value, &KEYSET_VERSION, tenant)
+            && matches!(value, Value::Object(members) if in_window(members))
     }
 
     /// Whether `value` is an operation object of the instance (no
@@ -299,12 +313,16 @@ impl Page {
         page(body, SOURCES, &TRUST_SOURCE, &[(TENANT_ID, &text(tenant))])
     }
 
-    /// A page of the versions of the keyset `keyset` of `tenant`, from the
-    /// body of `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`:
-    /// each element of that tenant and keyset, and `next`, when set, the
-    /// last element's ID (the service sets it to that ID exactly when a
-    /// version follows, so a `next` on an empty page, or another ID, is not
-    /// the service's).
+    /// A page of the versions of the keyset `keyset` of `tenant` after the
+    /// cursor `after` (`--after`), from the body of
+    /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: each
+    /// element of that tenant and keyset, in its window (`in_window`);
+    /// their IDs strictly increasing byte-wise and each above `after` (the
+    /// service lists `id > after` by ID, byte-wise), so that a page cannot
+    /// repeat the cursor and paging always advances; and `next`, when set,
+    /// the last element's ID (the service sets it to that ID exactly when
+    /// a version follows, so a `next` on an empty page, or another ID, is
+    /// not the service's).
     ///
     /// # Errors
     ///
@@ -314,9 +332,18 @@ impl Page {
         body: &[u8],
         tenant: &PathValue,
         keyset: &PathValue,
+        after: Option<&PathValue>,
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
         let page = page(body, VERSIONS, &KEYSET_VERSION, &pinned)?;
+        let mut previous = after.map(PathValue::as_str);
+        for object in &page.objects {
+            let id = object.id();
+            if id.is_none() || id <= previous || !in_window(object.members()) {
+                return Err(SHAPE);
+            }
+            previous = id;
+        }
         let last = page.objects.last().and_then(Object::id);
         match &page.next {
             Some(next) if Some(next.as_str()) != last => Err(SHAPE),
@@ -360,6 +387,35 @@ fn tenant_of(tenant: Option<&PathValue>) -> Value {
 /// A path value as a JSON string.
 fn text(value: &PathValue) -> Value {
     Value::String(value.as_str().into())
+}
+
+/// Whether the keyset version of `members` (of [`KEYSET_VERSION`]'s shape)
+/// has a window the service takes (`window` and `time` in
+/// `service/src/admin_http/keysets.rs`): `effective_at` and `expires_at`,
+/// when set, each from [`EARLIEST_MICROSECONDS`] to
+/// [`LATEST_MICROSECONDS`], and `expires_at` after `effective_at`.
+fn in_window(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| {
+        members
+            .iter()
+            .find(|(member, _)| member == name)
+            .map(|(_, value)| value)
+    };
+    // A time of the range, as an integer.
+    let time = |value: &Value| match value {
+        Value::Number(text) => text
+            .parse::<i64>()
+            .ok()
+            .filter(|at| (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(at)),
+        _ => None,
+    };
+    match (member("effective_at"), member("expires_at")) {
+        (Some(effective), Some(Value::Null)) => time(effective).is_some(),
+        (Some(effective), Some(expires)) => {
+            matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `value` is an object of `shape` whose `tenant_id` is `tenant`'s

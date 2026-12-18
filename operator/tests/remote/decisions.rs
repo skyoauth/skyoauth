@@ -35,8 +35,8 @@ use std::{
 };
 
 use skyoauth_operator::remote::{
-    Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, Mismatch, NotSent, Object,
-    PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
+    Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, KEYSET_VERSION_KINDS, Mismatch,
+    NotSent, Object, PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
     TRUST_SOURCE_KINDS, Value, Waits, decide, recomputed_digest,
 };
 
@@ -554,6 +554,44 @@ const SHORT_IDLE: Waits = Waits {
 /// Asserts that `error` is exit 6: neither a refusal nor unknown.
 fn unchanged(error: &RemoteError) {
     assert!(!error.is_refusal() && !error.is_unknown(), "{error:?}");
+}
+
+// Mutants: the keyset version's members read in another order than the
+// service writes them; an enable's answer taken at another revision than
+// one past the expected one, or disabled; a create's at another revision
+// than 1.
+#[test]
+fn an_approves_keyset_version_is_the_services_own() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, enable] = KEYSET_VERSION_KINDS;
+    // The shared versions: enabled at 2 (an enable approved at expected
+    // revision 1), and disabled at 1 (a create's new row).
+    let expiring = shared_body("keyset_version");
+    let open = shared_body("keyset_version_open");
+    let approve_at = |revision: &str| Decision {
+        tenant: Some(value("ten_a")),
+        operation: value("op_tenant_1"),
+        kind: DecisionKind::Approve {
+            request_digest: RequestDigest::parse("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54")
+                .unwrap(),
+            expected_revision: ExpectedRevision::parse(revision).unwrap(),
+        },
+    };
+    let check = |revision: &str, kind: &str, object: &str| {
+        approve_at(revision)
+            .answer(kind, 200, applied("op_tenant_1", object).as_bytes())
+            .map(|_| ())
+    };
+    assert_eq!(check("1", enable, &expiring), Ok(()));
+    assert_eq!(check("2", enable, &expiring), shape);
+    assert_eq!(check("0", enable, &open), shape);
+    assert_eq!(check("0", create, &open), Ok(()));
+    assert_eq!(check("0", create, &expiring), shape);
+    // Another tenant's.
+    assert_eq!(
+        check("0", create, &open.replace("\"ten_a\"", "\"ten_b\"")),
+        shape
+    );
 }
 
 // Mutants: the operation's kind not carried into the answer's check (the
