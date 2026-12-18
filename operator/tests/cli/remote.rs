@@ -284,7 +284,8 @@ fn remote_status_refuses_a_wait_out_of_range_before_any_file_is_read() {
 
 // Mutants: the remote command's help or usage arms dropped; `remote`
 // alone taken; the help's wipe claim widened past the buffers the client
-// owns, or its revocation residual dropped.
+// owns, or its revocation residual dropped; the `--flag=VALUE` lines
+// dropped from after CONN.
 #[test]
 fn remote_takes_a_command_and_the_help_where_one_is_expected() {
     let help = remote(&["--help"], &[]);
@@ -293,7 +294,9 @@ fn remote_takes_a_command_and_the_help_where_one_is_expected() {
         "skyoauth-operator remote status CONN",
         "CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE\n      --instance-id \
          UUID [--server-name NAME]\n      [--total-wait SECONDS] [--idle-wait SECONDS] [--json] \
-         [--verbose]",
+         [--verbose]\n  A flag's value may also be given in the flag's argument, --flag=VALUE,\n  \
+         split at the first =. That is the one way to give a value that begins\n  with --, such \
+         as a request digest that does: --request-digest=--...\n",
         "nothing was changed. It never exits 5.",
         "The key is\nnever taken from the command line or the environment and never printed.\nThe \
          buffers this client owns, the key file's bytes and the key's DER, are\nwiped before any \

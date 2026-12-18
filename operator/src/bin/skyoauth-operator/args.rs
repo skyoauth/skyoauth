@@ -1445,8 +1445,9 @@ impl Given {
 /// # Errors
 ///
 /// [`Failure::Usage`] when the argument is not UTF-8: the value is split
-/// from the text, so a value that is not UTF-8 is given as the argument
-/// after its flag.
+/// from the argument's text. The message names no other form: only a
+/// file's path that is not UTF-8 is taken as the argument after its flag,
+/// and any other value that is not UTF-8 is refused there too.
 fn joined(
     argument: &OsString,
     allowed: &[&'static str],
@@ -1465,9 +1466,7 @@ fn joined(
         return Ok(None);
     };
     let Some(text) = argument.to_str() else {
-        return Err(usage(format!(
-            "{flag}=VALUE is not UTF-8: give such a value as the argument after {flag}"
-        )));
+        return Err(usage(format!("{flag}=VALUE is not UTF-8")));
     };
     // `at` is the byte offset of an ASCII `=`, a character boundary.
     Ok(Some((flag, OsString::from(&text[at + 1..]))))

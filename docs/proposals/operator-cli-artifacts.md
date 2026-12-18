@@ -73,12 +73,13 @@ skyoauth-operator --help
 
 Flags only, each `--flag VALUE` with the value as the next argument, or
 `--flag=VALUE` in one argument, split at its first `=` and taken only
-when the part before it is a flag of the command (otherwise the argument
-is an unknown flag). Each flag is given at most once, in either form. A
-value may not be empty; a value given as the next argument may not begin
-with `--`, so `--flag=VALUE` is the one way to give a value that does
-(a request digest can). The joined form needs an argument that is UTF-8.
-Integers
+when the part before it is a flag of the command that takes a value
+(otherwise the argument is an unknown flag; a switch, a flag that takes
+no value, has no `=` form). Each flag is given at most once, in either
+form. A value may not be empty in either form; a value given as the next
+argument may not begin with `--`, so `--flag=VALUE` is the one way to
+give a value that does (a request digest can). The `=` form needs an
+argument that is UTF-8. Integers
 (`--epoch`, `--now`) are 64-bit, in their shortest decimal form. A key
 (`--new-recovery-key`, `--key`) is a recovery public key, 64 lowercase
 hexadecimal digits, refused as the service refuses it (not canonical, of
