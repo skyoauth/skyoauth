@@ -10,7 +10,9 @@
 //!   `.../trust-sources/{source}`;
 //! - the versions of a keyset (S9b PR 2a), under a tenant too:
 //!   `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
-//!   `.../versions/{version}`.
+//!   `.../versions/{version}`;
+//! - the instance's egress allowlist (S9b PR 4a), with no tenant:
+//!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`.
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -49,6 +51,7 @@ const APPROVE: &str = "approve";
 const CANCEL: &str = "cancel";
 const REJECT: &str = "reject";
 const INSTANCE_SECURITY_POLICY: &str = "instance-security-policy";
+const EGRESS_ALLOWLIST: &str = "egress-allowlist";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -109,6 +112,27 @@ impl Request {
         let mut segments = versions(tenant, keyset);
         segments.push(Segment::Value(version));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the instance's egress allowlist entries, after the
+    /// cursor `after`, if given.
+    #[must_use]
+    pub fn egress_allowlist_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(EGRESS_ALLOWLIST)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The egress allowlist entry `entry`.
+    #[must_use]
+    pub fn egress_allowlist_entry(entry: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(EGRESS_ALLOWLIST), Segment::Value(entry)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
     }
 
     /// The approve of the pending operation `operation` (the instance's
@@ -321,9 +345,9 @@ mod tests {
     }
 
     // Mutants: the tenant's scope dropped or always added; a segment out
-    // of order or misspelled; the cursor not sent, sent under another
-    // name, or with a `limit`; the query's `?` or `&` wrong; the caps
-    // swapped.
+    // of order or misspelled (the egress allowlist's under a tenant, or its
+    // entry dropped); the cursor not sent, sent under another name, or with
+    // a `limit`; the query's `?` or `&` wrong; the caps swapped.
     #[test]
     fn each_route_is_its_path_and_cursor_alone() {
         let tenant = value("ten_a");
@@ -332,6 +356,7 @@ mod tests {
         let keyset = value("kset_1");
         let version = value("kver_1");
         let after = value("op_0-x");
+        let entry = value("egr_0-x");
         for (request, expected, cap) in [
             (
                 Request::operations_list(None, None),
@@ -391,6 +416,21 @@ mod tests {
             (
                 Request::keyset_version(&tenant, &keyset, &version),
                 "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1 HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::egress_allowlist_list(None),
+                "GET /admin/v1/egress-allowlist HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::egress_allowlist_list(Some(&after)),
+                "GET /admin/v1/egress-allowlist?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::egress_allowlist_entry(&entry),
+                "GET /admin/v1/egress-allowlist/egr_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {

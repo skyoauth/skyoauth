@@ -171,6 +171,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::instance_security_policy(),
             "/admin/v1/instance-security-policy",
         ),
+        (
+            Request::egress_allowlist_list(None),
+            "/admin/v1/egress-allowlist",
+        ),
+        (
+            Request::egress_allowlist_list(Some(&id("egr_9"))),
+            "/admin/v1/egress-allowlist?after=egr_9",
+        ),
+        (
+            Request::egress_allowlist_entry(&id("egr_1")),
+            "/admin/v1/egress-allowlist/egr_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -306,6 +318,8 @@ fn a_body_over_its_cap_is_refused() {
         Request::trust_source(&tenant, &id("src_1")),
         Request::keyset_versions_list(&tenant, &id("kset_1"), None),
         Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
+        Request::egress_allowlist_list(None),
+        Request::egress_allowlist_entry(&id("egr_1")),
     ] {
         let at_cap = read(
             &request,
@@ -620,4 +634,55 @@ fn the_policy_is_read_of_its_exact_shape() {
         assert_ne!(bad, body);
         assert!(Object::policy(bad.as_bytes(), &instance).is_err(), "{bad}");
     }
+}
+
+// Mutants: the entry's shape drifting from the service's (a member given
+// another name, reordered, missing or one more; a purpose the service writes
+// refused); the destination not read as received (its escapes, its
+// non-ASCII character); the page's array named otherwise, or its `next`
+// (the last entry's ID, as the service writes a full page) refused.
+#[test]
+fn the_services_egress_bodies_are_read() {
+    let body = shared_body("egress_entry");
+    let run = read(
+        &Request::egress_allowlist_entry(&id("egr_1")),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let entry = Object::egress_entry(received.as_bytes(), &id("egr_1")).unwrap();
+    assert_eq!(
+        entry
+            .members()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "purpose", "exact_destination", "status", "revision"]
+    );
+    assert_eq!(*member(&entry, "purpose"), text("jwks"));
+    assert_eq!(
+        *member(&entry, "exact_destination"),
+        text("https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d")
+    );
+    assert_eq!(*member(&entry, "revision"), Value::Number("3".to_owned()));
+    assert!(Object::egress_entry(body.as_bytes(), &id("egr_2")).is_err());
+
+    let body = shared_body("egress_page");
+    let run = read(
+        &Request::egress_allowlist_list(None),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let page = Page::egress_allowlist(received.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "egress_allowlist");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(page.next().map(PathValue::as_str), Some("egr_2"));
+    assert_eq!(
+        *member(&page.objects()[0], "purpose"),
+        text("oidc_discovery")
+    );
+    assert_eq!(*member(&page.objects()[0], "status"), text("disabled"));
+    assert_eq!(*member(&page.objects()[1], "purpose"), text("token_review"));
+    // Past its first entry, the page repeats the cursor's.
+    assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_1"))).is_err());
+    assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_0"))).is_ok());
 }

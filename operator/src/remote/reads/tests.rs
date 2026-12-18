@@ -633,3 +633,239 @@ fn a_keyset_versions_page_advances_past_its_cursor() {
         assert_eq!(read(&body, after), Err(SHAPE), "{body} {after:?}");
     }
 }
+
+/// An egress allowlist entry, as the service's `EgressEntryObject` writes
+/// it, its `exact_destination` as given (JSON text).
+fn entry(id: &str, destination: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","purpose":"jwks","exact_destination":"{destination}","status":"enabled","revision":1}}"#
+    )
+}
+
+/// The entry `entry`, read from `body`.
+fn read_entry(body: &str, entry: &str) -> Result<Object, RemoteError> {
+    Object::egress_entry(body.as_bytes(), &id(entry))
+}
+
+/// An egress allowlist entry is exactly its five members, in the service's
+/// order: `id` a non-empty string, `purpose` one of its three values,
+/// `exact_destination` a string of at most 2048 bytes (counted in bytes,
+/// read as received, its escapes undone), `status` `enabled` or
+/// `disabled`, `revision` an integer of at least 1; a get's `id` the
+/// `--entry`.
+// Mutants: a member's name, place or type not checked, or the count (one
+// more, one fewer); `purpose` or `status` not checked against its values;
+// `revision` taken at 0 or below; the destination's bound dropped, off by
+// one, or counted in characters; the destination refused when it holds an
+// escape or a non-ASCII character; an empty `id` taken; the `id` not
+// compared with `--entry`.
+#[test]
+fn an_egress_entry_is_exactly_its_shape() {
+    let good = entry("egr_1", "https://jwks.example/keys");
+    let object = read_entry(&good, "egr_1").unwrap();
+    let names: Vec<&str> = object.members().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        ["id", "purpose", "exact_destination", "status", "revision"]
+    );
+    // The destination as received: its escapes undone, nothing else; an
+    // escape the service's writer never writes (`\u00e9`) is refused.
+    let escaped = entry("egr_1", r#"https://h.example/\"q\"\\\u001f\u00e9"#);
+    assert!(read_entry(&escaped, "egr_1").is_err());
+    let escaped = entry("egr_1", "https://h.example/\\\"q\\\"\\\\\\u001f\u{e9}");
+    let object = read_entry(&escaped, "egr_1").unwrap();
+    assert_eq!(
+        object.members()[2].1,
+        Value::String("https://h.example/\"q\"\\\u{1f}\u{e9}".to_owned())
+    );
+    // 2048 bytes: 1024 two-byte characters, or ASCII alone.
+    let at_bound = "\u{e9}".repeat(1024);
+    let ascii_bound = "a".repeat(2048);
+    let also_good = [
+        with(&good, r#""jwks""#, r#""oidc_discovery""#),
+        with(&good, r#""jwks""#, r#""token_review""#),
+        with(&good, r#""enabled""#, r#""disabled""#),
+        with(&good, r#""revision":1"#, r#""revision":2"#),
+        with(
+            &good,
+            r#""revision":1"#,
+            r#""revision":9223372036854775807"#,
+        ),
+        entry("egr_1", ""),
+        entry("egr_1", &at_bound),
+        entry("egr_1", &ascii_bound),
+    ];
+    for body in &also_good {
+        assert!(read_entry(body, "egr_1").is_ok(), "{body}");
+    }
+    let bad = [
+        // The closed sets.
+        with(&good, r#""jwks""#, r#""JWKS""#),
+        with(&good, r#""jwks""#, r#""uploaded_jwks""#),
+        with(&good, r#""jwks""#, r#""kubernetes_token_review""#),
+        with(&good, r#""jwks""#, "null"),
+        with(&good, r#""enabled""#, r#""Enabled""#),
+        with(&good, r#""enabled""#, r#""pending""#),
+        with(&good, r#""enabled""#, "true"),
+        // The revision.
+        with(&good, r#""revision":1"#, r#""revision":0"#),
+        with(&good, r#""revision":1"#, r#""revision":-1"#),
+        with(&good, r#""revision":1"#, r#""revision":-0"#),
+        with(&good, r#""revision":1"#, r#""revision":1.0"#),
+        with(&good, r#""revision":1"#, r#""revision":1e0"#),
+        with(&good, r#""revision":1"#, r#""revision":"1""#),
+        with(&good, r#""revision":1"#, r#""revision":null"#),
+        with(
+            &good,
+            r#""revision":1"#,
+            r#""revision":9223372036854775808"#,
+        ),
+        // The destination: one byte over, or not a string.
+        entry("egr_1", &format!("{at_bound}a")),
+        entry("egr_1", &"a".repeat(2049)),
+        with(
+            &good,
+            r#""https://jwks.example/keys""#,
+            r#"["https://jwks.example/keys"]"#,
+        ),
+        with(&good, r#""https://jwks.example/keys""#, "null"),
+        with(&good, r#""https://jwks.example/keys""#, "7"),
+        // The id: empty, or not a string.
+        with(&good, r#""id":"egr_1""#, r#""id":"""#),
+        with(&good, r#""id":"egr_1""#, r#""id":1"#),
+        with(&good, r#""id":"egr_1""#, r#""id":null"#),
+        // The names, the order and the count.
+        with(&good, r#""purpose""#, r#""kind""#),
+        with(&good, r#""exact_destination""#, r#""destination""#),
+        with(
+            &good,
+            r#""status":"enabled","revision":1"#,
+            r#""revision":1,"status":"enabled""#,
+        ),
+        with(&good, r#","revision":1}"#, "}"),
+        with(&good, r#""status":"enabled","#, ""),
+        with(&good, r#""purpose":"jwks","#, ""),
+        with(&good, r#""id":"egr_1","#, ""),
+        with(&good, r#","revision":1}"#, r#","revision":1,"x":1}"#),
+        with(
+            &good,
+            r#","revision":1}"#,
+            r#","revision":1,"tenant_id":null}"#,
+        ),
+        with(&good, r#""revision":1"#, r#""revision":1,"revision":1"#),
+        format!("[{good}]"),
+        format!(r#"{{"entry":{good}}}"#),
+        format!("{good} "),
+        String::new(),
+    ];
+    for body in &bad {
+        assert_eq!(read_entry(body, "egr_1").unwrap_err(), SHAPE, "{body}");
+    }
+    // The entry asked for, and no other.
+    for asked in ["egr_2", "egr_10", "egr_"] {
+        assert_eq!(read_entry(&good, asked).unwrap_err(), SHAPE, "{asked}");
+    }
+    assert_eq!(format!("{object:?}"), "Object(..)");
+}
+
+/// The egress allowlist page after `after`, read from `body`: its length.
+fn read_entries(body: &str, after: Option<&str>) -> Result<usize, RemoteError> {
+    Page::egress_allowlist(body.as_bytes(), after.map(id).as_ref()).map(|page| page.objects().len())
+}
+
+/// An egress allowlist page: `egress_allowlist` then `next`, nothing else;
+/// each element an entry; its IDs strictly increasing byte-wise, each
+/// above `--after`; `next` `null` or the last element's ID (so never on an
+/// empty page), not starting with `--`.
+// Mutants: the array's name or the members' order not checked, or an
+// extra member taken; an element not checked; the IDs' order not checked
+// (equal or decreasing IDs taken); the cursor not compared, or compared
+// with `>=`; `next` not compared with the last ID (another element's, one
+// of no element, one on an empty page); a `next` equal to the last ID
+// refused.
+#[test]
+fn an_egress_allowlist_page_advances_and_ends_at_next() {
+    let page = |ids: &[&str], next: &str| {
+        let objects: Vec<String> = ids
+            .iter()
+            .map(|id| entry(id, "https://a.example/"))
+            .collect();
+        format!(
+            r#"{{"egress_allowlist":[{}],"next":{next}}}"#,
+            objects.join(",")
+        )
+    };
+    let body = page(&["egr_1", "egr_2"], r#""egr_2""#);
+    let read = Page::egress_allowlist(body.as_bytes(), None).unwrap();
+    assert_eq!(read.name(), "egress_allowlist");
+    assert_eq!(read.objects().len(), 2);
+    assert_eq!(read.next().map(PathValue::as_str), Some("egr_2"));
+    assert_eq!(
+        read.objects()[1].members()[0].1,
+        Value::String("egr_2".to_owned())
+    );
+    assert_eq!(format!("{read:?}"), "Page(..)");
+    for (body, after, length) in [
+        (page(&["egr_1", "egr_2"], "null"), None, 2),
+        (page(&["egr_1"], r#""egr_1""#), None, 1),
+        (page(&["egr_2", "egr_3"], r#""egr_3""#), Some("egr_1"), 2),
+        (page(&["egr_10", "egr_2"], "null"), Some("egr_1"), 2),
+        (page(&["egr_2"], "null"), Some("egr_1-"), 1),
+        (page(&[], "null"), None, 0),
+        (page(&[], "null"), Some("egr_9"), 0),
+    ] {
+        assert_eq!(read_entries(&body, after), Ok(length), "{body} {after:?}");
+    }
+    let good = entry("egr_1", "https://a.example/");
+    for (body, after) in [
+        // `next` not the page's last ID.
+        (page(&["egr_1", "egr_2"], r#""egr_1""#), None),
+        (page(&["egr_1", "egr_2"], r#""egr_3""#), None),
+        (page(&["egr_1"], r#""egr_0""#), None),
+        (page(&[], r#""egr_1""#), None),
+        (page(&[], r#""egr_9""#), Some("egr_9")),
+        (page(&["egr_1"], r#""--x""#), None),
+        (page(&["egr_1"], "1"), None),
+        // The page repeated at its cursor; an ID at or below it.
+        (page(&["egr_2", "egr_3"], r#""egr_3""#), Some("egr_3")),
+        (page(&["egr_1", "egr_2"], "null"), Some("egr_1")),
+        (page(&["egr_1", "egr_2"], "null"), Some("egr_10")),
+        (page(&["egr_2"], "null"), Some("egr_3")),
+        // The IDs not strictly increasing.
+        (page(&["egr_2", "egr_2"], "null"), None),
+        (page(&["egr_3", "egr_2"], "null"), None),
+        (page(&["egr_2", "egr_10"], "null"), Some("egr_1")),
+        // An element not an entry.
+        (
+            page(&["egr_1"], "null").replacen(r#""revision":1"#, r#""revision":0"#, 1),
+            None,
+        ),
+        (
+            page(&["egr_1"], "null").replacen(r#""jwks""#, r#""jwk""#, 1),
+            None,
+        ),
+        (
+            format!(r#"{{"egress_allowlist":[{good},7],"next":null}}"#),
+            None,
+        ),
+        // The page's own shape.
+        (
+            format!(r#"{{"egress_allowlist":[{good}],"next":null,"limit":100}}"#),
+            None,
+        ),
+        (
+            format!(r#"{{"next":null,"egress_allowlist":[{good}]}}"#),
+            None,
+        ),
+        (format!(r#"{{"egress_allowlist":[{good}]}}"#), None),
+        (format!(r#"{{"entries":[{good}],"next":null}}"#), None),
+        (format!(r#"{{"versions":[{good}],"next":null}}"#), None),
+        (
+            format!(r#"{{"egress_allowlist":{good},"next":null}}"#),
+            None,
+        ),
+        (format!("[{good}]"), None),
+    ] {
+        assert_eq!(read_entries(&body, after), Err(SHAPE), "{body} {after:?}");
+    }
+}

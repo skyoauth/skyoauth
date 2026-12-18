@@ -173,7 +173,11 @@ A `remote` command family in the existing binary, built on a library
    [as built](#s9b-pr-2b-the-keyset-version-writes-as-built)); PR 3, the
    instance security policy (`remote instance-security-policy get` and
    `update`, and the approve's check of the policy; built,
-   [as built](#s9b-pr-3-the-instance-security-policy-commands-as-built)).
+   [as built](#s9b-pr-3-the-instance-security-policy-commands-as-built));
+   PR 4a, the egress allowlist reads (`remote egress-allowlist list` and
+   `get`; built,
+   [as built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)), its
+   writes a later PR 4b.
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -236,6 +240,8 @@ skyoauth-operator remote instance-security-policy get CONN
 skyoauth-operator remote instance-security-policy update CONN
     --widening-second-approver true|false --expected-revision N
     [--acknowledge-widening]
+skyoauth-operator remote egress-allowlist list CONN [--after ID]
+skyoauth-operator remote egress-allowlist get CONN --entry ID
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -314,7 +320,12 @@ instance-security-policy update` (its `PATCH`) since S9b PR 3 ([S9b PR
 3, the instance security policy commands, as
 built](#s9b-pr-3-the-instance-security-policy-commands-as-built)): the
 get takes no ID flag, and the update's `--widening-second-approver` is
-`true` or `false` exactly. `remote operations reject` calls the reject route,
+`true` or `false` exactly. The instance egress allowlist is read by
+`remote egress-allowlist list` and `get` (`--entry ID`) since S9b PR 4a
+([S9b PR 4a, the egress allowlist reads, as
+built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)); its writes (the
+create, the enable and the disable) have no command yet.
+`remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
 
@@ -379,6 +390,13 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   `GET .../credentials/{credential}` and
   `GET /admin/v1/operator-roles/{binding}`, each the object the row's
   writes answer.
+- **The egress allowlist** (the instance's, `EGRESS_READ_ROUTES` and the
+  writes of `service/src/admin_http/egress.rs`): `GET` and `POST
+  /admin/v1/egress-allowlist` (the page of entries; a create) and `GET`
+  and `PATCH /admin/v1/egress-allowlist/{entry}` (one entry; an enable or
+  a disable), for an instance `security_admin`. The reads are `remote
+  egress-allowlist list` and `get` since S9b PR 4a; the writes have no
+  command yet (S9b PR 4b).
 - **Instance identity** (OQ-API-16; tasks §13, "Instance identity
   read"): `GET /admin/v1/instance-identity`, exactly
   `{"instance_id":"<UUIDv7>"}`, for every authenticated operator (any
@@ -2406,6 +2424,78 @@ Where the note was silent, PR 3 decided **(pick)**:
   `the_shared_bodies_are_the_serializers_output`), the pending toggle on
   its `operation_instance`; an answer of another value, revision or
   instance is built in the test.
+
+### S9b PR 4a, the egress allowlist reads, as built
+
+Built: `remote egress-allowlist list CONN [--after ID]` and `remote
+egress-allowlist get CONN --entry ID`, PR 2a's reads over the instance
+egress allowlist's two `GET` routes (`/admin/v1/egress-allowlist` and
+`.../egress-allowlist/{entry}`, `service/src/admin_http/egress.rs`, for an
+instance `security_admin`). The writes (`POST`, and the `PATCH` of an
+enable or a disable) are a later PR (4b) and have no command: `create`,
+`enable`, `disable` and every other command of the family are exit 2.
+Where the note was silent, PR 4a decided **(pick)**:
+
+- **The family and its flags**: `egress-allowlist`, no `--tenant` (an
+  entry is the instance's); the get's `--entry`, required, a path value
+  as every ID flag ([HTTP](#http)), so its path segment needs no
+  encoding; the list's
+  `--after`, as every list's. A list sends no `limit`, as every list
+  (lead ruling, 2026-12-18), so there is no `--limit` (exit 2, `has no
+  flag --limit`), and the server's default page (100) is read.
+- **The entry's shape**: exactly the five members of the service's
+  `EgressEntryObject` (`service/src/admin_http/objects.rs`), in its
+  order: `id` (a non-empty string; its `egr_` prefix is not read, IR-023
+  and IR-024), `purpose` (`oidc_discovery`, `jwks` or `token_review`, the
+  stored names of `EgressPurpose`), `exact_destination` (a string of at
+  most 2048 bytes, the client's copy of the service's
+  `MAX_DESTINATION_BYTES`, `service/src/admin/egress.rs`, and the
+  column's `octet_length` bound in migration 0002), `status` (`enabled` or
+  `disabled`) and `revision` (an integer from 1, as every stored
+  revision). No other check of the destination: the destination rule
+  (`is_valid_destination`) and the column's other checks are the
+  service's, and the client prints the value as received. A get's `id`
+  must be the `--entry`. Anything else is exit 6.
+- **The page**: `{"egress_allowlist":[...],"next":...}`, each element of
+  that shape, under the 1 MiB cap, with the versions page's rule: its IDs
+  strictly increasing byte-wise and each above `--after` (the store lists
+  `id > after` by ID), its `next`, when not `null`, its last element's
+  `id`, so a `next` on an empty page is refused (one rule, `advances` in
+  `remote/reads.rs`, now shared by the two pages). The service sets `next`
+  when the page is full (`operations::next`), not only when an entry
+  follows, so a full last page carries a `next` and the page after it is
+  empty with `null`; the rule takes both. A `next` that starts with `--`
+  stays refused as for every list.
+- **Output**: as every read's: `egress_allowlist: N`,
+  `egress_allowlist[I].NAME: value`, `next:` and `result: ok`, or a get's
+  `NAME: value` lines; with `--json` one JSON object. The destination is
+  a string as any other: quoted, a quote, a backslash, a control character
+  or a character outside printable ASCII escaped (`\u{e9}` in text,
+  `\u00e9` in JSON). No error prints a byte of the answer or of the
+  command line.
+- **Exits**: as every read's: 0, 1 for the server's catalogue (403 for a
+  caller without the instance `security_admin` role, 404 for an entry that
+  does not exist) and another instance, 3 for an output that cannot be
+  written (no line says anything committed: a read commits nothing), 6
+  for a body not of the route's shape; never 5.
+- **The shared bodies**: `egress_entry` (a `jwks` entry whose destination
+  holds a quote, a backslash and a non-ASCII character, at revision 3) and
+  `egress_page` (two entries, `oidc_discovery` disabled and `token_review`
+  enabled, `next` the second's ID) in `operator/tests/fixtures/
+  admin_bodies.v1.json`, compared byte for byte with the service's
+  serializer in `the_shared_bodies_are_the_serializers_output`
+  (`service/src/admin_http/operations.rs`; the page built by a test-only
+  helper of `egress.rs`, as the private `EntriesPage` has no other
+  constructor) and read by the operator's tests as a get and a page.
+- **Where the code is**: the shape and the page rule in `remote/reads.rs`
+  (`Object::egress_entry`, `Page::egress_allowlist`, `advances`), the
+  routes in `remote/route.rs` (`egress_allowlist_list`,
+  `egress_allowlist_entry`); the commands share `remote status`'s binary
+  file.
+
+Left open: the writes (S9b PR 4b) and the approve's check of an
+`egress_allowlist_entry_create` or `_enable` object, which `decide.rs`
+does not yet know.
 
 ## S9c, the signer seam
 

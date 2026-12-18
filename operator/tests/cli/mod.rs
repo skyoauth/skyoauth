@@ -26,6 +26,7 @@
 mod online;
 mod remote;
 mod remote_decisions;
+mod remote_egress;
 mod remote_keyset_writes;
 mod remote_policy;
 mod remote_reads;

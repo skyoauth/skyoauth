@@ -206,3 +206,20 @@ pub(super) async fn read(
     end_read(transaction).await?;
     Ok(Json(EgressEntryObject::from(row)))
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{EgressEntryObject, EntriesPage};
+
+    /// The page of `egress_allowlist` and `next`, as [`super::list`] builds
+    /// one (the shared bodies' test in `operations.rs`).
+    pub(in crate::admin_http) fn page(
+        egress_allowlist: Vec<EgressEntryObject>,
+        next: Option<String>,
+    ) -> EntriesPage {
+        EntriesPage {
+            egress_allowlist,
+            next,
+        }
+    }
+}

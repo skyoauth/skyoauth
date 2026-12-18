@@ -26,16 +26,24 @@
 //!   (`null`, or a stored time when the digest is not `null`: only a
 //!   configured sink can have been validated) and `revision` (an integer
 //!   of at least 1).
+//! - An egress allowlist entry (S9b PR 4a): `id` (a non-empty string; its
+//!   prefix is not read), `purpose` (`oidc_discovery`, `jwks` or
+//!   `token_review`), `exact_destination` (a string of at most
+//!   [`MAX_DESTINATION_BYTES`] bytes, as received: the destination rule is
+//!   the service's), `status` (`enabled` or `disabled`) and `revision` (an
+//!   integer of at least 1). It names no tenant: an entry is the
+//!   instance's.
 //! - A page: `{"operations":[...],"next":...}`,
-//!   `{"sources":[...],"next":...}` or `{"versions":[...],"next":...}`,
+//!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}` or
+//!   `{"egress_allowlist":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
 //!   back, and the refusal is lifted in a follow-up PR, lead ruling
-//!   2026-12-18). A versions page's `next` is also its last element's ID,
-//!   as the service writes it (set only when a version follows that one),
-//!   and its IDs strictly increasing, each above the `--after` cursor, so
-//!   that paging advances.
+//!   2026-12-18). A versions or an egress allowlist page's `next` is also
+//!   its last element's ID, as the service writes it, and its IDs strictly
+//!   increasing, each above the `--after` cursor, so that paging advances
+//!   ([`advances`]).
 //! - A `get`'s object has the `id` asked for.
 //!
 //! A body that is not of its shape is [`ReadFailure::Shape`] of the request:
@@ -54,6 +62,10 @@ enum Kind {
     Text,
     /// A string or `null`.
     TextOrNull,
+    /// A string of at least one byte.
+    NonEmpty,
+    /// A string of at most this many bytes.
+    TextUpTo(usize),
     /// One of these strings.
     OneOf(&'static [&'static str]),
     /// An integer that a 64-bit signed integer holds.
@@ -154,6 +166,25 @@ const POLICY: [(&str, Kind); 6] = [
     ("revision", Kind::Positive),
 ];
 
+/// The egress allowlist entry's members (`service/src/admin_http/objects.rs`,
+/// `EgressEntryObject`): no tenant.
+const EGRESS_ENTRY: [(&str, Kind); 5] = [
+    ("id", Kind::NonEmpty),
+    (
+        "purpose",
+        Kind::OneOf(&["oidc_discovery", "jwks", "token_review"]),
+    ),
+    ("exact_destination", Kind::TextUpTo(MAX_DESTINATION_BYTES)),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
+/// The longest `exact_destination`, in bytes: a copy of the service's
+/// `MAX_DESTINATION_BYTES` (`service/src/admin/egress.rs`), the column's
+/// bound (`service/migrations/0002_foundation.sql`,
+/// `octet_length(exact_destination) <= 2048`).
+const MAX_DESTINATION_BYTES: usize = 2048;
+
 /// The earliest time the service takes for a keyset version, in
 /// microseconds from the Unix epoch: a copy of the service's
 /// `EARLIEST_MICROSECONDS` (`service/src/persistence/registry/model.rs`,
@@ -175,6 +206,8 @@ const OPERATIONS: &str = "operations";
 const SOURCES: &str = "sources";
 /// The name of the keyset versions page's array.
 const VERSIONS: &str = "versions";
+/// The name of the egress allowlist page's array.
+const EGRESS_ALLOWLIST: &str = "egress_allowlist";
 /// The name of a page's cursor.
 const NEXT: &str = "next";
 /// The member that names an object's tenant.
@@ -268,6 +301,21 @@ impl Object {
         let object = parse(body)
             .and_then(|value| checked(value, &POLICY, &[(INSTANCE_ID, &instance_of(instance))]))
             .filter(|object| is_sink(object.members()))
+            .ok_or(SHAPE)?;
+        Ok(object)
+    }
+
+    /// The egress allowlist entry `entry`, from the body of
+    /// `GET /admin/v1/egress-allowlist/{entry}`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that entry's object.
+    pub fn egress_entry(body: &[u8], entry: &PathValue) -> Result<Self, RemoteError> {
+        let object = parse(body)
+            .and_then(|value| checked(value, &EGRESS_ENTRY, &[]))
+            .filter(|object| object.is(entry))
             .ok_or(SHAPE)?;
         Ok(object)
     }
@@ -410,23 +458,40 @@ impl Page {
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
         let page = page(body, VERSIONS, &KEYSET_VERSION, &pinned)?;
-        let mut previous = after.map(PathValue::as_str);
-        for object in &page.objects {
-            let id = object.id();
-            if id.is_none() || id <= previous || !in_window(object.members()) {
-                return Err(SHAPE);
-            }
-            previous = id;
-        }
-        let last = page.objects.last().and_then(Object::id);
-        match &page.next {
-            Some(next) if Some(next.as_str()) != last => Err(SHAPE),
-            _ => Ok(page),
+        let windows = page
+            .objects
+            .iter()
+            .all(|object| in_window(object.members()));
+        if windows && advances(&page, after) {
+            Ok(page)
+        } else {
+            Err(SHAPE)
         }
     }
 
-    /// The name of the page's array: `operations`, `sources` or
-    /// `versions`.
+    /// A page of the instance's egress allowlist entries after the cursor
+    /// `after` (`--after`), from the body of `GET /admin/v1/egress-allowlist`:
+    /// each element of the entry's shape, their IDs strictly increasing
+    /// byte-wise and each above `after` (the service lists `id > after` by
+    /// ID, byte-wise), and `next`, when set, the last element's ID (the
+    /// service sets it to that ID when the page is full, so a `next` on an
+    /// empty page, or another ID, is not the service's).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn egress_allowlist(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
+        let page = page(body, EGRESS_ALLOWLIST, &EGRESS_ENTRY, &[])?;
+        if advances(&page, after) {
+            Ok(page)
+        } else {
+            Err(SHAPE)
+        }
+    }
+
+    /// The name of the page's array: `operations`, `sources`, `versions`
+    /// or `egress_allowlist`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -501,6 +566,25 @@ fn time(value: &Value) -> Option<i64> {
             .filter(|at| (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(at)),
         _ => None,
     }
+}
+
+/// Whether `page` advances past the cursor `after`: its elements' IDs
+/// strictly increasing byte-wise, the first above `after` when given, and
+/// its `next`, when set, its last element's ID. A versions page's rule and
+/// an egress allowlist page's.
+fn advances(page: &Page, after: Option<&PathValue>) -> bool {
+    let mut previous = after.map(PathValue::as_str);
+    for object in &page.objects {
+        let id = object.id();
+        if id.is_none() || id <= previous {
+            return false;
+        }
+        previous = id;
+    }
+    let last = page.objects.last().and_then(Object::id);
+    page.next
+        .as_ref()
+        .is_none_or(|next| Some(next.as_str()) == last)
 }
 
 /// Whether the policy of `members` (of [`POLICY`]'s shape) has an audit
@@ -603,6 +687,8 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
 /// Whether `value` is of `kind`.
 fn is(value: &Value, kind: Kind) -> bool {
     match (kind, value) {
+        (Kind::NonEmpty, Value::String(text)) => !text.is_empty(),
+        (Kind::TextUpTo(most), Value::String(text)) => text.len() <= most,
         (Kind::Text | Kind::TextOrNull, Value::String(_))
         | (
             Kind::TextOrNull
