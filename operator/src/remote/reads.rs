@@ -15,8 +15,9 @@
 //! - A page: `{"operations":[...],"next":...}` or
 //!   `{"sources":[...],"next":...}`, each element as above, `next` `null`
 //!   or an ID the client can send back as `--after` (a [`PathValue`] that
-//!   does not start with `--`, which the command line would read as a
-//!   flag).
+//!   does not start with `--`: such a `next` is refused for now, though
+//!   `--after=<cursor>` could send it back, and the refusal is lifted in a
+//!   follow-up PR, lead ruling 2026-12-18).
 //! - A `get`'s object has the `id` asked for.
 //!
 //! A body that is not of its shape is [`ReadFailure::Shape`] of the request:
@@ -275,9 +276,13 @@ fn page(
     }
     let next = match next {
         Value::Null => None,
-        // The command line reads a value that starts with `--` as a flag
-        // (`--after --x` is a usage error), so such a `next` could not be
-        // sent back as `--after`.
+        // A `next` that starts with `--` is refused for now (exit 6), though
+        // `--after=--x` could send it back (only `--after --x` is a usage
+        // error). Lead ruling 2026-12-18: the refusal stays in this PR and
+        // is lifted in a follow-up, which accepts such a `next` and prints
+        // the next line in the `--after=<cursor>` form; a base64url cursor
+        // starts with `--` once in 4096 pages, so the refusal makes paging
+        // fail at random.
         Value::String(next) if !next.starts_with("--") => {
             Some(PathValue::parse(&next).map_err(|_| SHAPE)?)
         }

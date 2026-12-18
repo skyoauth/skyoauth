@@ -222,9 +222,20 @@ The first two families are fixed as above (lead ruling, 2026-12-17); a
 later family follows the same pattern **(pick)**: `list`, `get`, `create`,
 `update` and `disable` as its routes have them, each path value a flag of
 its own. D1's rules hold: flags
-only, each `--flag VALUE` once, no configuration file, no environment, no
+only, each `--flag VALUE` (or `--flag=VALUE`, the one way to give a value
+that begins with `--`, such as a request digest that does) once, no configuration file, no environment, no
 default endpoint, help only where a command or a flag is expected. Every
 command, `remote status` included, requires `--instance-id`.
+
+A flag's value given in its own argument, `--flag=VALUE` (lead ruling,
+2026-12-18): for every flag that takes a value, split at the first `=`,
+the value kept whole (an `=` in it, a leading `--`), the argument counted
+as one; refused as a value given apart is (empty, twice); a name before
+the `=` that is no flag of the command is refused as before; and a value
+given as the next argument still may not begin with `--`. A switch, a
+flag that takes no value (`--json`, `--verbose`, and
+`--acknowledge-widening` once the writes that take it are built), has no
+`=` form: `--json=1` is not a flag of the command (exit 2).
 
 - **IDs are flags** (lead ruling, 2026-12-17): D1 takes no positional
   argument, so the operation and the source are `--operation ID` and
@@ -1227,8 +1238,11 @@ PR 1a decided **(pick)**:
 - **`next`**: `null`, or a string that is a path value, which the next
   invocation can send back as `--after`; anything else is exit 6. A path
   value that starts with `--` is refused too (exit 6): the command line
-  reads such a value as a flag (`--after --x` is exit 2), so it could
-  not be sent back, and the parse is not weakened to take it. It is
+  reads such a value given as the next argument as a flag (`--after --x`
+  is exit 2). Since `--flag=VALUE` came in, `--after=--x` could send
+  one back; the refusal stays for now and is lifted in a follow-up PR
+  (lead ruling, 2026-12-18; [Open questions](#open-questions), item 10).
+  It is
   not compared with the page's last ID: an empty page with a `next` is
   taken.
 - **Output**: text as D2's `status` pages, `operations: N` (or
@@ -1707,6 +1721,11 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 9. **Whether S9a may land before S7** against a test acceptor only. It
    proves nothing about the real listener, and the conformance row for
    M1a-1 (demo walkthroughs) needs S7 and S9b.
+10. **The `--`-leading `next` cursor.** **Ruled** (lead, 2026-12-18): the
+    refusal (exit 6) is kept in S9b PR 1a and 1b, and is to be lifted in a
+    follow-up PR: accept such a `next` and print the next line in the
+    `--after=<cursor>` form. A base64url cursor starts with `--` once in
+    4096 pages, so the refusal makes paging fail at random.
 
 ## Not verified
 
