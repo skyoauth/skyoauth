@@ -488,9 +488,11 @@ macro_rules! found {
 /// `--acknowledge-widening` the service refuses every create before it
 /// writes anything (`widening_not_acknowledged`) and leaves no update
 /// pending (it applies a disable-only one and refuses any other), so a
-/// create without the flag created nothing, and only a write with the flag
-/// can have left a pending operation, and even then an equivalent one may
-/// be an earlier command's.
+/// create without the flag created nothing when no 2xx status was received
+/// for it (one that was is [`SOURCE_CONTRADICTED`]'s, and a 202 to an
+/// update without the flag or to a disable [`SOURCE_PENDING`]'s), and only
+/// a write with the flag can have left a pending operation, and even then
+/// an equivalent one may be an earlier command's.
 const fn reconcile(write: &SourceWriteFlags) -> &'static str {
     match write {
         SourceWriteFlags::Create {
@@ -556,10 +558,22 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
 /// The failure of a trust source write: exit 1 for a refusal, with the
 /// hint of a `widening_not_acknowledged`, a `stale_revision` or (a create)
 /// a `conflict`; exit 5 when it was sent and its outcome is unknown, with
-/// the reads that reconcile it; else 6.
+/// the reads that reconcile it (a status the service never answers to a
+/// write sent without `--acknowledge-widening`, which contradicts it, with
+/// [`SOURCE_CONTRADICTED`] for any 2xx to a create and [`SOURCE_PENDING`]
+/// for the 202 to an update or a disable); else 6.
 fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(SOURCE_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(SOURCE_PENDING);
+        }
+        _ => {}
+    }
     if error.is_unknown() {
         return Failure::Unknown(message).with_line(reconcile(write));
     }
@@ -705,20 +719,28 @@ macro_rules! version_read {
     };
 }
 
-/// The hint of a keyset version write the service refuses before it
-/// writes anything, whose response nonetheless had a 2xx (success) status
-/// (whole, or failed after its status line): `$why` says why the service
-/// refuses it. The answer contradicts the service, so the outcome is
-/// unknown; unlike [`keyset_reconcile`]'s, this hint does not say the
-/// write did nothing, and it advises no retry before the reads.
+/// The hint of a write whose response had a status the service never
+/// answers to it (whole, or failed after its status line): `$why` says
+/// why, `$read` what to read of the written object (by default, the
+/// keyset's versions). The answer contradicts the service, so the outcome
+/// is unknown; unlike [`keyset_reconcile`]'s and [`reconcile`]'s, this
+/// hint does not say the write did nothing, nor that it queued nothing,
+/// and it advises no retry before the reads.
 macro_rules! contradicted {
     ($why:literal) => {
+        contradicted!(
+            $why,
+            "the keyset's versions with remote keyset-versions list (the same --tenant and \
+             --keyset, every page)"
+        )
+    };
+    ($why:literal, $read:literal) => {
         concat!(
             "Reconcile first: the service answered ",
             $why,
-            ", so its outcome is unknown. Do not run this command again now: read the keyset's \
-             versions with remote keyset-versions list (the same --tenant and --keyset, every \
-             page) and the tenant's open operations with remote operations list --tenant --json \
+            ", so its outcome is unknown. Do not run this command again now: read ",
+            $read,
+            " and the tenant's open operations with remote operations list --tenant --json \
              (every page), and get independent confirmation outside this command (from the \
              tenant's other operators and approvers) of what was applied or queued before any \
              retry."
@@ -731,6 +753,33 @@ macro_rules! contradicted {
 const CONTRADICTED: &str = contradicted!(
     "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
      never does (it refuses every unacknowledged keyset version create and enable)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a keyset version
+/// disable, which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every keyset \
+     version disable at once)"
+);
+
+/// [`contradicted!`] for a trust source create sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const SOURCE_CONTRADICTED: &str = contradicted!(
+    "this create, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged trust source create)",
+    "the tenant's sources with remote trust-sources list --tenant (every page, for this \
+     body's name)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a trust source update
+/// sent without `--acknowledge-widening`, or to a disable
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const SOURCE_PENDING: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a pending (202) status, which it \
+     never does (it applies a disable and a disable-only update at once and refuses any other \
+     unacknowledged update)",
+    "the source with remote trust-sources get (the same --tenant and --source)"
 );
 
 /// [`contradicted!`] for a create whose body lacks a member the service
@@ -828,6 +877,9 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
         }
         RemoteError::WriteFailed(ReadFailure::Unaccepted) => {
             return Failure::Unknown(message).with_line(UNACCEPTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(DISABLE_PENDING);
         }
         _ => {}
     }

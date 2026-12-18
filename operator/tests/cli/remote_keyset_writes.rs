@@ -283,9 +283,10 @@ fn the_help_shows_the_keyset_version_writes() {
          enable sent without --acknowledge-widening, or to a\ncreate whose body lacks its \
          status, effective_at or expires_at (or holds\none in a form the service refuses, or \
          a window it refuses: a time out of\nits range, an expires_at not after effective_at; \
-         it is sent, and the\nservice's 400 is exit 1), contradicts the service: exit 5, and \
-         the\ncommand is not run again before the keyset's versions and the tenant's\nopen \
-         operations are read and what was written is confirmed outside it.",
+         it is sent, and the\nservice's 400 is exit 1), or a 202 to a disable (applied at once, \
+         never\nqueued), contradicts the service: exit 5, and the\ncommand is not run again \
+         before the keyset's versions and the tenant's\nopen operations are read and what was \
+         written is confirmed outside it.",
         "A create or an enable without\n--acknowledge-widening whose answer was lost before \
          any 2xx status did\nnothing (the service refuses it before writing).",
         "the tenant's open operations with --json",
@@ -851,6 +852,51 @@ mod unix {
         }
     }
 
+    // Mutants: a 202 (pending) status to a disable (which the service
+    // applies at once and never queues), whole or failed after its status,
+    // printed as pending or given another hint (the disable's reconcile,
+    // which says nothing is pending from it and allows a retry); a status
+    // cut before its digits tell it is 202 given this hint.
+    #[test]
+    fn a_202_to_a_disable_is_exit_5() {
+        let pending_hint = format!(
+            "skyoauth-operator: remote keyset-versions disable: the write was sent, but it was \
+             answered with a pending (202) status without --acknowledge-widening, which the \
+             service never does for this write\nReconcile first: the service answered this \
+             disable with a pending (202) status, which it never does (it applies every keyset \
+             version disable at once){RECONCILED}\n"
+        );
+        let whole = response("202 Accepted", &pending(ENABLE, 3));
+        let mut cut = whole.clone();
+        cut.truncate(cut.len() - 5);
+        for answer in [whole, cut, whole_prefix(12)] {
+            let (printed, seen) = run("disable", &[], FILE.as_bytes(), answer);
+            assert_eq!(
+                printed,
+                Run {
+                    code: 5,
+                    stdout: String::new(),
+                    stderr: pending_hint.clone(),
+                }
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+        // `HTTP/1.1 20`: a 200 may follow, the disable's own answer.
+        let (printed, _) = run("disable", &[], FILE.as_bytes(), whole_prefix(11));
+        assert_eq!(printed.code, 5, "{printed:?}");
+        assert!(
+            printed
+                .stderr
+                .ends_with("A disable is never gated: no pending operation is from it.\n"),
+            "{printed:?}"
+        );
+    }
+
+    /// The first `at` bytes of a 202's response.
+    fn whole_prefix(at: usize) -> Vec<u8> {
+        response("202 Accepted", "{}")[..at].to_vec()
+    }
+
     // Mutants: a created version's status, `effective_at` or `expires_at`
     // not compared with the body's (the service copies them), or a
     // pending create's plan's; such an answer printed as applied or
@@ -1276,8 +1322,8 @@ mod unix {
     // acknowledged enable's unchanged revision said to allow a retry; a
     // create or an enable without the flag sent to a wait, a search or a
     // read (the service refuses it before it writes anything: nothing was
-    // written); a disable's 202 taken as pending; an answer at another
-    // revision than the service writes taken as applied or pending.
+    // written); an answer at another revision than the service writes
+    // taken as applied or pending.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
         let body = FILE.as_bytes();
@@ -1344,11 +1390,12 @@ mod unix {
                     unqueued("a pending enable leaves the revision unchanged")
                 ),
             ),
-            // A 202 to a disable, which is never gated: unknown.
+            // A disable's lost answer (a 202 to it contradicts the
+            // service: `a_202_to_a_disable_is_exit_5`).
             (
                 "disable",
                 &[][..],
-                response("202 Accepted", &pending(ENABLE, 3)),
+                server_error(),
                 format!(
                     "{}{} A disable is never gated: no pending operation is from it.\n",
                     settle("50 s"),

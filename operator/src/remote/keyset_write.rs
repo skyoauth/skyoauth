@@ -43,7 +43,10 @@
 //! [`ReadFailure::Unaccepted`] for a create whose body lacks its
 //! `status`, `effective_at` or `expires_at`, or holds one in a form the
 //! service refuses (the body is sent all the same: the service's 400 is
-//! the answer).
+//! the answer). The 202 (pending) status to a disable, which the service
+//! applies at once and never queues, whole or failed after its status, is
+//! exit 5 of [`ReadFailure::UnacknowledgedPending`]; a status cut off
+//! before its digits tell it is 202 (`HTTP/1.1 20`) is not one.
 //! No error holds a byte of the body, of the answer or of the command
 //! line.
 
@@ -54,7 +57,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
-    http::Request,
+    http::{Request, Seen},
     json::{self, Value},
     reads::Object,
     source_write::{Written, classified, is_integer, text},
@@ -228,11 +231,10 @@ impl KeysetWrite {
     /// sent without `--acknowledge-widening`, else
     /// [`ReadFailure::Unaccepted`] for a create whose body lacks its
     /// `status`, `effective_at` or `expires_at` in the form the service
-    /// takes.
+    /// takes; and a 202 to a disable (never gated) is exit 5 of
+    /// [`ReadFailure::UnacknowledgedPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
-        if (200..300).contains(&status)
-            && let Some(failure) = self.refused()
-        {
+        if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
         }
         let applied_status = match self.target {
@@ -271,18 +273,32 @@ impl KeysetWrite {
         }
     }
 
-    /// The failure `error` of the write once sent, `success` whether its
-    /// response had begun with a 2xx (success) status
-    /// ([`Session::write_seen`]): for a write the service refuses
-    /// ([`Self::refused`]), such a response contradicts the service
-    /// whatever failed after its status line (a 204, a cut-off, a body over
-    /// the cap), so it is that refusal's failure, exit 5 as any; else
-    /// `error`.
-    fn failed(&self, error: RemoteError, success: bool) -> RemoteError {
-        match self.refused() {
-            Some(failure) if success => RemoteError::WriteFailed(failure),
-            _ => error,
+    /// The failure that a response of the status `seen` (whole, or what
+    /// was received of it) shows: for a write the service refuses
+    /// ([`Self::refused`]), any 2xx (success) status, that refusal's; for
+    /// a disable, which the service applies at once and never queues
+    /// (`service/src/admin_http/keysets.rs`, `update`), the 202 (pending),
+    /// [`ReadFailure::UnacknowledgedPending`]; else none.
+    const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
+        match (self.refused(), seen) {
+            (Some(failure), Seen::Success | Seen::Pending) => Some(failure),
+            (None, Seen::Pending)
+                if matches!(self.target, Target::Status { enabled: false, .. }) =>
+            {
+                Some(ReadFailure::UnacknowledgedPending)
+            }
+            _ => None,
         }
+    }
+
+    /// The failure `error` of the write once sent, `seen` what its
+    /// response had shown of its status ([`Session::write_seen`]): a status
+    /// that contradicts the service ([`Self::contradicted`]) whatever failed
+    /// after it (a 204, a cut-off, a body over the cap) is that failure,
+    /// exit 5 as any; else `error`.
+    fn failed(&self, error: RemoteError, seen: Seen) -> RemoteError {
+        self.contradicted(seen)
+            .map_or(error, RemoteError::WriteFailed)
     }
 
     /// Whether `value` is the version the write applied, at the revision
@@ -405,7 +421,7 @@ pub fn write_keyset(
     session.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = session
         .write_seen(&write.request(), progress)
-        .map_err(|(error, success)| write.failed(error, success))?;
+        .map_err(|(error, seen)| write.failed(error, seen))?;
     write.answer(status, answer.as_bytes())
 }
 

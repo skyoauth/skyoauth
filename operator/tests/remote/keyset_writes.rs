@@ -449,7 +449,8 @@ fn a_create_sends_at_most_its_routes_128_kib() {
 }
 
 // Mutants: a 202 taken as applied, or a pending answer of 200 or 201 taken
-// as pending; a disable's 202 taken as pending; the pending operation's
+// as pending; a disable's 202 taken as pending or of another shape than
+// the contradiction; the pending operation's
 // kind, expected revision (0 for a create, `--expected-revision` for an
 // enable) or plan (its `keyset_id`, an enable's `version_id`, a create's
 // `status`, `effective_at_us` and `expires_at_us`) not checked; a 202 to
@@ -488,13 +489,20 @@ fn a_202_is_pending_never_applied() {
         assert_eq!(object.members()[0].0, "id");
         assert_eq!(wrote.steps, steps(202));
     }
+    // A disable is never gated: the service applies it at once, so a 202
+    // contradicts it.
+    for answer in [
+        pending(&enabled),
+        pending(&enabled.replace(KEYSET_ENABLE_KIND, "trust_keyset_version_disable")),
+    ] {
+        let wrote = write_answered(&disable("7"), response("202 Accepted", &answer));
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, NEVER_PENDING, "{answer}");
+        assert!(error.is_unknown());
+        assert_eq!(wrote.seen.requests.len(), 2);
+    }
     for (write, status, answer) in [
-        (disable("7"), "202 Accepted", pending(&enabled)),
-        (
-            disable("7"),
-            "202 Accepted",
-            pending(&enabled.replace(KEYSET_ENABLE_KIND, "trust_keyset_version_disable")),
-        ),
+        (disable("7"), "200 OK", pending(&enabled)),
         (create(true), "201 Created", pending(&created)),
         (enable("7", true), "200 OK", pending(&enabled)),
         (create(true), "202 Accepted", pending(&enabled)),
@@ -564,7 +572,8 @@ fn failed_after(status: &str, body: &str) -> [Vec<u8>; 3] {
 // reconcile says the service refused the write before writing); the 2xx
 // status not looked for in what was received; such a failure of an
 // acknowledged write of a whole body, or one before any 2xx status, taken
-// as the contradiction.
+// as the contradiction; a failure after a disable's 202 kept, or one cut
+// before its digits tell it is 202 taken for it.
 #[test]
 fn a_failure_after_a_2xx_status_contradicts_a_refused_write() {
     let created = applied(&version("tkv_9", "enabled", 1));
@@ -640,7 +649,24 @@ fn a_failure_after_a_2xx_status_contradicts_a_refused_write() {
             );
         }
     }
+    // A disable's 202, cut off or over the cap: the contradiction; cut
+    // before its digits tell it is 202 (`20`), the failure itself.
+    let queued = pending(&operation(KEYSET_ENABLE_KIND, 7, &enable_plan("tkv_1")));
+    let [cut, over, _] = failed_after("202 Accepted", &queued);
+    for answer in [cut, over] {
+        let error = write_answered(&disable("7"), answer).result.unwrap_err();
+        assert_eq!(error, NEVER_PENDING);
+    }
+    let partial = response("202 Accepted", "{}");
+    for (at, outcome) in [(12, NEVER_PENDING), (11, cut_off)] {
+        let error = write_answered(&disable("7"), partial[..at].to_vec())
+            .result
+            .unwrap_err();
+        assert_eq!(error, outcome, "{at}");
+    }
 }
+
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
 
 // Mutants: the applied version's revision not the one the service writes
 // (a create's 1, an enable's or a disable's `--expected-revision`'s

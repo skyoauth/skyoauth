@@ -449,6 +449,43 @@ pub(crate) fn parse_response(
     }))
 }
 
+/// What a write's response showed of its status before it failed
+/// ([`seen_status`]), or a whole response's ([`Seen::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// No 2xx (success) status: another class, or nothing of the status.
+    Other,
+    /// A 2xx status other than 202, or one cut off before its digits tell
+    /// whether it is 202 (`HTTP/1.1 2`, `HTTP/1.1 20`).
+    Success,
+    /// The 202 (pending) status: its three digits received.
+    Pending,
+}
+
+impl Seen {
+    /// The status `status` of a whole response.
+    pub(crate) const fn of(status: u16) -> Self {
+        match status {
+            202 => Self::Pending,
+            200..=299 => Self::Success,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// [`Seen`] of `received`, a response read in part or whole: a 2xx status
+/// ([`success_status`]) is [`Seen::Pending`] once its digits `202` were
+/// received, else [`Seen::Success`].
+pub(crate) fn seen_status(received: &[u8]) -> Seen {
+    if !success_status(received) {
+        Seen::Other
+    } else if received.starts_with(b"HTTP/1.1 202") {
+        Seen::Pending
+    } else {
+        Seen::Success
+    }
+}
+
 /// Whether `received`, a response read in part or whole, begins with a 2xx
 /// (success) status: `HTTP/1.1 SP 2DD SP`, its status line complete or
 /// not, whatever follows it (a 204, which [`parse_response`] refuses,

@@ -295,6 +295,14 @@ fn the_help_shows_the_source_writes() {
         "remote trust source write: applied, or pending and not applied",
         "--expected-revision is from 1, as a stored source starts at revision 1\n(0: exit 2, \
          before any connection).",
+        "only\na create or an update with --acknowledge-widening is ever pending.",
+        "A 2xx (success)\nstatus, whole or failed after its status line, to a create sent \
+         without\n--acknowledge-widening (the service refuses every such create before\nwriting), \
+         or a 202 to an update sent without it or to a disable (the\nservice applies those at \
+         once or refuses them, never queues them),\ncontradicts the service: exit 5, and the \
+         command is not run again before\nthe source and the tenant's open operations are read \
+         and what was\nwritten is confirmed outside it. A create without \
+         --acknowledge-widening\nwhose answer was lost before any 2xx status created nothing.",
         "A write\nwith --acknowledge-widening is run again only once the original request is\n\
          confirmed settled and to have neither applied nor queued the write (a\npending \
          proposal is listed only after its commit); if that cannot be\nestablished, it is not \
@@ -516,7 +524,7 @@ mod unix {
 
         let (printed, seen) = run(
             "create",
-            &["--json"],
+            &["--json", "--acknowledge-widening"],
             FILE.as_bytes(),
             response("201 Created", &applied_created()),
         );
@@ -532,7 +540,7 @@ mod unix {
             "{}",
             String::from_utf8_lossy(request)
         );
-        assert!(request.ends_with(format!("\r\n\r\n{FILE}").as_bytes()));
+        assert!(request.ends_with(b"\r\n\r\n{\"name\":\"x\",\"acknowledge_widening\":true}"));
 
         let (printed, seen) = run(
             "update",
@@ -555,7 +563,12 @@ mod unix {
         ));
         let (printed, _) = run(
             "update",
-            &["--json", "--expected-revision", "7"],
+            &[
+                "--json",
+                "--acknowledge-widening",
+                "--expected-revision",
+                "7",
+            ],
             FILE.as_bytes(),
             response("202 Accepted", &pending("trust_source_update")),
         );
@@ -569,7 +582,7 @@ mod unix {
         );
         let (printed, _) = run(
             "create",
-            &[],
+            &["--acknowledge-widening"],
             FILE.as_bytes(),
             response("202 Accepted", &pending("trust_source_create")),
         );
@@ -632,16 +645,16 @@ mod unix {
             // An update at 3 answered with the operation at 7.
             (
                 "update",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("202 Accepted", &pending("trust_source_update")),
-                "the service applies only a disable-only update",
+                "whose plan holds --source (as source_id)",
             ),
             // An update at 7 answered with another source's operation.
             (
                 "update",
-                &["--expected-revision", "7"][..],
+                &["--acknowledge-widening", "--expected-revision", "7"][..],
                 response("202 Accepted", &other_source),
-                "the service applies only a disable-only update",
+                "whose plan holds --source (as source_id)",
             ),
         ] {
             let (printed, seen) = run(command, more, FILE.as_bytes(), answer);
@@ -666,7 +679,8 @@ mod unix {
     #[test]
     fn a_body_the_client_refuses_is_never_sent() {
         let cap = 65_536;
-        // Exactly 64 KiB: read, and sent as it is.
+        // Exactly 64 KiB: read, and sent as it is (without the flag, the
+        // service's refusal is its answer).
         let mut exact = b"{\"a\":\"".to_vec();
         exact.resize(cap - 2, b'x');
         exact.extend_from_slice(b"\"}");
@@ -674,9 +688,12 @@ mod unix {
             "create",
             &[],
             &exact,
-            response("201 Created", &applied_created()),
+            response(
+                "422 Unprocessable Entity",
+                r#"{"error":"widening_not_acknowledged"}"#,
+            ),
         );
-        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(printed.code, 1, "{printed:?}");
         assert!(seen.requests[1].ends_with(&exact));
         let mut over = exact.clone();
         over.insert(1, b' ');
@@ -765,8 +782,8 @@ mod unix {
     // Mutants: a refusal after the write printed without its hint, or with
     // another's (the widening hint for a create only, the stale hint for an
     // update only); an unknown outcome without the reads that reconcile it
-    // (an update's without the open operations first), or as exit 6; a 202
-    // to a disable taken as pending; another instance written to; a
+    // (an update's without the open operations first), or as exit 6;
+    // another instance written to; a
     // reconcile without the settlement caveat (the wait a minimum, not
     // proof), a plan match without its decode of plan and proof_bounds or
     // without --json, a create's without the rename warning or without the
@@ -957,11 +974,12 @@ mod unix {
                     unqueued("a pending update leaves the revision unchanged")
                 ),
             ),
-            // A 202 to a disable, which is never gated: unknown.
+            // A disable's lost answer (a 202 to it contradicts the service:
+            // `a_status_the_service_never_answers_unacknowledged_is_exit_5`).
             (
                 "disable",
                 &[][..],
-                response("202 Accepted", &pending("trust_source_update")),
+                server_error(),
                 format!(
                     "{settle}read the source {source}: its revision still --expected-revision \
                      means the disable was not applied and may be run again; past it and \
@@ -1050,7 +1068,12 @@ mod unix {
             }
         }
         // A 200 to a create: unknown, never printed as applied.
-        let (printed, _) = run("create", &[], body, response("200 OK", &applied_created()));
+        let (printed, _) = run(
+            "create",
+            &["--acknowledge-widening"],
+            body,
+            response("200 OK", &applied_created()),
+        );
         assert_eq!(printed.code, 5, "{printed:?}");
         assert!(printed.stdout.is_empty());
 
@@ -1078,6 +1101,130 @@ mod unix {
         assert_eq!(server.seen().requests.len(), 1);
     }
 
+    /// The reads and the confirmation of a contradicted write's hint.
+    const RECONCILED: &str = " and the tenant's open operations with remote operations list \
+                              --tenant --json (every page), and get independent confirmation \
+                              outside this command (from the tenant's other operators and \
+                              approvers) of what was applied or queued before any retry.\n";
+
+    // Mutants: a 2xx (success) status to a create sent without
+    // `--acknowledge-widening` (which the service refuses before it writes
+    // anything), or the 202 (pending) status to an update sent without it
+    // or to a disable (which the service applies at once or refuses, never
+    // queues), whole or failed after its status, printed as applied or
+    // pending, or given another hint (the lost answer's, which says nothing
+    // was created or that nothing is pending from it); a 200 to such an
+    // update, or a status cut before its digits tell it is 202, given this
+    // hint; the write not sent without the flag.
+    #[test]
+    fn a_status_the_service_never_answers_unacknowledged_is_exit_5() {
+        let body = FILE.as_bytes();
+        let created = format!(
+            "skyoauth-operator: remote trust-sources create: the write was sent, but it was \
+             answered with a 2xx (success) status without --acknowledge-widening, which the \
+             service never does\nReconcile first: the service answered this create, sent \
+             without --acknowledge-widening, with a 2xx (success) status, which it never does \
+             (it refuses every unacknowledged trust source create), so its outcome is unknown. \
+             Do not run this command again now: read the tenant's sources with remote \
+             trust-sources list --tenant (every page, for this body's name){RECONCILED}"
+        );
+        let queued = |command: &str| {
+            format!(
+                "skyoauth-operator: remote trust-sources {command}: the write was sent, but it \
+                 was answered with a pending (202) status without --acknowledge-widening, which \
+                 the service never does for this write\nReconcile first: the service answered \
+                 this write, sent without --acknowledge-widening, with a pending (202) status, \
+                 which it never does (it applies a disable and a disable-only update at once and \
+                 refuses any other unacknowledged update), so its outcome is unknown. Do not run \
+                 this command again now: read the source with remote trust-sources get (the same \
+                 --tenant and --source){RECONCILED}"
+            )
+        };
+        let cut = |answer: Vec<u8>, at: usize| answer[..at].to_vec();
+        let update_pending = || response("202 Accepted", &pending("trust_source_update"));
+        for (command, more, answer, sent, stderr) in [
+            (
+                "create",
+                &[][..],
+                response("201 Created", &applied_created()),
+                FILE.to_owned(),
+                created.clone(),
+            ),
+            (
+                "create",
+                &[][..],
+                response("202 Accepted", &pending("trust_source_create")),
+                FILE.to_owned(),
+                created.clone(),
+            ),
+            (
+                "create",
+                &[][..],
+                cut(response("201 Created", &applied_created()), 60),
+                FILE.to_owned(),
+                created.clone(),
+            ),
+            (
+                "update",
+                &["--expected-revision", "7"][..],
+                update_pending(),
+                r#"{"name":"x","expected_revision":7}"#.to_owned(),
+                queued("update"),
+            ),
+            (
+                "update",
+                &[][..],
+                cut(update_pending(), 12),
+                r#"{"name":"x","expected_revision":3}"#.to_owned(),
+                queued("update"),
+            ),
+            (
+                "disable",
+                &[][..],
+                update_pending(),
+                r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
+                queued("disable"),
+            ),
+        ] {
+            let (printed, seen) = run(command, more, body, answer);
+            assert_eq!(
+                printed,
+                Run {
+                    code: 5,
+                    stdout: String::new(),
+                    stderr,
+                },
+                "{command} {sent}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            assert!(seen.requests[1].ends_with(format!("\r\n\r\n{sent}").as_bytes()));
+        }
+        // A 200 is the service's own to an unacknowledged update, and a
+        // status cut at `20` may be one: the lost answer's reconcile.
+        for answer in [
+            cut(response("200 OK", &applied()), 40),
+            cut(update_pending(), 11),
+        ] {
+            let (printed, _) = run("update", &[], body, answer);
+            assert_eq!(printed.code, 5, "{printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("so no pending operation is from this command"),
+                "{printed:?}"
+            );
+            assert!(!printed.stderr.contains("pending (202)"), "{printed:?}");
+        }
+        // With the flag, the 202 is the pending update (exit 0).
+        let (printed, _) = run(
+            "update",
+            &["--acknowledge-widening", "--expected-revision", "7"],
+            body,
+            update_pending(),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+    }
+
     // Mutants: a write the server answered (applied or pending) whose
     // output cannot be written not exit 3, or without the line that says
     // what to read; that line saying applied or created.
@@ -1096,7 +1243,13 @@ mod unix {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
-            .args(arguments("create", &host, &files, &path, &[]))
+            .args(arguments(
+                "create",
+                &host,
+                &files,
+                &path,
+                &["--acknowledge-widening"],
+            ))
             .stdin(std::process::Stdio::null())
             .stdout(writer)
             .stderr(std::process::Stdio::piped())
@@ -1170,17 +1323,17 @@ mod unix {
         for (command, more, answer) in [
             (
                 "create",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("201 Created", &applied_created()),
             ),
             (
                 "create",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("202 Accepted", &pending("trust_source_create")),
             ),
             (
                 "update",
-                &["--expected-revision", "7"][..],
+                &["--acknowledge-widening", "--expected-revision", "7"][..],
                 response("202 Accepted", &pending("trust_source_update")),
             ),
             ("update", &[][..], response("200 OK", &applied())),

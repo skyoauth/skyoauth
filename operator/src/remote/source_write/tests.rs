@@ -88,6 +88,8 @@ fn pending(operation: &str) -> Vec<u8> {
 }
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
+const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
 
 fn is_applied(answer: Result<Written, RemoteError>) -> bool {
     matches!(answer, Ok(Written::Applied(_)))
@@ -229,7 +231,7 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
     let new = created_source("ten_a", "tsrc_1");
     let enabled = source("ten_a", "tsrc_1", "enabled");
     let disabled = source("ten_a", "tsrc_1", "disabled");
-    assert!(is_applied(create(false).answer(201, &applied(&new))));
+    assert!(is_applied(create(true).answer(201, &applied(&new))));
     assert!(is_applied(
         create(true).answer(201, &applied(&created_source("ten_a", "tsrc_9")))
     ));
@@ -238,17 +240,17 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
     assert!(is_applied(update(false).answer(200, &bounded(&enabled))));
     assert!(is_applied(update(false).answer(200, &bounded(&disabled))));
     assert!(is_applied(disable().answer(200, &applied(&disabled))));
-    let Ok(Written::Applied(object)) = create(false).answer(201, &applied(&new)) else {
+    let Ok(Written::Applied(object)) = create(true).answer(201, &applied(&new)) else {
         panic!("applied");
     };
     assert_eq!(object.members().len(), 21);
     assert_eq!(object.members()[0].0, "id");
     for (write, status, body) in [
         // The status of the other write.
-        (create(false), 200, applied(&new)),
+        (create(true), 200, applied(&new)),
         (update(false), 201, applied(&enabled)),
         (disable(), 201, applied(&disabled)),
-        (create(false), 202, applied(&new)),
+        (create(true), 202, applied(&new)),
         (update(false), 204, applied(&enabled)),
         // Another source, another tenant, another status.
         (
@@ -263,36 +265,36 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
         ),
         (disable(), 200, applied(&enabled)),
         (
-            create(false),
+            create(true),
             201,
             applied(&created_source("ten_b", "tsrc_1")),
         ),
         // Not of the shape.
         (
-            create(false),
+            create(true),
             201,
             applied(&new.replace(r#","revision":1"#, "")),
         ),
-        (create(false), 201, applied(r#"{"id":"tsrc_1"}"#)),
-        (create(false), 201, applied("null")),
+        (create(true), 201, applied(r#"{"id":"tsrc_1"}"#)),
+        (create(true), 201, applied("null")),
         (
-            create(false),
+            create(true),
             201,
             format!(r#"{{"result":"created","object":{enabled}}}"#).into_bytes(),
         ),
         (
-            create(false),
+            create(true),
             201,
             format!(r#"{{"object":{enabled},"result":"applied"}}"#).into_bytes(),
         ),
         (
-            create(false),
+            create(true),
             201,
             format!(r#"{{"result":"applied","object":{enabled},"x":1}}"#).into_bytes(),
         ),
-        (create(false), 201, enabled.clone().into_bytes()),
-        (create(false), 201, b"{}".to_vec()),
-        (create(false), 201, Vec::new()),
+        (create(true), 201, enabled.clone().into_bytes()),
+        (create(true), 201, b"{}".to_vec()),
+        (create(true), 201, Vec::new()),
     ] {
         assert_eq!(
             write.answer(status, &body).unwrap_err(),
@@ -344,12 +346,12 @@ fn a_source_has_its_bounds_but_from_the_short_disable() {
     // The service applies the short disable at once (`submit_disable_source`):
     // its answer is a disabled source, bounds or not, never pending.
     let queued = pending(&operation("ten_a", UPDATE_KIND, "7", "pending"));
-    assert!(is_pending(update(false).answer(202, &queued)));
+    assert!(is_pending(update(true).answer(202, &queued)));
     for write in &short {
         for object in [&enabled, &enabled.replace(NO_BOUNDS, BOUNDS)] {
             assert_eq!(write.answer(200, &applied(object)).unwrap_err(), SHAPE);
         }
-        assert_eq!(write.answer(202, &queued).unwrap_err(), SHAPE);
+        assert_eq!(write.answer(202, &queued).unwrap_err(), NEVER_PENDING);
     }
     // A full replacement, whatever status it writes: the bounds stored.
     for write in [
@@ -386,12 +388,12 @@ fn an_applied_source_is_at_the_revision_the_service_writes() {
     let new = |revision: i64| {
         applied(&at_revision("ten_a", "tsrc_1", "enabled", revision).replace(NO_BOUNDS, BOUNDS))
     };
-    assert!(is_applied(create(false).answer(201, &new(1))));
+    assert!(is_applied(create(true).answer(201, &new(1))));
     assert!(is_applied(update(false).answer(200, &new(8))));
     assert!(is_applied(disable().answer(200, &at("disabled", 8))));
     for revision in [0, 2, 7, 8] {
         assert_eq!(
-            create(false).answer(201, &new(revision)).unwrap_err(),
+            create(true).answer(201, &new(revision)).unwrap_err(),
             SHAPE,
             "create {revision}"
         );
@@ -469,14 +471,14 @@ fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
         )
     };
     assert!(is_pending(
-        create(false).answer(202, &with(CREATE_KIND, "0", "1"))
+        create(true).answer(202, &with(CREATE_KIND, "0", "1"))
     ));
     assert!(is_pending(
-        update(false).answer(202, &with(UPDATE_KIND, "7", "1"))
+        update(true).answer(202, &with(UPDATE_KIND, "7", "1"))
     ));
     for (expected, revision) in [("1", "1"), ("7", "1"), ("0", "2"), ("0", "0")] {
         assert_eq!(
-            create(false)
+            create(true)
                 .answer(202, &with(CREATE_KIND, expected, revision))
                 .unwrap_err(),
             SHAPE,
@@ -485,7 +487,7 @@ fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
     }
     for (expected, revision) in [("6", "1"), ("8", "1"), ("0", "1"), ("7", "2"), ("7", "0")] {
         assert_eq!(
-            update(false)
+            update(true)
                 .answer(202, &with(UPDATE_KIND, expected, revision))
                 .unwrap_err(),
             SHAPE,
@@ -496,7 +498,7 @@ fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
     // service writes.
     for (expected, revision) in [("-1", "1"), ("0", "-1")] {
         assert_eq!(
-            create(false)
+            create(true)
                 .answer(202, &with(CREATE_KIND, expected, revision))
                 .unwrap_err(),
             SHAPE,
@@ -505,7 +507,7 @@ fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
     }
     for (expected, revision) in [("-7", "1"), ("7", "-1")] {
         assert_eq!(
-            update(false)
+            update(true)
                 .answer(202, &with(UPDATE_KIND, expected, revision))
                 .unwrap_err(),
             SHAPE,
@@ -514,7 +516,7 @@ fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
     }
     let negative = at_revision("ten_a", "tsrc_1", "enabled", -1).replace(NO_BOUNDS, BOUNDS);
     assert_eq!(
-        create(false).answer(201, &applied(&negative)).unwrap_err(),
+        create(true).answer(201, &applied(&negative)).unwrap_err(),
         SHAPE
     );
     // An update's expected revision below a stored source's 1: no
@@ -541,7 +543,7 @@ fn a_pending_update_is_of_the_source_its_plan_names() {
     assert!(updated.contains(plan));
     let with = |other: &str| pending(&updated.replace(plan, &format!(r#""plan":"{other}""#)));
     assert!(is_pending(
-        update(false).answer(202, &with(r#"{\"source_id\":\"tsrc_1\"}"#))
+        update(true).answer(202, &with(r#"{\"source_id\":\"tsrc_1\"}"#))
     ));
     for other in [
         r#"{\"name\":\"x\",\"source_id\":\"tsrc_2\"}"#,
@@ -555,30 +557,29 @@ fn a_pending_update_is_of_the_source_its_plan_names() {
         "",
     ] {
         assert_eq!(
-            update(false).answer(202, &with(other)).unwrap_err(),
+            update(true).answer(202, &with(other)).unwrap_err(),
             SHAPE,
             "{other}"
         );
     }
     // Another source's update: its `--source` is not the plan's.
     let other =
-        SourceWrite::update(value("ten_a"), value("tsrc_2"), b"{}", revision("7"), false).unwrap();
+        SourceWrite::update(value("ten_a"), value("tsrc_2"), b"{}", revision("7"), true).unwrap();
     assert_eq!(other.answer(202, &pending(&updated)).unwrap_err(), SHAPE);
     // A create's plan names no source (its `id` is the new one's).
     let created = operation("ten_a", CREATE_KIND, "0", "pending");
     let without = created.replace(plan, r#""plan":"{\"id\":\"tsrc_9\"}""#);
-    assert!(is_pending(create(false).answer(202, &pending(&without))));
+    assert!(is_pending(create(true).answer(202, &pending(&without))));
 }
 
 // Mutants: a 202 taken as applied; a pending answer of 200 or 201
-// accepted; a disable's pending accepted; the operation's kind, tenant,
+// accepted; the operation's kind, tenant,
 // outcome or (an update's) expected revision not checked, or its shape not
 // held to the operation read's.
 #[test]
 fn a_pending_answer_is_a_202_of_the_writes_operation() {
     let created = operation("ten_a", CREATE_KIND, "0", "pending");
     let updated = operation("ten_a", UPDATE_KIND, "7", "pending");
-    assert!(is_pending(create(false).answer(202, &pending(&created))));
     assert!(is_pending(create(true).answer(202, &pending(&created))));
     assert!(is_pending(update(true).answer(202, &pending(&updated))));
     let Ok(Written::Pending(object)) = update(true).answer(202, &pending(&updated)) else {
@@ -586,50 +587,49 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
     };
     assert_eq!(object.members().len(), 10);
     for (write, status, body) in [
-        (create(false), 200, pending(&created)),
-        (create(false), 201, pending(&created)),
+        (create(true), 200, pending(&created)),
+        (create(true), 201, pending(&created)),
         (update(false), 200, pending(&updated)),
-        (disable(), 202, pending(&updated)),
         (disable(), 200, pending(&updated)),
-        (create(false), 202, pending(&updated)),
-        (update(false), 202, pending(&created)),
+        (create(true), 202, pending(&updated)),
+        (update(true), 202, pending(&created)),
         (
-            update(false),
+            update(true),
             202,
             pending(&operation("ten_a", UPDATE_KIND, "6", "pending")),
         ),
         (
-            create(false),
+            create(true),
             202,
             pending(&operation("ten_b", CREATE_KIND, "0", "pending")),
         ),
         (
-            create(false),
+            create(true),
             202,
             pending(&operation("ten_a", CREATE_KIND, "0", "applied")),
         ),
         (
-            create(false),
+            create(true),
             202,
             pending(&created.replace(r#","revision":1"#, "")),
         ),
         (
-            create(false),
+            create(true),
             202,
             pending(&created.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":null"#)),
         ),
         (
-            create(false),
+            create(true),
             202,
             applied(&source("ten_a", "tsrc_1", "enabled")),
         ),
         (
-            create(false),
+            create(true),
             202,
             format!(r#"{{"result":"applied","operation":{created}}}"#).into_bytes(),
         ),
         (
-            create(false),
+            create(true),
             202,
             format!(r#"{{"result":"pending","object":{created}}}"#).into_bytes(),
         ),
@@ -640,5 +640,113 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             "{status} {}",
             String::from_utf8_lossy(&body)
         );
+    }
+}
+
+// Mutants: a 2xx to a create sent without the acknowledgement (which the
+// service refuses, `authorize_widening_write`) taken as applied, pending or
+// of another shape, or one to a create sent with it taken as that
+// contradiction.
+#[test]
+fn any_2xx_to_an_unacknowledged_create_contradicts_the_service() {
+    let new = applied(&created_source("ten_a", "tsrc_1"));
+    let queued = pending(&operation("ten_a", CREATE_KIND, "0", "pending"));
+    assert!(is_applied(create(true).answer(201, &new)));
+    assert!(is_pending(create(true).answer(202, &queued)));
+    for (status, body) in [
+        (201, &new),
+        (202, &queued),
+        (200, &new),
+        (201, &queued),
+        (204, &Vec::new()),
+        (299, &b"{}".to_vec()),
+    ] {
+        assert_eq!(
+            create(false).answer(status, body).unwrap_err(),
+            UNACKNOWLEDGED,
+            "{status}"
+        );
+    }
+}
+
+// Mutants: a 202 to an update sent without the acknowledgement, or to a
+// disable (the service applies those at once or refuses them, never
+// queues them), taken as pending or of another shape; a 200 to such an
+// update, the service's, or another 2xx (of another shape), taken as the
+// contradiction; the operation of an unacknowledged update taken as
+// pending.
+#[test]
+fn a_202_to_an_unacknowledged_update_or_a_disable_contradicts_the_service() {
+    let updated = operation("ten_a", UPDATE_KIND, "7", "pending");
+    let queued = pending(&updated);
+    let bounded = applied(&source("ten_a", "tsrc_1", "enabled").replace(NO_BOUNDS, BOUNDS));
+    let disabled = applied(&source("ten_a", "tsrc_1", "disabled"));
+    let short = |file: &[u8]| {
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), file, revision("7"), false).unwrap()
+    };
+    assert!(is_pending(update(true).answer(202, &queued)));
+    assert!(is_applied(update(false).answer(200, &bounded)));
+    assert_eq!(update(false).answer(201, &bounded).unwrap_err(), SHAPE);
+    assert_eq!(disable().answer(204, &Vec::new()).unwrap_err(), SHAPE);
+    for write in [update(false), short(br#"{"status":"disabled"}"#), disable()] {
+        for body in [&queued, &bounded, &disabled, &b"{}".to_vec()] {
+            assert_eq!(
+                write.answer(202, body).unwrap_err(),
+                NEVER_PENDING,
+                "{:?} {}",
+                write.verb(),
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+    // The operation itself is never an unacknowledged update's.
+    let operation = json::parse(updated.as_bytes()).unwrap();
+    assert!(update(true).is_pending(&operation));
+    assert!(!update(false).is_pending(&operation));
+    assert!(!disable().is_pending(&operation));
+}
+
+// Mutants: a failure after a status that contradicts the service (any 2xx
+// to an unacknowledged create, the 202 to an unacknowledged update or a
+// disable) kept as that failure (whose reconcile says nothing was created,
+// or that nothing is pending), or one after a status that does not (a
+// 200, a 2xx cut before its digits tell it is 202, no 2xx, or any to an
+// acknowledged write) taken as the contradiction.
+#[test]
+fn a_failure_after_a_contradicting_status_is_that_contradiction() {
+    let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
+    let (other, success, pending) = (Seen::Other, Seen::Success, Seen::Pending);
+    let short = SourceWrite::update(
+        value("ten_a"),
+        value("tsrc_1"),
+        br#"{"status":"disabled"}"#,
+        revision("7"),
+        false,
+    )
+    .unwrap();
+    for (write, seen, failure) in [
+        (create(false), success, UNACKNOWLEDGED),
+        (create(false), pending, UNACKNOWLEDGED),
+        (create(false), other, cut),
+        (update(false), pending, NEVER_PENDING),
+        (update(false), success, cut),
+        (update(false), other, cut),
+        (short, pending, NEVER_PENDING),
+        (disable(), pending, NEVER_PENDING),
+        (disable(), success, cut),
+        (create(true), success, cut),
+        (create(true), pending, cut),
+        (update(true), pending, cut),
+        (update(true), success, cut),
+    ] {
+        assert_eq!(
+            write.failed(cut, seen),
+            failure,
+            "{:?} {seen:?}",
+            write.verb()
+        );
+        if failure != cut {
+            assert_eq!(write.failed(RemoteError::WriteTotalWait, seen), failure);
+        }
     }
 }

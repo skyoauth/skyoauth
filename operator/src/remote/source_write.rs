@@ -10,12 +10,12 @@
 //!   `"acknowledge_widening":true` appended for `--acknowledge-widening`.
 //!   Its answer: 201 `{"result":"applied","object":<source>}` or 202
 //!   `{"result":"pending","operation":<operation>}` of kind
-//!   `trust_source_create`.
+//!   `trust_source_create`, only with the flag.
 //! - An update: `PATCH .../trust-sources/{source}`, its body the file with
 //!   `"expected_revision":N` and, for the flag, `"acknowledge_widening":true`
-//!   appended. Its answer: 200 applied or 202 pending of kind
-//!   `trust_source_update`, the operation's `expected_revision` the
-//!   `--expected-revision`.
+//!   appended. Its answer: 200 applied or (only with the flag) 202 pending
+//!   of kind `trust_source_update`, the operation's `expected_revision`
+//!   the `--expected-revision`.
 //! - A disable: the same `PATCH` with exactly
 //!   `{"status":"disabled","expected_revision":N}`, never gated: its answer
 //!   is 200 applied only.
@@ -40,8 +40,17 @@
 //! versus pending is decided by the answer's shape and status alone (D3), never
 //! by the write. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
-//! write may have been applied. No error holds a byte of the body, of the
-//! answer or of the command line.
+//! write may have been applied. A status the service never answers to a
+//! write sent without `--acknowledge-widening`, whole or failed after it,
+//! contradicts it: exit 5 of [`ReadFailure::Unacknowledged`] for any 2xx
+//! to a create (the service refuses every unacknowledged create, 422
+//! `widening_not_acknowledged`), of
+//! [`ReadFailure::UnacknowledgedPending`] for the 202 to an update or a
+//! disable (it applies a disable and a disable-only update at once and
+//! refuses any other unacknowledged update). A 200 to an unacknowledged
+//! update is the service's, and a status cut off before its digits tell it
+//! is 202 (`HTTP/1.1 20`) may be a 200: neither contradicts it. No error
+//! holds a byte of the body, of the answer or of the command line.
 
 use std::fmt;
 
@@ -50,7 +59,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::{Remote, has_bounds},
-    http::Request,
+    http::{Request, Seen},
     json::{self, Value},
     reads::Object,
 };
@@ -87,16 +96,20 @@ impl fmt::Debug for SourceWrite {
 
 /// What the write sends.
 enum Target {
-    /// A create, its body.
-    Create { body: Vec<u8> },
-    /// An update of `source`, its body (the revision appended to it), and
-    /// whether that body is the service's short disable
-    /// ([`update_body`]).
+    /// A create, its body, and whether it carries the acknowledgement.
+    Create {
+        body: Vec<u8>,
+        acknowledge_widening: bool,
+    },
+    /// An update of `source`, its body (the revision appended to it),
+    /// whether that body is the service's short disable ([`update_body`]),
+    /// and whether it carries the acknowledgement.
     Update {
         source: PathValue,
         expected_revision: ExpectedRevision,
         body: Vec<u8>,
         short_disable: bool,
+        acknowledge_widening: bool,
     },
     /// The short disable of `source`.
     Disable {
@@ -135,7 +148,10 @@ impl SourceWrite {
         let body = source_body(file, None, acknowledge_widening)?;
         Ok(Self {
             tenant,
-            target: Target::Create { body },
+            target: Target::Create {
+                body,
+                acknowledge_widening,
+            },
         })
     }
 
@@ -164,6 +180,7 @@ impl SourceWrite {
                 expected_revision,
                 body,
                 short_disable,
+                acknowledge_widening,
             },
         })
     }
@@ -200,7 +217,7 @@ impl SourceWrite {
     pub(crate) fn request(&self) -> Request {
         let tenant = &self.tenant;
         match &self.target {
-            Target::Create { body } => Request::trust_source_create(tenant, body.clone()),
+            Target::Create { body, .. } => Request::trust_source_create(tenant, body.clone()),
             Target::Update { source, body, .. } => {
                 Request::trust_source_update(tenant, source, body.clone())
             }
@@ -217,8 +234,14 @@ impl SourceWrite {
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5.
+    /// other status or shape: exit 5. Exit 5 too, without
+    /// `--acknowledge-widening`: any 2xx to a create is
+    /// [`ReadFailure::Unacknowledged`], a 202 to an update or a disable
+    /// [`ReadFailure::UnacknowledgedPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
+        if let Some(failure) = self.contradicted(Seen::of(status)) {
+            return Err(RemoteError::WriteFailed(failure));
+        }
         let applied_status = match self.target {
             Target::Create { .. } => 201,
             Target::Update { .. } | Target::Disable { .. } => 200,
@@ -229,6 +252,49 @@ impl SourceWrite {
             |value| self.is_applied(value),
             |value| self.is_pending(value),
         )
+    }
+
+    /// The failure that a response of the status `seen` (whole, or what
+    /// was received of it) shows for a write sent without
+    /// `--acknowledge-widening`, which the service answers with no 2xx
+    /// at all (a create: `authorize_widening_write`,
+    /// `service/src/trust/write.rs`, refuses it) or with no 202 (an update:
+    /// `submit_update_steps`, `service/src/trust/source.rs`, applies a
+    /// disable-only one at once and refuses any other; a disable:
+    /// `submit_disable_source`, applied at once):
+    /// [`ReadFailure::Unacknowledged`] for any 2xx to a create,
+    /// [`ReadFailure::UnacknowledgedPending`] for the 202 to an update or
+    /// a disable. A 200, or a status cut off before its digits tell it is
+    /// 202, may be the service's to an update, and is none.
+    const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
+        match (&self.target, seen) {
+            (
+                Target::Create {
+                    acknowledge_widening: false,
+                    ..
+                },
+                Seen::Success | Seen::Pending,
+            ) => Some(ReadFailure::Unacknowledged),
+            (
+                Target::Update {
+                    acknowledge_widening: false,
+                    ..
+                }
+                | Target::Disable { .. },
+                Seen::Pending,
+            ) => Some(ReadFailure::UnacknowledgedPending),
+            _ => None,
+        }
+    }
+
+    /// The failure `error` of the write once sent, `seen` what its
+    /// response had shown of its status ([`Session::write_seen`]): a status
+    /// that contradicts the service ([`Self::contradicted`]) whatever failed
+    /// after it (a 204, a cut-off, a body over the cap) is that failure,
+    /// exit 5 as any; else `error`.
+    fn failed(&self, error: RemoteError, seen: Seen) -> RemoteError {
+        self.contradicted(seen)
+            .map_or(error, RemoteError::WriteFailed)
     }
 
     /// Whether `value` is the trust source the write applied, at the
@@ -276,9 +342,11 @@ impl SourceWrite {
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
     /// revision) and `--expected-revision` for an update (a stored
     /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` (a
-    /// JSON object's text) has the `source_id` `--source`. A disable, and
-    /// an update of the short disable's form, are never gated (the service
-    /// applies them at once, `submit_disable_source`).
+    /// JSON object's text) has the `source_id` `--source`, sent with
+    /// `--acknowledge-widening` (without it, the service queues no update:
+    /// [`Self::contradicted`]). A disable is never gated (the service
+    /// applies it at once, `submit_disable_source`), nor is an update of
+    /// the short disable's form, which is never acknowledged.
     fn is_pending(&self, value: &Value) -> bool {
         if !Object::is_operation(value, Some(&self.tenant))
             || text(value, "outcome") != Some("pending")
@@ -291,7 +359,7 @@ impl SourceWrite {
             Target::Update {
                 source,
                 expected_revision,
-                short_disable: false,
+                acknowledge_widening: true,
                 ..
             } if expected_revision.is_stored() => {
                 (UPDATE_KIND, expected_revision.get(), Some(source))
@@ -341,7 +409,9 @@ pub fn write_source(
     // A refusal or another instance is exit 1; every other failure of this
     // read is exit 6: the write is not sent.
     session.read_instance(remote.instance_id, false, progress)?;
-    let (status, answer) = session.write(&write.request(), progress)?;
+    let (status, answer) = session
+        .write_seen(&write.request(), progress)
+        .map_err(|(error, seen)| write.failed(error, seen))?;
     write.answer(status, answer.as_bytes())
 }
 

@@ -377,16 +377,24 @@ source printed as a get prints it, then result: applied; or pending (202,
 not for disable), printed as result: pending, not applied: needs a
 distinct security_admin's approval, then the operation's operation_id,
 request_digest, expected_revision and expires_at (with --json,
-\"result\":\"pending\"): exit 0, nothing applied until it is approved. The
+\"result\":\"pending\"): exit 0, nothing applied until it is approved; only
+a create or an update with --acknowledge-widening is ever pending. The
 waits are those of cancel and reject. Exit 1: another instance ID, an
 error of the catalogue (widening_not_acknowledged: review the write, then
 repeat it with --acknowledge-widening; stale_revision: read the source
 again; conflict: find the source by its name), or auth_unavailable
 answered with Retry-After: 1 (nothing was applied). Exit 6: the write was
 not sent. Exit 5: the write was sent and its outcome is unknown: reconcile
-as the message says before running the command again. A create without
---acknowledge-widening created nothing (the service refuses it before
-writing). Otherwise wait until the
+as the message says before running the command again. A 2xx (success)
+status, whole or failed after its status line, to a create sent without
+--acknowledge-widening (the service refuses every such create before
+writing), or a 202 to an update sent without it or to a disable (the
+service applies those at once or refuses them, never queues them),
+contradicts the service: exit 5, and the command is not run again before
+the source and the tenant's open operations are read and what was
+written is confirmed outside it. A create without --acknowledge-widening
+whose answer was lost before any 2xx status created nothing. Otherwise
+wait until the
 request has settled (a minimum, not proof: repeat the reads before writing
 again); with --acknowledge-widening, list the tenant's open operations
 with --json (an
@@ -426,7 +434,8 @@ to a create or an enable sent without --acknowledge-widening, or to a
 create whose body lacks its status, effective_at or expires_at (or holds
 one in a form the service refuses, or a window it refuses: a time out of
 its range, an expires_at not after effective_at; it is sent, and the
-service's 400 is exit 1), contradicts the service: exit 5, and the
+service's 400 is exit 1), or a 202 to a disable (applied at once, never
+queued), contradicts the service: exit 5, and the
 command is not run again before the keyset's versions and the tenant's
 open operations are read and what was written is confirmed outside it.
 The waits of create

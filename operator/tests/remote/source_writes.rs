@@ -15,7 +15,10 @@
 //! - after the write was sent, an error of the catalogue is exit 1
 //!   (`auth_unavailable` with `Retry-After: 1` included), `server_error`,
 //!   another `auth_unavailable`, a wrong status for the write, a cut-off or
-//!   no answer within the idle wait exit 5.
+//!   no answer within the idle wait exit 5;
+//! - without `--acknowledge-widening`, any 2xx to a create and the 202 to
+//!   an update or a disable, whole or cut off after it, contradict the
+//!   service: exit 5 of their own failure.
 //!
 //! Each test names, in a comment, the mutants it kills.
 
@@ -245,13 +248,6 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
     let name = r#"{"name":"jwks \u00e9""#;
     for (write, method, target, body, status) in [
         (
-            create(false),
-            "POST",
-            collection,
-            format!("{name}}} \n"),
-            "201 Created",
-        ),
-        (
             create(true),
             "POST",
             collection,
@@ -304,17 +300,117 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
         );
         assert!(wrote.seen.close_notify, "{method} {body}");
     }
+    // A create without the flag: sent as the file is (the service's 422 is
+    // its answer), its 201 a contradiction.
+    let wrote = write_answered(
+        &create(false),
+        response("201 Created", &applied(&created())),
+    );
+    let host = wrote.host.as_str();
+    assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED);
+    assert_eq!(
+        wrote.seen.requests,
+        [
+            instance_read(host),
+            sent("POST", collection, host, &format!("{name}}} \n"))
+        ]
+    );
+    assert!(wrote.seen.close_notify);
+}
+
+const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+
+// Mutants: a 2xx to a create sent without the acknowledgement, whole or cut
+// off after its status, taken as applied, pending or of another shape; a
+// 202 to an update sent without it, or to a disable, whole or cut off
+// after its status, taken as pending or of another shape; a 200 to such an
+// update, whole or cut off, or a status cut before its digits tell it is
+// 202, taken as the contradiction.
+#[test]
+fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
+    let cut = |status: &str, body: &str, keep: usize| {
+        let mut answer = response(status, body);
+        answer.truncate(keep);
+        answer
+    };
+    let queued = pending(&operation("trust_source_update"));
+    let queued_create = pending(&operation("trust_source_create"));
+    let short = SourceWrite::update(
+        value("ten_a"),
+        value("tsrc_1"),
+        br#"{"status":"disabled"}"#,
+        revision("7"),
+        false,
+    )
+    .unwrap();
+    let cut_off = RemoteError::WriteFailed(ReadFailure::CutOff);
+    for (write, answer, outcome) in [
+        (
+            create(false),
+            response("202 Accepted", &queued_create),
+            UNACKNOWLEDGED,
+        ),
+        (
+            create(false),
+            cut("201 Created", &applied(&created()), 60),
+            UNACKNOWLEDGED,
+        ),
+        (
+            create(false),
+            cut("201 Created", &applied(&created()), 10),
+            UNACKNOWLEDGED,
+        ),
+        (
+            update_at("7", false),
+            response("202 Accepted", &queued),
+            NEVER_PENDING,
+        ),
+        (short, response("202 Accepted", &queued), NEVER_PENDING),
+        (disable(), response("202 Accepted", &queued), NEVER_PENDING),
+        (
+            update_at("7", false),
+            cut("202 Accepted", &queued, 12),
+            NEVER_PENDING,
+        ),
+        (disable(), cut("202 Accepted", &queued, 40), NEVER_PENDING),
+        // A 200 is the service's own to an unacknowledged update; a status
+        // cut at `20` may be one.
+        (
+            update(false),
+            cut("200 OK", &applied(&source()), 40),
+            cut_off,
+        ),
+        (
+            update_at("7", false),
+            cut("202 Accepted", &queued, 11),
+            cut_off,
+        ),
+        (
+            update_at("7", true),
+            cut("202 Accepted", &queued, 40),
+            cut_off,
+        ),
+    ] {
+        let shown = String::from_utf8_lossy(&answer).into_owned();
+        let wrote = write_answered(&write, answer);
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, outcome, "{shown:?}");
+        assert!(error.is_unknown());
+        assert_eq!(wrote.seen.requests.len(), 2);
+    }
+    let wrote = write_answered(&update(false), response("200 OK", &applied(&source())));
+    assert!(matches!(wrote.result, Ok(Written::Applied(_))));
 }
 
 // Mutants: a 202 taken as applied, or a pending answer of 200 or 201
 // taken as pending; the pending operation's kind not checked against the
-// write's (a create's, an update's), or a disable's pending accepted; the
+// write's (a create's, an update's); the
 // revisions of the service's answers not checked (an applied source's,
 // a pending operation's expected revision).
 #[test]
 fn a_202_is_pending_never_applied() {
     for (write, answer) in [
-        (create(false), operation("trust_source_create")),
         (create(true), operation("trust_source_create")),
         (update_at("7", true), operation("trust_source_update")),
     ] {
@@ -328,18 +424,17 @@ fn a_202_is_pending_never_applied() {
     let shape = RemoteError::WriteFailed(ReadFailure::Shape);
     for (write, status, answer) in [
         (
-            create(false),
+            create(true),
             "202 Accepted",
             operation("trust_source_update"),
         ),
         (
-            update(false),
+            update(true),
             "202 Accepted",
             operation("trust_source_create"),
         ),
-        (disable(), "202 Accepted", operation("trust_source_update")),
         (
-            create(false),
+            create(true),
             "201 Created",
             operation("trust_source_create"),
         ),
@@ -353,9 +448,9 @@ fn a_202_is_pending_never_applied() {
     }
     // An applied answer with a 202, and a create's 201 to an update.
     for (write, status, source) in [
-        (create(false), "202 Accepted", created()),
+        (create(true), "202 Accepted", created()),
         (update(false), "201 Created", source()),
-        (create(false), "200 OK", created()),
+        (create(true), "200 OK", created()),
     ] {
         let wrote = write_answered(&write, response(status, &applied(&source)));
         assert_eq!(wrote.result.unwrap_err(), shape, "{status}");
@@ -366,7 +461,7 @@ fn a_202_is_pending_never_applied() {
     // revision 0, a pending update's not at the one sent or its plan of
     // another source. Each was sent: unknown (exit 5).
     for (write, status, answer) in [
-        (create(false), "201 Created", applied(&source())),
+        (create(true), "201 Created", applied(&source())),
         (update_at("4", false), "200 OK", applied(&source())),
         (update_at("2", false), "200 OK", applied(&source())),
         (
@@ -380,7 +475,7 @@ fn a_202_is_pending_never_applied() {
             applied(&source()),
         ),
         (
-            create(false),
+            create(true),
             "202 Accepted",
             pending(
                 &shared_body("operation_tenant")
@@ -424,7 +519,10 @@ fn each_answer_to_a_write_has_its_exit() {
         r#"{"error":"auth_unavailable"}"#
     )
     .into_bytes();
-    let mut cut = response("201 Created", &applied(&created()));
+    // A 2xx cut off to this unacknowledged create contradicts the service
+    // (`a_status_the_service_never_answers_unacknowledged_contradicts_it`):
+    // a refusal cut off is the lost answer.
+    let mut cut = response("409 Conflict", r#"{"error":"conflict"}"#);
     cut.truncate(cut.len() - 5);
     for (answer, outcome) in [
         (unavailable_once, RemoteError::NotApplied),

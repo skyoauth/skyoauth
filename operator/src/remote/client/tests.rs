@@ -930,11 +930,14 @@ fn an_early_answer_during_the_send_is_read_first() {
 // Mutants: a send that failed after the server began a 2xx answer (a
 // partial 201 or 204) reported as no 2xx (a keyset write the service
 // refuses would then give the lost answer's text, nothing written,
-// instead of the contradiction's); a partial refusal reported as a 2xx.
+// instead of the contradiction's); a partial refusal reported as a 2xx; a
+// partial 202 not reported as pending, or a 2xx cut before its digits tell
+// (`20`) reported as one.
 #[test]
 fn a_failed_send_reports_a_partial_2xx() {
     let request = write_request(vec![b'x'; 100 * 1024]);
     let created = http_response("201 Created", CANCELLED, true);
+    let queued = http_response("202 Accepted", CANCELLED, true);
     let empty = b"HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n";
     let refused = http_response(
@@ -942,27 +945,34 @@ fn a_failed_send_reports_a_partial_2xx() {
         r#"{"error":"widening_not_acknowledged"}"#,
         true,
     );
+    let (other, success, pending) = (Seen::Other, Seen::Success, Seen::Pending);
     for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::WouldBlock] {
         let failure = if kind == io::ErrorKind::WouldBlock {
             ReadFailure::IdleWait
         } else {
             ReadFailure::Io(kind)
         };
-        for (answer, success) in [
-            (&created[..30], true),
-            (&created[..13], true),
-            (&empty[..], true),
-            (&empty[..20], true),
+        for (answer, seen) in [
+            (&created[..30], success),
+            (&created[..13], success),
+            (&empty[..], success),
+            (&empty[..20], success),
             // Cut inside the status, once its `2` came: no other class.
-            (&created[..10], true),
-            (&created[..11], true),
-            (&refused[..30], false),
-            (&refused[..10], false),
+            (&created[..10], success),
+            (&created[..11], success),
+            // The 202 once its three digits came; before, any 2xx.
+            (&queued[..30], pending),
+            (&queued[..13], pending),
+            (&queued[..12], pending),
+            (&queued[..11], success),
+            (&b"HTTP/1.1 202x"[..], other),
+            (&refused[..30], other),
+            (&refused[..10], other),
             // Cut before the status's first digit: any class.
-            (&created[..9], false),
-            (&b"HTTP/1.1 2x"[..], false),
-            (&b"HTTP/1.1 2011"[..], false),
-            (&b"HTTP/1.0 201 "[..], false),
+            (&created[..9], other),
+            (&b"HTTP/1.1 2x"[..], other),
+            (&b"HTTP/1.1 2011"[..], other),
+            (&b"HTTP/1.0 201 "[..], other),
         ] {
             let (connection, mut server) = pair();
             let mut socket = Answering::new(20 * 1024, kind, Vec::new());
@@ -974,8 +984,8 @@ fn a_failed_send_reports_a_partial_2xx() {
                 host: "localhost:8443".to_owned(),
             };
             let shown = String::from_utf8_lossy(answer).into_owned();
-            let (error, seen) = session.write_seen(&request, &mut |_| {}).unwrap_err();
-            assert_eq!(seen, success, "{kind:?} {shown:?}");
+            let (error, received) = session.write_seen(&request, &mut |_| {}).unwrap_err();
+            assert_eq!(received, seen, "{kind:?} {shown:?}");
             assert_eq!(
                 error,
                 RemoteError::WriteFailed(failure),

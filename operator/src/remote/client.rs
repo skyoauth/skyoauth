@@ -118,7 +118,9 @@ use rustls::{AlertDescription, CertificateError, ClientConnection, Error as TlsE
 use super::{
     config::{Endpoint, Host, InstanceId, ServerName},
     decide::Mismatch,
-    http::{self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request},
+    http::{
+        self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request, Seen,
+    },
     tls::{ALPN_HTTP_1_1, ClientTls},
 };
 
@@ -280,12 +282,19 @@ pub enum ReadFailure {
     /// could not follow on the connection.
     Closed,
     /// A 2xx (success) status to a write the service refuses without
-    /// `acknowledge_widening` (a keyset version create or enable,
-    /// `service/src/trust/keyset.rs`, the gate), sent without it, whether
-    /// or not the rest of the response came whole: the service never
-    /// answers one so, so the answer contradicts it and the outcome is
-    /// unknown (S9b PR 2b).
+    /// `acknowledge_widening` (a keyset version create or enable, a trust
+    /// source create: `authorize_widening_write`,
+    /// `service/src/trust/write.rs`), sent without it, whether or not the
+    /// rest of the response came whole: the service never answers one so,
+    /// so the answer contradicts it and the outcome is unknown (S9b PR 2b).
     Unacknowledged,
+    /// The 202 (pending) status to a write sent without
+    /// `acknowledge_widening` that the service applies or refuses but
+    /// never queues without it (a trust source update or disable, a
+    /// keyset version disable), whether or not the rest of the response
+    /// came whole: the answer contradicts the service and the outcome is
+    /// unknown (S9b PR 2b).
+    UnacknowledgedPending,
     /// A 2xx (success) status to a keyset version create whose body lacks
     /// a `status`, an `effective_at` or an `expires_at` in the form the
     /// service takes (`service/src/admin_http/keysets.rs`, `CreateBody`,
@@ -502,6 +511,10 @@ impl ReadFailure {
             Self::Unacknowledged => f.write_str(
                 "it was answered with a 2xx (success) status without --acknowledge-widening, \
                  which the service never does",
+            ),
+            Self::UnacknowledgedPending => f.write_str(
+                "it was answered with a pending (202) status without --acknowledge-widening, \
+                 which the service never does for this write",
             ),
             Self::Unaccepted => f.write_str(
                 "it was answered with a 2xx (success) status although its body lacks a status, \
@@ -857,12 +870,14 @@ impl<S: Transport> Session<S> {
             .map_err(|(error, _)| error)
     }
 
-    /// [`Self::write`], its error paired with whether what was received
-    /// of the response before the error began with a 2xx (success) status
-    /// ([`http::success_status`]): a 204, or a 2xx cut off, too large or
-    /// otherwise malformed after its status line. Such a failure is still
-    /// exit 5, but the server took the write as a success, which a write
-    /// the service refuses can never be ([`super::KeysetWrite`]).
+    /// [`Self::write`], its error paired with what was received of the
+    /// response's status before the error ([`http::seen_status`]): a 2xx
+    /// (success) status, a 204 or a 2xx cut off, too large or otherwise
+    /// malformed after its status line, and whether it is the 202
+    /// (pending). Such a failure is still exit 5, but the server took the
+    /// write as a success (or as pending), which a write the service
+    /// refuses (or never queues) can never be ([`super::KeysetWrite`],
+    /// [`super::SourceWrite`]).
     ///
     /// # Errors
     ///
@@ -871,11 +886,11 @@ impl<S: Transport> Session<S> {
         &mut self,
         request: &Request,
         progress: &mut dyn FnMut(Step),
-    ) -> Result<(u16, Body), (RemoteError, bool)> {
+    ) -> Result<(u16, Body), (RemoteError, Seen)> {
         let phase = Phase::Write;
         progress(Step::Request);
         if !quiet(&mut self.connection, &mut self.socket, &self.deadline) {
-            return Err((RemoteError::WriteNotSent(NotSent::EarlyBytes), false));
+            return Err((RemoteError::WriteNotSent(NotSent::EarlyBytes), Seen::Other));
         }
         let bytes = request.bytes(&self.host, true);
         // Checked last, after the probe and the request's bytes: the time
@@ -885,7 +900,7 @@ impl<S: Transport> Session<S> {
             .left()
             .is_none_or(|left| left < self.deadline.idle)
         {
-            return Err((RemoteError::WriteNotSent(NotSent::TimeLeft), false));
+            return Err((RemoteError::WriteNotSent(NotSent::TimeLeft), Seen::Other));
         }
         let mut received = Vec::new();
         let cap = request.success_cap();
@@ -904,7 +919,7 @@ impl<S: Transport> Session<S> {
                 cap,
             ) {
                 Ok(response) => response,
-                Err(error) => return Err((error, http::success_status(&received))),
+                Err(error) => return Err((error, http::seen_status(&received))),
             },
             Err(SendFailure::Unsent(blocked)) => {
                 return Err((
@@ -914,7 +929,7 @@ impl<S: Transport> Session<S> {
                         Blocked::Io(kind) => NotSent::Io(kind),
                         Blocked::Eof | Blocked::Tls(_) => NotSent::Io(io::ErrorKind::Other),
                     }),
-                    false,
+                    Seen::Other,
                 ));
             }
             Err(SendFailure::Sent(blocked)) => {
@@ -934,14 +949,14 @@ impl<S: Transport> Session<S> {
                 match answer {
                     Some(response) => response,
                     None => {
-                        return Err((phase.blocked(blocked), http::success_status(&received)));
+                        return Err((phase.blocked(blocked), http::seen_status(&received)));
                     }
                 }
             }
         };
         progress(Step::Response(response.status));
         if !(200..300).contains(&response.status) {
-            return Err((write_refusal(&response), false));
+            return Err((write_refusal(&response), Seen::Other));
         }
         let answer = (response.status, Body(response.body.to_vec()));
         self.close();

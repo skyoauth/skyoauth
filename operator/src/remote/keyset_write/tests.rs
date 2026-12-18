@@ -421,7 +421,9 @@ const UNACCEPTED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unaccepted
 // over the cap) of an unacknowledged create or enable, or of a create of
 // an incomplete body, kept as that failure (whose reconcile says the
 // service refused it before writing), or another write's, or one before
-// any 2xx status, taken as the contradiction.
+// any 2xx status, taken as the contradiction; a failure after a 202 to a
+// disable kept, or one after another 2xx (or a status cut before its
+// digits tell) taken for it.
 #[test]
 fn a_failure_after_a_2xx_status_is_the_writes_contradiction() {
     let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
@@ -440,17 +442,24 @@ fn a_failure_after_a_2xx_status_is_the_writes_contradiction() {
         (incomplete(false), UNACKNOWLEDGED),
         (incomplete(true), UNACCEPTED),
     ] {
-        assert_eq!(write.failed(cut, true), contradiction, "{:?}", write.verb());
-        assert_eq!(write.failed(cut, false), cut, "{:?}", write.verb());
-        assert_eq!(
-            write.failed(RemoteError::WriteTotalWait, true),
-            contradiction
-        );
-    }
-    for write in [create(true), enable(true), disable()] {
-        for success in [false, true] {
-            assert_eq!(write.failed(cut, success), cut, "{:?}", write.verb());
+        for seen in [Seen::Success, Seen::Pending] {
+            assert_eq!(write.failed(cut, seen), contradiction, "{:?}", write.verb());
+            assert_eq!(
+                write.failed(RemoteError::WriteTotalWait, seen),
+                contradiction
+            );
         }
+        assert_eq!(write.failed(cut, Seen::Other), cut, "{:?}", write.verb());
+    }
+    for write in [create(true), enable(true)] {
+        for seen in [Seen::Other, Seen::Success, Seen::Pending] {
+            assert_eq!(write.failed(cut, seen), cut, "{:?}", write.verb());
+        }
+    }
+    let never_pending = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+    assert_eq!(disable().failed(cut, Seen::Pending), never_pending);
+    for seen in [Seen::Other, Seen::Success] {
+        assert_eq!(disable().failed(cut, seen), cut, "{seen:?}");
     }
 }
 
@@ -538,12 +547,7 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
         (create(true), 200, pending(&created)),
         (enable(true), 200, pending(&enabled)),
         (enable(true), 201, pending(&enabled)),
-        (disable(), 202, pending(&enabled)),
-        (
-            disable(),
-            202,
-            pending(&operation("ten_a", KEYSET_ENABLE_KIND, "7").replace("enable", "disable")),
-        ),
+        (disable(), 200, pending(&enabled)),
         (create(true), 202, pending(&enabled)),
         (enable(true), 202, pending(&created)),
         (
@@ -596,6 +600,17 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
         ),
     ] {
         refused(&write, status, &body);
+    }
+    // A disable is never gated: the service applies it at once, so a 202,
+    // whatever its body, contradicts it.
+    let never_pending = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+    for body in [
+        pending(&enabled),
+        pending(&operation("ten_a", KEYSET_ENABLE_KIND, "7").replace("enable", "disable")),
+        applied(&version("ten_a", "ks_1", "kv_1", "disabled", 8)),
+        b"{}".to_vec(),
+    ] {
+        assert_eq!(disable().answer(202, &body).unwrap_err(), never_pending);
     }
 }
 
