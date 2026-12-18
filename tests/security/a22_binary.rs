@@ -27,15 +27,28 @@
 //! **A22 partial: no claim.** Like the TLS tests, these are registered on
 //! A22's planned M1a stage and count for nothing until it says otherwise.
 //! Reads only: the write commands are not tested here.
+//!
+//! **No request count.** No test counts the requests the listener saw
+//! during a refused handshake: `ServedListener` has no counter (a
+//! production hook would be needed), the reads write nothing to the ledger
+//! or the audit chain, and a relay sees only ciphertext. A handshake
+//! refusal ends before any HTTP, so the evidence is the operator's exact
+//! alert message with an empty standard output, the unchanged ledger and
+//! audit head, and a control read by a good leaf afterwards.
 
-use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{collections::BTreeSet, ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-use serde_json::Value;
-use skyoauth_service::persistence::registry::AdminRole;
+use serde_json::{Value, json};
+use skyoauth_service::persistence::registry::{
+    self, AdminRole, AssertionProfile, EgressPurpose, JsonObject, NewEgressAllowlistEntry,
+    NewTenant, NewTrustSource, ReplayMode, Status, TrustSourceKind,
+};
 
 use super::{
     a22_tls::{INSTANCE_ID, READS, Stage, stage},
+    ledger::{assert_unchanged, ledger},
     tls_fixture::{CLIENT_CA_REF, PrivateDir},
+    wire_fixture::{SeededOperation, seed_operation},
 };
 use crate::harness::local_client_round_trip::{operator_bin, run_checked};
 
@@ -94,12 +107,17 @@ impl Workstation {
     /// `remote FAMILY COMMAND` of the binary with every connection flag,
     /// then `more`: the run, checked as the module's header says.
     fn run(&self, words: &[&str], more: &[&str]) -> Run {
+        self.run_as_instance(INSTANCE_ID, words, more)
+    }
+
+    /// [`Workstation::run`] with `--instance-id` `instance`.
+    fn run_as_instance(&self, instance: &str, words: &[&str], more: &[&str]) -> Run {
         let mut arguments: Vec<OsString> = ["remote"].iter().map(OsString::from).collect();
         arguments.extend(words.iter().map(OsString::from));
         for (flag, value) in [
             ("--endpoint", self.endpoint.as_str()),
             ("--server-name", SERVER_NAME),
-            ("--instance-id", INSTANCE_ID),
+            ("--instance-id", instance),
         ] {
             arguments.extend([flag.into(), value.into()]);
         }
@@ -171,5 +189,293 @@ async fn a22_pos_the_binary_reads_the_instance_operation_the_listener_serves() {
             stderr: String::new(),
         }
     );
+    stage.finish().await;
+}
+
+/// The next line of every run that exits 6 (`UNCHANGED_NEXT`).
+const UNCHANGED_NEXT: &str = "Nothing was changed by this command: it may be run again.\n";
+
+/// A refusal of the server's catalogue is exit 1 with its code, nothing on
+/// standard output.
+fn refused(command: &str, code: &str) -> Run {
+    Run {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("skyoauth-operator: remote {command}: refused by the server: {code}\n"),
+    }
+}
+
+/// `remote operations list --json` pages of the real listener, followed
+/// through `next` and `--after` as the operator sends them (`after` alone,
+/// never a `limit`): 101 more instance operations than the stage's `op_i1`,
+/// 102 in all, so the list is a first page of the default 100 and a second
+/// of 2, in ID byte-wise order. Every page is one line of exactly
+/// `{operations, next, result}`; the first page's `next` is its last ID,
+/// which the binary sends back, and the second's is `null`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_pos_the_binary_pages_through_the_operations_the_listener_serves() {
+    const EXTRA: usize = 101;
+    let (stage, workstation) = enrolled().await;
+    for n in 0..EXTRA {
+        let id = format!("op_p{n:03}");
+        let Value::Object(plan) = serde_json::json!({"requester_credential_id": "crd_first"})
+        else {
+            unreachable!()
+        };
+        seed_operation(
+            &stage.pool,
+            &SeededOperation {
+                id: &id,
+                tenant: None,
+                actor: "adm_first",
+                kind: "instance_security_policy_update",
+                plan,
+                approves: None,
+            },
+        )
+        .await;
+    }
+    // The pages, in order: the instance operations by ID byte-wise (the
+    // lists' order, `docs/contracts/public-api.md`), a default page of
+    // 100, then the 2 behind it.
+    let mut expected: Vec<String> = (0..EXTRA).map(|n| format!("op_p{n:03}")).collect();
+    expected.push("op_i1".to_owned());
+    expected.sort();
+    let mut pages: Vec<Vec<String>> = Vec::new();
+    let mut nexts: Vec<Value> = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut more = vec!["--json"];
+        if let Some(after) = &after {
+            more.extend(["--after", after]);
+        }
+        let run = workstation.run(&["operations", "list"], &more);
+        assert_eq!(run.code, 0, "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        assert_eq!(run.stdout.matches('\n').count(), 1, "one line: {run:?}");
+        let page: Value = serde_json::from_str(&run.stdout).unwrap();
+        let members: BTreeSet<&str> = page
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            members,
+            BTreeSet::from(["next", "operations", "result"]),
+            "{run:?}"
+        );
+        assert_eq!(page["result"], "ok");
+        pages.push(
+            page["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|operation| operation["id"].as_str().unwrap().to_owned())
+                .collect(),
+        );
+        nexts.push(page["next"].clone());
+        assert!(pages.len() <= 3, "the pages do not end: {nexts:?}");
+        match page["next"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        pages,
+        [expected[..100].to_vec(), expected[100..].to_vec()],
+        "{nexts:?}"
+    );
+    assert_eq!(nexts, [json!(expected[99]), Value::Null]);
+    stage.finish().await;
+}
+
+/// A chain no credential names is the server's 401: the instance read is
+/// answered `unauthenticated`, so the command is exit 1 with that code
+/// and nothing on standard output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_an_unenrolled_certificate_is_refused_unauthenticated() {
+    let stage = stage().await;
+    let workstation = Workstation::new(&stage, "client_ed25519");
+    let before = ledger(&stage.pool).await;
+    let run = workstation.run(&["operations", "list"], &[]);
+    assert_eq!(run, refused("operations list", "unauthenticated"));
+    let run = workstation.run(&["operations", "get"], &["--operation", "op_i1"]);
+    assert_eq!(run, refused("operations get", "unauthenticated"));
+    assert_unchanged("the refused reads", &before, &ledger(&stage.pool).await);
+    stage.finish().await;
+}
+
+/// Another installation's instance ID is exit 1 before any operation is
+/// asked: the server's `instance_id` is not `--instance-id`, and neither
+/// ID is printed (the run's checks cover the workstation's own strings;
+/// the stage's ID is checked here).
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_another_instance_id_stops_at_the_identity() {
+    const OTHER: &str = "019a9f3c-5b2e-7c41-9d8e-0000000b33f2";
+    let (stage, workstation) = enrolled().await;
+    let before = ledger(&stage.pool).await;
+    for (words, more) in [
+        (vec!["operations", "list"], vec![]),
+        (vec!["operations", "get"], vec!["--operation", "op_i1"]),
+    ] {
+        let run = workstation.run_as_instance(OTHER, &words, &more);
+        assert_eq!(
+            run,
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "skyoauth-operator: remote {} {}: the server's instance_id is not \
+                     --instance-id: this endpoint is not the expected installation, or \
+                     --instance-id is wrong\n",
+                    words[0], words[1]
+                ),
+            }
+        );
+        assert!(!run.stderr.contains(INSTANCE_ID) && !run.stderr.contains(OTHER));
+    }
+    assert_unchanged("the mismatches", &before, &ledger(&stage.pool).await);
+    stage.finish().await;
+}
+
+/// A leaf of another CA, enrolled as an instance `security_admin` all the
+/// same, is refused in the handshake: the binary is exit 6 with the
+/// operator's documented message naming the alert `UnknownCA`, its
+/// next line, and nothing on standard output; the ledger is unchanged.
+/// The control, `client_ed25519`, reads on the same listener afterwards.
+/// (No request counter: the harness's own `a22_tls` refusals assert the
+/// handshake's end, and nothing the binary prints is an answer.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_a_certificate_of_another_ca_ends_in_the_handshake() {
+    let (stage, good) = enrolled().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage
+        .enroll("client_unrelated_ca", CLIENT_CA_REF, sec)
+        .await;
+    let other = Workstation::new(&stage, "client_unrelated_ca");
+    let before = ledger(&stage.pool).await;
+    for words in [["operations", "list"], ["operations", "get"]] {
+        let more: &[&str] = if words[1] == "get" {
+            &["--operation", "op_i1"]
+        } else {
+            &[]
+        };
+        let run = other.run(&words, more);
+        assert_eq!(
+            run,
+            Run {
+                code: 6,
+                stdout: String::new(),
+                stderr: format!(
+                    "skyoauth-operator: remote {} {}: the instance read was sent, but the \
+                     server ended the connection with the TLS alert UnknownCA (a refused \
+                     client certificate ends so)\n{UNCHANGED_NEXT}",
+                    words[0], words[1]
+                ),
+            }
+        );
+    }
+    assert_unchanged(
+        "the refused handshakes",
+        &before,
+        &ledger(&stage.pool).await,
+    );
+    let run = good.run(&["operations", "list"], &["--json"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    stage.finish().await;
+}
+
+/// A tenant's `trust_admin` reads its own tenant's trust sources through
+/// the binary, and the same command with only `--tenant` changed is the
+/// 403 of a tenant it does not hold (A49): `ten_zzz`, which does not
+/// exist, and `ten_b`, which does, are each exit 1 `forbidden` for the list
+/// and for the single read, with the ledger unchanged. The controls come
+/// first: list and get of `ten_a`'s seeded source are exit 0 with that
+/// source, so the refusal is the tenant's and not the role's or the
+/// route's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_of_a_tenant_trust_admin_on_another_tenant_is_forbidden() {
+    let stage = stage().await;
+    for tenant in ["ten_a", "ten_b"] {
+        registry::test_support::create_tenant(
+            &stage.pool,
+            &NewTenant {
+                id: tenant.into(),
+                name: format!("Tenant {tenant}"),
+                secret_namespace: tenant.replace("ten_", "ns_"),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    registry::test_support::create_egress_allowlist_entry(
+        &stage.pool,
+        &NewEgressAllowlistEntry {
+            id: "egr_a22_sources".into(),
+            purpose: EgressPurpose::OidcDiscovery,
+            exact_destination: "https://issuer.example/.well-known/openid-configuration".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_trust_source(
+        &stage.pool,
+        &NewTrustSource {
+            id: "tsrc_a22".into(),
+            tenant_id: "ten_a".into(),
+            name: "a22-source-of-ten_a".into(),
+            kind: TrustSourceKind::OidcDiscovery,
+            exact_issuer: "https://issuer.example".into(),
+            discovery_url: Some("https://issuer.example/.well-known/openid-configuration".into()),
+            jwks_keyset_id: None,
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://identity.example.com".into()],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds: JsonObject::new(),
+            assertion_profile: AssertionProfile::OnDemandJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::SingleUse,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let trust = Some((AdminRole::TrustAdmin, Some("ten_a")));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, trust).await;
+    let workstation = Workstation::new(&stage, "client_ed25519");
+
+    let run = workstation.run(&["trust-sources", "list"], &["--tenant", "ten_a", "--json"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let page: Value = serde_json::from_str(&run.stdout).unwrap();
+    let sources = page["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{run:?}");
+    assert_eq!(sources[0]["id"], "tsrc_a22", "{run:?}");
+    let run = workstation.run(
+        &["trust-sources", "get"],
+        &["--tenant", "ten_a", "--source", "tsrc_a22", "--json"],
+    );
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let source: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(source["id"], "tsrc_a22", "{run:?}");
+
+    let before = ledger(&stage.pool).await;
+    for tenant in ["ten_zzz", "ten_b"] {
+        let run = workstation.run(&["trust-sources", "list"], &["--tenant", tenant]);
+        assert_eq!(run, refused("trust-sources list", "forbidden"), "{tenant}");
+        let run = workstation.run(
+            &["trust-sources", "get"],
+            &["--tenant", tenant, "--source", "tsrc_a22"],
+        );
+        assert_eq!(run, refused("trust-sources get", "forbidden"), "{tenant}");
+    }
+    assert_unchanged("the refused reads", &before, &ledger(&stage.pool).await);
     stage.finish().await;
 }

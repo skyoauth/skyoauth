@@ -573,8 +573,8 @@ mod tests {
         assert_eq!(OPERATIONS_PAGE_BUDGET, MIB);
     }
 
-    /// A single operation larger than the budget is listed alone, its
-    /// page over the budget: with `next` `null` when nothing follows it,
+    /// A page of one operation is listed alone whatever its size, even
+    /// over the budget: with `next` `null` when nothing follows it,
     /// and with its ID when one does (fetched and left out, or `more`).
     #[test]
     fn a_single_operation_over_the_budget_is_listed_alone() {

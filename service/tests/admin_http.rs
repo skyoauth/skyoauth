@@ -1075,9 +1075,9 @@ async fn lists_come_in_bounded_pages() {
 /// the operation that would take its body past the budget, whatever
 /// `limit` allows, its `next` the last ID listed, and the page after that
 /// cursor starts with the operation left out, so the pages neither skip
-/// nor repeat one. A single operation larger than the budget is listed
-/// alone, its page over the budget, with `next` `null` when nothing follows
-/// it and its ID when one does. On the instance path and on a tenant's,
+/// nor repeat one. A page of one operation is listed alone whatever its
+/// size, even over the budget, with `next` `null` when nothing follows it
+/// and its ID when one does. On the instance path and on a tenant's,
 /// for the instance `security_admin` and for the tenant's requester.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
