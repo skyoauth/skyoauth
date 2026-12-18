@@ -868,11 +868,12 @@ mod tests {
             ),
         );
         // The operator reads (S9b PR 5a): an operator and a page of two
-        // with `next` set, as the list writes a full page; a revoked
-        // credential, whole, its trust anchor reference with characters the
-        // writer escapes and a non-ASCII one, and a last page of two
-        // summaries of the same operator; an instance and a tenant role
-        // binding, and a full page of two.
+        // with `next` set, as the list writes a full page at limit 2; a
+        // revoked credential, whole, its trust anchor reference with
+        // characters the writer escapes and a non-ASCII one, and a last
+        // page of two summaries of the same operator (`next` null); an
+        // instance and a tenant role binding, and a full page of two at
+        // limit 2.
         let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
         let operator = |id: &str, status| {
             OperatorObject::try_from(AdminIdentity {

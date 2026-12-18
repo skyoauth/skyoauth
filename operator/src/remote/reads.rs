@@ -280,10 +280,18 @@ const ROLES: [&str; 5] = [
 /// `egress_allowlist_entry_id_octet_length_check`,
 /// `service/migrations/0005_operator.sql` l.65-66), a keyset version's
 /// (`trust_keyset_version_id_octet_length_check`,
-/// `service/migrations/0004_trust_binding_grant.sql` l.96-98) and an admin
+/// `service/migrations/0004_trust_binding_grant.sql` l.96-98), an admin
 /// credential's, an egress plan's `requester_credential_id`
 /// (`admin_credential_id_octet_length_check`, `0005_operator.sql`
-/// l.112-114): `octet_length(id) <= 255`.
+/// l.112-114), an operator's (`admin_identity_id_octet_length_check`,
+/// l.102-104) and so a credential's and a binding's `admin_id`
+/// (`admin_credential_admin_id_octet_length_check`, l.115-118;
+/// `admin_role_binding_admin_id_octet_length_check`, l.170-173), a role
+/// binding's (`admin_role_binding_id_octet_length_check`, l.167-169) and a
+/// binding's `tenant_id` (`admin_role_binding_tenant_id_octet_length_check`,
+/// l.177-180; a tenant's `CHECK (id <> '')`,
+/// `service/migrations/0002_foundation.sql` l.72): `octet_length(id) <=
+/// 255`.
 pub(super) const MAX_ID_BYTES: usize = 255;
 
 /// The prefix of every actor ID reserved for an offline recovery key: a copy
@@ -842,8 +850,13 @@ fn is_scope(members: &[(String, Value)]) -> bool {
 /// one (`canonical_public_identity`, `service/src/identity.rs`):
 /// [`PUBLIC_IDENTITY_PREFIX`] and the 64 lowercase hexadecimal digits of a
 /// SHA-256 digest. The column takes any string of 1 to 2048 bytes
-/// (`service/migrations/0005_operator.sql` l.127-129), but no write of the
-/// service stores another: only its `test-support` bootstrap input does.
+/// (`service/migrations/0005_operator.sql` l.127-129), but no production
+/// write of the service stores another: only its test sources do, the
+/// `test-support` bootstrap input, the `test-support`
+/// `create_admin_credential` (`service/src/persistence/registry/
+/// test_support.rs`, an identity string as given) and the test-only
+/// recovery `IssueChallenge` (`service/src/persistence/registry/
+/// recovery.rs`, whose plan's identity a restore enrolls as given).
 fn is_public_identity(text: &str) -> bool {
     text.strip_prefix(PUBLIC_IDENTITY_PREFIX)
         .is_some_and(|digest| {

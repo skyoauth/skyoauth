@@ -685,7 +685,7 @@ mod unix {
                 "operator-roles",
                 "get",
                 &["--binding", "arb_1"],
-                binding("arb_1", "owner", "null"),
+                binding("arb_1", "owner", r#""ten_a""#),
             ),
             (
                 "operator-roles",
@@ -745,6 +745,42 @@ mod unix {
             &["--binding", "arb_1"],
             shared("operator_roles_page"),
         ));
+        // Each flag reaches its check: a get answered with another ID than
+        // the one asked, a list answered with its `--after` itself.
+        cases.extend([
+            (
+                "operators",
+                "get",
+                &["--operator", "adm_2"][..],
+                operator("adm_1"),
+            ),
+            (
+                "credentials",
+                "get",
+                &["--operator", "adm_1", "--credential", "crd_2"],
+                credential("adm_1", identity, "enabled", "null"),
+            ),
+            (
+                "credentials",
+                "list",
+                &["--operator", "adm_1", "--after", "crd_1"],
+                page(
+                    "credentials",
+                    &[summary("crd_1", "adm_1", "enabled", "null")],
+                    "null",
+                ),
+            ),
+            (
+                "operator-roles",
+                "list",
+                &["--after", "arb_1"],
+                page(
+                    "operator_roles",
+                    &[binding("arb_1", "auditor", "null")],
+                    "null",
+                ),
+            ),
+        ]);
         for (family, command, more, body) in &cases {
             let (run, _, _) = ask_read(
                 &words(family, command),
@@ -801,22 +837,33 @@ mod unix {
     // with its body; a get's 404 not the existing refusal.
     #[test]
     fn each_refusal_of_an_operator_read_is_exit_1() {
-        for (status, code) in [
+        // Each route's refusals as the service gives them: a 404 only where
+        // the path names an ID (an operator, its credential, a binding; the
+        // credentials list's operator too), never for the two instance
+        // lists, which are refused 401 or 503 instead.
+        let named: &[(&str, &str)] = &[
             ("403 Forbidden", "forbidden"),
             ("404 Not Found", "not_found"),
+        ];
+        let listed: &[(&str, &str)] = &[
+            ("403 Forbidden", "forbidden"),
+            ("401 Unauthorized", "unauthenticated"),
+            ("503 Service Unavailable", "auth_unavailable"),
+        ];
+        for (family, command, more, refusals) in [
+            ("operators", "list", &[][..], listed),
+            ("operators", "get", &["--operator", "adm_1"], named),
+            ("credentials", "list", &["--operator", "adm_1"], named),
+            (
+                "credentials",
+                "get",
+                &["--operator", "adm_1", "--credential", "crd_1"],
+                named,
+            ),
+            ("operator-roles", "list", &[], listed),
+            ("operator-roles", "get", &["--binding", "arb_1"], named),
         ] {
-            for (family, command, more) in [
-                ("operators", "list", &[][..]),
-                ("operators", "get", &["--operator", "adm_1"]),
-                ("credentials", "list", &["--operator", "adm_1"]),
-                (
-                    "credentials",
-                    "get",
-                    &["--operator", "adm_1", "--credential", "crd_1"],
-                ),
-                ("operator-roles", "list", &[]),
-                ("operator-roles", "get", &["--binding", "arb_1"]),
-            ] {
+            for (status, code) in refusals {
                 let error = response(status, &format!("{{\"error\":\"{code}\"}}"));
                 let (run, seen, _) = ask_read(&words(family, command), more, error, &["adm_1"]);
                 assert_eq!(

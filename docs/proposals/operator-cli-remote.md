@@ -2777,7 +2777,12 @@ Left open: the writes (PRs 5b to 5d) and the approve's check of the four
 operator kinds. What the store allows and the service never writes: a
 `public_identity` in another form (the column checks only its length; the
 service derives every one as `spki-sha256:` and the hex SHA-256 of the
-key, and only its `test-support` bootstrap input stores another, so a
+key in every production write; only its test sources store another: the
+`test-support` bootstrap input, the `test-support`
+`create_admin_credential` (`service/src/persistence/registry/
+test_support.rs`, an identity string as given) and the test-only
+recovery `IssueChallenge` (`service/src/persistence/registry/
+recovery.rs`, whose plan's identity a restore enrolls as given), so a
 test that seeds one is exit 6 here), and a `disabled` credential with no
 `revoked_at` (every disable of the service sets both; the client takes
 it, as the column's check does).
