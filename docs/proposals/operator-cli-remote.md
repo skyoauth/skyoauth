@@ -1039,15 +1039,29 @@ of a create, and not a second pending operation. As D2 (ruling 1), after
 exit 5 the command prints, on standard error, what to run, and never runs
 it itself; one write per invocation, never repeated:
 
+- **First, let the request settle** (as built for the trust source writes,
+  S9b PR 1b-b): a lost answer can leave the request in flight, and each
+  read below is its own snapshot, so the request can commit a pending
+  operation between two reads without advancing the object's revision,
+  and an empty list with an unchanged revision would then queue a second
+  proposal. The reads start only after the request has settled: at least
+  the write class's request deadline (50 s at the listener's default
+  bounds, longer where they are raised: [Timeouts](#timeouts)) plus
+  `--idle-wait` after the command ended.
 - **Updates** (a PATCH or disable with an expected revision): first, for
   an update the server may have gated (a binding or grant update that is
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
-  N10). An operation is this update only when its expected revision and
-  the values in its plan match the write's: two proposals can target one
-  object at one revision with different values, and the first may be
-  pending while the second never arrived (as built in S9b PR 1b-b). Then
+  N10). As built in S9b PR 1b-b: only an operation whose expected
+  revision and plan values match the write's is equivalent to it (two
+  proposals can target one object at one revision with different values),
+  and even an equivalent one may be an earlier acknowledged command's, so
+  the operator checks its `actor_id` and `expires_at` before relying on
+  it or cancelling it; a trust source write without
+  `--acknowledge-widening` leaves nothing pending (the service applies a
+  disable-only update and refuses any other unacknowledged write), so its
+  reconcile skips this step. Then
   read the object (the toggle reads the instance security
   policy's `GET`), through the family's single-object `GET` (each family
   on the router has one,
@@ -1091,7 +1105,11 @@ it itself; one write per invocation, never repeated:
 - **Gated writes**: list the open operations (`remote operations list`,
   instance or tenant) for one of the write's kind and plan. An open
   operation found: do not send the write again; let it be approved or
-  cancel it. None found does not mean nothing was written: under
+  cancel it, after checking its `actor_id` and `expires_at`, since an
+  equivalent operation may be an earlier command's (as built in S9b PR
+  1b-b; the list prints each operation's members, its plan included, so
+  `remote operations get` is not needed to compare it). None found does
+  not mean nothing was written: under
   `single_actor_mode` (or with the toggle off) the write may have applied
   at once and left no operation. Then a gated update, whose target it
   knows, reads that target as for updates (its family's single-object
@@ -1523,17 +1541,24 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the object and compare its revision and values, `remote trust-sources
   get`) and of `conflict` (create: find the source by its natural key, its
   name, in `remote trust-sources list --tenant`). Exit 5 adds `Reconcile
-  first:` with the reads for the verb: for a create, the tenant's open
-  operations (every page) for a pending `trust_source_create` whose plan
-  (`remote operations get`) holds the body's values, then the sources by
-  name, a source of that name being this create only with the body's
-  values; for an update, the open operations for a pending
-  `trust_source_update` of `--source` whose `expected_revision` is
-  `--expected-revision` and whose plan holds the body's values (two
-  proposals can target one source at one revision with different values,
-  so a pending update of the source alone is not this attempt), then the
-  source's revision; for a disable, never gated, the source's revision and
-  status only (past it and disabled, the source is disabled, by this
+  first:`, which starts with waiting until the request has settled (at
+  least the write's request deadline, 50 s at the listener's default
+  bounds, plus `--idle-wait` after the command ended: each read is its own
+  snapshot, and a request still in flight can commit between them), then
+  the reads for the verb. Without `--acknowledge-widening` nothing can be
+  pending from the command (the service refuses an unacknowledged create
+  and applies a disable-only update or refuses any other), so the text
+  skips the open operations: a create finds the source by name, an update
+  reads the source's revision. With the flag, it first lists the open
+  operations (`remote operations list` prints each one's `actor_id`,
+  `expected_revision`, `expires_at` and plan, so `get` is not needed) for
+  a pending operation of the write's kind whose plan holds the body's
+  values (and, for an update, `--source`, at `--expected-revision`): an
+  equivalent proposal, perhaps an earlier command's, whose `actor_id` and
+  `expires_at` the operator checks before relying on it or cancelling it,
+  and never runs the command again while it is pending; then the source as
+  without the flag. A disable, never gated, reads the source's revision
+  and status only (past it and disabled, the source is disabled, by this
   disable or another write: not run again). None of those reads is run by
   the command.
   A write the server answered whose output cannot be written is exit 3,

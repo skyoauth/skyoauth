@@ -317,43 +317,110 @@ fn pending(operation: &Object, json: bool) -> String {
     out
 }
 
+/// The first step of a reconcile that reads: a lost answer can leave the
+/// request in flight, and each read is its own snapshot, so the reads wait
+/// until it has settled. The write class's request deadline is the S7
+/// listener's (50 s at its default bounds; the remote client proposal,
+/// "Timeouts"), and `--idle-wait` the client's own wait for an answer.
+macro_rules! settled {
+    () => {
+        "Reconcile first: wait until the request has settled, at least the write's request \
+         deadline (50 s at the listener's default bounds, longer where they are raised) plus \
+         --idle-wait after this command ended. Then "
+    };
+}
+
+/// What the open operations list prints of each operation, enough to
+/// compare it with the write without `remote operations get`.
+macro_rules! listed {
+    () => {
+        "list the tenant's open operations with remote operations list --tenant, every page \
+         (follow next), which prints each operation's actor_id, expected_revision, expires_at \
+         and plan: "
+    };
+}
+
+/// What an equivalent pending proposal means: perhaps an earlier
+/// acknowledged command's, so its origin is checked before it is relied on
+/// or cancelled.
+macro_rules! equivalent {
+    () => {
+        "is an equivalent proposal, perhaps of an earlier command: check its actor_id and \
+         expires_at before you rely on it or cancel it, and do not run this command again while \
+         it is pending. "
+    };
+}
+
+/// What a source found by a create's name means.
+macro_rules! found {
+    () => {
+        "A source of that name with the values of this body means a create committed: do not \
+         run it again; with other values, another write made it: review before writing."
+    };
+}
+
 /// What to run, after a trust source write's exit 5, before it is run
-/// again ("Reconcile first"): never run by the command itself.
+/// again ("Reconcile first"): never run by the command itself. Without
+/// `--acknowledge-widening` the service refuses every create and leaves no
+/// update pending (it applies a disable-only one and refuses any other),
+/// so only a write with the flag can have left a pending operation, and
+/// even then an equivalent one may be an earlier command's.
 const fn reconcile(write: &SourceWriteFlags) -> &'static str {
     match write {
-        SourceWriteFlags::Create { .. } => {
-            "Reconcile first: list the tenant's open operations with remote operations list \
-             --tenant, every page (follow next), for a pending trust_source_create, and read \
-             each with remote operations get: only one whose plan holds the values of this body \
-             is this attempt (another pending create, even of the same name, is another \
-             proposal); one that matches means do not run this command again (it waits for its \
-             approval, or cancel it). Then find the source by its name in remote trust-sources \
-             list --tenant, every page: a source of that name with the values of this body means \
-             the create committed, do not run it again; with other values, another write made \
-             it: review before writing. None of either does not prove nothing was written: \
-             compare before repeating."
-        }
-        SourceWriteFlags::Update { .. } => {
-            "Reconcile first: list the tenant's open operations with remote operations list \
-             --tenant, every page (follow next), for a pending trust_source_update of --source, \
-             and read each with remote operations get: only one whose expected_revision is \
-             --expected-revision and whose plan holds the values of this body is this attempt \
-             (another pending update of the source, even at the same revision, is another \
-             proposal); one that matches means do not run this command again (it waits for its \
-             approval, or cancel it). Then read the source with remote trust-sources get (the \
-             same --tenant and --source): its revision still --expected-revision with no \
-             matching pending update means the update was not applied and may be run again; \
-             past it with the values sent, it committed: do not run it again; past it with \
-             other values, another write intervened: review before writing."
-        }
-        SourceWriteFlags::Disable { .. } => {
-            "Reconcile first: read the source with remote trust-sources get (the same --tenant \
-             and --source): its revision still --expected-revision means the disable was not \
-             applied and may be run again; past it and disabled, the source is disabled (by \
-             this disable or by another write): do not run it again; past it and not disabled, \
-             another write intervened: review before writing. A disable is never gated: no \
-             pending operation is this attempt."
-        }
+        SourceWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!(),
+            "find the source by its name in remote trust-sources list --tenant, every page. \
+             Without --acknowledge-widening the service leaves no create pending, so no pending \
+             operation is from this command. ",
+            found!(),
+            " Run it again only if none is found."
+        ),
+        SourceWriteFlags::Create { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_source_create whose plan holds the values of this body ",
+            equivalent!(),
+            "Then find the source by its name in remote trust-sources list --tenant, every \
+             page. ",
+            found!(),
+            " Run it again only if neither is found."
+        ),
+        SourceWriteFlags::Update {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!(),
+            "read the source with remote trust-sources get (the same --tenant and --source). \
+             Without --acknowledge-widening the service applies only a disable-only update, \
+             refuses any other and leaves none pending, so no pending operation is from this \
+             command. Its revision still --expected-revision means the update was not applied \
+             and may be run again; past it with the values sent, it committed: do not run it \
+             again; past it with other values, another write intervened: review before writing."
+        ),
+        SourceWriteFlags::Update { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_source_update whose expected_revision is --expected-revision and \
+             whose plan holds --source and the values of this body ",
+            equivalent!(),
+            "Then read the source with remote trust-sources get (the same --tenant and \
+             --source): its revision still --expected-revision with no equivalent proposal \
+             means the update was not applied and may be run again; past it with the values \
+             sent, it committed: do not run it again; past it with other values, another write \
+             intervened: review before writing."
+        ),
+        SourceWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the source with remote trust-sources get (the same --tenant and --source): \
+             its revision still --expected-revision means the disable was not applied and may \
+             be run again; past it and disabled, the source is disabled (by this disable or by \
+             another write): do not run it again; past it and not disabled, another write \
+             intervened: review before writing. A disable is never gated: no pending operation \
+             is from it."
+        ),
     }
 }
 

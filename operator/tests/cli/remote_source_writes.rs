@@ -569,14 +569,14 @@ mod unix {
                 "create",
                 &[][..],
                 response("201 Created", &applied()),
-                "for a pending trust_source_create",
+                "the service leaves no create pending",
             ),
             // The source at 4: not one more than 4, nor than 2.
             (
                 "update",
                 &["--expected-revision", "4"][..],
                 response("200 OK", &applied()),
-                "for a pending trust_source_update",
+                "the service applies only a disable-only update",
             ),
             (
                 "disable",
@@ -595,21 +595,21 @@ mod unix {
                 "create",
                 &[][..],
                 response("202 Accepted", &other_create),
-                "for a pending trust_source_create",
+                "the service leaves no create pending",
             ),
             // An update at 3 answered with the operation at 7.
             (
                 "update",
                 &[][..],
                 response("202 Accepted", &pending("trust_source_update")),
-                "for a pending trust_source_update",
+                "the service applies only a disable-only update",
             ),
             // An update at 7 answered with another source's operation.
             (
                 "update",
                 &["--expected-revision", "7"][..],
                 response("202 Accepted", &other_source),
-                "for a pending trust_source_update",
+                "the service applies only a disable-only update",
             ),
         ] {
             let (printed, seen) = run(command, more, FILE.as_bytes(), answer);
@@ -800,90 +800,110 @@ mod unix {
             assert_eq!(seen.requests.len(), 2);
         }
 
-        let (printed, seen) = run(
-            "create",
-            &[],
-            body,
-            response("500 Internal Server Error", r#"{"error":"server_error"}"#),
-        );
-        assert_eq!(printed.code, 5, "{printed:?}");
-        assert_eq!(seen.requests.len(), 2);
-        assert!(printed.stdout.is_empty());
-        // A create's pending operation is this attempt only by its plan's
-        // values, and a source of its name only with the values sent.
-        assert!(
-            printed.stderr.ends_with(
-                "\nReconcile first: list the tenant's open operations with remote operations \
-                 list --tenant, every page (follow next), for a pending trust_source_create, and \
-                 read each with remote operations get: only one whose plan holds the values of \
-                 this body is this attempt (another pending create, even of the same name, is \
-                 another proposal); one that matches means do not run this command again (it \
-                 waits for its approval, or cancel it). Then find the source by its name in \
-                 remote trust-sources list --tenant, every page: a source of that name with the \
-                 values of this body means the create committed, do not run it again; with \
-                 other values, another write made it: review before writing. None of either \
-                 does not prove nothing was written: compare before repeating.\n"
+        // Each unknown outcome's reconcile: first let the request settle
+        // (each read is its own snapshot, and the request may still be in
+        // flight). Only a write with --acknowledge-widening can have left a
+        // pending operation, and an equivalent one may be an earlier
+        // command's, so it is checked, never called this attempt; a disable
+        // is never gated.
+        let settle = "\nReconcile first: wait until the request has settled, at least the \
+                      write's request deadline (50 s at the listener's default bounds, longer \
+                      where they are raised) plus --idle-wait after this command ended. Then ";
+        let listed = "list the tenant's open operations with remote operations list --tenant, \
+                      every page (follow next), which prints each operation's actor_id, \
+                      expected_revision, expires_at and plan: ";
+        let equivalent = "is an equivalent proposal, perhaps of an earlier command: check its \
+                          actor_id and expires_at before you rely on it or cancel it, and do \
+                          not run this command again while it is pending. ";
+        let found = "A source of that name with the values of this body means a create \
+                     committed: do not run it again; with other values, another write made it: \
+                     review before writing.";
+        let source = "with remote trust-sources get (the same --tenant and --source)";
+        let updated = "the update was not applied and may be run again; past it with the values \
+                       sent, it committed: do not run it again; past it with other values, \
+                       another write intervened: review before writing.\n";
+        let server_error = || response("500 Internal Server Error", r#"{"error":"server_error"}"#);
+        for (command, more, answer, reconcile) in [
+            (
+                "create",
+                &[][..],
+                server_error(),
+                format!(
+                    "{settle}find the source by its name in remote trust-sources list --tenant, \
+                     every page. Without --acknowledge-widening the service leaves no create \
+                     pending, so no pending operation is from this command. {found} Run it \
+                     again only if none is found.\n"
+                ),
             ),
-            "{printed:?}"
-        );
-        // An update answered 500: unknown, its reconcile the open
-        // operations first, each compared by its expected revision and its
-        // plan's values (another proposal can be pending for the same
-        // source at the same revision), then the source's revision.
-        let (printed, seen) = run(
-            "update",
-            &[],
-            body,
-            response("500 Internal Server Error", r#"{"error":"server_error"}"#),
-        );
-        assert_eq!(printed.code, 5, "{printed:?}");
-        assert_eq!(seen.requests.len(), 2);
-        assert!(printed.stdout.is_empty());
-        assert!(
-            printed
-                .stderr
-                .starts_with("skyoauth-operator: remote trust-sources update: "),
-            "{printed:?}"
-        );
-        assert!(
-            printed.stderr.ends_with(
-                "\nReconcile first: list the tenant's open operations with remote operations \
-                 list --tenant, every page (follow next), for a pending trust_source_update of \
-                 --source, and read each with remote operations get: only one whose \
-                 expected_revision is --expected-revision and whose plan holds the values of \
-                 this body is this attempt (another pending update of the source, even at the \
-                 same revision, is another proposal); one that matches means do not run this \
-                 command again (it waits for its approval, or cancel it). Then read the source \
-                 with remote trust-sources get (the same --tenant and --source): its revision \
-                 still --expected-revision with no matching pending update means the update was \
-                 not applied and may be run again; past it with the values sent, it committed: \
-                 do not run it again; past it with other values, another write intervened: \
-                 review before writing.\n"
+            (
+                "create",
+                &["--acknowledge-widening"][..],
+                server_error(),
+                format!(
+                    "{settle}{listed}a pending trust_source_create whose plan holds the values \
+                     of this body {equivalent}Then find the source by its name in remote \
+                     trust-sources list --tenant, every page. {found} Run it again only if \
+                     neither is found.\n"
+                ),
             ),
-            "{printed:?}"
-        );
-        // A 202 to a disable, which is never gated: unknown.
-        let (printed, _) = run(
-            "disable",
-            &[],
-            body,
-            response("202 Accepted", &pending("trust_source_update")),
-        );
-        assert_eq!(printed.code, 5, "{printed:?}");
-        // A disable is never gated: the source's state alone reconciles it,
-        // disabled by it or by another write.
-        assert!(
-            printed.stderr.ends_with(
-                "\nReconcile first: read the source with remote trust-sources get (the same \
-                 --tenant and --source): its revision still --expected-revision means the \
-                 disable was not applied and may be run again; past it and disabled, the source \
-                 is disabled (by this disable or by another write): do not run it again; past \
-                 it and not disabled, another write intervened: review before writing. A \
-                 disable is never gated: no pending operation is this attempt.\n"
+            (
+                "update",
+                &[][..],
+                server_error(),
+                format!(
+                    "{settle}read the source {source}. Without --acknowledge-widening the \
+                     service applies only a disable-only update, refuses any other and leaves \
+                     none pending, so no pending operation is from this command. Its revision \
+                     still --expected-revision means {updated}"
+                ),
             ),
-            "{printed:?}"
-        );
-        assert!(printed.stdout.is_empty());
+            (
+                "update",
+                &["--acknowledge-widening"][..],
+                server_error(),
+                format!(
+                    "{settle}{listed}a pending trust_source_update whose expected_revision is \
+                     --expected-revision and whose plan holds --source and the values of this \
+                     body {equivalent}Then read the source {source}: its revision still \
+                     --expected-revision with no equivalent proposal means {updated}"
+                ),
+            ),
+            // A 202 to a disable, which is never gated: unknown.
+            (
+                "disable",
+                &[][..],
+                response("202 Accepted", &pending("trust_source_update")),
+                format!(
+                    "{settle}read the source {source}: its revision still --expected-revision \
+                     means the disable was not applied and may be run again; past it and \
+                     disabled, the source is disabled (by this disable or by another write): do \
+                     not run it again; past it and not disabled, another write intervened: \
+                     review before writing. A disable is never gated: no pending operation is \
+                     from it.\n"
+                ),
+            ),
+        ] {
+            let (printed, seen) = run(command, more, body, answer);
+            assert_eq!(printed.code, 5, "{command} {more:?}: {printed:?}");
+            assert_eq!(seen.requests.len(), 2);
+            assert!(printed.stdout.is_empty());
+            assert!(
+                printed.stderr.starts_with(&format!(
+                    "skyoauth-operator: remote trust-sources {command}: "
+                )),
+                "{printed:?}"
+            );
+            assert!(
+                printed.stderr.ends_with(&reconcile),
+                "{command} {more:?}: {printed:?}"
+            );
+            // Without the flag, nothing pending is attributed to it, and
+            // no cancel is advised.
+            if more.is_empty() {
+                assert!(!printed.stderr.contains("cancel"), "{printed:?}");
+                assert!(!printed.stderr.contains("this attempt"), "{printed:?}");
+            }
+        }
         // A 200 to a create: unknown, never printed as applied.
         let (printed, _) = run("create", &[], body, response("200 OK", &applied_created()));
         assert_eq!(printed.code, 5, "{printed:?}");
