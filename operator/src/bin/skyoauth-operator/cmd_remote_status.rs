@@ -60,11 +60,7 @@
 //! expected revision and expiry; exit 0. Exit 5 when the write was sent and
 //! its outcome is unknown, with the reads that reconcile it.
 
-use std::{
-    fs::File,
-    io::{self, Write as _},
-    os::fd::AsFd as _,
-};
+use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
@@ -327,26 +323,36 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
     match write {
         SourceWriteFlags::Create { .. } => {
             "Reconcile first: list the tenant's open operations with remote operations list \
-             --tenant, every page (follow next), for a pending trust_source_create of this \
-             body: one found means do not run this command again (it waits for its approval, or \
-             cancel it); then find the source by its name in remote trust-sources list --tenant, \
-             every page: a source of that name means the create committed, do not run it again. \
-             None of either does not prove nothing was written: compare before repeating."
+             --tenant, every page (follow next), for a pending trust_source_create, and read \
+             each with remote operations get: only one whose plan holds the values of this body \
+             is this attempt (another pending create, even of the same name, is another \
+             proposal); one that matches means do not run this command again (it waits for its \
+             approval, or cancel it). Then find the source by its name in remote trust-sources \
+             list --tenant, every page: a source of that name with the values of this body means \
+             the create committed, do not run it again; with other values, another write made \
+             it: review before writing. None of either does not prove nothing was written: \
+             compare before repeating."
         }
         SourceWriteFlags::Update { .. } => {
             "Reconcile first: list the tenant's open operations with remote operations list \
-             --tenant, every page (follow next), for a pending trust_source_update of --source: \
-             one found means do not run this command again; then read the source with remote \
-             trust-sources get (the same --tenant and --source): its revision still \
-             --expected-revision means the update was not applied and may be run again; past it \
-             with the values sent, it committed: do not run it again; past it with other values, \
-             another write intervened: review before writing."
+             --tenant, every page (follow next), for a pending trust_source_update of --source, \
+             and read each with remote operations get: only one whose expected_revision is \
+             --expected-revision and whose plan holds the values of this body is this attempt \
+             (another pending update of the source, even at the same revision, is another \
+             proposal); one that matches means do not run this command again (it waits for its \
+             approval, or cancel it). Then read the source with remote trust-sources get (the \
+             same --tenant and --source): its revision still --expected-revision with no \
+             matching pending update means the update was not applied and may be run again; \
+             past it with the values sent, it committed: do not run it again; past it with \
+             other values, another write intervened: review before writing."
         }
         SourceWriteFlags::Disable { .. } => {
             "Reconcile first: read the source with remote trust-sources get (the same --tenant \
              and --source): its revision still --expected-revision means the disable was not \
-             applied and may be run again; past it and disabled, it committed: do not run it \
-             again; past it otherwise, another write intervened: review before writing."
+             applied and may be run again; past it and disabled, the source is disabled (by \
+             this disable or by another write): do not run it again; past it and not disabled, \
+             another write intervened: review before writing. A disable is never gated: no \
+             pending operation is this attempt."
         }
     }
 }
@@ -386,12 +392,12 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
 /// flush, stops the decision before the second connection: the review is
 /// required before the decision is sent (exit 3).
 ///
-/// It is written through a [`File`] of a duplicate of standard error's
-/// descriptor, taken under its lock, not through the lock itself: `std`
-/// takes `EBADF` on standard error for success (a closed descriptor 2, or
-/// one open read-only, would show nothing and still let the decision go),
-/// and its flush does nothing. The duplicate shares the descriptor's open
-/// file, so the review keeps its place among the other lines.
+/// It is written through a duplicate of standard error's descriptor,
+/// taken under its lock ([`crate::write_locked`]), not through the lock
+/// itself: `std` takes `EBADF` on standard error for success (a closed
+/// descriptor 2, or one open read-only, would show nothing and still let
+/// the decision go), and its flush does nothing. An operation always has
+/// members, so the review is never empty.
 fn review(operation: &Object) -> Result<(), RemoteError> {
     let mut lines = String::new();
     for (name, value) in operation.members() {
@@ -400,15 +406,7 @@ fn review(operation: &Object) -> Result<(), RemoteError> {
             value_text(value)
         ));
     }
-    let stderr = io::stderr().lock();
-    stderr
-        .as_fd()
-        .try_clone_to_owned()
-        .map(File::from)
-        .and_then(|mut file| {
-            file.write_all(lines.as_bytes())?;
-            file.flush()
-        })
+    crate::write_locked(io::stderr().lock(), lines.as_bytes())
         .map_err(|err| RemoteError::NotReviewed(err.kind()))
 }
 

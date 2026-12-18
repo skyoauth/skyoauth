@@ -381,9 +381,14 @@ fn write_output(output: &str) -> io::Result<()> {
 /// is closed or open read-only would lose the result or the message
 /// without an error, and its exit code would not say so. The duplicate
 /// shares the descriptor's open file, so the bytes keep their place among
-/// the stream's others. Its error is the write's.
+/// the stream's others. Its error is the write's. No bytes write nothing
+/// and duplicate nothing, so a failure's empty output can never fail (and
+/// so never changes its exit code).
 #[cfg(unix)]
 fn write_locked<L: Write + AsFd>(lock: L, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let mut file = File::from(lock.as_fd().try_clone_to_owned()?);
     file.write_all(bytes)?;
     file.flush()
@@ -417,12 +422,15 @@ fn main() -> ExitCode {
             _ => {}
         }
     }
-    // The result was not delivered: exit 3, whatever it was, and say why.
-    // A write that committed says so on standard error, as does the message
-    // of a failure after a write that committed.
+    // The result was not delivered: exit 3, whatever it was but a 5 (an
+    // unknown outcome stays one), and say why. A write that committed says
+    // so on standard error, as does the message of a failure after a write
+    // that committed.
     let mut says_committed = matches!(outcome.result, Err(Failure::IoAfterCommit(_)));
     if let Err(err) = write_output(&outcome.output) {
-        code = EXIT_IO;
+        if code != EXIT_UNKNOWN {
+            code = EXIT_IO;
+        }
         errors.push_str(&format!(
             "skyoauth-operator: the output cannot be written ({})\n",
             err.kind()

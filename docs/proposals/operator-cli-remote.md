@@ -1044,7 +1044,11 @@ it itself; one write per invocation, never repeated:
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
-  N10). Then read the object (the toggle reads the instance security
+  N10). An operation is this update only when its expected revision and
+  the values in its plan match the write's: two proposals can target one
+  object at one revision with different values, and the first may be
+  pending while the second never arrived (as built in S9b PR 1b-b). Then
+  read the object (the toggle reads the instance security
   policy's `GET`), through the family's single-object `GET` (each family
   on the router has one,
   [The S9b routes today](#the-s9b-routes-today)), or, for a family
@@ -1520,17 +1524,27 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   get`) and of `conflict` (create: find the source by its natural key, its
   name, in `remote trust-sources list --tenant`). Exit 5 adds `Reconcile
   first:` with the reads for the verb: for a create, the tenant's open
-  operations (every page) for a pending `trust_source_create`, then the
-  sources by name; for an update, the open operations for a pending
-  `trust_source_update`, then the source's revision; for a disable, the
-  source's revision and status. None of those reads is run by the command.
+  operations (every page) for a pending `trust_source_create` whose plan
+  (`remote operations get`) holds the body's values, then the sources by
+  name, a source of that name being this create only with the body's
+  values; for an update, the open operations for a pending
+  `trust_source_update` of `--source` whose `expected_revision` is
+  `--expected-revision` and whose plan holds the body's values (two
+  proposals can target one source at one revision with different values,
+  so a pending update of the source alone is not this attempt), then the
+  source's revision; for a disable, never gated, the source's revision and
+  status only (past it and disabled, the source is disabled, by this
+  disable or another write: not run again). None of those reads is run by
+  the command.
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
   the source before writing again), never saying applied or created; when
   standard error cannot be written either, exit 5. On Unix the output and
   that message are written through a duplicate of the stream's descriptor,
   as a decision's review is, since the standard library takes a closed
-  standard output or error for a write that succeeded.
+  standard output or error for a write that succeeded. An empty output
+  (every failure's) is not written and duplicates nothing, and an output
+  that cannot be written never lowers an exit 5.
 - **Where the code is**: the scanner and the appended members in
   `remote/body.rs`, the file read in `remote/credential.rs`
   (`read_body`), the routes in `remote/route.rs`, the flow and the answer

@@ -351,8 +351,10 @@ repeat it with --acknowledge-widening; stale_revision: read the source
 again; conflict: find the source by its name), or auth_unavailable
 answered with Retry-After: 1 (nothing was applied). Exit 6: the write was
 not sent. Exit 5: the write was sent and its outcome is unknown: reconcile
-as the message says (list the tenant's open operations, then find the
-source) before running the command again.
+as the message says (list the tenant's open operations, a pending one
+being this attempt only when its expected_revision and the values in its
+plan match the write; then read or find the source) before running the
+command again.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

@@ -582,13 +582,13 @@ mod unix {
                 "disable",
                 &["--expected-revision", "2"][..],
                 response("200 OK", &applied()),
-                "past it and disabled, it committed",
+                "past it and disabled, the source is disabled",
             ),
             (
                 "disable",
                 &["--expected-revision", "7"][..],
                 response("200 OK", &applied()),
-                "past it and disabled, it committed",
+                "past it and disabled, the source is disabled",
             ),
             // A create's operation at expected revision 7, not 0.
             (
@@ -809,21 +809,27 @@ mod unix {
         assert_eq!(printed.code, 5, "{printed:?}");
         assert_eq!(seen.requests.len(), 2);
         assert!(printed.stdout.is_empty());
+        // A create's pending operation is this attempt only by its plan's
+        // values, and a source of its name only with the values sent.
         assert!(
-            printed.stderr.contains(
+            printed.stderr.ends_with(
                 "\nReconcile first: list the tenant's open operations with remote operations \
-                 list --tenant"
+                 list --tenant, every page (follow next), for a pending trust_source_create, and \
+                 read each with remote operations get: only one whose plan holds the values of \
+                 this body is this attempt (another pending create, even of the same name, is \
+                 another proposal); one that matches means do not run this command again (it \
+                 waits for its approval, or cancel it). Then find the source by its name in \
+                 remote trust-sources list --tenant, every page: a source of that name with the \
+                 values of this body means the create committed, do not run it again; with \
+                 other values, another write made it: review before writing. None of either \
+                 does not prove nothing was written: compare before repeating.\n"
             ),
             "{printed:?}"
         );
-        assert!(
-            printed
-                .stderr
-                .contains("then find the source by its name in remote trust-sources list"),
-            "{printed:?}"
-        );
         // An update answered 500: unknown, its reconcile the open
-        // operations first, then the source's revision.
+        // operations first, each compared by its expected revision and its
+        // plan's values (another proposal can be pending for the same
+        // source at the same revision), then the source's revision.
         let (printed, seen) = run(
             "update",
             &[],
@@ -843,11 +849,16 @@ mod unix {
             printed.stderr.ends_with(
                 "\nReconcile first: list the tenant's open operations with remote operations \
                  list --tenant, every page (follow next), for a pending trust_source_update of \
-                 --source: one found means do not run this command again; then read the source \
+                 --source, and read each with remote operations get: only one whose \
+                 expected_revision is --expected-revision and whose plan holds the values of \
+                 this body is this attempt (another pending update of the source, even at the \
+                 same revision, is another proposal); one that matches means do not run this \
+                 command again (it waits for its approval, or cancel it). Then read the source \
                  with remote trust-sources get (the same --tenant and --source): its revision \
-                 still --expected-revision means the update was not applied and may be run \
-                 again; past it with the values sent, it committed: do not run it again; past \
-                 it with other values, another write intervened: review before writing.\n"
+                 still --expected-revision with no matching pending update means the update was \
+                 not applied and may be run again; past it with the values sent, it committed: \
+                 do not run it again; past it with other values, another write intervened: \
+                 review before writing.\n"
             ),
             "{printed:?}"
         );
@@ -859,10 +870,16 @@ mod unix {
             response("202 Accepted", &pending("trust_source_update")),
         );
         assert_eq!(printed.code, 5, "{printed:?}");
+        // A disable is never gated: the source's state alone reconciles it,
+        // disabled by it or by another write.
         assert!(
-            printed.stderr.contains(
+            printed.stderr.ends_with(
                 "\nReconcile first: read the source with remote trust-sources get (the same \
-                 --tenant and --source)"
+                 --tenant and --source): its revision still --expected-revision means the \
+                 disable was not applied and may be run again; past it and disabled, the source \
+                 is disabled (by this disable or by another write): do not run it again; past \
+                 it and not disabled, another write intervened: review before writing. A \
+                 disable is never gated: no pending operation is this attempt.\n"
             ),
             "{printed:?}"
         );
@@ -1022,6 +1039,77 @@ mod unix {
             let (code, stderr, requests) = run_unwritable(command, more, answer, true);
             assert_eq!(requests, 2, "{case}");
             assert_eq!(code, Some(5), "{case}: {stderr}");
+        }
+    }
+
+    /// Runs `remote trust-sources COMMAND` (`more` after its flags) against
+    /// a server answering `answer`, with standard output closed (a shell
+    /// closes descriptor 1, then runs the binary in its place): its exit
+    /// code, its standard error and the requests the server saw.
+    fn run_closed(command: &str, more: &[&str], answer: Vec<u8>) -> (Option<i32>, String, usize) {
+        let fixture = tls_fixture();
+        let (files, path) = files(FILE.as_bytes());
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ));
+        let host = server.endpoint();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exec \"$0\" \"$@\" >&-")
+            .arg(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(arguments(command, &host, &files, &path, more))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        (output.status.code(), stderr, server.seen().requests.len())
+    }
+
+    // An unknown outcome (exit 5) and a refusal after the write (exit 1)
+    // print nothing on standard output, so an unusable one changes neither
+    // their exit nor their lines. A closed descriptor 1 never reaches the
+    // command (`std` opens `/dev/null` in its place before `main`), and a
+    // run ends with only descriptors 0 to 2 open, so no run of the binary
+    // makes the duplicate of an empty output fail: the mutants that
+    // duplicate for zero bytes, or let a failed output lower a 5, survive
+    // (the binary has no unit tests, `test = false`; docs/skyoauth-tasks.md,
+    // "what 1b-b left open", (c)).
+    #[test]
+    fn a_failure_with_standard_output_closed_or_read_only_keeps_its_exit() {
+        for (command, answer, exit) in [
+            (
+                "create",
+                response("500 Internal Server Error", r#"{"error":"server_error"}"#),
+                5,
+            ),
+            (
+                "update",
+                response("409 Conflict", r#"{"error":"stale_revision"}"#),
+                1,
+            ),
+        ] {
+            for (unusable, (code, stderr, requests)) in [
+                ("closed", run_closed(command, &[], answer.clone())),
+                (
+                    "read-only",
+                    run_unwritable(command, &[], answer.clone(), false),
+                ),
+            ] {
+                assert_eq!(requests, 2, "{command} {unusable}");
+                assert_eq!(code, Some(exit), "{command} {unusable}: {stderr}");
+                assert!(
+                    stderr.starts_with(&format!(
+                        "skyoauth-operator: remote trust-sources {command}: "
+                    )),
+                    "{command} {unusable}: {stderr}"
+                );
+                assert!(
+                    !stderr.contains("cannot be written"),
+                    "{command} {unusable}: {stderr}"
+                );
+            }
         }
     }
 }
