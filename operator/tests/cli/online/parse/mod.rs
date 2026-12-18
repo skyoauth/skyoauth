@@ -505,14 +505,46 @@ fn a_value_may_follow_its_flag_after_an_equals_sign() {
         );
     }
     // The help where a flag is expected, never as the `=` form's value.
-    assert!(!matches!(
-        remote_operations("get", &["--operation=-h"]),
-        Ok(Command::Help)
-    ));
+    match remote_operations("get", &["--operation=-h"]) {
+        Ok(Command::RemoteRead(read)) => {
+            let Read::Operation { tenant, operation } = read.read else {
+                panic!("not the operation get");
+            };
+            assert!(tenant.is_none());
+            assert_eq!(operation.as_str(), "-h");
+        }
+        Ok(_) => panic!("not an operation read"),
+        Err(failure) => panic!("{failure:?}"),
+    }
     assert!(matches!(
         remote_operations("get", &["--operation=op_1", "-h"]),
         Ok(Command::Help)
     ));
+}
+
+/// The value after the `=` is kept exactly, a space before or after it
+/// included, as a value given as the next argument is.
+// Mutant: the value after the `=` trimmed.
+#[test]
+fn a_value_after_an_equals_sign_keeps_its_spaces() {
+    match parse(
+        ["preview", "--service-uid", "1", "--response= r "]
+            .iter()
+            .map(OsString::from),
+    ) {
+        Ok(Command::Preview(preview)) => assert_eq!(preview.response, PathBuf::from(" r ")),
+        Ok(_) => panic!("not preview"),
+        Err(failure) => panic!("{failure:?}"),
+    }
+    let mut arguments = vec!["remote", "status"];
+    arguments.extend(CONN);
+    arguments.push("--server-name= ");
+    // A server name of one space: refused by the name's own check, not
+    // taken as empty.
+    let Err(Failure::Usage(message)) = parse(arguments.iter().map(OsString::from)) else {
+        panic!("a server name of one space");
+    };
+    assert_ne!(message, "--server-name has an empty value");
 }
 
 /// A `--flag=VALUE` argument that is not UTF-8 is refused, naming the
@@ -529,9 +561,6 @@ fn a_joined_value_that_is_not_utf8_is_refused() {
     arguments.push(OsString::from_vec(b"--response=\xff".to_vec()));
     assert_eq!(
         parse(arguments).err(),
-        Some(Failure::Usage(
-            "--response=VALUE is not UTF-8: give such a value as the argument after --response"
-                .to_owned()
-        ))
+        Some(Failure::Usage("--response=VALUE is not UTF-8".to_owned()))
     );
 }

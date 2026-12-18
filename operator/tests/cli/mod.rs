@@ -1165,6 +1165,9 @@ fn help_is_exit_0() {
         "sign --challenge",
         "verify-response --challenge",
         "Exit codes: 0",
+        "\n  A flag's value may also be given in the flag's argument, --flag=VALUE,\n  split at \
+         the first =. That is the one way to give a value that begins\n  with --, such as a \
+         request digest that does: --request-digest=--...\n",
     ] {
         assert!(help.stdout.contains(command), "{command}: {help:?}");
     }
