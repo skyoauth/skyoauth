@@ -618,6 +618,17 @@ mod tests {
         kind: crate::operation::OperationKind,
         plan: &serde_json::Value,
     ) -> OperationBody {
+        shared_operation_at(id, tenant_id, kind, 7, plan)
+    }
+
+    /// [`shared_operation`] at `expected_revision`.
+    fn shared_operation_at(
+        id: &str,
+        tenant_id: Option<&str>,
+        kind: crate::operation::OperationKind,
+        expected_revision: i64,
+        plan: &serde_json::Value,
+    ) -> OperationBody {
         let serde_json::Value::Object(plan) = plan else {
             panic!("a plan is an object");
         };
@@ -626,7 +637,7 @@ mod tests {
             tenant_id,
             actor_id: "adm_requester",
             kind: kind.as_str(),
-            expected_revision: 7,
+            expected_revision,
             expires_at_us: 1_790_086_400_123_456,
             plan,
         };
@@ -636,7 +647,7 @@ mod tests {
             actor_id: "adm_requester".to_owned(),
             kind,
             request_digest: envelope.digest().unwrap(),
-            expected_revision: 7,
+            expected_revision,
             expires_at_us: 1_790_086_400_123_456,
             plan: canonical_plan(plan).unwrap(),
             outcome: "pending".to_owned(),
@@ -649,7 +660,8 @@ mod tests {
     /// characters the writer escapes, a non-ASCII one and an integer past
     /// 2^53), each with the real digest of its envelope, a trust source,
     /// two keyset versions, the instance security policy and a pending
-    /// toggle of it, an egress allowlist entry and a page of two
+    /// toggle of it, an egress allowlist entry and a page of two, and a
+    /// pending egress allowlist create and enable
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -804,6 +816,54 @@ mod tests {
             ],
             Some("egr_2".into()),
         );
+        // A pending egress allowlist create (a destination the service's
+        // rule takes, as every queued create's) and a pending enable of the
+        // page's disabled `egr_1` at its revision 1, each plan the
+        // service's own five members.
+        let egress_plan = |entry_id: &str, purpose, destination: &str, status, credential: &str| {
+            assert!(
+                crate::admin::is_valid_destination(destination),
+                "{destination}"
+            );
+            serde_json::Value::Object(
+                crate::operation::egress_plan::EgressEntryPlan {
+                    requester_credential_id: credential.into(),
+                    entry_id: entry_id.into(),
+                    entry: crate::admin::EgressEntryCreate {
+                        purpose,
+                        exact_destination: destination.into(),
+                        status,
+                    },
+                }
+                .to_plan(),
+            )
+        };
+        let egress_create = shared_operation_at(
+            "op_egress_1",
+            None,
+            OperationKind::EgressAllowlistEntryCreate,
+            0,
+            &egress_plan(
+                "egr_3",
+                EgressPurpose::Jwks,
+                "https://jwks.example/.well-known/jwks.json",
+                Status::Enabled,
+                "crd_3",
+            ),
+        );
+        let egress_enable = shared_operation_at(
+            "op_egress_2",
+            None,
+            OperationKind::EgressAllowlistEntryEnable,
+            1,
+            &egress_plan(
+                "egr_1",
+                EgressPurpose::OidcDiscovery,
+                "https://issuer.example/.well-known/openid-configuration",
+                Status::Disabled,
+                "crd_3",
+            ),
+        );
         for (name, written) in [
             ("operation_instance", serde_json::to_string(&instance)),
             ("operation_tenant", serde_json::to_string(&tenant)),
@@ -814,6 +874,14 @@ mod tests {
             ("policy_open", serde_json::to_string(&policy_open)),
             ("egress_entry", serde_json::to_string(&egress_entry)),
             ("egress_page", serde_json::to_string(&egress_page)),
+            (
+                "operation_egress_create",
+                serde_json::to_string(&egress_create),
+            ),
+            (
+                "operation_egress_enable",
+                serde_json::to_string(&egress_enable),
+            ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

@@ -41,7 +41,12 @@
 //! `--version` and `--expected-revision` (but a create) and the switch
 //! `--acknowledge-widening` (but a disable); a create has the keyset
 //! version create class's waits, an enable and a disable the write
-//! class's.
+//! class's. The egress allowlist writes (`remote egress-allowlist create`,
+//! `enable` and `disable`) take CONN, a create `--purpose` (a stored
+//! name), `--exact-destination` (UTF-8, else a usage error) and `--status`
+//! (`enabled` or `disabled`), an enable and a disable `--entry` and
+//! `--expected-revision`, and the switch `--acknowledge-widening` (but a
+//! disable), with the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -53,9 +58,10 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use skyoauth_operator::{
     recovery::RecoveryPublicKey,
     remote::{
-        APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision, InstanceId,
-        KEYSET_CREATE_IDLE_WAIT, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
-        MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, RequestDigest, ServerName, WRITE_IDLE_WAIT,
+        APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision,
+        InstanceId, KEYSET_CREATE_IDLE_WAIT, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
+        MIN_READ_WAIT, MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, RequestDigest, ServerName,
+        WRITE_IDLE_WAIT,
     },
 };
 
@@ -126,6 +132,14 @@ Usage:
       [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator remote egress-allowlist list CONN [--after ID] (Unix only)
   skyoauth-operator remote egress-allowlist get CONN --entry ID    (Unix only)
+  skyoauth-operator remote egress-allowlist create CONN
+      --purpose oidc_discovery|jwks|token_review
+      --exact-destination URL --status enabled|disabled
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote egress-allowlist enable CONN --entry ID
+      --expected-revision N [--acknowledge-widening]               (Unix only)
+  skyoauth-operator remote egress-allowlist disable CONN --entry ID
+      --expected-revision N                                        (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -341,7 +355,9 @@ approve, the operation's request_digest recomputed from its members must
 equal both its own and --request-digest (43 characters of unpadded
 base64url), its expected_revision must equal --expected-revision (an
 integer from 0, in its shortest form), and its outcome must be pending,
-else the command exits 1 and the decision is not sent; a review that
+else the command exits 1 and the decision is not sent (as is any decision
+with --tenant of an operation of the instance's alone: a policy update,
+an egress allowlist create or enable, an operator write); a review that
 cannot be written is exit 3, the decision not sent. The second
 connection must show the server's same end-entity certificate, byte for
 byte, else exit 6 and nothing is sent on it; it reads the instance
@@ -353,7 +369,9 @@ answer must be the route's exact 200 (an approve's object, for a trust
 source operation, a trust source of the tenant, for a keyset version
 create or enable, a keyset version of the tenant; a create's at revision
 1 from --expected-revision 0, an update's or an enable's at one past
---expected-revision from 1, an enable's enabled; else exit 5),
+--expected-revision from 1, an enable's enabled; for an egress allowlist
+create or enable, the entry of the operation's plan, at the same
+revisions; else exit 5),
 printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
@@ -501,13 +519,53 @@ toggle has no idempotency key, and one to the same value still raises the
 revision, so a higher revision is no proof it applied. It is run again
 only once the request is confirmed to have neither applied nor queued it.
 
+remote egress-allowlist create, enable and disable write the instance's
+egress allowlist (no --tenant) over one connection, as the policy update
+does. create sends exactly {\"purpose\":P,\"exact_destination\":D,
+\"status\":S} (POST), the destination a JSON string of --exact-destination
+(UTF-8, else exit 2; its rule is the server's: its 400 is exit 1), with
+\"acknowledge_widening\":true for --acknowledge-widening (a body over 65536
+bytes: exit 3, before any connection); --purpose is oidc_discovery, jwks
+or token_review and --status enabled or disabled (else exit 2). enable
+sends exactly {\"status\":\"enabled\",\"expected_revision\":N}, with
+\"acknowledge_widening\":true for --acknowledge-widening, disable exactly
+{\"status\":\"disabled\",\"expected_revision\":N}, to --entry (PATCH); their
+--expected-revision is from 1 (0: exit 2, before any connection). No
+message repeats the destination. Every create (a disabled one too) and
+every enable is refused without --acknowledge-widening
+(widening_not_acknowledged, exit 1, nothing applied). The answer must be
+the route's: applied (201 for create, 200 for enable and disable), the
+entry printed as get prints it, then result: applied; or pending (202, not
+for disable), printed as a trust source write's pending. A created entry,
+or a pending create's plan, must have the purpose, exact_destination and
+status sent, an enabled or disabled one the --entry, else exit 5. A 2xx
+(success) status, whole or failed after its status line, to a create or an
+enable sent without --acknowledge-widening, or a 202 to a disable,
+contradicts the service: exit 5. The waits are those of cancel and reject,
+the exit codes those of the keyset version writes (stale_revision: read
+the entry again; conflict: an entry of that purpose and destination
+exists, or the entry's stored destination is refused; find it with
+remote egress-allowlist list). Exit 5: reconcile as the message says
+before running the command again. A create or an enable without
+--acknowledge-widening whose answer was lost before any 2xx status did
+nothing. Otherwise wait until the request has settled (a minimum, not
+proof), list the instance's open operations (remote operations list
+without --tenant) with --json (decode the plan), then read the entry
+(enable, disable) or look for a create among the allowlist's entries by
+its purpose and exact_destination: the service has no idempotency key,
+and a repeated create may be refused (conflict, when the gate applies it)
+or queue another open operation (202, when it is pending), even when the
+entry exists. A write with --acknowledge-widening is run again only once
+the request is confirmed to have neither applied nor queued it.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
-keyset version write: the same), or the help was printed; 1 refused
+keyset version, policy or egress allowlist write: the same), or the help
+was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
@@ -519,14 +577,15 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 5, and such a write whose standard error cannot be written either is 5);
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
-a remote decision, a remote trust source or keyset version write) is
-unknown: do not repeat
+a remote decision, a remote trust source, keyset version, policy or egress
+allowlist write) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
-decision was not sent; a remote trust source or keyset version write:
-the write was not sent), or the reply of preview, status, remote status or
-a remote read cannot be believed; the same command may be run again.
+decision was not sent; a remote trust source, keyset version, policy or
+egress allowlist write: the write was not sent), or the reply of
+preview, status, remote status or a remote read cannot be believed; the
+same command may be run again.
 ";
 
 /// A command and its flags.
@@ -578,6 +637,10 @@ pub enum Command {
     /// Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemotePolicyWrite(RemotePolicyWrite),
+    /// `remote egress-allowlist create`, `enable` or `disable` (their flags
+    /// are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteEgressWrite(RemoteEgressWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -970,6 +1033,50 @@ impl RemotePolicyWrite {
     pub const NAME: &'static str = "remote instance-security-policy update";
 }
 
+/// The flags of `remote egress-allowlist create`, `enable` or `disable`: a
+/// write of the instance's egress allowlist (no `--tenant`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteEgressWrite {
+    pub conn: Conn,
+    pub write: EgressWriteFlags,
+}
+
+/// Which egress allowlist write, with its flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum EgressWriteFlags {
+    /// `create`: `--purpose`, `--exact-destination` (any UTF-8 text, the
+    /// service's to check), `--status` (`enabled`), `--acknowledge-widening`.
+    Create {
+        purpose: EgressPurpose,
+        exact_destination: String,
+        enabled: bool,
+        acknowledge_widening: bool,
+    },
+    /// `enable`: `--entry`, `--expected-revision`, `--acknowledge-widening`.
+    Enable {
+        entry: PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `disable`: `--entry`, `--expected-revision`.
+    Disable {
+        entry: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl EgressWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote egress-allowlist create",
+            Self::Enable { .. } => "remote egress-allowlist enable",
+            Self::Disable { .. } => "remote egress-allowlist disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -989,7 +1096,8 @@ impl Command {
             | Self::RemoteDecide(_)
             | Self::RemoteSourceWrite(_)
             | Self::RemoteKeysetWrite(_)
-            | Self::RemotePolicyWrite(_) => None,
+            | Self::RemotePolicyWrite(_)
+            | Self::RemoteEgressWrite(_) => None,
         }
     }
 }
@@ -1057,6 +1165,9 @@ const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
 const ACKNOWLEDGE_WIDENING: &str = "--acknowledge-widening";
 const WIDENING_SECOND_APPROVER: &str = "--widening-second-approver";
+const PURPOSE: &str = "--purpose";
+const EXACT_DESTINATION: &str = "--exact-destination";
+const STATUS_FLAG: &str = "--status";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -1382,6 +1493,11 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (INSTANCE_SECURITY_POLICY, Some(UPDATE)) = (family, command.to_str()) {
         return remote_policy_write(flags);
     }
+    if let (EGRESS_ALLOWLIST, Some(write @ (CREATE | ENABLE | DISABLE))) =
+        (family, command.to_str())
+    {
+        return remote_egress_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -1607,6 +1723,86 @@ fn remote_policy_write(arguments: &[OsString]) -> Result<Command, Failure> {
         widening_second_approver,
         expected_revision: given.stored_revision()?,
         acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+    }))
+}
+
+/// An egress allowlist write (`create`, `enable` or `disable`, `write`),
+/// from its flags: CONN; for a create `--purpose` (a stored name),
+/// `--exact-destination` (UTF-8, checked by the service alone) and
+/// `--status` (`enabled` or `disabled`); for an enable and a disable
+/// `--entry` and `--expected-revision` (from 1: [`Given::stored_revision`]);
+/// the switch `--acknowledge-widening` for a create and an enable, never a
+/// disable. Its waits are the write class's (51 s at least, 60 s idle by
+/// default). Nothing here reads a file.
+fn remote_egress_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => (
+            "remote egress-allowlist create",
+            &[PURPOSE, EXACT_DESTINATION, STATUS_FLAG],
+        ),
+        ENABLE => (
+            "remote egress-allowlist enable",
+            &[ENTRY, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote egress-allowlist disable",
+            &[ENTRY, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let widening: &[&'static str] = if write == DISABLE {
+        &[]
+    } else {
+        &[ACKNOWLEDGE_WIDENING]
+    };
+    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let write = match write {
+        CREATE => {
+            let purpose =
+                EgressPurpose::parse(&given.required_text(PURPOSE)?).ok_or_else(|| {
+                    usage(format!(
+                        "{PURPOSE} must be oidc_discovery, jwks or token_review"
+                    ))
+                })?;
+            let exact_destination = given.required_text(EXACT_DESTINATION)?;
+            let enabled = match given.required_text(STATUS_FLAG)?.as_str() {
+                "enabled" => true,
+                "disabled" => false,
+                _ => {
+                    return Err(usage(format!("{STATUS_FLAG} must be enabled or disabled")));
+                }
+            };
+            EgressWriteFlags::Create {
+                purpose,
+                exact_destination,
+                enabled,
+                acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+            }
+        }
+        ENABLE => EgressWriteFlags::Enable {
+            entry: given.required_path_value(ENTRY)?,
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        _ => EgressWriteFlags::Disable {
+            entry: given.required_path_value(ENTRY)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteEgressWrite(RemoteEgressWrite {
+        conn,
+        write,
     }))
 }
 

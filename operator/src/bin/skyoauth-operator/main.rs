@@ -66,7 +66,9 @@
 //! write a keyset version (S9b PR 2b): `remote keyset-versions create`,
 //! `enable` and `disable`. One more reads and one writes the instance
 //! security policy (S9b PR 3): `remote instance-security-policy get` and
-//! `update`.
+//! `update`. Two more read the egress allowlist (S9b PR 4a): `remote
+//! egress-allowlist list` and `get`; three more write it (S9b PR 4b):
+//! `create`, `enable` and `disable`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -169,9 +171,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// failure or a malformed answer): the next line says to read the
 /// operation's outcome first. So does a remote trust source write
 /// (`remote trust-sources create`, `update`, `disable`), a remote keyset
-/// version write (`remote keyset-versions create`, `enable`, `disable`) and
-/// the policy toggle (`remote instance-security-policy update`): the next
-/// line says what to read before writing again.
+/// version write (`remote keyset-versions create`, `enable`, `disable`),
+/// the policy toggle (`remote instance-security-policy update`) and an
+/// egress allowlist write (`remote egress-allowlist create`, `enable`,
+/// `disable`): the next line says what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -341,6 +344,14 @@ fn run(command: Command) -> Outcome {
             args::RemotePolicyWrite::NAME
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteEgressWrite(flags) => cmd_remote_status::run_egress_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteEgressWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -380,6 +391,11 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the instance security policy update, but its output cannot be \
              written: list the instance's open operations (remote operations list) and read the \
              policy (remote instance-security-policy get) before writing again",
+        ),
+        Command::RemoteEgressWrite(_) => Some(
+            "the server answered the egress allowlist write, but its output cannot be written: \
+             list the instance's open operations (remote operations list) and read the egress \
+             allowlist (remote egress-allowlist list or get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

@@ -244,7 +244,7 @@ mod unix {
             Run,
             remote::{
                 UNCHANGED_NEXT, remote,
-                unix::{Files, failed, tls_fixture},
+                unix::{Files, failed, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -255,19 +255,9 @@ mod unix {
     /// The policy route's request line.
     const ROUTE: &[u8] = b" /admin/v1/instance-security-policy HTTP/1.1\r\n";
 
-    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`),
-    /// the serializer's bytes: `policy`, the instance's policy (the second
-    /// approver on, revision 8); `operation_instance`, a pending toggle on
-    /// at 7; `policy_open`, a pending toggle off at 7.
-    fn shared(name: &str) -> String {
-        let text = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
+    // The shared bodies read here: `policy`, the instance's policy (the
+    // second approver on, revision 8); `operation_instance`, a pending
+    // toggle on at 7; `policy_open`, a pending toggle off at 7.
 
     /// The shared policy with the second approver `on`, at `revision`.
     fn policy_at(on: bool, revision: i64) -> String {

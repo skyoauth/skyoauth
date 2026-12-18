@@ -686,7 +686,14 @@ instance-security-policy update` sets its `widening_second_approver`
 (`--widening-second-approver true|false` at an `--expected-revision`,
 with no body file) as a keyset version enable is sent, with the same
 exit codes; setting it to `false` without `--acknowledge-widening` is
-sent and the service's refusal reported (exit 1). A flag's value may also be given as `--flag=VALUE`, the one
+sent and the service's refusal reported (exit 1). Three egress allowlist
+writes (Unix only), `remote egress-allowlist create`, `enable` and
+`disable`, write the instance's allowlist with no `--tenant` and no body
+file (create its `--purpose`, `--exact-destination` and `--status`;
+enable and disable an `--entry` at an `--expected-revision`), with the
+same exit codes; a create (a disabled one too) or an enable without
+`--acknowledge-widening` is sent and the service's refusal reported (exit
+1), and a disable is never gated. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 

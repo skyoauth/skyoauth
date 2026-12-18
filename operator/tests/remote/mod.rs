@@ -9,10 +9,13 @@
 //! (`source_writes`, S9b PR 1b-b) the trust source writes: the instance
 //! read, then the write, on one connection, and (`keyset_writes`, S9b PR
 //! 2b) the keyset version writes, the same way, and (`policy_writes`, S9b
-//! PR 3) the instance security policy's toggle, the same way.
+//! PR 3) the instance security policy's toggle, the same way, and
+//! (`egress_writes`, S9b PR 4b) the egress allowlist writes, the same way.
 
 #[cfg(unix)]
 mod decisions;
+#[cfg(unix)]
+mod egress_writes;
 #[cfg(unix)]
 pub(crate) mod exchange;
 #[cfg(unix)]

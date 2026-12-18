@@ -563,9 +563,36 @@ fn a_keyset_versions_page_is_of_its_keyset_and_ends_at_next() {
         format!(r#"{{"next":null,"versions":[{two}]}}"#),
         format!(r#"{{"versions":[{two}],"next":null,"limit":100}}"#),
         page(&two, r#""--x""#),
+        // An empty ID (since S9b PR 4b, as an egress entry's): first, alone
+        // or before a cursor-less `null`.
+        page(&version(""), "null"),
+        page(&format!("{},{}", version(""), version("kver_1")), "null"),
     ];
     for body in &bad {
         assert_eq!(read(body).unwrap_err(), SHAPE, "{body}");
+    }
+    // Nor is one an approve's object, nor a version read.
+    let empty = crate::remote::json::parse(version("").as_bytes()).unwrap();
+    assert!(!Object::is_keyset_version(&empty, Some(&id("ten_a"))));
+    let named = crate::remote::json::parse(version("kver_1").as_bytes()).unwrap();
+    assert!(Object::is_keyset_version(&named, Some(&id("ten_a"))));
+    // An ID of 255 bytes, the column's bound, and none of 256: in a page,
+    // and in a get's shape (a get's `--version` is at most 128 bytes, so
+    // the shape is checked as a write's answer checks it).
+    let longest = format!("kver_{}", "a".repeat(250));
+    let longer = format!("{longest}a");
+    assert_eq!((longest.len(), longer.len()), (255, 256));
+    let two_long = format!("{},{}", version("kver_1"), version(&longest));
+    assert_eq!(read(&page(&two_long, "null")).unwrap().objects().len(), 2);
+    let two_longer = format!("{},{}", version("kver_1"), version(&longer));
+    assert_eq!(read(&page(&two_longer, "null")).unwrap_err(), SHAPE);
+    for (name, fits) in [(&longest, true), (&longer, false)] {
+        let object = crate::remote::json::parse(version(name).as_bytes()).unwrap();
+        assert_eq!(
+            Object::is_keyset_version_in(&object, &id("ten_a"), &id("kset_1")),
+            fits
+        );
+        assert_eq!(Object::is_keyset_version(&object, Some(&id("ten_a"))), fits);
     }
     // The tenant and the keyset are the request's.
     let good = page(&two, "null");
@@ -649,16 +676,18 @@ fn read_entry(body: &str, entry: &str) -> Result<Object, RemoteError> {
 
 /// An egress allowlist entry is exactly its five members, in the service's
 /// order: `id` a non-empty string, `purpose` one of its three values,
-/// `exact_destination` a string of at most 2048 bytes (counted in bytes,
-/// read as received, its escapes undone), `status` `enabled` or
-/// `disabled`, `revision` an integer of at least 1; a get's `id` the
-/// `--entry`.
+/// `exact_destination` a string of 1 to 2048 bytes (counted in bytes, read
+/// as received, its escapes undone) with no ASCII whitespace and no control
+/// character (`service/migrations/0002_foundation.sql` l.321-323),
+/// `status` `enabled` or `disabled`, `revision` an integer of at least 1;
+/// a get's `id` the `--entry`.
 // Mutants: a member's name, place or type not checked, or the count (one
 // more, one fewer); `purpose` or `status` not checked against its values;
 // `revision` taken at 0 or below; the destination's bound dropped, off by
-// one, or counted in characters; the destination refused when it holds an
-// escape or a non-ASCII character; an empty `id` taken; the `id` not
-// compared with `--entry`.
+// one, or counted in characters; an empty destination taken; ASCII
+// whitespace or a control character taken, or whitespace beyond ASCII
+// refused; the destination refused when it holds an escape or a non-ASCII
+// character; an empty `id` taken; the `id` not compared with `--entry`.
 #[test]
 fn an_egress_entry_is_exactly_its_shape() {
     let good = entry("egr_1", "https://jwks.example/keys");
@@ -670,15 +699,15 @@ fn an_egress_entry_is_exactly_its_shape() {
     );
     // The destination as received: its escapes undone, nothing else; an
     // escape the service's writer never writes (`\u00e9`) is refused.
-    let escaped = entry("egr_1", r#"https://h.example/\"q\"\\\u001f\u00e9"#);
+    let escaped = entry("egr_1", r#"https://h.example/\"q\"\\\u00e9"#);
     assert!(read_entry(&escaped, "egr_1").is_err());
-    let escaped = entry("egr_1", "https://h.example/\\\"q\\\"\\\\\\u001f\u{e9}");
+    let escaped = entry("egr_1", "https://h.example/\\\"q\\\"\\\\\u{e9}");
     let object = read_entry(&escaped, "egr_1").unwrap();
     assert_eq!(
         object.members()[2].1,
-        Value::String("https://h.example/\"q\"\\\u{1f}\u{e9}".to_owned())
+        Value::String("https://h.example/\"q\"\\\u{e9}".to_owned())
     );
-    // 2048 bytes: 1024 two-byte characters, or ASCII alone.
+    // 2048 bytes: 1024 two-byte characters, or ASCII alone; 1 byte.
     let at_bound = "\u{e9}".repeat(1024);
     let ascii_bound = "a".repeat(2048);
     let also_good = [
@@ -691,9 +720,12 @@ fn an_egress_entry_is_exactly_its_shape() {
             r#""revision":1"#,
             r#""revision":9223372036854775807"#,
         ),
-        entry("egr_1", ""),
+        entry("egr_1", "a"),
         entry("egr_1", &at_bound),
         entry("egr_1", &ascii_bound),
+        // Whitespace beyond ASCII is not the column's `[:space:]`, nor a
+        // control character: a no-break space, a line separator.
+        entry("egr_1", "a\u{a0}b\u{2028}c"),
     ];
     for body in &also_good {
         assert!(read_entry(body, "egr_1").is_ok(), "{body}");
@@ -720,9 +752,24 @@ fn an_egress_entry_is_exactly_its_shape() {
             r#""revision":1"#,
             r#""revision":9223372036854775808"#,
         ),
-        // The destination: one byte over, or not a string.
+        // The destination: empty, one byte over, or not a string.
+        entry("egr_1", ""),
         entry("egr_1", &format!("{at_bound}a")),
         entry("egr_1", &"a".repeat(2049)),
+        // ASCII whitespace or a control character anywhere (C0, DEL, C1).
+        entry("egr_1", "https://a.example/ b"),
+        entry("egr_1", " https://a.example/"),
+        entry("egr_1", "https://a.example/\\t"),
+        entry("egr_1", "https://a.example/\\n"),
+        entry("egr_1", "https://a.example/\\r"),
+        entry("egr_1", "https://a.example/\\f"),
+        entry("egr_1", "https://a.example/\\u000b"),
+        entry("egr_1", "https://a.example/\\u0000"),
+        entry("egr_1", "https://a.example/\\u001f"),
+        entry("egr_1", "https://a.example/\u{7f}"),
+        entry("egr_1", "https://a.example/\u{80}"),
+        entry("egr_1", "https://a.example/\u{85}"),
+        entry("egr_1", "https://a.example/\u{9f}"),
         with(
             &good,
             r#""https://jwks.example/keys""#,
@@ -776,9 +823,11 @@ fn read_entries(body: &str, after: Option<&str>) -> Result<usize, RemoteError> {
 /// An egress allowlist page: `egress_allowlist` then `next`, nothing else;
 /// each element an entry; its IDs strictly increasing byte-wise, each
 /// above `--after`; `next` `null` or the last element's ID (so never on an
-/// empty page), not starting with `--`.
+/// empty page), not starting with `--`; each ID of 1 to 255 bytes
+/// (`service/migrations/0005_operator.sql` l.65-66).
 // Mutants: the array's name or the members' order not checked, or an
-// extra member taken; an element not checked; the IDs' order not checked
+// extra member taken; an element not checked; an empty ID taken, or the
+// ID's bound dropped or off by one; the IDs' order not checked
 // (equal or decreasing IDs taken); the cursor not compared, or compared
 // with `>=`; `next` not compared with the last ID (another element's, one
 // of no element, one on an empty page); a `next` equal to the last ID
@@ -805,6 +854,9 @@ fn an_egress_allowlist_page_advances_and_ends_at_next() {
         Value::String("egr_2".to_owned())
     );
     assert_eq!(format!("{read:?}"), "Page(..)");
+    let longest = format!("egr_{}", "a".repeat(251));
+    let longer = format!("{longest}a");
+    assert_eq!((longest.len(), longer.len()), (255, 256));
     for (body, after, length) in [
         (page(&["egr_1", "egr_2"], "null"), None, 2),
         (page(&["egr_1"], r#""egr_1""#), None, 1),
@@ -813,11 +865,18 @@ fn an_egress_allowlist_page_advances_and_ends_at_next() {
         (page(&["egr_2"], "null"), Some("egr_1-"), 1),
         (page(&[], "null"), None, 0),
         (page(&[], "null"), Some("egr_9"), 0),
+        // An `id` of 255 bytes, the column's bound.
+        (page(&["egr_1", &longest], "null"), None, 2),
     ] {
         assert_eq!(read_entries(&body, after), Ok(length), "{body} {after:?}");
     }
     let good = entry("egr_1", "https://a.example/");
     for (body, after) in [
+        // An `id` empty or of 256 bytes.
+        (page(&[""], "null"), None),
+        (page(&["egr_1", &longer], "null"), None),
+        // A `next` past a cursor's 128 bytes cannot be sent back.
+        (page(&[&longest], &format!("\"{longest}\"")), None),
         // `next` not the page's last ID.
         (page(&["egr_1", "egr_2"], r#""egr_1""#), None),
         (page(&["egr_1", "egr_2"], r#""egr_3""#), None),

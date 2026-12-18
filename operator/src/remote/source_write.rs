@@ -379,7 +379,7 @@ impl SourceWrite {
 /// The revision an update or a disable at `expected_revision` writes: its
 /// successor, for a stored source's revision only
 /// ([`ExpectedRevision::is_stored`]).
-fn stored_successor(expected_revision: ExpectedRevision) -> Option<i64> {
+pub(super) fn stored_successor(expected_revision: ExpectedRevision) -> Option<i64> {
     expected_revision
         .successor()
         .filter(|_| expected_revision.is_stored())

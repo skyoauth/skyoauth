@@ -76,22 +76,28 @@
 //! read and the instance's open operations.
 //!
 //! The egress allowlist reads (S9b PR 4a: `remote egress-allowlist list`
-//! and `get`) are two more reads, printed the same way.
+//! and `get`) are two more reads, printed the same way. Its writes (S9b PR
+//! 4b: `create`, `enable` and `disable`) are [`run_egress_write`]
+//! ([`write_egress`], each body the client's own), printed as a keyset
+//! version write's; its exit 5 names the allowlist read and the instance's
+//! open operations, and no message holds the destination.
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, KeysetWrite, Object, Page, PolicyWrite, ReadFailure, Remote, RemoteError,
-    Request, SourceWrite, Step, Value, Waits, Written, decide, read_body, read_instance_identity,
-    read_keyset_body, read_route, write_keyset, write_policy, write_source,
+    DecisionKind, EgressWrite, KeysetWrite, Object, Page, PolicyWrite, ReadFailure, Remote,
+    RemoteError, Request, SourceWrite, Step, Value, Waits, Written, decide, read_body,
+    read_instance_identity, read_keyset_body, read_route, write_egress, write_keyset, write_policy,
+    write_source,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        Conn, Decide, KeysetWriteFlags, Read, RemoteDecide, RemoteKeysetWrite, RemotePolicyWrite,
-        RemoteRead, RemoteSourceWrite, RemoteStatus, SourceWriteFlags,
+        Conn, Decide, EgressWriteFlags, KeysetWriteFlags, Read, RemoteDecide, RemoteEgressWrite,
+        RemoteKeysetWrite, RemotePolicyWrite, RemoteRead, RemoteSourceWrite, RemoteStatus,
+        SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -1071,6 +1077,246 @@ fn policy_written(write: &PolicyWrite, error: RemoteError) -> Failure {
             "if an earlier attempt of this write may have committed, read the policy and compare \
              its revision and widening_second_approver before writing again (remote \
              instance-security-policy get)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// An egress allowlist write: its body built from the flags first (a
+/// create's over 64 KiB is exit 3 before any file is read), then the
+/// credential files, then the instance read and the write on one
+/// connection; its answer printed as a keyset version write's, the applied
+/// entry as `get` prints it.
+pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let write = match &flags.write {
+        EgressWriteFlags::Create {
+            purpose,
+            exact_destination,
+            enabled,
+            acknowledge_widening,
+        } => {
+            match EgressWrite::create(*purpose, exact_destination, *enabled, *acknowledge_widening)
+            {
+                Ok(write) => write,
+                Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
+            }
+        }
+        EgressWriteFlags::Enable {
+            entry,
+            expected_revision,
+            acknowledge_widening,
+        } => EgressWrite::enable(entry.clone(), *expected_revision, *acknowledge_widening),
+        EgressWriteFlags::Disable {
+            entry,
+            expected_revision,
+        } => EgressWrite::disable(entry.clone(), *expected_revision),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_egress(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(entry)) => Outcome {
+            output: shown(&entry, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => egress_written(&flags.write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for an egress allowlist create or enable sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
+/// instance's allowlist and operations, listed without `--tenant`.
+const EGRESS_CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged egress allowlist create and enable)",
+    "the egress allowlist with remote egress-allowlist list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to an egress allowlist
+/// disable, which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const EGRESS_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every egress \
+     allowlist disable at once)",
+    "the entry with remote egress-allowlist get (the same --entry)",
+    "instance's",
+    ""
+);
+
+/// The instance's open operations, listed as [`listed!`] lists a tenant's.
+macro_rules! instance_listed {
+    () => {
+        "list the instance's open operations with remote operations list --json (without \
+         --tenant), every page (follow next), which prints each operation's actor_id, \
+         expected_revision, expires_at and plan: "
+    };
+}
+
+/// What `remote egress-allowlist get` settles after an enable's or a
+/// disable's exit 5, as [`version_read!`] for a keyset version.
+macro_rules! entry_read {
+    ($status:literal) => {
+        entry_read!(
+            $status,
+            "means the write was not applied and may be run again"
+        )
+    };
+    ($status:literal, $still:literal) => {
+        concat!(
+            "read the entry with remote egress-allowlist get (the same --entry): its revision \
+             still --expected-revision ",
+            $still,
+            "; past it and ",
+            $status,
+            ", the entry is ",
+            $status,
+            " (by this write or by another): do not run it again; past it and not ",
+            $status,
+            ", another write intervened: review before writing."
+        )
+    };
+}
+
+/// What to run, after an egress allowlist write's exit 5, before it is run
+/// again ("Reconcile first"), as [`keyset_reconcile`]. The service refuses
+/// every create (a disabled one too) and every enable without
+/// `--acknowledge-widening` before it reads or writes an entry
+/// (`service/src/admin/egress.rs`, its `widening_mode`), so such a write
+/// did nothing when no 2xx status was received for it (one that was is
+/// [`EGRESS_CONTRADICTED`]'s). An entry's `purpose` and
+/// `exact_destination` are unique together, but the service has no
+/// idempotency key and queues a pending create before it reads the pair:
+/// a repeat applied at once is refused (`conflict`), and a repeat with the
+/// gate on (a second approver, not single-actor) queues another open
+/// operation (202), even when the entry exists, whose approve is then
+/// refused (`not_approvable`). No text names the destination: the flags
+/// are named, never their values.
+const fn egress_reconcile(write: &EgressWriteFlags) -> &'static str {
+    match write {
+        EgressWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every egress allowlist create \
+             before it writes anything, so nothing was created by this command and no \
+             operation is pending from it. If the create is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
+        EgressWriteFlags::Create { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending egress_allowlist_entry_create whose plan holds --purpose, \
+             --exact-destination and --status ",
+            equivalent!(),
+            decoded!(),
+            " and compare its purpose, exact_destination and status with the flags (the plan \
+             adds entry_id and requester_credential_id). Then find the entry by its purpose and \
+             exact_destination in remote egress-allowlist list --json, every page (compare the \
+             decoded strings, not the text output): the pair is unique, so such an entry means a \
+             create committed (this one or another write's; its status may have changed since): \
+             do not run it again. The service has no idempotency key: a repeated create may be \
+             refused (conflict) or queue another open operation (202), even when the entry \
+             exists, so find the entry and the open operations first and do not run it again \
+             until the first create's outcome is established.",
+            unqueued!("a pending create leaves no entry")
+        ),
+        EgressWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every egress allowlist enable \
+             before it writes anything, so nothing was enabled by this command and no \
+             operation is pending from it. If the enable is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
+        EgressWriteFlags::Enable { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending egress_allowlist_entry_enable whose expected_revision is \
+             --expected-revision and whose plan holds --entry (as entry_id) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its entry_id with --entry (the plan adds purpose, exact_destination, \
+             status and requester_credential_id). Then ",
+            entry_read!(
+                "enabled",
+                "with no equivalent proposal means the enable had not applied when read"
+            ),
+            unqueued!("a pending enable leaves the revision unchanged")
+        ),
+        EgressWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            entry_read!("disabled"),
+            " A disable is never gated: no pending operation is from it."
+        ),
+    }
+}
+
+/// The failure of an egress allowlist write, as [`keyset_written`]'s: exit
+/// 1 for a refusal, with the hint of a `widening_not_acknowledged` (a
+/// create or an enable sent without `--acknowledge-widening`), a
+/// `stale_revision` (an enable, a disable) or a `conflict` (a create: its
+/// purpose and destination, never printed, are another entry's); exit 5
+/// when it was sent and its outcome is unknown, with the reads that
+/// reconcile it ([`EGRESS_CONTRADICTED`] for a 2xx to an unacknowledged
+/// create or enable, [`EGRESS_DISABLE_PENDING`] for a 202 to a disable);
+/// else 6.
+fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(EGRESS_DISABLE_PENDING);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(egress_reconcile(write));
+    }
+    let create = matches!(write, EgressWriteFlags::Create { .. });
+    // The widening hint repeats with the flag: never once it was given, and
+    // never to a disable.
+    let unacknowledged = matches!(
+        write,
+        EgressWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } | EgressWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        }
+    );
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if unacknowledged => Failure::Refused(
+            message,
+        )
+        .with_line("this write widens access: review it, then repeat with --acknowledge-widening"),
+        RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the entry and compare \
+             its revision and status before writing again (remote egress-allowlist get)",
+        ),
+        RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
+            "if an earlier create may have committed, find it by its purpose and \
+             exact_destination (remote egress-allowlist list)",
         ),
         _ => refused(name, error),
     }
