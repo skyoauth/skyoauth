@@ -164,8 +164,9 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// whether it applied (`server_error`, another `auth_unavailable`, a
 /// failure or a malformed answer): the next line says to read the
 /// operation's outcome first. So does a remote trust source write
-/// (`remote trust-sources create`, `update`, `disable`): the next line says
-/// what to read before writing again.
+/// (`remote trust-sources create`, `update`, `disable`) and a remote keyset
+/// version write (`remote keyset-versions create`, `enable`, `disable`):
+/// the next line says what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -319,6 +320,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteKeysetWrite(flags) => cmd_remote_status::run_keyset_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteKeysetWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -348,6 +357,11 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the trust source write, but its output cannot be written: list \
              the tenant's open operations (remote operations list) and read the trust source \
              (remote trust-sources list or get) before writing again",
+        ),
+        Command::RemoteKeysetWrite(_) => Some(
+            "the server answered the keyset version write, but its output cannot be written: \
+             list the tenant's open operations (remote operations list) and read the keyset \
+             version (remote keyset-versions list or get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

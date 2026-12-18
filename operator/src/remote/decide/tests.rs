@@ -207,20 +207,31 @@ fn a_decisions_answer_is_its_exact_200() {
     }
 }
 
-/// A trust source of `tenant` as a `get` reads it, its `name` `name`.
-fn trust_source(tenant: &str, name: &str) -> String {
+/// The shared fixture's `proof_bounds` (its trust source's).
+const BOUNDS: &str = r#""proof_bounds":{"max_age_s":60,"n":[true],"ratio":1.5}"#;
+
+/// A real approve's trust source: the shared fixture's
+/// (`tests/fixtures/admin_bodies.v1.json`, `trust_source`, the service's
+/// own body, of `ten_a`), copied here as this file reads no file (the
+/// redaction check), at `status` and `revision` (the fixture's are
+/// `disabled` and 4). `tests/remote/decisions.rs` approves the fixture's
+/// body as read.
+fn trust_source_at(status: &str, revision: &str) -> String {
+    let head = concat!(
+        r#"{"id":"tsrc_1","tenant_id":"ten_a","name":"jwks é\t\"q\"","kind":"uploaded_jwks","#,
+        r#""exact_issuer":"https://issuer.example/a","discovery_url":null,"#,
+        r#""jwks_keyset_id":"tks_1","cluster_id":null,"token_review_endpoint":null,"#,
+        r#""ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"#,
+        r#""review_timeout_ms":null,"audiences":["aud_a","aud\u001fb"],"#,
+        r#""algorithms":["EdDSA","ES256"],"#,
+    );
     format!(
         concat!(
-            r#"{{"id":"tsrc_1","tenant_id":"{}","name":"{}","kind":"uploaded_jwks","#,
-            r#""exact_issuer":"https://issuer.example/a","discovery_url":null,"#,
-            r#""jwks_keyset_id":"tks_1","cluster_id":null,"token_review_endpoint":null,"#,
-            r#""ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"#,
-            r#""review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"#,
-            r#""proof_bounds":null,"assertion_profile":"reusable_jwt","#,
-            r#""stale_revocation_acknowledged":null,"replay_mode":"single_use","#,
-            r#""status":"enabled","revision":4}}"#
+            r#"{}{},"assertion_profile":"reusable_jwt","#,
+            r#""stale_revocation_acknowledged":false,"replay_mode":"single_use","#,
+            r#""status":"{}","revision":{}}}"#
         ),
-        tenant, name
+        head, BOUNDS, status, revision
     )
 }
 
@@ -228,8 +239,10 @@ fn trust_source(tenant: &str, name: &str) -> String {
 // approve's `object` checked as an object whatever its kind); the trust
 // source kinds' `object` not checked against the trust source read's
 // shape, or its `tenant_id` not against `--tenant` (each kind's source at
-// the revision its write leaves); a kind whose read the client lacks held
-// to another shape.
+// the revision its write leaves); a trust source's `proof_bounds` `null`
+// taken (a read's, for bounds it cannot render: never an approved
+// create's or update's); a kind whose read the client lacks held to
+// another shape.
 #[test]
 fn an_approves_object_is_checked_by_the_operations_kind() {
     let answer = |object: &str| {
@@ -249,7 +262,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         (TRUST_SOURCE_KINDS[1], "3", "4"),
     ] {
         let at = format!(r#""revision":{revision}"#);
-        let source = trust_source("ten_a", "a").replace(r#""revision":4"#, &at);
+        let source = trust_source_at("enabled", revision);
         let tenant_approve = tenant_approve(expected);
         let shown = tenant_approve.answer(kind, 200, &answer(&source)).unwrap();
         assert_eq!(shown.members()[0].0, "operation_id", "{kind}");
@@ -259,6 +272,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
             source.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
             source.replace(&at, &format!(r#""revision":"{revision}""#)),
             source.replace(&format!(",{at}"), ""),
+            source.replace(BOUNDS, r#""proof_bounds":null"#),
         ] {
             assert_eq!(
                 tenant_approve
@@ -278,7 +292,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         );
     }
     let tenant_approve = tenant_approve("3");
-    let source = trust_source("ten_a", "a");
+    let source = trust_source_at("disabled", "4");
     // A kind whose read the client lacks: any object, as received.
     for kind in [
         "instance_security_policy_update",
@@ -377,7 +391,7 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
             "{}".to_owned(),
             r#"{"a":1}"#.to_owned(),
             good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
-            trust_source("ten_a", "a"),
+            trust_source_at("enabled", "1"),
             keyset_version_at("ten_a", "enabled", "0"),
             good.replace(r#""enabled""#, r#""on""#),
             good.replace(r#"{"by":"ci"}"#, "null"),
@@ -490,9 +504,7 @@ fn a_trust_source_approve_answers_the_revision_its_write_leaves() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     let [create, update] = TRUST_SOURCE_KINDS;
     let check = |expected: &str, kind: &str, status: &str, revision: &str| {
-        let source = trust_source("ten_a", "a")
-            .replace(r#""revision":4"#, &format!(r#""revision":{revision}"#))
-            .replace(r#""status":"enabled""#, &format!(r#""status":"{status}""#));
+        let source = trust_source_at(status, revision);
         tenant_approve(expected)
             .answer(kind, 200, &approved(&source))
             .map(|_| ())

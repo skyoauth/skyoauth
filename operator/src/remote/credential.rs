@@ -26,7 +26,9 @@
 //! A failure there is an I/O failure ([`CredentialError::Io`], exit 3).
 //! The `--body` file of a trust source write ([`read_body`], S9b PR 1b-b)
 //! is read here too, as a certificate file is, at most
-//! [`MAX_BODY_BYTES`]; its syntax is `super::body`'s to check.
+//! [`MAX_BODY_BYTES`]; its syntax is `super::body`'s to check. So is the
+//! `--body` file of a keyset version's create ([`read_keyset_body`], S9b
+//! PR 2b), at most [`MAX_KEYSET_BODY_BYTES`].
 //! No access control list is read (the standard library cannot); Linux
 //! shows a POSIX ACL's grants in the group bits, so a key file an ACL lets
 //! others read is not of mode 0600.
@@ -93,7 +95,7 @@ use std::{
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{
-    body::MAX_BODY_BYTES,
+    body::{MAX_BODY_BYTES, MAX_KEYSET_BODY_BYTES},
     der::{self, KeyKind, KeyRefusal},
     pem::{self, PemError},
 };
@@ -158,6 +160,9 @@ pub enum CredentialFlag {
     /// `--body` (`remote trust-sources create` and `update`): no
     /// credential, but read as the certificate files are ([`read_body`]).
     Body,
+    /// `--body` of `remote keyset-versions create`, read as [`Self::Body`]
+    /// is, to its own cap ([`read_keyset_body`]).
+    KeysetBody,
 }
 
 impl CredentialFlag {
@@ -168,7 +173,7 @@ impl CredentialFlag {
             Self::Ca => "--ca",
             Self::Cert => "--cert",
             Self::Key => "--key",
-            Self::Body => "--body",
+            Self::Body | Self::KeysetBody => "--body",
         }
     }
 
@@ -178,6 +183,7 @@ impl CredentialFlag {
             Self::Ca | Self::Cert => MAX_CERTIFICATE_FILE_BYTES,
             Self::Key => MAX_KEY_FILE_BYTES,
             Self::Body => MAX_BODY_BYTES,
+            Self::KeysetBody => MAX_KEYSET_BODY_BYTES,
         }
     }
 }
@@ -194,8 +200,23 @@ impl CredentialFlag {
 /// symbolic link or not a regular file, changed between its check and its
 /// opening, or is larger than [`MAX_BODY_BYTES`].
 pub fn read_body(path: &Path) -> Result<Vec<u8>, CredentialError> {
-    let mut buffer = vec![0_u8; MAX_BODY_BYTES + 1];
-    let length = read_file(path, CredentialFlag::Body, false, &mut buffer)?;
+    read_body_of(path, CredentialFlag::Body)
+}
+
+/// The bytes of the `--body` file at `path` of a keyset version's create,
+/// read as [`read_body`] reads, at most [`MAX_KEYSET_BODY_BYTES`].
+///
+/// # Errors
+///
+/// As [`read_body`]'s, its cap [`MAX_KEYSET_BODY_BYTES`].
+pub fn read_keyset_body(path: &Path) -> Result<Vec<u8>, CredentialError> {
+    read_body_of(path, CredentialFlag::KeysetBody)
+}
+
+/// A `--body` file of `flag`, at most its cap.
+fn read_body_of(path: &Path, flag: CredentialFlag) -> Result<Vec<u8>, CredentialError> {
+    let mut buffer = vec![0_u8; flag.cap() + 1];
+    let length = read_file(path, flag, false, &mut buffer)?;
     buffer.truncate(length);
     Ok(buffer)
 }
@@ -340,9 +361,10 @@ impl fmt::Display for CredentialError {
                         CredentialFlag::Key => {
                             "a section other than PRIVATE KEY: only PKCS#8 is taken"
                         }
-                        CredentialFlag::Ca | CredentialFlag::Cert | CredentialFlag::Body => {
-                            "a section other than CERTIFICATE"
-                        }
+                        CredentialFlag::Ca
+                        | CredentialFlag::Cert
+                        | CredentialFlag::Body
+                        | CredentialFlag::KeysetBody => "a section other than CERTIFICATE",
                     },
                     ContentProblem::TooManyCertificates => "more than 8 certificates in the file",
                     ContentProblem::Base64 => "a PEM section's body is not valid base64",
@@ -497,7 +519,10 @@ impl CertificateChain {
     /// [`MAX_CERTIFICATES`] `CERTIFICATE` sections and nothing else, each
     /// one DER `SEQUENCE`, or when `flag` is `--key` or `--body`.
     pub fn load(path: &Path, flag: CredentialFlag) -> Result<Self, CredentialError> {
-        if matches!(flag, CredentialFlag::Key | CredentialFlag::Body) {
+        if matches!(
+            flag,
+            CredentialFlag::Key | CredentialFlag::Body | CredentialFlag::KeysetBody
+        ) {
             return Err(CredentialError::Refused {
                 flag,
                 problem: ContentProblem::OtherSection,

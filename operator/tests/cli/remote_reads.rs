@@ -292,8 +292,9 @@ fn a_family_takes_list_or_get_and_the_help() {
     ] {
         assert_eq!(remote(&arguments, &[]), help, "{arguments:?}");
     }
-    // The keyset versions are read only: no write is a command yet.
-    for write in ["create", "update", "enable", "disable", "approve"] {
+    // The keyset versions' writes are create, enable and disable alone
+    // (`operator/tests/cli/remote_keyset_writes.rs`).
+    for write in ["update", "approve", "Enable"] {
         assert_eq!(
             remote(&["remote", "keyset-versions", write], &[]),
             usage("unknown remote keyset-versions command (argument 3)"),

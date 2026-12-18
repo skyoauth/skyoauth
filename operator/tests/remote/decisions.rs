@@ -108,6 +108,14 @@ fn updated_source() -> String {
     source.replace(r#","revision":4}"#, r#","revision":8}"#)
 }
 
+/// `source` (the shared fixture's trust source) with its `proof_bounds`
+/// `null`, as a read answers bounds it cannot render.
+fn unbounded(source: &str) -> String {
+    let bounds = r#""proof_bounds":{"max_age_s":60,"n":[true],"ratio":1.5}"#;
+    assert!(source.contains(bounds));
+    source.replace(bounds, r#""proof_bounds":null"#)
+}
+
 /// An approve's answer of `operation` with `object`.
 fn applied(operation: &str, object: &str) -> String {
     format!(r#"{{"result":"applied","operation_id":"{operation}","object":{object}}}"#)
@@ -605,7 +613,8 @@ fn an_approves_keyset_version_is_the_services_own() {
 
 // Mutants: the operation's kind not carried into the answer's check (the
 // direct write's object of a trust source kind taken as any object); an
-// approve's answer of another shape taken.
+// approve's answer of another shape taken; an approved source's
+// `proof_bounds` `null` taken.
 #[test]
 fn an_approves_answer_is_checked_by_the_operations_kind() {
     let shape = RemoteError::WriteFailed(ReadFailure::Shape);
@@ -659,6 +668,14 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             tenant_approve(),
             tenant_operation(),
             applied("op_tenant_1", &shared_body("trust_source")),
+            Err(shape),
+        ),
+        // Bounds the service could not render: a read's `null`, never an
+        // approved update's.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &unbounded(&source)),
             Err(shape),
         ),
     ] {

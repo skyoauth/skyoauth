@@ -10,40 +10,56 @@
 //!   `"acknowledge_widening":true` appended for `--acknowledge-widening`.
 //!   Its answer: 201 `{"result":"applied","object":<source>}` or 202
 //!   `{"result":"pending","operation":<operation>}` of kind
-//!   `trust_source_create`.
+//!   `trust_source_create`, only with the flag.
 //! - An update: `PATCH .../trust-sources/{source}`, its body the file with
 //!   `"expected_revision":N` and, for the flag, `"acknowledge_widening":true`
-//!   appended. Its answer: 200 applied or 202 pending of kind
-//!   `trust_source_update`, the operation's `expected_revision` the
-//!   `--expected-revision`.
+//!   appended. Its answer: 200 applied or (only with the flag) 202 pending
+//!   of kind `trust_source_update`, the operation's `expected_revision`
+//!   the `--expected-revision`.
 //! - A disable: the same `PATCH` with exactly
 //!   `{"status":"disabled","expected_revision":N}`, never gated: its answer
 //!   is 200 applied only.
 //!
 //! An applied `object` must be of the trust source read's exact shape, its
 //! `tenant_id` the `--tenant`, its `id` the `--source` (an update, a
-//! disable), its `status` `disabled` (a disable), its `revision` the one
-//! the service writes: 1 for a create, `--expected-revision` plus one for
-//! an update and a disable. A pending `operation` must be of the operation
-//! read's exact shape, its `tenant_id` the `--tenant`, of the write's kind,
-//! its `outcome` `pending`, its own `revision` 1 (a new operation), its
-//! `expected_revision` 0 for a create and `--expected-revision` for an
-//! update, an update's `plan` of `source_id` `--source`. Each revision is
+//! disable), its `status` `disabled` (a disable), its `proof_bounds` an
+//! object (a create and an update's full replacement: the service answers
+//! the bounds it stored), or `null` only in the answer of the short
+//! disable (`disable`, or an update whose body file is exactly
+//! `{"status":"disabled"}`, without `--acknowledge-widening`), a disabled
+//! source whose stored bounds the service cannot render, its `revision`
+//! the one the service writes: 1 for a
+//! create, `--expected-revision` plus one for an update and a disable
+//! (from 1: [`ExpectedRevision::is_stored`]). A pending `operation` must be
+//! of the operation read's exact shape, its `tenant_id` the `--tenant`, of
+//! the write's kind, its `outcome` `pending`, its own `revision` 1 (a new
+//! operation), its `expected_revision` 0 for a create and
+//! `--expected-revision` (from 1) for an update, an update's `plan` of
+//! `source_id` `--source`. Each revision is
 //! compared as the exact integer, so a negative one never fits. Applied
 //! versus pending is decided by the answer's shape and status alone (D3), never
 //! by the write. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
-//! write may have been applied. No error holds a byte of the body, of the
-//! answer or of the command line.
+//! write may have been applied. A status the service never answers to a
+//! write sent without `--acknowledge-widening`, whole or failed after it,
+//! contradicts it: exit 5 of [`ReadFailure::Unacknowledged`] for any 2xx
+//! to a create (the service refuses every unacknowledged create, 422
+//! `widening_not_acknowledged`), of
+//! [`ReadFailure::UnacknowledgedPending`] for the 202 to an update or a
+//! disable (it applies a disable and a disable-only update at once and
+//! refuses any other unacknowledged update). A 200 to an unacknowledged
+//! update is the service's, and a status cut off before its digits tell it
+//! is 202 (`HTTP/1.1 20`) may be a 200: neither contradicts it. No error
+//! holds a byte of the body, of the answer or of the command line.
 
 use std::fmt;
 
 use super::{
-    body::{BodyError, source_body},
+    body::{BodyError, source_body, update_body},
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
-    decide::Remote,
-    http::Request,
+    decide::{Remote, has_bounds},
+    http::{Request, Seen},
     json::{self, Value},
     reads::Object,
 };
@@ -80,13 +96,20 @@ impl fmt::Debug for SourceWrite {
 
 /// What the write sends.
 enum Target {
-    /// A create, its body.
-    Create { body: Vec<u8> },
-    /// An update of `source`, its body (the revision appended to it).
+    /// A create, its body, and whether it carries the acknowledgement.
+    Create {
+        body: Vec<u8>,
+        acknowledge_widening: bool,
+    },
+    /// An update of `source`, its body (the revision appended to it),
+    /// whether that body is the service's short disable ([`update_body`]),
+    /// and whether it carries the acknowledgement.
     Update {
         source: PathValue,
         expected_revision: ExpectedRevision,
         body: Vec<u8>,
+        short_disable: bool,
+        acknowledge_widening: bool,
     },
     /// The short disable of `source`.
     Disable {
@@ -95,12 +118,14 @@ enum Target {
     },
 }
 
-/// The answer of a trust source write: one of these two (public-api
+/// The answer of a trust source write, or of a keyset version write
+/// ([`KeysetWrite`](super::KeysetWrite)): one of these two (public-api
 /// API-158 and API-159), a closed set.
 #[derive(Debug)]
 pub enum Written {
-    /// The write applied: the trust source as the answer's `object` holds
-    /// it (201 for a create, 200 for an update or a disable).
+    /// The write applied: the trust source (or the keyset version) as the
+    /// answer's `object` holds it (201 for a create, 200 for an update, an
+    /// enable or a disable).
     Applied(Object),
     /// The write waits for a second approver, nothing applied (202): the
     /// pending operation.
@@ -123,13 +148,19 @@ impl SourceWrite {
         let body = source_body(file, None, acknowledge_widening)?;
         Ok(Self {
             tenant,
-            target: Target::Create { body },
+            target: Target::Create {
+                body,
+                acknowledge_widening,
+            },
         })
     }
 
     /// The update of the trust source `source` of `tenant` from the
     /// `--body` file `file`, `"expected_revision":N` appended, then
-    /// `"acknowledge_widening":true` for `acknowledge_widening`.
+    /// `"acknowledge_widening":true` for `acknowledge_widening`. A stored
+    /// source is at a revision from 1 ([`ExpectedRevision::is_stored`]): the
+    /// command line refuses an `expected_revision` of 0 before any
+    /// connection.
     ///
     /// # Errors
     ///
@@ -141,18 +172,22 @@ impl SourceWrite {
         expected_revision: ExpectedRevision,
         acknowledge_widening: bool,
     ) -> Result<Self, BodyError> {
-        let body = source_body(file, Some(expected_revision), acknowledge_widening)?;
+        let (body, short_disable) = update_body(file, expected_revision, acknowledge_widening)?;
         Ok(Self {
             tenant,
             target: Target::Update {
                 source,
                 expected_revision,
                 body,
+                short_disable,
+                acknowledge_widening,
             },
         })
     }
 
-    /// The short disable of the trust source `source` of `tenant`.
+    /// The short disable of the trust source `source` of `tenant`. As for
+    /// [`Self::update`], the command line refuses an `expected_revision` of
+    /// 0.
     #[must_use]
     pub const fn disable(
         tenant: PathValue,
@@ -182,7 +217,7 @@ impl SourceWrite {
     pub(crate) fn request(&self) -> Request {
         let tenant = &self.tenant;
         match &self.target {
-            Target::Create { body } => Request::trust_source_create(tenant, body.clone()),
+            Target::Create { body, .. } => Request::trust_source_create(tenant, body.clone()),
             Target::Update { source, body, .. } => {
                 Request::trust_source_update(tenant, source, body.clone())
             }
@@ -199,71 +234,119 @@ impl SourceWrite {
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5.
+    /// other status or shape: exit 5. Exit 5 too, without
+    /// `--acknowledge-widening`: any 2xx to a create is
+    /// [`ReadFailure::Unacknowledged`], a 202 to an update or a disable
+    /// [`ReadFailure::UnacknowledgedPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
-        let shape = RemoteError::WriteFailed(ReadFailure::Shape);
-        let Some(Value::Object(members)) = json::parse(body) else {
-            return Err(shape);
-        };
-        let Ok([(result, Value::String(outcome)), (name, value)]) = <[_; 2]>::try_from(members)
-        else {
-            return Err(shape);
-        };
-        if result != "result" {
-            return Err(shape);
+        if let Some(failure) = self.contradicted(Seen::of(status)) {
+            return Err(RemoteError::WriteFailed(failure));
         }
         let applied_status = match self.target {
             Target::Create { .. } => 201,
             Target::Update { .. } | Target::Disable { .. } => 200,
         };
-        let (written, fits): (fn(Object) -> Written, bool) =
-            match (outcome.as_str(), name.as_str(), status) {
-                ("applied", "object", status) if status == applied_status => {
-                    (Written::Applied, self.is_applied(&value))
+        classified(
+            (status, body),
+            applied_status,
+            |value| self.is_applied(value),
+            |value| self.is_pending(value),
+        )
+    }
+
+    /// The failure that a response of the status `seen` (whole, or what
+    /// was received of it) shows for a write sent without
+    /// `--acknowledge-widening`, which the service answers with no 2xx
+    /// at all (a create: `authorize_widening_write`,
+    /// `service/src/trust/write.rs`, refuses it) or with no 202 (an update:
+    /// `submit_update_steps`, `service/src/trust/source.rs`, applies a
+    /// disable-only one at once and refuses any other; a disable:
+    /// `submit_disable_source`, applied at once):
+    /// [`ReadFailure::Unacknowledged`] for any 2xx to a create,
+    /// [`ReadFailure::UnacknowledgedPending`] for the 202 to an update or
+    /// a disable. A 200, or a status cut off before its digits tell it is
+    /// 202, may be the service's to an update, and is none.
+    const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
+        match (&self.target, seen) {
+            (
+                Target::Create {
+                    acknowledge_widening: false,
+                    ..
+                },
+                Seen::Success | Seen::Pending,
+            ) => Some(ReadFailure::Unacknowledged),
+            (
+                Target::Update {
+                    acknowledge_widening: false,
+                    ..
                 }
-                ("pending", "operation", 202) => (Written::Pending, self.is_pending(&value)),
-                _ => return Err(shape),
-            };
-        match value {
-            Value::Object(members) if fits => Ok(written(Object::of_members(members))),
-            _ => Err(shape),
+                | Target::Disable { .. },
+                Seen::Pending,
+            ) => Some(ReadFailure::UnacknowledgedPending),
+            _ => None,
         }
+    }
+
+    /// The failure `error` of the write once sent, `seen` what its
+    /// response had shown of its status ([`Session::write_seen`]): a status
+    /// that contradicts the service ([`Self::contradicted`]) whatever failed
+    /// after it (a 204, a cut-off, a body over the cap) is that failure,
+    /// exit 5 as any; else `error`.
+    fn failed(&self, error: RemoteError, seen: Seen) -> RemoteError {
+        self.contradicted(seen)
+            .map_or(error, RemoteError::WriteFailed)
     }
 
     /// Whether `value` is the trust source the write applied, at the
     /// revision the service writes: 1 for a create (a new row), one more
     /// than `--expected-revision` for an update and a disable (each writes
     /// the row at that revision and advances it by one). An expected
-    /// revision with no successor cannot have been applied.
+    /// revision with no successor, or below a stored source's 1
+    /// ([`ExpectedRevision::is_stored`]), cannot have been applied. The
+    /// source's `proof_bounds` is an object ([`has_bounds`]: a create and
+    /// an update's full replacement answer the bounds they stored), except
+    /// for the short disable (`disable`, or an update whose body is exactly
+    /// that form, [`update_body`]): its answer, always a disabled source,
+    /// holds `null` for stored bounds the service cannot render.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_trust_source(value, Some(&self.tenant)) {
             return false;
         }
-        let (source, revision) = match &self.target {
-            Target::Create { .. } => (None, Some(1)),
+        let (source, revision, short_disable) = match &self.target {
+            Target::Create { .. } => (None, Some(1), false),
             Target::Update {
                 source,
                 expected_revision,
+                short_disable,
                 ..
-            }
-            | Target::Disable {
+            } => (
+                Some(source),
+                stored_successor(*expected_revision),
+                *short_disable,
+            ),
+            Target::Disable {
                 source,
                 expected_revision,
-            } => (Some(source), expected_revision.successor()),
+            } => (Some(source), stored_successor(*expected_revision), true),
         };
-        let disabled = !matches!(self.target, Target::Disable { .. })
-            || text(value, "status") == Some("disabled");
+        // The short disable always writes a disabled source.
+        let is_disabled = text(value, "status") == Some("disabled");
         source.is_none_or(|source| text(value, "id") == Some(source.as_str()))
-            && disabled
+            && (!short_disable || is_disabled)
+            && (has_bounds(value) || short_disable)
             && revision.is_some_and(|revision| is_integer(value, "revision", revision))
     }
 
     /// Whether `value` is the pending operation of the write, as the
     /// service inserts it: of the write's kind, `outcome` `pending`, its
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
-    /// revision) and `--expected-revision` for an update, whose `plan` (a
-    /// JSON object's text) has the `source_id` `--source`. A disable is
-    /// never gated.
+    /// revision) and `--expected-revision` for an update (a stored
+    /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` (a
+    /// JSON object's text) has the `source_id` `--source`, sent with
+    /// `--acknowledge-widening` (without it, the service queues no update:
+    /// [`Self::contradicted`]). A disable is never gated (the service
+    /// applies it at once, `submit_disable_source`), nor is an update of
+    /// the short disable's form, which is never acknowledged.
     fn is_pending(&self, value: &Value) -> bool {
         if !Object::is_operation(value, Some(&self.tenant))
             || text(value, "outcome") != Some("pending")
@@ -276,9 +359,12 @@ impl SourceWrite {
             Target::Update {
                 source,
                 expected_revision,
+                acknowledge_widening: true,
                 ..
-            } => (UPDATE_KIND, expected_revision.get(), Some(source)),
-            Target::Disable { .. } => return false,
+            } if expected_revision.is_stored() => {
+                (UPDATE_KIND, expected_revision.get(), Some(source))
+            }
+            Target::Update { .. } | Target::Disable { .. } => return false,
         };
         text(value, "kind") == Some(kind)
             && is_integer(value, "expected_revision", expected_revision)
@@ -288,6 +374,15 @@ impl SourceWrite {
                     .is_some_and(|plan| text(&plan, "source_id") == Some(source.as_str()))
             })
     }
+}
+
+/// The revision an update or a disable at `expected_revision` writes: its
+/// successor, for a stored source's revision only
+/// ([`ExpectedRevision::is_stored`]).
+fn stored_successor(expected_revision: ExpectedRevision) -> Option<i64> {
+    expected_revision
+        .successor()
+        .filter(|_| expected_revision.is_stored())
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then
@@ -314,31 +409,62 @@ pub fn write_source(
     // A refusal or another instance is exit 1; every other failure of this
     // read is exit 6: the write is not sent.
     session.read_instance(remote.instance_id, false, progress)?;
-    let (status, answer) = session.write(&write.request(), progress)?;
+    let (status, answer) = session
+        .write_seen(&write.request(), progress)
+        .map_err(|(error, seen)| write.failed(error, seen))?;
     write.answer(status, answer.as_bytes())
 }
 
-/// The member `name` of the object `value`.
-fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
-    let Value::Object(members) = value else {
-        return None;
+/// A write's `answer` of its status and body: `{"result":"applied",
+/// "object":...}` of `applied_status` whose object `is_applied` accepts,
+/// or `{"result":"pending","operation":...}` of 202 whose operation
+/// `is_pending` accepts (a keyset version write's too,
+/// [`super::keyset_write`]).
+///
+/// # Errors
+///
+/// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
+/// other status or shape: exit 5.
+pub(super) fn classified(
+    (status, body): (u16, &[u8]),
+    applied_status: u16,
+    is_applied: impl Fn(&Value) -> bool,
+    is_pending: impl Fn(&Value) -> bool,
+) -> Result<Written, RemoteError> {
+    let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+    let Some(Value::Object(members)) = json::parse(body) else {
+        return Err(shape);
     };
-    members
-        .iter()
-        .find(|(member, _)| member == name)
-        .map(|(_, value)| value)
+    let Ok([(result, Value::String(outcome)), (name, value)]) = <[_; 2]>::try_from(members) else {
+        return Err(shape);
+    };
+    if result != "result" {
+        return Err(shape);
+    }
+    let (written, fits): (fn(Object) -> Written, bool) =
+        match (outcome.as_str(), name.as_str(), status) {
+            ("applied", "object", status) if status == applied_status => {
+                (Written::Applied, is_applied(&value))
+            }
+            ("pending", "operation", 202) => (Written::Pending, is_pending(&value)),
+            _ => return Err(shape),
+        };
+    match value {
+        Value::Object(members) if fits => Ok(written(Object::of_members(members))),
+        _ => Err(shape),
+    }
 }
 
 /// Whether the member `name` of the object `value` is the integer
 /// `expected`, in its shortest form (the shape checks hold it to that
 /// form).
-fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
-    member(value, name) == Some(&Value::Number(expected.to_string()))
+pub(super) fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
+    value.member(name) == Some(&Value::Number(expected.to_string()))
 }
 
 /// The string member `name` of the object `value`.
-fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    member(value, name).and_then(Value::as_str)
+pub(super) fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    value.member(name).and_then(Value::as_str)
 }
 
 #[cfg(test)]

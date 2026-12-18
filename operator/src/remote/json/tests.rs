@@ -164,3 +164,21 @@ fn a_value_shows_its_kind_only() {
     assert_eq!(value.as_str(), None);
     assert_eq!(elements[0].as_str(), Some("7f3a"));
 }
+
+// Mutants: a member found by another name, the last of a name given twice
+// taken, a member read from a value that is not an object.
+#[test]
+fn a_member_is_the_first_of_its_name_in_an_object() {
+    // Built, not parsed: the parser refuses a name given twice.
+    let value = Value::Object(vec![
+        ("a".to_owned(), number("1")),
+        ("b".to_owned(), text("x")),
+        ("a".to_owned(), number("2")),
+    ]);
+    assert_eq!(value.member("a"), Some(&number("1")));
+    assert_eq!(value.member("b"), Some(&text("x")));
+    assert_eq!(value.member("c"), None);
+    assert_eq!(value.member(""), None);
+    assert_eq!(parse(br#"[{"a":1}]"#).unwrap().member("a"), None);
+    assert_eq!(text("a").member("a"), None);
+}

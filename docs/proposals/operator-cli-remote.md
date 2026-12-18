@@ -221,6 +221,12 @@ skyoauth-operator remote keyset-versions list CONN --tenant ID --keyset ID
     [--after ID]
 skyoauth-operator remote keyset-versions get CONN --tenant ID --keyset ID
     --version ID
+skyoauth-operator remote keyset-versions create CONN --tenant ID --keyset ID
+    --body FILE [--acknowledge-widening]
+skyoauth-operator remote keyset-versions enable CONN --tenant ID --keyset ID
+    --version ID --expected-revision N [--acknowledge-widening]
+skyoauth-operator remote keyset-versions disable CONN --tenant ID --keyset ID
+    --version ID --expected-revision N
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -260,7 +266,12 @@ flag that takes no value (`--json`, `--verbose`, and
   ruling, 2026-12-17): it sends exactly the short disable,
   `{"status":"disabled","expected_revision":N}` (public-api API-157),
   which any member more would make a full replace. `create` takes no
-  `--expected-revision` (API-160: a create carries none).
+  `--expected-revision` (API-160: a create carries none). An update's, a
+  disable's and a keyset version enable's or disable's
+  `--expected-revision` is from 1, as a stored object starts at revision
+  1 (migrations 0004 and 0007): 0 is exit 2 before any connection
+  (`ExpectedRevision::is_stored`, shared with the approve's check; the
+  #424 review).
 - **A flag's member in the `--body` file** (lead ruling, 2026-12-17):
   `--expected-revision` and `--acknowledge-widening` are added to the
   file's object by the client ([HTTP](#http), JSON bodies); a file whose
@@ -285,7 +296,9 @@ built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the operators,
 credentials and role bindings have one on the admin
 router but no `remote` command yet (tasks §13, "S4 write router: open
 tasks", (f) and (l), done). The keyset versions' writes (create, enable,
-disable) have no `remote` command yet either: they are a later PR. The instance security policy, a single row with no ID, has its
+disable) are `remote keyset-versions create`, `enable` and `disable`
+since S9b PR 2b ([S9b PR 2b, the keyset-version writes, as
+built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance security policy, a single row with no ID, has its
 `GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -680,8 +693,11 @@ and the user's call (open question 5).
   escapes them (`\"`, `\\`, the five short control escapes, `\u` and four
   lowercase digits for another control character, everything else as
   UTF-8), as D2's `wire.rs` does. `--body FILE` is read as D1 reads an
-  artifact (a regular file, size checked first, at most 64 KiB, 65,536
-  bytes, the server's write bound, API-157). **Syntax only** (lead
+  artifact (a regular file, size checked first, at most its route's cap:
+  64 KiB, 65,536 bytes, the server's write bound, API-157, for a trust
+  source write; 128 KiB, 131,072 bytes, the route's own
+  `KEYSET_UPLOAD_BODY_LIMIT`, for a keyset version create, open question
+  11). **Syntax only** (lead
   ruling, 2026-12-17; public-api API-157: the members of a write's row
   are its whole schema, and the server's 400 is its check): the client
   checks the file for UTF-8 without a byte order mark, exactly one
@@ -696,8 +712,10 @@ and the user's call (open question 5).
   `,"expected_revision":N` and `,"acknowledge_widening":true` as their
   flags give them (without the comma after a `{` that opens an empty
   object), then `}`; a file that already names that member is exit 2
-  ([Commands](#commands)), and the result is checked against 65,536 bytes
-  again (exit 3 over it).
+  ([Commands](#commands)), and the result is checked against the route's
+  cap again, on the raw bytes sent (exit 3 over it). The enable and
+  disable `PATCH` of a keyset version (64 KiB) take no `--body`: the
+  client builds their body, at most 89 bytes.
 - **Lists** send no `limit` (lead ruling, 2026-12-17): the server's
   default page, `after` when `--after` is given, one page per invocation
   ([Commands](#commands)), under the 1 MiB list cap below. A short page
@@ -1025,7 +1043,7 @@ and [Exit codes](#exit-codes), applied):
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, or that is 0 for a trust source update or disable or a keyset version enable or disable ("--expected-revision must be at least 1 for an update, enable or disable: a stored object starts at revision 1"; `ExpectedRevision::is_stored`, the approve's check of an update's or an enable's answer too; the #424 review), a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2; a decision's review that cannot be written is exit 3 before the decision is sent, its message never saying it committed: [as built](#s9b-pr-1b-a-the-writes-as-built), "The flow"). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -1166,6 +1184,26 @@ it itself; one write per invocation, never repeated:
   natural key, is reconciled by comparing its `fingerprint` together with
   its `effective_at` and `expires_at` in the keyset's versions read, and
   more than one match is left to the operator to reconcile.
+- **Neither applied nor queued** (round 5 of the exit-5 text, S9b PR 2b,
+  the review of #424): the list of open operations and the object's read
+  can each precede a delayed `COMMIT` (each is its own snapshot, and the
+  settle wait is a minimum), and a pending proposal appears in the list
+  only after its commit, while it leaves no trace on the object (a
+  pending create leaves no object, a pending update or enable the
+  revision unchanged). So a gated write's "still at the expected
+  revision" and "none found" do not by themselves allow a retry: every
+  acknowledged write's text (a trust source create or update, a keyset
+  version create or enable, each with `--acknowledge-widening`) ends
+  "Before running this command again, confirm that the original request
+  has settled and that it neither applied nor queued the write: these
+  reads can each precede a delayed commit, and a pending proposal appears
+  in the operations list only after its commit (a pending create leaves
+  no source). If that cannot be established, do not run this command
+  again." (the parenthesis is the write's: no source, no version, or the
+  revision unchanged by a pending update or enable). The settle wait, its
+  minimum-not-proof clause, the equivalent-proposal wording and `--json`
+  stay; the texts without the flag, from which nothing can be pending,
+  and the disables, never gated, are unchanged.
 - **Approve, cancel and reject**: read the operation (`remote operations
   get`): `applied` (or, after a cancel, `cancelled`, after a reject,
   `rejected`) means it committed; still
@@ -1414,7 +1452,13 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   `kind`, as reviewed, is carried into the answer's check. For
   `trust_source_create` and `trust_source_update` the `object` must be
   of the trust source read's exact shape (`remote trust-sources get`'s),
-  its `tenant_id` the `--tenant`. Since S9b PR 2a, for
+  its `tenant_id` the `--tenant`, and (since S9b PR 2b, the review of
+  #424) its `proof_bounds` a JSON object: the service answers an applied
+  create or update with the bounds it stored, always an object
+  (`service/src/admin_http/objects.rs`, `SourceObject`), while the read's
+  shape also takes `null`, which only a read or the short disable answers
+  for stored bounds it cannot render, so the read's shape keeps `null`.
+  Since S9b PR 2a, for
   `trust_keyset_version_create` and `trust_keyset_version_enable` the
   `object` must be of the keyset version read's exact shape (`remote
   keyset-versions get`'s), its `tenant_id` the `--tenant`. The client has
@@ -1575,7 +1619,45 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the `--source`. Each revision is compared as the exact integer, so a
   negative one never fits. A disable is never gated, so a 202 to it is
   not pending. Anything else, a 200 to a create or a 201 to an update
-  included, is exit 5: the write may have been applied.
+  included, is exit 5: the write may have been applied. Since S9b PR 2b
+  (the review of #425), the applied source's `proof_bounds` is an object
+  (the bounds stored) for a create and an update's full replacement, and
+  may be `null` only in a disabled source answered to the short disable
+  (`disable`, or an update whose body file is exactly
+  `{"status":"disabled"}` without `--acknowledge-widening`); as for
+  `disable`, such an update's 200 must be a disabled source whatever its
+  bounds, and a 202 to it is exit 5 (the service applies it at once,
+  `submit_disable_source`, never pending). Since round 8 of the review of
+  #425, a create and an update keep their `--acknowledge-widening`, and
+  a status the service never answers to a write sent without it, whole
+  or failed after its status line (`SourceWrite::failed`, as
+  `KeysetWrite::failed`), contradicts it: exit 5. Any 2xx to a create
+  (the service refuses every unacknowledged create before writing,
+  `authorize_widening_write`, `service/src/trust/write.rs`) is
+  `ReadFailure::Unacknowledged`; the 202 to an update without the flag or
+  to a disable (the service applies a disable and a disable-only update
+  at once and refuses any other unacknowledged update: it queues none) is
+  `ReadFailure::UnacknowledgedPending`. An update is pending only with the
+  flag. A 200 to an unacknowledged update is the service's, and a
+  response cut inside its status before its digits tell it is 202
+  (`HTTP/1.1 20`) may be one: neither is a contradiction, and the lost
+  answer's rules apply. Their texts come from PR 2b's macro
+  (`contradicted!`), with the source's reads: "Reconcile first: the
+  service answered this create, sent without --acknowledge-widening, with
+  a 2xx (success) status, which it never does (it refuses every
+  unacknowledged trust source create), so its outcome is unknown. Do not
+  run this command again now: read the tenant's sources with remote
+  trust-sources list --tenant (every page, for this body's name) and the
+  tenant's open operations with remote operations list --tenant --json
+  (every page), and get independent confirmation outside this command
+  (from the tenant's other operators and approvers) of what was applied
+  or queued before any retry."; for an update and a disable, "the service
+  answered this write, sent without --acknowledge-widening, with a
+  pending (202) status, which it never does (it applies a disable and a
+  disable-only update at once and refuses any other unacknowledged
+  update)", the source read with "remote trust-sources get (the same
+  --tenant and --source)", and the same rest. The matrix of every write
+  is PR 2b's (below, "The answer matrix").
 - **Output**: applied, the source's members as `remote trust-sources get`
   prints them, then `result: applied` (`--json`: the members and
   `"result":"applied"` last). Pending, `result: pending, not applied:
@@ -1601,7 +1683,14 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   before it writes anything, so nothing was created by the command (since
   S9b PR 2a: it no longer has a search to run, nor a settlement to wait
   for), and to run it with `--acknowledge-widening` if the create is
-  intended. With the flag, it first lists the open
+  intended. Since round 8 of the review of #425, those texts are only
+  for an answer lost before a status that contradicts the service (any
+  2xx to the create, the 202 to the update or a disable): such a status
+  gets its own text, which says the outcome is unknown, reads the source
+  (`remote trust-sources get`; a create's, the tenant's sources by this
+  body's name) and the open operations with `--json`, and advises no
+  retry before an independent confirmation ("The answer", above). With
+  the flag, it first lists the open
   operations (`remote operations list` prints each one's `actor_id`,
   `expected_revision`, `expires_at` and plan, so `get` is not needed) for
   a pending operation of the write's kind whose plan holds the body's
@@ -1638,6 +1727,22 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   operators and approvers: the client has no read of the history or the
   audit trail) and runs it again only if neither search finds one and
   that is confirmed.
+  Round 5 (S9b PR 2b, the review of #424; [Reconcile
+  first](#reconcile-first), "Neither applied nor queued"): the list and
+  the read can each precede a delayed commit, and a pending proposal is
+  listed only after its commit, so every text with the flag (a create's
+  and an update's) ends "Before running this command again, confirm that
+  the original request has settled and that it neither applied nor queued
+  the write: these reads can each precede a delayed commit, and a pending
+  proposal appears in the operations list only after its commit (a
+  pending create leaves no source). If that cannot be established, do not
+  run this command again." (an update's parenthesis: "a pending update
+  leaves the revision unchanged"). The create's independent confirmation
+  now precedes that clause ("so get independent confirmation outside this
+  command ... that no such source was created."), and an update's
+  unchanged revision with no equivalent proposal means it "had not applied
+  when read", no longer that it may be run again. The texts without the
+  flag and the disable's are unchanged.
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
   the source before writing again), never saying applied or created; when
@@ -1683,9 +1788,9 @@ Where the note was silent, PR 2a decided **(pick)**:
   `--tenant`, `--keyset` and `--version`, each required where its route
   has it, each a path value ([HTTP](#http)); a list takes `--after` and
   sends no `limit`, as the other lists (lead ruling, 2026-12-18), so there
-  is no `--limit`. The family has no write command yet: `create`,
-  `enable` and `disable` are a later PR, and any other command is a usage
-  error.
+  is no `--limit`. The family had no write command yet: `create`,
+  `enable` and `disable` came with PR 2b (below), and any other command
+  is a usage error.
 - **The object's shape**: exactly the nine members of the service's
   `KeysetVersionObject` (`service/src/admin_http/objects.rs`), in its
   order: `id`, `tenant_id`, `keyset_id`, `fingerprint` (strings);
@@ -1729,7 +1834,7 @@ Where the note was silent, PR 2a decided **(pick)**:
   `trust_keyset_version_enable`, the `object` is checked as the get
   checks one, but only for its tenant: the approve names no keyset and
   no version, so its `keyset_id` and `id` are not compared with the
-  operation's plan (a later task, with the writes). It must also be at
+  operation's plan (a later task, still open after PR 2b). It must also be at
   the revision its write leaves (review of PR 2a): a create's new row at
   revision 1, `enabled` or `disabled` as its body asked; an enable's row
   `enabled` at one past the operation's `expected_revision` (which is
@@ -1747,8 +1852,12 @@ Where the note was silent, PR 2a decided **(pick)**:
   `CHECK (revision >= 1)`), its status either. A mismatch is classified
   as every other approve answer not of its shape: `WriteFailed(Shape)`,
   exit 5 (the approve was sent and may
-  have been applied; reconcile with `remote operations get`). A disable
-  is not gated and answers no operation.
+  have been applied; reconcile with `remote operations get`). The two
+  trust source rules (a create at 1 from 0, an update at one past an
+  expected revision from 1) are as-built assumptions until TEST's tenant
+  trust source approve slice (PR 4) checks them against the real service
+  (lead ruling, 2026-12-18; the failure mode is the conservative exit 5). A
+  disable is not gated and answers no operation.
 - **Exits**: as PR 1a's reads: 1 for the server's catalogue and another
   instance, 6 for a body not of the route's shape; a read is never 5. An
   approve's answer that is not the version its write leaves is 5, as
@@ -1782,6 +1891,315 @@ copied time range; whether the other lists take the stricter `next` and
 advance rules; and the service's
 re-disable of a disabled version (tasks §13, "Keyset version
 re-disable"), which the client does not block.
+
+### S9b PR 2b, the keyset-version writes, as built
+
+Built: `remote keyset-versions create CONN --tenant ID --keyset ID --body
+FILE [--acknowledge-widening]`, `enable CONN --tenant ID --keyset ID
+--version ID --expected-revision N [--acknowledge-widening]` and `disable
+CONN --tenant ID --keyset ID --version ID --expected-revision N`, PR
+1b-b's writes over the keyset versions' `POST .../keysets/{keyset}/
+versions` and `PATCH .../versions/{version}`. Where the note was silent,
+PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
+
+- **The flow**: as PR 1b-b's, one connection, the instance read then the
+  write with `Connection: close`. A create's waits are the keyset version
+  create class's (at least 91 s; `--idle-wait` 100 s by default: its
+  request deadline is 90 s at the listener's default bounds,
+  [Timeouts](#timeouts)), an enable's and a disable's the write class's
+  (51 s, 60 s). The time left must cover `--idle-wait` before the write
+  is sent, as for every write.
+- **The body caps, per route** (open question 11, closed): the create's
+  `--body` file is at most 131,072 bytes (the route's
+  `KEYSET_UPLOAD_BODY_LIMIT`), read as a trust source's file is to that
+  cap (`read_keyset_body`), refused before its scan over it
+  (`BodyError::FileTooLarge(131072)`, exit 3), and checked again on the
+  raw bytes sent after `,"acknowledge_widening":true` is appended
+  (`BodyError::TooLarge(131072)`, exit 3); each message names that cap
+  alone. The scanner is the trust sources' (`remote/body.rs`), its cap a
+  parameter; a trust source write keeps its 65,536 bytes and its
+  messages. The enable and disable `PATCH` (64 KiB) take no `--body`: the
+  client builds `{"status":"enabled"|"disabled","expected_revision":N}`,
+  with `,"acknowledge_widening":true` for an enable's flag, at most 89
+  bytes, so the route's cap cannot be met.
+- **The create's body**: its five members (`public_jwks`, `effective_at`,
+  `expires_at`, `status`, `provenance`) are the server's to check; the
+  client checks the syntax only, as for a trust source, and forwards
+  every member as given (one named `status` or `expected_revision`
+  included). A top-level `acknowledge_widening` is exit 2: only the flag
+  gives it.
+- **The acknowledgement**: the service gates every create and every
+  enable as a widening, and refuses one without `acknowledge_widening`
+  with 422 `widening_not_acknowledged` (a create of a disabled version
+  too). As a trust source's gated verb, the client sends an enable without
+  `--acknowledge-widening` as given (`{"status":"enabled",
+  "expected_revision":N}`) and reports the service's refusal (exit 1, the
+  widening hint); it never refuses it locally (the lead's ruling of
+  2026-12-18, as for #422: the 422 reaches the caller). A disable never
+  sends the member: `--acknowledge-widening` on a disable is a usage
+  error (exit 2).
+- **A contradictory answer**: the service refuses every create and every
+  enable without the acknowledgement before it writes anything
+  (`service/src/trust/keyset.rs`, the gate), so any 2xx to one sent
+  without the flag (201 or 202 to a create, 200 or 202 to an enable, or
+  another) contradicts it: exit 5 (`ReadFailure::Unacknowledged`, "it was
+  answered with a 2xx (success) status without --acknowledge-widening,
+  which the service never does"), with its own text, which advises no
+  retry: "Reconcile first: the service answered this write, sent without
+  --acknowledge-widening, with a 2xx (success) status, which it never
+  does (it refuses every unacknowledged keyset version create and
+  enable), so its outcome is unknown. Do not run this command again now:
+  read the keyset's versions with remote keyset-versions list (the same
+  --tenant and --keyset, every page) and the tenant's open operations
+  with remote operations list --tenant --json (every page), and get
+  independent confirmation outside this command (from the tenant's other
+  operators and approvers) of what was applied or queued before any
+  retry." The same holds once a 2xx status line was received and the
+  response then failed (a 204, which the client never takes; a 2xx cut
+  off, or with a `Content-Length` over the write's 1 MiB cap):
+  `Session::write_seen` returns, with any failure after the write was
+  sent, whether what was received began with `HTTP/1.1 2DD `, or was cut
+  inside that status once its `2` came (`HTTP/1.1 2`, `HTTP/1.1 20`: no
+  other class begins so; a cut before the first digit is not one; the
+  review of #425, round 6) (`http::success_status`), and since round 8
+  whether that status is the 202, its three digits received
+  (`http::seen_status`, `Seen::Pending`); `KeysetWrite::failed` turns
+  such a failure of a refused write into the refusal's failure, so the
+  lost answer's text (nothing was written) is given only when no 2xx
+  status was seen (the review of #425, round 5). A disable is never
+  gated: its 200 is checked as any, and a 202 to it, whole or failed
+  after `HTTP/1.1 202`, contradicts the service (it applies every
+  disable at once, `service/src/admin_http/keysets.rs`, `update`): exit 5
+  (`ReadFailure::UnacknowledgedPending`, "it was answered with a pending
+  (202) status without --acknowledge-widening, which the service never
+  does for this write"), with "Reconcile first: the service answered this
+  disable with a pending (202) status, which it never does (it applies
+  every keyset version disable at once), so its outcome is unknown." and
+  the same reads, confirmation and no retry (round 8).
+- **A body the service refuses**: a create's body must hold `status`
+  (`"enabled"` or `"disabled"`), `effective_at` (an integer in the form
+  the service takes as an `i64`) and `expires_at` (the same, or `null`);
+  the service requires all three (`CreateBody`) and refuses a body that
+  lacks one or holds one in another form (400 `invalid_request`), and a
+  window it refuses (400 `invalid_request`, its `window`, before the
+  gate: a time outside `EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS`, an
+  `expires_at` not after `effective_at`; the client checks it with the
+  keyset version read's own rule, `reads::is_window`). The client still
+  sends such a body as it is (the service's 400 reaches the caller:
+  exit 1), but a 2xx to it, whole or failed after its status line, a
+  202 whose plan echoes the window included, contradicts the service:
+  exit 5 (`ReadFailure::Unaccepted`, "it was answered with a 2xx
+  (success) status although its body lacks a status, effective_at or
+  expires_at in the form the service takes, or a window it refuses,
+  which the service never accepts"), with a sibling of the text above
+  from the same macro (`contradicted!`): "Reconcile first: the service
+  answered this create with a 2xx (success) status, but its body lacks a
+  status, effective_at or expires_at in the form the service takes, or a
+  window it refuses (it answers such a body 400 invalid_request), so its
+  outcome is unknown." and the same reads, confirmation and no retry.
+  Without the flag the client gives the unacknowledged text: its
+  diagnostic choice, as either refusal contradicts a 2xx; the service
+  itself decodes the body first (400), then checks the window (400), and
+  only then the gate (422). The client treats as contradictions only the
+  refusals its comparison depends on (the acknowledgement, the three
+  copied members and the window), not every refusal of the service (a
+  `public_jwks` or `provenance` the service would refuse is not checked:
+  its 2xx is checked as any answer).
+- **The answer**: applied is 201 for a create, 200 for an enable and a
+  disable, the object of the keyset version read's exact shape and window
+  (PR 2a's), its `tenant_id` the `--tenant` and its `keyset_id` the
+  `--keyset` (both pinned), its `revision` 1 for a create (its `id`, the
+  server's, not compared), and for an enable or a disable its `id` the
+  `--version`, its `status` the one written and its `revision` the
+  successor of `--expected-revision` (`ExpectedRevision::successor`, the
+  approve's own rule; 2^63 - 1 has none, so no answer is applied; an
+  `--expected-revision` below a stored version's 1,
+  `ExpectedRevision::is_stored`, which the command line refuses, matches
+  no answer either). A created version's `status`, `effective_at` and
+  `expires_at` must be the body file's (the service copies them,
+  `service/src/admin_http/keysets.rs`): the client takes them from the
+  one scan of the file (`body::keyset_body` returns them with the body,
+  from the top-level members' spans the syntax check found; there is no
+  second scan and no empty fallback), compares all three internally and
+  prints none; a body that lacks one, or holds one in a form the service
+  refuses, is the refused body above, never a partial comparison.
+  Another status or window is exit 5. Pending
+  is 202 only, for a create (`trust_keyset_version_create`, the
+  operation's `expected_revision` 0) or an enable
+  (`trust_keyset_version_enable`, its `expected_revision` the flag's,
+  from 1), the operation of the operation read's shape, of the
+  `--tenant`, its `outcome` `pending`, its own `revision` 1, and its
+  `plan` (a JSON object's text) of `keyset_id` the `--keyset` and, for an
+  enable, `version_id` the `--version`; for a create, the same members of
+  the body as the plan's `status`, `effective_at_us` and `expires_at_us`
+  (`service/src/operation/keyset_plan.rs`). A 202 to a disable is the
+  contradiction above, and anything else is exit 5. Output is PR 1b-b's.
+- **A trust source create's bounds** (the lead's question on #425): a
+  trust source create's applied answer (201) must also have its
+  `proof_bounds` an object (`decide::has_bounds`, as an approved create's
+  since PR 2a's review): the service answers the bounds the create
+  stored. So must an update's full replacement's (round 6 of the review
+  of #425: the service answers the object it stored,
+  `service/src/admin_http/objects.rs`, `SourceObject`). Only the short
+  disable's answer may have `proof_bounds` `null`, and only for a
+  disabled source: `disable`, or an update whose body is exactly that
+  form (`DisableBody`, `service/src/admin_http/sources.rs`: `status`
+  `"disabled"` and `expected_revision`, no other member, so the file's
+  one top-level member `status`, the string `disabled`, and no
+  `--acknowledge-widening`; `body::update_body` tells it from the same
+  scan). An enabled source with `null`, or a `null` to any other update
+  body (one that says `disabled` among other members included), is exit
+  5. The update and the disable also match no answer for an
+  `--expected-revision` below 1, as above.
+- **The answer matrix** (round 8 of the review of #425): what the
+  service can answer each write, with its lines at the commit this round
+  started from (`service/src/`), and the status that contradicts it.
+  "Whole or after" means a whole response of that status, or one that
+  failed after it (a 2xx: once its `2` came; the 202: once its three
+  digits came, so `HTTP/1.1 20` is not one). A write's 4xx and 5xx are
+  the catalogue's, as for every write.
+
+  | Write | Flag | The service | Applied | Pending | Contradiction (exit 5) |
+  | --- | --- | --- | --- | --- | --- |
+  | source create | without | 422 before writing: `trust/write.rs` l.301 (`require_acknowledged` in `authorize_widening_write`, called at `trust/source.rs` l.1431) | never | never | any 2xx, whole or after: `Unacknowledged` |
+  | source create | with | the mode table, `trust/write.rs` l.248-280 | 201 | 202 `trust_source_create` | none |
+  | source update, full replacement | without | disable-only: applied at once, `trust/source.rs` l.2084-2085; widening: 422, l.2087 | 200 | never | 202, whole or after: `UnacknowledgedPending` |
+  | source update, full replacement | with | disable-only: applied at once; widening: the mode table, l.2088 | 200 | 202 `trust_source_update` | none |
+  | source update, the short disable's form (never with the flag) | without | `submit_disable_source`, `admin_http/sources.rs` l.375-381, `trust/source.rs` l.1967-1983 | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
+  | source disable | refused, exit 2 | as the short disable | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
+  | keyset version create | without | 400 for a body or window it refuses (`admin_http/keysets.rs`), else 422: `trust/keyset.rs` l.1494 | never | never | any 2xx, whole or after: `Unacknowledged` |
+  | keyset version create | with | 400 as above, else the mode table | 201, the body's status and window | 202 `trust_keyset_version_create` | any 2xx to a body or window it refuses: `Unaccepted` |
+  | keyset version enable | without | 422: `trust/keyset.rs` l.1850 | never | never | any 2xx, whole or after: `Unacknowledged` |
+  | keyset version enable | with | the mode table | 200, enabled | 202 `trust_keyset_version_enable` | none |
+  | keyset version disable | refused, exit 2 | `disable_version`, 200 only: `admin_http/keysets.rs` l.396-420 | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
+
+  Every other 2xx, or a 2xx of another shape, is `ReadFailure::Shape`
+  (exit 5). The client also compares the answer with the request where
+  it is cheap: the written status (keyset enable and disable, source
+  disable and short disable), a created version's status and window, the
+  ids, tenant and revisions. Not compared, for the lead to decide
+  (recommendations, nothing built): the service copies every member of a
+  source create's body into the row (`CreateBody::into_new`,
+  `admin_http/sources.rs` l.140-166) and every one of an update's
+  fifteen (`UpdateBody::into_changes`, l.210-231). Comparing `name`,
+  `kind` (a create), `exact_issuer` and `status` with the body's is cheap
+  (strings the answer renders as written, found by the one scan that
+  `keyset_body` already makes) and worth it: `name` is the natural key a
+  lost answer is searched by. Not recommended without a check of the
+  service's rendering first: `proof_bounds` (JSON stored and rendered
+  again, its member order and number forms may differ), `audiences` and
+  `algorithms` (their order and duplicates as stored, not verified), and
+  a pending operation's plan beyond its `source_id` (JSON text to decode
+  as the reconcile does).
+- **Messages**: exit 1 adds the widening hint (create, enable), the
+  stale hint (enable, disable, naming `remote keyset-versions get`) and
+  the conflict hint (create: find it by its window, its `effective_at` and
+  `expires_at`, in `remote keyset-versions list --tenant --keyset`). Exit
+  5's `Reconcile first:` follows round 4 of PR 1b-b's text (PR 2a's
+  review) and round 5 (the review of #424, below):
+  - A create or an enable without `--acknowledge-widening` whose answer
+    was lost: the service refuses every keyset version create and enable
+    before it writes anything (`widening_not_acknowledged`, a create of a
+    disabled version too), so the text says nothing was created (enabled)
+    by this command and no operation is pending from it, and to review
+    the write and run it with the flag if it is intended: "Without
+    --acknowledge-widening the service refuses every keyset version
+    enable before it writes anything, so nothing was enabled by this
+    command and no operation is pending from it. If the enable is
+    intended, review it, then run it with --acknowledge-widening." (the
+    create's: "create", "created"). It names no search, no read and no
+    settle wait. A 2xx status to such a write, whole or failed after its
+    status line, is the contradictory answer above.
+  - Every other write settles first (at least the request deadline, 90 s
+    for a create, 50 s for an enable and a disable, plus `--idle-wait`),
+    the wait a minimum, not proof, the reads repeated and the write run
+    again only if both rounds agree.
+  - With the flag, the open operations first, listed with `--json` (the
+    text output escapes a character outside printable ASCII as `\u{fc}`,
+    which is not JSON, so only `--json`'s `plan` decodes): a pending
+    create whose plan holds the `--keyset` and the body's values is an
+    equivalent proposal, matched by decoding `plan`, then its
+    `public_jwks` and `provenance` (JSON text again), and comparing as
+    JSON values the body's `effective_at` and `expires_at` with the
+    plan's `effective_at_us` and `expires_at_us`, its `status` and
+    `provenance` by name, and its `public_jwks` with the plan's server
+    projection (keys sorted by `kid`, only `alg`, `crv`, `e`, `n`, `x`,
+    `y`, `kid` and `kty`); the plan adds `version_id`, `keyset_id`,
+    `fingerprint`, `allowed_algorithms` and `requester_credential_id`. A
+    pending enable at `--expected-revision` whose decoded plan holds the
+    `--version` and the `--keyset` is one too.
+  - An acknowledged create is then looked for in `remote keyset-versions
+    list`. A version has no natural key, and the client cannot compute
+    its fingerprint (the server's), so a lost answer is matched on the
+    body's window (`effective_at`, `expires_at`) only, not on its status:
+    an enable or a disable may have changed it since (a version is never
+    deleted and its window, keys and provenance are never rewritten).
+    Neither search is conclusive: a version of the window may be another
+    write's (two creates can share a window), and an empty search does
+    not show that no create commits later, so the text asks for
+    independent confirmation outside the command (from the tenant's
+    other operators and approvers) that no such version was created; and
+    the service has no idempotency key, so the text says a repeated
+    create makes another version even if this one was created: "...
+    matched on this body's window (effective_at and expires_at) only, not
+    on its status, which a later enable or disable may have changed
+    since. ... The service has no idempotency key: running this create
+    again makes another version even if this one was created."
+  - An acknowledged enable or a disable reads the version: at
+    `--expected-revision`, not applied (an acknowledged enable's: with no
+    equivalent proposal, "had not applied when read"); past it with the
+    status written, done by this or another write; past it with another
+    status, reviewed. A disable is never gated.
+  - Round 5: an acknowledged create's and enable's text ends "Before
+    running this command again, confirm that the original request has
+    settled and that it neither applied nor queued the write: these reads
+    can each precede a delayed commit, and a pending proposal appears in
+    the operations list only after its commit (a pending create leaves no
+    version). If that cannot be established, do not run this command
+    again." (an enable's parenthesis: "a pending enable leaves the
+    revision unchanged"). The texts without the flag and the disable's do
+    not.
+
+  No hint names a value of the body. A write the server answered whose
+  output cannot be written is exit 3 with its own neutral line (or 5), as
+  PR 1b-b's.
+- **Redaction**: no message or hint holds a byte of the body file, the
+  endpoint, a path or a key file's contents. An applied write's output
+  is the server's version object, printed as a get prints it: its
+  `provenance` included (for a create, the body's, which the service
+  copies; the round trip is tested with the shared fixture's provenance,
+  of a character outside ASCII), never a key (a version object holds
+  none). A pending write's output is the operation's `operation_id`,
+  `request_digest`, `expected_revision` and `expires_at` (with `--json`,
+  those and `result`), never its `plan`, which holds the server's
+  projection of the keys and the provenance; `remote operations
+  list|get|approve` show the plan as received. The tests put a
+  distinctive value in the keys and in the provenance of the body and
+  check that no run prints either (success, a pending answer, each
+  refusal and exit, exit 5, exit 3), the answers built in the tests
+  carrying a provenance of their own; the round trip's body keeps the
+  key's value, which its output does not show.
+- **Where the code is**: `remote/keyset_write.rs` (the flow and the
+  answer checks, sharing `source_write.rs`'s answer classifier and
+  helpers), the routes in `remote/route.rs`
+  (`keyset_version_create`, `keyset_version_patch`), the cap in
+  `remote/body.rs` (`keyset_body`, `MAX_KEYSET_BODY_BYTES`), the file read
+  in `remote/credential.rs` (`read_keyset_body`), the waits in
+  `remote/config.rs`; the commands share `remote status`'s binary file.
+- **Tests**: an applied create's and an enable's answer in the operator's
+  integration and CLI tests is the shared fixture's version
+  (`keyset_version_open`, a new row at revision 1, for a body of its
+  status and window; `keyset_version`, enabled at 2 for an enable at 1,
+  and at revision 1 for the CLI's round trip of a body of its status,
+  window and provenance), the serializer's bytes; a disable's, and every
+  answer of another revision, status, ID or window, is built in the
+  test.
+
+Left open (tasks §13, "Operator remote keyset-version writes: what 2b
+left open"): the approve's `keyset_id` and `id` against the plan (the
+approve's answer is checked for its shape, tenant, window and revision
+since PR 2a's review, but not against the plan: not trivial, the answer
+check takes no plan) and a real-router test of the two routes.
 
 ## S9c, the signer seam
 
@@ -2076,8 +2494,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
     (`KEYSET_UPLOAD_BODY_LIMIT`, `service/src/admin_http/write.rs`), and
     the enable or disable `PATCH`'s 64 KiB, as every other write's; each
     counted on the raw bytes sent, after the client appends any flag
-    member. The write text
-    above (the 64 KiB body of [HTTP](#http)) is unchanged until that PR.
+    member. **Closed** by S9b PR 2b: [HTTP](#http) states the per-route
+    caps, and the create sends at most 131,072 bytes ([S9b PR 2b, the
+    keyset-version writes, as
+    built](#s9b-pr-2b-the-keyset-version-writes-as-built)).
 
 ## Not verified
 

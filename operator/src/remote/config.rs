@@ -56,6 +56,21 @@ pub const WRITE_REQUEST_DEADLINE: Duration = Duration::from_secs(50);
 /// over the write class's request deadline.
 pub const MIN_WRITE_WAIT: Duration = Duration::from_secs(WRITE_REQUEST_DEADLINE.as_secs() + 1);
 
+/// The default of `--idle-wait` for `remote keyset-versions create`: the
+/// keyset version create class's request deadline
+/// ([`KEYSET_CREATE_REQUEST_DEADLINE`]) plus a 10 s margin ("Idle wait per
+/// command class").
+pub const KEYSET_CREATE_IDLE_WAIT: Duration = Duration::from_secs(100);
+
+/// The keyset version create class's request deadline at the listener's
+/// default bounds, 90 s (S7's numbers, "Idle wait per command class").
+pub const KEYSET_CREATE_REQUEST_DEADLINE: Duration = Duration::from_secs(90);
+
+/// The shortest waits of `remote keyset-versions create`, 91 s: over the
+/// keyset version create class's request deadline.
+pub const MIN_KEYSET_CREATE_WAIT: Duration =
+    Duration::from_secs(KEYSET_CREATE_REQUEST_DEADLINE.as_secs() + 1);
+
 /// The default of `--idle-wait` for `remote operations approve`: the
 /// approve class's request deadline ([`APPROVE_REQUEST_DEADLINE`]) plus a
 /// 10 s margin ("Idle wait per command class": the longest class a
@@ -454,6 +469,15 @@ impl ExpectedRevision {
     #[must_use]
     pub const fn successor(self) -> Option<i64> {
         self.0.checked_add(1)
+    }
+
+    /// Whether this is the revision of a stored object: at least 1, as a
+    /// stored trust source or keyset version starts at revision 1. An
+    /// update, enable or disable targets a stored object; only a create's
+    /// operation records expected revision 0.
+    #[must_use]
+    pub const fn is_stored(self) -> bool {
+        self.0 >= 1
     }
 }
 

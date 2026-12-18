@@ -55,7 +55,7 @@ use super::{
         ServerName,
     },
     http::Request,
-    json::{self, Value},
+    json::{self, Value, member_in},
     reads::Object,
     tls::ClientTls,
 };
@@ -95,8 +95,9 @@ impl fmt::Display for Mismatch {
 /// `object`, checked against the trust source read's shape, its
 /// `tenant_id` the `--tenant`, and at the revision its write leaves: a
 /// create's 1 from `--expected-revision` 0, an update's one past
-/// `--expected-revision`, itself from 1. With [`KEYSET_VERSION_KINDS`], the kinds
-/// the client has a read of; the other kinds' `object` is checked to be an
+/// `--expected-revision`, itself from 1; its `proof_bounds` an object, not
+/// the read's `null`. With [`KEYSET_VERSION_KINDS`], the kinds the client
+/// has a read of; the other kinds' `object` is checked to be an
 /// object only, and shown as received: `instance_security_policy_update`,
 /// `operator_enroll`, `operator_credential_add`,
 /// `operator_role_binding_create`, `operator_role_binding_enable`,
@@ -352,7 +353,8 @@ pub fn decide(
 /// version for [`KEYSET_VERSION_KINDS`], each of its read's shape; any
 /// object for another kind (the caller matched an object). A trust source
 /// and a keyset version are also at the revision the approved write
-/// leaves ([`is_applied`]).
+/// leaves ([`is_applied`]), and a trust source's `proof_bounds` is an
+/// object ([`has_bounds`]).
 fn is_of_kind(
     kind: &str,
     object: &Value,
@@ -360,12 +362,25 @@ fn is_of_kind(
     expected_revision: ExpectedRevision,
 ) -> bool {
     if TRUST_SOURCE_KINDS.contains(&kind) {
-        Object::is_trust_source(object, tenant) && is_applied(kind, object, expected_revision)
+        Object::is_trust_source(object, tenant)
+            && has_bounds(object)
+            && is_applied(kind, object, expected_revision)
     } else if KEYSET_VERSION_KINDS.contains(&kind) {
         Object::is_keyset_version(object, tenant) && is_applied(kind, object, expected_revision)
     } else {
         true
     }
+}
+
+/// Whether a trust source's `proof_bounds` is an object, as an approved
+/// create's or update's always is: the service answers the bounds the
+/// write stored, an object (`service/src/admin_http/objects.rs`,
+/// `SourceObject`). The read's shape also takes `null`, which only a read
+/// or the short disable answers, for stored bounds it cannot render. A
+/// direct create's or full replacement's applied answer is held to it too
+/// ([`SourceWrite`](super::SourceWrite)).
+pub(super) fn has_bounds(object: &Value) -> bool {
+    matches!(object.member("proof_bounds"), Some(Value::Object(_)))
 }
 
 /// Whether `object` is what the approved operation of `kind` (of
@@ -377,37 +392,28 @@ fn is_of_kind(
 /// new row is at revision 1 (a keyset version enabled or disabled, as its
 /// body asked). An update or an enable targets a stored row, whose
 /// revision is from 1 (migrations 0004 and 0007), so its operation's
-/// `expected_revision` is from 1, and the row is at one more (none at
+/// `expected_revision` is from 1 ([`ExpectedRevision::is_stored`], the
+/// direct writes' check too), and the row is at one more (none at
 /// 2^63 - 1); an enabled keyset version is `enabled`. Any other
 /// `expected_revision` is not one of such an operation: no answer matches.
 /// The object's `id` (and a version's `keyset_id`) is not compared with
 /// the operation's plan (a later task).
 fn is_applied(kind: &str, object: &Value, expected_revision: ExpectedRevision) -> bool {
-    let expected = expected_revision.get();
     let revision = match kind {
-        "trust_source_create" | "trust_keyset_version_create" => (expected == 0).then_some(1),
-        "trust_source_update" | "trust_keyset_version_enable" => {
-            expected_revision.successor().filter(|_| expected >= 1)
+        "trust_source_create" | "trust_keyset_version_create" => {
+            (expected_revision.get() == 0).then_some(1)
         }
+        "trust_source_update" | "trust_keyset_version_enable" => expected_revision
+            .successor()
+            .filter(|_| expected_revision.is_stored()),
         _ => None,
     };
     let enabled = kind != "trust_keyset_version_enable"
-        || value_member(object, "status").and_then(Value::as_str) == Some("enabled");
+        || object.member("status").and_then(Value::as_str) == Some("enabled");
     enabled
         && revision.is_some_and(|revision| {
-            value_member(object, "revision") == Some(&Value::Number(revision.to_string()))
+            object.member("revision") == Some(&Value::Number(revision.to_string()))
         })
-}
-
-/// The member `name` of the JSON object `value`.
-fn value_member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
-    let Value::Object(members) = value else {
-        return None;
-    };
-    members
-        .iter()
-        .find(|(member, _)| member == name)
-        .map(|(_, value)| value)
 }
 
 /// Whether the second connection's end-entity certificate is the first's,
@@ -458,11 +464,7 @@ pub fn recomputed_digest(operation: &Object) -> Option<String> {
 
 /// The member `name` of `object`.
 fn member<'a>(object: &'a Object, name: &str) -> Option<&'a Value> {
-    object
-        .members()
-        .iter()
-        .find(|(member, _)| member == name)
-        .map(|(_, value)| value)
+    member_in(object.members(), name)
 }
 
 /// The string member `name` of `object`.

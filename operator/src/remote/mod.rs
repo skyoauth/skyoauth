@@ -75,6 +75,14 @@
 //!   window the service takes, a page's IDs increasing past `--after` and
 //!   its `next` its last element's ID), read by [`read_route`] as the
 //!   others.
+//! - S9b PR 2b, the keyset version writes: [`write_keyset`] (`remote
+//!   keyset-versions create`, `enable` and `disable`, a [`KeysetWrite`]),
+//!   one connection as [`write_source`]'s. The create's `--body` file
+//!   ([`read_keyset_body`], at most [`MAX_KEYSET_BODY_BYTES`], the route's
+//!   own cap) is checked as a trust source's; the enable's and the
+//!   disable's body is the client's own. The answer is [`Written`], the
+//!   applied version checked against the keyset version read's shape of
+//!   the `--tenant` and the `--keyset`, or the pending operation.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -94,6 +102,8 @@ mod der;
 pub mod http;
 #[cfg(unix)]
 mod json;
+#[cfg(unix)]
+mod keyset_write;
 pub mod output;
 #[cfg(unix)]
 mod pem;
@@ -107,7 +117,9 @@ mod source_write;
 mod tls;
 
 #[cfg(unix)]
-pub use body::{BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, Syntax};
+pub use body::{
+    BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, MAX_KEYSET_BODY_BYTES, Syntax,
+};
 #[cfg(unix)]
 pub use client::{
     Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
@@ -115,14 +127,15 @@ pub use client::{
 };
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision,
-    Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_READ_WAIT,
+    Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
+    MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
     MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
     ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
     CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag, FileProblem,
-    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, read_body,
+    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, read_body, read_keyset_body,
 };
 #[cfg(unix)]
 pub use decide::{
@@ -138,6 +151,10 @@ pub use http::{
 };
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};
+#[cfg(unix)]
+pub use keyset_write::{
+    KEYSET_CREATE_KIND, KEYSET_ENABLE_KIND, KeysetVerb, KeysetWrite, write_keyset,
+};
 #[cfg(unix)]
 pub use reads::{Object, Page};
 #[cfg(unix)]

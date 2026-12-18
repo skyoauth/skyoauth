@@ -1,9 +1,12 @@
-//! The `--body` file of `remote trust-sources create` and `update`
-//! (`docs/proposals/operator-cli-remote.md`, "HTTP", JSON bodies, and
-//! "Commands"): checked for JSON syntax only, sent as given, the flags'
-//! members appended to it as text. The file is read by the caller (at most
-//! [`MAX_BODY_BYTES`], as the credential files are read); nothing here
-//! reads a file.
+//! The `--body` file of `remote trust-sources create` and `update`, and of
+//! `remote keyset-versions create` (`docs/proposals/operator-cli-remote.md`,
+//! "HTTP", JSON bodies, and "Commands"): checked for JSON syntax only, sent
+//! as given, the flags' members appended to it as text. The file is read by
+//! the caller (at most its route's cap, as the credential files are read);
+//! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
+//! for a trust source write ([`source_body`]), [`MAX_KEYSET_BODY_BYTES`]
+//! for a keyset version's create ([`keyset_body`]), each counted on the
+//! file and again on the body sent.
 //!
 //! # The syntax check
 //!
@@ -28,18 +31,23 @@
 //! whitespace and its final `}` are taken off, `,"expected_revision":N`
 //! and `,"acknowledge_widening":true` appended as their flags give them
 //! (no comma after the `{` of an empty object), then `}`; the result must
-//! still be at most [`MAX_BODY_BYTES`] ([`BodyError::TooLarge`], exit 3).
-//! The file itself is held to [`MAX_BODY_BYTES`] first, before any scan
+//! still be at most the route's cap ([`BodyError::TooLarge`], exit 3).
+//! The file itself is held to that cap first, before any scan
 //! ([`BodyError::FileTooLarge`], exit 3), whoever read it.
 //! A body to which no flag adds a member is the file's bytes, unchanged.
 
-use std::{collections::BTreeSet, fmt, str};
+use std::{collections::BTreeMap, fmt, ops::Range, str};
 
-use super::config::ExpectedRevision;
+use super::{config::ExpectedRevision, json::Value, reads};
 
 /// The largest `--body` file, and the largest body sent from one: 65,536
 /// bytes, the server's bound of a write's body (public-api API-157).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The largest `--body` file of a keyset version's create, and the largest
+/// body sent from one: 131,072 bytes, the server's bound of that route's
+/// raw body (public-api, the `/keysets/{keyset}/versions` row).
+pub const MAX_KEYSET_BODY_BYTES: usize = 128 * 1024;
 
 /// The most arrays and objects nested in a `--body` file, its top-level
 /// object included.
@@ -85,12 +93,12 @@ pub enum BodyError {
     Syntax(Syntax),
     /// The file names a member a flag gives: exit 2.
     FlagMember(FlagMember),
-    /// The body with the flags' members is larger than [`MAX_BODY_BYTES`]:
-    /// exit 3.
-    TooLarge,
-    /// The file itself is larger than [`MAX_BODY_BYTES`], checked before
-    /// it is scanned (whoever read it): exit 3.
-    FileTooLarge,
+    /// The body with the flags' members is larger than the route's cap,
+    /// the bytes held: exit 3.
+    TooLarge(usize),
+    /// The file itself is larger than the route's cap, the bytes held,
+    /// checked before it is scanned (whoever read it): exit 3.
+    FileTooLarge(usize),
 }
 
 impl fmt::Display for BodyError {
@@ -115,21 +123,21 @@ impl fmt::Display for BodyError {
                 "the file names acknowledge_widening, which only --acknowledge-widening gives: \
                  take it out of the file",
             ),
-            Self::TooLarge => write!(
+            Self::TooLarge(cap) => write!(
                 f,
-                "with the members its flags add, the body is larger than {MAX_BODY_BYTES} bytes"
+                "with the members its flags add, the body is larger than {cap} bytes"
             ),
-            Self::FileTooLarge => write!(f, "the file is larger than {MAX_BODY_BYTES} bytes"),
+            Self::FileTooLarge(cap) => write!(f, "the file is larger than {cap} bytes"),
         }
     }
 }
 
 impl std::error::Error for BodyError {}
 
-/// The body sent for the `--body` file `file`: checked, then with
-/// `"expected_revision":N` when `expected_revision` is given and
-/// `"acknowledge_widening":true` when `acknowledge_widening`, appended
-/// (the module docs).
+/// The body sent for the `--body` file `file` of a trust source write:
+/// checked, then with `"expected_revision":N` when `expected_revision` is
+/// given and `"acknowledge_widening":true` when `acknowledge_widening`,
+/// appended (the module docs), at most [`MAX_BODY_BYTES`].
 ///
 /// # Errors
 ///
@@ -139,16 +147,91 @@ pub(crate) fn source_body(
     expected_revision: Option<ExpectedRevision>,
     acknowledge_widening: bool,
 ) -> Result<Vec<u8>, BodyError> {
+    scanned_body(
+        file,
+        MAX_BODY_BYTES,
+        expected_revision,
+        acknowledge_widening,
+    )
+    .map(|(body, _)| body)
+}
+
+/// [`source_body`] for a trust source update, with whether the body sent
+/// is the service's short disable (`DisableBody` in
+/// `service/src/admin_http/sources.rs`: exactly `status` `"disabled"` and
+/// `expected_revision`, no other member, `acknowledge_widening` included):
+/// the file's one top-level member `status`, the string `disabled`, and no
+/// `--acknowledge-widening`. Only that body's answer may hold
+/// `proof_bounds` `null` (the service's full replacement answers the
+/// bounds it stored).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, bool), BodyError> {
+    let (body, members) = scanned_body(
+        file,
+        MAX_BODY_BYTES,
+        Some(expected_revision),
+        acknowledge_widening,
+    )?;
+    let status = members
+        .get("status")
+        .and_then(|span| str::from_utf8(&file[span.clone()]).ok())
+        .and_then(|text| copied("status", text));
+    let short = !acknowledge_widening
+        && members.len() == 1
+        && status == Some(Value::String("disabled".to_owned()));
+    Ok((body, short))
+}
+
+/// The members of a keyset version create's body that the service copies
+/// into the version ([`copied_members`]): `status`, `effective_at` and
+/// `expires_at`, in that order.
+pub(crate) type Copied = [(&'static str, Value); 3];
+
+/// The body sent for the `--body` file `file` of a keyset version's
+/// create: checked, then with `"acknowledge_widening":true` appended when
+/// `acknowledge_widening` (the module docs), at most
+/// [`MAX_KEYSET_BODY_BYTES`]. The create takes no `expected_revision`.
+/// With it, the members the service copies into the version, taken from
+/// the same scan ([`copied_members`]): `None` when the file lacks one or
+/// holds one in a form the service refuses (it is still sent: the
+/// service's 400 is the caller's answer).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn keyset_body(
+    file: &[u8],
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, Option<Copied>), BodyError> {
+    let (body, members) = scanned_body(file, MAX_KEYSET_BODY_BYTES, None, acknowledge_widening)?;
+    Ok((body, copied_members(file, &members)))
+}
+
+/// [`source_body`] and [`keyset_body`], with the route's `cap`: the body,
+/// and the file's top-level members, each with where its value is.
+fn scanned_body(
+    file: &[u8],
+    cap: usize,
+    expected_revision: Option<ExpectedRevision>,
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, Members), BodyError> {
     // The file's own cap, before any scan: the reader caps what it reads,
     // but a caller of the library may hand over any bytes.
-    if file.len() > MAX_BODY_BYTES {
-        return Err(BodyError::FileTooLarge);
+    if file.len() > cap {
+        return Err(BodyError::FileTooLarge(cap));
     }
     let names = top_level_names(file).map_err(BodyError::Syntax)?;
-    if names.contains("acknowledge_widening") {
+    if names.contains_key("acknowledge_widening") {
         return Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));
     }
-    if expected_revision.is_some() && names.contains("expected_revision") {
+    if expected_revision.is_some() && names.contains_key("expected_revision") {
         return Err(BodyError::FlagMember(FlagMember::ExpectedRevision));
     }
     let mut added = Vec::new();
@@ -159,7 +242,7 @@ pub(crate) fn source_body(
         added.push("\"acknowledge_widening\":true".to_owned());
     }
     if added.is_empty() {
-        return Ok(file.to_vec());
+        return Ok((file.to_vec(), names));
     }
     // The object's final `}`, after which only whitespace follows.
     let close = file.trim_ascii_end().len() - 1;
@@ -171,14 +254,71 @@ pub(crate) fn source_body(
         body.extend_from_slice(member.as_bytes());
     }
     body.push(b'}');
-    if body.len() > MAX_BODY_BYTES {
-        return Err(BodyError::TooLarge);
+    if body.len() > cap {
+        return Err(BodyError::TooLarge(cap));
     }
-    Ok(body)
+    Ok((body, names))
 }
 
-/// The top-level member names of `file`, once it passed the syntax check.
-fn top_level_names(file: &[u8]) -> Result<BTreeSet<String>, Syntax> {
+/// The members of a keyset version create's `--body` file that the service
+/// copies into the version it creates (`service/src/admin_http/keysets.rs`,
+/// `create`): `status`, `effective_at` and `expires_at`, each as the
+/// service's answer writes it (`enabled` or `disabled`; an integer of 64
+/// bits in its shortest form; `null` for no expiry), from `members`, the
+/// file's top-level members as its one scan found them. The service
+/// requires all three (`CreateBody`): `None` when the file leaves one out
+/// or holds one in another form (another type or status, `-0`, a fraction,
+/// an exponent, an integer beyond 64 bits), which the service refuses (400
+/// `invalid_request`, its schema), or when the two times are a window it
+/// refuses (400 `invalid_request`, its `window`: a time outside its range,
+/// an `expires_at` not after `effective_at`; [`reads::is_window`], the
+/// version read's own rule). The values are compared with the answer
+/// only, never shown.
+fn copied_members(file: &[u8], members: &Members) -> Option<Copied> {
+    let member = |name: &'static str| {
+        let text = str::from_utf8(&file[members.get(name)?.clone()]).ok()?;
+        copied(name, text).map(|value| (name, value))
+    };
+    let copied = [
+        member("status")?,
+        member("effective_at")?,
+        member("expires_at")?,
+    ];
+    reads::is_window(&copied[1].1, &copied[2].1).then_some(copied)
+}
+
+/// The value `text` of the copied member `name` ([`copied_members`]), as
+/// the service's answer writes it, if the service takes it: a status is
+/// the string `enabled` or `disabled` (its `status` reader), escapes
+/// decoded.
+fn copied(name: &str, text: &str) -> Option<Value> {
+    if name == "status" {
+        let mut scanner = Scanner {
+            bytes: text.as_bytes(),
+            at: 0,
+        };
+        return (scanner.peek() == Some(b'"'))
+            .then(|| scanner.string().ok())
+            .flatten()
+            .filter(|status| matches!(status.as_str(), "enabled" | "disabled"))
+            .map(Value::String);
+    }
+    if name == "expires_at" && text == "null" {
+        return Some(Value::Null);
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let shortest = text == "0"
+        || digits.starts_with(|digit: char| matches!(digit, '1'..='9'))
+            && digits.bytes().all(|byte| byte.is_ascii_digit());
+    (shortest && text.parse::<i64>().is_ok()).then(|| Value::Number(text.to_owned()))
+}
+
+/// An object's member names, each with where its value is in the file.
+type Members = BTreeMap<String, Range<usize>>;
+
+/// The top-level member names of `file`, once it passed the syntax check,
+/// each with where its value is in it.
+fn top_level_names(file: &[u8]) -> Result<Members, Syntax> {
     let text = str::from_utf8(file).map_err(|_| Syntax::NotUtf8)?;
     if text.starts_with('\u{feff}') {
         return Err(Syntax::ByteOrderMark);
@@ -256,13 +396,14 @@ impl Scanner<'_> {
         }
     }
 
-    /// An object, the `depth`th array or object nested: its member names.
-    fn object(&mut self, depth: usize) -> Result<BTreeSet<String>, Syntax> {
+    /// An object, the `depth`th array or object nested: its member names,
+    /// each with where its value is in the file.
+    fn object(&mut self, depth: usize) -> Result<Members, Syntax> {
         if depth > MAX_BODY_DEPTH {
             return Err(Syntax::TooDeep);
         }
         self.expect(b'{')?;
-        let mut names = BTreeSet::new();
+        let mut names = Members::new();
         self.whitespace();
         if self.peek() == Some(b'}') {
             self.at += 1;
@@ -271,13 +412,15 @@ impl Scanner<'_> {
         loop {
             self.whitespace();
             let name = self.string()?;
-            if !names.insert(name) {
+            if names.contains_key(&name) {
                 return Err(Syntax::DuplicateMember);
             }
             self.whitespace();
             self.expect(b':')?;
             self.whitespace();
+            let start = self.at;
             self.value(depth)?;
+            names.insert(name, start..self.at);
             self.whitespace();
             match self.next()? {
                 b',' => {}
