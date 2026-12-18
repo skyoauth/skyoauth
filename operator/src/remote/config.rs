@@ -518,6 +518,54 @@ impl EgressPurpose {
     }
 }
 
+/// `--role` of `remote operator-roles create` (S9b PR 5b): one of the
+/// service's five stored role names (`AdminRole`,
+/// `service/src/persistence/registry/model.rs`), exactly. Which scope a
+/// role takes is the service's to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperatorRole {
+    /// `security_admin`.
+    SecurityAdmin,
+    /// `trust_admin`.
+    TrustAdmin,
+    /// `client_admin`.
+    ClientAdmin,
+    /// `provider_admin`.
+    ProviderAdmin,
+    /// `auditor`.
+    Auditor,
+}
+
+impl OperatorRole {
+    /// The five roles, in the service's order.
+    pub const ALL: [Self; 5] = [
+        Self::SecurityAdmin,
+        Self::TrustAdmin,
+        Self::ClientAdmin,
+        Self::ProviderAdmin,
+        Self::Auditor,
+    ];
+
+    /// The role named `text` exactly, else `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.as_str() == text)
+    }
+
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecurityAdmin => "security_admin",
+            Self::TrustAdmin => "trust_admin",
+            Self::ClientAdmin => "client_admin",
+            Self::ProviderAdmin => "provider_admin",
+            Self::Auditor => "auditor",
+        }
+    }
+}
+
 /// Whether `text` is a DNS name: 1 to 253 bytes of labels joined by dots,
 /// each 1 to 63 ASCII letters, digits or hyphens, not beginning or ending
 /// with a hyphen, the last not all digits and not `0x` or `0X` with only hex

@@ -84,24 +84,28 @@
 //!
 //! The operator, credential and role binding reads (S9b PR 5a: `remote
 //! operators`, `remote credentials` and `remote operator-roles`, `list` and
-//! `get`) are six more reads, printed the same way.
+//! `get`) are six more reads, printed the same way. The role binding writes
+//! (S9b PR 5b: `remote operator-roles create`, `enable` and `disable`) are
+//! [`run_role_write`] ([`write_role`]), printed as an egress allowlist
+//! write's; its exit 5 names the bindings' read and the instance's open
+//! operations.
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
     DecisionKind, EgressWrite, KeysetWrite, Object, Page, PolicyWrite, ReadFailure, Remote,
-    RemoteError, Request, SourceWrite, Step, Value, Waits, Written, decide, read_body,
+    RemoteError, Request, RoleWrite, SourceWrite, Step, Value, Waits, Written, decide, read_body,
     read_instance_identity, read_keyset_body, read_route, write_egress, write_keyset, write_policy,
-    write_source,
+    write_role, write_source,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
         Conn, Decide, EgressWriteFlags, KeysetWriteFlags, Read, RemoteDecide, RemoteEgressWrite,
-        RemoteKeysetWrite, RemotePolicyWrite, RemoteRead, RemoteSourceWrite, RemoteStatus,
-        SourceWriteFlags,
+        RemoteKeysetWrite, RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteSourceWrite,
+        RemoteStatus, RoleWriteFlags, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -1351,6 +1355,234 @@ fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
         ),
         _ => refused(name, error),
     }
+}
+
+/// A role binding write: the credential files, then the instance read and
+/// the write on one connection; its answer printed as an egress allowlist
+/// write's, the applied binding as `get` prints it.
+pub fn run_role_write(flags: &RemoteRoleWrite) -> Outcome {
+    let conn = &flags.conn;
+    let write = match &flags.write {
+        RoleWriteFlags::Create {
+            operator,
+            role,
+            tenant,
+            acknowledge_widening,
+        } => RoleWrite::create(
+            operator.clone(),
+            *role,
+            tenant.clone(),
+            *acknowledge_widening,
+        ),
+        RoleWriteFlags::Enable {
+            binding,
+            expected_revision,
+            acknowledge_widening,
+        } => RoleWrite::enable(binding.clone(), *expected_revision, *acknowledge_widening),
+        RoleWriteFlags::Disable {
+            binding,
+            expected_revision,
+        } => RoleWrite::disable(binding.clone(), *expected_revision),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_role(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(binding)) => Outcome {
+            output: shown(&binding, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => role_written(&flags.write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for a role binding create or enable sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the role
+/// bindings and the instance's operations, listed without `--tenant`.
+const ROLE_CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged role binding create and enable)",
+    "the role bindings with remote operator-roles list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a role binding
+/// disable, which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const ROLE_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every role \
+     binding disable at once)",
+    "the binding with remote operator-roles get (the same --binding)",
+    "instance's",
+    ""
+);
+
+/// What `remote operator-roles get` settles after an enable's or a
+/// disable's exit 5, as [`entry_read!`] for an egress allowlist entry.
+macro_rules! binding_read {
+    ($status:literal, $still:literal) => {
+        concat!(
+            "read the binding with remote operator-roles get (the same --binding): its revision \
+             still --expected-revision ",
+            $still,
+            "; past it and ",
+            $status,
+            ", the binding is ",
+            $status,
+            " (by this write or by another): do not run it again; past it and not ",
+            $status,
+            ", another write intervened: review before writing."
+        )
+    };
+}
+
+/// What to run, after a role binding write's exit 5, before it is run
+/// again ("Reconcile first"), as [`egress_reconcile`]. The service refuses
+/// every create and every enable without `--acknowledge-widening` before
+/// it reads or writes a row (`service/src/admin/operator.rs`, its
+/// `widening_mode`), so such a write did nothing when no 2xx status was
+/// received for it (one that was is [`ROLE_CONTRADICTED`]'s). A binding's
+/// operator, role and scope are unique together: a repeat of an applied
+/// create is refused (`conflict`), a repeat of a pending one is not, and
+/// the service has no idempotency key. A disable is never gated, and a
+/// repeat of an applied one is refused (`stale_revision`): the binding's
+/// read settles it.
+const fn role_reconcile(write: &RoleWriteFlags) -> &'static str {
+    match write {
+        RoleWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every role binding create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        RoleWriteFlags::Create { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_role_binding_create whose plan holds --operator (as admin_id), \
+             --role (as role) and --tenant (as tenant_id, null without --tenant) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its admin_id, role and tenant_id with the flags (the plan adds \
+             binding_id and requester_credential_id). Then find the binding by its operator, role \
+             and scope in remote operator-roles list --json, every page (admin_id, role and \
+             tenant_id, null for the instance's scope): the three are unique together, so such a \
+             binding means a create committed (this one or another write's; its status may have \
+             changed since): do not run it again. A create has no idempotency key, but an applied \
+             create makes a repeat a conflict; a pending one does not. With neither, get \
+             independent confirmation outside this command (from the instance's other operators \
+             and approvers) that no such binding was created.",
+            unqueued!("a pending create leaves no binding")
+        ),
+        RoleWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every role binding enable before \
+             it writes anything, so nothing was enabled by this command and no operation is \
+             pending from it. If the enable is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        RoleWriteFlags::Enable { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_role_binding_enable whose expected_revision is \
+             --expected-revision and whose plan holds --binding (as binding_id) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its binding_id with --binding (the plan adds admin_id, role, tenant_id \
+             and requester_credential_id). Then ",
+            binding_read!(
+                "enabled",
+                "with no equivalent proposal means the enable had not applied when read"
+            ),
+            unqueued!("a pending enable leaves the revision unchanged")
+        ),
+        RoleWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            binding_read!(
+                "disabled",
+                "means the write was not applied and may be run again"
+            ),
+            " A disable is never gated: no pending operation is from it, and a repeat of an \
+             applied disable is refused (stale_revision), so this read is enough."
+        ),
+    }
+}
+
+/// The failure of a role binding write, as [`egress_written`]'s: exit 1
+/// for a refusal, with the hint of a `widening_not_acknowledged` (a create
+/// or an enable sent without `--acknowledge-widening`), a `stale_revision`
+/// (an enable, a disable) or a `conflict` (a create: its operator, role and
+/// scope are bound already; a disable: it would leave no active instance
+/// `security_admin`); exit 5 when it was sent and its outcome is unknown,
+/// with the reads that reconcile it ([`ROLE_CONTRADICTED`],
+/// [`ROLE_DISABLE_PENDING`]); else 6. No hint repeats an ID.
+fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(ROLE_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(ROLE_DISABLE_PENDING);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(role_reconcile(write));
+    }
+    // The widening hint repeats with the flag: never once it was given, and
+    // never to a disable.
+    let unacknowledged = matches!(
+        write,
+        RoleWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } | RoleWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        }
+    );
+    let hint = match (write, &error) {
+        (_, RemoteError::Refused("widening_not_acknowledged")) if unacknowledged => {
+            "this write widens access: review it, then repeat with --acknowledge-widening"
+        }
+        (RoleWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "the operator holds this role in this scope already, enabled or not (a disabled \
+             binding is enabled, not created again); if an earlier create may have committed, \
+             find it by its operator, role and scope (remote operator-roles list)"
+        }
+        (RoleWriteFlags::Disable { .. }, RemoteError::Refused("conflict")) => {
+            "the write would leave no active instance security_admin, which the service refuses: \
+             give that role to another operator first"
+        }
+        (
+            RoleWriteFlags::Enable { .. } | RoleWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the binding and compare \
+             its revision and status before writing again (remote operator-roles get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
 }
 
 /// The operation read before a decision, on standard error, one line per

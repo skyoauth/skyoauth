@@ -550,6 +550,15 @@ impl Object {
         matches!(value, Value::Object(members) if fits(members, &EGRESS_ENTRY, &[]))
     }
 
+    /// Whether `value` is a role binding object, as a `get` reads one, its
+    /// scope one its role takes (a role binding write's applied `object`,
+    /// [`super::role_write`], and an approve's, [`super::decide`]); checked
+    /// borrowed.
+    pub(crate) fn is_role_binding(value: &Value) -> bool {
+        matches!(value, Value::Object(members)
+            if fits(members, &ROLE_BINDING, &[]) && is_scope(members))
+    }
+
     /// The object's `id`, its first member.
     fn id(&self) -> Option<&str> {
         self.0.first().and_then(|(_, value)| value.as_str())

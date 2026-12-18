@@ -661,8 +661,9 @@ mod tests {
     /// 2^53), each with the real digest of its envelope, a trust source,
     /// two keyset versions, the instance security policy and a pending
     /// toggle of it, an egress allowlist entry and a page of two, a
-    /// pending egress allowlist create and enable, and an operator, a
-    /// credential, two role bindings and a page of each
+    /// pending egress allowlist create and enable, an operator, a
+    /// credential, two role bindings and a page of each, and a pending role
+    /// binding create and enable
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -939,6 +940,37 @@ mod tests {
             ],
             Some("arb_3".into()),
         );
+        // A pending role binding create of the instance's scope (S9b PR 5b)
+        // and a pending enable of the tenant binding `arb_2` at its revision
+        // 4, each plan the service's own five members.
+        let binding_plan = |binding_id: &str, role, tenant_id: Option<&str>| {
+            serde_json::Value::Object(
+                crate::operation::operator_plan::BindingPlan {
+                    requester_credential_id: "crd_3".into(),
+                    binding_id: binding_id.into(),
+                    binding: crate::admin::operator::RoleBindingCreate {
+                        admin_id: "adm_1".into(),
+                        role,
+                        tenant_id: tenant_id.map(Into::into),
+                    },
+                }
+                .to_plan(),
+            )
+        };
+        let binding_create = shared_operation_at(
+            "op_binding_1",
+            None,
+            OperationKind::OperatorRoleBindingCreate,
+            0,
+            &binding_plan("arb_1", AdminRole::SecurityAdmin, None),
+        );
+        let binding_enable = shared_operation_at(
+            "op_binding_2",
+            None,
+            OperationKind::OperatorRoleBindingEnable,
+            4,
+            &binding_plan("arb_2", AdminRole::TrustAdmin, Some("ten_a")),
+        );
         for (name, written) in [
             ("operator", serde_json::to_string(&operator_one)),
             ("operators_page", serde_json::to_string(&operators_page)),
@@ -966,6 +998,14 @@ mod tests {
             (
                 "operation_egress_enable",
                 serde_json::to_string(&egress_enable),
+            ),
+            (
+                "operation_binding_create",
+                serde_json::to_string(&binding_create),
+            ),
+            (
+                "operation_binding_enable",
+                serde_json::to_string(&binding_enable),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");

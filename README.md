@@ -701,7 +701,14 @@ file (create its `--purpose`, `--exact-destination` and `--status`;
 enable and disable an `--entry` at an `--expected-revision`), with the
 same exit codes; a create (a disabled one too) or an enable without
 `--acknowledge-widening` is sent and the service's refusal reported (exit
-1), and a disable is never gated. A flag's value may also be given as `--flag=VALUE`, the one
+1), and a disable is never gated. Three role binding writes (Unix only),
+`remote operator-roles create`, `enable` and `disable`, write the role
+bindings the same way, with no body file (create its `--operator`,
+`--role` and optional `--tenant`, the binding's scope, the instance's
+without it; enable and disable a `--binding` at an
+`--expected-revision`), with the same exit codes; a create or an enable
+without `--acknowledge-widening` is sent and the service's refusal
+reported (exit 1), and a disable is never gated. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 

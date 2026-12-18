@@ -71,7 +71,8 @@
 //! `create`, `enable` and `disable`. Six more read the operators, an
 //! operator's credentials and the role bindings (S9b PR 5a): `remote
 //! operators`, `remote credentials` and `remote operator-roles`, `list`
-//! and `get`.
+//! and `get`; three more write a role binding (S9b PR 5b): `remote
+//! operator-roles create`, `enable` and `disable`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -175,8 +176,9 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// operation's outcome first. So does a remote trust source write
 /// (`remote trust-sources create`, `update`, `disable`), a remote keyset
 /// version write (`remote keyset-versions create`, `enable`, `disable`),
-/// the policy toggle (`remote instance-security-policy update`) and an
-/// egress allowlist write (`remote egress-allowlist create`, `enable`,
+/// the policy toggle (`remote instance-security-policy update`), an egress
+/// allowlist write (`remote egress-allowlist create`, `enable`, `disable`)
+/// and a role binding write (`remote operator-roles create`, `enable`,
 /// `disable`): the next line says what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
@@ -355,6 +357,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteRoleWrite(flags) => cmd_remote_status::run_role_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteRoleWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -399,6 +409,11 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the egress allowlist write, but its output cannot be written: \
              list the instance's open operations (remote operations list) and read the egress \
              allowlist (remote egress-allowlist list or get) before writing again",
+        ),
+        Command::RemoteRoleWrite(_) => Some(
+            "the server answered the role binding write, but its output cannot be written: list \
+             the instance's open operations (remote operations list) and read the role bindings \
+             (remote operator-roles list or get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)
