@@ -421,28 +421,31 @@ create, 200 for enable and disable), the version printed as a get prints
 it, then result: applied; or pending (202, not for disable), printed as a
 trust source write's pending. A created version, or a pending create's
 plan, must have the body's status, effective_at and expires_at, else
-exit 5. A 2xx to a create or an enable sent without
---acknowledge-widening contradicts the service: exit 5, and the command
-is not run again before the keyset's versions and the tenant's open
-operations are read and what was written is confirmed outside it. The
-waits of create are whole seconds from 91 (--idle-wait default 100),
-those of enable and disable those of cancel and reject. The exit codes
-are those of the trust source writes (stale_revision: read the version
-again; conflict: list the keyset's versions). Exit 5: reconcile as the
-message says before running the command again. A create or an enable
-without --acknowledge-widening whose answer was lost did nothing (the
-service refuses it before writing). Otherwise wait until the request
-has settled (a minimum, not proof); with --acknowledge-widening, list
-the tenant's open operations with --json (decode the plan, and a
-create's public_jwks and provenance in it; the text output's escapes are
-not JSON); then read the version (enable, disable), or look for a create
-among the keyset's versions by its effective_at and expires_at under
-either status (as neither search is conclusive, a create is run again
-only with independent confirmation outside this command; the service
-has no idempotency key, so a repeated create makes another version). As
-for a trust source, a write with --acknowledge-widening is run again
-only once the request is confirmed to have neither applied nor queued
-it.
+exit 5. A 2xx (success) status, whole or failed after its status line,
+to a create or an enable sent without --acknowledge-widening, or to a
+create whose body lacks its status, effective_at or expires_at (or holds
+one in a form the service refuses; it is sent, and the service's 400 is
+exit 1), contradicts the service: exit 5, and the command is not run
+again before the keyset's versions and the tenant's open operations are
+read and what was written is confirmed outside it. The waits of create
+are whole seconds from 91 (--idle-wait default 100), those of enable
+and disable those of cancel and reject. The exit codes are those of the
+trust source writes (stale_revision: read the version again; conflict:
+list the keyset's versions). Exit 5: reconcile as the message says
+before running the command again. A create or an enable without
+--acknowledge-widening whose answer was lost before any 2xx status did
+nothing (the service refuses it before writing). Otherwise wait until
+the request has settled (a minimum, not proof); with
+--acknowledge-widening, list the tenant's open operations with --json
+(decode the plan, and a create's public_jwks and provenance in it; the
+text output's escapes are not JSON); then read the version (enable,
+disable), or look for a create among the keyset's versions by its
+effective_at and expires_at under either status (as neither search is
+conclusive, a create is run again only with independent confirmation
+outside this command; the service has no idempotency key, so a repeated
+create makes another version). As for a trust source, a write with
+--acknowledge-widening is run again only once the request is confirmed
+to have neither applied nor queued it.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

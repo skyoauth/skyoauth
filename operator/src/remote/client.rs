@@ -279,11 +279,20 @@ pub enum ReadFailure {
     /// `Connection: close`, or the stream ended after it: the next request
     /// could not follow on the connection.
     Closed,
-    /// A 2xx to a write the service refuses without `acknowledge_widening`
-    /// (a keyset version create or enable, `service/src/trust/keyset.rs`,
-    /// the gate), sent without it: the service never answers one so, so
-    /// the answer contradicts it and the outcome is unknown (S9b PR 2b).
+    /// A 2xx (success) status to a write the service refuses without
+    /// `acknowledge_widening` (a keyset version create or enable,
+    /// `service/src/trust/keyset.rs`, the gate), sent without it, whether
+    /// or not the rest of the response came whole: the service never
+    /// answers one so, so the answer contradicts it and the outcome is
+    /// unknown (S9b PR 2b).
     Unacknowledged,
+    /// A 2xx (success) status to a keyset version create whose body lacks
+    /// a `status`, an `effective_at` or an `expires_at` in the form the
+    /// service takes (`service/src/admin_http/keysets.rs`, `CreateBody`,
+    /// each required), whether or not the rest of the response came
+    /// whole: the service refuses such a body (400), so the answer
+    /// contradicts it and the outcome is unknown (S9b PR 2b).
+    Unaccepted,
 }
 
 /// Why a remote read did not answer.
@@ -489,8 +498,13 @@ impl ReadFailure {
                  not the connection's last",
             ),
             Self::Unacknowledged => f.write_str(
-                "it was answered as applied or pending without --acknowledge-widening, which the \
-                 service never does",
+                "it was answered with a 2xx (success) status without --acknowledge-widening, \
+                 which the service never does",
+            ),
+            Self::Unaccepted => f.write_str(
+                "it was answered with a 2xx (success) status although its body lacks a status, \
+                 effective_at or expires_at in the form the service takes, which the service \
+                 never accepts",
             ),
         }
     }
@@ -837,10 +851,29 @@ impl<S: Transport> Session<S> {
         request: &Request,
         progress: &mut dyn FnMut(Step),
     ) -> Result<(u16, Body), RemoteError> {
+        self.write_seen(request, progress)
+            .map_err(|(error, _)| error)
+    }
+
+    /// [`Self::write`], its error paired with whether what was received
+    /// of the response before the error began with a 2xx (success) status
+    /// ([`http::success_status`]): a 204, or a 2xx cut off, too large or
+    /// otherwise malformed after its status line. Such a failure is still
+    /// exit 5, but the server took the write as a success, which a write
+    /// the service refuses can never be ([`super::KeysetWrite`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write`]'s.
+    pub(crate) fn write_seen(
+        &mut self,
+        request: &Request,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<(u16, Body), (RemoteError, bool)> {
         let phase = Phase::Write;
         progress(Step::Request);
         if !quiet(&mut self.connection, &mut self.socket, &self.deadline) {
-            return Err(RemoteError::WriteNotSent(NotSent::EarlyBytes));
+            return Err((RemoteError::WriteNotSent(NotSent::EarlyBytes), false));
         }
         let bytes = request.bytes(&self.host, true);
         // Checked last, after the probe and the request's bytes: the time
@@ -850,7 +883,7 @@ impl<S: Transport> Session<S> {
             .left()
             .is_none_or(|left| left < self.deadline.idle)
         {
-            return Err(RemoteError::WriteNotSent(NotSent::TimeLeft));
+            return Err((RemoteError::WriteNotSent(NotSent::TimeLeft), false));
         }
         let mut received = Vec::new();
         let cap = request.success_cap();
@@ -860,21 +893,27 @@ impl<S: Transport> Session<S> {
             &self.deadline,
             &bytes,
         ) {
-            Ok(()) => receive(
+            Ok(()) => match receive(
                 phase,
                 &mut self.connection,
                 &mut self.socket,
                 &self.deadline,
                 &mut received,
                 cap,
-            )?,
+            ) {
+                Ok(response) => response,
+                Err(error) => return Err((error, http::success_status(&received))),
+            },
             Err(SendFailure::Unsent(blocked)) => {
-                return Err(RemoteError::WriteNotSent(match blocked {
-                    Blocked::Total => NotSent::TimeLeft,
-                    Blocked::Idle => NotSent::Stalled,
-                    Blocked::Io(kind) => NotSent::Io(kind),
-                    Blocked::Eof | Blocked::Tls(_) => NotSent::Io(io::ErrorKind::Other),
-                }));
+                return Err((
+                    RemoteError::WriteNotSent(match blocked {
+                        Blocked::Total => NotSent::TimeLeft,
+                        Blocked::Idle => NotSent::Stalled,
+                        Blocked::Io(kind) => NotSent::Io(kind),
+                        Blocked::Eof | Blocked::Tls(_) => NotSent::Io(io::ErrorKind::Other),
+                    }),
+                    false,
+                ));
             }
             Err(SendFailure::Sent(blocked)) => {
                 let answer = matches!(blocked, Blocked::Io(_) | Blocked::Idle)
@@ -890,12 +929,17 @@ impl<S: Transport> Session<S> {
                         .ok()
                     })
                     .flatten();
-                answer.ok_or_else(|| phase.blocked(blocked))?
+                match answer {
+                    Some(response) => response,
+                    None => {
+                        return Err((phase.blocked(blocked), http::success_status(&received)));
+                    }
+                }
             }
         };
         progress(Step::Response(response.status));
         if !(200..300).contains(&response.status) {
-            return Err(write_refusal(&response));
+            return Err((write_refusal(&response), false));
         }
         let answer = (response.status, Body(response.body.to_vec()));
         self.close();

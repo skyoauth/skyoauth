@@ -153,27 +153,42 @@ pub(crate) fn source_body(
         expected_revision,
         acknowledge_widening,
     )
+    .map(|(body, _)| body)
 }
+
+/// The members of a keyset version create's body that the service copies
+/// into the version ([`copied_members`]): `status`, `effective_at` and
+/// `expires_at`, in that order.
+pub(crate) type Copied = [(&'static str, Value); 3];
 
 /// The body sent for the `--body` file `file` of a keyset version's
 /// create: checked, then with `"acknowledge_widening":true` appended when
 /// `acknowledge_widening` (the module docs), at most
 /// [`MAX_KEYSET_BODY_BYTES`]. The create takes no `expected_revision`.
+/// With it, the members the service copies into the version, taken from
+/// the same scan ([`copied_members`]): `None` when the file lacks one or
+/// holds one in a form the service refuses (it is still sent: the
+/// service's 400 is the caller's answer).
 ///
 /// # Errors
 ///
 /// [`BodyError`]: the file is not sent.
-pub(crate) fn keyset_body(file: &[u8], acknowledge_widening: bool) -> Result<Vec<u8>, BodyError> {
-    scanned_body(file, MAX_KEYSET_BODY_BYTES, None, acknowledge_widening)
+pub(crate) fn keyset_body(
+    file: &[u8],
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, Option<Copied>), BodyError> {
+    let (body, members) = scanned_body(file, MAX_KEYSET_BODY_BYTES, None, acknowledge_widening)?;
+    Ok((body, copied_members(file, &members)))
 }
 
-/// [`source_body`] and [`keyset_body`], with the route's `cap`.
+/// [`source_body`] and [`keyset_body`], with the route's `cap`: the body,
+/// and the file's top-level members, each with where its value is.
 fn scanned_body(
     file: &[u8],
     cap: usize,
     expected_revision: Option<ExpectedRevision>,
     acknowledge_widening: bool,
-) -> Result<Vec<u8>, BodyError> {
+) -> Result<(Vec<u8>, Members), BodyError> {
     // The file's own cap, before any scan: the reader caps what it reads,
     // but a caller of the library may hand over any bytes.
     if file.len() > cap {
@@ -194,7 +209,7 @@ fn scanned_body(
         added.push("\"acknowledge_widening\":true".to_owned());
     }
     if added.is_empty() {
-        return Ok(file.to_vec());
+        return Ok((file.to_vec(), names));
     }
     // The object's final `}`, after which only whitespace follows.
     let close = file.trim_ascii_end().len() - 1;
@@ -209,35 +224,36 @@ fn scanned_body(
     if body.len() > cap {
         return Err(BodyError::TooLarge(cap));
     }
-    Ok(body)
+    Ok((body, names))
 }
 
 /// The members of a keyset version create's `--body` file that the service
 /// copies into the version it creates (`service/src/admin_http/keysets.rs`,
 /// `create`): `status`, `effective_at` and `expires_at`, each as the
-/// service's answer writes it (a string; an integer of 64 bits in its
-/// shortest form; `null` for no expiry). A member the file leaves out, or
-/// holds in another form (another type, `-0`, a fraction, an exponent, an
-/// integer beyond 64 bits), is not among them: the service refuses such a
-/// body (400 `invalid_request`, its schema), so no applied answer is
-/// compared with it. The file is the one [`keyset_body`] checked; one that
-/// fails the check has none. The values are compared with the answer only,
-/// never shown.
-pub(crate) fn copied_members(file: &[u8]) -> Vec<(&'static str, Value)> {
-    let Ok(members) = top_level_names(file) else {
-        return Vec::new();
+/// service's answer writes it (`enabled` or `disabled`; an integer of 64
+/// bits in its shortest form; `null` for no expiry), from `members`, the
+/// file's top-level members as its one scan found them. The service
+/// requires all three (`CreateBody`): `None` when the file leaves one out
+/// or holds one in another form (another type or status, `-0`, a fraction,
+/// an exponent, an integer beyond 64 bits), which the service refuses (400
+/// `invalid_request`, its schema). The values are compared with the
+/// answer only, never shown.
+fn copied_members(file: &[u8], members: &Members) -> Option<Copied> {
+    let member = |name: &'static str| {
+        let text = str::from_utf8(&file[members.get(name)?.clone()]).ok()?;
+        copied(name, text).map(|value| (name, value))
     };
-    ["status", "effective_at", "expires_at"]
-        .into_iter()
-        .filter_map(|name| {
-            let text = str::from_utf8(&file[members.get(name)?.clone()]).ok()?;
-            copied(name, text).map(|value| (name, value))
-        })
-        .collect()
+    Some([
+        member("status")?,
+        member("effective_at")?,
+        member("expires_at")?,
+    ])
 }
 
 /// The value `text` of the copied member `name` ([`copied_members`]), as
-/// the service's answer writes it, if the service takes it.
+/// the service's answer writes it, if the service takes it: a status is
+/// the string `enabled` or `disabled` (its `status` reader), escapes
+/// decoded.
 fn copied(name: &str, text: &str) -> Option<Value> {
     if name == "status" {
         let mut scanner = Scanner {
@@ -247,6 +263,7 @@ fn copied(name: &str, text: &str) -> Option<Value> {
         return (scanner.peek() == Some(b'"'))
             .then(|| scanner.string().ok())
             .flatten()
+            .filter(|status| matches!(status.as_str(), "enabled" | "disabled"))
             .map(Value::String);
     }
     if name == "expires_at" && text == "null" {

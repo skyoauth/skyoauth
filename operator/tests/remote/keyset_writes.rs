@@ -281,6 +281,7 @@ fn steps(status: u16) -> Vec<Step> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
+const UNACCEPTED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unaccepted);
 
 /// [`FILE`] of the status and window of the shared fixture's
 /// `keyset_version_open`, which the service copies into the version.
@@ -410,12 +411,11 @@ fn a_create_sends_at_most_its_routes_128_kib() {
             KeysetWrite::create(value("ten_a"), value("tks_1"), text.as_bytes(), flag).unwrap();
         let answer = response("201 Created", &applied(&version("tkv_9", "enabled", 1)));
         let wrote = write_answered(&write, answer);
-        // Without the flag, a 2xx contradicts the service (exit 5).
-        if flag {
-            assert!(matches!(wrote.result, Ok(Written::Applied(_))));
-        } else {
-            assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED);
-        }
+        // A 2xx contradicts the service (exit 5): without the flag, which
+        // it requires, and with it, as the file has none of the status and
+        // window the service requires. Both are sent.
+        let refusal = if flag { UNACCEPTED } else { UNACKNOWLEDGED };
+        assert_eq!(wrote.result.unwrap_err(), refusal);
         let host = wrote.host.as_str();
         assert_eq!(
             wrote.seen.requests[1],
@@ -542,6 +542,89 @@ fn a_202_is_pending_never_applied() {
     }
 }
 
+/// Answers of `status` (a 2xx) that fail after their status line: `body`
+/// cut off, a `Content-Length` over the write's 1 MiB cap, and a 204.
+fn failed_after(status: &str, body: &str) -> [Vec<u8>; 3] {
+    let mut cut = response(status, body);
+    cut.truncate(cut.len() - 5);
+    let over = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
+         1048577\r\nConnection: close\r\n\r\n{{"
+    )
+    .into_bytes();
+    let empty = b"HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\nContent-Length: \
+                  0\r\nConnection: close\r\n\r\n"
+        .to_vec();
+    [cut, over, empty]
+}
+
+// Mutants: a failure after a 2xx status line (a cut-off, a body over the
+// cap, a 204) to an unacknowledged create or enable, or to a create of a
+// body without its status and window, kept as that failure (whose
+// reconcile says the service refused the write before writing); the 2xx
+// status not looked for in what was received; such a failure of an
+// acknowledged write of a whole body, or one before any 2xx status, taken
+// as the contradiction.
+#[test]
+fn a_failure_after_a_2xx_status_contradicts_a_refused_write() {
+    let created = applied(&version("tkv_9", "enabled", 1));
+    let enabled = applied(&version("tkv_1", "enabled", 8));
+    let incomplete = |flag| {
+        KeysetWrite::create(
+            value("ten_a"),
+            value("tks_1"),
+            br#"{"status":"enabled"}"#,
+            flag,
+        )
+        .unwrap()
+    };
+    let cases = [
+        (create(false), "201 Created", &created, UNACKNOWLEDGED),
+        (enable("7", false), "200 OK", &enabled, UNACKNOWLEDGED),
+        (incomplete(false), "201 Created", &created, UNACKNOWLEDGED),
+        (incomplete(true), "201 Created", &created, UNACCEPTED),
+    ];
+    for (write, status, body, contradiction) in &cases {
+        for answer in failed_after(status, body) {
+            let wrote = write_answered(write, answer);
+            assert_eq!(wrote.result.unwrap_err(), *contradiction, "{status}");
+            assert_eq!(wrote.seen.requests.len(), 2);
+        }
+    }
+    let cut_off = RemoteError::WriteFailed(ReadFailure::CutOff);
+    for (write, status, body) in [
+        (create(true), "201 Created", &created),
+        (enable("7", true), "200 OK", &enabled),
+        (
+            disable("7"),
+            "200 OK",
+            &applied(&version("tkv_1", "disabled", 8)),
+        ),
+    ] {
+        let [cut, over, empty] = failed_after(status, body);
+        assert_eq!(write_answered(&write, cut).result.unwrap_err(), cut_off);
+        for answer in [over, empty] {
+            let error = write_answered(&write, answer).result.unwrap_err();
+            assert!(
+                matches!(error, RemoteError::WriteFailed(ReadFailure::Malformed(_))),
+                "{error:?}"
+            );
+        }
+    }
+    // Cut off before any 2xx status: the failure itself.
+    for (write, _, _, _) in &cases {
+        let mut refused = response(
+            "422 Unprocessable Entity",
+            r#"{"error":"widening_not_acknowledged"}"#,
+        );
+        refused.truncate(9);
+        assert_eq!(write_answered(write, refused).result.unwrap_err(), cut_off);
+        let mut partial = response("201 Created", "{}");
+        partial.truncate(10);
+        assert_eq!(write_answered(write, partial).result.unwrap_err(), cut_off);
+    }
+}
+
 // Mutants: the applied version's revision not the one the service writes
 // (a create's 1, an enable's or a disable's `--expected-revision`'s
 // successor, replaced by the revision itself or the one after it); its
@@ -558,23 +641,20 @@ fn an_applied_version_is_the_one_the_write_names() {
     let enabled = shared_body("keyset_version");
     assert!(open.contains(r#""effective_at":-5,"expires_at":null"#));
     assert!(enabled.contains(r#""effective_at":1767225600000000,"expires_at":1798761600123456"#));
-    // A body of no window: only the version read's shape holds the
-    // answer's window.
-    let unwindowed = || {
-        KeysetWrite::create(
-            value("ten_a"),
-            value("tks_1"),
-            br#"{"status":"disabled"}"#,
-            true,
-        )
-        .unwrap()
+    // A body of a window the service refuses, copied as it is: the version
+    // read's shape, not the comparison, refuses the answer's window.
+    let windowed = |file: &str| {
+        KeysetWrite::create(value("ten_a"), value("tks_1"), file.as_bytes(), true).unwrap()
     };
-    let wrote = write_answered(&unwindowed(), response("201 Created", &applied(&open)));
+    let wrote = write_answered(
+        &windowed(&open_file()),
+        response("201 Created", &applied(&open)),
+    );
     assert!(matches!(wrote.result, Ok(Written::Applied(_))));
     let new = version("tkv_9", "enabled", 1);
     for (write, status, answer) in [
         (
-            unwindowed(),
+            windowed(&open_file().replace("-5", "-210866803200000001")),
             "201 Created",
             open.replace(
                 r#""effective_at":-5"#,
@@ -582,7 +662,7 @@ fn an_applied_version_is_the_one_the_write_names() {
             ),
         ),
         (
-            unwindowed(),
+            windowed(&open_file().replace(r#""expires_at":null"#, r#""expires_at":-5"#)),
             "201 Created",
             open.replace(r#""expires_at":null"#, r#""expires_at":-5"#),
         ),
@@ -651,7 +731,9 @@ fn each_answer_to_a_write_has_its_exit() {
         r#"{"error":"auth_unavailable"}"#
     )
     .into_bytes();
-    let mut cut = response("200 OK", &applied(&version("tkv_1", "enabled", 4)));
+    // A cut-off of a refusal: one of a 2xx is a contradiction to this
+    // unacknowledged enable (`a_failure_after_a_2xx_status_contradicts_a_refused_write`).
+    let mut cut = response("409 Conflict", r#"{"error":"stale_revision"}"#);
     cut.truncate(cut.len() - 5);
     let error = |status: &str, code: &str| response(status, &format!("{{\"error\":\"{code}\"}}"));
     for (answer, outcome) in [

@@ -13,6 +13,16 @@ fn syntax(file: &[u8]) -> Result<Vec<u8>, BodyError> {
     source_body(file, None, false)
 }
 
+/// The keyset create's body of `file`, without the members it copies.
+fn keyset(file: &[u8], acknowledge_widening: bool) -> Result<Vec<u8>, BodyError> {
+    keyset_body(file, acknowledge_widening).map(|(body, _)| body)
+}
+
+/// The members of `file` the service copies, as the scan took them.
+fn copied(file: &[u8]) -> Option<Copied> {
+    keyset_body(file, false).unwrap().1
+}
+
 // Mutants: whitespace refused around a token; an escape, a surrogate pair,
 // a number form or a literal refused; a member name inside a nested object
 // taken for a top-level one; the file re-encoded (its whitespace dropped).
@@ -279,26 +289,26 @@ fn a_keyset_body_is_at_most_128_kib_with_its_member() {
     let member = ",\"acknowledge_widening\":true";
     let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
     let fits = file(MAX_KEYSET_BODY_BYTES - member.len());
-    let sent = keyset_body(&fits, true).unwrap();
+    let sent = keyset(&fits, true).unwrap();
     assert_eq!(sent.len(), MAX_KEYSET_BODY_BYTES);
     assert!(sent.ends_with(br#"x","acknowledge_widening":true}"#));
     let over = file(MAX_KEYSET_BODY_BYTES - member.len() + 1);
     let too_large = Err(BodyError::TooLarge(MAX_KEYSET_BODY_BYTES));
-    assert_eq!(keyset_body(&over, true), too_large);
+    assert_eq!(keyset(&over, true), too_large);
     let whole = file(MAX_KEYSET_BODY_BYTES);
-    assert_eq!(keyset_body(&whole, false), Ok(whole.clone()));
-    assert_eq!(keyset_body(&whole, true), too_large);
+    assert_eq!(keyset(&whole, false), Ok(whole.clone()));
+    assert_eq!(keyset(&whole, true), too_large);
     let mut padded = whole.clone();
     padded.push(b' ');
     for flag in [false, true] {
         assert_eq!(
-            keyset_body(&padded, flag),
+            keyset(&padded, flag),
             Err(BodyError::FileTooLarge(MAX_KEYSET_BODY_BYTES))
         );
     }
     // Over the trust source's cap, under the keyset create's.
     let between = file(MAX_BODY_BYTES + 1);
-    assert_eq!(keyset_body(&between, false), Ok(between.clone()));
+    assert_eq!(keyset(&between, false), Ok(between.clone()));
     assert_eq!(
         source_body(&between, None, false),
         Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
@@ -306,17 +316,17 @@ fn a_keyset_body_is_at_most_128_kib_with_its_member() {
     // The members: `expected_revision` is forwarded as any member, the
     // acknowledgement only with the flag, never from the file.
     let named = br#"{"expected_revision":1}"#;
-    assert_eq!(keyset_body(named, false), Ok(named.to_vec()));
+    assert_eq!(keyset(named, false), Ok(named.to_vec()));
     assert_eq!(
-        keyset_body(br#"{"acknowledge_widening":true}"#, true),
+        keyset(br#"{"acknowledge_widening":true}"#, true),
         Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening))
     );
     assert_eq!(
-        keyset_body(b"{}", true),
+        keyset(b"{}", true),
         Ok(br#"{"acknowledge_widening":true}"#.to_vec())
     );
     assert_eq!(
-        keyset_body(br#"{"a":1,"a":2}"#, true),
+        keyset(br#"{"a":1,"a":2}"#, true),
         Err(BodyError::Syntax(Syntax::DuplicateMember))
     );
     assert_eq!(MAX_KEYSET_BODY_BYTES, 131_072);
@@ -394,39 +404,72 @@ fn each_message_names_the_flag_and_the_kind() {
 // status's escape not decoded; a `null` `expires_at` not taken, or a
 // `null` taken for another member; a number the service does not take as
 // an `i64` (a fraction, an exponent, a leading zero or `-0`, out of range)
-// taken; a file the scan refuses giving members.
+// taken; a body without one of the three, or with one in another form,
+// giving members (a partial or empty set compared); the file the scan
+// refuses giving a body.
 #[test]
 fn the_members_the_service_copies_are_taken_as_it_takes_them() {
     let number = |text: &str| Value::Number(text.to_owned());
     assert_eq!(
-        copied_members(
+        copied(
             br#"{ "p":{"status":"x"}, "expires_at" : null , "status" : "en\u0061bled" ,
             "effective_at" : -1767225600000000 }"#
         ),
-        vec![
+        Some([
             ("status", Value::String("enabled".to_owned())),
             ("effective_at", number("-1767225600000000")),
             ("expires_at", Value::Null),
-        ]
+        ])
     );
     assert_eq!(
-        copied_members(br#"{"effective_at":0,"expires_at":9223372036854775807}"#),
-        vec![
+        copied(br#"{"status":"dis\u0061bled","effective_at":0,"expires_at":9223372036854775807}"#),
+        Some([
+            ("status", Value::String("disabled".to_owned())),
             ("effective_at", number("0")),
             ("expires_at", number("9223372036854775807")),
-        ]
+        ])
     );
+    let whole = r#""status":"enabled","effective_at":1,"expires_at":null"#;
+    for members in [
+        r#""effective_at":1,"expires_at":null"#,
+        r#""status":"enabled","expires_at":null"#,
+        r#""status":"enabled","effective_at":1"#,
+        r#""status":1,"effective_at":1,"expires_at":null"#,
+        r#""status":"enabled","effective_at":"1","expires_at":null"#,
+        r#""status":"enabled","effective_at":1,"expires_at":"null""#,
+        r#""status":null,"effective_at":1,"expires_at":null"#,
+        r#""status":"x","effective_at":1,"expires_at":null"#,
+        r#""status":"Enabled","effective_at":1,"expires_at":null"#,
+        r#""status":"enabled ","effective_at":1,"expires_at":null"#,
+        r#""status":["enabled"],"effective_at":1,"expires_at":null"#,
+        r#""status":"enabled","effective_at":null,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1.0,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1e3,"expires_at":null"#,
+        r#""status":"enabled","effective_at":01,"expires_at":null"#,
+        r#""status":"enabled","effective_at":-0,"expires_at":null"#,
+        r#""status":"enabled","effective_at":9223372036854775808,"expires_at":null"#,
+        r#""status":"enabled","effective_at":-9223372036854775809,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1,"expires_at":true"#,
+        r#""status":"enabled","effective_at":1,"expires_at":{}"#,
+        r#""p":{"status":"enabled","effective_at":1,"expires_at":null}"#,
+        "",
+    ] {
+        assert_ne!(members, whole);
+        let file = format!("{{{members}}}");
+        let scanned = keyset_body(file.as_bytes(), false);
+        if members.contains("01") {
+            // A leading zero is no JSON number: the scan refuses it.
+            assert!(scanned.is_err(), "{file}");
+            continue;
+        }
+        assert_eq!(scanned, Ok((file.clone().into_bytes(), None)), "{file}");
+    }
+    assert!(copied(format!("{{{whole}}}").as_bytes()).is_some());
     for file in [
-        r#"{"status":1,"effective_at":"1","expires_at":"null"}"#,
-        r#"{"status":null,"effective_at":null,"expires_at":true}"#,
-        r#"{"status":["enabled"],"effective_at":1.0,"expires_at":1e3}"#,
-        r#"{"effective_at":-0,"expires_at":9223372036854775808}"#,
-        r#"{"effective_at":-9223372036854775809,"expires_at":{}}"#,
-        r#"{"p":{"status":"enabled","effective_at":1,"expires_at":null}}"#,
         r#"{"status":"enabled","effective_at":1,"expires_at":null"#,
         r#"{"status":"enabled","status":"enabled"}"#,
         "",
     ] {
-        assert_eq!(copied_members(file.as_bytes()), Vec::new(), "{file}");
+        assert!(keyset_body(file.as_bytes(), false).is_err(), "{file}");
     }
 }

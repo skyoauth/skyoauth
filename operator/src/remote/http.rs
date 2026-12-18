@@ -449,6 +449,18 @@ pub(crate) fn parse_response(
     }))
 }
 
+/// Whether `received`, a response read in part or whole, begins with a 2xx
+/// (success) status: `HTTP/1.1 SP 2DD SP`, its status line complete or
+/// not, whatever follows it (a 204, which [`parse_response`] refuses,
+/// included). A write's response that fails after it was a success to the
+/// server ([`super::client::Session::write_seen`]).
+pub(crate) fn success_status(received: &[u8]) -> bool {
+    matches!(
+        received.strip_prefix(b"HTTP/1.1 "),
+        Some([b'2', b'0'..=b'9', b'0'..=b'9', b' ', ..])
+    )
+}
+
 /// The status of a status line, without its CRLF.
 fn status_line(line: &[u8]) -> Result<u16, Malformed> {
     let Some(rest) = line.strip_prefix(b"HTTP/1.1 ") else {

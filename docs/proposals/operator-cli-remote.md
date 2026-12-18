@@ -1619,7 +1619,14 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the `--source`. Each revision is compared as the exact integer, so a
   negative one never fits. A disable is never gated, so a 202 to it is
   not pending. Anything else, a 200 to a create or a 201 to an update
-  included, is exit 5: the write may have been applied.
+  included, is exit 5: the write may have been applied. Open (the review
+  of #425, a task row): `SourceWrite::create` keeps no acknowledge flag,
+  so a 201 to an unacknowledged create, which the service refuses (a
+  create always widens, `service/src/trust/source.rs`), still prints
+  applied (exit 0), where a
+  keyset version create's is exit 5 (S9b PR 2b); whether that rule
+  extends to the trust source create is the test and the lead's to
+  decide.
 - **Output**: applied, the source's members as `remote trust-sources get`
   prints them, then `result: applied` (`--json`: the members and
   `"result":"applied"` last). Pending, `result: pending, not applied:
@@ -1898,18 +1905,45 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   (`service/src/trust/keyset.rs`, the gate), so any 2xx to one sent
   without the flag (201 or 202 to a create, 200 or 202 to an enable, or
   another) contradicts it: exit 5 (`ReadFailure::Unacknowledged`, "it was
-  answered as applied or pending without --acknowledge-widening, which
-  the service never does"), with its own text, which advises no retry:
-  "Reconcile first: the service answered this write, sent without
-  --acknowledge-widening, as applied or pending, which it never does (it
-  refuses every unacknowledged keyset version create and enable), so its
-  outcome is unknown. Do not run this command again now: read the
-  keyset's versions with remote keyset-versions list (the same --tenant
-  and --keyset, every page) and the tenant's open operations with remote
-  operations list --tenant --json (every page), and get independent
-  confirmation outside this command (from the tenant's other operators
-  and approvers) of what was applied or queued before any retry." A
-  disable is never gated: its 200 is checked as any.
+  answered with a 2xx (success) status without --acknowledge-widening,
+  which the service never does"), with its own text, which advises no
+  retry: "Reconcile first: the service answered this write, sent without
+  --acknowledge-widening, with a 2xx (success) status, which it never
+  does (it refuses every unacknowledged keyset version create and
+  enable), so its outcome is unknown. Do not run this command again now:
+  read the keyset's versions with remote keyset-versions list (the same
+  --tenant and --keyset, every page) and the tenant's open operations
+  with remote operations list --tenant --json (every page), and get
+  independent confirmation outside this command (from the tenant's other
+  operators and approvers) of what was applied or queued before any
+  retry." The same holds once a 2xx status line was received and the
+  response then failed (a 204, which the client never takes; a 2xx cut
+  off, or with a `Content-Length` over the write's 1 MiB cap):
+  `Session::write_seen` returns, with any failure after the write was
+  sent, whether what was received began with `HTTP/1.1 2DD `
+  (`http::success_status`), and `KeysetWrite::failed` turns such a
+  failure of a refused write into the refusal's failure, so the lost
+  answer's text (nothing was written) is given only when no 2xx status
+  was seen (the review of #425, round 5). A disable is never gated: its
+  200 is checked as any.
+- **A body the service refuses**: a create's body must hold `status`
+  (`"enabled"` or `"disabled"`), `effective_at` (an integer in the form
+  the service takes as an `i64`) and `expires_at` (the same, or `null`);
+  the service requires all three (`CreateBody`) and refuses a body that
+  lacks one or holds one in another form (400 `invalid_request`). The
+  client still sends such a body as it is (the service's 400 reaches the
+  caller: exit 1), but a 2xx to it, whole or failed after its status
+  line, contradicts the service: exit 5 (`ReadFailure::Unaccepted`, "it
+  was answered with a 2xx (success) status although its body lacks a
+  status, effective_at or expires_at in the form the service takes,
+  which the service never accepts"), with a sibling of the text above
+  from the same macro (`contradicted!`): "Reconcile first: the service
+  answered this create with a 2xx (success) status, but its body lacks a
+  status, effective_at or expires_at in the form the service takes,
+  which it refuses (400 invalid_request), so its outcome is unknown." and
+  the same reads, confirmation and no retry. Without the flag the
+  unacknowledged text comes first (the gate is the service's first
+  refusal of the two).
 - **The answer**: applied is 201 for a create, 200 for an enable and a
   disable, the object of the keyset version read's exact shape and window
   (PR 2a's), its `tenant_id` the `--tenant` and its `keyset_id` the
@@ -1923,11 +1957,12 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   no answer either). A created version's `status`, `effective_at` and
   `expires_at` must be the body file's (the service copies them,
   `service/src/admin_http/keysets.rs`): the client takes them from the
-  file it scanned (`body::copied_members`: a string `status`, an integer
-  `effective_at` and `expires_at` in the form the service takes as an
-  `i64`, or `expires_at` `null`), compares them internally and prints
-  none; a member the file lacks, or holds in a form the service refuses
-  (400), is not compared. Another status or window is exit 5. Pending
+  one scan of the file (`body::keyset_body` returns them with the body,
+  from the top-level members' spans the syntax check found; there is no
+  second scan and no empty fallback), compares all three internally and
+  prints none; a body that lacks one, or holds one in a form the service
+  refuses, is the refused body above, never a partial comparison.
+  Another status or window is exit 5. Pending
   is 202 only, for a create (`trust_keyset_version_create`, the
   operation's `expected_revision` 0) or an enable
   (`trust_keyset_version_enable`, its `expected_revision` the flag's,
@@ -1964,7 +1999,8 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
     command and no operation is pending from it. If the enable is
     intended, review it, then run it with --acknowledge-widening." (the
     create's: "create", "created"). It names no search, no read and no
-    settle wait. A 2xx to such a write is the contradictory answer above.
+    settle wait. A 2xx status to such a write, whole or failed after its
+    status line, is the contradictory answer above.
   - Every other write settles first (at least the request deadline, 90 s
     for a create, 50 s for an enable and a disable, plus `--idle-wait`),
     the wait a minimum, not proof, the reads repeated and the write run

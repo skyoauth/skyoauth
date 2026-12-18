@@ -279,18 +279,21 @@ fn the_help_shows_the_keyset_version_writes() {
         "a remote\nkeyset version write: the same",
         "A created version, or a pending create's\nplan, must have the body's status, \
          effective_at and expires_at, else\nexit 5.",
-        "A 2xx to a create or an enable sent without\n--acknowledge-widening contradicts the \
-         service: exit 5, and the command\nis not run again before the keyset's versions and \
-         the tenant's open\noperations are read and what was written is confirmed outside it.",
-        "A create or an enable\nwithout --acknowledge-widening whose answer was lost did \
-         nothing (the\nservice refuses it before writing).",
+        "A 2xx (success) status, whole or failed after its status line,\nto a create or an \
+         enable sent without --acknowledge-widening, or to a\ncreate whose body lacks its \
+         status, effective_at or expires_at (or holds\none in a form the service refuses; it \
+         is sent, and the service's 400 is\nexit 1), contradicts the service: exit 5, and the \
+         command is not run\nagain before the keyset's versions and the tenant's open \
+         operations are\nread and what was written is confirmed outside it.",
+        "A create or an enable without\n--acknowledge-widening whose answer was lost before \
+         any 2xx status did\nnothing (the service refuses it before writing).",
         "the tenant's open operations with --json",
-        "by its effective_at and expires_at under\neither status (as neither search is \
-         conclusive, a create is run again\nonly with independent confirmation outside this \
-         command; the service\nhas no idempotency key, so a repeated create makes another \
+        "by its\neffective_at and expires_at under either status (as neither search is\n\
+         conclusive, a create is run again only with independent confirmation\noutside this \
+         command; the service has no idempotency key, so a repeated\ncreate makes another \
          version).",
-        "As\nfor a trust source, a write with --acknowledge-widening is run again\nonly once \
-         the request is confirmed to have neither applied nor queued\nit.",
+        "As for a trust source, a write with\n--acknowledge-widening is run again only once \
+         the request is confirmed\nto have neither applied nor queued it.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -694,29 +697,110 @@ mod unix {
         );
     }
 
-    /// The hint of a 2xx to a create or an enable sent without
-    /// `--acknowledge-widening`.
-    const CONTRADICTED: &str = "Reconcile first: the service answered this write, sent without \
-                                --acknowledge-widening, as applied or pending, which it never \
-                                does (it refuses every unacknowledged keyset version create and \
-                                enable), so its outcome is unknown. Do not run this command again \
-                                now: read the keyset's versions with remote keyset-versions list \
-                                (the same --tenant and --keyset, every page) and the tenant's open \
-                                operations with remote operations list --tenant --json (every \
-                                page), and get independent confirmation outside this command \
-                                (from the tenant's other operators and approvers) of what was \
-                                applied or queued before any retry.";
+    /// The reads and the confirmation of a contradicted write's hint.
+    const RECONCILED: &str = ", so its outcome is unknown. Do not run this command again now: \
+                              read the keyset's versions with remote keyset-versions list (the \
+                              same --tenant and --keyset, every page) and the tenant's open \
+                              operations with remote operations list --tenant --json (every \
+                              page), and get independent confirmation outside this command \
+                              (from the tenant's other operators and approvers) of what was \
+                              applied or queued before any retry.";
 
-    // Mutants: a 2xx to a create or an enable sent without
-    // `--acknowledge-widening` (which the service refuses before it writes
-    // anything) printed as applied or pending, or given another reconcile
-    // (the one of a lost answer, which says nothing was written, or one
-    // that allows a retry); the write not sent without the flag (the
-    // service's 422 reaches the caller: exit 1).
+    /// The message and hint of a 2xx (success) status to a create or an
+    /// enable sent without `--acknowledge-widening`, after `command`'s
+    /// name.
+    fn contradicted(command: &str) -> String {
+        format!(
+            "skyoauth-operator: remote keyset-versions {command}: the write was sent, but it was \
+             answered with a 2xx (success) status without --acknowledge-widening, which the \
+             service never does\nReconcile first: the service answered this write, sent without \
+             --acknowledge-widening, with a 2xx (success) status, which it never does (it \
+             refuses every unacknowledged keyset version create and enable){RECONCILED}\n"
+        )
+    }
+
+    /// The message and hint of a 2xx (success) status to a create whose
+    /// body lacks a member the service requires, or holds one in a form
+    /// it refuses.
+    const UNACCEPTED: &str = "skyoauth-operator: remote keyset-versions create: the write was \
+                              sent, but it was answered with a 2xx (success) status although \
+                              its body lacks a status, effective_at or expires_at in the form \
+                              the service takes, which the service never accepts\nReconcile \
+                              first: the service answered this create with a 2xx (success) \
+                              status, but its body lacks a status, effective_at or expires_at \
+                              in the form the service takes, which it refuses (400 \
+                              invalid_request)";
+
+    /// Responses of `status` (a 2xx) that fail after their status line: a
+    /// cut-off of `object`'s applied answer, one whose body is over the
+    /// write's 1 MiB cap, and a 204.
+    fn failed_after(status: &str, object: &str) -> [Vec<u8>; 3] {
+        let mut cut = response(status, &applied(object));
+        cut.truncate(cut.len() - 5);
+        let over = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
+             1048577\r\nConnection: close\r\n\r\n{{"
+        )
+        .into_bytes();
+        let empty =
+            b"HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\nContent-Length: \
+              0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        [cut, over, empty]
+    }
+
+    // Mutants: a 2xx (success) status to a create or an enable sent
+    // without `--acknowledge-widening` (which the service refuses before
+    // it writes anything), whole or failed after its status line (a
+    // cut-off, a body over the cap, a 204), printed as applied or pending,
+    // or given another reconcile (the one of a lost answer, which says
+    // nothing was written, or one that allows a retry); a response that
+    // failed before any 2xx status given this hint; the write not sent
+    // without the flag (the service's 422 reaches the caller: exit 1).
     #[test]
     fn a_2xx_to_an_unacknowledged_create_or_enable_is_exit_5() {
         let body = FILE.as_bytes();
         let created = shared("keyset_version").replace(r#""revision":2"#, r#""revision":1"#);
+        let enabled = version("tkv_1", "enabled", 4);
+        let enable_sent = r#"{"status":"enabled","expected_revision":3}"#;
+        let mut failed: Vec<(&str, Vec<u8>, &str)> = Vec::new();
+        for answer in failed_after("201 Created", &created) {
+            failed.push(("create", answer, FILE));
+        }
+        for answer in failed_after("200 OK", &enabled) {
+            failed.push(("enable", answer, enable_sent));
+        }
+        for (command, answer, sent) in failed {
+            let (printed, seen) = run(command, &[], body, answer);
+            assert_eq!(
+                printed,
+                Run {
+                    code: 5,
+                    stdout: String::new(),
+                    stderr: contradicted(command),
+                },
+                "{command} {sent}"
+            );
+            assert!(seen.requests[1].ends_with(format!("\r\n\r\n{sent}").as_bytes()));
+        }
+        // Failed before any 2xx status: the lost answer's text.
+        let mut refused = error("422 Unprocessable Entity", "widening_not_acknowledged");
+        refused.truncate(refused.len() - 5);
+        for command in ["create", "enable"] {
+            let (printed, _) = run(command, &[], body, refused.clone());
+            assert_eq!(printed.code, 5, "{printed:?}");
+            assert!(
+                printed.stderr.ends_with(&format!(
+                    "the write was sent, but the connection ended before its response was \
+                     complete\nWithout \
+                     --acknowledge-widening the service refuses every keyset version {command} \
+                     before it writes anything, so nothing was {command}d by this command and no \
+                     operation is pending from it. If the {command} is intended, review it, then \
+                     run it with --acknowledge-widening.\n"
+                )),
+                "{printed:?}"
+            );
+        }
         for (command, answer, sent) in [
             (
                 "create",
@@ -746,11 +830,7 @@ mod unix {
                 Run {
                     code: 5,
                     stdout: String::new(),
-                    stderr: format!(
-                        "skyoauth-operator: remote keyset-versions {command}: the write was \
-                         sent, but it was answered as applied or pending without \
-                         --acknowledge-widening, which the service never does\n{CONTRADICTED}\n"
-                    ),
+                    stderr: contradicted(command),
                 },
                 "{command} {sent}"
             );
@@ -844,6 +924,56 @@ mod unix {
             response("201 Created", &applied(&new)),
         );
         assert_eq!(printed.code, 5, "{printed:?}");
+    }
+
+    // Mutants: a create whose body lacks its status, `effective_at` or
+    // `expires_at`, or holds one in a form the service refuses, taken as
+    // applied or pending when answered 201 or 202 (an empty or partial
+    // comparison passing), or given another reconcile; such a body not
+    // sent (the service's 400 is the caller's: exit 1).
+    #[test]
+    fn a_2xx_to_a_create_of_an_incomplete_body_is_exit_5() {
+        let new = version("tkv_9", "enabled", 1);
+        let bodies = [
+            FILE.replace(r#""status":"enabled","#, ""),
+            FILE.replace(r#""effective_at":1767225600000000,"#, ""),
+            FILE.replace(r#""expires_at":null,"#, ""),
+            FILE.replace(r#""status":"enabled""#, r#""status":1"#),
+            FILE.replace("1767225600000000", r#""1767225600000000""#),
+        ];
+        for file in &bodies {
+            assert_ne!(file, FILE);
+            let sent = acknowledged(file);
+            for answer in [
+                response("201 Created", &applied(&new)),
+                response("202 Accepted", &pending(CREATE, 0)),
+            ] {
+                let (printed, seen) = run(
+                    "create",
+                    &["--acknowledge-widening"],
+                    file.as_bytes(),
+                    answer,
+                );
+                assert_eq!(
+                    printed,
+                    Run {
+                        code: 5,
+                        stdout: String::new(),
+                        stderr: format!("{UNACCEPTED}{RECONCILED}\n"),
+                    },
+                    "{file}"
+                );
+                assert!(seen.requests[1].ends_with(sent.as_bytes()), "{file}");
+            }
+            let (printed, seen) = run(
+                "create",
+                &["--acknowledge-widening"],
+                file.as_bytes(),
+                error("400 Bad Request", "invalid_request"),
+            );
+            assert_eq!(printed.code, 1, "{file} {printed:?}");
+            assert!(seen.requests[1].ends_with(sent.as_bytes()), "{file}");
+        }
     }
 
     // Mutants: the create's `--body` cap off by one, or the trust source's

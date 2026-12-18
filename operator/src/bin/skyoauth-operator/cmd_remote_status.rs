@@ -705,27 +705,50 @@ macro_rules! version_read {
     };
 }
 
-/// The hint of a keyset version create or enable sent without
-/// `--acknowledge-widening` and answered with a 2xx: the service refuses
-/// every such write before it writes anything, so the answer contradicts
-/// it and the outcome is unknown; unlike [`keyset_reconcile`]'s, this hint
-/// does not say the write did nothing, and it advises no retry.
-const CONTRADICTED: &str = "Reconcile first: the service answered this write, sent without \
-     --acknowledge-widening, as applied or pending, which it never does (it refuses every \
-     unacknowledged keyset version create and enable), so its outcome is unknown. Do not run \
-     this command again now: read the keyset's versions with remote keyset-versions list (the \
-     same --tenant and --keyset, every page) and the tenant's open operations with remote \
-     operations list --tenant --json (every page), and get independent confirmation outside \
-     this command (from the tenant's other operators and approvers) of what was applied or \
-     queued before any retry.";
+/// The hint of a keyset version write the service refuses before it
+/// writes anything, whose response nonetheless had a 2xx (success) status
+/// (whole, or failed after its status line): `$why` says why the service
+/// refuses it. The answer contradicts the service, so the outcome is
+/// unknown; unlike [`keyset_reconcile`]'s, this hint does not say the
+/// write did nothing, and it advises no retry before the reads.
+macro_rules! contradicted {
+    ($why:literal) => {
+        concat!(
+            "Reconcile first: the service answered ",
+            $why,
+            ", so its outcome is unknown. Do not run this command again now: read the keyset's \
+             versions with remote keyset-versions list (the same --tenant and --keyset, every \
+             page) and the tenant's open operations with remote operations list --tenant --json \
+             (every page), and get independent confirmation outside this command (from the \
+             tenant's other operators and approvers) of what was applied or queued before any \
+             retry."
+        )
+    };
+}
+
+/// [`contradicted!`] for a create or an enable sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged keyset version create and enable)"
+);
+
+/// [`contradicted!`] for a create whose body lacks a member the service
+/// requires, or holds one in a form it refuses
+/// ([`ReadFailure::Unaccepted`]).
+const UNACCEPTED: &str = contradicted!(
+    "this create with a 2xx (success) status, but its body lacks a status, effective_at or \
+     expires_at in the form the service takes, which it refuses (400 invalid_request)"
+);
 
 /// What to run, after a keyset version write's exit 5, before it is run
 /// again ("Reconcile first"), as [`reconcile`] for a trust source write.
 /// The service refuses every create and every enable without
 /// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`)
 /// before it writes anything, so a create or an enable without the flag
-/// did nothing (a 2xx answer to one is [`CONTRADICTED`]'s), and only a
-/// write with the flag can have left a pending operation.
+/// did nothing when no 2xx status was received for it (one that was is
+/// [`CONTRADICTED`]'s), and only a write with the flag can have left a
+/// pending operation.
 const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
     match write {
         KeysetWriteFlags::Create {
@@ -791,13 +814,21 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
 /// for a refusal, with the hint of a `widening_not_acknowledged` (a create,
 /// an enable), a `stale_revision` (an enable, a disable) or a `conflict`
 /// (a create); exit 5 when it was sent and its outcome is unknown, with
-/// the reads that reconcile it (a 2xx to an unacknowledged create or
-/// enable, which contradicts the service, with [`CONTRADICTED`]); else 6.
+/// the reads that reconcile it (a 2xx status, whole or failed after its
+/// status line, to a write the service refuses, which contradicts it,
+/// with [`CONTRADICTED`] for an unacknowledged create or enable and
+/// [`UNACCEPTED`] for a create of an incomplete body); else 6.
 fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
-    if matches!(error, RemoteError::WriteFailed(ReadFailure::Unacknowledged)) {
-        return Failure::Unknown(message).with_line(CONTRADICTED);
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::Unaccepted) => {
+            return Failure::Unknown(message).with_line(UNACCEPTED);
+        }
+        _ => {}
     }
     if error.is_unknown() {
         return Failure::Unknown(message).with_line(keyset_reconcile(write));

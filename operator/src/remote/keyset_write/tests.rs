@@ -336,17 +336,85 @@ fn a_created_version_has_the_bodys_status_and_window() {
         create(disabled).answer(201, &applied(&new_disabled))
     ));
     refused(&create(disabled), 201, &applied(&new));
-    // A body without them, or with one of another type, the service
-    // refuses (400); the client compares only what it holds as the
-    // service takes it.
+    // A body without one of them, or with one in a form the service does
+    // not take, the service refuses (400): its 2xx is never applied or
+    // pending (no comparison of fewer than the three), its 400 the
+    // service's refusal.
+    let queued = pending(&operation("ten_a", KEYSET_CREATE_KIND, "0"));
     for file in [
         &br#"{}"#[..],
-        br#"{"status":1,"effective_at":"1","expires_at":"null"}"#,
+        br#"{"effective_at":1,"expires_at":null}"#,
+        br#"{"status":"enabled","expires_at":null}"#,
+        br#"{"status":"enabled","effective_at":1}"#,
+        br#"{"status":1,"effective_at":1,"expires_at":null}"#,
+        br#"{"status":"enabled","effective_at":"1","expires_at":null}"#,
+        br#"{"status":"enabled","effective_at":1,"expires_at":"null"}"#,
     ] {
-        assert!(is_applied(create(file).answer(201, &applied(&new))));
-        assert!(is_applied(
-            create(file).answer(201, &applied(&new_disabled))
-        ));
+        for (status, body) in [
+            (201, applied(&new)),
+            (201, applied(&new_disabled)),
+            (202, queued.clone()),
+        ] {
+            assert_eq!(
+                create(file).answer(status, &body).unwrap_err(),
+                UNACCEPTED,
+                "{} {status}",
+                String::from_utf8_lossy(file)
+            );
+        }
+        assert!(
+            create(file)
+                .request()
+                .bytes("h:1", true)
+                .ends_with(br#""acknowledge_widening":true}"#)
+        );
+        refused(&create(file), 400, br#"{"error":"invalid_request"}"#);
+        // Without the flag the acknowledgement's refusal comes first.
+        let unacknowledged =
+            KeysetWrite::create(value("ten_a"), value("ks_1"), file, false).unwrap();
+        assert_eq!(
+            unacknowledged.answer(201, &applied(&new)).unwrap_err(),
+            UNACKNOWLEDGED
+        );
+    }
+}
+
+const UNACCEPTED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unaccepted);
+
+// Mutants: a failure after a 2xx status line (a 204, a 2xx cut off or
+// over the cap) of an unacknowledged create or enable, or of a create of
+// an incomplete body, kept as that failure (whose reconcile says the
+// service refused it before writing), or another write's, or one before
+// any 2xx status, taken as the contradiction.
+#[test]
+fn a_failure_after_a_2xx_status_is_the_writes_contradiction() {
+    let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
+    let incomplete = |flag| {
+        KeysetWrite::create(
+            value("ten_a"),
+            value("ks_1"),
+            br#"{"status":"enabled"}"#,
+            flag,
+        )
+        .unwrap()
+    };
+    for (write, contradiction) in [
+        (create(false), UNACKNOWLEDGED),
+        (enable(false), UNACKNOWLEDGED),
+        (incomplete(false), UNACKNOWLEDGED),
+        (incomplete(true), UNACCEPTED),
+    ] {
+        assert_eq!(write.failed(cut, true), contradiction, "{:?}", write.verb());
+        assert_eq!(write.failed(cut, false), cut, "{:?}", write.verb());
+        assert_eq!(
+            write.failed(RemoteError::WriteTotalWait, true),
+            contradiction
+        );
+    }
+    for write in [create(true), enable(true), disable()] {
+        for success in [false, true] {
+            assert_eq!(write.failed(cut, success), cut, "{:?}", write.verb());
+        }
     }
 }
 
