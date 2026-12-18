@@ -1826,8 +1826,9 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 10. **The `--`-leading `next` cursor.** **Ruled** (lead, 2026-12-18): the
     refusal (exit 6) is kept in S9b PR 1a and 1b, and is to be lifted in a
     follow-up PR: accept such a `next` and print the next line in the
-    `--after=<cursor>` form. A base64url cursor starts with `--` once in
-    4096 pages, so the refusal makes paging fail at random.
+    `--after=<cursor>` form. Low priority: generated operation and source
+    IDs are `oper_`/`tsrc_` base32, so current paging does not meet such a
+    cursor; the lift is opaque-cursor future-proofing.
 
 ## Not verified
 

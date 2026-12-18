@@ -287,9 +287,10 @@ fn page(
         // `--after=--x` could send it back (only `--after --x` is a usage
         // error). Lead ruling 2026-12-18: the refusal stays in this PR and
         // is lifted in a follow-up, which accepts such a `next` and prints
-        // the next line in the `--after=<cursor>` form; a base64url cursor
-        // starts with `--` once in 4096 pages, so the refusal makes paging
-        // fail at random.
+        // the next line in the `--after=<cursor>` form. Generated operation
+        // and source IDs are `oper_`/`tsrc_` base32, so current paging does
+        // not meet such a cursor; the lift is opaque-cursor future-proofing
+        // (low priority).
         Value::String(next) if !next.starts_with("--") => {
             Some(PathValue::parse(&next).map_err(|_| SHAPE)?)
         }
