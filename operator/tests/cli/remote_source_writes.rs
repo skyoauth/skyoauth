@@ -734,7 +734,10 @@ mod unix {
     // another's (the widening hint for a create only, the stale hint for an
     // update only); an unknown outcome without the reads that reconcile it
     // (an update's without the open operations first), or as exit 6; a 202
-    // to a disable taken as pending; another instance written to.
+    // to a disable taken as pending; another instance written to; a
+    // reconcile without the settlement caveat (the wait a minimum, not
+    // proof), a plan match without its decode of plan and proof_bounds, a
+    // create's without the rename warning.
     #[test]
     fn each_failure_of_a_write_has_its_exit_and_lines() {
         let body = FILE.as_bytes();
@@ -808,7 +811,27 @@ mod unix {
         // is never gated.
         let settle = "\nReconcile first: wait until the request has settled, at least the \
                       write's request deadline (50 s at the listener's default bounds, longer \
-                      where they are raised) plus --idle-wait after this command ended. Then ";
+                      where they are raised) plus --idle-wait after this command ended. That \
+                      wait is a minimum, not proof: a COMMIT the database already received can \
+                      still complete after the deadline, so repeat the reads below after a \
+                      further wait, and run this command again only if both rounds agree. Then ";
+        // A plan is JSON text in a string, its proof_bounds JSON text again:
+        // both are decoded, and the body's members compared as values.
+        let matched = |adds: &str| {
+            format!(
+                "To match a plan, decode plan (a JSON string) into an object, then its \
+                 proof_bounds (JSON text again, where the body has an object), and compare each \
+                 member of this body with the plan's member of the same name as JSON values, not \
+                 as text (the plan adds {adds}). "
+            )
+        };
+        // A create renamed since leaves its name free: the search by name
+        // alone settles nothing.
+        let renamed = " An empty search by name is inconclusive: an applied create can since \
+                       have been given another name by an update (the list shows no history), \
+                       so also look in that list for a source with this body's kind, \
+                       exact_issuer and audiences under another name: it may be this create \
+                       (an issuer is not unique): review it before writing.";
         let listed = "list the tenant's open operations with remote operations list --tenant, \
                       every page (follow next), which prints each operation's actor_id, \
                       expected_revision, expires_at and plan: ";
@@ -831,8 +854,8 @@ mod unix {
                 format!(
                     "{settle}find the source by its name in remote trust-sources list --tenant, \
                      every page. Without --acknowledge-widening the service leaves no create \
-                     pending, so no pending operation is from this command. {found} Run it \
-                     again only if none is found.\n"
+                     pending, so no pending operation is from this command. {found}{renamed} \
+                     Run it again only if none is found.\n"
                 ),
             ),
             (
@@ -841,9 +864,10 @@ mod unix {
                 server_error(),
                 format!(
                     "{settle}{listed}a pending trust_source_create whose plan holds the values \
-                     of this body {equivalent}Then find the source by its name in remote \
-                     trust-sources list --tenant, every page. {found} Run it again only if \
-                     neither is found.\n"
+                     of this body {equivalent}{}Then find the source by its name in remote \
+                     trust-sources list --tenant, every page. {found}{renamed} Run it again \
+                     only if neither is found.\n",
+                    matched("id, tenant_id, cluster_id and requester_credential_id")
                 ),
             ),
             (
@@ -863,9 +887,11 @@ mod unix {
                 server_error(),
                 format!(
                     "{settle}{listed}a pending trust_source_update whose expected_revision is \
-                     --expected-revision and whose plan holds --source and the values of this \
-                     body {equivalent}Then read the source {source}: its revision still \
-                     --expected-revision with no equivalent proposal means {updated}"
+                     --expected-revision and whose plan holds --source (as source_id) and the \
+                     values of this body {equivalent}{}Then read the source {source}: its \
+                     revision still --expected-revision with no equivalent proposal means \
+                     {updated}",
+                    matched("source_id, changed and requester_credential_id")
                 ),
             ),
             // A 202 to a disable, which is never gated: unknown.
@@ -903,6 +929,32 @@ mod unix {
                 assert!(!printed.stderr.contains("cancel"), "{printed:?}");
                 assert!(!printed.stderr.contains("this attempt"), "{printed:?}");
             }
+            // Every text: the wait alone proves nothing; the reads are
+            // repeated before a retry.
+            assert!(
+                printed
+                    .stderr
+                    .contains("That wait is a minimum, not proof: a COMMIT"),
+                "{printed:?}"
+            );
+            // With the flag, a plan is matched decoded: plan, then its
+            // proof_bounds, compared as JSON values.
+            let plan = !more.is_empty();
+            for needle in ["decode plan (a JSON string)", "then its proof_bounds"] {
+                assert_eq!(
+                    printed.stderr.contains(needle),
+                    plan,
+                    "{command} {more:?}: {printed:?}"
+                );
+            }
+            // A create's search by name alone is inconclusive (renamed).
+            assert_eq!(
+                printed
+                    .stderr
+                    .contains("An empty search by name is inconclusive"),
+                command == "create",
+                "{command} {more:?}: {printed:?}"
+            );
         }
         // A 200 to a create: unknown, never printed as applied.
         let (printed, _) = run("create", &[], body, response("200 OK", &applied_created()));

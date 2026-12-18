@@ -352,9 +352,12 @@ again; conflict: find the source by its name), or auth_unavailable
 answered with Retry-After: 1 (nothing was applied). Exit 6: the write was
 not sent. Exit 5: the write was sent and its outcome is unknown: reconcile
 as the message says before running the command again: wait until the
-request has settled; with --acknowledge-widening, list the tenant's open
-operations (an equivalent pending one may be an earlier command's: check
-its actor_id and expires_at); then read or find the source.
+request has settled (a minimum, not proof: repeat the reads before writing
+again); with --acknowledge-widening, list the tenant's open operations (an
+equivalent pending one may be an earlier command's: check its actor_id and
+expires_at; decode its plan and the plan's proof_bounds, then compare the
+body's members as JSON values); then read or find the source (a create
+also by its values: it may have been given another name).
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

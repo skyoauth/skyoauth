@@ -322,11 +322,52 @@ fn pending(operation: &Object, json: bool) -> String {
 /// until it has settled. The write class's request deadline is the S7
 /// listener's (50 s at its default bounds; the remote client proposal,
 /// "Timeouts"), and `--idle-wait` the client's own wait for an answer.
+/// The wait is a minimum, not proof: past the deadline the listener drops
+/// the request, but a `COMMIT` the database already received is not
+/// bounded by it (`service/src/admin_http/serve.rs`, the deadlines), so the
+/// reads are repeated before a retry.
 macro_rules! settled {
     () => {
         "Reconcile first: wait until the request has settled, at least the write's request \
          deadline (50 s at the listener's default bounds, longer where they are raised) plus \
-         --idle-wait after this command ended. Then "
+         --idle-wait after this command ended. That wait is a minimum, not proof: a COMMIT the \
+         database already received can still complete after the deadline, so repeat the reads \
+         below after a further wait, and run this command again only if both rounds agree. Then "
+    };
+}
+
+/// How a pending operation's plan is compared with the body: `plan` is a
+/// JSON string holding the plan's JSON text, and its `proof_bounds` is
+/// JSON text again where the body has an object (`{}` against `"{}"`), so
+/// both are decoded and the body's members compared as JSON values. Each
+/// body member is the plan's member of the same name
+/// (`docs/proposals/second-approver-gated-writes.md`, "The plan"); the
+/// plan adds `$adds`.
+macro_rules! matched {
+    ($adds:literal) => {
+        concat!(
+            "To match a plan, decode plan (a JSON string) into an object, then its proof_bounds \
+             (JSON text again, where the body has an object), and compare each member of this \
+             body with the plan's member of the same name as JSON values, not as text (the plan \
+             adds ",
+            $adds,
+            "). "
+        )
+    };
+}
+
+/// Why a create's search by name settles nothing alone: an applied create
+/// can be renamed before the reconcile (no proposal open, its name free
+/// again), and the list shows no history, so the source is also looked
+/// for by its values. An issuer is not unique (tenants and sources may
+/// share one), so a match is reviewed, not assumed. (The text says "given
+/// another name": the binary's sources may not name the file operation.)
+macro_rules! other_name {
+    () => {
+        " An empty search by name is inconclusive: an applied create can since have been given \
+         another name by an update (the list shows no history), so also look in that list for a \
+         source with this body's kind, exact_issuer and audiences under another name: it may be \
+         this create (an issuer is not unique): review it before writing."
     };
 }
 
@@ -376,6 +417,7 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
              Without --acknowledge-widening the service leaves no create pending, so no pending \
              operation is from this command. ",
             found!(),
+            other_name!(),
             " Run it again only if none is found."
         ),
         SourceWriteFlags::Create { .. } => concat!(
@@ -383,9 +425,11 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
             listed!(),
             "a pending trust_source_create whose plan holds the values of this body ",
             equivalent!(),
+            matched!("id, tenant_id, cluster_id and requester_credential_id"),
             "Then find the source by its name in remote trust-sources list --tenant, every \
              page. ",
             found!(),
+            other_name!(),
             " Run it again only if neither is found."
         ),
         SourceWriteFlags::Update {
@@ -404,8 +448,9 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
             settled!(),
             listed!(),
             "a pending trust_source_update whose expected_revision is --expected-revision and \
-             whose plan holds --source and the values of this body ",
+             whose plan holds --source (as source_id) and the values of this body ",
             equivalent!(),
+            matched!("source_id, changed and requester_credential_id"),
             "Then read the source with remote trust-sources get (the same --tenant and \
              --source): its revision still --expected-revision with no equivalent proposal \
              means the update was not applied and may be run again; past it with the values \

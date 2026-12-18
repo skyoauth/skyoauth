@@ -1047,7 +1047,13 @@ it itself; one write per invocation, never repeated:
   proposal. The reads start only after the request has settled: at least
   the write class's request deadline (50 s at the listener's default
   bounds, longer where they are raised: [Timeouts](#timeouts)) plus
-  `--idle-wait` after the command ended.
+  `--idle-wait` after the command ended. That wait is a minimum, not
+  proof: past the deadline the listener drops the request, but a `COMMIT`
+  the database already received is not bounded by it (the S7 listener's
+  deadlines, `service/src/admin_http/serve.rs`: "a `COMMIT` may have been
+  in flight"), so the reads are repeated after a further wait, and the
+  write is run again only if both rounds agree (S9b, round 3 of the
+  reconcile text).
 - **Updates** (a PATCH or disable with an expected revision): first, for
   an update the server may have gated (a binding or grant update that is
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
@@ -1091,7 +1097,13 @@ it itself; one write per invocation, never repeated:
   rule below (list the tenant's open operations for one of the write's
   kind and plan; an open operation found means do not repeat it), then find
   the object by its natural key across every page of the list (follow
-  `next`) before any retry. Find the object by
+  `next`) before any retry. For a trust source an empty search by name is
+  inconclusive: an applied create can be renamed before the reconcile (no
+  proposal open, its name free again, its issuer reusable), and the
+  client shows no history, so the list is also searched for a source with
+  the body's `kind`, `exact_issuer` and `audiences` under another name,
+  which may be the create renamed (an issuer is not unique: review it).
+  Find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
   exact destination). A family without a unique natural key (a tenant,
@@ -1108,7 +1120,15 @@ it itself; one write per invocation, never repeated:
   cancel it, after checking its `actor_id` and `expires_at`, since an
   equivalent operation may be an earlier command's (as built in S9b PR
   1b-b; the list prints each operation's members, its plan included, so
-  `remote operations get` is not needed to compare it). None found does
+  `remote operations get` is not needed to compare it). A trust source
+  plan is compared decoded: `plan` is a JSON string holding the plan's
+  JSON text, and the plan's `proof_bounds` is JSON text again where the
+  body has an object (`"{}"` against `{}`), so the operator decodes both
+  and compares each body member with the plan member of the same name as
+  JSON values, not as text (a create's plan adds `id`, `tenant_id`,
+  `cluster_id` and `requester_credential_id`, an update's `source_id`,
+  `changed` and `requester_credential_id`;
+  `docs/proposals/second-approver-gated-writes.md`, "The plan"). None found does
   not mean nothing was written: under
   `single_actor_mode` (or with the toggle off) the write may have applied
   at once and left no operation. Then a gated update, whose target it
@@ -1563,7 +1583,20 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   without the flag. A disable, never gated, reads the source's revision
   and status only (past it and disabled, the source is disabled, by this
   disable or another write: not run again). None of those reads is run by
-  the command.
+  the command. Round 3 of the text (review of PR 1b-b): every text says
+  the wait is a minimum, not proof (a `COMMIT` the database already
+  received is not bounded by the deadline), so the reads are repeated
+  after a further wait and the write is run again only if both rounds
+  agree; with the flag, the text says how to match a plan (decode `plan`,
+  a JSON string, then its `proof_bounds`, JSON text again, and compare the
+  body's members with the plan's members of the same names as JSON values;
+  a create's plan adds `id`, `tenant_id`, `cluster_id` and
+  `requester_credential_id`, an update's `source_id`, `changed` and
+  `requester_credential_id`); and a create's text, with or without the
+  flag, says an empty search by name is inconclusive (the create may have
+  been renamed; the list shows no history), so the list is also searched
+  for a source with the body's `kind`, `exact_issuer` and `audiences`
+  under another name, reviewed before writing (an issuer is not unique).
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
   the source before writing again), never saying applied or created; when
