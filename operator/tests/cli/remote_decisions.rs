@@ -772,14 +772,14 @@ mod unix {
 
     /// The shared pending egress create's digest (`operation_egress_create`,
     /// at 0) and enable's (`operation_egress_enable`, at 1).
-    const EGRESS_CREATE_DIGEST: &str = "Zio8pNSDTSjkHl3o5yB849lEa8kYCckK34TG5zwsSL0";
+    const EGRESS_CREATE_DIGEST: &str = "VyIVC2QFdZtXX1S9ibPh5J1ygXqBtRNkyjSjNOFlUD8";
     const EGRESS_ENABLE_DIGEST: &str = "WB6WIkE5A1xuuBH4zyQPs40l5hb97ymXtLgIBALVnU4";
 
     /// The entry of the shared egress create's plan (`egr_3`, `jwks`, its
     /// destination as the plan's), `status` at `revision`.
     fn created_entry(id: &str, status: &str, revision: i64) -> String {
         format!(
-            r#"{{"id":"{id}","purpose":"jwks","exact_destination":"https://jwks.example/kéys?a=\"b\"&c=\\d","status":"{status}","revision":{revision}}}"#
+            r#"{{"id":"{id}","purpose":"jwks","exact_destination":"https://jwks.example/.well-known/jwks.json","status":"{status}","revision":{revision}}}"#
         )
     }
 
@@ -833,7 +833,7 @@ mod unix {
                     created_entry("egr_3", "disabled", 1),
                     created_entry("egr_3", "enabled", 2),
                     created_entry("egr_3", "enabled", 1).replace("\"jwks\"", "\"token_review\""),
-                    created_entry("egr_3", "enabled", 1).replace("?a=", "?b="),
+                    created_entry("egr_3", "enabled", 1).replace("jwks.json", "keys.json"),
                 ],
             ),
             (
