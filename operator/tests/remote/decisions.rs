@@ -99,6 +99,15 @@ fn tenant_approve() -> Decision {
     }
 }
 
+/// The trust source the tenant operation's approve leaves: the service's
+/// own body, at the revision the update leaves from the operation's
+/// `expected_revision` 7.
+fn updated_source() -> String {
+    let source = shared_body("trust_source");
+    assert!(source.ends_with(r#","revision":4}"#));
+    source.replace(r#","revision":4}"#, r#","revision":8}"#)
+}
+
 /// An approve's answer of `operation` with `object`.
 fn applied(operation: &str, object: &str) -> String {
     format!(r#"{{"result":"applied","operation_id":"{operation}","object":{object}}}"#)
@@ -277,7 +286,7 @@ fn each_decision_is_reviewed_then_sent_on_a_second_connection() {
     let identity_path = "/admin/v1/instance-identity";
     let policy_applied = applied("op_instance_1", r#"{"a":1}"#);
     // A `trust_source_update`'s approve answers the trust source.
-    let source_applied = applied("op_tenant_1", &shared_body("trust_source"));
+    let source_applied = applied("op_tenant_1", &updated_source());
     let cases = [
         (
             good_approve(),
@@ -600,7 +609,7 @@ fn an_approves_keyset_version_is_the_services_own() {
 #[test]
 fn an_approves_answer_is_checked_by_the_operations_kind() {
     let shape = RemoteError::WriteFailed(ReadFailure::Shape);
-    let source = shared_body("trust_source");
+    let source = updated_source();
     // The cases follow the code's list of the kinds with a read: the
     // tenant operation's kind is one, the instance operation's is not.
     let of_kinds = |operation: String| {
@@ -643,6 +652,14 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             tenant_operation(),
             applied("op_tenant_1", &source),
             Ok(()),
+        ),
+        // The service's body as it is, at revision 4: not what an update
+        // at 7 leaves.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &shared_body("trust_source")),
+            Err(shape),
         ),
     ] {
         let decided = decide_on(&decision, &operation, vec![response("200 OK", &answer)]);

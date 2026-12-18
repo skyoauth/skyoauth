@@ -53,8 +53,10 @@
 //!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
 //!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]);
 //!   since S9b PR 2a also [`KEYSET_VERSION_KINDS`], whose `object` is
-//!   checked against the keyset version read's shape, at the revision its
-//!   write leaves (a create's 1, an enable's one past the expected one).
+//!   checked against the keyset version read's shape; each kind's
+//!   `object` at the revision its write leaves from an expected revision
+//!   the service gives such an operation (a create's 1 from 0, an
+//!   update's or an enable's one past the expected one, itself from 1).
 //! - S9b, PR 1b-b, the trust source writes: [`write_source`] (`remote
 //!   trust-sources create`, `update` and `disable`, a [`SourceWrite`]),
 //!   the instance read then the write on one connection. The `--body`

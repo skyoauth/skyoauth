@@ -324,8 +324,9 @@ decision, its last request (Connection: close): approve sends the digest
 and the expected revision, cancel and reject an empty JSON object. The
 answer must be the route's exact 200 (an approve's object, for a trust
 source operation, a trust source of the tenant, for a keyset version
-create or enable, a keyset version of the tenant, a create's at revision
-1, an enable's enabled at one past --expected-revision; else exit 5),
+create or enable, a keyset version of the tenant; a create's at revision
+1 from --expected-revision 0, an update's or an enable's at one past
+--expected-revision from 1, an enable's enabled; else exit 5),
 printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to

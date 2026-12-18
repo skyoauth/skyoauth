@@ -227,33 +227,38 @@ fn trust_source(tenant: &str, name: &str) -> String {
 // Mutants: the operation's kind not carried into the answer's check (an
 // approve's `object` checked as an object whatever its kind); the trust
 // source kinds' `object` not checked against the trust source read's
-// shape, or its `tenant_id` not against `--tenant`; a kind whose read the
-// client lacks held to another shape.
+// shape, or its `tenant_id` not against `--tenant` (each kind's source at
+// the revision its write leaves); a kind whose read the client lacks held
+// to another shape.
 #[test]
 fn an_approves_object_is_checked_by_the_operations_kind() {
-    let tenant_approve = Decision {
-        tenant: Some(value("ten_a")),
-        ..approve(FIRST, "3")
-    };
     let answer = |object: &str| {
         format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
     };
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
-    let source = trust_source("ten_a", "a");
     // The code's list, and the service's kinds as it spells them: a kind
     // misspelt in the list fails here.
-    for kind in TRUST_SOURCE_KINDS
-        .into_iter()
-        .chain(["trust_source_create", "trust_source_update"])
-    {
+    assert_eq!(
+        TRUST_SOURCE_KINDS,
+        ["trust_source_create", "trust_source_update"]
+    );
+    // Each kind's applied source: a create's at 1 from the expected
+    // revision 0, an update's at 4 from 3.
+    for (kind, expected, revision) in [
+        (TRUST_SOURCE_KINDS[0], "0", "1"),
+        (TRUST_SOURCE_KINDS[1], "3", "4"),
+    ] {
+        let at = format!(r#""revision":{revision}"#);
+        let source = trust_source("ten_a", "a").replace(r#""revision":4"#, &at);
+        let tenant_approve = tenant_approve(expected);
         let shown = tenant_approve.answer(kind, 200, &answer(&source)).unwrap();
         assert_eq!(shown.members()[0].0, "operation_id", "{kind}");
         for object in [
             "{}".to_owned(),
             r#"{"a":1}"#.to_owned(),
-            trust_source("ten_b", "a"),
-            source.replace(r#""revision":4"#, r#""revision":"4""#),
-            source.replace(r#","revision":4"#, ""),
+            source.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            source.replace(&at, &format!(r#""revision":"{revision}""#)),
+            source.replace(&format!(",{at}"), ""),
         ] {
             assert_eq!(
                 tenant_approve
@@ -265,13 +270,15 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         }
         // No trust source is the instance's.
         assert_eq!(
-            approve(FIRST, "3")
+            approve(FIRST, expected)
                 .answer(kind, 200, &answer(&source))
                 .map(|_| ()),
             shape,
             "{kind}"
         );
     }
+    let tenant_approve = tenant_approve("3");
+    let source = trust_source("ten_a", "a");
     // A kind whose read the client lacks: any object, as received.
     for kind in [
         "instance_security_policy_update",
@@ -336,7 +343,6 @@ fn tenant_approve(expected_revision: &str) -> Decision {
 // shape.
 #[test]
 fn a_keyset_version_approves_object_is_a_keyset_version() {
-    let tenant_approve = tenant_approve("3");
     let answer = |object: &str| approved(object);
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     // The code's list, and the service's kinds as it spells them.
@@ -344,18 +350,21 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
         KEYSET_VERSION_KINDS,
         ["trust_keyset_version_create", "trust_keyset_version_enable"]
     );
-    // Each kind's applied version: a create's at 1, an enable's at one
-    // more than the expected revision 3.
-    for (kind, good) in [
+    // Each kind's applied version: a create's at 1 from the expected
+    // revision 0, an enable's at one more than the expected revision 3.
+    for (kind, expected, good) in [
         (
             KEYSET_VERSION_KINDS[0],
+            "0",
             keyset_version_at("ten_a", "enabled", "1"),
         ),
         (
             KEYSET_VERSION_KINDS[1],
+            "3",
             keyset_version_at("ten_a", "enabled", "4"),
         ),
     ] {
+        let tenant_approve = tenant_approve(expected);
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
         let shown = tenant_approve.answer(kind, 200, &answer(&good)).unwrap();
         assert_eq!(
@@ -388,7 +397,7 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
         }
         // No keyset version is the instance's.
         assert_eq!(
-            approve(FIRST, "3")
+            approve(FIRST, expected)
                 .answer(kind, 200, &answer(&good))
                 .map(|_| ()),
             shape,
@@ -397,6 +406,7 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
     }
     // A trust source kind still takes a trust source only, and another
     // kind any object, a keyset version included.
+    let tenant_approve = tenant_approve("0");
     let good = keyset_version_at("ten_a", "enabled", "1");
     for kind in TRUST_SOURCE_KINDS {
         assert_eq!(
@@ -414,7 +424,9 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
 // Mutants: an enable's revision not compared, compared with the expected
 // revision itself or with 1, its successor wrapped or saturated at 2^63 -
 // 1; its status not compared; a create's revision not compared, or
-// compared with the successor; the two kinds' rules swapped.
+// compared with the successor; the two kinds' rules swapped; a create's
+// expected revision taken other than 0; an enable's expected revision of
+// 0 taken (the precondition `>= 1` dropped), or 1 refused (`> 1`).
 #[test]
 fn a_keyset_version_approve_answers_the_revision_its_write_leaves() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
@@ -434,8 +446,13 @@ fn a_keyset_version_approve_answers_the_revision_its_write_leaves() {
         assert_eq!(check("3", enable, "enabled", revision), shape, "{revision}");
     }
     assert_eq!(check("3", enable, "disabled", "4"), shape);
-    assert_eq!(check("0", enable, "enabled", "1"), Ok(()));
-    assert_eq!(check("0", enable, "enabled", "2"), shape);
+    assert_eq!(check("1", enable, "enabled", "2"), Ok(()));
+    assert_eq!(check("1", enable, "enabled", "1"), shape);
+    // An enable targets a stored version, whose revision is from 1: an
+    // operation at 0 is not one the service makes.
+    for revision in ["0", "1", "2"] {
+        assert_eq!(check("0", enable, "enabled", revision), shape, "{revision}");
+    }
     // An expected revision with no successor cannot have been applied.
     for revision in ["1", "9223372036854775807"] {
         assert_eq!(
@@ -445,13 +462,70 @@ fn a_keyset_version_approve_answers_the_revision_its_write_leaves() {
         );
     }
     // A create writes a new row at revision 1, enabled or disabled as its
-    // body asked, whatever the operation's expected revision (0).
+    // body asked, from the operation's expected revision 0 (a create has
+    // no target revision): at any other, no answer matches.
     for status in ["enabled", "disabled"] {
         assert_eq!(check("0", create, status, "1"), Ok(()), "{status}");
         assert_eq!(check("0", create, status, "2"), shape, "{status}");
     }
-    assert_eq!(check("3", create, "enabled", "1"), Ok(()));
-    assert_eq!(check("3", create, "enabled", "4"), shape);
+    for expected in ["1", "3", "9223372036854775807"] {
+        for revision in ["1", "2", "4"] {
+            assert_eq!(
+                check(expected, create, "enabled", revision),
+                shape,
+                "{expected} {revision}"
+            );
+        }
+    }
+}
+
+// Mutants: a trust source's revision not compared (the rule applied to
+// keyset versions only); a create's expected revision taken other than 0,
+// or its revision other than 1; an update's expected revision of 0 taken
+// (the precondition `>= 1` dropped), its revision not the successor, or
+// the successor saturated at 2^63 - 1; the two kinds' rules swapped; an
+// update's status required `enabled` (an update may disable).
+#[test]
+fn a_trust_source_approve_answers_the_revision_its_write_leaves() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, update] = TRUST_SOURCE_KINDS;
+    let check = |expected: &str, kind: &str, status: &str, revision: &str| {
+        let source = trust_source("ten_a", "a")
+            .replace(r#""revision":4"#, &format!(r#""revision":{revision}"#))
+            .replace(r#""status":"enabled""#, &format!(r#""status":"{status}""#));
+        tenant_approve(expected)
+            .answer(kind, 200, &approved(&source))
+            .map(|_| ())
+    };
+    // A create from the expected revision 0 leaves its source at 1.
+    for status in ["enabled", "disabled"] {
+        assert_eq!(check("0", create, status, "1"), Ok(()), "{status}");
+    }
+    for revision in ["0", "2", "4"] {
+        assert_eq!(check("0", create, "enabled", revision), shape, "{revision}");
+    }
+    for expected in ["1", "3", "9223372036854775807"] {
+        assert_eq!(check(expected, create, "enabled", "1"), shape, "{expected}");
+    }
+    // An update from the expected revision N >= 1 leaves it at N + 1,
+    // enabled or disabled.
+    for status in ["enabled", "disabled"] {
+        assert_eq!(check("1", update, status, "2"), Ok(()), "{status}");
+        assert_eq!(check("3", update, status, "4"), Ok(()), "{status}");
+    }
+    for revision in ["1", "3", "5", "9223372036854775807"] {
+        assert_eq!(check("3", update, "enabled", revision), shape, "{revision}");
+    }
+    for revision in ["0", "1", "2"] {
+        assert_eq!(check("0", update, "enabled", revision), shape, "{revision}");
+    }
+    for revision in ["1", "9223372036854775807"] {
+        assert_eq!(
+            check("9223372036854775807", update, "enabled", revision),
+            shape,
+            "{revision}"
+        );
+    }
 }
 
 // Mutants: the certificates compared by length, by a prefix or by their
