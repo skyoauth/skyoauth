@@ -446,6 +446,15 @@ impl ExpectedRevision {
     pub const fn get(self) -> i64 {
         self.0
     }
+
+    /// The revision a write applied at this expected revision leaves: one
+    /// more (the service writes the row at it and advances it by one), or
+    /// `None` for 2^63 - 1, which has no successor and so cannot have been
+    /// applied.
+    #[must_use]
+    pub const fn successor(self) -> Option<i64> {
+        self.0.checked_add(1)
+    }
 }
 
 /// Whether `text` is a DNS name: 1 to 253 bytes of labels joined by dots,

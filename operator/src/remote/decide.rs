@@ -28,8 +28,11 @@
 //! The answer must be the decision's exact 200: an approve's
 //! `{"result":"applied","operation_id":"<--operation>","object":{...}}`,
 //! its `object` of the operation's kind ([`Decision::answer`]: a trust
-//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], any object for the
-//! kinds whose read the client lacks), a cancel's
+//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], a keyset version of
+//! the `--tenant` for [`KEYSET_VERSION_KINDS`], each at the revision its
+//! write leaves from the operation's `expected_revision`, which must be one
+//! the service gives such an operation; any object for the kinds
+//! whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
@@ -90,15 +93,25 @@ impl fmt::Display for Mismatch {
 
 /// The operation kinds whose approve answers a trust source as its
 /// `object`, checked against the trust source read's shape, its
-/// `tenant_id` the `--tenant`. The client has no read of the other kinds'
-/// objects, so their `object` is checked to be an object only, and shown
-/// as received: `trust_keyset_version_create`,
-/// `trust_keyset_version_enable`, `instance_security_policy_update`,
+/// `tenant_id` the `--tenant`, and at the revision its write leaves: a
+/// create's 1 from `--expected-revision` 0, an update's one past
+/// `--expected-revision`, itself from 1. With [`KEYSET_VERSION_KINDS`], the kinds
+/// the client has a read of; the other kinds' `object` is checked to be an
+/// object only, and shown as received: `instance_security_policy_update`,
 /// `operator_enroll`, `operator_credential_add`,
 /// `operator_role_binding_create`, `operator_role_binding_enable`,
 /// `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`, and
 /// any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
+
+/// The operation kinds whose approve answers a keyset version as its
+/// `object` (S9b PR 2a), checked against the keyset version read's shape
+/// (its nine members and its window), its `tenant_id` the `--tenant`, and
+/// at the revision its write leaves: a create's 1 from
+/// `--expected-revision` 0, an enable's one past `--expected-revision`,
+/// itself from 1, `enabled`.
+pub const KEYSET_VERSION_KINDS: [&str; 2] =
+    ["trust_keyset_version_create", "trust_keyset_version_enable"];
 
 /// The decision a command sends on the pending operation `operation` (the
 /// instance's without `tenant`, the tenant's with it). `Debug` prints the
@@ -207,7 +220,8 @@ impl Decision {
     /// reviewed operation's: an approve's `object` is the object the direct
     /// write of that kind answers (public-api, the approve row), checked
     /// against its read's shape where the client has one
-    /// ([`TRUST_SOURCE_KINDS`]), else only an object.
+    /// ([`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`]), else only an
+    /// object.
     ///
     /// # Errors
     ///
@@ -221,7 +235,9 @@ impl Decision {
         let id = Value::String(self.operation.as_str().to_owned());
         let fits = match (&self.kind, members.as_slice()) {
             (
-                DecisionKind::Approve { .. },
+                DecisionKind::Approve {
+                    expected_revision, ..
+                },
                 [
                     (result, Value::String(applied)),
                     (operation_id, value),
@@ -233,8 +249,12 @@ impl Decision {
                     && operation_id == "operation_id"
                     && *value == id
                     && object == "object"
-                    && (!TRUST_SOURCE_KINDS.contains(&kind)
-                        || Object::is_trust_source(applied_object, self.tenant.as_ref()))
+                    && is_of_kind(
+                        kind,
+                        applied_object,
+                        self.tenant.as_ref(),
+                        *expected_revision,
+                    )
             }
             (
                 DecisionKind::Cancel | DecisionKind::Reject,
@@ -325,6 +345,69 @@ pub fn decide(
     second.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = second.write(&decision.request(), progress)?;
     decision.answer(&kind, status, answer.as_bytes())
+}
+
+/// Whether an approve's `object` is the object of an operation of `kind`
+/// of `tenant`: a trust source for [`TRUST_SOURCE_KINDS`], a keyset
+/// version for [`KEYSET_VERSION_KINDS`], each of its read's shape; any
+/// object for another kind (the caller matched an object). A trust source
+/// and a keyset version are also at the revision the approved write
+/// leaves ([`is_applied`]).
+fn is_of_kind(
+    kind: &str,
+    object: &Value,
+    tenant: Option<&PathValue>,
+    expected_revision: ExpectedRevision,
+) -> bool {
+    if TRUST_SOURCE_KINDS.contains(&kind) {
+        Object::is_trust_source(object, tenant) && is_applied(kind, object, expected_revision)
+    } else if KEYSET_VERSION_KINDS.contains(&kind) {
+        Object::is_keyset_version(object, tenant) && is_applied(kind, object, expected_revision)
+    } else {
+        true
+    }
+}
+
+/// Whether `object` is what the approved operation of `kind` (of
+/// [`TRUST_SOURCE_KINDS`] or [`KEYSET_VERSION_KINDS`]) at
+/// `expected_revision` (the approve's `--expected-revision`, already
+/// checked equal to the operation's) wrote. A create has no target
+/// revision: the service gives its operation `expected_revision` 0
+/// (`service/src/trust/source.rs`, `service/src/trust/keyset.rs`), and its
+/// new row is at revision 1 (a keyset version enabled or disabled, as its
+/// body asked). An update or an enable targets a stored row, whose
+/// revision is from 1 (migrations 0004 and 0007), so its operation's
+/// `expected_revision` is from 1, and the row is at one more (none at
+/// 2^63 - 1); an enabled keyset version is `enabled`. Any other
+/// `expected_revision` is not one of such an operation: no answer matches.
+/// The object's `id` (and a version's `keyset_id`) is not compared with
+/// the operation's plan (a later task).
+fn is_applied(kind: &str, object: &Value, expected_revision: ExpectedRevision) -> bool {
+    let expected = expected_revision.get();
+    let revision = match kind {
+        "trust_source_create" | "trust_keyset_version_create" => (expected == 0).then_some(1),
+        "trust_source_update" | "trust_keyset_version_enable" => {
+            expected_revision.successor().filter(|_| expected >= 1)
+        }
+        _ => None,
+    };
+    let enabled = kind != "trust_keyset_version_enable"
+        || value_member(object, "status").and_then(Value::as_str) == Some("enabled");
+    enabled
+        && revision.is_some_and(|revision| {
+            value_member(object, "revision") == Some(&Value::Number(revision.to_string()))
+        })
+}
+
+/// The member `name` of the JSON object `value`.
+fn value_member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Object(members) = value else {
+        return None;
+    };
+    members
+        .iter()
+        .find(|(member, _)| member == name)
+        .map(|(_, value)| value)
 }
 
 /// Whether the second connection's end-entity certificate is the first's,

@@ -32,7 +32,9 @@
 //! read's one `GET` after the instance read on the same connection
 //! ([`read_route`]), checks the 200's body against the route's shape
 //! ([`Object`], [`Page`]: anything else is exit 6) and prints its members,
-//! in the response's order, then `result: ok`.
+//! in the response's order, then `result: ok`. The keyset version reads
+//! (S9b PR 2a: `remote keyset-versions list` and `get`) are two more of
+//! them, printed the same way.
 
 //!
 //! The decisions on a pending operation (S9b, PR 1b-a: `remote operations
@@ -126,6 +128,16 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Operation { tenant, operation } => Request::operation(tenant.as_ref(), operation),
         Read::TrustSources { tenant, after } => Request::trust_sources_list(tenant, after.as_ref()),
         Read::TrustSource { tenant, source } => Request::trust_source(tenant, source),
+        Read::KeysetVersions {
+            tenant,
+            keyset,
+            after,
+        } => Request::keyset_versions_list(tenant, keyset, after.as_ref()),
+        Read::KeysetVersion {
+            tenant,
+            keyset,
+            version,
+        } => Request::keyset_version(tenant, keyset, version),
     };
     let shown = read_route(
         &tls,
@@ -153,6 +165,23 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::TrustSource { tenant, source } => {
                 object(&Object::trust_source(body, tenant, source)?, conn.json)
             }
+            Read::KeysetVersions {
+                tenant,
+                keyset,
+                after,
+            } => page(
+                &Page::keyset_versions(body, tenant, keyset, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::KeysetVersion {
+                tenant,
+                keyset,
+                version,
+            } => object(
+                &Object::keyset_version(body, tenant, keyset, version)?,
+                conn.json,
+            ),
         })
     });
     match shown {
@@ -322,11 +351,69 @@ fn pending(operation: &Object, json: bool) -> String {
 /// until it has settled. The write class's request deadline is the S7
 /// listener's (50 s at its default bounds; the remote client proposal,
 /// "Timeouts"), and `--idle-wait` the client's own wait for an answer.
+/// The wait is a minimum, not proof: past the deadline the listener drops
+/// the request, but a `COMMIT` the database already received is not
+/// bounded by it (`service/src/admin_http/serve.rs`, the deadlines), so the
+/// reads are repeated before a retry.
 macro_rules! settled {
     () => {
         "Reconcile first: wait until the request has settled, at least the write's request \
          deadline (50 s at the listener's default bounds, longer where they are raised) plus \
-         --idle-wait after this command ended. Then "
+         --idle-wait after this command ended. That wait is a minimum, not proof: a COMMIT the \
+         database already received can still complete after the deadline, so repeat the reads \
+         below after a further wait, and run this command again only if both rounds agree. Then "
+    };
+}
+
+/// How a pending operation's plan is compared with the body: `plan` is a
+/// JSON string holding the plan's JSON text, and its `proof_bounds` is
+/// JSON text again where the body has an object (`{}` against `"{}"`), so
+/// both are decoded and the body's members compared as JSON values. Each
+/// body member is the plan's member of the same name
+/// (`docs/proposals/second-approver-gated-writes.md`, "The plan"); the
+/// plan adds `$adds`. The list is read with `--json`: its text output
+/// escapes a character outside printable ASCII as `\u{fc}`, which is not
+/// JSON, so only `--json`'s `plan` (`\u00fc`) decodes.
+macro_rules! matched {
+    ($adds:literal) => {
+        concat!(
+            "To match a plan, list with --json (the text output escapes other characters than \
+             printable ASCII in a form that is not JSON), decode plan (a JSON string) into an \
+             object, then its proof_bounds (JSON text again, where the body has an object), and \
+             compare each member of this body with the plan's member of the same name as JSON \
+             values, not as text (the plan adds ",
+            $adds,
+            "). "
+        )
+    };
+}
+
+/// Why a create's search by name settles nothing alone: an applied create
+/// can be renamed before the reconcile (no proposal open, its name free
+/// again), and the list shows no history, so the source is also looked
+/// for by its values. An issuer is not unique (tenants and sources may
+/// share one), so a match is reviewed, not assumed. (The text says "given
+/// another name": the binary's sources may not name the file operation.)
+macro_rules! other_name {
+    () => {
+        " An empty search by name is inconclusive: an applied create can since have been given \
+         another name by an update (the list shows no history), so also look in that list for a \
+         source with this body's kind, exact_issuer and audiences under another name: it may be \
+         this create (an issuer is not unique): review it before writing."
+    };
+}
+
+/// Why no search settles a create: one update can change both its name
+/// and its audiences, so an applied create matches neither search, on every
+/// round. What is left is a confirmation the command cannot give (the
+/// client has no read of the history or the audit trail).
+macro_rules! unconfirmed {
+    () => {
+        " Neither search is conclusive: an applied create that a later update changed in both \
+         its name and its audiences matches neither. While the settlement, or a change by \
+         another write, remains uncertain, get independent confirmation outside this command \
+         (from the tenant's other operators and approvers) that no such source was created; run \
+         this command again only if neither search finds one and that is confirmed."
     };
 }
 
@@ -361,32 +448,34 @@ macro_rules! found {
 
 /// What to run, after a trust source write's exit 5, before it is run
 /// again ("Reconcile first"): never run by the command itself. Without
-/// `--acknowledge-widening` the service refuses every create and leaves no
-/// update pending (it applies a disable-only one and refuses any other),
-/// so only a write with the flag can have left a pending operation, and
-/// even then an equivalent one may be an earlier command's.
+/// `--acknowledge-widening` the service refuses every create before it
+/// writes anything (`widening_not_acknowledged`) and leaves no update
+/// pending (it applies a disable-only one and refuses any other), so a
+/// create without the flag created nothing, and only a write with the flag
+/// can have left a pending operation, and even then an equivalent one may
+/// be an earlier command's.
 const fn reconcile(write: &SourceWriteFlags) -> &'static str {
     match write {
         SourceWriteFlags::Create {
             acknowledge_widening: false,
             ..
-        } => concat!(
-            settled!(),
-            "find the source by its name in remote trust-sources list --tenant, every page. \
-             Without --acknowledge-widening the service leaves no create pending, so no pending \
-             operation is from this command. ",
-            found!(),
-            " Run it again only if none is found."
-        ),
+        } => {
+            "Without --acknowledge-widening the service refuses every trust source create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
         SourceWriteFlags::Create { .. } => concat!(
             settled!(),
             listed!(),
             "a pending trust_source_create whose plan holds the values of this body ",
             equivalent!(),
+            matched!("id, tenant_id, cluster_id and requester_credential_id"),
             "Then find the source by its name in remote trust-sources list --tenant, every \
              page. ",
             found!(),
-            " Run it again only if neither is found."
+            other_name!(),
+            unconfirmed!()
         ),
         SourceWriteFlags::Update {
             acknowledge_widening: false,
@@ -404,8 +493,9 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
             settled!(),
             listed!(),
             "a pending trust_source_update whose expected_revision is --expected-revision and \
-             whose plan holds --source and the values of this body ",
+             whose plan holds --source (as source_id) and the values of this body ",
             equivalent!(),
+            matched!("source_id, changed and requester_credential_id"),
             "Then read the source with remote trust-sources get (the same --tenant and \
              --source): its revision still --expected-revision with no equivalent proposal \
              means the update was not applied and may be run again; past it with the values \
@@ -461,10 +551,12 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
 ///
 /// It is written through a duplicate of standard error's descriptor,
 /// taken under its lock ([`crate::write_locked`]), not through the lock
-/// itself: `std` takes `EBADF` on standard error for success (a closed
-/// descriptor 2, or one open read-only, would show nothing and still let
-/// the decision go), and its flush does nothing. An operation always has
-/// members, so the review is never empty.
+/// itself: `std` takes `EBADF` on standard error for success (a
+/// descriptor 2 open read-only would show nothing and still let the
+/// decision go; a closed one is reopened as `/dev/null` before `main`, so
+/// the review is discarded as with `2>/dev/null`), and its flush does
+/// nothing. An operation always has members, so the review is never empty
+/// ([`skyoauth_operator::remote::output::deliver`] skips an empty one).
 fn review(operation: &Object) -> Result<(), RemoteError> {
     let mut lines = String::new();
     for (name, value) in operation.members() {

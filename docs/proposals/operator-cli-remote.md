@@ -164,7 +164,11 @@ A `remote` command family in the existing binary, built on a library
    `cancel` and `reject`; built, [as built](#s9b-pr-1b-a-the-writes-as-built));
    PR 1b-b, the operation-creating writes (`remote trust-sources create`,
    `update` and `disable`, their `202 pending`, the `--body` file; built,
-   [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)).
+   [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)). Then PR
+   2a, the keyset-version reads (`remote keyset-versions list` and `get`,
+   and the approve's check of a keyset version; built,
+   [as built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the
+   keyset-version writes are the next PR.
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -213,6 +217,10 @@ skyoauth-operator remote trust-sources update CONN --tenant ID --source ID
     --body FILE --expected-revision N [--acknowledge-widening]
 skyoauth-operator remote trust-sources disable CONN --tenant ID --source ID
     --expected-revision N
+skyoauth-operator remote keyset-versions list CONN --tenant ID --keyset ID
+    [--after ID]
+skyoauth-operator remote keyset-versions get CONN --tenant ID --keyset ID
+    --version ID
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -271,10 +279,13 @@ flag that takes no value (`--json`, `--verbose`, and
 
 `remote <family> get` is available for a family only once that family's
 single-object `GET` exists: S9b's first PRs give `remote operations get`
-and `remote trust-sources get`; the operators,
-credentials, role bindings and keyset versions have one on the admin
+and `remote trust-sources get`, and S9b PR 2a gives `remote
+keyset-versions get` (and `list`; [S9b PR 2a, the keyset-version reads, as
+built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the operators,
+credentials and role bindings have one on the admin
 router but no `remote` command yet (tasks §13, "S4 write router: open
-tasks", (f) and (l), done). The instance security policy, a single row with no ID, has its
+tasks", (f) and (l), done). The keyset versions' writes (create, enable,
+disable) have no `remote` command yet either: they are a later PR. The instance security policy, a single row with no ID, has its
 `GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -318,7 +329,8 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   (create; the versions read, in pages) and
   `PATCH .../versions/{version}` (enable or disable). The single version
   read, `GET .../versions/{version}` (tasks §13, "S4 write router: open
-  tasks", (l)), answers the object the page lists.
+  tasks", (l)), answers the object the page lists. Both reads are
+  `remote keyset-versions list` and `get` since S9b PR 2a.
 - **Trust sources** (S4-2, #322): `POST /admin/v1/tenants/{tenant}/trust-sources`
   and `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`, the
   `PATCH` also taking the disable-only body
@@ -1047,7 +1059,13 @@ it itself; one write per invocation, never repeated:
   proposal. The reads start only after the request has settled: at least
   the write class's request deadline (50 s at the listener's default
   bounds, longer where they are raised: [Timeouts](#timeouts)) plus
-  `--idle-wait` after the command ended.
+  `--idle-wait` after the command ended. That wait is a minimum, not
+  proof: past the deadline the listener drops the request, but a `COMMIT`
+  the database already received is not bounded by it (the S7 listener's
+  deadlines, `service/src/admin_http/serve.rs`: "a `COMMIT` may have been
+  in flight"), so the reads are repeated after a further wait, and the
+  write is run again only if both rounds agree (S9b, round 3 of the
+  reconcile text).
 - **Updates** (a PATCH or disable with an expected revision): first, for
   an update the server may have gated (a binding or grant update that is
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
@@ -1091,7 +1109,21 @@ it itself; one write per invocation, never repeated:
   rule below (list the tenant's open operations for one of the write's
   kind and plan; an open operation found means do not repeat it), then find
   the object by its natural key across every page of the list (follow
-  `next`) before any retry. Find the object by
+  `next`) before any retry. For a trust source an empty search by name is
+  inconclusive: an applied create can be renamed before the reconcile (no
+  proposal open, its name free again, its issuer reusable), and the
+  client shows no history, so the list is also searched for a source with
+  the body's `kind`, `exact_issuer` and `audiences` under another name,
+  which may be the create renamed (an issuer is not unique: review it).
+  Neither search is conclusive: one update can change both the name and
+  the audiences, so an applied create matches neither on every round.
+  While the settlement or an intervening change remains uncertain, the
+  operator gets independent confirmation outside the command (the
+  client has no read of the history or the audit trail; from the
+  tenant's other operators and approvers) before running it again (as
+  built in S9b PR 2a). A trust source create without
+  `--acknowledge-widening` needs none of this: the service refuses it
+  before it writes anything, so nothing was created. Find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
   exact destination). A family without a unique natural key (a tenant,
@@ -1108,7 +1140,18 @@ it itself; one write per invocation, never repeated:
   cancel it, after checking its `actor_id` and `expires_at`, since an
   equivalent operation may be an earlier command's (as built in S9b PR
   1b-b; the list prints each operation's members, its plan included, so
-  `remote operations get` is not needed to compare it). None found does
+  `remote operations get` is not needed to compare it). The list is read
+  with `--json`: the text output escapes a character outside printable
+  ASCII as `\u{fc}`, which is not JSON, so a plan with such a character
+  decodes only from `--json`'s output (`\u00fc`). A trust source
+  plan is compared decoded: `plan` is a JSON string holding the plan's
+  JSON text, and the plan's `proof_bounds` is JSON text again where the
+  body has an object (`"{}"` against `{}`), so the operator decodes both
+  and compares each body member with the plan member of the same name as
+  JSON values, not as text (a create's plan adds `id`, `tenant_id`,
+  `cluster_id` and `requester_credential_id`, an update's `source_id`,
+  `changed` and `requester_credential_id`;
+  `docs/proposals/second-approver-gated-writes.md`, "The plan"). None found does
   not mean nothing was written: under
   `single_actor_mode` (or with the toggle off) the write may have applied
   at once and left no operation. Then a gated update, whose target it
@@ -1327,9 +1370,12 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   2026-12-17, second review of PR #417). The review is written through a
   `File` of a duplicate of descriptor 2 (`as_fd().try_clone_to_owned()`,
   under standard error's lock), not through the lock: `std` takes an
-  `EBADF` on standard error for success, so a descriptor 2 that is closed
-  or open read-only would show nothing and let the decision go (third
-  review of PR #417). For an approve, then, in this
+  `EBADF` on standard error for success, so a descriptor 2 open read-only
+  would show nothing and let the decision go (third review of PR #417; a
+  descriptor 2 closed when the command starts is never seen: the
+  standard library reopens it as `/dev/null` before `main`, so the review
+  is discarded as with `2>/dev/null`, PR 1b-b as built, Messages). For an
+  approve, then, in this
   order: the `request_digest` recomputed from the read (OQ-API-14) must
   equal the read's own, then `--request-digest`, the read's `expected_revision`
   must equal `--expected-revision` (its text, compared with the flag's
@@ -1368,10 +1414,12 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   `kind`, as reviewed, is carried into the answer's check. For
   `trust_source_create` and `trust_source_update` the `object` must be
   of the trust source read's exact shape (`remote trust-sources get`'s),
-  its `tenant_id` the `--tenant`. The client has no read of the other
-  kinds' objects, so for them the `object` need only be a JSON object,
-  shown as received: `trust_keyset_version_create`,
-  `trust_keyset_version_enable`, `instance_security_policy_update`,
+  its `tenant_id` the `--tenant`. Since S9b PR 2a, for
+  `trust_keyset_version_create` and `trust_keyset_version_enable` the
+  `object` must be of the keyset version read's exact shape (`remote
+  keyset-versions get`'s), its `tenant_id` the `--tenant`. The client has
+  no read of the other kinds' objects, so for them the `object` need only
+  be a JSON object, shown as received: `instance_security_policy_update`,
   `operator_enroll`, `operator_credential_add`,
   `operator_role_binding_create`, `operator_role_binding_enable`,
   `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`
@@ -1548,8 +1596,12 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the reads for the verb. Without `--acknowledge-widening` nothing can be
   pending from the command (the service refuses an unacknowledged create
   and applies a disable-only update or refuses any other), so the text
-  skips the open operations: a create finds the source by name, an update
-  reads the source's revision. With the flag, it first lists the open
+  skips the open operations: an update reads the source's revision; a
+  create's text says that the service refuses an unacknowledged create
+  before it writes anything, so nothing was created by the command (since
+  S9b PR 2a: it no longer has a search to run, nor a settlement to wait
+  for), and to run it with `--acknowledge-widening` if the create is
+  intended. With the flag, it first lists the open
   operations (`remote operations list` prints each one's `actor_id`,
   `expected_revision`, `expires_at` and plan, so `get` is not needed) for
   a pending operation of the write's kind whose plan holds the body's
@@ -1560,16 +1612,53 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   without the flag. A disable, never gated, reads the source's revision
   and status only (past it and disabled, the source is disabled, by this
   disable or another write: not run again). None of those reads is run by
-  the command.
+  the command. Round 3 of the text (review of PR 1b-b): every text says
+  the wait is a minimum, not proof (a `COMMIT` the database already
+  received is not bounded by the deadline), so the reads are repeated
+  after a further wait and the write is run again only if both rounds
+  agree; with the flag, the text says how to match a plan (decode `plan`,
+  a JSON string, then its `proof_bounds`, JSON text again, and compare the
+  body's members with the plan's members of the same names as JSON values;
+  a create's plan adds `id`, `tenant_id`, `cluster_id` and
+  `requester_credential_id`, an update's `source_id`, `changed` and
+  `requester_credential_id`); and a create's text says an empty search by
+  name is inconclusive (the create may have
+  been renamed; the list shows no history), so the list is also searched
+  for a source with the body's `kind`, `exact_issuer` and `audiences`
+  under another name, reviewed before writing (an issuer is not unique).
+  Round 4 (review of S9b PR 2a): the plan is matched from the open
+  operations listed with `--json`, whose `plan` decodes (the text output
+  escapes a character outside printable ASCII as `\u{fc}`, not JSON); the
+  create's search texts are only those of a create with the flag (one
+  without it created nothing, above); and that text adds that neither
+  search is conclusive (an applied create that a later update changed in
+  both its name and its audiences matches neither), so while the
+  settlement or an intervening change remains uncertain the operator gets
+  independent confirmation outside the command (from the tenant's other
+  operators and approvers: the client has no read of the history or the
+  audit trail) and runs it again only if neither search finds one and
+  that is confirmed.
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
   the source before writing again), never saying applied or created; when
   standard error cannot be written either, exit 5. On Unix the output and
   that message are written through a duplicate of the stream's descriptor,
-  as a decision's review is, since the standard library takes a closed
-  standard output or error for a write that succeeded. An empty output
-  (every failure's) is not written and duplicates nothing, and an output
-  that cannot be written never lowers an exit 5.
+  as a decision's review is, since the standard library takes an `EBADF`
+  on standard output or error for a write that succeeded. That `EBADF`
+  comes only from a descriptor open read-only (exit 3 with the neutral
+  recovery line above, or 5 when the outcome is unknown). A descriptor 0,
+  1 or 2 closed when the command starts is never seen by it: the standard
+  library
+  reopens it as `/dev/null` before `main`, so an applied write with its
+  standard output closed exits 0 and its result is discarded. This is
+  accepted (lead ruling, 2026-12-18): the process cannot tell it from a
+  deliberate `>/dev/null`, the write is not repeated on exit 0, and the
+  operator reads the result with `remote operations get` or `remote
+  trust-sources get`. An empty output (every failure's) is not written and
+  duplicates nothing, and an output that cannot be written never lowers
+  an exit 5. The rule is the library's (`remote/output.rs`: `deliver`,
+  `after_output`, `after_errors`), the binary's writer calls it, and its
+  unit tests pin it without a failing descriptor.
 - **Where the code is**: the scanner and the appended members in
   `remote/body.rs`, the file read in `remote/credential.rs`
   (`read_body`), the routes in `remote/route.rs`, the flow and the answer
@@ -1580,6 +1669,119 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   `--flag=VALUE`, split at the first `=`, the one way to give a value that
   begins with `--` (a request digest can); a value given as the next
   argument still may not ([Commands](#commands)).
+
+### S9b PR 2a, the keyset-version reads, as built
+
+Built: `remote keyset-versions list CONN --tenant ID --keyset ID [--after
+ID]` and `get CONN --tenant ID --keyset ID --version ID`, PR 1a's reads
+over the keyset versions' two `GET` routes
+(`/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
+`.../versions/{version}`), and a stricter check of an approve's answer.
+Where the note was silent, PR 2a decided **(pick)**:
+
+- **The family and its flags**: `keyset-versions`, its IDs
+  `--tenant`, `--keyset` and `--version`, each required where its route
+  has it, each a path value ([HTTP](#http)); a list takes `--after` and
+  sends no `limit`, as the other lists (lead ruling, 2026-12-18), so there
+  is no `--limit`. The family has no write command yet: `create`,
+  `enable` and `disable` are a later PR, and any other command is a usage
+  error.
+- **The object's shape**: exactly the nine members of the service's
+  `KeysetVersionObject` (`service/src/admin_http/objects.rs`), in its
+  order: `id`, `tenant_id`, `keyset_id`, `fingerprint` (strings);
+  `effective_at` (an integer); `expires_at` (an integer or `null`);
+  `status` (`enabled` or `disabled`); `provenance` (an object of any
+  members, never `null`: the service's member is a `JsonObject`);
+  `revision` (an integer from 1: `trust_keyset_version_revision_check`,
+  migration 0007). The version's
+  key set is never a member, so nothing key-like is printed. Its
+  `tenant_id` must be the `--tenant` and its `keyset_id` the `--keyset`;
+  a get's `id` must be the `--version`. The fingerprint is not decoded:
+  the client compares nothing with it, and a reconcile reads it as text.
+  Its window is one the service takes (`window` and `time` in
+  `service/src/admin_http/keysets.rs`): `effective_at` and `expires_at`,
+  when set, each from `EARLIEST_MICROSECONDS`
+  (-210,866,803,200,000,000, PostgreSQL's earliest `timestamptz`) to
+  `LATEST_MICROSECONDS` (`i64::MAX - 1`), and `expires_at` after
+  `effective_at`; a time before the epoch is taken. The client cannot
+  import the service's constants
+  (`service/src/persistence/registry/model.rs`), so `remote/reads.rs`
+  copies them, each naming its source; a drift check is a TEST task
+  (tasks §13, "Operator remote keyset-version reads: open"). The window is
+  part of the shape: a list's, a get's and an approve's object alike.
+- **The page**: `{"versions":[...],"next":...}`, each element of that
+  shape, tenant and keyset, under the same 1 MiB cap. Its `next`, when
+  not `null`, must be the last element's `id`: the service sets it to
+  exactly that when a version follows (its list handler), so a `next` on
+  an empty page, or any other ID, is refused (exit 6). The page advances:
+  its IDs strictly increasing byte-wise and each above `--after` (the
+  service lists `id > after` by ID, `COLLATE "C"`,
+  `service/src/persistence/registry/trust.rs`), so a page repeated at its
+  own `next`, or one whose first ID is the cursor's, is refused (exit 6)
+  and paging cannot loop. An empty page after a cursor is taken with
+  `next` `null` only. The operations and
+  trust sources pages keep PR 1a's looser rule (any path value), a
+  follow-up's to tighten if wanted. A `next` that starts with `--` stays
+  refused as for every list. Output as PR 1a's: `versions: N`,
+  `versions[I].NAME: value` (the provenance on one line), `next:` and
+  `result: ok`, or one JSON object with `--json`.
+- **The approve's answer**: for `trust_keyset_version_create` and
+  `trust_keyset_version_enable`, the `object` is checked as the get
+  checks one, but only for its tenant: the approve names no keyset and
+  no version, so its `keyset_id` and `id` are not compared with the
+  operation's plan (a later task, with the writes). It must also be at
+  the revision its write leaves (review of PR 2a): a create's new row at
+  revision 1, `enabled` or `disabled` as its body asked; an enable's row
+  `enabled` at one past the operation's `expected_revision` (which is
+  `--expected-revision`, checked before the approve is sent), the same
+  checked successor as a trust source write's (`ExpectedRevision::
+  successor`), so an expected revision of 2^63 - 1 has none and no answer
+  matches. The expected revision must be one the service gives such an
+  operation (second review of PR 2a): 0 for a create, which has no target
+  revision (`service/src/trust/keyset.rs`), and from 1 for an enable,
+  whose target is a stored row (`trust_keyset_version_revision_check`);
+  at any other no answer matches. The trust source kinds had no revision
+  check at all; they take the same rule: a `trust_source_create`'s source
+  at 1 from 0 (`service/src/trust/source.rs`), a `trust_source_update`'s
+  at one past an expected revision from 1 (migration 0004's
+  `CHECK (revision >= 1)`), its status either. A mismatch is classified
+  as every other approve answer not of its shape: `WriteFailed(Shape)`,
+  exit 5 (the approve was sent and may
+  have been applied; reconcile with `remote operations get`). A disable
+  is not gated and answers no operation.
+- **Exits**: as PR 1a's reads: 1 for the server's catalogue and another
+  instance, 6 for a body not of the route's shape; a read is never 5. An
+  approve's answer that is not the version its write leaves is 5, as
+  above.
+- **The command is the verb**: a read is chosen by its family and its
+  command (`list` or `get`), never by its flags or their order.
+- **The shared bodies**: the fixture `operator/tests/fixtures/
+  admin_bodies.v1.json` holds two keyset versions (one expiring and
+  enabled, its provenance with a non-ASCII character and a fraction; one
+  with no expiry, before the epoch, disabled), checked byte for byte
+  against the service's serializer (its unit test in
+  `service/src/admin_http/operations.rs`), so a change of the member order
+  fails there, and read by the operator's tests as a get, a page and an
+  approve's answer.
+- **The reconcile texts (round 4)**: with this PR the trust source
+  writes' exit-5 texts changed as [1b-b's Messages](#s9b-pr-1b-b-the-trust-source-writes-as-built)
+  says in its round 4: the plan hint names `--json`, a create without
+  `--acknowledge-widening` says nothing was created, and a create with it
+  says neither search is conclusive.
+- **Where the code is**: the shape, the window and the page rule in
+  `remote/reads.rs` (`Object::keyset_version`, `Page::keyset_versions`,
+  the approve's `is_keyset_version`, `in_window`), the routes in
+  `remote/route.rs`, the kinds and the revision rule in `remote/decide.rs`
+  (`KEYSET_VERSION_KINDS`, `is_applied`, shared with the trust source
+  kinds); the commands
+  share `remote status`'s binary file.
+
+Left open (tasks §13, "Operator remote keyset-version reads: open"): the
+approve's `keyset_id` and `id` against the plan; a drift check of the
+copied time range; whether the other lists take the stricter `next` and
+advance rules; and the service's
+re-disable of a disabled version (tasks §13, "Keyset version
+re-disable"), which the client does not block.
 
 ## S9c, the signer seam
 
@@ -1868,6 +2070,14 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
     `--after=<cursor>` form. Low priority: generated operation and source
     IDs are `oper_`/`tsrc_` base32, so current paging does not meet such a
     cursor; the lift is opaque-cursor future-proofing.
+11. **The keyset version create's body cap.** **Decided**, for the
+    keyset-version writes PR (not S9b PR 2a, which reads only): the
+    create's `--body` cap is 128 KiB, the route's own
+    (`KEYSET_UPLOAD_BODY_LIMIT`, `service/src/admin_http/write.rs`), and
+    the enable or disable `PATCH`'s 64 KiB, as every other write's; each
+    counted on the raw bytes sent, after the client appends any flag
+    member. The write text
+    above (the 64 KiB body of [HTTP](#http)) is unchanged until that PR.
 
 ## Not verified
 

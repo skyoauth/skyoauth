@@ -25,10 +25,31 @@ fn source(id: &str) -> String {
     )
 }
 
+/// The `provenance` of [`version`]: an object of any members.
+const PROVENANCE: &str = r#"{"by":"ci","n":[1.5,null,{}]}"#;
+
+/// A keyset version object of `ten_a`'s keyset `kset_1`, as the service's
+/// `KeysetVersionObject` writes it.
+fn version(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","keyset_id":"kset_1","fingerprint":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","effective_at":1767225600000000,"expires_at":null,"status":"enabled","provenance":{PROVENANCE},"revision":1}}"#
+    )
+}
+
 /// `body` with its first `from` replaced by `to`.
 fn with(body: &str, from: &str, to: &str) -> String {
     assert!(body.contains(from), "{from}");
     body.replacen(from, to, 1)
+}
+
+/// The keyset version `body` (of [`version`]'s window) with the window
+/// `effective_at` to `expires_at` (JSON).
+fn windowed(body: &str, effective_at: &str, expires_at: &str) -> String {
+    with(
+        body,
+        r#""effective_at":1767225600000000,"expires_at":null"#,
+        &format!(r#""effective_at":{effective_at},"expires_at":{expires_at}"#),
+    )
 }
 
 /// An operation is read on its route: `tenant_id` `null` on the instance
@@ -343,4 +364,272 @@ fn a_trust_sources_page_is_of_its_tenant() {
         SHAPE
     );
     assert!(Page::trust_sources(br#"{"sources":[],"next":null}"#, &id("ten_a")).is_ok());
+}
+
+/// The keyset version `version` of `ten_a`'s `kset_1`, read from `body`.
+fn read_version(body: &str, version: &str) -> Result<Object, RemoteError> {
+    Object::keyset_version(body.as_bytes(), &id("ten_a"), &id("kset_1"), &id(version))
+}
+
+/// A keyset version is exactly its nine members, in the service's order:
+/// `effective_at` an integer, `expires_at` an integer or `null`, `status`
+/// `enabled` or `disabled`, `provenance` an object (never `null`), and
+/// `revision` an integer of at least 1; of the `--tenant`, the `--keyset`
+/// and the `--version`.
+// Mutants: a member's name, place or type not checked, or the count (one
+// more, one fewer); `status` not checked against its two values;
+// `revision` taken at 0 or below (the `Positive` check dropped, or its
+// `-`/`0` test inverted); `provenance` taken as `null` or another type;
+// `expires_at` refusing `null` or taking another type; the `tenant_id`,
+// the `keyset_id` or the `id` not compared.
+#[test]
+fn a_keyset_version_is_exactly_its_shape() {
+    let good = version("kver_1");
+    let object = read_version(&good, "kver_1").unwrap();
+    assert_eq!(object.members().len(), 9);
+    let names: Vec<&str> = object.members().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "id",
+            "tenant_id",
+            "keyset_id",
+            "fingerprint",
+            "effective_at",
+            "expires_at",
+            "status",
+            "provenance",
+            "revision"
+        ]
+    );
+    let also_good = [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        windowed(&good, "1767225600000000", "1767225600000001"),
+        windowed(&good, "1767225600000000", "9223372036854775806"),
+        // Before the epoch, in the registry's range.
+        windowed(&good, "-5", "7"),
+        windowed(&good, "-210866803200000000", "-210866803199999999"),
+        windowed(&good, "-210866803200000000", "null"),
+        windowed(&good, "9223372036854775806", "null"),
+        with(&good, PROVENANCE, "{}"),
+        with(&good, r#""revision":1"#, r#""revision":2"#),
+        with(
+            &good,
+            r#""revision":1"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ];
+    for body in &also_good {
+        assert!(read_version(body, "kver_1").is_ok(), "{body}");
+    }
+    let bad = [
+        // The closed set and the types.
+        with(&good, r#""enabled""#, r#""Enabled""#),
+        with(&good, r#""enabled""#, r#""pending""#),
+        with(&good, r#""enabled""#, "null"),
+        with(&good, r#""revision":1"#, r#""revision":0"#),
+        with(&good, r#""revision":1"#, r#""revision":-1"#),
+        with(
+            &good,
+            r#""revision":1"#,
+            r#""revision":-9223372036854775808"#,
+        ),
+        with(&good, r#""revision":1"#, r#""revision":-0"#),
+        with(&good, r#""revision":1"#, r#""revision":1.0"#),
+        with(&good, r#""revision":1"#, r#""revision":"1""#),
+        with(&good, r#""revision":1"#, r#""revision":null"#),
+        with(
+            &good,
+            r#""revision":1"#,
+            r#""revision":9223372036854775808"#,
+        ),
+        with(&good, PROVENANCE, "null"),
+        with(&good, PROVENANCE, "[]"),
+        with(&good, PROVENANCE, r#""{}""#),
+        with(&good, PROVENANCE, "1"),
+        with(&good, r#""expires_at":null"#, r#""expires_at":"1""#),
+        with(&good, r#""expires_at":null"#, r#""expires_at":1.5"#),
+        with(&good, r#""expires_at":null"#, r#""expires_at":false"#),
+        with(
+            &good,
+            r#""effective_at":1767225600000000"#,
+            r#""effective_at":null"#,
+        ),
+        with(
+            &good,
+            r#""effective_at":1767225600000000"#,
+            r#""effective_at":1e15"#,
+        ),
+        with(&good, r#""fingerprint":"#, r#""fingerprint":null,"x":"#),
+        with(
+            &good,
+            r#""fingerprint":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI""#,
+            r#""fingerprint":7"#,
+        ),
+        // The names, the order and the count.
+        with(&good, r#""keyset_id""#, r#""keyset""#),
+        with(&good, r#""fingerprint""#, r#""public_jwks""#),
+        with(
+            &good,
+            r#""effective_at":1767225600000000,"expires_at":null"#,
+            r#""expires_at":null,"effective_at":1767225600000000"#,
+        ),
+        with(&good, r#","revision":1}"#, "}"),
+        with(
+            &good,
+            r#","revision":1}"#,
+            r#","revision":1,"public_jwks":{}}"#,
+        ),
+        with(&good, r#""status":"enabled","#, ""),
+        // The tenant, the keyset.
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":null"#),
+        with(&good, r#""keyset_id":"kset_1""#, r#""keyset_id":"kset_2""#),
+        with(&good, r#""keyset_id":"kset_1""#, r#""keyset_id":null"#),
+        format!("[{good}]"),
+        format!(r#"{{"version":{good}}}"#),
+        // The window: `expires_at` after `effective_at`, both in the
+        // registry's range.
+        windowed(&good, "1767225600000000", "1767225600000000"),
+        windowed(&good, "1767225600000000", "1767225599999999"),
+        windowed(&good, "1767225600000000", "-1"),
+        windowed(&good, "7", "-5"),
+        windowed(&good, "-9223372036854775808", "null"),
+        windowed(&good, "-210866803200000001", "null"),
+        windowed(&good, "-210866803200000001", "7"),
+        windowed(&good, "9223372036854775807", "null"),
+        windowed(&good, "1767225600000000", "9223372036854775807"),
+    ];
+    for body in &bad {
+        assert_eq!(read_version(body, "kver_1").unwrap_err(), SHAPE, "{body}");
+    }
+    assert_eq!(read_version(&good, "kver_2").unwrap_err(), SHAPE);
+    for (tenant, keyset) in [("ten_b", "kset_1"), ("ten_a", "kset_2")] {
+        assert_eq!(
+            Object::keyset_version(good.as_bytes(), &id(tenant), &id(keyset), &id("kver_1"))
+                .unwrap_err(),
+            SHAPE,
+            "{tenant} {keyset}"
+        );
+    }
+}
+
+/// A keyset's versions page: `versions`, each element of the `--tenant`
+/// and the `--keyset`, and `next` `null` or the page's last ID (the service
+/// sets it to that ID exactly when a version follows).
+// Mutants: an element of another keyset or tenant taken; the array's name
+// not checked; `next` not compared with the last element's ID (another
+// element's ID, an ID of no element, or a `next` on an empty page taken);
+// a `next` equal to the last ID refused.
+#[test]
+fn a_keyset_versions_page_is_of_its_keyset_and_ends_at_next() {
+    let page = |objects: &str, next: &str| format!(r#"{{"versions":[{objects}],"next":{next}}}"#);
+    let read =
+        |body: &str| Page::keyset_versions(body.as_bytes(), &id("ten_a"), &id("kset_1"), None);
+    let two = format!("{},{}", version("kver_1"), version("kver_2"));
+
+    let listed = read(&page(&two, r#""kver_2""#)).unwrap();
+    assert_eq!(listed.name(), "versions");
+    assert_eq!(listed.objects().len(), 2);
+    assert_eq!(listed.next().map(PathValue::as_str), Some("kver_2"));
+    let last = read(&page(&two, "null")).unwrap();
+    assert!(last.next().is_none());
+    assert!(read(&page("", "null")).unwrap().objects().is_empty());
+    // One version alone, followed or not.
+    assert!(read(&page(&version("kver_1"), r#""kver_1""#)).is_ok());
+
+    let other_keyset = version("kver_3").replacen("kset_1", "kset_2", 1);
+    let other_tenant = version("kver_3").replacen("ten_a", "ten_b", 1);
+    let bad = [
+        // `next` not the page's last ID.
+        page(&two, r#""kver_1""#),
+        page(&two, r#""kver_3""#),
+        page("", r#""kver_1""#),
+        page(&version("kver_1"), r#""kver_0""#),
+        // An element of another keyset, or another tenant.
+        page(&format!("{two},{other_keyset}"), "null"),
+        page(&other_tenant, "null"),
+        // An element of another shape, or out of its window.
+        page(
+            &version("kver_1").replacen(r#""revision":1"#, r#""revision":0"#, 1),
+            "null",
+        ),
+        page(
+            &windowed(&version("kver_1"), "1767225600000000", "-1"),
+            "null",
+        ),
+        // The page's own shape.
+        format!(r#"{{"sources":[{two}],"next":null}}"#),
+        format!(r#"{{"next":null,"versions":[{two}]}}"#),
+        format!(r#"{{"versions":[{two}],"next":null,"limit":100}}"#),
+        page(&two, r#""--x""#),
+    ];
+    for body in &bad {
+        assert_eq!(read(body).unwrap_err(), SHAPE, "{body}");
+    }
+    // The tenant and the keyset are the request's.
+    let good = page(&two, "null");
+    assert_eq!(
+        Page::keyset_versions(good.as_bytes(), &id("ten_a"), &id("kset_2"), None).unwrap_err(),
+        SHAPE
+    );
+    assert_eq!(
+        Page::keyset_versions(good.as_bytes(), &id("ten_b"), &id("kset_1"), None).unwrap_err(),
+        SHAPE
+    );
+}
+
+/// A versions page advances: its IDs strictly increasing, byte-wise, each
+/// above the `--after` cursor (the service lists `id > after` by ID), so
+/// a page that repeats the cursor, or ends at it with the same `next`, is
+/// not the service's.
+// Mutants: the cursor not compared (a page at or below it taken), compared
+// with `>=` (the cursor's own ID taken); the IDs' order not checked (equal
+// or decreasing IDs taken); the cursor not passed on (no cursor taken for
+// the first element's bound).
+#[test]
+fn a_keyset_versions_page_advances_past_its_cursor() {
+    let page = |ids: &[&str], next: &str| {
+        let objects: Vec<String> = ids.iter().map(|id| version(id)).collect();
+        format!(r#"{{"versions":[{}],"next":{next}}}"#, objects.join(","))
+    };
+    let read = |body: &str, after: Option<&str>| {
+        Page::keyset_versions(
+            body.as_bytes(),
+            &id("ten_a"),
+            &id("kset_1"),
+            after.map(id).as_ref(),
+        )
+        .map(|page| page.objects().len())
+    };
+    // Above the cursor, increasing: taken, the last page or not, and an
+    // empty page after a cursor with `next` `null`.
+    for (body, after) in [
+        (page(&["kver_2", "kver_3"], r#""kver_3""#), Some("kver_1")),
+        (page(&["kver_2", "kver_3"], "null"), Some("kver_1")),
+        (page(&["kver_10", "kver_2"], "null"), Some("kver_1")),
+        (page(&["kver_2"], "null"), Some("kver_1-")),
+        (page(&["kver_1", "kver_2"], "null"), None),
+        (page(&[], "null"), Some("kver_9")),
+    ] {
+        assert!(read(&body, after).is_ok(), "{body} {after:?}");
+    }
+    for (body, after) in [
+        // The page repeated at its cursor: the same page, the same `next`.
+        (page(&["kver_2", "kver_3"], r#""kver_3""#), Some("kver_3")),
+        // The first ID the cursor's, or below it.
+        (page(&["kver_1", "kver_2"], "null"), Some("kver_1")),
+        (page(&["kver_1", "kver_2"], "null"), Some("kver_10")),
+        (page(&["kver_2"], "null"), Some("kver_3")),
+        // The IDs not strictly increasing.
+        (page(&["kver_3", "kver_2"], "null"), Some("kver_1")),
+        (page(&["kver_2", "kver_2"], "null"), Some("kver_1")),
+        (page(&["kver_2", "kver_10"], "null"), Some("kver_1")),
+        (page(&["kver_2", "kver_1"], "null"), None),
+        (page(&["kver_1", "kver_1"], "null"), None),
+        // An empty page after a cursor still carries `next` `null` only.
+        (page(&[], r#""kver_9""#), Some("kver_9")),
+    ] {
+        assert_eq!(read(&body, after), Err(SHAPE), "{body} {after:?}");
+    }
 }

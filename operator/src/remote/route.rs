@@ -7,7 +7,10 @@
 //!   under `/admin/v1/tenants/{tenant}` with one;
 //! - the trust sources, which exist only under a tenant:
 //!   `GET /admin/v1/tenants/{tenant}/trust-sources` and
-//!   `.../trust-sources/{source}`.
+//!   `.../trust-sources/{source}`;
+//! - the versions of a keyset (S9b PR 2a), under a tenant too:
+//!   `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
+//!   `.../versions/{version}`.
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -32,6 +35,8 @@ use super::{
 const TENANTS: &str = "tenants";
 const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
+const KEYSETS: &str = "keysets";
+const VERSIONS: &str = "versions";
 const APPROVE: &str = "approve";
 const CANCEL: &str = "cancel";
 const REJECT: &str = "reject";
@@ -71,6 +76,29 @@ impl Request {
     pub fn trust_source(tenant: &PathValue, source: &PathValue) -> Self {
         let mut segments = scope(Some(tenant));
         segments.extend([Segment::Fixed(TRUST_SOURCES), Segment::Value(source)]);
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the versions of the keyset `keyset` of `tenant`, after
+    /// the cursor `after`, if given.
+    #[must_use]
+    pub fn keyset_versions_list(
+        tenant: &PathValue,
+        keyset: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Self {
+        Self::get(
+            &versions(tenant, keyset),
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The version `version` of the keyset `keyset` of `tenant`.
+    #[must_use]
+    pub fn keyset_version(tenant: &PathValue, keyset: &PathValue, version: &PathValue) -> Self {
+        let mut segments = versions(tenant, keyset);
+        segments.push(Segment::Value(version));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -169,6 +197,18 @@ fn scope(tenant: Option<&PathValue>) -> Vec<Segment<'_>> {
     })
 }
 
+/// The segments of a keyset's versions: `tenants/{tenant}/keysets/
+/// {keyset}/versions`.
+fn versions<'a>(tenant: &'a PathValue, keyset: &'a PathValue) -> Vec<Segment<'a>> {
+    let mut segments = scope(Some(tenant));
+    segments.extend([
+        Segment::Fixed(KEYSETS),
+        Segment::Value(keyset),
+        Segment::Fixed(VERSIONS),
+    ]);
+    segments
+}
+
 /// A list's query: the cursor alone, or nothing.
 fn cursor(after: Option<&PathValue>) -> Vec<(&'static str, &PathValue)> {
     after.map(|after| (AFTER, after)).into_iter().collect()
@@ -200,6 +240,8 @@ mod tests {
         let tenant = value("ten_a");
         let op = value("op_1");
         let source = value("tsrc_1");
+        let keyset = value("kset_1");
+        let version = value("kver_1");
         let after = value("op_0-x");
         for (request, expected, cap) in [
             (
@@ -245,6 +287,21 @@ mod tests {
             (
                 Request::trust_source(&tenant, &source),
                 "GET /admin/v1/tenants/ten_a/trust-sources/tsrc_1 HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::keyset_versions_list(&tenant, &keyset, None),
+                "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::keyset_versions_list(&tenant, &keyset, Some(&after)),
+                "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::keyset_version(&tenant, &keyset, &version),
+                "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1 HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {

@@ -12,12 +12,23 @@
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
 //!   `revision`.
 //! - A trust source: its 21 members, `tenant_id` the `--tenant`.
-//! - A page: `{"operations":[...],"next":...}` or
-//!   `{"sources":[...],"next":...}`, each element as above, `next` `null`
-//!   or an ID the client can send back as `--after` (a [`PathValue`] that
-//!   does not start with `--`: such a `next` is refused for now, though
-//!   `--after=<cursor>` could send it back, and the refusal is lifted in a
-//!   follow-up PR, lead ruling 2026-12-18).
+//! - A keyset version (S9b PR 2a): `id`, `tenant_id` (the `--tenant`),
+//!   `keyset_id` (the `--keyset`), `fingerprint`, `effective_at` (an
+//!   integer), `expires_at` (an integer or `null`), `status` (`enabled` or
+//!   `disabled`), `provenance` (an object, never `null`) and `revision`
+//!   (an integer of at least 1). It holds no key: the fingerprint names
+//!   them. Its window is one the service takes: both times in the
+//!   registry's range, `expires_at`, when set, after `effective_at`.
+//! - A page: `{"operations":[...],"next":...}`,
+//!   `{"sources":[...],"next":...}` or `{"versions":[...],"next":...}`,
+//!   each element as above, `next` `null` or an ID the client can send
+//!   back as `--after` (a [`PathValue`] that does not start with `--`: such
+//!   a `next` is refused for now, though `--after=<cursor>` could send it
+//!   back, and the refusal is lifted in a follow-up PR, lead ruling
+//!   2026-12-18). A versions page's `next` is also its last element's ID,
+//!   as the service writes it (set only when a version follows that one),
+//!   and its IDs strictly increasing, each above the `--after` cursor, so
+//!   that paging advances.
 //! - A `get`'s object has the `id` asked for.
 //!
 //! A body that is not of its shape is [`ReadFailure::Shape`] of the request:
@@ -42,6 +53,9 @@ enum Kind {
     Integer,
     /// An integer as [`Kind::Integer`], or `null`.
     IntegerOrNull,
+    /// An integer as [`Kind::Integer`] of at least 1 (a revision the
+    /// service checks so).
+    Positive,
     /// `true`, `false` or `null`.
     BoolOrNull,
     /// An array of strings.
@@ -50,6 +64,8 @@ enum Kind {
     TextsOrNull,
     /// An object of any members, or `null`.
     ObjectOrNull,
+    /// An object of any members.
+    Object,
 }
 
 /// The operation object's members.
@@ -100,12 +116,42 @@ const TRUST_SOURCE: [(&str, Kind); 21] = [
     ("revision", Kind::Integer),
 ];
 
+/// The keyset version object's members (`service/src/admin_http/objects.rs`,
+/// `KeysetVersionObject`): never its key set.
+const KEYSET_VERSION: [(&str, Kind); 9] = [
+    ("id", Kind::Text),
+    ("tenant_id", Kind::Text),
+    ("keyset_id", Kind::Text),
+    ("fingerprint", Kind::Text),
+    ("effective_at", Kind::Integer),
+    ("expires_at", Kind::IntegerOrNull),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("provenance", Kind::Object),
+    ("revision", Kind::Positive),
+];
+
+/// The earliest time the service takes for a keyset version, in
+/// microseconds from the Unix epoch: a copy of the service's
+/// `EARLIEST_MICROSECONDS` (`service/src/persistence/registry/model.rs`,
+/// PostgreSQL's earliest `timestamptz`), which the client cannot import.
+const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
+
+/// The latest such time: a copy of the service's `LATEST_MICROSECONDS`
+/// (the same file), `i64::MAX - 1`.
+const LATEST_MICROSECONDS: i64 = i64::MAX - 1;
+
 /// The name of the operations page's array.
 const OPERATIONS: &str = "operations";
 /// The name of the trust sources page's array.
 const SOURCES: &str = "sources";
+/// The name of the keyset versions page's array.
+const VERSIONS: &str = "versions";
 /// The name of a page's cursor.
 const NEXT: &str = "next";
+/// The member that names an object's tenant.
+const TENANT_ID: &str = "tenant_id";
+/// The member that names a keyset version's keyset.
+const KEYSET_ID: &str = "keyset_id";
 
 /// One object of a read, checked: its members in the service's order.
 /// `Debug` prints the type's name only.
@@ -131,7 +177,7 @@ impl Object {
         operation: &PathValue,
     ) -> Result<Self, RemoteError> {
         let object = parse(body)
-            .and_then(|value| checked(value, &OPERATION, &tenant_of(tenant)))
+            .and_then(|value| checked(value, &OPERATION, &[(TENANT_ID, &tenant_of(tenant))]))
             .filter(|object| object.is(operation))
             .ok_or(SHAPE)?;
         Ok(object)
@@ -150,8 +196,30 @@ impl Object {
         source: &PathValue,
     ) -> Result<Self, RemoteError> {
         let object = parse(body)
-            .and_then(|value| checked(value, &TRUST_SOURCE, &Value::String(tenant.as_str().into())))
+            .and_then(|value| checked(value, &TRUST_SOURCE, &[(TENANT_ID, &text(tenant))]))
             .filter(|object| object.is(source))
+            .ok_or(SHAPE)?;
+        Ok(object)
+    }
+
+    /// The version `version` of the keyset `keyset` of `tenant`, from the
+    /// body of `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions/
+    /// {version}`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that version's object.
+    pub fn keyset_version(
+        body: &[u8],
+        tenant: &PathValue,
+        keyset: &PathValue,
+        version: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
+        let object = parse(body)
+            .and_then(|value| checked(value, &KEYSET_VERSION, &pinned))
+            .filter(|object| object.is(version) && in_window(object.members()))
             .ok_or(SHAPE)?;
         Ok(object)
     }
@@ -173,22 +241,33 @@ impl Object {
     /// source is the instance's (`tenant` `None`). Checked borrowed, as
     /// [`checked`] checks a read's object.
     pub(crate) fn is_trust_source(value: &Value, tenant: Option<&PathValue>) -> bool {
-        matches!(value, Value::Object(members) if fits(members, &TRUST_SOURCE, &tenant_of(tenant)))
+        is_of(value, &TRUST_SOURCE, tenant)
+    }
+
+    /// Whether `value` is a keyset version object of `tenant`, as a `get`
+    /// reads one (an approve's `object`, [`super::decide`]); no keyset
+    /// version is the instance's (`tenant` `None`). Its keyset is not
+    /// compared: the approve names none.
+    pub(crate) fn is_keyset_version(value: &Value, tenant: Option<&PathValue>) -> bool {
+        is_of(value, &KEYSET_VERSION, tenant)
+            && matches!(value, Value::Object(members) if in_window(members))
     }
 
     /// Whether `value` is an operation object of the instance (no
     /// `tenant`) or of `tenant`, as a `get` reads one (a write's pending
     /// `operation`, [`super::source_write`]); checked borrowed.
     pub(crate) fn is_operation(value: &Value, tenant: Option<&PathValue>) -> bool {
-        matches!(value, Value::Object(members) if fits(members, &OPERATION, &tenant_of(tenant)))
+        is_of(value, &OPERATION, tenant)
     }
 
-    /// Whether the object's `id` (its first member) is `id`.
+    /// The object's `id`, its first member.
+    fn id(&self) -> Option<&str> {
+        self.0.first().and_then(|(_, value)| value.as_str())
+    }
+
+    /// Whether the object's `id` is `id`.
     fn is(&self, id: &PathValue) -> bool {
-        self.0
-            .first()
-            .and_then(|(_, value)| value.as_str())
-            .is_some_and(|value| value == id.as_str())
+        self.id() == Some(id.as_str())
     }
 }
 
@@ -215,7 +294,12 @@ impl Page {
     /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
     /// is not such a page.
     pub fn operations(body: &[u8], tenant: Option<&PathValue>) -> Result<Self, RemoteError> {
-        page(body, OPERATIONS, &OPERATION, &tenant_of(tenant))
+        page(
+            body,
+            OPERATIONS,
+            &OPERATION,
+            &[(TENANT_ID, &tenant_of(tenant))],
+        )
     }
 
     /// A page of the trust sources of `tenant`, from the body of
@@ -226,11 +310,49 @@ impl Page {
     /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
     /// is not such a page.
     pub fn trust_sources(body: &[u8], tenant: &PathValue) -> Result<Self, RemoteError> {
-        let tenant = Value::String(tenant.as_str().into());
-        page(body, SOURCES, &TRUST_SOURCE, &tenant)
+        page(body, SOURCES, &TRUST_SOURCE, &[(TENANT_ID, &text(tenant))])
     }
 
-    /// The name of the page's array: `operations` or `sources`.
+    /// A page of the versions of the keyset `keyset` of `tenant` after the
+    /// cursor `after` (`--after`), from the body of
+    /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: each
+    /// element of that tenant and keyset, in its window (`in_window`);
+    /// their IDs strictly increasing byte-wise and each above `after` (the
+    /// service lists `id > after` by ID, byte-wise), so that a page cannot
+    /// repeat the cursor and paging always advances; and `next`, when set,
+    /// the last element's ID (the service sets it to that ID exactly when
+    /// a version follows, so a `next` on an empty page, or another ID, is
+    /// not the service's).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn keyset_versions(
+        body: &[u8],
+        tenant: &PathValue,
+        keyset: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
+        let page = page(body, VERSIONS, &KEYSET_VERSION, &pinned)?;
+        let mut previous = after.map(PathValue::as_str);
+        for object in &page.objects {
+            let id = object.id();
+            if id.is_none() || id <= previous || !in_window(object.members()) {
+                return Err(SHAPE);
+            }
+            previous = id;
+        }
+        let last = page.objects.last().and_then(Object::id);
+        match &page.next {
+            Some(next) if Some(next.as_str()) != last => Err(SHAPE),
+            _ => Ok(page),
+        }
+    }
+
+    /// The name of the page's array: `operations`, `sources` or
+    /// `versions`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -259,16 +381,56 @@ fn parse(body: &[u8]) -> Option<Value> {
 /// The `tenant_id` of an operation on the routes of `tenant`: `null` on
 /// the instance routes.
 fn tenant_of(tenant: Option<&PathValue>) -> Value {
-    tenant.map_or(Value::Null, |tenant| Value::String(tenant.as_str().into()))
+    tenant.map_or(Value::Null, text)
+}
+
+/// A path value as a JSON string.
+fn text(value: &PathValue) -> Value {
+    Value::String(value.as_str().into())
+}
+
+/// Whether the keyset version of `members` (of [`KEYSET_VERSION`]'s shape)
+/// has a window the service takes (`window` and `time` in
+/// `service/src/admin_http/keysets.rs`): `effective_at` and `expires_at`,
+/// when set, each from [`EARLIEST_MICROSECONDS`] to
+/// [`LATEST_MICROSECONDS`], and `expires_at` after `effective_at`.
+fn in_window(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| {
+        members
+            .iter()
+            .find(|(member, _)| member == name)
+            .map(|(_, value)| value)
+    };
+    // A time of the range, as an integer.
+    let time = |value: &Value| match value {
+        Value::Number(text) => text
+            .parse::<i64>()
+            .ok()
+            .filter(|at| (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(at)),
+        _ => None,
+    };
+    match (member("effective_at"), member("expires_at")) {
+        (Some(effective), Some(Value::Null)) => time(effective).is_some(),
+        (Some(effective), Some(expires)) => {
+            matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `value` is an object of `shape` whose `tenant_id` is `tenant`'s
+/// ([`tenant_of`]); checked borrowed, nothing copied.
+fn is_of(value: &Value, shape: &[(&str, Kind)], tenant: Option<&PathValue>) -> bool {
+    matches!(value, Value::Object(members) if fits(members, shape, &[(TENANT_ID, &tenant_of(tenant))]))
 }
 
 /// The page named `name` of `body`, its elements objects of `shape` whose
-/// `tenant_id` is `tenant`.
+/// members named in `pinned` have their values there.
 fn page(
     body: &[u8],
     name: &'static str,
     shape: &[(&str, Kind)],
-    tenant: &Value,
+    pinned: &[(&str, &Value)],
 ) -> Result<Page, RemoteError> {
     let Some(Value::Object(members)) = parse(body) else {
         return Err(SHAPE);
@@ -298,7 +460,7 @@ fn page(
     };
     let objects = elements
         .into_iter()
-        .map(|element| checked(element, shape, tenant).ok_or(SHAPE))
+        .map(|element| checked(element, shape, pinned).ok_or(SHAPE))
         .collect::<Result<_, _>>()?;
     Ok(Page {
         name,
@@ -308,25 +470,29 @@ fn page(
 }
 
 /// `value` as an object of exactly the members of `shape`, in its order,
-/// each of its kind, and its `tenant_id` `tenant`.
-fn checked(value: Value, shape: &[(&str, Kind)], tenant: &Value) -> Option<Object> {
+/// each of its kind, and each member named in `pinned` of its value there
+/// (its `tenant_id`, a keyset version's `keyset_id`).
+fn checked(value: Value, shape: &[(&str, Kind)], pinned: &[(&str, &Value)]) -> Option<Object> {
     let Value::Object(members) = value else {
         return None;
     };
-    fits(&members, shape, tenant).then_some(Object(members))
+    fits(&members, shape, pinned).then_some(Object(members))
 }
 
 /// Whether `members` are exactly those of `shape`, in its order, each of
-/// its kind, with a `tenant_id` of `tenant`; borrowed, nothing copied.
-fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], tenant: &Value) -> bool {
+/// its kind, each member named in `pinned` of its value there; borrowed,
+/// nothing copied.
+fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &Value)]) -> bool {
     members.len() == shape.len()
         && members
             .iter()
             .zip(shape)
             .all(|((name, value), (expected, kind))| name == expected && is(value, *kind))
-        && members
-            .iter()
-            .any(|(name, value)| name == "tenant_id" && value == tenant)
+        && pinned.iter().all(|(pin, expected)| {
+            members
+                .iter()
+                .any(|(name, value)| name == pin && value == *expected)
+        })
 }
 
 /// Whether `value` is of `kind`.
@@ -342,9 +508,12 @@ fn is(value: &Value, kind: Kind) -> bool {
             Value::Null,
         )
         | (Kind::BoolOrNull, Value::Bool(_))
-        | (Kind::ObjectOrNull, Value::Object(_)) => true,
+        | (Kind::ObjectOrNull | Kind::Object, Value::Object(_)) => true,
         (Kind::OneOf(set), Value::String(text)) => set.contains(&text.as_str()),
         (Kind::Integer | Kind::IntegerOrNull, Value::Number(text)) => is_integer(text),
+        (Kind::Positive, Value::Number(text)) => {
+            is_integer(text) && !text.starts_with('-') && text != "0"
+        }
         (Kind::Texts | Kind::TextsOrNull, Value::Array(elements)) => elements
             .iter()
             .all(|element| matches!(element, Value::String(_))),

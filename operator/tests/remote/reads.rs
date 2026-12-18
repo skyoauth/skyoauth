@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use skyoauth_operator::remote::{
     Body, Endpoint, InstanceId, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed, Object,
-    PathValue, ReadFailure, RemoteError, Request, ServerName, Step, Value, read_route,
+    Page, PathValue, ReadFailure, RemoteError, Request, ServerName, Step, Value, read_route,
 };
 
 use super::exchange::{
@@ -154,6 +154,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
         (
             Request::trust_source(&tenant, &id("src_1")),
             "/admin/v1/tenants/ten_a/trust-sources/src_1",
+        ),
+        (
+            Request::keyset_versions_list(&tenant, &id("kset_1"), None),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions",
+        ),
+        (
+            Request::keyset_versions_list(&tenant, &id("kset_1"), Some(&id("kver_9"))),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions?after=kver_9",
+        ),
+        (
+            Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1",
         ),
     ];
     for (request, target) in &cases {
@@ -288,6 +300,8 @@ fn a_body_over_its_cap_is_refused() {
         Request::trust_sources_list(&tenant, None),
         Request::operation(None, &id("op_1")),
         Request::trust_source(&tenant, &id("src_1")),
+        Request::keyset_versions_list(&tenant, &id("kset_1"), None),
+        Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
     ] {
         let at_cap = read(
             &request,
@@ -461,5 +475,45 @@ fn the_services_own_bodies_are_read() {
             ("n".to_owned(), Value::Array(vec![Value::Bool(true)])),
             ("ratio".to_owned(), Value::Number("1.5".to_owned())),
         ])
+    );
+
+    // The keyset versions, each read as a get's object and as a page's
+    // element (members in the service's order, byte for byte).
+    let keyset = id("tks_1");
+    let expiring = shared_body("keyset_version");
+    let version =
+        Object::keyset_version(expiring.as_bytes(), &tenant, &keyset, &id("tkv_1")).unwrap();
+    assert_eq!(version.members().len(), 9);
+    assert_eq!(
+        *member(&version, "expires_at"),
+        Value::Number("1798761600123456".to_owned())
+    );
+    assert_eq!(
+        *member(&version, "provenance"),
+        Value::Object(vec![
+            ("by".to_owned(), text("operator \u{e9}")),
+            (
+                "n".to_owned(),
+                Value::Array(vec![
+                    Value::Number("1.5".to_owned()),
+                    Value::Null,
+                    Value::Object(Vec::new()),
+                ])
+            ),
+        ])
+    );
+    let open = shared_body("keyset_version_open");
+    let version = Object::keyset_version(open.as_bytes(), &tenant, &keyset, &id("tkv_2")).unwrap();
+    assert_eq!(*member(&version, "expires_at"), Value::Null);
+    assert_eq!(
+        *member(&version, "effective_at"),
+        Value::Number("-5".to_owned())
+    );
+    let page = format!(r#"{{"versions":[{expiring},{open}],"next":"tkv_2"}}"#);
+    let listed = Page::keyset_versions(page.as_bytes(), &tenant, &keyset, None).unwrap();
+    assert_eq!(listed.objects().len(), 2);
+    assert!(Page::keyset_versions(page.as_bytes(), &tenant, &keyset, Some(&id("tkv_1"))).is_err());
+    assert!(
+        Object::keyset_version(expiring.as_bytes(), &tenant, &id("tks_2"), &id("tkv_1")).is_err()
     );
 }

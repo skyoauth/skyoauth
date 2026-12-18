@@ -646,10 +646,14 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Four remote reads (Unix only), `remote operations list` and `get` and
-`remote trust-sources list` and `get`, make the same connection and
+5. Six remote reads (Unix only), `remote operations list` and `get`,
+`remote trust-sources list` and `get` and `remote keyset-versions list`
+and `get`, make the same connection and
 instance check, then send their one `GET` on it: the instance's
-operations, or a tenant's with `--tenant`, and a tenant's trust sources.
+operations, or a tenant's with `--tenant`, a tenant's trust sources, and
+the versions of a tenant's keyset (`--tenant` and `--keyset`; each
+version's fingerprint, window, status, provenance and revision, never its
+keys).
 A list prints one page and its `next`, the `--after` of the following
 page (`null` after the last); each response must be exactly its route's
 shape, at most 1 MiB. Their exit codes are those of `remote status`.

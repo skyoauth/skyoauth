@@ -35,8 +35,8 @@ use std::{
 };
 
 use skyoauth_operator::remote::{
-    Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, Mismatch, NotSent, Object,
-    PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
+    Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, KEYSET_VERSION_KINDS, Mismatch,
+    NotSent, Object, PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
     TRUST_SOURCE_KINDS, Value, Waits, decide, recomputed_digest,
 };
 
@@ -97,6 +97,15 @@ fn tenant_approve() -> Decision {
             expected_revision: ExpectedRevision::parse("7").unwrap(),
         },
     }
+}
+
+/// The trust source the tenant operation's approve leaves: the service's
+/// own body, at the revision the update leaves from the operation's
+/// `expected_revision` 7.
+fn updated_source() -> String {
+    let source = shared_body("trust_source");
+    assert!(source.ends_with(r#","revision":4}"#));
+    source.replace(r#","revision":4}"#, r#","revision":8}"#)
 }
 
 /// An approve's answer of `operation` with `object`.
@@ -277,7 +286,7 @@ fn each_decision_is_reviewed_then_sent_on_a_second_connection() {
     let identity_path = "/admin/v1/instance-identity";
     let policy_applied = applied("op_instance_1", r#"{"a":1}"#);
     // A `trust_source_update`'s approve answers the trust source.
-    let source_applied = applied("op_tenant_1", &shared_body("trust_source"));
+    let source_applied = applied("op_tenant_1", &updated_source());
     let cases = [
         (
             good_approve(),
@@ -556,13 +565,51 @@ fn unchanged(error: &RemoteError) {
     assert!(!error.is_refusal() && !error.is_unknown(), "{error:?}");
 }
 
+// Mutants: the keyset version's members read in another order than the
+// service writes them; an enable's answer taken at another revision than
+// one past the expected one, or disabled; a create's at another revision
+// than 1.
+#[test]
+fn an_approves_keyset_version_is_the_services_own() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, enable] = KEYSET_VERSION_KINDS;
+    // The shared versions: enabled at 2 (an enable approved at expected
+    // revision 1), and disabled at 1 (a create's new row).
+    let expiring = shared_body("keyset_version");
+    let open = shared_body("keyset_version_open");
+    let approve_at = |revision: &str| Decision {
+        tenant: Some(value("ten_a")),
+        operation: value("op_tenant_1"),
+        kind: DecisionKind::Approve {
+            request_digest: RequestDigest::parse("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54")
+                .unwrap(),
+            expected_revision: ExpectedRevision::parse(revision).unwrap(),
+        },
+    };
+    let check = |revision: &str, kind: &str, object: &str| {
+        approve_at(revision)
+            .answer(kind, 200, applied("op_tenant_1", object).as_bytes())
+            .map(|_| ())
+    };
+    assert_eq!(check("1", enable, &expiring), Ok(()));
+    assert_eq!(check("2", enable, &expiring), shape);
+    assert_eq!(check("0", enable, &open), shape);
+    assert_eq!(check("0", create, &open), Ok(()));
+    assert_eq!(check("0", create, &expiring), shape);
+    // Another tenant's.
+    assert_eq!(
+        check("0", create, &open.replace("\"ten_a\"", "\"ten_b\"")),
+        shape
+    );
+}
+
 // Mutants: the operation's kind not carried into the answer's check (the
 // direct write's object of a trust source kind taken as any object); an
 // approve's answer of another shape taken.
 #[test]
 fn an_approves_answer_is_checked_by_the_operations_kind() {
     let shape = RemoteError::WriteFailed(ReadFailure::Shape);
-    let source = shared_body("trust_source");
+    let source = updated_source();
     // The cases follow the code's list of the kinds with a read: the
     // tenant operation's kind is one, the instance operation's is not.
     let of_kinds = |operation: String| {
@@ -605,6 +652,14 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             tenant_operation(),
             applied("op_tenant_1", &source),
             Ok(()),
+        ),
+        // The service's body as it is, at revision 4: not what an update
+        // at 7 leaves.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &shared_body("trust_source")),
+            Err(shape),
         ),
     ] {
         let decided = decide_on(&decision, &operation, vec![response("200 OK", &answer)]);

@@ -23,7 +23,8 @@
 //! `--verbose`, each given at most once. Every remote command requires
 //! `--instance-id`; there is no default endpoint. The remote reads
 //! (`remote operations list` and `get`, `remote trust-sources list` and
-//! `get`) take CONN and their IDs (`--tenant`, `--operation`, `--source`,
+//! `get`, `remote keyset-versions list` and `get`) take CONN and their IDs
+//! (`--tenant`, `--operation`, `--source`, `--keyset`, `--version`,
 //! `--after`), each a path value (`PathValue`), refused here when it is
 //! not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
@@ -101,6 +102,10 @@ Usage:
       [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator remote trust-sources disable CONN --tenant ID
       --source ID --expected-revision N                            (Unix only)
+  skyoauth-operator remote keyset-versions list CONN --tenant ID
+      --keyset ID [--after ID]                                     (Unix only)
+  skyoauth-operator remote keyset-versions get CONN --tenant ID
+      --keyset ID --version ID                                     (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -267,26 +272,35 @@ printed), and 6 for every other failure, before or after the read was sent
 response that is malformed or outside the catalogue):
 nothing was changed. It never exits 5.
 
-remote operations list and get and remote trust-sources list and get are
+remote operations list and get, remote trust-sources list and get and
+remote keyset-versions list and get are
 reads of the admin API: each makes one connection as remote status does,
 reads and compares the instance identity on it, then sends its one GET on
 the same connection, after the identity's response. remote operations
 reads the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
-required. --tenant, --operation, --source and --after are IDs: 1 to 128
+required; remote keyset-versions reads the versions of a tenant's keyset
+(--tenant and --keyset required), each version's fingerprint, window,
+status, provenance and revision, never its keys. --tenant, --operation,
+--source, --keyset, --version and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
-its own: operations: N (or sources: N), the page's length, then each
-element's members as operations[I].NAME: (sources[I].NAME:), then next:,
+its own: operations: N (sources: N, versions: N), the page's length, then
+each element's members as operations[I].NAME: (sources[I].NAME:,
+versions[I].NAME:), then next:,
 the ID to give as --after for the next page, or null after the last page
-(continue only while next is non-null: a short or empty page may carry
-either). A get prints the object asked
+(continue only while next is non-null: a short page may carry either, and
+an empty page of operations or sources too; an empty page of versions
+carries null). A get prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
 --json one JSON object, the response's members and \"result\":\"ok\", every
 character but printable ASCII escaped. The response must be exactly its
-route's shape, at most 1 MiB, its next null or such an ID, and a get's
-object the one asked for.
+route's shape, at most 1 MiB, its next null or such an ID (a versions
+page's: its last version's, its versions' IDs strictly increasing and each
+above --after, so that paging advances), and a get's object the one asked
+for, of the --tenant (and the --keyset); a version's expires_at, when set,
+after its effective_at, both in the service's range of times.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -309,7 +323,11 @@ any other failure: exit 6, the decision not sent), then sends the
 decision, its last request (Connection: close): approve sends the digest
 and the expected revision, cancel and reject an empty JSON object. The
 answer must be the route's exact 200 (an approve's object, for a trust
-source operation, a trust source of the tenant), printed as a read's, then
+source operation, a trust source of the tenant, for a keyset version
+create or enable, a keyset version of the tenant; a create's at revision
+1 from --expected-revision 0, an update's or an enable's at one past
+--expected-revision from 1, an enable's enabled; else exit 5),
+printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
 1000000000, and the time left must cover --idle-wait just before the
@@ -351,10 +369,18 @@ repeat it with --acknowledge-widening; stale_revision: read the source
 again; conflict: find the source by its name), or auth_unavailable
 answered with Retry-After: 1 (nothing was applied). Exit 6: the write was
 not sent. Exit 5: the write was sent and its outcome is unknown: reconcile
-as the message says before running the command again: wait until the
-request has settled; with --acknowledge-widening, list the tenant's open
-operations (an equivalent pending one may be an earlier command's: check
-its actor_id and expires_at); then read or find the source.
+as the message says before running the command again. A create without
+--acknowledge-widening created nothing (the service refuses it before
+writing). Otherwise wait until the
+request has settled (a minimum, not proof: repeat the reads before writing
+again); with --acknowledge-widening, list the tenant's open operations
+with --json (an
+equivalent pending one may be an earlier command's: check its actor_id and
+expires_at; decode its plan and the plan's proof_bounds, then compare the
+body's members as JSON values; the text output's escapes are not JSON);
+then read or find the source (a create also by its values: it may have
+been given another name; as neither search is conclusive, a create is run
+again only with independent confirmation outside this command).
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -631,6 +657,20 @@ pub enum Read {
         tenant: PathValue,
         source: PathValue,
     },
+    /// `remote keyset-versions list`: the versions of `--keyset` of
+    /// `--tenant`, the page after `--after`.
+    KeysetVersions {
+        tenant: PathValue,
+        keyset: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote keyset-versions get`: `--version` of `--keyset` of
+    /// `--tenant`.
+    KeysetVersion {
+        tenant: PathValue,
+        keyset: PathValue,
+        version: PathValue,
+    },
 }
 
 impl Read {
@@ -642,6 +682,8 @@ impl Read {
             Self::Operation { .. } => "remote operations get",
             Self::TrustSources { .. } => "remote trust-sources list",
             Self::TrustSource { .. } => "remote trust-sources get",
+            Self::KeysetVersions { .. } => "remote keyset-versions list",
+            Self::KeysetVersion { .. } => "remote keyset-versions get",
         }
     }
 }
@@ -763,6 +805,7 @@ const REMOTE: &str = "remote";
 const REMOTE_STATUS: &str = "remote status";
 const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
+const KEYSET_VERSIONS: &str = "keyset-versions";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -801,6 +844,8 @@ const TENANT: &str = "--tenant";
 const AFTER: &str = "--after";
 const OPERATION: &str = "--operation";
 const SOURCE: &str = "--source";
+const KEYSET: &str = "--keyset";
+const VERSION: &str = "--version";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
@@ -1091,11 +1136,13 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         }
         Some(OPERATIONS) => remote_read(OPERATIONS, flags),
         Some(TRUST_SOURCES) => remote_read(TRUST_SOURCES, flags),
+        Some(KEYSET_VERSIONS) => remote_read(KEYSET_VERSIONS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
 
-/// A remote read of `family` (`operations` or `trust-sources`), from the
+/// A remote read of `family` (`operations`, `trust-sources` or
+/// `keyset-versions`), from the
 /// arguments after the family: its command, `list` or `get` (where the
 /// help may also be asked for), then its flags, the connection flags first
 /// and the IDs after them, each a path value. Nothing here reads a file.
@@ -1118,18 +1165,21 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (TRUST_SOURCES, Some(write @ (CREATE | UPDATE | DISABLE))) = (family, command.to_str()) {
         return remote_source_write(write, flags);
     }
-    let (name, ids): (&str, [&'static str; 2]) = match (family, command.to_str()) {
-        (OPERATIONS, Some(LIST)) => ("remote operations list", [TENANT, AFTER]),
-        (OPERATIONS, Some(GET)) => ("remote operations get", [TENANT, OPERATION]),
-        (TRUST_SOURCES, Some(LIST)) => ("remote trust-sources list", [TENANT, AFTER]),
-        (TRUST_SOURCES, Some(GET)) => ("remote trust-sources get", [TENANT, SOURCE]),
+    let verb = command.to_str();
+    let (name, ids): (&str, &[&'static str]) = match (family, verb) {
+        (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
+        (OPERATIONS, Some(GET)) => ("remote operations get", &[TENANT, OPERATION]),
+        (TRUST_SOURCES, Some(LIST)) => ("remote trust-sources list", &[TENANT, AFTER]),
+        (TRUST_SOURCES, Some(GET)) => ("remote trust-sources get", &[TENANT, SOURCE]),
+        (KEYSET_VERSIONS, Some(LIST)) => ("remote keyset-versions list", &[TENANT, KEYSET, AFTER]),
+        (KEYSET_VERSIONS, Some(GET)) => ("remote keyset-versions get", &[TENANT, KEYSET, VERSION]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
             )));
         }
     };
-    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(&ids).copied().collect();
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -1141,22 +1191,34 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         return Ok(Command::Help);
     };
     let conn = given.conn(READ_IDLE_WAIT, MIN_READ_WAIT)?;
-    let read = match (family, ids[1]) {
-        (OPERATIONS, AFTER) => Read::Operations {
+    // On the command as given (matched above to a list or a get of the
+    // family), never on the flags or their order.
+    let read = match (family, verb == Some(LIST)) {
+        (OPERATIONS, true) => Read::Operations {
             tenant: given.path_value(TENANT)?,
             after: given.path_value(AFTER)?,
         },
-        (OPERATIONS, _) => Read::Operation {
+        (OPERATIONS, false) => Read::Operation {
             tenant: given.path_value(TENANT)?,
             operation: given.required_path_value(OPERATION)?,
         },
-        (_, AFTER) => Read::TrustSources {
+        (TRUST_SOURCES, true) => Read::TrustSources {
             tenant: given.required_path_value(TENANT)?,
             after: given.path_value(AFTER)?,
         },
-        _ => Read::TrustSource {
+        (TRUST_SOURCES, false) => Read::TrustSource {
             tenant: given.required_path_value(TENANT)?,
             source: given.required_path_value(SOURCE)?,
+        },
+        (_, true) => Read::KeysetVersions {
+            tenant: given.required_path_value(TENANT)?,
+            keyset: given.required_path_value(KEYSET)?,
+            after: given.path_value(AFTER)?,
+        },
+        (_, false) => Read::KeysetVersion {
+            tenant: given.required_path_value(TENANT)?,
+            keyset: given.required_path_value(KEYSET)?,
+            version: given.required_path_value(VERSION)?,
         },
     };
     Ok(Command::RemoteRead(RemoteRead { conn, read }))

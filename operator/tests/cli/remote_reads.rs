@@ -1,6 +1,7 @@
 //! The remote reads (docs/proposals/operator-cli-remote.md, S9b PR 1a:
 //! `remote operations list` and `get`, `remote trust-sources list` and
-//! `get`), run as a process.
+//! `get`; S9b PR 2a: `remote keyset-versions list` and `get`), run as a
+//! process. A versions page's `next` must be its last version's ID.
 //!
 //! Portable: their usage errors (exit 2, before any file is read: the
 //! files named do not exist, and a read would be exit 3), the IDs checked
@@ -28,8 +29,8 @@ use super::{
 /// A file that does not exist: a usage error comes before it is read.
 const NONE: &str = "no-such-file";
 
-/// The four reads, each with the IDs that make it parse.
-const READS: [(&str, &str, &[&str]); 4] = [
+/// The six reads, each with the IDs that make it parse.
+const READS: [(&str, &str, &[&str]); 6] = [
     ("operations", "list", &[]),
     ("operations", "get", &["--operation", "op_1"]),
     ("trust-sources", "list", &["--tenant", "ten_a"]),
@@ -37,6 +38,23 @@ const READS: [(&str, &str, &[&str]); 4] = [
         "trust-sources",
         "get",
         &["--tenant", "ten_a", "--source", "src_1"],
+    ),
+    (
+        "keyset-versions",
+        "list",
+        &["--tenant", "ten_a", "--keyset", "kset_1"],
+    ),
+    (
+        "keyset-versions",
+        "get",
+        &[
+            "--tenant",
+            "ten_a",
+            "--keyset",
+            "kset_1",
+            "--version",
+            "kver_1",
+        ],
     ),
 ];
 
@@ -160,6 +178,11 @@ fn a_read_takes_its_own_flags_each_once() {
         ("trust-sources", "list", "--tenant"),
         ("trust-sources", "get", "--tenant"),
         ("trust-sources", "get", "--source"),
+        ("keyset-versions", "list", "--tenant"),
+        ("keyset-versions", "list", "--keyset"),
+        ("keyset-versions", "get", "--tenant"),
+        ("keyset-versions", "get", "--keyset"),
+        ("keyset-versions", "get", "--version"),
     ] {
         let ids = READS
             .iter()
@@ -183,8 +206,10 @@ fn a_read_takes_its_own_flags_each_once() {
         let others: &[&str] = match (family, command) {
             ("operations", "list") => &["--operation", "--source", "--limit"],
             ("operations", "get") => &["--after", "--source", "--limit"],
-            ("trust-sources", "list") => &["--operation", "--source", "--limit"],
-            _ => &["--after", "--operation", "--limit"],
+            ("trust-sources", "list") => &["--operation", "--source", "--keyset", "--limit"],
+            ("trust-sources", "get") => &["--after", "--operation", "--version", "--limit"],
+            ("keyset-versions", "list") => &["--operation", "--source", "--version", "--limit"],
+            _ => &["--after", "--source", "--operation", "--limit"],
         };
         for other in others {
             let mut arguments = unread(family, command, ids);
@@ -197,7 +222,7 @@ fn a_read_takes_its_own_flags_each_once() {
         }
         let mut arguments = unread(family, command, ids);
         arguments.extend(["--tenant", "ten_a", "--tenant", "ten_a"].map(OsString::from));
-        let twice = if family == "trust-sources" {
+        let twice = if family != "operations" {
             arguments.drain(arguments.len() - 2..);
             arguments.extend(["--tenant", "ten_a"].map(OsString::from));
             arguments
@@ -237,6 +262,13 @@ fn a_family_takes_list_or_get_and_the_help() {
         "skyoauth-operator remote operations get CONN [--tenant ID]\n      --operation ID",
         "skyoauth-operator remote trust-sources list CONN --tenant ID\n      [--after ID]",
         "skyoauth-operator remote trust-sources get CONN --tenant ID\n      --source ID",
+        "skyoauth-operator remote keyset-versions list CONN --tenant ID\n      --keyset ID \
+         [--after ID]",
+        "skyoauth-operator remote keyset-versions get CONN --tenant ID\n      --keyset ID \
+         --version ID",
+        "remote keyset-versions reads the versions of a tenant's keyset\n(--tenant and \
+         --keyset required)",
+        "never its keys",
         "A list prints one page and sends no limit",
         "1 to 128\nbytes of 0-9, a-z, _ and -",
     ] {
@@ -248,10 +280,27 @@ fn a_family_takes_list_or_get_and_the_help() {
         vec!["remote", "operations", "help"],
         vec!["remote", "operations", "list", "--help"],
         vec!["remote", "trust-sources", "get", "--tenant", "ten_a", "-h"],
+        vec!["remote", "keyset-versions", "--help"],
+        vec![
+            "remote",
+            "keyset-versions",
+            "list",
+            "--tenant",
+            "ten_a",
+            "-h",
+        ],
     ] {
         assert_eq!(remote(&arguments, &[]), help, "{arguments:?}");
     }
-    for family in ["operations", "trust-sources"] {
+    // The keyset versions are read only: no write is a command yet.
+    for write in ["create", "update", "enable", "disable", "approve"] {
+        assert_eq!(
+            remote(&["remote", "keyset-versions", write], &[]),
+            usage("unknown remote keyset-versions command (argument 3)"),
+            "{write}"
+        );
+    }
+    for family in ["operations", "trust-sources", "keyset-versions"] {
         for (arguments, message) in [
             (
                 vec!["remote", family],
@@ -278,10 +327,13 @@ fn a_family_takes_list_or_get_and_the_help() {
             assert_eq!(remote(&arguments, &[]), usage(&message), "{arguments:?}");
         }
     }
-    assert_eq!(
-        remote(&["remote", "operation", "list"], &[]),
-        usage("unknown remote command (argument 2)")
-    );
+    for family in ["operation", "keyset-version", "keysets", "versions"] {
+        assert_eq!(
+            remote(&["remote", family, "list"], &[]),
+            usage("unknown remote command (argument 2)"),
+            "{family}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -635,6 +687,43 @@ mod unix {
         }
     }
 
+    // Why a reconcile matches a plan from the `--json` output: the text
+    // output's escape of a character outside printable ASCII (`\u{fc}`) is
+    // not JSON, so only `--json`'s `plan` decodes.
+    // Mutant: the text output's strings escaped as JSON, or `--json`'s not.
+    #[test]
+    fn only_the_json_output_of_a_plan_decodes() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let object = operation("op_1", "null").replacen(
+            r#""plan":"{\"a\":1}""#,
+            "\"plan\":\"{\\\"name\\\":\\\"z\u{fc}rich\\\"}\"",
+            1,
+        );
+        assert!(object.contains('\u{fc}'), "{object}");
+        let plan_of = |more: &[&str]| {
+            let (run, _, _) = ask(
+                &files,
+                serve(response("200 OK", &object)),
+                "operations",
+                "get",
+                &[&["--operation", "op_1"], more].concat(),
+            );
+            assert_eq!(run.code, 0, "{run:?}");
+            run.stdout
+        };
+        let text = plan_of(&[]);
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("plan: "))
+            .unwrap();
+        assert_eq!(line, r#""{\"name\":\"z\u{fc}rich\"}""#);
+        assert!(serde_json::from_str::<Value>(line).is_err(), "{line}");
+        let json: Value = serde_json::from_str(plan_of(&["--json"]).trim_end()).unwrap();
+        let plan: Value = serde_json::from_str(json["plan"].as_str().unwrap()).unwrap();
+        assert_eq!(plan["name"], "z\u{fc}rich");
+    }
+
     // Mutants: `next` printed in a form `--after` does not take back (its
     // quotes kept, escaped); a value with one leading `-` refused by the
     // command line or by the page check.
@@ -915,5 +1004,444 @@ mod unix {
             )
         );
         assert_eq!(seen.requests.len(), 1);
+    }
+
+    /// A version's fingerprint, base64url of a SHA-256 (43 characters).
+    const FINGERPRINT: &str = "KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI";
+
+    /// A version's provenance: an object of any members, an accented
+    /// letter in its own UTF-8 as the service writes it.
+    const PROVENANCE: &str = "{\"by\":\"ci\",\"n\":[1.5,null,{}],\"s\":\"\u{e9}\"}";
+
+    /// `body` with `--json`'s `"result":"ok"`, its accented letters escaped.
+    fn json_ok(body: &str) -> Run {
+        let escaped = body[..body.len() - 1].replace('\u{e9}', "\\u00e9");
+        ok(format!("{escaped},\"result\":\"ok\"}}\n"))
+    }
+
+    /// A keyset version of `ten_a`'s `kset_1`, as the service writes it,
+    /// its `expires_at` as given (JSON).
+    fn version(id: &str, expires_at: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","tenant_id":"ten_a","keyset_id":"kset_1","fingerprint":"{FINGERPRINT}","effective_at":1767225600000000,"expires_at":{expires_at},"status":"enabled","provenance":{PROVENANCE},"revision":2}}"#
+        )
+    }
+
+    /// The version's text lines, each after `prefix`.
+    fn version_text(prefix: &str, id: &str, expires_at: &str) -> String {
+        [
+            format!("id: \"{id}\""),
+            "tenant_id: \"ten_a\"".to_owned(),
+            "keyset_id: \"kset_1\"".to_owned(),
+            format!("fingerprint: \"{FINGERPRINT}\""),
+            "effective_at: 1767225600000000".to_owned(),
+            format!("expires_at: {expires_at}"),
+            "status: \"enabled\"".to_owned(),
+            "provenance: {\"by\":\"ci\",\"n\":[1.5,null,{}],\"s\":\"\\u{e9}\"}".to_owned(),
+            "revision: 2".to_owned(),
+        ]
+        .iter()
+        .map(|line| format!("{prefix}{line}\n"))
+        .collect()
+    }
+
+    // Mutants: the keyset's path built wrong (`--keyset` or `--version`
+    // left out, `after` not sent); a version's member printed in another
+    // form; the provenance object split over lines.
+    #[test]
+    fn the_keyset_version_reads_send_their_request_and_print_their_answer() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+
+        let page = format!(
+            r#"{{"versions":[{},{}],"next":"kver_2"}}"#,
+            version("kver_1", "null"),
+            version("kver_2", "1798761600000000")
+        );
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &page)),
+            "keyset-versions",
+            "list",
+            &["--tenant", "ten_a", "--keyset", "kset_1"],
+        );
+        assert_eq!(
+            run,
+            ok(format!(
+                "versions: 2\n{}{}next: \"kver_2\"\nresult: ok\n",
+                version_text("versions[0].", "kver_1", "null"),
+                version_text("versions[1].", "kver_2", "1798761600000000")
+            ))
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/tenants/ten_a/keysets/kset_1/versions")
+        );
+        assert!(!seen.requests.concat().windows(5).any(|w| w == b"limit"));
+
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &page)),
+            "keyset-versions",
+            "list",
+            &[
+                "--tenant", "ten_a", "--keyset", "kset_1", "--after", "kver_0", "--json",
+            ],
+        );
+        assert_eq!(run, json_ok(&page));
+        let (elements, next) = listed(&run, "versions", 2);
+        assert_eq!(elements[1]["expires_at"], 1_798_761_600_000_000_i64);
+        assert_eq!(elements[0]["provenance"]["s"], "\u{e9}");
+        assert_eq!(next, "kver_2");
+        assert_eq!(
+            seen.requests[1],
+            request(
+                &host,
+                "/admin/v1/tenants/ten_a/keysets/kset_1/versions?after=kver_0"
+            )
+        );
+
+        // The last page, empty or not.
+        for page in [
+            r#"{"versions":[],"next":null}"#.to_owned(),
+            format!(
+                r#"{{"versions":[{}],"next":null}}"#,
+                version("kver_3", "null")
+            ),
+        ] {
+            let (run, _, _) = ask(
+                &files,
+                serve(response("200 OK", &page)),
+                "keyset-versions",
+                "list",
+                &["--tenant", "ten_a", "--keyset", "kset_1", "--json"],
+            );
+            assert_eq!(run, json_ok(&page), "{page}");
+        }
+
+        let object = version("kver_1", "null");
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &object)),
+            "keyset-versions",
+            "get",
+            &[
+                "--tenant",
+                "ten_a",
+                "--keyset",
+                "kset_1",
+                "--version",
+                "kver_1",
+            ],
+        );
+        assert_eq!(
+            run,
+            ok(format!(
+                "{}result: ok\n",
+                version_text("", "kver_1", "null")
+            ))
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(
+                &host,
+                "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1"
+            )
+        );
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &object)),
+            "keyset-versions",
+            "get",
+            &[
+                "--tenant",
+                "ten_a",
+                "--keyset",
+                "kset_1",
+                "--version",
+                "kver_1",
+                "--json",
+            ],
+        );
+        assert_eq!(run, json_ok(&object));
+        assert!(run.stdout.contains(r#""s":"\u00e9"}"#), "{run:?}");
+    }
+
+    // Mutants: a member's check dropped or loosened (the count, the order,
+    // a type, the status's closed set, the revision from 1, the provenance
+    // an object, `expires_at` an integer or null); an element of another
+    // keyset or tenant taken; `next` taken when it is not the page's last
+    // version; a get's ID, keyset or tenant not compared; a shape failure
+    // mapped to exit 1, or a catalogue error to 6.
+    #[test]
+    fn every_failure_of_a_keyset_version_read_has_its_exit() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let shape = "the request was sent, but its response is not of the route's shape";
+        let good = version("kver_1", "null");
+        let swap = |from: &str, to: &str| {
+            assert!(good.contains(from), "{from}");
+            good.replacen(from, to, 1)
+        };
+        let page =
+            |objects: &str, next: &str| format!(r#"{{"versions":[{objects}],"next":{next}}}"#);
+        let mut bodies = vec![
+            swap(r#","revision":2}"#, r#","revision":2,"x":1}"#),
+            swap(r#","revision":2}"#, "}"),
+            swap(r#""revision":2"#, r#""revision":0"#),
+            swap(r#""revision":2"#, r#""revision":-1"#),
+            swap(r#""revision":2"#, r#""revision":"2""#),
+            swap(r#""status":"enabled""#, r#""status":"pending""#),
+            swap(r#""status":"enabled""#, r#""status":null"#),
+            swap(PROVENANCE, "null"),
+            swap(PROVENANCE, "[]"),
+            swap(PROVENANCE, r#""{}""#),
+            swap(r#""expires_at":null"#, r#""expires_at":"1""#),
+            swap(r#""expires_at":null"#, r#""expires_at":1.5"#),
+            swap(
+                r#""effective_at":1767225600000000"#,
+                r#""effective_at":null"#,
+            ),
+            swap(&format!(r#""{FINGERPRINT}""#), "null"),
+            swap(r#""keyset_id":"kset_1""#, r#""keyset_id":"kset_2""#),
+            swap(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            swap(r#""tenant_id":"ten_a""#, r#""tenant_id":null"#),
+            // Two members out of order.
+            swap(
+                r#""effective_at":1767225600000000,"expires_at":null"#,
+                r#""expires_at":null,"effective_at":1767225600000000"#,
+            ),
+        ]
+        .into_iter()
+        .map(|element| page(&element, "null"))
+        .collect::<Vec<_>>();
+        bodies.extend([
+            // `next` must be the page's last version's ID.
+            page(&good, r#""kver_2""#),
+            page(
+                &format!("{good},{}", version("kver_2", "null")),
+                r#""kver_1""#,
+            ),
+            r#"{"versions":[],"next":"kver_1"}"#.to_owned(),
+            page(&good, r#""--x""#),
+            format!(r#"{{"versions":[{good}],"next":null,"limit":100}}"#),
+            format!(r#"{{"sources":[{good}],"next":null}}"#),
+            "[]".to_owned(),
+        ]);
+        for body in &bodies {
+            let (run, _, _) = ask(
+                &files,
+                serve(response("200 OK", body)),
+                "keyset-versions",
+                "list",
+                &["--tenant", "ten_a", "--keyset", "kset_1"],
+            );
+            assert_eq!(
+                run,
+                unchanged("remote keyset-versions list", shape),
+                "{body}"
+            );
+        }
+        // The page's own last ID is taken.
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &page(&good, r#""kver_1""#))),
+            "keyset-versions",
+            "list",
+            &["--tenant", "ten_a", "--keyset", "kset_1"],
+        );
+        assert_eq!(run.code, 0, "{run:?}");
+
+        for (more, body) in [
+            (["ten_a", "kset_1", "kver_2"], good.clone()),
+            (["ten_a", "kset_2", "kver_1"], good.clone()),
+            (["ten_b", "kset_1", "kver_1"], good.clone()),
+            (
+                ["ten_a", "kset_1", "kver_1"],
+                swap(r#""revision":2"#, r#""revision":0"#),
+            ),
+            (["ten_a", "kset_1", "kver_1"], page(&good, "null")),
+        ] {
+            let (run, _, _) = ask(
+                &files,
+                serve(response("200 OK", &body)),
+                "keyset-versions",
+                "get",
+                &[
+                    "--tenant",
+                    more[0],
+                    "--keyset",
+                    more[1],
+                    "--version",
+                    more[2],
+                ],
+            );
+            assert_eq!(
+                run,
+                unchanged("remote keyset-versions get", shape),
+                "{more:?} {body}"
+            );
+        }
+
+        let error = response("404 Not Found", "{\"error\":\"not_found\"}");
+        let (run, _, _) = ask(
+            &files,
+            serve(error),
+            "keyset-versions",
+            "get",
+            &[
+                "--tenant",
+                "ten_a",
+                "--keyset",
+                "kset_1",
+                "--version",
+                "kver_1",
+            ],
+        );
+        assert_eq!(
+            run,
+            failed(
+                1,
+                "remote keyset-versions get: refused by the server: not_found"
+            )
+        );
+        let error = response("404 Not Found", "{\"error\":\"not_found\"}");
+        let (run, _, _) = ask(
+            &files,
+            serve(error),
+            "keyset-versions",
+            "list",
+            &["--tenant", "ten_a", "--keyset", "kset_1"],
+        );
+        assert_eq!(
+            run,
+            failed(
+                1,
+                "remote keyset-versions list: refused by the server: not_found"
+            )
+        );
+    }
+
+    // Mutants: `--after` not passed to the page's check; the page's IDs
+    // compared with the cursor by `>=`, or not compared with each other.
+    #[test]
+    fn a_keyset_versions_page_must_advance_past_its_after() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let shape = "the request was sent, but its response is not of the route's shape";
+        let page = |ids: &[&str], next: &str| {
+            let objects: Vec<String> = ids.iter().map(|id| version(id, "null")).collect();
+            format!(r#"{{"versions":[{}],"next":{next}}}"#, objects.join(","))
+        };
+        let list = |body: &str, after: &str| {
+            ask(
+                &files,
+                serve(response("200 OK", body)),
+                "keyset-versions",
+                "list",
+                &[
+                    "--tenant", "ten_a", "--keyset", "kset_1", "--after", after, "--json",
+                ],
+            )
+            .0
+        };
+        // Above the cursor: the page and its `next`, which goes back as
+        // the next `--after`.
+        let first = page(&["kver_2", "kver_3"], r#""kver_3""#);
+        let run = list(&first, "kver_1");
+        assert_eq!(run, json_ok(&first));
+        let (_, next) = listed(&run, "versions", 2);
+        assert_eq!(next, "kver_3");
+        for (body, after) in [
+            // The same page again at its own `next`: paging would not
+            // advance.
+            (first.clone(), "kver_3"),
+            // The first ID the cursor's.
+            (page(&["kver_3", "kver_4"], "null"), "kver_3"),
+            // The IDs not strictly increasing.
+            (page(&["kver_4", "kver_4"], "null"), "kver_3"),
+            (page(&["kver_5", "kver_4"], "null"), "kver_3"),
+        ] {
+            assert_eq!(
+                list(&body, after),
+                unchanged("remote keyset-versions list", shape),
+                "{body} {after}"
+            );
+        }
+        let last = page(&["kver_4", "kver_5"], "null");
+        assert_eq!(list(&last, "kver_3"), json_ok(&last));
+    }
+
+    // Mutant: the read chosen by the flags (the last one given, or their
+    // order) rather than by the command.
+    #[test]
+    fn a_keyset_read_is_its_command_whatever_the_order_of_its_flags() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let orders = |pairs: [[&'static str; 2]; 3]| {
+            let mut all = Vec::new();
+            for first in 0..3 {
+                for second in 0..3 {
+                    if second != first {
+                        let third = 3 - first - second;
+                        all.push(
+                            [pairs[first], pairs[second], pairs[third]]
+                                .concat()
+                                .to_vec(),
+                        );
+                    }
+                }
+            }
+            all
+        };
+        let page = format!(
+            r#"{{"versions":[{}],"next":null}}"#,
+            version("kver_1", "null")
+        );
+        for flags in orders([
+            ["--tenant", "ten_a"],
+            ["--keyset", "kset_1"],
+            ["--after", "kver_0"],
+        ]) {
+            let (run, seen, host) = ask(
+                &files,
+                serve(response("200 OK", &page)),
+                "keyset-versions",
+                "list",
+                &flags,
+            );
+            assert_eq!(run.code, 0, "{flags:?} {run:?}");
+            assert_eq!(
+                seen.requests[1],
+                request(
+                    &host,
+                    "/admin/v1/tenants/ten_a/keysets/kset_1/versions?after=kver_0"
+                ),
+                "{flags:?}"
+            );
+        }
+        let object = version("kver_1", "null");
+        for flags in orders([
+            ["--tenant", "ten_a"],
+            ["--keyset", "kset_1"],
+            ["--version", "kver_1"],
+        ]) {
+            let (run, seen, host) = ask(
+                &files,
+                serve(response("200 OK", &object)),
+                "keyset-versions",
+                "get",
+                &flags,
+            );
+            assert_eq!(run.code, 0, "{flags:?} {run:?}");
+            assert_eq!(
+                seen.requests[1],
+                request(
+                    &host,
+                    "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1"
+                ),
+                "{flags:?}"
+            );
+        }
     }
 }
