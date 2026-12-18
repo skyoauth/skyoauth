@@ -422,14 +422,35 @@ macro_rules! other_name {
 /// Why no search settles a create: one update can change both its name
 /// and its audiences, so an applied create matches neither search, on every
 /// round. What is left is a confirmation the command cannot give (the
-/// client has no read of the history or the audit trail).
+/// client has no read of the history or the audit trail), then
+/// [`unqueued!`]'s.
 macro_rules! unconfirmed {
     () => {
         " Neither search is conclusive: an applied create that a later update changed in both \
-         its name and its audiences matches neither. While the settlement, or a change by \
-         another write, remains uncertain, get independent confirmation outside this command \
-         (from the tenant's other operators and approvers) that no such source was created; run \
-         this command again only if neither search finds one and that is confirmed."
+         its name and its audiences matches neither, so get independent confirmation outside \
+         this command (from the tenant's other operators and approvers) that no such source was \
+         created."
+    };
+}
+
+/// The last words of every acknowledged write's reconcile (a trust source
+/// create or update, a keyset version create or enable; round 5 of the
+/// exit-5 text): its reads cannot rule out a write still in flight. Each
+/// read is its own snapshot and the settle wait is a minimum, so the
+/// operations list and the object read can both precede a delayed
+/// `COMMIT`; a pending proposal is listed only once committed, and until
+/// approved it leaves no trace on the object (`$left`: a pending create
+/// leaves no row, a pending update or enable the revision unchanged).
+macro_rules! unqueued {
+    ($left:literal) => {
+        concat!(
+            " Before running this command again, confirm that the original request has settled \
+             and that it neither applied nor queued the write: these reads can each precede a \
+             delayed commit, and a pending proposal appears in the operations list only after \
+             its commit (",
+            $left,
+            "). If that cannot be established, do not run this command again."
+        )
     };
 }
 
@@ -491,7 +512,8 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
              page. ",
             found!(),
             other_name!(),
-            unconfirmed!()
+            unconfirmed!(),
+            unqueued!("a pending create leaves no source")
         ),
         SourceWriteFlags::Update {
             acknowledge_widening: false,
@@ -514,9 +536,10 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
             matched!("source_id, changed and requester_credential_id"),
             "Then read the source with remote trust-sources get (the same --tenant and \
              --source): its revision still --expected-revision with no equivalent proposal \
-             means the update was not applied and may be run again; past it with the values \
-             sent, it committed: do not run it again; past it with other values, another write \
-             intervened: review before writing."
+             means the update had not applied when read; past it with the values sent, it \
+             committed: do not run it again; past it with other values, another write \
+             intervened: review before writing.",
+            unqueued!("a pending update leaves the revision unchanged")
         ),
         SourceWriteFlags::Disable { .. } => concat!(
             settled!(),
@@ -628,7 +651,7 @@ pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
 /// can share a window, and a create can still commit after the reads (the
 /// settle wait is a minimum): what is left is a confirmation the command
 /// cannot give (the client has no read of the history or the audit
-/// trail).
+/// trail), then [`unqueued!`]'s.
 macro_rules! version_searched {
     () => {
         "find the version in remote keyset-versions list (the same --tenant and --keyset), \
@@ -637,11 +660,9 @@ macro_rules! version_searched {
          status only. Nothing of a version changes after its create but its status, which a \
          later enable or disable changes, so look for this window under either status. Neither \
          search is conclusive: a version of this window may be another write's (two creates \
-         can share a window), and an empty search does not show that no create commits later. \
-         While the settlement, or a change by another write, remains uncertain, get \
-         independent confirmation outside this command (from the tenant's other operators and \
-         approvers) that no such version was created; run this command again only if neither \
-         search finds one and that is confirmed."
+         can share a window), and an empty search does not show that no create commits later, \
+         so get independent confirmation outside this command (from the tenant's other \
+         operators and approvers) that no such version was created."
     };
 }
 
@@ -657,13 +678,22 @@ macro_rules! decoded {
 }
 
 /// What `remote keyset-versions get` settles after an enable's or a
-/// disable's exit 5, `$status` the status written.
+/// disable's exit 5, `$status` the status written; `$still` what the
+/// revision unchanged means (by default, for a write that leaves nothing
+/// pending, that it may be run again).
 macro_rules! version_read {
     ($status:literal) => {
+        version_read!(
+            $status,
+            "means the write was not applied and may be run again"
+        )
+    };
+    ($status:literal, $still:literal) => {
         concat!(
             "read the version with remote keyset-versions get (the same --tenant, --keyset and \
-             --version): its revision still --expected-revision means the write was not \
-             applied and may be run again; past it and ",
+             --version): its revision still --expected-revision ",
+            $still,
+            "; past it and ",
             $status,
             ", the version is ",
             $status,
@@ -706,7 +736,8 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
              plan's, which is the server's projection of it (its keys sorted by kid, each with \
              only its alg, crv, e, n, x, y, kid and kty) (the plan adds version_id, keyset_id, \
              fingerprint, allowed_algorithms and requester_credential_id). Then ",
-            version_searched!()
+            version_searched!(),
+            unqueued!("a pending create leaves no version")
         ),
         KeysetWriteFlags::Enable {
             acknowledge_widening: false,
@@ -726,8 +757,12 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
             equivalent!(),
             decoded!(),
             " and compare its version_id and keyset_id with --version and --keyset (the plan \
-             adds fingerprint and requester_credential_id). Then, with no equivalent proposal, ",
-            version_read!("enabled")
+             adds fingerprint and requester_credential_id). Then ",
+            version_read!(
+                "enabled",
+                "with no equivalent proposal means the enable had not applied when read"
+            ),
+            unqueued!("a pending enable leaves the revision unchanged")
         ),
         KeysetWriteFlags::Disable { .. } => concat!(
             settled!(),

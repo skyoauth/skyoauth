@@ -225,6 +225,32 @@ fn a_write_takes_its_own_flags() {
     }
 }
 
+// Mutants: the update's or the disable's check of a stored revision
+// dropped (`--expected-revision 0` taken, so a run would read the files);
+// the check refusing 1.
+#[test]
+fn an_update_or_a_disable_needs_a_stored_revision() {
+    for command in ["update", "disable"] {
+        let mut flags = flags_of(command);
+        let at = flags.len() - 1;
+        flags[at] = "0";
+        assert_eq!(
+            remote(&unread(command, &flags), &[]),
+            usage(
+                "--expected-revision must be at least 1 for an update, enable or disable: a \
+                 stored object starts at revision 1"
+            ),
+            "{command}"
+        );
+        flags[at] = "1";
+        assert_eq!(
+            remote(&unread(command, &flags), &[]),
+            parsed(command),
+            "{command}"
+        );
+    }
+}
+
 // Mutant: a write's waits of another class than the write class's (51 s at
 // least).
 #[test]
@@ -267,6 +293,12 @@ fn the_help_shows_the_source_writes() {
         "widening_not_acknowledged: review the write, then\nrepeat it with \
          --acknowledge-widening",
         "remote trust source write: applied, or pending and not applied",
+        "--expected-revision is from 1, as a stored source starts at revision 1\n(0: exit 2, \
+         before any connection).",
+        "A write\nwith --acknowledge-widening is run again only once the original request is\n\
+         confirmed settled and to have neither applied nor queued the write (a\npending \
+         proposal is listed only after its commit); if that cannot be\nestablished, it is not \
+         run again.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -738,8 +770,12 @@ mod unix {
     // reconcile without the settlement caveat (the wait a minimum, not
     // proof), a plan match without its decode of plan and proof_bounds or
     // without --json, a create's without the rename warning or without the
-    // independent confirmation; a create without the flag told to search
-    // for what the service never wrote.
+    // independent confirmation; an acknowledged create's or update's last
+    // clause (round 5: neither applied nor queued, else do not run it
+    // again) dropped, or given to a write without the flag; an
+    // acknowledged update's unchanged revision said to allow a retry; a
+    // create without the flag told to search for what the service never
+    // wrote.
     #[test]
     fn each_failure_of_a_write_has_its_exit_and_lines() {
         let body = FILE.as_bytes();
@@ -840,12 +876,21 @@ mod unix {
         // search settles it, so the retry waits on a confirmation from
         // outside the command.
         let unconfirmed = " Neither search is conclusive: an applied create that a later update \
-                           changed in both its name and its audiences matches neither. While \
-                           the settlement, or a change by another write, remains uncertain, get \
+                           changed in both its name and its audiences matches neither, so get \
                            independent confirmation outside this command (from the tenant's \
-                           other operators and approvers) that no such source was created; run \
-                           this command again only if neither search finds one and that is \
-                           confirmed.\n";
+                           other operators and approvers) that no such source was created.";
+        // Round 5: the list and the read can each precede a delayed
+        // commit, and a pending proposal leaves no trace before it is
+        // listed, so every acknowledged write ends on this confirmation.
+        let unqueued = |left: &str| {
+            format!(
+                " Before running this command again, confirm that the original request has \
+                 settled and that it neither applied nor queued the write: these reads can each \
+                 precede a delayed commit, and a pending proposal appears in the operations list \
+                 only after its commit ({left}). If that cannot be established, do not run this \
+                 command again.\n"
+            )
+        };
         let listed = "list the tenant's open operations with remote operations list --tenant, \
                       every page (follow next), which prints each operation's actor_id, \
                       expected_revision, expires_at and plan: ";
@@ -880,8 +925,9 @@ mod unix {
                 format!(
                     "{settle}{listed}a pending trust_source_create whose plan holds the values \
                      of this body {equivalent}{}Then find the source by its name in remote \
-                     trust-sources list --tenant, every page. {found}{renamed}{unconfirmed}",
-                    matched("id, tenant_id, cluster_id and requester_credential_id")
+                     trust-sources list --tenant, every page. {found}{renamed}{unconfirmed}{}",
+                    matched("id, tenant_id, cluster_id and requester_credential_id"),
+                    unqueued("a pending create leaves no source")
                 ),
             ),
             (
@@ -903,9 +949,12 @@ mod unix {
                     "{settle}{listed}a pending trust_source_update whose expected_revision is \
                      --expected-revision and whose plan holds --source (as source_id) and the \
                      values of this body {equivalent}{}Then read the source {source}: its \
-                     revision still --expected-revision with no equivalent proposal means \
-                     {updated}",
-                    matched("source_id, changed and requester_credential_id")
+                     revision still --expected-revision with no equivalent proposal means the \
+                     update had not applied when read; past it with the values sent, it \
+                     committed: do not run it again; past it with other values, another write \
+                     intervened: review before writing.{}",
+                    matched("source_id, changed and requester_credential_id"),
+                    unqueued("a pending update leaves the revision unchanged")
                 ),
             ),
             // A 202 to a disable, which is never gated: unknown.
@@ -979,6 +1028,15 @@ mod unix {
             // inconclusive (renamed), and neither search settles it, so a
             // retry waits on an independent confirmation.
             let searched = command == "create" && plan;
+            // Round 5: every acknowledged write, and only those, ends on
+            // the confirmation that nothing was applied or queued.
+            assert_eq!(
+                printed
+                    .stderr
+                    .contains("that it neither applied nor queued the write"),
+                plan,
+                "{command} {more:?}: {printed:?}"
+            );
             for needle in [
                 "An empty search by name is inconclusive",
                 "Neither search is conclusive",

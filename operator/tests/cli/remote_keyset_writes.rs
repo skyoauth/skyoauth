@@ -205,6 +205,32 @@ fn a_write_takes_its_own_flags() {
     }
 }
 
+// Mutants: the enable's or the disable's check of a stored revision
+// dropped (`--expected-revision 0` taken, so a run would read the files);
+// the check refusing 1.
+#[test]
+fn an_enable_or_a_disable_needs_a_stored_revision() {
+    for (command, flags) in &WRITES[1..] {
+        let mut flags = flags.to_vec();
+        let at = flags.len() - 1;
+        flags[at] = "0";
+        assert_eq!(
+            remote(&unread(command, &flags), &[]),
+            usage(
+                "--expected-revision must be at least 1 for an update, enable or disable: a \
+                 stored object starts at revision 1"
+            ),
+            "{command}"
+        );
+        flags[at] = "1";
+        assert_eq!(
+            remote(&unread(command, &flags), &[]),
+            parsed(command),
+            "{command}"
+        );
+    }
+}
+
 // Mutant: a write's waits of another class than its own (a create's the
 // keyset version create class's, 91 s at least; an enable's and a
 // disable's the write class's, 51 s at least).
@@ -248,6 +274,8 @@ fn the_help_shows_the_keyset_version_writes() {
         "skyoauth-operator remote keyset-versions disable CONN --tenant ID\n      --keyset ID \
          --version ID --expected-revision N",
         "a regular file of at most 131072\nbytes",
+        "their --expected-revision is from 1, as a stored version starts at\nrevision 1 (0: \
+         exit 2, before any connection).",
         "a remote\nkeyset version write: the same",
         "A create without --acknowledge-widening created nothing\n(the service refuses it \
          before writing).",
@@ -255,6 +283,8 @@ fn the_help_shows_the_keyset_version_writes() {
         "by its effective_at and expires_at under either status\n(as neither search is \
          conclusive, a create is run again only with\nindependent confirmation outside this \
          command).",
+        "As for a trust source, a\nwrite with --acknowledge-widening is run again only once the \
+         request is\nconfirmed to have neither applied nor queued it.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -849,25 +879,42 @@ mod unix {
                             enable or disable changes, so look for this window under either \
                             status. Neither search is conclusive: a version of this window may \
                             be another write's (two creates can share a window), and an empty \
-                            search does not show that no create commits later. While the \
-                            settlement, or a change by another write, remains uncertain, get \
+                            search does not show that no create commits later, so get \
                             independent confirmation outside this command (from the tenant's \
-                            other operators and approvers) that no such version was created; \
-                            run this command again only if neither search finds one and that is \
-                            confirmed.";
+                            other operators and approvers) that no such version was created.";
     /// How a plan is read: listed with `--json`, then decoded.
     const DECODED: &str = "To match a plan, list with --json (the text output escapes other \
                            characters than printable ASCII in a form that is not JSON), decode \
                            plan (a JSON string) into an object";
 
-    /// What `remote keyset-versions get` settles for a write of `status`.
+    /// What `remote keyset-versions get` settles for a write of `status`
+    /// that leaves nothing pending.
     fn read(status: &str) -> String {
+        read_still(
+            status,
+            "means the write was not applied and may be run again",
+        )
+    }
+
+    /// What `remote keyset-versions get` settles for a write of `status`,
+    /// `still` what its revision unchanged means.
+    fn read_still(status: &str, still: &str) -> String {
         format!(
             "read the version with remote keyset-versions get (the same --tenant, --keyset and \
-             --version): its revision still --expected-revision means the write was not \
-             applied and may be run again; past it and {status}, the version is {status} (by \
-             this write or by another): do not run it again; past it and not {status}, another \
-             write intervened: review before writing."
+             --version): its revision still --expected-revision {still}; past it and {status}, \
+             the version is {status} (by this write or by another): do not run it again; past \
+             it and not {status}, another write intervened: review before writing."
+        )
+    }
+
+    /// The last words of an acknowledged write's reconcile (round 5),
+    /// `left` what a pending proposal leaves.
+    fn unqueued(left: &str) -> String {
+        format!(
+            " Before running this command again, confirm that the original request has settled \
+             and that it neither applied nor queued the write: these reads can each precede a \
+             delayed commit, and a pending proposal appears in the operations list only after \
+             its commit ({left}). If that cannot be established, do not run this command again."
         )
     }
 
@@ -877,7 +924,11 @@ mod unix {
     // decode (and a create's decode of public_jwks and provenance), the
     // search's match by effective_at, expires_at and status, its "either
     // status", its "neither search is conclusive" or the independent
-    // confirmation dropped; a create without the flag sent to a search (it
+    // confirmation dropped; an acknowledged create's or enable's last
+    // clause (round 5: neither applied nor queued, else do not run it
+    // again) dropped, or given to a write without the flag; an
+    // acknowledged enable's unchanged revision said to allow a retry; a
+    // create without the flag sent to a search (it
     // created nothing); a disable's 202 taken as pending; an answer at
     // another revision than the service writes taken as applied or pending.
     #[test]
@@ -895,8 +946,7 @@ mod unix {
         );
         let enable_match = format!(
             "{DECODED} and compare its version_id and keyset_id with --version and --keyset \
-             (the plan adds fingerprint and requester_credential_id). Then, with no equivalent \
-             proposal, "
+             (the plan adds fingerprint and requester_credential_id). Then "
         );
         let cases = [
             (
@@ -916,8 +966,9 @@ mod unix {
                 format!(
                     "{}{LISTED}a pending trust_keyset_version_create whose plan holds --keyset \
                      (as keyset_id) and the values of this body {EQUIVALENT}{create_match}\
-                     {SEARCHED}\n",
-                    settle("90 s")
+                     {SEARCHED}{}\n",
+                    settle("90 s"),
+                    unqueued("a pending create leaves no version")
                 ),
             ),
             (
@@ -938,9 +989,13 @@ mod unix {
                 format!(
                     "{}{LISTED}a pending trust_keyset_version_enable whose expected_revision is \
                      --expected-revision and whose plan holds --version (as version_id) and \
-                     --keyset (as keyset_id) {EQUIVALENT}{enable_match}{}\n",
+                     --keyset (as keyset_id) {EQUIVALENT}{enable_match}{}{}\n",
                     settle("50 s"),
-                    read("enabled")
+                    read_still(
+                        "enabled",
+                        "with no equivalent proposal means the enable had not applied when read"
+                    ),
+                    unqueued("a pending enable leaves the revision unchanged")
                 ),
             ),
             // A 202 to a disable, which is never gated: unknown.
@@ -980,6 +1035,15 @@ mod unix {
             );
             assert_eq!(
                 printed.stderr.contains(DECODED),
+                !more.is_empty(),
+                "{printed:?}"
+            );
+            // Round 5: every acknowledged write, and only those, ends on
+            // the confirmation that nothing was applied or queued.
+            assert_eq!(
+                printed
+                    .stderr
+                    .contains("that it neither applied nor queued the write"),
                 !more.is_empty(),
                 "{printed:?}"
             );

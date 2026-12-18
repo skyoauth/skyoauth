@@ -117,7 +117,10 @@ impl KeysetWrite {
     }
 
     /// The enable of the version `version` of the keyset `keyset` of
-    /// `tenant`, acknowledged for `acknowledge_widening`.
+    /// `tenant`, acknowledged for `acknowledge_widening`. A stored version
+    /// is at a revision from 1 ([`ExpectedRevision::is_stored`]): the
+    /// command line refuses an `expected_revision` of 0 before any
+    /// connection.
     #[must_use]
     pub const fn enable(
         tenant: PathValue,
@@ -139,7 +142,8 @@ impl KeysetWrite {
     }
 
     /// The disable of the version `version` of the keyset `keyset` of
-    /// `tenant`: never acknowledged.
+    /// `tenant`: never acknowledged. As for [`Self::enable`], the command
+    /// line refuses an `expected_revision` of 0.
     #[must_use]
     pub const fn disable(
         tenant: PathValue,

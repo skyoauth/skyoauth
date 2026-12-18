@@ -409,12 +409,7 @@ fn text(value: &PathValue) -> Value {
 /// when set, each from [`EARLIEST_MICROSECONDS`] to
 /// [`LATEST_MICROSECONDS`], and `expires_at` after `effective_at`.
 fn in_window(members: &[(String, Value)]) -> bool {
-    let member = |name: &str| {
-        members
-            .iter()
-            .find(|(member, _)| member == name)
-            .map(|(_, value)| value)
-    };
+    let member = |name: &str| json::member_in(members, name);
     // A time of the range, as an integer.
     let time = |value: &Value| match value {
         Value::Number(text) => text

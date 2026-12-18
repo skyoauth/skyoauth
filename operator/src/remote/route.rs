@@ -480,9 +480,10 @@ mod tests {
             assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
             assert!(!format!("{request:?}").contains("ten_a"));
         }
-        let zero = ExpectedRevision::parse("0").unwrap();
-        let bytes = Request::trust_source_disable(&tenant, &source, zero).bytes("h:1", false);
-        assert!(bytes.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":0}"));
+        // The shortest body: a stored source's least revision, 1.
+        let first = ExpectedRevision::parse("1").unwrap();
+        let bytes = Request::trust_source_disable(&tenant, &source, first).bytes("h:1", false);
+        assert!(bytes.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":1}"));
     }
 
     // Mutants: a keyset version write's method swapped (`PATCH` for the

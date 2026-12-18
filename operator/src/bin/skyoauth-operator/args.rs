@@ -368,6 +368,8 @@ no NUL, at most 32 arrays and objects nested, nothing after it; else exit
 1, naming the kind of fault) and sent as it is. A file that names
 acknowledge_widening at its top level, or expected_revision with
 --expected-revision, is exit 2: only the flags give them.
+--expected-revision is from 1, as a stored source starts at revision 1
+(0: exit 2, before any connection).
 --acknowledge-widening appends \"acknowledge_widening\":true (a body over
 65536 bytes with the appended members: exit 3). The answer must be the
 route's: applied (201 for create, 200 for update and disable), the trust
@@ -393,7 +395,11 @@ expires_at; decode its plan and the plan's proof_bounds, then compare the
 body's members as JSON values; the text output's escapes are not JSON);
 then read or find the source (a create also by its values: it may have
 been given another name; as neither search is conclusive, a create is run
-again only with independent confirmation outside this command).
+again only with independent confirmation outside this command). A write
+with --acknowledge-widening is run again only once the original request is
+confirmed settled and to have neither applied nor queued the write (a
+pending proposal is listed only after its commit); if that cannot be
+established, it is not run again.
 
 remote keyset-versions create, enable and disable write a version of
 --keyset of --tenant over one connection, as the trust source writes do.
@@ -405,7 +411,9 @@ at its top level is exit 2. --acknowledge-widening appends
 enable and disable take no --body: enable sends exactly
 {\"status\":\"enabled\",\"expected_revision\":N}, with
 \"acknowledge_widening\":true for --acknowledge-widening, disable exactly
-{\"status\":\"disabled\",\"expected_revision\":N}, to --version (PATCH).
+{\"status\":\"disabled\",\"expected_revision\":N}, to --version (PATCH);
+their --expected-revision is from 1, as a stored version starts at
+revision 1 (0: exit 2, before any connection).
 Every create and every enable widens access: without
 --acknowledge-widening the server refuses it (widening_not_acknowledged,
 exit 1, nothing applied). The answer must be the route's: applied (201 for
@@ -424,7 +432,9 @@ public_jwks and provenance in it; the text output's escapes are not JSON);
 then read the version (enable, disable), or look for a create among the
 keyset's versions by its effective_at and expires_at under either status
 (as neither search is conclusive, a create is run again only with
-independent confirmation outside this command).
+independent confirmation outside this command). As for a trust source, a
+write with --acknowledge-widening is run again only once the request is
+confirmed to have neither applied nor queued it.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -1378,10 +1388,11 @@ fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Fail
 /// A trust source write (`create`, `update` or `disable`, `write`), from
 /// its flags: CONN and `--tenant`; `--source` for an update and a disable;
 /// `--body` for a create and an update; `--expected-revision` for an
-/// update and a disable; the switch `--acknowledge-widening` for a create
-/// and an update. Its waits are the write class's (51 s at least, 60 s idle
-/// by default). Nothing here reads a file: the `--body` file is read by the
-/// command, after the credential files.
+/// update and a disable, from 1 ([`Given::stored_revision`]); the switch
+/// `--acknowledge-widening` for a create and an update. Its waits are the
+/// write class's (51 s at least, 60 s idle by default). Nothing here reads
+/// a file: the `--body` file is read by the command, after the credential
+/// files.
 fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let (name, ids): (&str, &[&'static str]) = match write {
         CREATE => ("remote trust-sources create", &[TENANT, BODY]),
@@ -1423,12 +1434,12 @@ fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         UPDATE => SourceWriteFlags::Update {
             source: given.required_path_value(SOURCE)?,
             body: given.required_text(BODY)?.into(),
-            expected_revision: given.expected_revision()?,
+            expected_revision: given.stored_revision()?,
             acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
         },
         _ => SourceWriteFlags::Disable {
             source: given.required_path_value(SOURCE)?,
-            expected_revision: given.expected_revision()?,
+            expected_revision: given.stored_revision()?,
         },
     };
     Ok(Command::RemoteSourceWrite(RemoteSourceWrite {
@@ -1440,11 +1451,12 @@ fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, F
 
 /// A keyset version write (`create`, `enable` or `disable`, `write`), from
 /// its flags: CONN, `--tenant` and `--keyset`; `--body` for a create;
-/// `--version` and `--expected-revision` for an enable and a disable; the
-/// switch `--acknowledge-widening` for a create and an enable, never a
-/// disable. A create's waits are the keyset version create class's (91 s
-/// at least, 100 s idle by default), an enable's and a disable's the write
-/// class's. Nothing here reads a file.
+/// `--version` and `--expected-revision` for an enable and a disable (from
+/// 1: [`Given::stored_revision`]); the switch `--acknowledge-widening` for
+/// a create and an enable, never a disable. A create's waits are the
+/// keyset version create class's (91 s at least, 100 s idle by default),
+/// an enable's and a disable's the write class's. Nothing here reads a
+/// file.
 fn remote_keyset_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let (name, ids): (&str, &[&'static str]) = match write {
         CREATE => ("remote keyset-versions create", &[TENANT, KEYSET, BODY]),
@@ -1488,12 +1500,12 @@ fn remote_keyset_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         },
         ENABLE => KeysetWriteFlags::Enable {
             version: given.required_path_value(VERSION)?,
-            expected_revision: given.expected_revision()?,
+            expected_revision: given.stored_revision()?,
             acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
         },
         _ => KeysetWriteFlags::Disable {
             version: given.required_path_value(VERSION)?,
-            expected_revision: given.expected_revision()?,
+            expected_revision: given.stored_revision()?,
         },
     };
     Ok(Command::RemoteKeysetWrite(RemoteKeysetWrite {
@@ -1823,6 +1835,22 @@ impl Given {
     fn expected_revision(&mut self) -> Result<ExpectedRevision, Failure> {
         ExpectedRevision::parse(&self.required_text(EXPECTED_REVISION)?)
             .map_err(|err| usage(format!("{EXPECTED_REVISION} is refused: {err}")))
+    }
+
+    /// `--expected-revision` of a direct update, enable or disable: an
+    /// [`ExpectedRevision`] of a stored object
+    /// ([`ExpectedRevision::is_stored`]), so that 0 is refused before any
+    /// connection.
+    fn stored_revision(&mut self) -> Result<ExpectedRevision, Failure> {
+        let revision = self.expected_revision()?;
+        if revision.is_stored() {
+            Ok(revision)
+        } else {
+            Err(usage(format!(
+                "{EXPECTED_REVISION} must be at least 1 for an update, enable or disable: \
+                 a stored object starts at revision 1"
+            )))
+        }
     }
 
     fn key(&mut self, flag: &str) -> Result<Option<RecoveryPublicKey>, Failure> {

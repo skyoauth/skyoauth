@@ -131,7 +131,10 @@ impl SourceWrite {
 
     /// The update of the trust source `source` of `tenant` from the
     /// `--body` file `file`, `"expected_revision":N` appended, then
-    /// `"acknowledge_widening":true` for `acknowledge_widening`.
+    /// `"acknowledge_widening":true` for `acknowledge_widening`. A stored
+    /// source is at a revision from 1 ([`ExpectedRevision::is_stored`]): the
+    /// command line refuses an `expected_revision` of 0 before any
+    /// connection.
     ///
     /// # Errors
     ///
@@ -154,7 +157,9 @@ impl SourceWrite {
         })
     }
 
-    /// The short disable of the trust source `source` of `tenant`.
+    /// The short disable of the trust source `source` of `tenant`. As for
+    /// [`Self::update`], the command line refuses an `expected_revision` of
+    /// 0.
     #[must_use]
     pub const fn disable(
         tenant: PathValue,
@@ -343,27 +348,16 @@ pub(super) fn classified(
     }
 }
 
-/// The member `name` of the object `value`.
-pub(super) fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
-    let Value::Object(members) = value else {
-        return None;
-    };
-    members
-        .iter()
-        .find(|(member, _)| member == name)
-        .map(|(_, value)| value)
-}
-
 /// Whether the member `name` of the object `value` is the integer
 /// `expected`, in its shortest form (the shape checks hold it to that
 /// form).
 pub(super) fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
-    member(value, name) == Some(&Value::Number(expected.to_string()))
+    value.member(name) == Some(&Value::Number(expected.to_string()))
 }
 
 /// The string member `name` of the object `value`.
 pub(super) fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    member(value, name).and_then(Value::as_str)
+    value.member(name).and_then(Value::as_str)
 }
 
 #[cfg(test)]

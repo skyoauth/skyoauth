@@ -266,7 +266,12 @@ flag that takes no value (`--json`, `--verbose`, and
   ruling, 2026-12-17): it sends exactly the short disable,
   `{"status":"disabled","expected_revision":N}` (public-api API-157),
   which any member more would make a full replace. `create` takes no
-  `--expected-revision` (API-160: a create carries none).
+  `--expected-revision` (API-160: a create carries none). An update's, a
+  disable's and a keyset version enable's or disable's
+  `--expected-revision` is from 1, as a stored object starts at revision
+  1 (migrations 0004 and 0007): 0 is exit 2 before any connection
+  (`ExpectedRevision::is_stored`, shared with the approve's check; the
+  #424 review).
 - **A flag's member in the `--body` file** (lead ruling, 2026-12-17):
   `--expected-revision` and `--acknowledge-widening` are added to the
   file's object by the client ([HTTP](#http), JSON bodies); a file whose
@@ -1038,7 +1043,7 @@ and [Exit codes](#exit-codes), applied):
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, or that is 0 for a trust source update or disable or a keyset version enable or disable ("--expected-revision must be at least 1 for an update, enable or disable: a stored object starts at revision 1"; `ExpectedRevision::is_stored`, the approve's check of an update's or an enable's answer too; the #424 review), a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2; a decision's review that cannot be written is exit 3 before the decision is sent, its message never saying it committed: [as built](#s9b-pr-1b-a-the-writes-as-built), "The flow"). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -1179,6 +1184,26 @@ it itself; one write per invocation, never repeated:
   natural key, is reconciled by comparing its `fingerprint` together with
   its `effective_at` and `expires_at` in the keyset's versions read, and
   more than one match is left to the operator to reconcile.
+- **Neither applied nor queued** (round 5 of the exit-5 text, S9b PR 2b,
+  the review of #424): the list of open operations and the object's read
+  can each precede a delayed `COMMIT` (each is its own snapshot, and the
+  settle wait is a minimum), and a pending proposal appears in the list
+  only after its commit, while it leaves no trace on the object (a
+  pending create leaves no object, a pending update or enable the
+  revision unchanged). So a gated write's "still at the expected
+  revision" and "none found" do not by themselves allow a retry: every
+  acknowledged write's text (a trust source create or update, a keyset
+  version create or enable, each with `--acknowledge-widening`) ends
+  "Before running this command again, confirm that the original request
+  has settled and that it neither applied nor queued the write: these
+  reads can each precede a delayed commit, and a pending proposal appears
+  in the operations list only after its commit (a pending create leaves
+  no source). If that cannot be established, do not run this command
+  again." (the parenthesis is the write's: no source, no version, or the
+  revision unchanged by a pending update or enable). The settle wait, its
+  minimum-not-proof clause, the equivalent-proposal wording and `--json`
+  stay; the texts without the flag, from which nothing can be pending,
+  and the disables, never gated, are unchanged.
 - **Approve, cancel and reject**: read the operation (`remote operations
   get`): `applied` (or, after a cancel, `cancelled`, after a reject,
   `rejected`) means it committed; still
@@ -1427,7 +1452,13 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   `kind`, as reviewed, is carried into the answer's check. For
   `trust_source_create` and `trust_source_update` the `object` must be
   of the trust source read's exact shape (`remote trust-sources get`'s),
-  its `tenant_id` the `--tenant`. Since S9b PR 2a, for
+  its `tenant_id` the `--tenant`, and (since S9b PR 2b, the review of
+  #424) its `proof_bounds` a JSON object: the service answers an applied
+  create or update with the bounds it stored, always an object
+  (`service/src/admin_http/objects.rs`, `SourceObject`), while the read's
+  shape also takes `null`, which only a read or the short disable answers
+  for stored bounds it cannot render, so the read's shape keeps `null`.
+  Since S9b PR 2a, for
   `trust_keyset_version_create` and `trust_keyset_version_enable` the
   `object` must be of the keyset version read's exact shape (`remote
   keyset-versions get`'s), its `tenant_id` the `--tenant`. The client has
@@ -1651,6 +1682,22 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   operators and approvers: the client has no read of the history or the
   audit trail) and runs it again only if neither search finds one and
   that is confirmed.
+  Round 5 (S9b PR 2b, the review of #424; [Reconcile
+  first](#reconcile-first), "Neither applied nor queued"): the list and
+  the read can each precede a delayed commit, and a pending proposal is
+  listed only after its commit, so every text with the flag (a create's
+  and an update's) ends "Before running this command again, confirm that
+  the original request has settled and that it neither applied nor queued
+  the write: these reads can each precede a delayed commit, and a pending
+  proposal appears in the operations list only after its commit (a
+  pending create leaves no source). If that cannot be established, do not
+  run this command again." (an update's parenthesis: "a pending update
+  leaves the revision unchanged"). The create's independent confirmation
+  now precedes that clause ("so get independent confirmation outside this
+  command ... that no such source was created."), and an update's
+  unchanged revision with no equivalent proposal means it "had not applied
+  when read", no longer that it may be run again. The texts without the
+  flag and the disable's are unchanged.
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
   the source before writing again), never saying applied or created; when
@@ -1865,7 +1912,7 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   the conflict hint (create: find it by its window, its `effective_at` and
   `expires_at`, in `remote keyset-versions list --tenant --keyset`). Exit
   5's `Reconcile first:` follows round 4 of PR 1b-b's text (PR 2a's
-  review):
+  review) and round 5 (the review of #424, below):
   - A create without `--acknowledge-widening`: the service refuses every
     keyset version create before it writes anything
     (`widening_not_acknowledged`, a create of a disabled version too), so
@@ -1899,17 +1946,26 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
     and provenance are never rewritten), so the window is looked for
     under either status. Neither search is conclusive: a version of the
     window may be another write's (two creates can share a window), and
-    an empty search does not show that no create commits later. While the
-    settlement, or a change by another write, remains uncertain, the text
-    asks for independent confirmation outside the command (from the
+    an empty search does not show that no create commits later, so the
+    text asks for independent confirmation outside the command (from the
     tenant's other operators and approvers) that no such version was
-    created, and the create is run again only if neither search finds one
-    and that is confirmed.
+    created.
   - An enable or a disable reads the version: at `--expected-revision`,
-    not applied; past it with the status written, done by this or
-    another write; past it with another status, reviewed. Without the
-    flag the service refuses every enable, so no pending operation is
-    from it; a disable is never gated.
+    not applied (an acknowledged enable's: with no equivalent proposal,
+    "had not applied when read"); past it with the status written, done
+    by this or another write; past it with another status, reviewed.
+    Without the flag the service refuses every enable, so no pending
+    operation is from it, and the text says it may be run again; a
+    disable is never gated.
+  - Round 5: an acknowledged create's and enable's text ends "Before
+    running this command again, confirm that the original request has
+    settled and that it neither applied nor queued the write: these reads
+    can each precede a delayed commit, and a pending proposal appears in
+    the operations list only after its commit (a pending create leaves no
+    version). If that cannot be established, do not run this command
+    again." (an enable's parenthesis: "a pending enable leaves the
+    revision unchanged"). The texts without the flag and the disable's do
+    not.
 
   No hint names a value of the body. A write the server answered whose
   output cannot be written is exit 3 with its own neutral line (or 5), as

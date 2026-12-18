@@ -470,6 +470,15 @@ impl ExpectedRevision {
     pub const fn successor(self) -> Option<i64> {
         self.0.checked_add(1)
     }
+
+    /// Whether this is the revision of a stored object: at least 1, as a
+    /// stored trust source or keyset version starts at revision 1. An
+    /// update, enable or disable targets a stored object; only a create's
+    /// operation records expected revision 0.
+    #[must_use]
+    pub const fn is_stored(self) -> bool {
+        self.0 >= 1
+    }
 }
 
 /// Whether `text` is a DNS name: 1 to 253 bytes of labels joined by dots,
