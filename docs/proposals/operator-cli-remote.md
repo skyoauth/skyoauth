@@ -2705,7 +2705,12 @@ the note was silent, PR 5a decided **(pick)**:
   6:
   - an operator (`OperatorObject`): `id`, 1 to 255 bytes (the column's
     `CHECK (id <> '')` and octet length, `service/migrations/
-    0005_operator.sql` l.102-104; its prefix not read, IR-023 and IR-024);
+    0005_operator.sql` l.102-104; its prefix not read, IR-023 and IR-024;
+    its `id` and every `admin_id` reference also refuse the reserved actor
+    ids the service excludes (exactly `deployment_operator`, or a
+    `recovery_key:` prefix, compared byte for byte, `0009_reserved_ids_and_dormant_grants.sql`
+    l.14-31; `recovery_key` alone is valid), and every stored id refuses an
+    embedded NUL, which the database cannot store; each is exit 6);
     `status`, `enabled` or `disabled` (l.105); `created_at`, an integer of
     microseconds in the service's range of times (`service/migrations/
     0007_registry_shape.sql` l.99-102), as a keyset version's times;

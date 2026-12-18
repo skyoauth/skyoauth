@@ -525,7 +525,8 @@ mod unix {
     // Mutants: a member's check dropped or loosened (an extra or a missing
     // member, `created_at` not an integer in the service's range, a
     // `public_identity` not the canonical form, a revoked credential
-    // enabled, a role outside the five, a scope its role does not take);
+    // enabled, a role outside the five, a scope its role does not take, an
+    // operator's ID a reserved actor's, a stored ID holding a NUL);
     // a get's `id` not compared with its ID, a credential's `admin_id` not
     // with `--operator`; a page's IDs not increasing or its `next` not its
     // last ID; a shape failure mapped to exit 1, or printing a byte of the
@@ -539,7 +540,14 @@ mod unix {
                 r#"{{"id":"crd_1","admin_id":"{admin}","public_identity":"{public}","trust_anchor_ref":"leak-marker","status":"{status}","revoked_at":{revoked_at}}}"#
             )
         };
-        let hidden = ["leak-marker", "adm_", "crd_", "arb_"];
+        let hidden = [
+            "leak-marker",
+            "adm_",
+            "crd_",
+            "arb_",
+            "deployment_operator",
+            "recovery_key",
+        ];
         let operators = ["--operator", "adm_1"];
         let get_credential = ["--operator", "adm_1", "--credential", "crd_1"];
         let mut cases: Vec<(&str, &str, &[&str], String)> = vec![
@@ -708,6 +716,28 @@ mod unix {
                 page("operators", &[binding("arb_1", "auditor", "null")], "null"),
             ),
         ];
+        // A tenant ID holding a NUL (escaped), and an operator's ID that is
+        // a reserved actor's (`deployment_operator`, `recovery_key:...`).
+        cases.push((
+            "operator-roles",
+            "get",
+            &["--binding", "arb_1"],
+            binding("arb_1", "trust_admin", r#""ten\u0000a""#),
+        ));
+        for reserved in ["deployment_operator", "recovery_key:1"] {
+            cases.push((
+                "operator-roles",
+                "get",
+                &["--binding", "arb_1"],
+                binding("arb_1", "auditor", "null").replace("adm_1", reserved),
+            ));
+            cases.push((
+                "operators",
+                "list",
+                &[],
+                page("operators", &[operator(reserved)], "null"),
+            ));
+        }
         // A page answered to a get.
         cases.push((
             "operator-roles",
@@ -729,8 +759,15 @@ mod unix {
             );
         }
         // The rules' other sides are taken: a disabled credential not
-        // revoked, an auditor of a tenant, a client admin of one.
+        // revoked, an auditor of a tenant, a client admin of one, an
+        // operator's ID that only looks reserved (`recovery_key`).
         for (family, command, more, body) in [
+            (
+                "operator-roles",
+                "get",
+                &["--binding", "arb_1"][..],
+                binding("arb_1", "auditor", "null").replace("adm_1", "recovery_key"),
+            ),
             (
                 "credentials",
                 "get",
