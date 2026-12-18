@@ -62,6 +62,9 @@
 //!   applied source (201 for a create, 200 for an update or a disable) or
 //!   the pending operation (202), each checked against its read's shape;
 //!   any other 2xx is exit 5.
+//! - The rule of the binary's result writer ([`output`]): an empty output
+//!   is not written, an output that cannot be written is exit 3 but never
+//!   lowers a 5, and a committed write that no channel could report is 5.
 
 #[cfg(unix)]
 mod body;
@@ -78,6 +81,7 @@ mod der;
 pub mod http;
 #[cfg(unix)]
 mod json;
+pub mod output;
 #[cfg(unix)]
 mod pem;
 #[cfg(unix)]

@@ -461,10 +461,12 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
 ///
 /// It is written through a duplicate of standard error's descriptor,
 /// taken under its lock ([`crate::write_locked`]), not through the lock
-/// itself: `std` takes `EBADF` on standard error for success (a closed
-/// descriptor 2, or one open read-only, would show nothing and still let
-/// the decision go), and its flush does nothing. An operation always has
-/// members, so the review is never empty.
+/// itself: `std` takes `EBADF` on standard error for success (a
+/// descriptor 2 open read-only would show nothing and still let the
+/// decision go; a closed one is reopened as `/dev/null` before `main`, so
+/// the review is discarded as with `2>/dev/null`), and its flush does
+/// nothing. An operation always has members, so the review is never empty
+/// ([`skyoauth_operator::remote::output::deliver`] skips an empty one).
 fn review(operation: &Object) -> Result<(), RemoteError> {
     let mut lines = String::new();
     for (name, value) in operation.members() {

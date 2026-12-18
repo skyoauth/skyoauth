@@ -1327,9 +1327,12 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   2026-12-17, second review of PR #417). The review is written through a
   `File` of a duplicate of descriptor 2 (`as_fd().try_clone_to_owned()`,
   under standard error's lock), not through the lock: `std` takes an
-  `EBADF` on standard error for success, so a descriptor 2 that is closed
-  or open read-only would show nothing and let the decision go (third
-  review of PR #417). For an approve, then, in this
+  `EBADF` on standard error for success, so a descriptor 2 open read-only
+  would show nothing and let the decision go (third review of PR #417; a
+  descriptor 2 closed when the command starts is never seen: the
+  standard library reopens it as `/dev/null` before `main`, so the review
+  is discarded as with `2>/dev/null`, PR 1b-b as built, Messages). For an
+  approve, then, in this
   order: the `request_digest` recomputed from the read (OQ-API-14) must
   equal the read's own, then `--request-digest`, the read's `expected_revision`
   must equal `--expected-revision` (its text, compared with the flag's
@@ -1566,10 +1569,22 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the source before writing again), never saying applied or created; when
   standard error cannot be written either, exit 5. On Unix the output and
   that message are written through a duplicate of the stream's descriptor,
-  as a decision's review is, since the standard library takes a closed
-  standard output or error for a write that succeeded. An empty output
-  (every failure's) is not written and duplicates nothing, and an output
-  that cannot be written never lowers an exit 5.
+  as a decision's review is, since the standard library takes an `EBADF`
+  on standard output or error for a write that succeeded. That `EBADF`
+  comes only from a descriptor open read-only (exit 3 with the neutral
+  recovery line above, or 5 when the outcome is unknown). A descriptor 0,
+  1 or 2 closed when the command starts is never seen by it: the standard
+  library
+  reopens it as `/dev/null` before `main`, so an applied write with its
+  standard output closed exits 0 and its result is discarded. This is
+  accepted (lead ruling, 2026-12-18): the process cannot tell it from a
+  deliberate `>/dev/null`, the write is not repeated on exit 0, and the
+  operator reads the result with `remote operations get` or `remote
+  trust-sources get`. An empty output (every failure's) is not written and
+  duplicates nothing, and an output that cannot be written never lowers
+  an exit 5. The rule is the library's (`remote/output.rs`: `deliver`,
+  `after_output`, `after_errors`), the binary's writer calls it, and its
+  unit tests pin it without a failing descriptor.
 - **Where the code is**: the scanner and the appended members in
   `remote/body.rs`, the file read in `remote/credential.rs`
   (`read_body`), the routes in `remote/route.rs`, the flow and the answer

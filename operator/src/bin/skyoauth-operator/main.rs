@@ -110,6 +110,7 @@ use std::{
 };
 
 use args::Command;
+use skyoauth_operator::remote::output;
 
 /// Every check passed (for `verify-challenge`, the replacement is
 /// confirmed; for `sign`, the response is written), or the help was
@@ -141,7 +142,7 @@ const EXIT_USAGE: u8 = 2;
 /// after an issue whose `--out` cannot then be written). A remote decision
 /// whose review cannot be written on standard error stops there: the
 /// decision is not sent, and its message does not say it committed.
-const EXIT_IO: u8 = 3;
+const EXIT_IO: u8 = output::EXIT_IO;
 
 /// `verify-challenge`: every given check passed, but the replacement is not
 /// confirmed, since its identity, trust anchor or new recovery key was not
@@ -163,7 +164,7 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// operation's outcome first. So does a remote trust source write
 /// (`remote trust-sources create`, `update`, `disable`): the next line says
 /// what to read before writing again.
-const EXIT_UNKNOWN: u8 = 5;
+const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
 /// decision: the decision was not sent, though its reads may have been), or
@@ -377,28 +378,35 @@ fn write_output(output: &str) -> io::Result<()> {
 /// Writes `bytes` to the stream of `lock` (standard output's or standard
 /// error's, held until written), flushed, through a [`File`] of a
 /// duplicate of the stream's descriptor, not through the lock itself:
-/// `std` takes `EBADF` on these streams for success, so a descriptor that
-/// is closed or open read-only would lose the result or the message
-/// without an error, and its exit code would not say so. The duplicate
+/// `std` takes `EBADF` on these streams for success, so a descriptor open
+/// read-only would lose the result or the message without an error, and
+/// its exit code would not say so. The duplicate
 /// shares the descriptor's open file, so the bytes keep their place among
 /// the stream's others. Its error is the write's. No bytes write nothing
-/// and duplicate nothing, so a failure's empty output can never fail (and
-/// so never changes its exit code).
+/// and duplicate nothing ([`output::deliver`]), so a failure's empty output
+/// can never fail (and so never changes its exit code).
+///
+/// The standard library reopens a closed descriptor 0, 1 or 2 as
+/// `/dev/null` before `main`, so a stream closed when the command starts
+/// is seen as one redirected to `/dev/null`: its writes succeed and the
+/// bytes are discarded. Only a descriptor open read-only fails here
+/// (`EBADF`).
 #[cfg(unix)]
 fn write_locked<L: Write + AsFd>(lock: L, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let mut file = File::from(lock.as_fd().try_clone_to_owned()?);
-    file.write_all(bytes)?;
-    file.flush()
+    output::deliver(bytes, |bytes| {
+        let mut file = File::from(lock.as_fd().try_clone_to_owned()?);
+        file.write_all(bytes)?;
+        file.flush()
+    })
 }
 
 /// Writes `bytes` through `lock`, flushed (no descriptor to duplicate).
 #[cfg(not(unix))]
 fn write_locked<L: Write>(mut lock: L, bytes: &[u8]) -> io::Result<()> {
-    lock.write_all(bytes)?;
-    lock.flush()
+    output::deliver(bytes, |bytes| {
+        lock.write_all(bytes)?;
+        lock.flush()
+    })
 }
 
 fn main() -> ExitCode {
@@ -423,14 +431,13 @@ fn main() -> ExitCode {
         }
     }
     // The result was not delivered: exit 3, whatever it was but a 5 (an
-    // unknown outcome stays one), and say why. A write that committed says
-    // so on standard error, as does the message of a failure after a write
-    // that committed.
+    // unknown outcome stays one: `output::after_output`), and say why. A
+    // write that committed says so on standard error, as does the message
+    // of a failure after a write that committed.
     let mut says_committed = matches!(outcome.result, Err(Failure::IoAfterCommit(_)));
-    if let Err(err) = write_output(&outcome.output) {
-        if code != EXIT_UNKNOWN {
-            code = EXIT_IO;
-        }
+    let written = write_output(&outcome.output);
+    code = output::after_output(code, written.is_ok());
+    if let Err(err) = written {
         errors.push_str(&format!(
             "skyoauth-operator: the output cannot be written ({})\n",
             err.kind()
@@ -445,14 +452,9 @@ fn main() -> ExitCode {
         // Standard error is the last channel: its failure is reported by the
         // exit code alone. It never lowers a 5; and a write that committed,
         // which no channel could then say, is 5: its outcome is unknown to
-        // the operator, who must not repeat it.
-        if write_locked(io::stderr().lock(), errors.as_bytes()).is_err() {
-            if says_committed {
-                code = EXIT_UNKNOWN;
-            } else if code != EXIT_UNKNOWN {
-                code = EXIT_IO;
-            }
-        }
+        // the operator, who must not repeat it (`output::after_errors`).
+        let written = write_locked(io::stderr().lock(), errors.as_bytes()).is_ok();
+        code = output::after_errors(code, written, says_committed);
     }
     ExitCode::from(code)
 }
