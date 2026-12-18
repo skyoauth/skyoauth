@@ -309,7 +309,8 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
 // short disable's `null` refused (`disable`, or an update whose body is
 // exactly `{"status":"disabled"}` and its revision); a body of another
 // member, of another status, or with the acknowledgement, taken for the
-// short disable.
+// short disable; an update of the short disable's form whose answer is
+// enabled (bounds or not), or pending, taken.
 #[test]
 fn a_source_has_its_bounds_but_from_the_short_disable() {
     let new = created_source("ten_a", "tsrc_1");
@@ -340,8 +341,15 @@ fn a_source_has_its_bounds_but_from_the_short_disable() {
             write.answer(200, &applied(&disabled.replace(NO_BOUNDS, BOUNDS)))
         ));
     }
-    for write in &short[1..] {
-        assert_eq!(write.answer(200, &applied(&enabled)).unwrap_err(), SHAPE);
+    // The service applies the short disable at once (`submit_disable_source`):
+    // its answer is a disabled source, bounds or not, never pending.
+    let queued = pending(&operation("ten_a", UPDATE_KIND, "7", "pending"));
+    assert!(is_pending(update(false).answer(202, &queued)));
+    for write in &short {
+        for object in [&enabled, &enabled.replace(NO_BOUNDS, BOUNDS)] {
+            assert_eq!(write.answer(200, &applied(object)).unwrap_err(), SHAPE);
+        }
+        assert_eq!(write.answer(202, &queued).unwrap_err(), SHAPE);
     }
     // A full replacement, whatever status it writes: the bounds stored.
     for write in [

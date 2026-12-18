@@ -240,8 +240,8 @@ impl SourceWrite {
     /// source's `proof_bounds` is an object ([`has_bounds`]: a create and
     /// an update's full replacement answer the bounds they stored), except
     /// for the short disable (`disable`, or an update whose body is exactly
-    /// that form, [`update_body`]): its answer, a disabled source, holds
-    /// `null` for stored bounds the service cannot render.
+    /// that form, [`update_body`]): its answer, always a disabled source,
+    /// holds `null` for stored bounds the service cannot render.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_trust_source(value, Some(&self.tenant)) {
             return false;
@@ -263,12 +263,11 @@ impl SourceWrite {
                 expected_revision,
             } => (Some(source), stored_successor(*expected_revision), true),
         };
+        // The short disable always writes a disabled source.
         let is_disabled = text(value, "status") == Some("disabled");
-        let disabled = !matches!(self.target, Target::Disable { .. }) || is_disabled;
-        let bounds = has_bounds(value) || short_disable && is_disabled;
         source.is_none_or(|source| text(value, "id") == Some(source.as_str()))
-            && disabled
-            && bounds
+            && (!short_disable || is_disabled)
+            && (has_bounds(value) || short_disable)
             && revision.is_some_and(|revision| is_integer(value, "revision", revision))
     }
 
@@ -277,8 +276,9 @@ impl SourceWrite {
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
     /// revision) and `--expected-revision` for an update (a stored
     /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` (a
-    /// JSON object's text) has the `source_id` `--source`. A disable is
-    /// never gated.
+    /// JSON object's text) has the `source_id` `--source`. A disable, and
+    /// an update of the short disable's form, are never gated (the service
+    /// applies them at once, `submit_disable_source`).
     fn is_pending(&self, value: &Value) -> bool {
         if !Object::is_operation(value, Some(&self.tenant))
             || text(value, "outcome") != Some("pending")
@@ -291,6 +291,7 @@ impl SourceWrite {
             Target::Update {
                 source,
                 expected_revision,
+                short_disable: false,
                 ..
             } if expected_revision.is_stored() => {
                 (UPDATE_KIND, expected_revision.get(), Some(source))

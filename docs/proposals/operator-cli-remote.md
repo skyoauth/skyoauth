@@ -1624,7 +1624,10 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   (the bounds stored) for a create and an update's full replacement, and
   may be `null` only in a disabled source answered to the short disable
   (`disable`, or an update whose body file is exactly
-  `{"status":"disabled"}` without `--acknowledge-widening`). Open (the review
+  `{"status":"disabled"}` without `--acknowledge-widening`); as for
+  `disable`, such an update's 200 must be a disabled source whatever its
+  bounds, and a 202 to it is exit 5 (the service applies it at once,
+  `submit_disable_source`, never pending). Open (the review
   of #425, a task row): `SourceWrite::create` keeps no acknowledge flag,
   so a 201 to an unacknowledged create, which the service refuses (a
   create always widens, `service/src/trust/source.rs`), still prints
