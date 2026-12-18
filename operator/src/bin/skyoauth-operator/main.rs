@@ -68,7 +68,10 @@
 //! security policy (S9b PR 3): `remote instance-security-policy get` and
 //! `update`. Two more read the egress allowlist (S9b PR 4a): `remote
 //! egress-allowlist list` and `get`; three more write it (S9b PR 4b):
-//! `create`, `enable` and `disable`.
+//! `create`, `enable` and `disable`. Six more read the operators, an
+//! operator's credentials and the role bindings (S9b PR 5a): `remote
+//! operators`, `remote credentials` and `remote operator-roles`, `list`
+//! and `get`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,

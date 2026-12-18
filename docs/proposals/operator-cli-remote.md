@@ -179,7 +179,14 @@ A `remote` command family in the existing binary, built on a library
    [as built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)); PR 4b,
    the egress allowlist writes (`remote egress-allowlist create`,
    `enable` and `disable`, and the approve's check of an entry; built,
-   [as built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)).
+   [as built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)); PR 5,
+   the operators, their credentials and the role bindings, in four: PR
+   5a, their reads (`remote operators`, `remote credentials` and `remote
+   operator-roles`, `list` and `get`; built,
+   [as built](#s9b-pr-5a-the-operator-credential-and-role-binding-reads-as-built)),
+   then the role binding writes (5b), an operator's disable and a
+   credential's revoke (5c), and an operator's enrolment and a
+   credential's add (5d), none built.
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -250,6 +257,12 @@ skyoauth-operator remote egress-allowlist enable CONN --entry ID
     --expected-revision N [--acknowledge-widening]
 skyoauth-operator remote egress-allowlist disable CONN --entry ID
     --expected-revision N
+skyoauth-operator remote operators list CONN [--after ID]
+skyoauth-operator remote operators get CONN --operator ID
+skyoauth-operator remote credentials list CONN --operator ID [--after ID]
+skyoauth-operator remote credentials get CONN --operator ID --credential ID
+skyoauth-operator remote operator-roles list CONN [--after ID]
+skyoauth-operator remote operator-roles get CONN --binding ID
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -317,8 +330,12 @@ and `remote trust-sources get`, and S9b PR 2a gives `remote
 keyset-versions get` (and `list`; [S9b PR 2a, the keyset-version reads, as
 built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the operators,
 credentials and role bindings have one on the admin
-router but no `remote` command yet (tasks §13, "S4 write router: open
-tasks", (f) and (l), done). The keyset versions' writes (create, enable,
+router (tasks §13, "S4 write router: open tasks", (f) and (l), done),
+read by `remote operators`, `remote credentials` and `remote
+operator-roles`, `list` and `get`, since S9b PR 5a ([S9b PR 5a, the
+operator, credential and role binding reads, as
+built](#s9b-pr-5a-the-operator-credential-and-role-binding-reads-as-built));
+their writes have no command yet. The keyset versions' writes (create, enable,
 disable) are `remote keyset-versions create`, `enable` and `disable`
 since S9b PR 2b ([S9b PR 2b, the keyset-version writes, as
 built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance
@@ -401,7 +418,10 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   router: open tasks", (l)): `GET /admin/v1/operators/{admin}`,
   `GET .../credentials/{credential}` and
   `GET /admin/v1/operator-roles/{binding}`, each the object the row's
-  writes answer.
+  writes answer. Every one is an instance `security_admin`'s. The six
+  `GET`s are `remote operators`, `remote credentials` and `remote
+  operator-roles`, `list` and `get`, since S9b PR 5a; the writes have no
+  command yet.
 - **The egress allowlist** (the instance's, `EGRESS_READ_ROUTES` and the
   writes of `service/src/admin_http/egress.rs`): `GET` and `POST
   /admin/v1/egress-allowlist` (the page of entries; a create) and `GET`
@@ -2655,6 +2675,117 @@ silent, PR 4b decided **(pick)**:
   (`egress_allowlist_create`, `egress_allowlist_patch`), the purpose in
   `remote/config.rs` (`EgressPurpose`), the approve's check in
   `remote/decide.rs`; the commands share `remote status`'s binary file.
+
+### S9b PR 5a, the operator, credential and role binding reads, as built
+
+Built: `remote operators list CONN [--after ID]`, `remote operators get
+CONN --operator ID`, `remote credentials list CONN --operator ID [--after
+ID]`, `remote credentials get CONN --operator ID --credential ID`,
+`remote operator-roles list CONN [--after ID]` and `remote operator-roles
+get CONN --binding ID`, PR 2a's reads over the six `GET`s of
+`service/src/admin_http/operators.rs` (`/admin/v1/operators`,
+`.../operators/{admin}`, `.../operators/{admin}/credentials`,
+`.../credentials/{credential}`, `/admin/v1/operator-roles` and
+`.../operator-roles/{binding}`), each an instance `security_admin`'s. The
+writes (an operator's enrolment and disable, a credential's add and
+revoke, a binding's create, enable and disable) are later PRs (5b to 5d)
+and have no command: `create`, `enroll`, `add`, `disable`, `enable`,
+`revoke` and every other command of the three families are exit 2. Where
+the note was silent, PR 5a decided **(pick)**:
+
+- **The families and their flags**: `operators`, `credentials` and
+  `operator-roles` (the route's segment), no `--tenant` (each is the
+  instance's). `--operator` names the operator (`{admin}`): the operators
+  get's ID, and required by both credentials reads, whose routes exist
+  only under an operator; `--credential` and `--binding` are the other
+  gets' IDs. Each is a path value ([HTTP](#http)), in either form. A list
+  sends no `limit` (no `--limit`, exit 2) and takes `--after` alone.
+- **The shapes**, each exactly the members of the service's object
+  (`service/src/admin_http/objects.rs`), in its order, anything else exit
+  6:
+  - an operator (`OperatorObject`): `id`, 1 to 255 bytes (the column's
+    `CHECK (id <> '')` and octet length, `service/migrations/
+    0005_operator.sql` l.102-104; its prefix not read, IR-023 and IR-024;
+    its `id` and every `admin_id` reference also refuse the reserved actor
+    ids the service excludes (exactly `deployment_operator`, or a
+    `recovery_key:` prefix, compared byte for byte, `0009_reserved_ids_and_dormant_grants.sql`
+    l.14-31; `recovery_key` alone is valid), and every stored id refuses an
+    embedded NUL, which the database cannot store; each is exit 6);
+    `status`, `enabled` or `disabled` (l.105); `created_at`, an integer of
+    microseconds in the service's range of times (`service/migrations/
+    0007_registry_shape.sql` l.99-102), as a keyset version's times;
+  - a credential (`CredentialObject`): `id` and `admin_id`, 1 to 255 bytes
+    each (`0005_operator.sql` l.112-118), the `admin_id` the
+    `--operator`, as the service answers a credential of another operator
+    with 404; `public_identity`, `spki-sha256:` and 64 lowercase hex
+    digits; `trust_anchor_ref`, a string the column can hold (l.145-149:
+    1 to 2048 bytes, no ASCII whitespace, no control character, the egress
+    destination's rule, `is_destination`, and the service's own
+    `is_valid_trust_anchor_ref`), printed as received; `status`
+    (l.150); `revoked_at`, `null` or a time in that range
+    (`0007_registry_shape.sql` l.104-107);
+  - a credential in a page (`CredentialSummaryObject`): `id`, `admin_id`
+    (again the `--operator`), `status` and `revoked_at`, no key material;
+  - a role binding (`RoleBindingObject`): `id` and `admin_id`
+    (`0005_operator.sql` l.167-173); `role`, one of `security_admin`,
+    `trust_admin`, `client_admin`, `provider_admin` and `auditor`
+    (l.174-176); `tenant_id`, `null` (the instance) or 1 to 255 bytes
+    (l.177-180, the tenant's `CHECK (id <> '')`, `service/migrations/
+    0002_foundation.sql` l.72); `status` (l.181); `revision`, from 1
+    (l.182).
+- **The rules across members**, each the column's check, so a body the
+  store cannot hold is exit 6: a credential whose `revoked_at` is set is
+  `disabled` (`admin_credential_revoked_disabled_check`, l.154-155); a
+  binding's `tenant_id` is `null` for `security_admin`, set for
+  `trust_admin`, `client_admin` and `provider_admin`, either for `auditor`
+  (`admin_role_binding_scope_check`, l.183-184, and `AdminRole`'s scopes,
+  `service/src/persistence/registry/model.rs`). A get's `id` must be its
+  ID flag's.
+- **The pages**: `{"operators":[...],"next":...}`,
+  `{"credentials":[...],"next":...}` and
+  `{"operator_roles":[...],"next":...}`, under the 1 MiB cap, each with
+  the versions and entries pages' rule (`advances`): IDs strictly
+  increasing byte-wise and above `--after`, a non-null `next` the last
+  `id` (so never on an empty page) and a cursor the client can send back.
+  The service sets `next` when a page is full (`operations::next`), so a
+  full last page carries one and the page after it is empty with `null`.
+- **Output and exits**: as every read's: `operators: N`,
+  `operators[I].NAME: value` (`credentials`, `operator_roles`), `next:`,
+  `result: ok`, or a get's `NAME: value` lines; `--json` one JSON object.
+  A `trust_anchor_ref` is a string as any other (`\u{e9}` in text,
+  `\u00e9` in JSON). 0; 1 for the catalogue (403 for a caller without the
+  instance `security_admin` role, 404 for an operator, a credential of
+  that operator or a binding that does not exist) and another instance; 3
+  for an output that cannot be written; 6 for a body of another shape;
+  never 5. No error prints a byte of the answer.
+- **The shared bodies**: `operator`, `operators_page` (full, `next` its
+  last ID), `credential` (disabled and revoked, its `trust_anchor_ref`
+  with a quote, a backslash and a non-ASCII character),
+  `credentials_page` (a revoked and an enabled credential, `next` `null`),
+  `role_binding_instance`, `role_binding_tenant` and `operator_roles_page`
+  in `operator/tests/fixtures/admin_bodies.v1.json`, compared byte for
+  byte with the service's serializer in
+  `the_shared_bodies_are_the_serializers_output` (the pages built by
+  test-only helpers of `operators.rs`, as `EntriesPage`'s is).
+- **Where the code is**: the shapes and rules in `remote/reads.rs`
+  (`Object::operator`, `Object::credential`, `Object::operator_role`,
+  `Page::operators`, `Page::credentials`, `Page::operator_roles`,
+  `is_revocation`, `is_scope`), the routes in `remote/route.rs`; the
+  commands share `remote status`'s binary file.
+
+Left open: the writes (PRs 5b to 5d) and the approve's check of the four
+operator kinds. What the store allows and the service never writes: a
+`public_identity` in another form (the column checks only its length; the
+service derives every one as `spki-sha256:` and the hex SHA-256 of the
+key in every production write; only its test sources store another: the
+`test-support` bootstrap input, the `test-support`
+`create_admin_credential` (`service/src/persistence/registry/
+test_support.rs`, an identity string as given) and the test-only
+recovery `IssueChallenge` (`service/src/persistence/registry/
+recovery.rs`, whose plan's identity a restore enrolls as given), so a
+test that seeds one is exit 6 here), and a `disabled` credential with no
+`revoked_at` (every disable of the service sets both; the client takes
+it, as the column's check does).
 
 ## S9c, the signer seam
 

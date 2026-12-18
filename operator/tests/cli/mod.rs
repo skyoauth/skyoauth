@@ -12,8 +12,10 @@
 //! (docs/proposals/operator-cli-remote.md, S9a); the remote reads in
 //! [`remote_reads`], the decisions in [`remote_decisions`], the trust
 //! source writes in [`remote_source_writes`], the keyset version writes in
-//! [`remote_keyset_writes`] and the instance security policy's read and
-//! toggle in [`remote_policy`] (S9b).
+//! [`remote_keyset_writes`], the instance security policy's read and
+//! toggle in [`remote_policy`], the egress allowlist's reads and writes in
+//! [`remote_egress`] and [`remote_egress_writes`], and the operator,
+//! credential and role binding reads in [`remote_operators`] (S9b).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -29,6 +31,7 @@ mod remote_decisions;
 mod remote_egress;
 mod remote_egress_writes;
 mod remote_keyset_writes;
+mod remote_operators;
 mod remote_policy;
 mod remote_reads;
 mod remote_source_writes;

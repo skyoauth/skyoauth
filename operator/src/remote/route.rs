@@ -15,7 +15,12 @@
 //!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`;
 //!   and its writes (S9b PR 4b), crate-internal, each body the client's
 //!   own: `POST /admin/v1/egress-allowlist` (a create) and `PATCH
-//!   .../egress-allowlist/{entry}` (an enable or a disable).
+//!   .../egress-allowlist/{entry}` (an enable or a disable);
+//! - the instance's operators, their credentials and the role bindings
+//!   (S9b PR 5a), with no tenant: `GET /admin/v1/operators` and
+//!   `.../operators/{admin}`, `.../operators/{admin}/credentials` and
+//!   `.../credentials/{credential}`, `GET /admin/v1/operator-roles` and
+//!   `.../operator-roles/{binding}`.
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -55,6 +60,9 @@ const CANCEL: &str = "cancel";
 const REJECT: &str = "reject";
 const INSTANCE_SECURITY_POLICY: &str = "instance-security-policy";
 const EGRESS_ALLOWLIST: &str = "egress-allowlist";
+const OPERATORS: &str = "operators";
+const CREDENTIALS: &str = "credentials";
+const OPERATOR_ROLES: &str = "operator-roles";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -133,6 +141,62 @@ impl Request {
     pub fn egress_allowlist_entry(entry: &PathValue) -> Self {
         Self::get(
             &[Segment::Fixed(EGRESS_ALLOWLIST), Segment::Value(entry)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// One page of the instance's operators, after the cursor `after`, if
+    /// given.
+    #[must_use]
+    pub fn operators_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATORS)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The operator `operator`.
+    #[must_use]
+    pub fn operator(operator: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATORS), Segment::Value(operator)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// One page of the credentials of the operator `operator`, after the
+    /// cursor `after`, if given.
+    #[must_use]
+    pub fn credentials_list(operator: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&credentials(operator), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The credential `credential` of the operator `operator`.
+    #[must_use]
+    pub fn credential(operator: &PathValue, credential: &PathValue) -> Self {
+        let mut segments = credentials(operator);
+        segments.push(Segment::Value(credential));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the role bindings, after the cursor `after`, if given.
+    #[must_use]
+    pub fn operator_roles_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATOR_ROLES)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The role binding `binding`.
+    #[must_use]
+    pub fn operator_role(binding: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATOR_ROLES), Segment::Value(binding)],
             &[],
             MAX_OBJECT_BODY_BYTES,
         )
@@ -345,6 +409,16 @@ fn versions<'a>(tenant: &'a PathValue, keyset: &'a PathValue) -> Vec<Segment<'a>
     segments
 }
 
+/// The segments of an operator's credentials: `operators/{operator}/
+/// credentials`.
+fn credentials(operator: &PathValue) -> Vec<Segment<'_>> {
+    vec![
+        Segment::Fixed(OPERATORS),
+        Segment::Value(operator),
+        Segment::Fixed(CREDENTIALS),
+    ]
+}
+
 /// The body of an enable (`enabled`) or a disable: exactly
 /// `{"status":"enabled"|"disabled","expected_revision":N}`,
 /// `,"acknowledge_widening":true` before its `}` for
@@ -391,8 +465,10 @@ mod tests {
 
     // Mutants: the tenant's scope dropped or always added; a segment out
     // of order or misspelled (the egress allowlist's under a tenant, or its
-    // entry dropped); the cursor not sent, sent under another name, or with
-    // a `limit`; the query's `?` or `&` wrong; the caps swapped.
+    // entry dropped; an operator's, a credential's or a binding's dropped,
+    // or the credentials not under their operator); the cursor not sent,
+    // sent under another name, or with a `limit`; the query's `?` or `&`
+    // wrong; the caps swapped.
     #[test]
     fn each_route_is_its_path_and_cursor_alone() {
         let tenant = value("ten_a");
@@ -402,6 +478,9 @@ mod tests {
         let version = value("kver_1");
         let after = value("op_0-x");
         let entry = value("egr_0-x");
+        let admin = value("adm_0-x");
+        let credential = value("crd_9");
+        let binding = value("arb_-1");
         for (request, expected, cap) in [
             (
                 Request::operations_list(None, None),
@@ -476,6 +555,51 @@ mod tests {
             (
                 Request::egress_allowlist_entry(&entry),
                 "GET /admin/v1/egress-allowlist/egr_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::operators_list(None),
+                "GET /admin/v1/operators HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operators_list(Some(&after)),
+                "GET /admin/v1/operators?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operator(&admin),
+                "GET /admin/v1/operators/adm_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::credentials_list(&admin, None),
+                "GET /admin/v1/operators/adm_0-x/credentials HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::credentials_list(&admin, Some(&after)),
+                "GET /admin/v1/operators/adm_0-x/credentials?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::credential(&admin, &credential),
+                "GET /admin/v1/operators/adm_0-x/credentials/crd_9 HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::operator_roles_list(None),
+                "GET /admin/v1/operator-roles HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operator_roles_list(Some(&after)),
+                "GET /admin/v1/operator-roles?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operator_role(&binding),
+                "GET /admin/v1/operator-roles/arb_-1 HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {

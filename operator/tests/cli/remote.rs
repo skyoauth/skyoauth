@@ -63,6 +63,25 @@ fn status(ca: &OsStr, cert: &OsStr, key: &OsStr, more: &[&str]) -> Vec<OsString>
     arguments
 }
 
+/// The read `words` (`remote`, its family and its command) with CONN at
+/// `endpoint` and the files `ca`, `cert` and `key`, then `more`.
+pub(super) fn read_command(
+    words: &[&str],
+    endpoint: &str,
+    files: [&OsString; 3],
+    more: &[&str],
+) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = words.iter().map(OsString::from).collect();
+    arguments.extend(["--endpoint", endpoint].iter().map(OsString::from));
+    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
+        arguments.push(flag.into());
+        arguments.push(path.clone());
+    }
+    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
+    arguments.extend(more.iter().map(OsString::from));
+    arguments
+}
+
 /// A usage error: exit 2, `message` and the usage hint, nothing on
 /// standard output.
 pub(super) fn usage(message: &str) -> Run {
@@ -411,8 +430,8 @@ pub(super) mod unix {
     use crate::{
         cli::TempDir,
         remote::exchange::{
-            ClientAuth, OTHER_INSTANCE, Reply, Script, Server, good_server, identity, response,
-            server_config,
+            ClientAuth, OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, identity,
+            kept_identity, response, server_config,
         },
         support::{fixtures_dir, list, text},
     };
@@ -555,6 +574,32 @@ pub(super) mod unix {
         let text = fs::read_to_string(path).unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
         fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
+    /// Runs the read `words` with `more` after CONN against a server
+    /// answering the instance read, then `answer`; none of `hidden`
+    /// printed, nor the client's files, the endpoint or another instance.
+    /// The run, what the server saw and its endpoint.
+    pub(in crate::cli) fn ask_read(
+        words: &[&str],
+        more: &[&str],
+        answer: Vec<u8>,
+        hidden: &[&str],
+    ) -> (Run, Seen, String) {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ));
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = read_command(words, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let mut needles = files.hidden.clone();
+        needles.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
+        needles.extend(hidden.iter().map(|needle| (*needle).to_owned()));
+        let run = remote(&arguments, &needles);
+        (run, server.seen(), host)
     }
 
     /// The exit 6 of `message`, with its next line.
