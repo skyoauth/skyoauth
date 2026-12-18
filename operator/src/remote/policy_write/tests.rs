@@ -124,8 +124,10 @@ fn an_applied_toggle_is_the_policy_it_wrote() {
         let write = update(widening, flag);
         let good = policy(widening, 8);
         assert!(is_applied(answered(&write, 200, &applied(&good))));
-        // Single actor mode is checked for its type only, the audit sink
-        // members for theirs.
+        // Single actor mode is checked for its type only (the object is the
+        // read after the write, and the mode may have changed since the
+        // decision), the audit sink for a sink the store holds: none,
+        // configured and not validated, validated.
         for other in [
             good.replace(
                 r#""single_actor_mode":true"#,
@@ -135,6 +137,7 @@ fn an_applied_toggle_is_the_policy_it_wrote() {
                 r#""audit_sink_config_digest":"0a1b","audit_sink_validated_at":1790086400123456"#,
                 r#""audit_sink_config_digest":null,"audit_sink_validated_at":null"#,
             ),
+            good.replace("1790086400123456", "null"),
         ] {
             assert!(
                 is_applied(answered(&write, 200, &applied(&other))),
@@ -152,6 +155,10 @@ fn an_applied_toggle_is_the_policy_it_wrote() {
             good.replace(r#""0a1b""#, r#""""#),
             good.replace(r#""0a1b""#, "1"),
             good.replace("1790086400123456", r#""1""#),
+            // Validated without a digest, or at a time the store refuses.
+            good.replace(r#""0a1b""#, "null"),
+            good.replace("1790086400123456", "-210866803200000001"),
+            good.replace("1790086400123456", "9223372036854775807"),
             good.replace(r#","revision":8"#, ""),
             good.replace(r#""revision":8"#, r#""revision":"8""#),
             good.replace("widening_second_approver", "widening"),

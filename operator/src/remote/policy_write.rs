@@ -137,9 +137,10 @@ impl PolicyWrite {
     /// off sent without `--acknowledge-widening`, which the service
     /// refuses before it writes anything (422 `widening_not_acknowledged`,
     /// `service/src/operation/toggle.rs`), is
-    /// [`ReadFailure::Unacknowledged`]; else none. A 202 is never one: the
-    /// service queues the toggle, either way, whenever the instance is not
-    /// in single actor mode.
+    /// [`ReadFailure::Unacknowledged`], a 202 included (the service refuses
+    /// it before it queues anything); else none. A 202 to the toggle on, or
+    /// to an acknowledged toggle off, is not one: the service queues either
+    /// whenever the instance is not in single actor mode.
     const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match seen {
             Seen::Success | Seen::Pending if self.is_unacknowledged() => {

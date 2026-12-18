@@ -14,9 +14,11 @@
 //!    ([`recomputed_digest`], the preimage of public-api OQ-API-14) must
 //!    equal both its `request_digest` and `--request-digest`, its
 //!    `expected_revision` `--expected-revision`, and its `outcome` must be
-//!    `pending`. Any mismatch is [`RemoteError::Mismatch`], exit 1: the
-//!    decision is not sent (the first connection's reads were). A cancel
-//!    and a reject check nothing of it.
+//!    `pending`. Every decision of an operation of the instance's alone
+//!    ([`POLICY_UPDATE_KIND`]) must be without `--tenant`
+//!    ([`Mismatch::Scope`]). Any mismatch is [`RemoteError::Mismatch`],
+//!    exit 1: the decision is not sent (the first connection's reads
+//!    were). A cancel and a reject check nothing else of it.
 //! 2. The second connection: its handshake's end-entity certificate must
 //!    be the first's, byte for byte (else exit 6, nothing sent on it);
 //!    then the instance read (a complete refusal or another instance is
@@ -63,11 +65,17 @@ use super::{
     tls::ClientTls,
 };
 
-/// What an approve's operation read does not match: the approve is never
-/// sent (exit 1).
+/// What a decision's operation read does not match: the decision is never
+/// sent (exit 1). Each but [`Mismatch::Scope`] is an approve's only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mismatch {
+    /// The operation is of an instance-only kind ([`POLICY_UPDATE_KIND`])
+    /// and the decision has `--tenant`: the service never makes such an
+    /// operation under a tenant (`service/src/operation/mod.rs`,
+    /// `requester_role`, which refuses the toggle's kind with a tenant), so
+    /// no decision of it is the service's to answer.
+    Scope,
     /// The digest recomputed from the operation's envelope is not its
     /// `request_digest`.
     Digest,
@@ -82,6 +90,9 @@ pub enum Mismatch {
 impl fmt::Display for Mismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Scope => {
+                "the operation's kind is the instance's alone, and the decision has --tenant"
+            }
             Self::Digest => {
                 "the operation's request_digest is not the digest of its envelope as read"
             }
@@ -190,12 +201,17 @@ impl Decision {
         }
     }
 
-    /// Checks the reviewed `operation` against what the decision requires.
+    /// Checks the reviewed `operation` against what the decision requires:
+    /// its scope (every decision), then an approve's digest, revision and
+    /// outcome.
     ///
     /// # Errors
     ///
     /// [`RemoteError::Mismatch`]: the decision must not be sent.
     pub fn check(&self, operation: &Object) -> Result<(), RemoteError> {
+        if self.tenant.is_some() && text(operation, "kind") == Some(POLICY_UPDATE_KIND) {
+            return Err(RemoteError::Mismatch(Mismatch::Scope));
+        }
         let DecisionKind::Approve {
             request_digest,
             expected_revision,
@@ -384,7 +400,8 @@ pub fn decide(
 /// instance security policy of its read's shape, its
 /// `widening_second_approver` the one of the operation's `plan` (which
 /// must be the toggle's exact two members, [`toggle_plan`]), at the
-/// revision its write leaves; its `instance_id` and `single_actor_mode`
+/// revision its write leaves (a decision of it with `--tenant` is never
+/// sent: [`Mismatch::Scope`]); its `instance_id` and `single_actor_mode`
 /// are not compared.
 fn is_of_kind(
     kind: &str,

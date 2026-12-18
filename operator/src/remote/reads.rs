@@ -23,7 +23,9 @@
 //!   `--instance-id`), `widening_second_approver` and `single_actor_mode`
 //!   (each `true` or `false`), `audit_sink_config_digest` (lowercase
 //!   hexadecimal of at least one byte, or `null`), `audit_sink_validated_at`
-//!   (an integer or `null`) and `revision` (an integer of at least 1).
+//!   (`null`, or a stored time when the digest is not `null`: only a
+//!   configured sink can have been validated) and `revision` (an integer
+//!   of at least 1).
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}` or `{"versions":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
@@ -141,7 +143,8 @@ const KEYSET_VERSION: [(&str, Kind); 9] = [
 
 /// The instance security policy's members (`service/src/admin_http/objects.rs`,
 /// `PolicyObject`): the audit sink's digest is a hexadecimal string of
-/// bytes, which the store holds non-empty.
+/// bytes, which the store holds non-empty; its validation time is checked
+/// with the digest ([`is_sink`]).
 const POLICY: [(&str, Kind); 6] = [
     ("instance_id", Kind::Text),
     ("widening_second_approver", Kind::Bool),
@@ -155,10 +158,15 @@ const POLICY: [(&str, Kind); 6] = [
 /// microseconds from the Unix epoch: a copy of the service's
 /// `EARLIEST_MICROSECONDS` (`service/src/persistence/registry/model.rs`,
 /// PostgreSQL's earliest `timestamptz`), which the client cannot import.
+/// It is also the lower bound of every stored time, the policy's
+/// `audit_sink_validated_at` included
+/// (`service/migrations/0007_registry_shape.sql` l.69-72:
+/// `>= timestamptz '4714-11-24 00:00:00+00 BC'`).
 const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
 
 /// The latest such time: a copy of the service's `LATEST_MICROSECONDS`
-/// (the same file), `i64::MAX - 1`.
+/// (the same file), `i64::MAX - 1`, the upper bound of the same checks
+/// (`<= timestamptz '294247-01-10 04:00:54.775806+00'`).
 const LATEST_MICROSECONDS: i64 = i64::MAX - 1;
 
 /// The name of the operations page's array.
@@ -259,6 +267,7 @@ impl Object {
     pub fn policy(body: &[u8], instance: &InstanceId) -> Result<Self, RemoteError> {
         let object = parse(body)
             .and_then(|value| checked(value, &POLICY, &[(INSTANCE_ID, &instance_of(instance))]))
+            .filter(|object| is_sink(object.members()))
             .ok_or(SHAPE)?;
         Ok(object)
     }
@@ -316,12 +325,13 @@ impl Object {
     /// Whether `value` is an instance security policy object, of the
     /// instance `instance` when given (a policy write's applied `object`,
     /// [`super::policy_write`]; an approve's names no instance,
-    /// [`super::decide`]); checked borrowed.
+    /// [`super::decide`]); checked borrowed, as [`Object::policy`] checks a
+    /// read's ([`is_sink`] too).
     pub(crate) fn is_policy(value: &Value, instance: Option<&InstanceId>) -> bool {
         let pinned = instance.map(instance_of);
         let pinned = pinned.as_ref().map(|id| (INSTANCE_ID, id));
         matches!(value, Value::Object(members)
-            if fits(members, &POLICY, pinned.as_slice()))
+            if fits(members, &POLICY, pinned.as_slice()) && is_sink(members))
     }
 
     /// The object's `id`, its first member.
@@ -475,17 +485,41 @@ fn in_window(members: &[(String, Value)]) -> bool {
 /// window, and a create's body's (`body::keyset_body`: the service refuses
 /// any other, 400).
 pub(super) fn is_window(effective: &Value, expires: &Value) -> bool {
-    // A time of the range, as an integer.
-    let time = |value: &Value| match value {
+    match expires {
+        Value::Null => time(effective).is_some(),
+        _ => matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start),
+    }
+}
+
+/// `value` as a stored time: an integer from [`EARLIEST_MICROSECONDS`] to
+/// [`LATEST_MICROSECONDS`].
+fn time(value: &Value) -> Option<i64> {
+    match value {
         Value::Number(text) => text
             .parse::<i64>()
             .ok()
             .filter(|at| (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(at)),
         _ => None,
-    };
-    match expires {
-        Value::Null => time(effective).is_some(),
-        _ => matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start),
+    }
+}
+
+/// Whether the policy of `members` (of [`POLICY`]'s shape) has an audit
+/// sink the store can hold: none, configured (`audit_sink_config_digest`)
+/// and not validated, or configured and validated at a stored time
+/// ([`time`]; `service/migrations/0007_registry_shape.sql` l.69-72). A
+/// validation time without a digest is not: "only a configured sink can
+/// have been validated" (`service/migrations/0002_foundation.sql`
+/// l.169-170). One check for the read ([`Object::policy`]) and for a
+/// write's or an approve's object ([`Object::is_policy`]).
+fn is_sink(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| json::member_in(members, name);
+    match member("audit_sink_validated_at") {
+        Some(Value::Null) => true,
+        Some(at) => {
+            matches!(member("audit_sink_config_digest"), Some(Value::String(_)))
+                && time(at).is_some()
+        }
+        None => false,
     }
 }
 

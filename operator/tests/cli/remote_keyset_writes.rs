@@ -1207,6 +1207,24 @@ mod unix {
             );
             assert_eq!(seen.requests.len(), 2);
         }
+        // With the flag given, the hint to give it is not repeated.
+        for command in ["create", "enable"] {
+            let code = "widening_not_acknowledged";
+            let (printed, _) = run(
+                command,
+                &["--acknowledge-widening"],
+                body,
+                error("422 Unprocessable Entity", code),
+            );
+            assert_eq!(
+                printed,
+                failed(
+                    1,
+                    &format!("remote keyset-versions {command}: refused by the server: {code}")
+                ),
+                "{command}"
+            );
+        }
         let (printed, _) = run("create", &[], body, unavailable_once);
         assert_eq!(
             printed,

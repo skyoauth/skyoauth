@@ -581,7 +581,22 @@ fn the_policy_is_read_of_its_exact_shape() {
     );
     assert_ne!(unset, body);
     assert!(Object::policy(unset.as_bytes(), &instance).is_ok());
+    // A configured sink not validated yet; one validated at either bound
+    // of a stored time (`service/migrations/0007_registry_shape.sql`).
+    for good in [
+        body.replace("1790086400123456", "null"),
+        body.replace("1790086400123456", "-210866803200000000"),
+        body.replace("1790086400123456", "9223372036854775806"),
+    ] {
+        assert_ne!(good, body);
+        assert!(Object::policy(good.as_bytes(), &instance).is_ok(), "{good}");
+    }
     for bad in [
+        // Validated without a digest (only a configured sink can have been
+        // validated), or at a time the store refuses.
+        body.replace(r#""0a1bff""#, "null"),
+        body.replace("1790086400123456", "-210866803200000001"),
+        body.replace("1790086400123456", "9223372036854775807"),
         body.replace(r#""single_actor_mode":true"#, r#""single_actor_mode":null"#),
         body.replace(
             r#""widening_second_approver":true"#,

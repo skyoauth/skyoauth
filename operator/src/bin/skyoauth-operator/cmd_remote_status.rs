@@ -564,7 +564,8 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
 }
 
 /// The failure of a trust source write: exit 1 for a refusal, with the
-/// hint of a `widening_not_acknowledged`, a `stale_revision` or (a create)
+/// hint of a `widening_not_acknowledged` (a create or an update sent
+/// without `--acknowledge-widening`), a `stale_revision` or (a create)
 /// a `conflict`; exit 5 when it was sent and its outcome is unknown, with
 /// the reads that reconcile it (a status the service never answers to a
 /// write sent without `--acknowledge-widening`, which contradicts it, with
@@ -587,11 +588,23 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
     }
     let create = matches!(write, SourceWriteFlags::Create { .. });
     let disable = matches!(write, SourceWriteFlags::Disable { .. });
+    // The widening hint repeats with the flag: never once it was given.
+    let acknowledged = matches!(
+        write,
+        SourceWriteFlags::Create {
+            acknowledge_widening: true,
+            ..
+        } | SourceWriteFlags::Update {
+            acknowledge_widening: true,
+            ..
+        }
+    );
     match error {
-        RemoteError::Refused("widening_not_acknowledged") if !disable => Failure::Refused(message)
-            .with_line(
+        RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
+            Failure::Refused(message).with_line(
                 "this write widens access: review it, then repeat with --acknowledge-widening",
-            ),
+            )
+        }
         RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
             "if an earlier attempt of this write may have committed, read the object and compare \
              its revision and values before writing again (remote trust-sources get)",
@@ -879,7 +892,8 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
 
 /// The failure of a keyset version write, as [`source_written`]'s: exit 1
 /// for a refusal, with the hint of a `widening_not_acknowledged` (a create,
-/// an enable), a `stale_revision` (an enable, a disable) or a `conflict`
+/// an enable, sent without `--acknowledge-widening`), a `stale_revision`
+/// (an enable, a disable) or a `conflict`
 /// (a create); exit 5 when it was sent and its outcome is unknown, with
 /// the reads that reconcile it (a 2xx status, whole or failed after its
 /// status line, to a write the service refuses, which contradicts it,
@@ -905,11 +919,23 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
     }
     let create = matches!(write, KeysetWriteFlags::Create { .. });
     let disable = matches!(write, KeysetWriteFlags::Disable { .. });
+    // The widening hint repeats with the flag: never once it was given.
+    let acknowledged = matches!(
+        write,
+        KeysetWriteFlags::Create {
+            acknowledge_widening: true,
+            ..
+        } | KeysetWriteFlags::Enable {
+            acknowledge_widening: true,
+            ..
+        }
+    );
     match error {
-        RemoteError::Refused("widening_not_acknowledged") if !disable => Failure::Refused(message)
-            .with_line(
+        RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
+            Failure::Refused(message).with_line(
                 "this write widens access: review it, then repeat with --acknowledge-widening",
-            ),
+            )
+        }
         RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
             "if an earlier attempt of this write may have committed, read the object and compare \
              its revision and values before writing again (remote keyset-versions get)",
@@ -1010,7 +1036,8 @@ const fn policy_reconcile(write: &PolicyWrite) -> &'static str {
 
 /// The failure of the toggle, as [`keyset_written`]'s: exit 1 for a
 /// refusal, with the hint of a `widening_not_acknowledged` (the toggle to
-/// `false` only: the toggle to `true` needs no acknowledgement) or a
+/// `false` sent without `--acknowledge-widening` only: the toggle to `true`
+/// needs no acknowledgement, and the flag given is not repeated) or a
 /// `stale_revision`; exit 5 when it was sent and its outcome is unknown,
 /// with the reads that reconcile it ([`POLICY_CONTRADICTED`] for a 2xx to
 /// the unacknowledged toggle to `false`); else 6.
@@ -1024,7 +1051,7 @@ fn policy_written(write: &PolicyWrite, error: RemoteError) -> Failure {
         return Failure::Unknown(message).with_line(policy_reconcile(write));
     }
     match error {
-        RemoteError::Refused("widening_not_acknowledged") if !write.widening_second_approver() => {
+        RemoteError::Refused("widening_not_acknowledged") if write.is_unacknowledged() => {
             Failure::Refused(message).with_line(
                 "this write widens access: review it, then repeat with --acknowledge-widening",
             )

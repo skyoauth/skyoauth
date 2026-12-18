@@ -14,17 +14,23 @@ const SECOND: &str = "rfGDGadjVVEfVtwqIUIrGoCiFjGqAMBb5yAQi_-Z3aM";
 /// The operation read of OQ-API-14's first vector, with `digest`,
 /// `revision` as its `expected_revision` and `outcome`.
 fn first(digest: &str, revision: &str, outcome: &str) -> Object {
+    first_of(None, digest, revision, outcome)
+}
+
+/// [`first`], of `tenant` (the instance's for `None`).
+fn first_of(tenant: Option<&str>, digest: &str, revision: &str, outcome: &str) -> Object {
+    let tenant_id = tenant.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
     let body = format!(
         concat!(
-            r#"{{"id":"op_1","tenant_id":null,"actor_id":"adm_1","#,
+            r#"{{"id":"op_1","tenant_id":{},"actor_id":"adm_1","#,
             r#""kind":"instance_security_policy_update","request_digest":"{}","#,
             r#""expected_revision":{},"expires_at":1790086400123456,"#,
             r#""plan":"{{\"requester_credential_id\":\"crd_1\",\"widening_second_approver\":true}}","#,
             r#""outcome":"{}","revision":1}}"#
         ),
-        digest, revision, outcome
+        tenant_id, digest, revision, outcome
     );
-    Object::operation(body.as_bytes(), None, &value("op_1")).unwrap()
+    Object::operation(body.as_bytes(), tenant.map(value).as_ref(), &value("op_1")).unwrap()
 }
 
 /// The operation read of OQ-API-14's second vector: a tenant's, its plan's
@@ -137,6 +143,43 @@ fn an_approve_is_checked_against_its_review() {
     for kind in [DecisionKind::Cancel, DecisionKind::Reject] {
         assert_eq!(revoke(kind).check(&first(SECOND, "3", "applied")), Ok(()));
     }
+}
+
+// Mutants: the scope check dropped, made an approve's only, put after the
+// approve's other checks, or applied to a tenant's operation of another
+// kind or to the instance's toggle without `--tenant`.
+#[test]
+fn a_decision_of_the_instances_toggle_with_tenant_is_never_sent() {
+    // A tenant's toggle, as a tenant's read would answer it: its digest its
+    // envelope's, every other check passing.
+    let digest = recomputed_digest(&first_of(Some("ten_a"), FIRST, "3", "pending")).unwrap();
+    let scoped = first_of(Some("ten_a"), &digest, "3", "pending");
+    let with_tenant = |kind| Decision {
+        tenant: Some(value("ten_a")),
+        ..revoke(kind)
+    };
+    let approve_kind = approve(&digest, "3").kind;
+    for kind in [approve_kind, DecisionKind::Cancel, DecisionKind::Reject] {
+        assert_eq!(
+            with_tenant(kind).check(&scoped),
+            Err(RemoteError::Mismatch(Mismatch::Scope))
+        );
+    }
+    // Before the approve's own checks: of another digest too.
+    assert_eq!(
+        with_tenant(approve(SECOND, "4").kind).check(&scoped),
+        Err(RemoteError::Mismatch(Mismatch::Scope))
+    );
+    // The instance's toggle without `--tenant`, and a tenant's trust source
+    // update with it: checked as before.
+    assert_eq!(
+        approve(FIRST, "3").check(&first(FIRST, "3", "pending")),
+        Ok(())
+    );
+    assert_eq!(
+        with_tenant(approve(SECOND, "0").kind).check(&second()),
+        Ok(())
+    );
 }
 
 // Mutants: the answer's status, member names, order or count not checked;
@@ -582,6 +625,10 @@ fn a_mismatch_says_the_decision_was_not_sent() {
             "the operation's expected_revision is not --expected-revision",
         ),
         (Mismatch::Outcome, "the operation is not pending"),
+        (
+            Mismatch::Scope,
+            "the operation's kind is the instance's alone, and the decision has --tenant",
+        ),
     ] {
         assert_eq!(
             RemoteError::Mismatch(mismatch).to_string(),
@@ -657,7 +704,8 @@ fn a_policy_approves_object_is_the_policy_of_its_plan() {
             .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(&good))
             .unwrap();
         assert_eq!(shown.members()[1].1, json::parse(good.as_bytes()).unwrap());
-        // Either single actor mode, either audit sink: not compared.
+        // Either single actor mode, any audit sink the store holds (none,
+        // configured and not validated, validated): not compared.
         for other in [
             good.replace(
                 r#""single_actor_mode":false"#,
@@ -666,6 +714,18 @@ fn a_policy_approves_object_is_the_policy_of_its_plan() {
             good.replace(
                 r#""audit_sink_config_digest":"00ff","audit_sink_validated_at":-1"#,
                 r#""audit_sink_config_digest":null,"audit_sink_validated_at":null"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":null"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":-210866803200000000"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":9223372036854775806"#,
             ),
         ] {
             assert!(
@@ -696,6 +756,16 @@ fn a_policy_approves_object_is_the_policy_of_its_plan() {
             good.replace(r#""00ff""#, r#""""#),
             good.replace(r#","revision":4"#, ""),
             good.replace(r#""instance_id":"inst_1""#, r#""instance_id":null"#),
+            // Validated without a digest, or at a time the store refuses.
+            good.replace(r#""00ff""#, "null"),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":-210866803200000001"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":9223372036854775807"#,
+            ),
         ];
         for object in &objects {
             assert_eq!(

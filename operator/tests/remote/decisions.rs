@@ -679,6 +679,16 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             ),
             Err(shape),
         ),
+        // Validated without a digest: the store holds no such policy.
+        (
+            good_approve(),
+            instance_operation(),
+            applied(
+                "op_instance_1",
+                &toggled_policy().replace(r#""0a1bff""#, "null"),
+            ),
+            Err(shape),
+        ),
         // A trust source update: its object a trust source of the tenant.
         (
             tenant_approve(),

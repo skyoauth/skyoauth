@@ -11,9 +11,10 @@
 //! policy printed (`--json` too), another instance's policy exit 6; the
 //! update's exact body, the applied policy and `result: applied`, the
 //! pending operation; a 2xx to the toggle off without
-//! `--acknowledge-widening` exit 5 (a 2xx to the toggle on, or a 202, never
-//! is); each refusal's hint; each unknown outcome's reconcile; exit 3 or 5
-//! when the output cannot be written. Every run is checked as
+//! `--acknowledge-widening`, a 202 included, exit 5 (a 2xx to the toggle
+//! on, or to an acknowledged toggle off, never is); each refusal's hint;
+//! each unknown outcome's reconcile; exit 3 or 5 when the output cannot be
+//! written. Every run is checked as
 //! `super::remote::remote` checks one.
 
 use std::ffi::OsString;
@@ -392,11 +393,25 @@ mod unix {
             format!("{},\"result\":\"ok\"}}\n", &policy[..policy.len() - 1])
         );
         let other = policy.replace(INSTANCE, OTHER_INSTANCE);
-        let no_digest = policy.replace(r#""0a1bff""#, "null");
-        let (printed, _) = run("get", "", &[], response("200 OK", &no_digest));
-        assert_eq!(printed.code, 0, "{printed:?}");
+        // A sink configured and not validated, and none: read. (The shared
+        // policy's is configured and validated.)
+        for body in [
+            policy.replace("1790086400123456", "null"),
+            policy.replace(
+                r#""0a1bff","audit_sink_validated_at":1790086400123456"#,
+                r#"null,"audit_sink_validated_at":null"#,
+            ),
+        ] {
+            assert_ne!(body, policy);
+            let (printed, _) = run("get", "", &[], response("200 OK", &body));
+            assert_eq!(printed.code, 0, "{body}: {printed:?}");
+        }
         for body in [
             other,
+            // Validated without a digest: only a configured sink can have
+            // been validated.
+            policy.replace(r#""0a1bff""#, "null"),
+            policy.replace("1790086400123456", "9223372036854775807"),
             policy.replace(r#""0a1bff""#, r#""0A1BFF""#),
             policy.replace(r#""0a1bff""#, r#""0a1""#),
             policy.replace(r#""revision":8"#, r#""revision":0"#),
@@ -422,7 +437,8 @@ mod unix {
     // Mutants: the body's members, their order or the acknowledgement
     // wrong (sent without the flag, or dropped with it); the applied policy
     // printed in another form, or `--json` ignored; a pending answer
-    // printed as applied; another method or path.
+    // printed as applied; another method or path; `single_actor_mode`
+    // required to be `true` in an applied answer.
     #[test]
     fn each_toggle_prints_its_answer() {
         for (value, on) in [("true", true), ("false", false)] {
@@ -483,6 +499,20 @@ mod unix {
         );
         assert_eq!(printed.code, 0, "{printed:?}");
         assert!(seen.requests[1].ends_with(sent("true", false).as_bytes()));
+        // An applied policy out of single actor mode is accepted: the
+        // object is the read after the write, and the mode may have changed
+        // since the decision (lead ruling).
+        let off = policy_at(true, 8).replace(
+            r#""single_actor_mode":true"#,
+            r#""single_actor_mode":false"#,
+        );
+        assert_ne!(off, policy_at(true, 8));
+        let (printed, _) = run("update", "true", &[], response("200 OK", &applied(&off)));
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(
+            printed.stdout.contains("single_actor_mode: false\n"),
+            "{printed:?}"
+        );
     }
 
     /// The message and hint of a 2xx (success) status to the toggle off
@@ -561,30 +591,41 @@ mod unix {
     // another instance written to.
     #[test]
     fn each_refusal_of_the_toggle_has_its_exit_and_hint() {
-        for (value, status, code, hint) in [
+        let flag = &["--acknowledge-widening"][..];
+        for (value, more, status, code, hint) in [
             (
                 "false",
+                &[][..],
                 "422 Unprocessable Entity",
                 "widening_not_acknowledged",
                 Some(WIDENING),
             ),
+            // With the flag given, the hint to give it is not repeated.
             (
-                "true",
+                "false",
+                flag,
                 "422 Unprocessable Entity",
                 "widening_not_acknowledged",
                 None,
             ),
-            ("true", "409 Conflict", "stale_revision", Some(STALE)),
-            ("false", "409 Conflict", "stale_revision", Some(STALE)),
-            ("true", "404 Not Found", "not_found", None),
-            ("true", "403 Forbidden", "forbidden", None),
+            (
+                "true",
+                &[],
+                "422 Unprocessable Entity",
+                "widening_not_acknowledged",
+                None,
+            ),
+            ("true", &[], "409 Conflict", "stale_revision", Some(STALE)),
+            ("false", flag, "409 Conflict", "stale_revision", Some(STALE)),
+            ("true", &[], "404 Not Found", "not_found", None),
+            ("true", &[], "403 Forbidden", "forbidden", None),
         ] {
-            let (printed, seen) = run("update", value, &[], error(status, code));
+            let (printed, seen) = run("update", value, more, error(status, code));
             let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
             assert_eq!(
                 printed,
                 failed(1, &format!("{UPDATE}: refused by the server: {code}{line}")),
-                "{value} {code}"
+                "{value} {more:?} {code}"
             );
             assert_eq!(seen.requests.len(), 2);
         }
@@ -667,6 +708,11 @@ mod unix {
                 &applied(&policy_at(true, 8).replace(INSTANCE, OTHER_INSTANCE)),
             ),
             response("201 Created", &applied(&policy_at(true, 8))),
+            // Validated without a digest: the store holds no such policy.
+            response(
+                "200 OK",
+                &applied(&policy_at(true, 8).replace(r#""0a1bff""#, "null")),
+            ),
             response("202 Accepted", &pending(false).0),
             response("202 Accepted", &other_kind),
             response(

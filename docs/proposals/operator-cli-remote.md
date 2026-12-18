@@ -167,8 +167,13 @@ A `remote` command family in the existing binary, built on a library
    [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)). Then PR
    2a, the keyset-version reads (`remote keyset-versions list` and `get`,
    and the approve's check of a keyset version; built,
-   [as built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the
-   keyset-version writes are the next PR.
+   [as built](#s9b-pr-2a-the-keyset-version-reads-as-built)); PR 2b,
+   the keyset-version writes (`remote keyset-versions create`, `enable`
+   and `disable`; built,
+   [as built](#s9b-pr-2b-the-keyset-version-writes-as-built)); PR 3, the
+   instance security policy (`remote instance-security-policy get` and
+   `update`, and the approve's check of the policy; built,
+   [as built](#s9b-pr-3-the-instance-security-policy-commands-as-built)).
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -1686,7 +1691,8 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   (`--json`: those four and `"result":"pending"`), exit 0, never "applied"
   or "created".
 - **Messages**: exit 1 adds the hint of `widening_not_acknowledged`
-  (create, update: "this write widens access: review it, then repeat with
+  (create, update, sent without `--acknowledge-widening`, since S9b PR 3:
+  "this write widens access: review it, then repeat with
   --acknowledge-widening"), of `stale_revision` (update, disable: read
   the object and compare its revision and values, `remote trust-sources
   get`) and of `conflict` (create: find the source by its natural key, its
@@ -2111,7 +2117,8 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   `algorithms` (their order and duplicates as stored, not verified), and
   a pending operation's plan beyond its `source_id` (JSON text to decode
   as the reconcile does).
-- **Messages**: exit 1 adds the widening hint (create, enable), the
+- **Messages**: exit 1 adds the widening hint (create, enable, sent
+  without `--acknowledge-widening`: since S9b PR 3), the
   stale hint (enable, disable, naming `remote keyset-versions get`) and
   the conflict hint (create: find it by its window, its `effective_at` and
   `expires_at`, in `remote keyset-versions list --tenant --keyset`). Exit
@@ -2237,10 +2244,21 @@ Where the note was silent, PR 3 decided **(pick)**:
   `widening_second_approver` and `single_actor_mode` (booleans),
   `audit_sink_config_digest` (lowercase hex of whole bytes, non-empty, or
   `null`: the service writes `crate::hex::lowercase` of a digest of at
-  least one byte), `audit_sink_validated_at` (an integer or `null`) and
-  `revision` (from 1: the row's `CHECK (revision >= 1)`). Any other
-  shape, another instance's policy included, is exit 6. It is printed as
-  every get prints its object (`remote/reads.rs`, `Object::policy`).
+  least one byte), `audit_sink_validated_at` (`null`, or a time of the
+  stored range, and then only with a digest) and `revision` (from 1: the
+  row's `CHECK (revision >= 1)`). The audit sink pair is the store's:
+  "only a configured sink can have been validated"
+  (`service/migrations/0002_foundation.sql` l.169-170, `CHECK
+  (audit_sink_validated_at IS NULL OR audit_sink_config_digest IS NOT
+  NULL)`), and a validation time is within
+  `service/migrations/0007_registry_shape.sql` l.69-72 (from `4714-11-24
+  00:00:00+00 BC` to `294247-01-10 04:00:54.775806+00`, the client's
+  `EARLIEST_MICROSECONDS` and `LATEST_MICROSECONDS`, the keyset version
+  window's own bounds). A configured sink not yet validated (a digest,
+  `null` time) is valid. One check (`reads::is_sink`) serves the read and
+  a write's or an approve's object. Any other shape, another instance's
+  policy included, is exit 6. It is printed as every get prints its
+  object (`remote/reads.rs`, `Object::policy`).
 - **The write**: as a keyset version enable's, one connection, the
   instance read then the write with `Connection: close`, the write
   class's waits (51 s at least, `--idle-wait` 60 s by default). The body
@@ -2259,20 +2277,21 @@ Where the note was silent, PR 3 decided **(pick)**:
   sends the toggle off without the flag as given and reports the
   service's refusal (exit 1, the widening hint); it never refuses it
   locally. The toggle on needs no acknowledgement, and its 422 (which
-  the service never answers) has no hint.
+  the service never answers) has no hint, nor has a 422 to the toggle
+  off sent with the flag.
 - **The answer**: applied is 200 only, under `single_actor_mode`
   (`toggle.rs` l.254-263): the policy of the read's exact shape, its
   `instance_id` the `--instance-id`, its `widening_second_approver` the
   value sent and its `revision` the successor of `--expected-revision`;
-  its `single_actor_mode` is checked for its type only (the toggle does
-  not change it, and the applied answer itself shows the mode the
-  service was in). Pending is 202 only (l.264-277): the operation of the
-  operation read's shape, the instance's (`tenant_id` `null`), of kind
-  `instance_security_policy_update`, `outcome` `pending`, its own
-  `revision` 1, its `expected_revision` the flag's, and its `plan` (a
-  JSON object's text) exactly the service's two members
-  (`TogglePlan::to_plan`): `requester_credential_id`, a non-empty string
-  compared with nothing, and `widening_second_approver`, the value sent.
+  its `single_actor_mode` is checked for its type only (lead ruling: the
+  object is the read after the write, and the mirrored mode can change
+  between the decision and that read). Pending is 202 only (l.264-277):
+  the operation of the operation read's shape, the instance's
+  (`tenant_id` `null`), of kind `instance_security_policy_update`,
+  `outcome` `pending`, its own `revision` 1, its `expected_revision` the
+  flag's, and its `plan` (a JSON object's text) exactly the service's two
+  members (`TogglePlan::to_plan`): `requester_credential_id`, a non-empty
+  string compared with nothing, and `widening_second_approver`, the value sent.
   Anything else is exit 5 (`ReadFailure::Shape`). The output is PR 2b's:
   the policy as the get prints it, then `result: applied`; or the
   pending lines.
@@ -2284,14 +2303,34 @@ Where the note was silent, PR 3 decided **(pick)**:
   | to `false` | with | the mode: `toggle.rs` l.254-277 | 200, the policy of `false` at N + 1 | 202 `instance_security_policy_update`, plan `false` | none |
   | to `true` | without or with | the mode, as above | 200, the policy of `true` at N + 1 | 202, plan `true` | none |
 
-  A 202 is never a contradiction: the service queues the toggle, either
-  value, whenever the instance is not in single actor mode. Every other
-  2xx, or a 2xx of another shape, is `ReadFailure::Shape` (exit 5). Not
-  compared: `single_actor_mode` beyond its type; a pending plan's
-  `requester_credential_id` (the requester's own credential, which the
-  client cannot know); the audit sink's `audit_sink_config_digest` and
-  `audit_sink_validated_at` beyond their shape (the toggle does not write
-  them); and any other instance state.
+  A 202 is not a contradiction for the toggle on or an acknowledged
+  toggle off: the service queues either whenever the instance is not in
+  single actor mode. A 202 to the unacknowledged toggle off is one (exit
+  5, `Unacknowledged`): the service refuses it before it queues anything.
+  Every other 2xx, or a 2xx of another shape, is `ReadFailure::Shape`
+  (exit 5). Not compared: `single_actor_mode` beyond its type; a pending
+  plan's `requester_credential_id` (the
+  requester's own credential, which the client cannot know); the audit
+  sink's `audit_sink_config_digest` and `audit_sink_validated_at` beyond
+  their shape and the store's pairing and range (the toggle does not
+  write them); and any other instance state.
+- **Answers the service never gives, left out** (the review's sweep,
+  round 2): each is an answer the service can give, or one the client
+  cannot tell from one it can. An applied 200 whose policy has
+  `single_actor_mode` `false`: the service applies only when the row it
+  locked is in single actor mode and its update does not write the mode,
+  but the object is the read after the write, and the mirrored mode can
+  change between the decision and that read; an exit 5 on that race is
+  worse than the contradiction it would catch (lead ruling). A 202
+  under single actor mode: the
+  pending operation carries no mode, and the mode may have changed since
+  the client last read it. A 2xx to a stale `--expected-revision`: the
+  client does not know the current revision (the write reads nothing
+  first), and a revision of 0 is exit 2 before any connection. An applied
+  200 to the value the policy already holds: the service applies it and
+  raises the revision (the reconcile text says so). A 200 where a 202 was
+  expected, or the reverse: the client does not know the mode before it
+  writes.
 - **The approve of a toggle** (`remote operations approve` of an
   `instance_security_policy_update`; [S9b PR 1b-a, the writes, as
   built](#s9b-pr-1b-a-the-writes-as-built), "The approve's object, by
@@ -2300,12 +2339,25 @@ Where the note was silent, PR 3 decided **(pick)**:
   form, else exit 5) and its `revision` the operation's
   `expected_revision` plus one (from 1). Its `instance_id` is not
   compared: the approve's answer check takes no `--instance-id`, and the
-  same connection's instance read compared the server's with it.
+  same connection's instance read compared the server's with it. The
+  toggle's operation is the instance's alone (the service refuses its
+  kind under a tenant, `service/src/operation/mod.rs`, `requester_role`),
+  so an approve, cancel or reject of it with `--tenant` is never sent:
+  exit 1 after the review, `Mismatch::Scope` ("the operation's kind is
+  the instance's alone, and the decision has --tenant"), checked before
+  the approve's digest, revision and outcome. The client has no such
+  check for the tenant kinds without `--tenant` (a tenant's operation is
+  read only under its tenant, so the read already pins its scope).
   `single_actor_mode` is not required to be either value (an approve is
   the path when the mode is off, and the mode may have changed since).
 - **Messages**: exit 1 adds the widening hint ("this write widens access:
   review it, then repeat with --acknowledge-widening") for a
-  `widening_not_acknowledged` to the toggle off, and the stale hint for
+  `widening_not_acknowledged` to the toggle off sent without
+  `--acknowledge-widening` only (`PolicyWrite::is_unacknowledged`: with
+  the flag given, or to the toggle on, the service's 422 is printed
+  without it, as the hint would repeat what was done; since S9b PR 3 the
+  trust source and keyset version writes guard theirs the same way), and
+  the stale hint for
   `stale_revision`: "if an earlier attempt of this write may have
   committed, read the policy and compare its revision and
   widening_second_approver before writing again (remote
