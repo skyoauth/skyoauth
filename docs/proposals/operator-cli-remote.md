@@ -1760,8 +1760,12 @@ Where the note was silent, PR 2a decided **(pick)**:
   `CHECK (revision >= 1)`), its status either. A mismatch is classified
   as every other approve answer not of its shape: `WriteFailed(Shape)`,
   exit 5 (the approve was sent and may
-  have been applied; reconcile with `remote operations get`). A disable
-  is not gated and answers no operation.
+  have been applied; reconcile with `remote operations get`). The two
+  trust source rules (a create at 1 from 0, an update at one past an
+  expected revision from 1) are as-built assumptions until TEST's tenant
+  trust source approve slice (PR 4) checks them against the real service
+  (lead ruling, 2026-12-18; the failure mode is the conservative exit 5). A
+  disable is not gated and answers no operation.
 - **Exits**: as PR 1a's reads: 1 for the server's catalogue and another
   instance, 6 for a body not of the route's shape; a read is never 5. An
   approve's answer that is not the version its write leaves is 5, as
