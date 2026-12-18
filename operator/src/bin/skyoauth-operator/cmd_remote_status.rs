@@ -49,7 +49,11 @@
 //! write or its flush) is exit 3 before the second connection: the
 //! decision is not sent, and the message does not say it committed.
 
-use std::io::{self, Write as _};
+use std::{
+    fs::File,
+    io::{self, Write as _},
+    os::fd::AsFd as _,
+};
 
 use skyoauth_operator::remote::{
     CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
@@ -196,6 +200,13 @@ pub fn run_decide(flags: &RemoteDecide) -> Outcome {
 /// canonical text included), flushed. Its error, of the write or of the
 /// flush, stops the decision before the second connection: the review is
 /// required before the decision is sent (exit 3).
+///
+/// It is written through a [`File`] of a duplicate of standard error's
+/// descriptor, taken under its lock, not through the lock itself: `std`
+/// takes `EBADF` on standard error for success (a closed descriptor 2, or
+/// one open read-only, would show nothing and still let the decision go),
+/// and its flush does nothing. The duplicate shares the descriptor's open
+/// file, so the review keeps its place among the other lines.
 fn review(operation: &Object) -> Result<(), RemoteError> {
     let mut lines = String::new();
     for (name, value) in operation.members() {
@@ -204,10 +215,15 @@ fn review(operation: &Object) -> Result<(), RemoteError> {
             value_text(value)
         ));
     }
-    let mut stderr = io::stderr().lock();
+    let stderr = io::stderr().lock();
     stderr
-        .write_all(lines.as_bytes())
-        .and_then(|()| stderr.flush())
+        .as_fd()
+        .try_clone_to_owned()
+        .map(File::from)
+        .and_then(|mut file| {
+            file.write_all(lines.as_bytes())?;
+            file.flush()
+        })
         .map_err(|err| RemoteError::NotReviewed(err.kind()))
 }
 

@@ -1281,7 +1281,12 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   that cannot be written) before the second connection is made, nothing
   sent, and its message says "the decision was not sent: its review
   cannot be written (KIND)", never that anything committed (lead,
-  2026-12-17, second review of PR #417). For an approve, then, in this
+  2026-12-17, second review of PR #417). The review is written through a
+  `File` of a duplicate of descriptor 2 (`as_fd().try_clone_to_owned()`,
+  under standard error's lock), not through the lock: `std` takes an
+  `EBADF` on standard error for success, so a descriptor 2 that is closed
+  or open read-only would show nothing and let the decision go (third
+  review of PR #417). For an approve, then, in this
   order: the `request_digest` recomputed from the read (OQ-API-14) must
   equal the read's own, then `--request-digest`, the read's `expected_revision`
   must equal `--expected-revision` (its text, compared with the flag's

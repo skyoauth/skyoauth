@@ -130,7 +130,7 @@ impl Object {
         operation: &PathValue,
     ) -> Result<Self, RemoteError> {
         let object = parse(body)
-            .and_then(|value| checked(value, &OPERATION, tenant_of(tenant)))
+            .and_then(|value| checked(value, &OPERATION, &tenant_of(tenant)))
             .filter(|object| object.is(operation))
             .ok_or(SHAPE)?;
         Ok(object)
@@ -149,7 +149,7 @@ impl Object {
         source: &PathValue,
     ) -> Result<Self, RemoteError> {
         let object = parse(body)
-            .and_then(|value| checked(value, &TRUST_SOURCE, Value::String(tenant.as_str().into())))
+            .and_then(|value| checked(value, &TRUST_SOURCE, &Value::String(tenant.as_str().into())))
             .filter(|object| object.is(source))
             .ok_or(SHAPE)?;
         Ok(object)
@@ -285,7 +285,7 @@ fn page(
     };
     let objects = elements
         .into_iter()
-        .map(|element| checked(element, shape, tenant.clone()).ok_or(SHAPE))
+        .map(|element| checked(element, shape, tenant).ok_or(SHAPE))
         .collect::<Result<_, _>>()?;
     Ok(Page {
         name,
@@ -296,11 +296,11 @@ fn page(
 
 /// `value` as an object of exactly the members of `shape`, in its order,
 /// each of its kind, and its `tenant_id` `tenant`.
-fn checked(value: Value, shape: &[(&str, Kind)], tenant: Value) -> Option<Object> {
+fn checked(value: Value, shape: &[(&str, Kind)], tenant: &Value) -> Option<Object> {
     let Value::Object(members) = value else {
         return None;
     };
-    fits(&members, shape, &tenant).then_some(Object(members))
+    fits(&members, shape, tenant).then_some(Object(members))
 }
 
 /// Whether `members` are exactly those of `shape`, in its order, each of

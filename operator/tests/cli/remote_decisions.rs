@@ -12,7 +12,9 @@
 //! read that reconciles it, 6 for another certificate on the second
 //! connection, 3 with the line that it committed when its output cannot be
 //! written, and 3 with nothing sent when its review cannot be written on
-//! standard error (standard output working). Every run is checked as
+//! standard error (a closed pipe, or a file open read-only, whose `EBADF`
+//! `std` would take for success; standard output working). Every run is
+//! checked as
 //! `super::remote::remote` checks one: the endpoint, a path and the key
 //! file never printed.
 
@@ -518,47 +520,69 @@ mod unix {
     }
 
     // Mutants: the review's write or flush error ignored (the decision sent
-    // without its review shown, exit 0), or taken as exit 6 or 5.
+    // without its review shown, exit 0), or taken as exit 6 or 5; the
+    // review written through standard error's lock, which takes the
+    // `EBADF` of a read-only descriptor 2 for success.
     #[test]
     fn a_decision_whose_review_fails_is_exit_3_and_not_sent() {
-        for (command, flags) in DECISIONS {
-            let fixture = tls_fixture();
-            let files = Files::new(&fixture, "client_ed25519");
-            let server = Server::start_each(vec![
-                Script::Tls(
-                    good_server(&fixture),
-                    Reply::Exchanges(vec![
-                        kept_identity(INSTANCE),
-                        response("200 OK", &operation()),
-                    ]),
-                ),
-                Script::Tls(
-                    good_server(&fixture),
-                    Reply::Exchanges(vec![
-                        kept_identity(INSTANCE),
-                        response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
-                    ]),
-                ),
-            ]);
-            let host = server.endpoint();
-            let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-            let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
-            // Standard error a pipe whose reading end is closed; standard
-            // output works.
+        for read_only in [false, true] {
+            for (command, flags) in DECISIONS {
+                review_fails(command, flags, read_only);
+            }
+        }
+    }
+
+    /// Runs `remote operations COMMAND` with standard output working and
+    /// standard error a pipe whose reading end is closed, or, when
+    /// `read_only`, a file opened only for reading: exit 3, nothing on
+    /// standard output, no second connection.
+    fn review_fails(command: &str, flags: &[&str], read_only: bool) {
+        let case = format!("{command} read-only {read_only}");
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
+        // An empty file beside the credential files, in their directory.
+        let stderr_path = files.ca.with_file_name("stderr");
+        let stderr = if read_only {
+            std::fs::write(&stderr_path, b"").unwrap();
+            std::process::Stdio::from(std::fs::File::open(&stderr_path).unwrap())
+        } else {
             let (reader, writer) = std::io::pipe().unwrap();
             drop(reader);
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
-                .args(&arguments)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(writer)
-                .output()
-                .unwrap();
-            let seen = server.seen_each();
-            assert_eq!(output.status.code(), Some(3), "{command}");
-            assert!(output.stdout.is_empty(), "{command}");
-            assert!(!seen[1].handshake, "{command}");
-            assert!(seen[1].requests.is_empty(), "{command}");
+            std::process::Stdio::from(writer)
+        };
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        assert_eq!(output.status.code(), Some(3), "{case}");
+        assert!(output.stdout.is_empty(), "{case}");
+        assert!(!seen[1].handshake, "{case}");
+        assert!(seen[1].requests.is_empty(), "{case}");
+        if read_only {
+            assert!(std::fs::read(&stderr_path).unwrap().is_empty(), "{case}");
         }
     }
 }

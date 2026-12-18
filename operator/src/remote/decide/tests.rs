@@ -240,7 +240,12 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
     };
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     let source = trust_source("ten_a", "a");
-    for kind in TRUST_SOURCE_KINDS {
+    // The code's list, and the service's kinds as it spells them: a kind
+    // misspelt in the list fails here.
+    for kind in TRUST_SOURCE_KINDS
+        .into_iter()
+        .chain(["trust_source_create", "trust_source_update"])
+    {
         let shown = tenant_approve.answer(kind, 200, &answer(&source)).unwrap();
         assert_eq!(shown.members()[0].0, "operation_id", "{kind}");
         for object in [
