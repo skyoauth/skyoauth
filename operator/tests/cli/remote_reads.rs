@@ -258,7 +258,8 @@ fn a_family_takes_list_or_get_and_the_help() {
                 format!("remote {family} needs a command (argument 3)"),
             ),
             (
-                vec!["remote", family, "create"],
+                // No family has a delete (`create` is a trust source write).
+                vec!["remote", family, "delete"],
                 format!("unknown remote {family} command (argument 3)"),
             ),
             (

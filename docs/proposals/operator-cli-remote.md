@@ -163,7 +163,8 @@ A `remote` command family in the existing binary, built on a library
    client's writes and the decisions (`remote operations approve`,
    `cancel` and `reject`; built, [as built](#s9b-pr-1b-a-the-writes-as-built));
    PR 1b-b, the operation-creating writes (`remote trust-sources create`,
-   `update` and `disable`, their `202 pending`, the `--body` file; open).
+   `update` and `disable`, their `202 pending`, the `--body` file; built,
+   [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)).
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -1427,6 +1428,87 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   the decision not sent ("The flow", above); a write whose first bytes
   were only a `KeyUpdate` reply counts as sent, a conservative exception
   ("Sent", above, and the phase table of [Timeouts](#timeouts)).
+
+### S9b PR 1b-b, the trust-source writes, as built
+
+Built: `remote trust-sources create CONN --tenant ID --body FILE
+[--acknowledge-widening]`, `update CONN --tenant ID --source ID --body
+FILE --expected-revision N [--acknowledge-widening]` and `disable CONN
+--tenant ID --source ID --expected-revision N`, over PR 1b-a's client
+write. Where the note was silent, PR 1b-b decided **(pick)**:
+
+- **The flow**: one connection, the instance read then the write, its
+  last request (`Connection: close`), with 1b-a's checks before the write
+  (no bytes waiting, the time left at least `--idle-wait`) and its count
+  of sent. A create is `POST /admin/v1/tenants/{tenant}/trust-sources`,
+  an update and a disable `PATCH .../trust-sources/{source}`. The waits
+  are the write class's, as cancel's and reject's. A refusal of the
+  instance read or another instance is exit 1, any other failure before
+  the write exit 6.
+- **The `--body` file**: read after the credential files and before any
+  connection, as a certificate file is read (a regular file, not a
+  symbolic link, the same file once opened, at most 65,536 bytes; else
+  exit 3, the message naming `--body` and the fault, never the path). Its
+  contents are checked for JSON syntax only (UTF-8 without a byte order
+  mark, exactly one object, no member name twice in one object at any
+  depth, compared after unescaping, no NUL in a string or a name, at most
+  32 arrays and objects nested, a `\u` surrogate only as a pair, nothing
+  but whitespace after it): a fault is exit 1 and names its kind, never a
+  member, a value or an offset. The server's schema is the one check of
+  the members. A top-level `acknowledge_widening` is exit 2 whether or not
+  the flag is given (only the flag acknowledges a widening), and so is a
+  top-level `expected_revision` when `--expected-revision` gives it.
+- **The body sent**: the file's bytes unchanged when no flag adds a
+  member; otherwise its trailing whitespace and final `}` taken off,
+  `,"expected_revision":N` (an update) and `,"acknowledge_widening":true`
+  (the flag) appended in that order, then `}` (no comma after the `{` of
+  an empty object). Over 65,536 bytes with the appended members is exit 3,
+  as a file over its limit (the note's exit codes for `--body`; the brief
+  had 2: a question for the lead). A disable sends exactly
+  `{"status":"disabled","expected_revision":N}`.
+- **The answer**: applied is the route's own status only, 201 for a
+  create, 200 for an update and a disable, with
+  `{"result":"applied","object":...}`, the object of the trust source
+  read's exact shape, its `tenant_id` the `--tenant`, its `id` the
+  `--source` (an update, a disable) and its `status` `disabled` (a
+  disable). Pending is 202 only, with `{"result":"pending","operation":...}`,
+  the operation of the operation read's exact shape, its `tenant_id` the
+  `--tenant`, its `outcome` `pending`, its `kind` the write's
+  (`trust_source_create`, `trust_source_update`) and, for an update, its
+  `expected_revision` the flag's. A disable is never gated, so a 202 to
+  it is not pending. Anything else, a 200 to a create or a 201 to an
+  update included, is exit 5: the write may have been applied.
+- **Output**: applied, the source's members as `remote trust-sources get`
+  prints them, then `result: applied` (`--json`: the members and
+  `"result":"applied"` last). Pending, `result: pending, not applied:
+  needs a distinct security_admin's approval` first, then the operation's
+  `operation_id`, `request_digest`, `expected_revision` and `expires_at`
+  (`--json`: those four and `"result":"pending"`), exit 0, never "applied"
+  or "created".
+- **Messages**: exit 1 adds the hint of `widening_not_acknowledged`
+  (create, update: "this write widens access: review it, then repeat with
+  --acknowledge-widening"), of `stale_revision` (update, disable: read
+  the object and compare its revision and values, `remote trust-sources
+  get`) and of `conflict` (create: find the source by its natural key, its
+  name, in `remote trust-sources list --tenant`). Exit 5 adds `Reconcile
+  first:` with the reads for the verb: for a create, the tenant's open
+  operations (every page) for a pending `trust_source_create`, then the
+  sources by name; for an update, the open operations for a pending
+  `trust_source_update`, then the source's revision; for a disable, the
+  source's revision and status. None of those reads is run by the command.
+  A write the server answered whose output cannot be written is exit 3,
+  its line neutral (the server answered; list the open operations and read
+  the source before writing again), never saying applied or created.
+- **Where the code is**: the scanner and the appended members in
+  `remote/body.rs`, the file read in `remote/credential.rs`
+  (`read_body`), the routes in `remote/route.rs`, the flow and the answer
+  checks in `remote/source_write.rs` (the operation's shape through
+  `reads.rs`'s `is_operation`); the commands share `remote status`'s
+  binary file.
+- **The command line**: with this PR every value flag also takes
+  `--flag=VALUE`, split at the first `=`, the one way to give a value that
+  begins with `--` (a request digest can); a value given as the next
+  argument still may not ([Commands](#commands)).
 
 ## S9c, the signer seam
 

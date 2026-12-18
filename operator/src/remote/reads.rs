@@ -175,6 +175,13 @@ impl Object {
         matches!(value, Value::Object(members) if fits(members, &TRUST_SOURCE, &tenant_of(tenant)))
     }
 
+    /// Whether `value` is an operation object of the instance (no
+    /// `tenant`) or of `tenant`, as a `get` reads one (a write's pending
+    /// `operation`, [`super::source_write`]); checked borrowed.
+    pub(crate) fn is_operation(value: &Value, tenant: Option<&PathValue>) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &OPERATION, &tenant_of(tenant)))
+    }
+
     /// Whether the object's `id` (its first member) is `id`.
     fn is(&self, id: &PathValue) -> bool {
         self.0

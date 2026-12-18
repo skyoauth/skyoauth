@@ -13,11 +13,15 @@
 //!   that one is sent only after its review: `POST .../operations/
 //!   {operation}/approve`, `.../cancel` and `.../reject`, instance and
 //!   tenant.
+//! - the trust source writes (S9b PR 1b-b), crate-internal so that a body
+//!   is sent only once checked: `POST .../trust-sources` (a create),
+//!   `PATCH .../trust-sources/{source}` (an update, and the short
+//!   disable).
 //!
 //! A list sends no `limit` (the lead's ruling of 2026-12-17: the server's
 //! default page): its query is `after=<cursor>` when a cursor is given,
 //! else none. Its page is at most [`MAX_PAGE_BODY_BYTES`], a single object
-//! at most [`MAX_OBJECT_BODY_BYTES`], a decision's answer at most
+//! at most [`MAX_OBJECT_BODY_BYTES`], a write's answer at most
 //! [`MAX_WRITE_BODY_BYTES`].
 
 use super::{
@@ -102,6 +106,44 @@ impl Request {
         Self::decision(tenant, operation, REJECT, b"{}".to_vec())
     }
 
+    /// The create of a trust source of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/trust-sources` with `body`, the
+    /// `--body` file as [`source_body`](super::body::source_body) made it.
+    pub(crate) fn trust_source_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = scope(Some(tenant));
+        segments.push(Segment::Fixed(TRUST_SOURCES));
+        Self::post(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the trust source `source` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}` with
+    /// `body`, as for a create.
+    pub(crate) fn trust_source_update(
+        tenant: &PathValue,
+        source: &PathValue,
+        body: Vec<u8>,
+    ) -> Self {
+        let mut segments = scope(Some(tenant));
+        segments.extend([Segment::Fixed(TRUST_SOURCES), Segment::Value(source)]);
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the trust source `source` of `tenant` (public-api
+    /// API-157's exception): the update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, no other member
+    /// (one more would make it a full replace).
+    pub(crate) fn trust_source_disable(
+        tenant: &PathValue,
+        source: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!(
+            "{{\"status\":\"disabled\",\"expected_revision\":{}}}",
+            expected_revision.get()
+        );
+        Self::trust_source_update(tenant, source, body.into_bytes())
+    }
+
     /// `POST .../operations/{operation}/{action}` with `body`.
     fn decision(
         tenant: Option<&PathValue>,
@@ -135,6 +177,7 @@ fn cursor(after: Option<&PathValue>) -> Vec<(&'static str, &PathValue)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::http::Method;
 
     fn value(text: &str) -> PathValue {
         PathValue::parse(text).unwrap()
@@ -282,5 +325,60 @@ mod tests {
         let bytes = Request::approve(None, &op, &digest, zero).bytes("h:1", true);
         assert!(bytes.ends_with(b",\"expected_revision\":0}"));
         assert_eq!(MAX_WRITE_BODY_BYTES, 1_048_576);
+    }
+
+    // Mutants: a trust source write's method swapped (`POST` for the
+    // update or the disable, `PATCH` for the create); its tenant or source
+    // dropped from the path, or swapped; the create's body or the update's
+    // changed; the short disable's body with another member, another
+    // order, another status or without its revision; the cap not the
+    // write's.
+    #[test]
+    fn each_trust_source_write_is_its_method_path_and_body() {
+        let tenant = value("ten_a");
+        let source = value("tsrc_1");
+        let revision = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let file = br#"{"name":"x"}"#.to_vec();
+        for (request, method, target, body) in [
+            (
+                Request::trust_source_create(&tenant, file.clone()),
+                Method::Post,
+                "/admin/v1/tenants/ten_a/trust-sources",
+                r#"{"name":"x"}"#,
+            ),
+            (
+                Request::trust_source_update(&tenant, &source, file),
+                Method::Patch,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+                r#"{"name":"x"}"#,
+            ),
+            (
+                Request::trust_source_disable(&tenant, &source, revision),
+                Method::Patch,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+        ] {
+            assert_eq!(request.method(), method);
+            let method = if method == Method::Post {
+                "POST"
+            } else {
+                "PATCH"
+            };
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "{method} {target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+            assert!(!format!("{request:?}").contains("ten_a"));
+        }
+        let zero = ExpectedRevision::parse("0").unwrap();
+        let bytes = Request::trust_source_disable(&tenant, &source, zero).bytes("h:1", false);
+        assert!(bytes.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":0}"));
     }
 }

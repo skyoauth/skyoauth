@@ -48,6 +48,17 @@
 //! reconciles it. A review that cannot be written (standard error, its
 //! write or its flush) is exit 3 before the second connection: the
 //! decision is not sent, and the message does not say it committed.
+//!
+//! The trust source writes (S9b, PR 1b-b: `remote trust-sources create`,
+//! `update` and `disable`) share them too: [`run_source_write`] reads the
+//! `--body` file after the credential files ([`read_body`]: exit 3 for the
+//! file; its syntax refused, exit 1; a member a flag gives in it, exit 2;
+//! over 64 KiB with the flags' members, exit 3), then sends the write after
+//! the instance read on one connection ([`write_source`]). Applied: the
+//! source's members, then `result: applied`. Pending (202): `result:
+//! pending, not applied: ...` first, then the operation's ID, digest,
+//! expected revision and expiry; exit 0. Exit 5 when the write was sent and
+//! its outcome is unknown, with the reads that reconcile it.
 
 use std::{
     fs::File,
@@ -56,14 +67,17 @@ use std::{
 };
 
 use skyoauth_operator::remote::{
-    CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, Object, Page, Remote, RemoteError, Request, Step, Waits, decide,
-    read_instance_identity, read_route,
+    BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
+    DecisionKind, Object, Page, Remote, RemoteError, Request, SourceWrite, Step, Value, Waits,
+    Written, decide, read_body, read_instance_identity, read_route, write_source,
 };
 
 use crate::{
     Failure, Outcome,
-    args::{Conn, Decide, Read, RemoteDecide, RemoteRead, RemoteStatus},
+    args::{
+        Conn, Decide, Read, RemoteDecide, RemoteRead, RemoteSourceWrite, RemoteStatus,
+        SourceWriteFlags,
+    },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
 
@@ -192,6 +206,177 @@ pub fn run_decide(flags: &RemoteDecide) -> Outcome {
             result: Ok(()),
         },
         Err(error) => decided(&flags.decide, error).into(),
+    }
+}
+
+/// A trust source write: the credential files, then the `--body` file
+/// (read and checked, its flags' members appended), then the instance read
+/// and the write on one connection; its answer printed, applied or pending.
+pub fn run_source_write(flags: &RemoteSourceWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let tenant = flags.tenant.clone();
+    let built = match &flags.write {
+        SourceWriteFlags::Create {
+            body,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            SourceWrite::create(tenant, &file, *acknowledge_widening)
+                .map_err(|error| body_failure(name, error))
+        }),
+        SourceWriteFlags::Update {
+            source,
+            body,
+            expected_revision,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            SourceWrite::update(
+                tenant,
+                source.clone(),
+                &file,
+                *expected_revision,
+                *acknowledge_widening,
+            )
+            .map_err(|error| body_failure(name, error))
+        }),
+        SourceWriteFlags::Disable {
+            source,
+            expected_revision,
+        } => Ok(SourceWrite::disable(
+            tenant,
+            source.clone(),
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_source(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(source)) => Outcome {
+            output: shown(&source, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => source_written(&flags.write, error).into(),
+    }
+}
+
+/// The failure of a `--body` file whose contents the client refuses: exit
+/// 1 for its syntax, 2 for a member a flag gives, 3 when it is too large
+/// with the flags' members.
+fn body_failure(name: &str, error: BodyError) -> Failure {
+    let message = format!("{name}: {error}");
+    match error {
+        BodyError::Syntax(_) => Failure::Refused(message),
+        BodyError::FlagMember(_) => Failure::Usage(message),
+        // `BodyError::TooLarge`, and any kind the library adds: the file,
+        // as a file over its limit is.
+        _ => Failure::Io(message),
+    }
+}
+
+/// A pending write's output (D3): `result: pending, not applied: ...`
+/// first, then the operation's `operation_id`, `request_digest`,
+/// `expected_revision` and `expires_at`; with `json`, one object of those
+/// four and `"result":"pending"`. Never "applied" or "created".
+fn pending(operation: &Object, json: bool) -> String {
+    let members: Vec<(String, Value)> = operation
+        .members()
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = match name.as_str() {
+                "id" => "operation_id",
+                "request_digest" | "expected_revision" | "expires_at" => name,
+                _ => return None,
+            };
+            Some((name.to_owned(), value.clone()))
+        })
+        .collect();
+    let mut out = String::new();
+    if json {
+        out.push('{');
+        write_json_members(&mut out, &members);
+        out.push_str(",\"result\":\"pending\"}\n");
+    } else {
+        out.push_str("result: pending, not applied: needs a distinct security_admin's approval\n");
+        for (name, value) in &members {
+            out.push_str(&format!("{name}: {}\n", value_text(value)));
+        }
+    }
+    out
+}
+
+/// What to run, after a trust source write's exit 5, before it is run
+/// again ("Reconcile first"): never run by the command itself.
+const fn reconcile(write: &SourceWriteFlags) -> &'static str {
+    match write {
+        SourceWriteFlags::Create { .. } => {
+            "Reconcile first: list the tenant's open operations with remote operations list \
+             --tenant, every page (follow next), for a pending trust_source_create of this \
+             body: one found means do not run this command again (it waits for its approval, or \
+             cancel it); then find the source by its name in remote trust-sources list --tenant, \
+             every page: a source of that name means the create committed, do not run it again. \
+             None of either does not prove nothing was written: compare before repeating."
+        }
+        SourceWriteFlags::Update { .. } => {
+            "Reconcile first: list the tenant's open operations with remote operations list \
+             --tenant, every page (follow next), for a pending trust_source_update of --source: \
+             one found means do not run this command again; then read the source with remote \
+             trust-sources get (the same --tenant and --source): its revision still \
+             --expected-revision means the update was not applied and may be run again; past it \
+             with the values sent, it committed: do not run it again; past it with other values, \
+             another write intervened: review before writing."
+        }
+        SourceWriteFlags::Disable { .. } => {
+            "Reconcile first: read the source with remote trust-sources get (the same --tenant \
+             and --source): its revision still --expected-revision means the disable was not \
+             applied and may be run again; past it and disabled, it committed: do not run it \
+             again; past it otherwise, another write intervened: review before writing."
+        }
+    }
+}
+
+/// The failure of a trust source write: exit 1 for a refusal, with the
+/// hint of a `widening_not_acknowledged`, a `stale_revision` or (a create)
+/// a `conflict`; exit 5 when it was sent and its outcome is unknown, with
+/// the reads that reconcile it; else 6.
+fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(reconcile(write));
+    }
+    let create = matches!(write, SourceWriteFlags::Create { .. });
+    let disable = matches!(write, SourceWriteFlags::Disable { .. });
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if !disable => Failure::Refused(message)
+            .with_line(
+                "this write widens access: review it, then repeat with --acknowledge-widening",
+            ),
+        RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the object and compare \
+             its revision and values before writing again (remote trust-sources get)",
+        ),
+        RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
+            "if an earlier create may have committed, find it by its natural key (its name, in \
+             remote trust-sources list --tenant)",
+        ),
+        _ => refused(name, error),
     }
 }
 

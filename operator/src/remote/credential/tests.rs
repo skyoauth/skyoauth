@@ -560,6 +560,43 @@ fn a_certificate_file_is_a_regular_file_of_at_most_64_kib() {
     }
 }
 
+// Mutants: the `--body` cap off by one; its link check dropped; its bytes
+// changed or cut; a `--body` file taken as a certificate file; its error
+// naming another flag.
+#[test]
+fn a_body_file_is_a_regular_file_of_at_most_64_kib() {
+    let dir = TempDir::new();
+    let body = |error| CredentialError::Io {
+        flag: CredentialFlag::Body,
+        problem: error,
+    };
+    let at_cap = vec![b'{'; MAX_BODY_BYTES];
+    let path = dir.file("cap.json", &at_cap, 0o644);
+    assert_eq!(read_body(&path).unwrap(), at_cap);
+    let link = dir.0.join("link.json");
+    symlink(&path, &link).unwrap();
+    assert_eq!(
+        read_body(&link).unwrap_err(),
+        body(FileProblem::SymbolicLink)
+    );
+    let over = dir.file("over.json", &[b'{'; MAX_BODY_BYTES + 1], 0o644);
+    assert_eq!(read_body(&over).unwrap_err(), body(FileProblem::TooLarge));
+    assert_eq!(
+        read_body(&dir.0).unwrap_err(),
+        body(FileProblem::NotRegularFile)
+    );
+    assert_eq!(
+        read_body(&over).unwrap_err().to_string(),
+        "--body: the file is larger than 65536 bytes"
+    );
+    let empty = dir.file("empty.json", b"", 0o600);
+    assert!(read_body(&empty).unwrap().is_empty());
+    assert_eq!(
+        CertificateChain::load(&path, CredentialFlag::Body).unwrap_err(),
+        cert_error(CredentialFlag::Body, ContentProblem::OtherSection)
+    );
+}
+
 /// The ways `bytes` could be shown: hexadecimal (lower and upper case,
 /// whole and the first 8 bytes), the start of the `Debug` of the bytes
 /// (decimal and hexadecimal), base64 (standard and URL-safe, padded and

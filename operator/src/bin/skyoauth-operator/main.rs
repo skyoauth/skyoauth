@@ -56,7 +56,11 @@
 //! operation, sent on a second connection after the operation was read
 //! on a first one, shown for review on standard error and, for an
 //! approve, checked against `--request-digest` and
-//! `--expected-revision`.
+//! `--expected-revision`. Three more write a trust source (S9b, PR 1b-b):
+//! `remote trust-sources create`, `update` and `disable`, each the instance
+//! read and then the write on one connection, the `--body` file (create,
+//! update) checked for JSON syntax and sent as given; a write left pending
+//! for a second approver exits 0 and says it was not applied.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -116,7 +120,9 @@ const EXIT_OK: u8 = 0;
 /// catalogue error of the server, or another instance ID; for a remote
 /// decision also an approve whose operation read does not match its flags,
 /// a catalogue 4xx answered to it, and `auth_unavailable` with exactly one
-/// `Retry-After: 1` (not applied, retry later).
+/// `Retry-After: 1` (not applied, retry later); for a remote trust source
+/// write also those refusals, and a `--body` file of another syntax than
+/// one JSON object's.
 const EXIT_REFUSED: u8 = 1;
 
 /// The command line is wrong: an unknown command or flag, a flag missing,
@@ -152,7 +158,9 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// `cancel`, `reject`) exits 5 once it was sent and no complete answer says
 /// whether it applied (`server_error`, another `auth_unavailable`, a
 /// failure or a malformed answer): the next line says to read the
-/// operation's outcome first.
+/// operation's outcome first. So does a remote trust source write
+/// (`remote trust-sources create`, `update`, `disable`): the next line says
+/// what to read before writing again.
 const EXIT_UNKNOWN: u8 = 5;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -298,6 +306,14 @@ fn run(command: Command) -> Outcome {
             flags.decide.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteSourceWrite(flags) => cmd_remote_status::run_source_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteSourceWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -320,6 +336,13 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::RemoteDecide(_) => Some(
             "the decision committed, but its output cannot be written: read the operation's \
              outcome with remote operations get",
+        ),
+        // Applied or pending: the server answered the write, and this text
+        // must not say which.
+        Command::RemoteSourceWrite(_) => Some(
+            "the server answered the trust source write, but its output cannot be written: list \
+             the tenant's open operations (remote operations list) and read the trust source \
+             (remote trust-sources list or get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

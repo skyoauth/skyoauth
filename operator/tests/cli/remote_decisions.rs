@@ -214,7 +214,7 @@ fn the_help_shows_the_decisions() {
         "for a trust\nsource operation, a trust source of the tenant",
         "a review that\ncannot be written is exit 3, the decision not sent.",
         "6 nothing was changed: the request was not sent (a remote decision: the\ndecision was \
-         not sent)",
+         not sent;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }

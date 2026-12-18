@@ -1,0 +1,412 @@
+//! The `--body` file of `remote trust-sources create` and `update`
+//! (`docs/proposals/operator-cli-remote.md`, "HTTP", JSON bodies, and
+//! "Commands"): checked for JSON syntax only, sent as given, the flags'
+//! members appended to it as text. The file is read by the caller (at most
+//! [`MAX_BODY_BYTES`], as the credential files are read); nothing here
+//! reads a file.
+//!
+//! # The syntax check
+//!
+//! The server's schema is the one check of the members (public-api
+//! API-157: a member or a value it refuses is its 400 `invalid_request`),
+//! so the client checks only that the file is UTF-8 without a byte order
+//! mark, exactly one JSON object (RFC 8259, whitespace around its tokens
+//! included), no member name twice in one object at any depth (compared
+//! after unescaping), no NUL in a string or a member name (`\u0000`), at
+//! most [`MAX_BODY_DEPTH`] arrays and objects nested, a `\u` escape of a
+//! surrogate only as a pair, and nothing but whitespace after the object.
+//! A fault is [`BodyError::Syntax`] (exit 1), whose message names its kind,
+//! never a member, a value, an offset or the path.
+//!
+//! # The flags' members
+//!
+//! A top-level `acknowledge_widening` is refused whether or not
+//! `--acknowledge-widening` is given: only the flag acknowledges a
+//! widening. A top-level `expected_revision` is refused when
+//! `--expected-revision` gives it. Each is [`BodyError::FlagMember`] (exit
+//! 2), nothing sent. Then, when a flag gives a member, the file's trailing
+//! whitespace and its final `}` are taken off, `,"expected_revision":N`
+//! and `,"acknowledge_widening":true` appended as their flags give them
+//! (no comma after the `{` of an empty object), then `}`; the result must
+//! still be at most [`MAX_BODY_BYTES`] ([`BodyError::TooLarge`], exit 3).
+//! A body to which no flag adds a member is the file's bytes, unchanged.
+
+use std::{collections::BTreeSet, fmt, str};
+
+use super::config::ExpectedRevision;
+
+/// The largest `--body` file, and the largest body sent from one: 65,536
+/// bytes, the server's bound of a write's body (public-api API-157).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The most arrays and objects nested in a `--body` file, its top-level
+/// object included.
+pub const MAX_BODY_DEPTH: usize = 32;
+
+/// A syntax fault of a `--body` file (exit 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Syntax {
+    /// Not UTF-8.
+    NotUtf8,
+    /// A byte order mark first.
+    ByteOrderMark,
+    /// The value is not an object (or there is none).
+    NotAnObject,
+    /// Not JSON.
+    NotJson,
+    /// A member name twice in one object.
+    DuplicateMember,
+    /// A NUL in a string or a member name.
+    Nul,
+    /// More than [`MAX_BODY_DEPTH`] arrays and objects nested.
+    TooDeep,
+    /// Something but whitespace after the object.
+    AfterValue,
+}
+
+/// A member of the file that a flag gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FlagMember {
+    /// `expected_revision`, given by `--expected-revision`.
+    ExpectedRevision,
+    /// `acknowledge_widening`, given only by `--acknowledge-widening`.
+    AcknowledgeWidening,
+}
+
+/// Why a `--body` file is not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyError {
+    /// A syntax fault: exit 1.
+    Syntax(Syntax),
+    /// The file names a member a flag gives: exit 2.
+    FlagMember(FlagMember),
+    /// The body with the flags' members is larger than [`MAX_BODY_BYTES`]:
+    /// exit 3.
+    TooLarge,
+}
+
+impl fmt::Display for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("--body: ")?;
+        match self {
+            Self::Syntax(syntax) => f.write_str(match syntax {
+                Syntax::NotUtf8 => "the file is not UTF-8",
+                Syntax::ByteOrderMark => "the file begins with a byte order mark",
+                Syntax::NotAnObject => "the file is not one JSON object",
+                Syntax::NotJson => "the file is not JSON",
+                Syntax::DuplicateMember => "the file names a member twice in one object",
+                Syntax::Nul => "the file holds a NUL in a string or a member name",
+                Syntax::TooDeep => "the file nests more than 32 arrays and objects",
+                Syntax::AfterValue => "the file has more than whitespace after its object",
+            }),
+            Self::FlagMember(FlagMember::ExpectedRevision) => f.write_str(
+                "the file names expected_revision, which --expected-revision gives: take it out \
+                 of the file",
+            ),
+            Self::FlagMember(FlagMember::AcknowledgeWidening) => f.write_str(
+                "the file names acknowledge_widening, which only --acknowledge-widening gives: \
+                 take it out of the file",
+            ),
+            Self::TooLarge => write!(
+                f,
+                "with the members its flags add, the body is larger than {MAX_BODY_BYTES} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {}
+
+/// The body sent for the `--body` file `file`: checked, then with
+/// `"expected_revision":N` when `expected_revision` is given and
+/// `"acknowledge_widening":true` when `acknowledge_widening`, appended
+/// (the module docs).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn source_body(
+    file: &[u8],
+    expected_revision: Option<ExpectedRevision>,
+    acknowledge_widening: bool,
+) -> Result<Vec<u8>, BodyError> {
+    let names = top_level_names(file).map_err(BodyError::Syntax)?;
+    if names.contains("acknowledge_widening") {
+        return Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));
+    }
+    if expected_revision.is_some() && names.contains("expected_revision") {
+        return Err(BodyError::FlagMember(FlagMember::ExpectedRevision));
+    }
+    let mut added = Vec::new();
+    if let Some(revision) = expected_revision {
+        added.push(format!("\"expected_revision\":{}", revision.get()));
+    }
+    if acknowledge_widening {
+        added.push("\"acknowledge_widening\":true".to_owned());
+    }
+    if added.is_empty() {
+        return Ok(file.to_vec());
+    }
+    // The object's final `}`, after which only whitespace follows.
+    let close = file.trim_ascii_end().len() - 1;
+    let mut body = file[..close].to_vec();
+    for (at, member) in added.iter().enumerate() {
+        if at > 0 || !names.is_empty() {
+            body.push(b',');
+        }
+        body.extend_from_slice(member.as_bytes());
+    }
+    body.push(b'}');
+    if body.len() > MAX_BODY_BYTES {
+        return Err(BodyError::TooLarge);
+    }
+    Ok(body)
+}
+
+/// The top-level member names of `file`, once it passed the syntax check.
+fn top_level_names(file: &[u8]) -> Result<BTreeSet<String>, Syntax> {
+    let text = str::from_utf8(file).map_err(|_| Syntax::NotUtf8)?;
+    if text.starts_with('\u{feff}') {
+        return Err(Syntax::ByteOrderMark);
+    }
+    let mut scanner = Scanner {
+        bytes: text.as_bytes(),
+        at: 0,
+    };
+    scanner.whitespace();
+    if scanner.peek() != Some(b'{') {
+        return Err(Syntax::NotAnObject);
+    }
+    let names = scanner.object(1)?;
+    scanner.whitespace();
+    if scanner.at != scanner.bytes.len() {
+        return Err(Syntax::AfterValue);
+    }
+    Ok(names)
+}
+
+/// A position in a file that is UTF-8.
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Scanner<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    /// The next byte, stepped over.
+    fn next(&mut self) -> Result<u8, Syntax> {
+        let byte = self.peek().ok_or(Syntax::NotJson)?;
+        self.at += 1;
+        Ok(byte)
+    }
+
+    /// Steps over `byte`, which must be next.
+    fn expect(&mut self, byte: u8) -> Result<(), Syntax> {
+        if self.next()? == byte {
+            Ok(())
+        } else {
+            Err(Syntax::NotJson)
+        }
+    }
+
+    /// Steps over JSON's whitespace: SP, HTAB, LF and CR.
+    fn whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// A value, inside `depth` arrays and objects.
+    fn value(&mut self, depth: usize) -> Result<(), Syntax> {
+        match self.peek() {
+            Some(b'{') => self.object(depth + 1).map(drop),
+            Some(b'[') => self.array(depth + 1),
+            Some(b'"') => self.string().map(drop),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b't') => self.word(b"true"),
+            Some(b'f') => self.word(b"false"),
+            Some(b'n') => self.word(b"null"),
+            _ => Err(Syntax::NotJson),
+        }
+    }
+
+    fn word(&mut self, word: &[u8]) -> Result<(), Syntax> {
+        if self.bytes[self.at..].starts_with(word) {
+            self.at += word.len();
+            Ok(())
+        } else {
+            Err(Syntax::NotJson)
+        }
+    }
+
+    /// An object, the `depth`th array or object nested: its member names.
+    fn object(&mut self, depth: usize) -> Result<BTreeSet<String>, Syntax> {
+        if depth > MAX_BODY_DEPTH {
+            return Err(Syntax::TooDeep);
+        }
+        self.expect(b'{')?;
+        let mut names = BTreeSet::new();
+        self.whitespace();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(names);
+        }
+        loop {
+            self.whitespace();
+            let name = self.string()?;
+            if !names.insert(name) {
+                return Err(Syntax::DuplicateMember);
+            }
+            self.whitespace();
+            self.expect(b':')?;
+            self.whitespace();
+            self.value(depth)?;
+            self.whitespace();
+            match self.next()? {
+                b',' => {}
+                b'}' => return Ok(names),
+                _ => return Err(Syntax::NotJson),
+            }
+        }
+    }
+
+    /// An array, the `depth`th array or object nested.
+    fn array(&mut self, depth: usize) -> Result<(), Syntax> {
+        if depth > MAX_BODY_DEPTH {
+            return Err(Syntax::TooDeep);
+        }
+        self.expect(b'[')?;
+        self.whitespace();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(());
+        }
+        loop {
+            self.whitespace();
+            self.value(depth)?;
+            self.whitespace();
+            match self.next()? {
+                b',' => {}
+                b']' => return Ok(()),
+                _ => return Err(Syntax::NotJson),
+            }
+        }
+    }
+
+    /// A string, unescaped.
+    fn string(&mut self) -> Result<String, Syntax> {
+        self.expect(b'"')?;
+        // The text is UTF-8, and each escape is a whole character: the
+        // bytes collected are UTF-8.
+        let mut out = Vec::new();
+        loop {
+            match self.next()? {
+                b'"' => return String::from_utf8(out).map_err(|_| Syntax::NotJson),
+                b'\\' => {
+                    let escaped = match self.next()? {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.unicode()?,
+                        _ => return Err(Syntax::NotJson),
+                    };
+                    if escaped == '\0' {
+                        return Err(Syntax::Nul);
+                    }
+                    out.extend_from_slice(escaped.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                0x00..=0x1f => return Err(Syntax::NotJson),
+                byte => out.push(byte),
+            }
+        }
+    }
+
+    /// The character of a `\u` escape (its `u` read): four hexadecimal
+    /// digits, a high surrogate only with a `\u` low surrogate after it.
+    fn unicode(&mut self) -> Result<char, Syntax> {
+        let high = self.code_unit()?;
+        let code = match high {
+            0xd800..=0xdbff => {
+                self.expect(b'\\')?;
+                self.expect(b'u')?;
+                let low = self.code_unit()?;
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return Err(Syntax::NotJson);
+                }
+                0x1_0000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+            }
+            code => code,
+        };
+        // A lone low surrogate is no character.
+        char::from_u32(code).ok_or(Syntax::NotJson)
+    }
+
+    /// Four hexadecimal digits, of either case.
+    fn code_unit(&mut self) -> Result<u32, Syntax> {
+        let mut unit = 0;
+        for _ in 0..4 {
+            let digit = char::from(self.next()?)
+                .to_digit(16)
+                .ok_or(Syntax::NotJson)?;
+            unit = unit << 4 | digit;
+        }
+        Ok(unit)
+    }
+
+    /// `-`? (`0` | a nonzero digit and digits), then `.` and digits, then
+    /// `e` or `E`, a sign and digits, each part but the integer optional.
+    fn number(&mut self) -> Result<(), Syntax> {
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        match self.next()? {
+            b'0' => {}
+            b'1'..=b'9' => self.digits(),
+            _ => return Err(Syntax::NotJson),
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            self.some_digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            self.some_digits()?;
+        }
+        Ok(())
+    }
+
+    /// Steps over the digits next, if any.
+    fn digits(&mut self) {
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.at += 1;
+        }
+    }
+
+    /// Steps over the digits next, at least one.
+    fn some_digits(&mut self) -> Result<(), Syntax> {
+        let start = self.at;
+        self.digits();
+        if self.at > start {
+            Ok(())
+        } else {
+            Err(Syntax::NotJson)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
