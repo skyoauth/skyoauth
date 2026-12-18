@@ -677,7 +677,14 @@ keyset-versions create`, `enable` and `disable`, are sent the same way
 syntax only; enable and disable a `--version` at an
 `--expected-revision`, with no body file), with the same exit codes; a
 create or an enable without `--acknowledge-widening` is sent and the
-service's refusal reported (exit 1), and a disable is never gated. A flag's value may also be given as `--flag=VALUE`, the one
+service's refusal reported (exit 1), and a disable is never gated.
+`remote instance-security-policy get` (Unix only) reads the instance
+security policy as the other reads do, and `remote
+instance-security-policy update` sets its `widening_second_approver`
+(`--widening-second-approver true|false` at an `--expected-revision`,
+with no body file) as a keyset version enable is sent, with the same
+exit codes; setting it to `false` without `--acknowledge-widening` is
+sent and the service's refusal reported (exit 1). A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 

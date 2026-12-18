@@ -83,6 +83,13 @@
 //!   disable's body is the client's own. The answer is [`Written`], the
 //!   applied version checked against the keyset version read's shape of
 //!   the `--tenant` and the `--keyset`, or the pending operation.
+//! - S9b PR 3, the instance security policy: its read
+//!   ([`Request::instance_security_policy`], [`Object::policy`], of the
+//!   `--instance-id`) by [`read_route`] as the others, and its toggle,
+//!   [`write_policy`] (`remote instance-security-policy update`, a
+//!   [`PolicyWrite`]), one connection as [`write_keyset`]'s, its body the
+//!   client's own. The answer is [`Written`]: the applied policy or the
+//!   pending operation of [`POLICY_UPDATE_KIND`].
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -107,6 +114,8 @@ mod keyset_write;
 pub mod output;
 #[cfg(unix)]
 mod pem;
+#[cfg(unix)]
+mod policy_write;
 #[cfg(unix)]
 mod reads;
 #[cfg(unix)]
@@ -155,6 +164,8 @@ pub use json::{MAX_DEPTH, Value};
 pub use keyset_write::{
     KEYSET_CREATE_KIND, KEYSET_ENABLE_KIND, KeysetVerb, KeysetWrite, write_keyset,
 };
+#[cfg(unix)]
+pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]
 pub use reads::{Object, Page};
 #[cfg(unix)]

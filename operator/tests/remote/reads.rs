@@ -167,6 +167,10 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
             "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1",
         ),
+        (
+            Request::instance_security_policy(),
+            "/admin/v1/instance-security-policy",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -516,4 +520,104 @@ fn the_services_own_bodies_are_read() {
     assert!(
         Object::keyset_version(expiring.as_bytes(), &tenant, &id("tks_2"), &id("tkv_1")).is_err()
     );
+
+    // The pending toggle to `false`: an instance operation.
+    let body = shared_body("policy_open");
+    let toggle = Object::operation(body.as_bytes(), None, &id("op_policy_1")).unwrap();
+    assert_eq!(
+        *member(&toggle, "plan"),
+        text(r#"{"requester_credential_id":"crd_2","widening_second_approver":false}"#)
+    );
+}
+
+/// The instance of the shared fixture's `policy`: the CLI tests'.
+const POLICY_INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
+
+// Mutants: the policy's shape drifting from the service's (a member
+// renamed, reordered, missing or one more; a bool taken for `null` or a
+// string; the digest of upper case, odd length or empty taken; a
+// `revision` of 0 taken); its `instance_id` not compared with
+// `--instance-id`.
+#[test]
+fn the_policy_is_read_of_its_exact_shape() {
+    let instance = InstanceId::parse(POLICY_INSTANCE).unwrap();
+    let body = shared_body("policy");
+    let run = read(
+        &Request::instance_security_policy(),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let policy = Object::policy(received.as_bytes(), &instance).unwrap();
+    assert_eq!(
+        policy
+            .members()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "instance_id",
+            "widening_second_approver",
+            "single_actor_mode",
+            "audit_sink_config_digest",
+            "audit_sink_validated_at",
+            "revision",
+        ]
+    );
+    assert_eq!(
+        *member(&policy, "widening_second_approver"),
+        Value::Bool(true)
+    );
+    assert_eq!(*member(&policy, "audit_sink_config_digest"), text("0a1bff"));
+    assert_eq!(*member(&policy, "revision"), Value::Number("8".to_owned()));
+    // Another instance's policy is not this one's.
+    let other = InstanceId::parse(INSTANCE).unwrap();
+    assert_eq!(
+        Object::policy(body.as_bytes(), &other).unwrap_err(),
+        RemoteError::RequestFailed(ReadFailure::Shape)
+    );
+    let unset = body.replace(
+        r#""audit_sink_config_digest":"0a1bff","audit_sink_validated_at":1790086400123456"#,
+        r#""audit_sink_config_digest":null,"audit_sink_validated_at":null"#,
+    );
+    assert_ne!(unset, body);
+    assert!(Object::policy(unset.as_bytes(), &instance).is_ok());
+    // A configured sink not validated yet; one validated at either bound
+    // of a stored time (`service/migrations/0007_registry_shape.sql`).
+    for good in [
+        body.replace("1790086400123456", "null"),
+        body.replace("1790086400123456", "-210866803200000000"),
+        body.replace("1790086400123456", "9223372036854775806"),
+    ] {
+        assert_ne!(good, body);
+        assert!(Object::policy(good.as_bytes(), &instance).is_ok(), "{good}");
+    }
+    for bad in [
+        // Validated without a digest (only a configured sink can have been
+        // validated), or at a time the store refuses.
+        body.replace(r#""0a1bff""#, "null"),
+        body.replace("1790086400123456", "-210866803200000001"),
+        body.replace("1790086400123456", "9223372036854775807"),
+        body.replace(r#""single_actor_mode":true"#, r#""single_actor_mode":null"#),
+        body.replace(
+            r#""widening_second_approver":true"#,
+            r#""widening_second_approver":"true""#,
+        ),
+        body.replace(r#""0a1bff""#, r#""0A1BFF""#),
+        body.replace(r#""0a1bff""#, r#""a1bff""#),
+        body.replace(r#""0a1bff""#, r#""""#),
+        body.replace(r#""0a1bff""#, r#""0g""#),
+        body.replace("1790086400123456", "1.5"),
+        body.replace(r#""revision":8"#, r#""revision":0"#),
+        body.replace(r#","revision":8"#, ""),
+        body.replace(r#""revision":8"#, r#""revision":8,"x":1"#),
+        body.replace("single_actor_mode", "single_actor"),
+        body.replace(
+            r#""widening_second_approver":true,"single_actor_mode":true"#,
+            r#""single_actor_mode":true,"widening_second_approver":true"#,
+        ),
+        "[]".to_owned(),
+    ] {
+        assert_ne!(bad, body);
+        assert!(Object::policy(bad.as_bytes(), &instance).is_err(), "{bad}");
+    }
 }

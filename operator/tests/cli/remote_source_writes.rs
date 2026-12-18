@@ -857,6 +857,29 @@ mod unix {
             );
             assert_eq!(seen.requests.len(), 2);
         }
+        // With the flag given, the hint to give it is not repeated.
+        for command in ["create", "update"] {
+            let (printed, _) = run(
+                command,
+                &["--acknowledge-widening"],
+                body,
+                response(
+                    "422 Unprocessable Entity",
+                    r#"{"error":"widening_not_acknowledged"}"#,
+                ),
+            );
+            assert_eq!(
+                printed,
+                failed(
+                    1,
+                    &format!(
+                        "remote trust-sources {command}: refused by the server: \
+                         widening_not_acknowledged"
+                    )
+                ),
+                "{command}"
+            );
+        }
 
         // Each unknown outcome's reconcile: first let the request settle
         // (each read is its own snapshot, and the request may still be in

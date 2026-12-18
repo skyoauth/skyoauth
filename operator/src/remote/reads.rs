@@ -19,6 +19,13 @@
 //!   (an integer of at least 1). It holds no key: the fingerprint names
 //!   them. Its window is one the service takes: both times in the
 //!   registry's range, `expires_at`, when set, after `effective_at`.
+//! - The instance security policy (S9b PR 3): `instance_id` (the
+//!   `--instance-id`), `widening_second_approver` and `single_actor_mode`
+//!   (each `true` or `false`), `audit_sink_config_digest` (lowercase
+//!   hexadecimal of at least one byte, or `null`), `audit_sink_validated_at`
+//!   (`null`, or a stored time when the digest is not `null`: only a
+//!   configured sink can have been validated) and `revision` (an integer
+//!   of at least 1).
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}` or `{"versions":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
@@ -36,7 +43,7 @@
 
 use super::{
     client::{ReadFailure, RemoteError},
-    config::PathValue,
+    config::{InstanceId, PathValue},
     json::{self, Value},
 };
 
@@ -56,8 +63,12 @@ enum Kind {
     /// An integer as [`Kind::Integer`] of at least 1 (a revision the
     /// service checks so).
     Positive,
+    /// `true` or `false`.
+    Bool,
     /// `true`, `false` or `null`.
     BoolOrNull,
+    /// The lowercase hexadecimal text of at least one byte, or `null`.
+    HexOrNull,
     /// An array of strings.
     Texts,
     /// An array of strings, or `null`.
@@ -130,14 +141,32 @@ const KEYSET_VERSION: [(&str, Kind); 9] = [
     ("revision", Kind::Positive),
 ];
 
+/// The instance security policy's members (`service/src/admin_http/objects.rs`,
+/// `PolicyObject`): the audit sink's digest is a hexadecimal string of
+/// bytes, which the store holds non-empty; its validation time is checked
+/// with the digest ([`is_sink`]).
+const POLICY: [(&str, Kind); 6] = [
+    ("instance_id", Kind::Text),
+    ("widening_second_approver", Kind::Bool),
+    ("single_actor_mode", Kind::Bool),
+    ("audit_sink_config_digest", Kind::HexOrNull),
+    ("audit_sink_validated_at", Kind::IntegerOrNull),
+    ("revision", Kind::Positive),
+];
+
 /// The earliest time the service takes for a keyset version, in
 /// microseconds from the Unix epoch: a copy of the service's
 /// `EARLIEST_MICROSECONDS` (`service/src/persistence/registry/model.rs`,
 /// PostgreSQL's earliest `timestamptz`), which the client cannot import.
+/// It is also the lower bound of every stored time, the policy's
+/// `audit_sink_validated_at` included
+/// (`service/migrations/0007_registry_shape.sql` l.69-72:
+/// `>= timestamptz '4714-11-24 00:00:00+00 BC'`).
 const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
 
 /// The latest such time: a copy of the service's `LATEST_MICROSECONDS`
-/// (the same file), `i64::MAX - 1`.
+/// (the same file), `i64::MAX - 1`, the upper bound of the same checks
+/// (`<= timestamptz '294247-01-10 04:00:54.775806+00'`).
 const LATEST_MICROSECONDS: i64 = i64::MAX - 1;
 
 /// The name of the operations page's array.
@@ -152,6 +181,8 @@ const NEXT: &str = "next";
 const TENANT_ID: &str = "tenant_id";
 /// The member that names a keyset version's keyset.
 const KEYSET_ID: &str = "keyset_id";
+/// The member that names the instance security policy's instance.
+const INSTANCE_ID: &str = "instance_id";
 
 /// One object of a read, checked: its members in the service's order.
 /// `Debug` prints the type's name only.
@@ -224,6 +255,23 @@ impl Object {
         Ok(object)
     }
 
+    /// The instance security policy of the instance `instance` (the
+    /// `--instance-id`, which the instance read compared with the service's
+    /// own, the policy row's), from the body of
+    /// `GET /admin/v1/instance-security-policy`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that policy's object.
+    pub fn policy(body: &[u8], instance: &InstanceId) -> Result<Self, RemoteError> {
+        let object = parse(body)
+            .and_then(|value| checked(value, &POLICY, &[(INSTANCE_ID, &instance_of(instance))]))
+            .filter(|object| is_sink(object.members()))
+            .ok_or(SHAPE)?;
+        Ok(object)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -272,6 +320,18 @@ impl Object {
     /// `operation`, [`super::source_write`]); checked borrowed.
     pub(crate) fn is_operation(value: &Value, tenant: Option<&PathValue>) -> bool {
         is_of(value, &OPERATION, tenant)
+    }
+
+    /// Whether `value` is an instance security policy object, of the
+    /// instance `instance` when given (a policy write's applied `object`,
+    /// [`super::policy_write`]; an approve's names no instance,
+    /// [`super::decide`]); checked borrowed, as [`Object::policy`] checks a
+    /// read's ([`is_sink`] too).
+    pub(crate) fn is_policy(value: &Value, instance: Option<&InstanceId>) -> bool {
+        let pinned = instance.map(instance_of);
+        let pinned = pinned.as_ref().map(|id| (INSTANCE_ID, id));
+        matches!(value, Value::Object(members)
+            if fits(members, &POLICY, pinned.as_slice()) && is_sink(members))
     }
 
     /// The object's `id`, its first member.
@@ -403,6 +463,11 @@ fn text(value: &PathValue) -> Value {
     Value::String(value.as_str().into())
 }
 
+/// An instance ID as a JSON string.
+fn instance_of(instance: &InstanceId) -> Value {
+    Value::String(instance.as_str().into())
+}
+
 /// Whether the keyset version of `members` (of [`KEYSET_VERSION`]'s shape)
 /// has a window the service takes ([`is_window`]).
 fn in_window(members: &[(String, Value)]) -> bool {
@@ -420,17 +485,41 @@ fn in_window(members: &[(String, Value)]) -> bool {
 /// window, and a create's body's (`body::keyset_body`: the service refuses
 /// any other, 400).
 pub(super) fn is_window(effective: &Value, expires: &Value) -> bool {
-    // A time of the range, as an integer.
-    let time = |value: &Value| match value {
+    match expires {
+        Value::Null => time(effective).is_some(),
+        _ => matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start),
+    }
+}
+
+/// `value` as a stored time: an integer from [`EARLIEST_MICROSECONDS`] to
+/// [`LATEST_MICROSECONDS`].
+fn time(value: &Value) -> Option<i64> {
+    match value {
         Value::Number(text) => text
             .parse::<i64>()
             .ok()
             .filter(|at| (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(at)),
         _ => None,
-    };
-    match expires {
-        Value::Null => time(effective).is_some(),
-        _ => matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start),
+    }
+}
+
+/// Whether the policy of `members` (of [`POLICY`]'s shape) has an audit
+/// sink the store can hold: none, configured (`audit_sink_config_digest`)
+/// and not validated, or configured and validated at a stored time
+/// ([`time`]; `service/migrations/0007_registry_shape.sql` l.69-72). A
+/// validation time without a digest is not: "only a configured sink can
+/// have been validated" (`service/migrations/0002_foundation.sql`
+/// l.169-170). One check for the read ([`Object::policy`]) and for a
+/// write's or an approve's object ([`Object::is_policy`]).
+fn is_sink(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| json::member_in(members, name);
+    match member("audit_sink_validated_at") {
+        Some(Value::Null) => true,
+        Some(at) => {
+            matches!(member("audit_sink_config_digest"), Some(Value::String(_)))
+                && time(at).is_some()
+        }
+        None => false,
     }
 }
 
@@ -523,8 +612,16 @@ fn is(value: &Value, kind: Kind) -> bool {
             | Kind::ObjectOrNull,
             Value::Null,
         )
-        | (Kind::BoolOrNull, Value::Bool(_))
+        | (Kind::Bool | Kind::BoolOrNull, Value::Bool(_))
+        | (Kind::HexOrNull, Value::Null)
         | (Kind::ObjectOrNull | Kind::Object, Value::Object(_)) => true,
+        (Kind::HexOrNull, Value::String(text)) => {
+            !text.is_empty()
+                && text.len() % 2 == 0
+                && text
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }
         (Kind::OneOf(set), Value::String(text)) => set.contains(&text.as_str()),
         (Kind::Integer | Kind::IntegerOrNull, Value::Number(text)) => is_integer(text),
         (Kind::Positive, Value::Number(text)) => {

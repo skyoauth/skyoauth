@@ -229,6 +229,7 @@ mod unix {
     use std::ffi::OsString;
 
     use serde_json::Value;
+    use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
     use super::{DECISIONS, DIGEST, INSTANCE, decision};
     use crate::{
@@ -245,19 +246,30 @@ mod unix {
         },
     };
 
-    /// The instance operation of the shared bodies, as the service writes
-    /// it.
-    fn operation() -> String {
+    /// The shared body `name`, as the service writes it.
+    fn shared(name: &str) -> String {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/admin_bodies.v1.json"
         ))
         .unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"]["operation_instance"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
+    /// The instance operation of the shared bodies, as the service writes
+    /// it.
+    fn operation() -> String {
+        shared("operation_instance")
+    }
+
+    /// The approve's answer of the operation `id`: the policy of the shared
+    /// bodies, as [`operation`]'s plan leaves it (S9b PR 3).
+    fn approved(id: &str) -> String {
+        format!(
+            r#"{{"result":"applied","operation_id":"{id}","object":{}}}"#,
+            shared("policy")
+        )
     }
 
     /// The review lines of [`operation`].
@@ -322,30 +334,35 @@ mod unix {
     // approve's `result` member printed.
     #[test]
     fn each_decision_prints_its_review_then_its_answer() {
+        // The policy is printed as received, its members in order.
+        let policy = shared("policy");
         for (command, flags) in DECISIONS {
             let (answer, stdout, json) = match command {
                 "approve" => (
-                    r#"{"result":"applied","operation_id":"op_instance_1","object":{"n":[1]}}"#,
-                    "operation_id: \"op_instance_1\"\nobject: {\"n\":[1]}\nresult: applied\n",
-                    r#"{"operation_id":"op_instance_1","object":{"n":[1]},"result":"applied"}"#,
+                    approved("op_instance_1"),
+                    format!("operation_id: \"op_instance_1\"\nobject: {policy}\nresult: applied\n"),
+                    format!(
+                        r#"{{"operation_id":"op_instance_1","object":{policy},"result":"applied"}}"#
+                    ),
                 ),
                 "cancel" => (
-                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#,
-                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n",
-                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#,
+                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#.to_owned(),
+                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n".to_owned(),
+                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#.to_owned(),
                 ),
                 _ => (
-                    r#"{"id":"op_instance_1","outcome":"rejected"}"#,
-                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n",
-                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#,
+                    r#"{"id":"op_instance_1","outcome":"rejected"}"#.to_owned(),
+                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n".to_owned(),
+                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#.to_owned(),
                 ),
             };
             let read = operation();
-            let good = |more: &[&str]| run(command, more, &read, response("200 OK", answer), false);
+            let good =
+                |more: &[&str]| run(command, more, &read, response("200 OK", &answer), false);
             let (printed, seen) = good(flags);
             let expected = Run {
                 code: 0,
-                stdout: stdout.to_owned(),
+                stdout,
                 stderr: review(),
             };
             assert_eq!(printed, expected, "{command}");
@@ -463,6 +480,57 @@ mod unix {
         assert!(run_6.stderr.ends_with(UNCHANGED_NEXT), "{run_6:?}");
     }
 
+    // Mutants: a tenant's decision of the instance's toggle sent (the scope
+    // check dropped, or an approve's only), or not exit 1; the instance's
+    // toggle refused without `--tenant`.
+    #[test]
+    fn a_decision_of_the_instances_toggle_with_tenant_is_never_sent() {
+        // The shared toggle as a tenant's read would answer it, its digest
+        // its envelope's: every other check of an approve passes.
+        let placeholder = operation().replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#);
+        let tenant = PathValue::parse("ten_a").unwrap();
+        let id = PathValue::parse("op_instance_1").unwrap();
+        let read = Object::operation(placeholder.as_bytes(), Some(&tenant), &id).unwrap();
+        let digest = recomputed_digest(&read).unwrap();
+        let scoped = placeholder.replace(DIGEST, &digest);
+        let answer = || response("200 OK", &approved("op_instance_1"));
+        for (command, flags) in DECISIONS {
+            let mut more: Vec<&str> = flags
+                .iter()
+                .map(|flag| {
+                    if *flag == DIGEST {
+                        digest.as_str()
+                    } else {
+                        flag
+                    }
+                })
+                .collect();
+            more.extend(["--tenant", "ten_a"]);
+            let (printed, seen) = run(command, &more, &scoped, answer(), false);
+            assert_eq!(printed.code, 1, "{command}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{command}: {printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("skyoauth-operator: review: tenant_id: \"ten_a\"\n"),
+                "{command}: {printed:?}"
+            );
+            assert!(
+                printed.stderr.ends_with(&format!(
+                    "skyoauth-operator: remote operations {command}: the decision was not sent: \
+                     the operation's kind is the instance's alone, and the decision has \
+                     --tenant\n"
+                )),
+                "{command}: {printed:?}"
+            );
+            assert!(!seen.handshake, "{command}");
+        }
+        // The same toggle, the instance's, without `--tenant`: sent.
+        let (printed, seen) = run("approve", DECISIONS[0].1, &operation(), answer(), false);
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(seen.requests.len(), 2);
+    }
+
     /// An operation like [`operation`], `op_dash_678`, whose recomputed
     /// digest (OQ-API-14's preimage, as for the shared bodies) begins with
     /// `--`: about one digest in 4096 does.
@@ -484,12 +552,15 @@ mod unix {
             "--expected-revision",
             "7",
         ];
-        let answer = r#"{"result":"applied","operation_id":"op_dash_678","object":{}}"#;
-        let (printed, seen) = run("approve", &flags, &read, response("200 OK", answer), false);
+        let answer = approved("op_dash_678");
+        let (printed, seen) = run("approve", &flags, &read, response("200 OK", &answer), false);
         assert_eq!(printed.code, 0, "{printed:?}");
         assert_eq!(
             printed.stdout,
-            "operation_id: \"op_dash_678\"\nobject: {}\nresult: applied\n"
+            format!(
+                "operation_id: \"op_dash_678\"\nobject: {}\nresult: applied\n",
+                shared("policy")
+            )
         );
         assert!(
             printed

@@ -119,6 +119,10 @@ Usage:
       [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator remote keyset-versions disable CONN --tenant ID
       --keyset ID --version ID --expected-revision N               (Unix only)
+  skyoauth-operator remote instance-security-policy get CONN       (Unix only)
+  skyoauth-operator remote instance-security-policy update CONN
+      --widening-second-approver true|false --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -458,6 +462,35 @@ create makes another version). As for a trust source, a write with
 --acknowledge-widening is run again only once the request is confirmed
 to have neither applied nor queued it.
 
+remote instance-security-policy get reads the instance security policy
+(one object, no ID: instance_id, which must be --instance-id,
+widening_second_approver, single_actor_mode, audit_sink_config_digest,
+audit_sink_validated_at, revision) as the other gets do. update sets its
+widening_second_approver over one connection, as the keyset version
+writes do: it sends exactly
+{\"widening_second_approver\":true|false,\"expected_revision\":N} (PATCH),
+with \"acknowledge_widening\":true for --acknowledge-widening; the value
+is true or false exactly, and --expected-revision is from 1 (the policy
+starts at revision 1; else exit 2, before any connection). Setting it to
+false always widens access: without --acknowledge-widening the server
+refuses it (widening_not_acknowledged, exit 1, nothing applied). The
+answer must be the route's: applied (200, under single actor mode), the
+policy printed as get prints it, then result: applied; or pending (202),
+printed as a trust source write's pending. A 2xx (success) status, whole
+or failed after its status line, to false sent without
+--acknowledge-widening contradicts the service: exit 5. The waits are
+those of cancel and reject, the exit codes those of the keyset version
+writes: 0 applied or pending, 1 refused (stale_revision: read the policy
+again), 5 the outcome is unknown, 6 the write was not sent. Exit 5:
+reconcile as the message says before running the command again. false
+without --acknowledge-widening whose answer was lost before any 2xx
+status did nothing. Otherwise wait until the request has settled (a
+minimum, not proof), read the policy, and list the instance's open
+operations (remote operations list without --tenant) with --json; the
+toggle has no idempotency key, and one to the same value still raises the
+revision, so a higher revision is no proof it applied. It is run again
+only once the request is confirmed to have neither applied nor queued it.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -531,6 +564,10 @@ pub enum Command {
     /// are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteKeysetWrite(RemoteKeysetWrite),
+    /// `remote instance-security-policy update` (its flags are read on
+    /// Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemotePolicyWrite(RemotePolicyWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -752,6 +789,8 @@ pub enum Read {
         keyset: PathValue,
         version: PathValue,
     },
+    /// `remote instance-security-policy get`: the instance's policy.
+    Policy,
 }
 
 impl Read {
@@ -765,6 +804,7 @@ impl Read {
             Self::TrustSource { .. } => "remote trust-sources get",
             Self::KeysetVersions { .. } => "remote keyset-versions list",
             Self::KeysetVersion { .. } => "remote keyset-versions get",
+            Self::Policy => "remote instance-security-policy get",
         }
     }
 }
@@ -896,6 +936,23 @@ impl KeysetWriteFlags {
     }
 }
 
+/// The flags of `remote instance-security-policy update`: the policy's
+/// `widening_second_approver` set to `--widening-second-approver` from
+/// `--expected-revision`, acknowledged for `--acknowledge-widening`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemotePolicyWrite {
+    pub conn: Conn,
+    pub widening_second_approver: bool,
+    pub expected_revision: ExpectedRevision,
+    pub acknowledge_widening: bool,
+}
+
+impl RemotePolicyWrite {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const NAME: &'static str = "remote instance-security-policy update";
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -914,7 +971,8 @@ impl Command {
             | Self::RemoteRead(_)
             | Self::RemoteDecide(_)
             | Self::RemoteSourceWrite(_)
-            | Self::RemoteKeysetWrite(_) => None,
+            | Self::RemoteKeysetWrite(_)
+            | Self::RemotePolicyWrite(_) => None,
         }
     }
 }
@@ -933,6 +991,7 @@ const REMOTE_STATUS: &str = "remote status";
 const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
 const KEYSET_VERSIONS: &str = "keyset-versions";
+const INSTANCE_SECURITY_POLICY: &str = "instance-security-policy";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -978,6 +1037,7 @@ const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
 const ACKNOWLEDGE_WIDENING: &str = "--acknowledge-widening";
+const WIDENING_SECOND_APPROVER: &str = "--widening-second-approver";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -1265,12 +1325,14 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(OPERATIONS) => remote_read(OPERATIONS, flags),
         Some(TRUST_SOURCES) => remote_read(TRUST_SOURCES, flags),
         Some(KEYSET_VERSIONS) => remote_read(KEYSET_VERSIONS, flags),
+        Some(INSTANCE_SECURITY_POLICY) => remote_read(INSTANCE_SECURITY_POLICY, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
 
-/// A remote read of `family` (`operations`, `trust-sources` or
-/// `keyset-versions`), from the
+/// A remote read of `family` (`operations`, `trust-sources`,
+/// `keyset-versions` or `instance-security-policy`, whose `get` takes no
+/// ID), from the
 /// arguments after the family: its command, `list` or `get` (where the
 /// help may also be asked for), then its flags, the connection flags first
 /// and the IDs after them, each a path value. Nothing here reads a file.
@@ -1297,6 +1359,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     {
         return remote_keyset_write(write, flags);
     }
+    if let (INSTANCE_SECURITY_POLICY, Some(UPDATE)) = (family, command.to_str()) {
+        return remote_policy_write(flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -1305,6 +1370,7 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (TRUST_SOURCES, Some(GET)) => ("remote trust-sources get", &[TENANT, SOURCE]),
         (KEYSET_VERSIONS, Some(LIST)) => ("remote keyset-versions list", &[TENANT, KEYSET, AFTER]),
         (KEYSET_VERSIONS, Some(GET)) => ("remote keyset-versions get", &[TENANT, KEYSET, VERSION]),
+        (INSTANCE_SECURITY_POLICY, Some(GET)) => ("remote instance-security-policy get", &[]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -1342,6 +1408,7 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
             tenant: given.required_path_value(TENANT)?,
             source: given.required_path_value(SOURCE)?,
         },
+        (INSTANCE_SECURITY_POLICY, _) => Read::Policy,
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
             keyset: given.required_path_value(KEYSET)?,
@@ -1468,6 +1535,50 @@ fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         conn,
         tenant,
         write,
+    }))
+}
+
+/// The instance security policy's toggle, from its flags: CONN,
+/// `--widening-second-approver` (`true` or `false` exactly, else exit 2),
+/// `--expected-revision` (from 1: [`Given::stored_revision`]) and the
+/// switch `--acknowledge-widening`. Its waits are the write class's (51 s
+/// at least, 60 s idle by default). Nothing here reads a file.
+fn remote_policy_write(arguments: &[OsString]) -> Result<Command, Failure> {
+    let allowed: Vec<&'static str> = CONN_FLAGS
+        .iter()
+        .chain(&[WIDENING_SECOND_APPROVER, EXPECTED_REVISION])
+        .copied()
+        .collect();
+    let switches: Vec<&'static str> = CONN_SWITCHES
+        .iter()
+        .chain(&[ACKNOWLEDGE_WIDENING])
+        .copied()
+        .collect();
+    let Some(mut given) = Given::read_at(
+        RemotePolicyWrite::NAME,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let widening_second_approver = match given.required_text(WIDENING_SECOND_APPROVER)?.as_str() {
+        "true" => true,
+        "false" => false,
+        _ => {
+            return Err(usage(format!(
+                "{WIDENING_SECOND_APPROVER} must be true or false"
+            )));
+        }
+    };
+    Ok(Command::RemotePolicyWrite(RemotePolicyWrite {
+        conn,
+        widening_second_approver,
+        expected_revision: given.stored_revision()?,
+        acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
     }))
 }
 
