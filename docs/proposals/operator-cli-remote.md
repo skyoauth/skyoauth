@@ -1749,8 +1749,17 @@ Where the note was silent, PR 2a decided **(pick)**:
   `--expected-revision`, checked before the approve is sent), the same
   checked successor as a trust source write's (`ExpectedRevision::
   successor`), so an expected revision of 2^63 - 1 has none and no answer
-  matches. A mismatch is classified as every other approve answer not of
-  its shape: `WriteFailed(Shape)`, exit 5 (the approve was sent and may
+  matches. The expected revision must be one the service gives such an
+  operation (second review of PR 2a): 0 for a create, which has no target
+  revision (`service/src/trust/keyset.rs`), and from 1 for an enable,
+  whose target is a stored row (`trust_keyset_version_revision_check`);
+  at any other no answer matches. The trust source kinds had no revision
+  check at all; they take the same rule: a `trust_source_create`'s source
+  at 1 from 0 (`service/src/trust/source.rs`), a `trust_source_update`'s
+  at one past an expected revision from 1 (migration 0004's
+  `CHECK (revision >= 1)`), its status either. A mismatch is classified
+  as every other approve answer not of its shape: `WriteFailed(Shape)`,
+  exit 5 (the approve was sent and may
   have been applied; reconcile with `remote operations get`). A disable
   is not gated and answers no operation.
 - **Exits**: as PR 1a's reads: 1 for the server's catalogue and another
@@ -1776,7 +1785,8 @@ Where the note was silent, PR 2a decided **(pick)**:
   `remote/reads.rs` (`Object::keyset_version`, `Page::keyset_versions`,
   the approve's `is_keyset_version`, `in_window`), the routes in
   `remote/route.rs`, the kinds and the revision rule in `remote/decide.rs`
-  (`KEYSET_VERSION_KINDS`, `is_keyset_version_applied`); the commands
+  (`KEYSET_VERSION_KINDS`, `is_applied`, shared with the trust source
+  kinds); the commands
   share `remote status`'s binary file.
 
 Left open (tasks §13, "Operator remote keyset-version reads: open"): the
