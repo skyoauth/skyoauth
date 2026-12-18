@@ -28,7 +28,12 @@
 //! not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
 //! `--request-digest` and `--expected-revision`, each refused here when it
-//! is not canonical; their waits have the minimums of their classes.
+//! is not canonical; their waits have the minimums of their classes. The
+//! trust source writes (`remote trust-sources create`, `update` and
+//! `disable`) take CONN, `--tenant`, `--source` (but a create), `--body`
+//! (but a disable; the file is read by the command, not here),
+//! `--expected-revision` (but a create) and the switch
+//! `--acknowledge-widening` (but a disable), with the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -89,6 +94,13 @@ Usage:
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote trust-sources get CONN --tenant ID
       --source ID                                                  (Unix only)
+  skyoauth-operator remote trust-sources create CONN --tenant ID
+      --body FILE [--acknowledge-widening]                         (Unix only)
+  skyoauth-operator remote trust-sources update CONN --tenant ID
+      --source ID --body FILE --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote trust-sources disable CONN --tenant ID
+      --source ID --expected-revision N                            (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -312,11 +324,44 @@ Exit 5: the decision was sent and its outcome is unknown (another 503, a
 after the send): read the operation with remote operations get before
 running the command again.
 
+remote trust-sources create, update and disable write a trust source of
+--tenant over one connection: the instance identity read, then the write,
+its last request (Connection: close). create sends the --body file (POST),
+update sends it to --source (PATCH) with \"expected_revision\":N of
+--expected-revision appended, and disable sends exactly
+{\"status\":\"disabled\",\"expected_revision\":N} to --source. --body is a
+regular file, not a symbolic link, of at most 65536 bytes (else exit 3),
+read after the credential files; it is checked for JSON syntax only (UTF-8
+without a byte order mark, one object, no member name twice in an object,
+no NUL, at most 32 arrays and objects nested, nothing after it; else exit
+1, naming the kind of fault) and sent as it is. A file that names
+acknowledge_widening at its top level, or expected_revision with
+--expected-revision, is exit 2: only the flags give them.
+--acknowledge-widening appends \"acknowledge_widening\":true (a body over
+65536 bytes with the appended members: exit 3). The answer must be the
+route's: applied (201 for create, 200 for update and disable), the trust
+source printed as a get prints it, then result: applied; or pending (202,
+not for disable), printed as result: pending, not applied: needs a
+distinct security_admin's approval, then the operation's operation_id,
+request_digest, expected_revision and expires_at (with --json,
+\"result\":\"pending\"): exit 0, nothing applied until it is approved. The
+waits are those of cancel and reject. Exit 1: another instance ID, an
+error of the catalogue (widening_not_acknowledged: review the write, then
+repeat it with --acknowledge-widening; stale_revision: read the source
+again; conflict: find the source by its name), or auth_unavailable
+answered with Retry-After: 1 (nothing was applied). Exit 6: the write was
+not sent. Exit 5: the write was sent and its outcome is unknown: reconcile
+as the message says before running the command again: wait until the
+request has settled; with --acknowledge-widening, list the tenant's open
+operations (an equivalent pending one may be an earlier command's: check
+its actor_id and expires_at); then read or find the source.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
-read: also its response of its shape; a remote decision: applied), or the
+read: also its response of its shape; a remote decision: applied; a
+remote trust source write: applied, or pending and not applied), or the
 help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
@@ -329,11 +374,12 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 5, and such a write whose standard error cannot be written either is 5);
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
-a remote decision) is unknown: do not repeat a bootstrap, a restore or a
-remote decision, reconcile first as the message says; an issue-challenge
-cannot be reconciled: issue again;
+a remote decision, a remote trust source write) is unknown: do not repeat
+a bootstrap, a restore or a remote write, reconcile first as the message
+says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
-decision was not sent), or the reply of preview, status, remote status or
+decision was not sent; a remote trust source write: the write was not
+sent), or the reply of preview, status, remote status or
 a remote read cannot be believed; the same command may be run again.
 ";
 
@@ -374,6 +420,10 @@ pub enum Command {
     /// read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteDecide(RemoteDecide),
+    /// `remote trust-sources create`, `update` or `disable` (their flags
+    /// are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteSourceWrite(RemoteSourceWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -633,6 +683,51 @@ impl Decide {
     }
 }
 
+/// The flags of `remote trust-sources create`, `update` or `disable`: a
+/// write of a trust source of `--tenant`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteSourceWrite {
+    pub conn: Conn,
+    pub tenant: PathValue,
+    pub write: SourceWriteFlags,
+}
+
+/// Which trust source write, with its flags. The `--body` file is read by
+/// the command, not here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum SourceWriteFlags {
+    /// `create`: `--body`, `--acknowledge-widening`.
+    Create {
+        body: PathBuf,
+        acknowledge_widening: bool,
+    },
+    /// `update`: `--source`, `--body`, `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Update {
+        source: PathValue,
+        body: PathBuf,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `disable`: `--source`, `--expected-revision`.
+    Disable {
+        source: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl SourceWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote trust-sources create",
+            Self::Update { .. } => "remote trust-sources update",
+            Self::Disable { .. } => "remote trust-sources disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -649,7 +744,8 @@ impl Command {
             | Self::VerifyResponse(_)
             | Self::RemoteStatus(_)
             | Self::RemoteRead(_)
-            | Self::RemoteDecide(_) => None,
+            | Self::RemoteDecide(_)
+            | Self::RemoteSourceWrite(_) => None,
         }
     }
 }
@@ -672,6 +768,9 @@ const GET: &str = "get";
 const APPROVE: &str = "approve";
 const CANCEL: &str = "cancel";
 const REJECT: &str = "reject";
+const CREATE: &str = "create";
+const UPDATE: &str = "update";
+const DISABLE: &str = "disable";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -704,6 +803,8 @@ const OPERATION: &str = "--operation";
 const SOURCE: &str = "--source";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
+const BODY: &str = "--body";
+const ACKNOWLEDGE_WIDENING: &str = "--acknowledge-widening";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -1014,6 +1115,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (OPERATIONS, Some(decision @ (APPROVE | CANCEL | REJECT))) = (family, command.to_str()) {
         return remote_decide(decision, flags);
     }
+    if let (TRUST_SOURCES, Some(write @ (CREATE | UPDATE | DISABLE))) = (family, command.to_str()) {
+        return remote_source_write(write, flags);
+    }
     let (name, ids): (&str, [&'static str; 2]) = match (family, command.to_str()) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", [TENANT, AFTER]),
         (OPERATIONS, Some(GET)) => ("remote operations get", [TENANT, OPERATION]),
@@ -1096,8 +1200,7 @@ fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Fail
         APPROVE => Decide::Approve {
             request_digest: RequestDigest::parse(&given.required_text(REQUEST_DIGEST)?)
                 .map_err(|err| usage(format!("{REQUEST_DIGEST} is refused: {err}")))?,
-            expected_revision: ExpectedRevision::parse(&given.required_text(EXPECTED_REVISION)?)
-                .map_err(|err| usage(format!("{EXPECTED_REVISION} is refused: {err}")))?,
+            expected_revision: given.expected_revision()?,
         },
         CANCEL => Decide::Cancel,
         _ => Decide::Reject,
@@ -1107,6 +1210,69 @@ fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Fail
         tenant,
         operation,
         decide,
+    }))
+}
+
+/// A trust source write (`create`, `update` or `disable`, `write`), from
+/// its flags: CONN and `--tenant`; `--source` for an update and a disable;
+/// `--body` for a create and an update; `--expected-revision` for an
+/// update and a disable; the switch `--acknowledge-widening` for a create
+/// and an update. Its waits are the write class's (51 s at least, 60 s idle
+/// by default). Nothing here reads a file: the `--body` file is read by the
+/// command, after the credential files.
+fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => ("remote trust-sources create", &[TENANT, BODY]),
+        UPDATE => (
+            "remote trust-sources update",
+            &[TENANT, SOURCE, BODY, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote trust-sources disable",
+            &[TENANT, SOURCE, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let widening: &[&'static str] = if write == DISABLE {
+        &[]
+    } else {
+        &[ACKNOWLEDGE_WIDENING]
+    };
+    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let tenant = given.required_path_value(TENANT)?;
+    // Each field in the order of its flag's check: `--source`, `--body`,
+    // `--expected-revision`.
+    let write = match write {
+        CREATE => SourceWriteFlags::Create {
+            body: given.required_text(BODY)?.into(),
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        UPDATE => SourceWriteFlags::Update {
+            source: given.required_path_value(SOURCE)?,
+            body: given.required_text(BODY)?.into(),
+            expected_revision: given.expected_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        _ => SourceWriteFlags::Disable {
+            source: given.required_path_value(SOURCE)?,
+            expected_revision: given.expected_revision()?,
+        },
+    };
+    Ok(Command::RemoteSourceWrite(RemoteSourceWrite {
+        conn,
+        tenant,
+        write,
     }))
 }
 
@@ -1423,6 +1589,12 @@ impl Given {
     fn required_path_value(&mut self, flag: &str) -> Result<PathValue, Failure> {
         self.path_value(flag)?
             .ok_or_else(|| usage(format!("{flag} is required")))
+    }
+
+    /// `--expected-revision`, required: an [`ExpectedRevision`].
+    fn expected_revision(&mut self) -> Result<ExpectedRevision, Failure> {
+        ExpectedRevision::parse(&self.required_text(EXPECTED_REVISION)?)
+            .map_err(|err| usage(format!("{EXPECTED_REVISION} is refused: {err}")))
     }
 
     fn key(&mut self, flag: &str) -> Result<Option<RecoveryPublicKey>, Failure> {

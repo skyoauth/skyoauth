@@ -1,0 +1,345 @@
+//! The trust source writes (S9b PR 1b-b;
+//! `docs/proposals/operator-cli-remote.md`, "Commands", "HTTP" and "D3
+//! gated writes"): `remote trust-sources create`, `update` and `disable`,
+//! each over one connection ([`write_source`]): the instance read, then
+//! the write, the connection's last ([`Session::write`], with
+//! `Connection: close`).
+//!
+//! - A create: `POST /admin/v1/tenants/{tenant}/trust-sources`, its body
+//!   the `--body` file as [`super::body`] checks it, with
+//!   `"acknowledge_widening":true` appended for `--acknowledge-widening`.
+//!   Its answer: 201 `{"result":"applied","object":<source>}` or 202
+//!   `{"result":"pending","operation":<operation>}` of kind
+//!   `trust_source_create`.
+//! - An update: `PATCH .../trust-sources/{source}`, its body the file with
+//!   `"expected_revision":N` and, for the flag, `"acknowledge_widening":true`
+//!   appended. Its answer: 200 applied or 202 pending of kind
+//!   `trust_source_update`, the operation's `expected_revision` the
+//!   `--expected-revision`.
+//! - A disable: the same `PATCH` with exactly
+//!   `{"status":"disabled","expected_revision":N}`, never gated: its answer
+//!   is 200 applied only.
+//!
+//! An applied `object` must be of the trust source read's exact shape, its
+//! `tenant_id` the `--tenant`, its `id` the `--source` (an update, a
+//! disable), its `status` `disabled` (a disable), its `revision` the one
+//! the service writes: 1 for a create, `--expected-revision` plus one for
+//! an update and a disable. A pending `operation` must be of the operation
+//! read's exact shape, its `tenant_id` the `--tenant`, of the write's kind,
+//! its `outcome` `pending`, its own `revision` 1 (a new operation), its
+//! `expected_revision` 0 for a create and `--expected-revision` for an
+//! update, an update's `plan` of `source_id` `--source`. Each revision is
+//! compared as the exact integer, so a negative one never fits. Applied
+//! versus pending is decided by the answer's shape and status alone (D3), never
+//! by the write. Any other 2xx, or one of another shape, is
+//! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
+//! write may have been applied. No error holds a byte of the body, of the
+//! answer or of the command line.
+
+use std::fmt;
+
+use super::{
+    body::{BodyError, source_body},
+    client::{Deadline, ReadFailure, RemoteError, Session, Step},
+    config::{ExpectedRevision, PathValue},
+    decide::Remote,
+    http::Request,
+    json::{self, Value},
+    reads::Object,
+};
+
+/// The kind of the pending operation of a trust source create.
+pub const CREATE_KIND: &str = "trust_source_create";
+/// The kind of the pending operation of a trust source update.
+pub const UPDATE_KIND: &str = "trust_source_update";
+
+/// Which trust source write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceVerb {
+    /// `remote trust-sources create`.
+    Create,
+    /// `remote trust-sources update`.
+    Update,
+    /// `remote trust-sources disable`.
+    Disable,
+}
+
+/// One trust source write of `tenant`, its body built and checked.
+/// `Debug` prints the type's name only.
+pub struct SourceWrite {
+    tenant: PathValue,
+    target: Target,
+}
+
+impl fmt::Debug for SourceWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SourceWrite(..)")
+    }
+}
+
+/// What the write sends.
+enum Target {
+    /// A create, its body.
+    Create { body: Vec<u8> },
+    /// An update of `source`, its body (the revision appended to it).
+    Update {
+        source: PathValue,
+        expected_revision: ExpectedRevision,
+        body: Vec<u8>,
+    },
+    /// The short disable of `source`.
+    Disable {
+        source: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+/// The answer of a trust source write: one of these two (public-api
+/// API-158 and API-159), a closed set.
+#[derive(Debug)]
+pub enum Written {
+    /// The write applied: the trust source as the answer's `object` holds
+    /// it (201 for a create, 200 for an update or a disable).
+    Applied(Object),
+    /// The write waits for a second approver, nothing applied (202): the
+    /// pending operation.
+    Pending(Object),
+}
+
+impl SourceWrite {
+    /// The create of a trust source of `tenant` from the `--body` file
+    /// `file`, `"acknowledge_widening":true` appended for
+    /// `acknowledge_widening`.
+    ///
+    /// # Errors
+    ///
+    /// [`BodyError`]: nothing is sent.
+    pub fn create(
+        tenant: PathValue,
+        file: &[u8],
+        acknowledge_widening: bool,
+    ) -> Result<Self, BodyError> {
+        let body = source_body(file, None, acknowledge_widening)?;
+        Ok(Self {
+            tenant,
+            target: Target::Create { body },
+        })
+    }
+
+    /// The update of the trust source `source` of `tenant` from the
+    /// `--body` file `file`, `"expected_revision":N` appended, then
+    /// `"acknowledge_widening":true` for `acknowledge_widening`.
+    ///
+    /// # Errors
+    ///
+    /// [`BodyError`]: nothing is sent.
+    pub fn update(
+        tenant: PathValue,
+        source: PathValue,
+        file: &[u8],
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Result<Self, BodyError> {
+        let body = source_body(file, Some(expected_revision), acknowledge_widening)?;
+        Ok(Self {
+            tenant,
+            target: Target::Update {
+                source,
+                expected_revision,
+                body,
+            },
+        })
+    }
+
+    /// The short disable of the trust source `source` of `tenant`.
+    #[must_use]
+    pub const fn disable(
+        tenant: PathValue,
+        source: PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        Self {
+            tenant,
+            target: Target::Disable {
+                source,
+                expected_revision,
+            },
+        }
+    }
+
+    /// Which write.
+    #[must_use]
+    pub const fn verb(&self) -> SourceVerb {
+        match self.target {
+            Target::Create { .. } => SourceVerb::Create,
+            Target::Update { .. } => SourceVerb::Update,
+            Target::Disable { .. } => SourceVerb::Disable,
+        }
+    }
+
+    /// The write's request.
+    pub(crate) fn request(&self) -> Request {
+        let tenant = &self.tenant;
+        match &self.target {
+            Target::Create { body } => Request::trust_source_create(tenant, body.clone()),
+            Target::Update { source, body, .. } => {
+                Request::trust_source_update(tenant, source, body.clone())
+            }
+            Target::Disable {
+                source,
+                expected_revision,
+            } => Request::trust_source_disable(tenant, source, *expected_revision),
+        }
+    }
+
+    /// The write's answer of `status` with `body`, checked (the module
+    /// docs): applied (the source) or pending (the operation).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
+    /// other status or shape: exit 5.
+    pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
+        let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+        let Some(Value::Object(members)) = json::parse(body) else {
+            return Err(shape);
+        };
+        let Ok([(result, Value::String(outcome)), (name, value)]) = <[_; 2]>::try_from(members)
+        else {
+            return Err(shape);
+        };
+        if result != "result" {
+            return Err(shape);
+        }
+        let applied_status = match self.target {
+            Target::Create { .. } => 201,
+            Target::Update { .. } | Target::Disable { .. } => 200,
+        };
+        let (written, fits): (fn(Object) -> Written, bool) =
+            match (outcome.as_str(), name.as_str(), status) {
+                ("applied", "object", status) if status == applied_status => {
+                    (Written::Applied, self.is_applied(&value))
+                }
+                ("pending", "operation", 202) => (Written::Pending, self.is_pending(&value)),
+                _ => return Err(shape),
+            };
+        match value {
+            Value::Object(members) if fits => Ok(written(Object::of_members(members))),
+            _ => Err(shape),
+        }
+    }
+
+    /// Whether `value` is the trust source the write applied, at the
+    /// revision the service writes: 1 for a create (a new row), one more
+    /// than `--expected-revision` for an update and a disable (each writes
+    /// the row at that revision and advances it by one). An expected
+    /// revision with no successor cannot have been applied.
+    fn is_applied(&self, value: &Value) -> bool {
+        if !Object::is_trust_source(value, Some(&self.tenant)) {
+            return false;
+        }
+        let (source, revision) = match &self.target {
+            Target::Create { .. } => (None, Some(1)),
+            Target::Update {
+                source,
+                expected_revision,
+                ..
+            }
+            | Target::Disable {
+                source,
+                expected_revision,
+            } => (Some(source), expected_revision.get().checked_add(1)),
+        };
+        let disabled = !matches!(self.target, Target::Disable { .. })
+            || text(value, "status") == Some("disabled");
+        source.is_none_or(|source| text(value, "id") == Some(source.as_str()))
+            && disabled
+            && revision.is_some_and(|revision| is_integer(value, "revision", revision))
+    }
+
+    /// Whether `value` is the pending operation of the write, as the
+    /// service inserts it: of the write's kind, `outcome` `pending`, its
+    /// own `revision` 1, its `expected_revision` 0 for a create (no target
+    /// revision) and `--expected-revision` for an update, whose `plan` (a
+    /// JSON object's text) has the `source_id` `--source`. A disable is
+    /// never gated.
+    fn is_pending(&self, value: &Value) -> bool {
+        if !Object::is_operation(value, Some(&self.tenant))
+            || text(value, "outcome") != Some("pending")
+            || !is_integer(value, "revision", 1)
+        {
+            return false;
+        }
+        let (kind, expected_revision, source) = match &self.target {
+            Target::Create { .. } => (CREATE_KIND, 0, None),
+            Target::Update {
+                source,
+                expected_revision,
+                ..
+            } => (UPDATE_KIND, expected_revision.get(), Some(source)),
+            Target::Disable { .. } => return false,
+        };
+        text(value, "kind") == Some(kind)
+            && is_integer(value, "expected_revision", expected_revision)
+            && source.is_none_or(|source| {
+                text(value, "plan")
+                    .and_then(|plan| json::parse(plan.as_bytes()))
+                    .is_some_and(|plan| text(&plan, "source_id") == Some(source.as_str()))
+            })
+    }
+}
+
+/// Sends `write` at `remote` over one connection: the instance read, then
+/// the write with `Connection: close`. `progress` is told each step as it
+/// starts. The checked answer ([`SourceWrite::answer`]).
+///
+/// # Errors
+///
+/// [`RemoteError`]: a refusal (exit 1), a write's unknown outcome
+/// ([`RemoteError::is_unknown`], exit 5), else exit 6: nothing was changed.
+pub fn write_source(
+    remote: &Remote<'_>,
+    write: &SourceWrite,
+    progress: &mut dyn FnMut(Step),
+) -> Result<Written, RemoteError> {
+    let deadline = Deadline::new(remote.waits);
+    let mut session = Session::connect_within(
+        remote.tls,
+        remote.endpoint,
+        remote.server_name,
+        deadline,
+        progress,
+    )?;
+    // A refusal or another instance is exit 1; every other failure of this
+    // read is exit 6: the write is not sent.
+    session.read_instance(remote.instance_id, false, progress)?;
+    let (status, answer) = session.write(&write.request(), progress)?;
+    write.answer(status, answer.as_bytes())
+}
+
+/// The member `name` of the object `value`.
+fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Object(members) = value else {
+        return None;
+    };
+    members
+        .iter()
+        .find(|(member, _)| member == name)
+        .map(|(_, value)| value)
+}
+
+/// Whether the member `name` of the object `value` is the integer
+/// `expected`, in its shortest form (the shape checks hold it to that
+/// form).
+fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
+    member(value, name) == Some(&Value::Number(expected.to_string()))
+}
+
+/// The string member `name` of the object `value`.
+fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    member(value, name).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests;

@@ -24,6 +24,9 @@
 //!   on the path and on the opened file.
 //!
 //! A failure there is an I/O failure ([`CredentialError::Io`], exit 3).
+//! The `--body` file of a trust source write ([`read_body`], S9b PR 1b-b)
+//! is read here too, as a certificate file is, at most
+//! [`MAX_BODY_BYTES`]; its syntax is `super::body`'s to check.
 //! No access control list is read (the standard library cannot); Linux
 //! shows a POSIX ACL's grants in the group bits, so a key file an ACL lets
 //! others read is not of mode 0600.
@@ -90,6 +93,7 @@ use std::{
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{
+    body::MAX_BODY_BYTES,
     der::{self, KeyKind, KeyRefusal},
     pem::{self, PemError},
 };
@@ -151,6 +155,9 @@ pub enum CredentialFlag {
     Cert,
     /// `--key`.
     Key,
+    /// `--body` (`remote trust-sources create` and `update`): no
+    /// credential, but read as the certificate files are ([`read_body`]).
+    Body,
 }
 
 impl CredentialFlag {
@@ -161,6 +168,7 @@ impl CredentialFlag {
             Self::Ca => "--ca",
             Self::Cert => "--cert",
             Self::Key => "--key",
+            Self::Body => "--body",
         }
     }
 
@@ -169,8 +177,27 @@ impl CredentialFlag {
         match self {
             Self::Ca | Self::Cert => MAX_CERTIFICATE_FILE_BYTES,
             Self::Key => MAX_KEY_FILE_BYTES,
+            Self::Body => MAX_BODY_BYTES,
         }
     }
+}
+
+/// The bytes of the `--body` file at `path`, read as a certificate file
+/// is (a regular file, not a symbolic link, the same file once opened, at
+/// most [`MAX_BODY_BYTES`], one byte more read to tell), its owner and mode
+/// unchecked: it holds no secret. Its syntax is checked when the write is
+/// made of it.
+///
+/// # Errors
+///
+/// [`CredentialError::Io`] (exit 3) when the file cannot be read, is a
+/// symbolic link or not a regular file, changed between its check and its
+/// opening, or is larger than [`MAX_BODY_BYTES`].
+pub fn read_body(path: &Path) -> Result<Vec<u8>, CredentialError> {
+    let mut buffer = vec![0_u8; MAX_BODY_BYTES + 1];
+    let length = read_file(path, CredentialFlag::Body, false, &mut buffer)?;
+    buffer.truncate(length);
+    Ok(buffer)
 }
 
 /// Why a file could not be read as the flag requires (exit 3).
@@ -313,7 +340,7 @@ impl fmt::Display for CredentialError {
                         CredentialFlag::Key => {
                             "a section other than PRIVATE KEY: only PKCS#8 is taken"
                         }
-                        CredentialFlag::Ca | CredentialFlag::Cert => {
+                        CredentialFlag::Ca | CredentialFlag::Cert | CredentialFlag::Body => {
                             "a section other than CERTIFICATE"
                         }
                     },
@@ -468,9 +495,9 @@ impl CertificateChain {
     /// opening, or is larger than [`MAX_CERTIFICATE_FILE_BYTES`];
     /// [`CredentialError::Refused`] when it is not one to
     /// [`MAX_CERTIFICATES`] `CERTIFICATE` sections and nothing else, each
-    /// one DER `SEQUENCE`, or when `flag` is `--key`.
+    /// one DER `SEQUENCE`, or when `flag` is `--key` or `--body`.
     pub fn load(path: &Path, flag: CredentialFlag) -> Result<Self, CredentialError> {
-        if flag == CredentialFlag::Key {
+        if matches!(flag, CredentialFlag::Key | CredentialFlag::Body) {
             return Err(CredentialError::Refused {
                 flag,
                 problem: ContentProblem::OtherSection,

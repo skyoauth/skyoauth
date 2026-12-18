@@ -1,0 +1,548 @@
+//! The trust source writes (`skyoauth_operator::remote::write_source`, S9b
+//! PR 1b-b) against `exchange`'s in-process TLS servers, one connection
+//! each:
+//!
+//! - a create, an update and a disable: the instance read, then the write
+//!   (`POST` or `PATCH`, its exact body: the `--body` file as given, the
+//!   flags' members appended; the disable's exactly
+//!   `{"status":"disabled","expected_revision":N}`) with `Connection:
+//!   close`, the connection ended with `close_notify`;
+//! - the service's own trust source (`tests/fixtures/admin_bodies.v1.json`)
+//!   is the applied `object`, and its tenant operation, a pending
+//!   `operation`: a 202 is pending, never applied;
+//! - another instance, or a `Connection: close` on the instance read, sends
+//!   no write; too little time left for the write sends nothing;
+//! - after the write was sent, an error of the catalogue is exit 1
+//!   (`auth_unavailable` with `Retry-After: 1` included), `server_error`,
+//!   another `auth_unavailable`, a wrong status for the write, a cut-off or
+//!   no answer within the idle wait exit 5.
+//!
+//! Each test names, in a comment, the mutants it kills.
+
+use std::time::{Duration, Instant};
+
+use skyoauth_operator::remote::{
+    Endpoint, ExpectedRevision, InstanceId, NotSent, Object, PathValue, ReadFailure, Remote,
+    RemoteError, ServerName, SourceWrite, Step, Waits, Written, recomputed_digest, write_source,
+};
+
+use super::{
+    exchange::{
+        INSTANCE, OTHER_INSTANCE, Reply, Script, Seen, Server, TEST_WAIT, client, fixture,
+        good_server, identity, kept_identity, response,
+    },
+    reads::shared_body,
+};
+
+/// Waits with room for the write: its idle wait under the time left.
+const WAITS: Waits = Waits {
+    total: TEST_WAIT,
+    idle: Duration::from_secs(5),
+};
+
+/// The `--body` file of the writes: whitespace after it, which the
+/// appended members replace.
+const FILE: &[u8] = b"{\"name\":\"jwks \\u00e9\"} \n";
+
+fn value(text: &str) -> PathValue {
+    PathValue::parse(text).unwrap()
+}
+
+fn revision(text: &str) -> ExpectedRevision {
+    ExpectedRevision::parse(text).unwrap()
+}
+
+fn create(acknowledge_widening: bool) -> SourceWrite {
+    SourceWrite::create(value("ten_a"), FILE, acknowledge_widening).unwrap()
+}
+
+/// An update at `expected_revision`.
+fn update_at(expected_revision: &str, acknowledge_widening: bool) -> SourceWrite {
+    SourceWrite::update(
+        value("ten_a"),
+        value("tsrc_1"),
+        FILE,
+        revision(expected_revision),
+        acknowledge_widening,
+    )
+    .unwrap()
+}
+
+/// An update at revision 3, which the service's source (revision 4)
+/// answers when applied.
+fn update(acknowledge_widening: bool) -> SourceWrite {
+    update_at("3", acknowledge_widening)
+}
+
+/// A disable at revision 3, as [`update`].
+fn disable() -> SourceWrite {
+    SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("3"))
+}
+
+/// The service's trust source (`tsrc_1` of `ten_a`, disabled, revision
+/// 4): an update's or a disable's at 3.
+fn source() -> String {
+    shared_body("trust_source")
+}
+
+/// [`source`] as a create writes it: revision 1.
+fn created() -> String {
+    let source = source();
+    assert!(source.ends_with(r#","revision":4}"#));
+    source.replace(r#","revision":4}"#, r#","revision":1}"#)
+}
+
+/// The service's pending `trust_source_update` of `ten_a` (expected
+/// revision 7: [`update_at`] 7's), or, for `trust_source_create`, as the
+/// service inserts a create's: expected revision 0, its digest recomputed.
+fn operation(kind: &str) -> String {
+    let update = shared_body("operation_tenant");
+    if kind == "trust_source_update" {
+        return update;
+    }
+    let other = update
+        .replace("trust_source_update", kind)
+        .replace(r#""expected_revision":7,"#, r#""expected_revision":0,"#);
+    let read = Object::operation(
+        other.as_bytes(),
+        Some(&value("ten_a")),
+        &value("op_tenant_1"),
+    )
+    .unwrap();
+    let digest = recomputed_digest(&read).unwrap();
+    other.replace("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54", &digest)
+}
+
+fn applied(object: &str) -> String {
+    format!(r#"{{"result":"applied","object":{object}}}"#)
+}
+
+fn pending(operation: &str) -> String {
+    format!(r#"{{"result":"pending","operation":{operation}}}"#)
+}
+
+/// The outcome of one write: its result, its steps, what the server saw
+/// and the `Host` field's value.
+struct Wrote {
+    result: Result<Written, RemoteError>,
+    steps: Vec<Step>,
+    seen: Seen,
+    host: String,
+}
+
+/// Runs `write` within `waits` against a server of one connection, served
+/// by `script`.
+fn write_with(write: &SourceWrite, waits: Waits, script: Script) -> Wrote {
+    let fixture = fixture();
+    let tls = client(&fixture, "client_ed25519");
+    let server = Server::start(script);
+    let host = server.endpoint();
+    let endpoint = Endpoint::parse(&host).unwrap();
+    let server_name = ServerName::of_host(endpoint.host());
+    let instance_id = InstanceId::parse(INSTANCE).unwrap();
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &endpoint,
+        server_name: &server_name,
+        instance_id: &instance_id,
+        waits,
+    };
+    let mut steps = Vec::new();
+    let start = Instant::now();
+    let result = write_source(&remote, write, &mut |step| steps.push(step));
+    assert!(start.elapsed() < TEST_WAIT);
+    let seen = server.seen();
+    if let Err(err) = &result {
+        let shown = format!("{err} {err:?}");
+        for needle in [
+            host.as_str(),
+            "127.0.0.1",
+            INSTANCE,
+            OTHER_INSTANCE,
+            "ten_a",
+            "tsrc_",
+            "jwks",
+        ] {
+            assert!(!shown.contains(needle), "{needle} in {shown}");
+        }
+    }
+    Wrote {
+        result,
+        steps,
+        seen,
+        host,
+    }
+}
+
+/// Runs `write` against a server answering the instance read, then
+/// `answer`.
+fn write_answered(write: &SourceWrite, answer: Vec<u8>) -> Wrote {
+    let fixture = fixture();
+    write_with(
+        write,
+        WAITS,
+        Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ),
+    )
+}
+
+/// The instance read's `GET`, not the connection's last.
+fn instance_read(host: &str) -> Vec<u8> {
+    format!(
+        "GET /admin/v1/instance-identity HTTP/1.1\r\nHost: {host}\r\nAccept: \
+         application/json\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// The write `method` of `target` with `body`, the connection's last.
+fn sent(method: &str, target: &str, host: &str, body: &str) -> Vec<u8> {
+    format!(
+        "{method} {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The steps of one connection up to the write's response of `status`.
+fn steps(status: u16) -> Vec<Step> {
+    vec![
+        Step::Resolve,
+        Step::Connect,
+        Step::Handshake,
+        Step::Checks,
+        Step::InstanceRead,
+        Step::Response(200),
+        Step::Request,
+        Step::Response(status),
+    ]
+}
+
+/// The members of `object` as `name` and the `Debug` of the value, to
+/// compare two objects.
+fn members(written: &Written) -> Vec<String> {
+    let (Written::Applied(object) | Written::Pending(object)) = written;
+    object
+        .members()
+        .iter()
+        .map(|(name, value)| format!("{name}={value:?}"))
+        .collect()
+}
+
+// Mutants: `POST` and `PATCH` swapped between a create and an update; the
+// tenant or the source of the path wrong; the acknowledgement appended
+// without its flag or dropped with it; the revision not appended to an
+// update; the disable's body other than exactly its two members; the
+// write sent before the instance read, or on another connection, or
+// without `Connection: close`; no `close_notify` after the answer.
+#[test]
+fn each_write_is_sent_after_the_instance_read_on_one_connection() {
+    let collection = "/admin/v1/tenants/ten_a/trust-sources";
+    let one = "/admin/v1/tenants/ten_a/trust-sources/tsrc_1";
+    let name = r#"{"name":"jwks \u00e9""#;
+    for (write, method, target, body, status) in [
+        (
+            create(false),
+            "POST",
+            collection,
+            format!("{name}}} \n"),
+            "201 Created",
+        ),
+        (
+            create(true),
+            "POST",
+            collection,
+            format!(r#"{name},"acknowledge_widening":true}}"#),
+            "201 Created",
+        ),
+        (
+            update(false),
+            "PATCH",
+            one,
+            format!(r#"{name},"expected_revision":3}}"#),
+            "200 OK",
+        ),
+        (
+            update(true),
+            "PATCH",
+            one,
+            format!(r#"{name},"expected_revision":3,"acknowledge_widening":true}}"#),
+            "200 OK",
+        ),
+        (
+            disable(),
+            "PATCH",
+            one,
+            r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
+            "200 OK",
+        ),
+    ] {
+        // A create's source at revision 1, an update's and a disable's at
+        // 4, one more than the 3 sent.
+        let source = if method == "POST" {
+            created()
+        } else {
+            source()
+        };
+        let wrote = write_answered(&write, response(status, &applied(&source)));
+        let host = wrote.host.as_str();
+        let code: u16 = status[..3].parse().unwrap();
+        assert_eq!(wrote.steps, steps(code), "{method} {body}");
+        let written = wrote.result.unwrap();
+        assert!(matches!(written, Written::Applied(_)), "{method} {body}");
+        // The service's source, member for member.
+        let expected =
+            Object::trust_source(source.as_bytes(), &value("ten_a"), &value("tsrc_1")).unwrap();
+        assert_eq!(members(&written), members(&Written::Applied(expected)));
+        assert_eq!(
+            wrote.seen.requests,
+            [instance_read(host), sent(method, target, host, &body)],
+            "{method} {body}"
+        );
+        assert!(wrote.seen.close_notify, "{method} {body}");
+    }
+}
+
+// Mutants: a 202 taken as applied, or a pending answer of 200 or 201
+// taken as pending; the pending operation's kind not checked against the
+// write's (a create's, an update's), or a disable's pending accepted; the
+// revisions of the service's answers not checked (an applied source's,
+// a pending operation's expected revision).
+#[test]
+fn a_202_is_pending_never_applied() {
+    for (write, answer) in [
+        (create(false), operation("trust_source_create")),
+        (create(true), operation("trust_source_create")),
+        (update_at("7", true), operation("trust_source_update")),
+    ] {
+        let wrote = write_answered(&write, response("202 Accepted", &pending(&answer)));
+        let written = wrote.result.unwrap();
+        assert!(matches!(written, Written::Pending(_)));
+        assert_eq!(members(&written).len(), 10);
+        assert!(members(&written)[0].starts_with("id="));
+        assert_eq!(wrote.steps, steps(202));
+    }
+    let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+    for (write, status, answer) in [
+        (
+            create(false),
+            "202 Accepted",
+            operation("trust_source_update"),
+        ),
+        (
+            update(false),
+            "202 Accepted",
+            operation("trust_source_create"),
+        ),
+        (disable(), "202 Accepted", operation("trust_source_update")),
+        (
+            create(false),
+            "201 Created",
+            operation("trust_source_create"),
+        ),
+        (update(false), "200 OK", operation("trust_source_update")),
+    ] {
+        let wrote = write_answered(&write, response(status, &pending(&answer)));
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, shape, "{status}");
+        assert!(error.is_unknown());
+        assert_eq!(wrote.seen.requests.len(), 2);
+    }
+    // An applied answer with a 202, and a create's 201 to an update.
+    for (write, status, source) in [
+        (create(false), "202 Accepted", created()),
+        (update(false), "201 Created", source()),
+        (create(false), "200 OK", created()),
+    ] {
+        let wrote = write_answered(&write, response(status, &applied(&source)));
+        assert_eq!(wrote.result.unwrap_err(), shape, "{status}");
+    }
+    // The service's own answers at another revision than it writes: a
+    // create's source not at 1, an update's or a disable's not one more
+    // than the revision sent, a pending create's operation not at expected
+    // revision 0, a pending update's not at the one sent or its plan of
+    // another source. Each was sent: unknown (exit 5).
+    for (write, status, answer) in [
+        (create(false), "201 Created", applied(&source())),
+        (update_at("4", false), "200 OK", applied(&source())),
+        (update_at("2", false), "200 OK", applied(&source())),
+        (
+            SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("4")),
+            "200 OK",
+            applied(&source()),
+        ),
+        (
+            SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("7")),
+            "200 OK",
+            applied(&source()),
+        ),
+        (
+            create(false),
+            "202 Accepted",
+            pending(
+                &shared_body("operation_tenant")
+                    .replace("trust_source_update", "trust_source_create"),
+            ),
+        ),
+        (
+            update_at("6", true),
+            "202 Accepted",
+            pending(&operation("trust_source_update")),
+        ),
+        (
+            update_at("8", true),
+            "202 Accepted",
+            pending(&operation("trust_source_update")),
+        ),
+        // A pending update of another source than `--source`.
+        (
+            SourceWrite::update(value("ten_a"), value("tsrc_2"), FILE, revision("7"), true)
+                .unwrap(),
+            "202 Accepted",
+            pending(&operation("trust_source_update")),
+        ),
+    ] {
+        let wrote = write_answered(&write, response(status, &answer));
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, shape, "{status} {answer}");
+        assert!(error.is_unknown());
+        assert_eq!(wrote.seen.requests.len(), 2);
+    }
+}
+
+// Mutants: the 1-vs-5 mapping of the write's answers inverted or merged;
+// `auth_unavailable` with `Retry-After: 1` taken for unknown; a code with
+// another status than its own taken as a refusal.
+#[test]
+fn each_answer_to_a_write_has_its_exit() {
+    let unavailable_once = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+         Content-Length: 28\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{}",
+        r#"{"error":"auth_unavailable"}"#
+    )
+    .into_bytes();
+    let mut cut = response("201 Created", &applied(&created()));
+    cut.truncate(cut.len() - 5);
+    for (answer, outcome) in [
+        (unavailable_once, RemoteError::NotApplied),
+        (
+            response(
+                "422 Unprocessable Entity",
+                r#"{"error":"widening_not_acknowledged"}"#,
+            ),
+            RemoteError::Refused("widening_not_acknowledged"),
+        ),
+        (
+            response("409 Conflict", r#"{"error":"conflict"}"#),
+            RemoteError::Refused("conflict"),
+        ),
+        (
+            response("409 Conflict", r#"{"error":"stale_revision"}"#),
+            RemoteError::Refused("stale_revision"),
+        ),
+        (
+            response("400 Bad Request", r#"{"error":"invalid_request"}"#),
+            RemoteError::Refused("invalid_request"),
+        ),
+        (
+            response("503 Service Unavailable", r#"{"error":"auth_unavailable"}"#),
+            RemoteError::WriteAnswered("auth_unavailable"),
+        ),
+        (
+            response("500 Internal Server Error", r#"{"error":"server_error"}"#),
+            RemoteError::WriteAnswered("server_error"),
+        ),
+        (
+            response("422 Unprocessable Entity", r#"{"error":"conflict"}"#),
+            RemoteError::WriteFailed(ReadFailure::MismatchedPair),
+        ),
+        (cut, RemoteError::WriteFailed(ReadFailure::CutOff)),
+    ] {
+        let wrote = write_answered(&create(false), answer);
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, outcome);
+        let refused = matches!(outcome, RemoteError::NotApplied | RemoteError::Refused(_));
+        assert_eq!(error.is_refusal(), refused, "{outcome:?}");
+        assert_eq!(error.is_unknown(), !refused, "{outcome:?}");
+        // The write was sent.
+        assert_eq!(wrote.seen.requests.len(), 2, "{outcome:?}");
+    }
+}
+
+// Mutants: the instance read not made before the write, or its mismatch
+// or `Connection: close` not stopping it; the write sent with less time
+// left than its idle wait.
+#[test]
+fn a_write_is_sent_only_after_a_matching_instance_read() {
+    let fixture = fixture();
+    let answer = response("201 Created", &applied(&created()));
+    for (replies, outcome) in [
+        (
+            vec![kept_identity(OTHER_INSTANCE), answer.clone()],
+            RemoteError::InstanceMismatch,
+        ),
+        (
+            vec![identity(INSTANCE), answer.clone()],
+            RemoteError::ReadFailed(ReadFailure::Closed),
+        ),
+        (
+            vec![
+                response("403 Forbidden", r#"{"error":"forbidden"}"#),
+                answer.clone(),
+            ],
+            RemoteError::Refused("forbidden"),
+        ),
+    ] {
+        let wrote = write_with(
+            &create(true),
+            WAITS,
+            Script::Tls(good_server(&fixture), Reply::Exchanges(replies)),
+        );
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, outcome);
+        assert!(!error.is_unknown(), "{outcome:?}");
+        // The instance read only: no write.
+        assert_eq!(wrote.seen.requests.len(), 1, "{outcome:?}");
+    }
+    let wrote = write_with(
+        &create(true),
+        Waits {
+            total: TEST_WAIT,
+            idle: TEST_WAIT,
+        },
+        Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ),
+    );
+    let error = wrote.result.unwrap_err();
+    assert_eq!(error, RemoteError::WriteNotSent(NotSent::TimeLeft));
+    assert!(!error.is_refusal() && !error.is_unknown());
+    assert_eq!(wrote.seen.requests.len(), 1);
+}
+
+// Mutant: a write the server read and never answered taken for "nothing
+// changed", or waited for past the idle wait.
+#[test]
+fn a_write_left_unanswered_is_unknown() {
+    let fixture = fixture();
+    let wrote = write_with(
+        &update(true),
+        Waits {
+            total: TEST_WAIT,
+            idle: Duration::from_secs(1),
+        },
+        Script::Tls(
+            good_server(&fixture),
+            Reply::Unanswered(vec![kept_identity(INSTANCE)]),
+        ),
+    );
+    let error = wrote.result.unwrap_err();
+    assert_eq!(error, RemoteError::WriteFailed(ReadFailure::IdleWait));
+    assert!(error.is_unknown());
+    assert_eq!(wrote.seen.requests.len(), 2);
+    assert!(wrote.seen.requests[1].ends_with(b",\"acknowledge_widening\":true}"));
+}

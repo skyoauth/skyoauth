@@ -10,7 +10,8 @@
 //! (docs/proposals/operator-cli-online.md); `remote status`, its
 //! connection flags and its credential files, in [`remote`]
 //! (docs/proposals/operator-cli-remote.md, S9a); the remote reads in
-//! [`remote_reads`] and the decisions in [`remote_decisions`] (S9b).
+//! [`remote_reads`], the decisions in [`remote_decisions`] and the trust
+//! source writes in [`remote_source_writes`] (S9b).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -24,6 +25,7 @@ mod online;
 mod remote;
 mod remote_decisions;
 mod remote_reads;
+mod remote_source_writes;
 mod sign;
 
 use std::{

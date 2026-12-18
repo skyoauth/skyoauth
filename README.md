@@ -660,7 +660,15 @@ else exit 1 and the decision is not sent), then send the decision on a
 second connection to the same server certificate: exit 0 applied, 1
 refused, 6 the decision not sent, and 5 when it was sent and its outcome
 is unknown (read the operation with `remote operations get` before
-running it again). They are in
+running it again). Three trust source writes (Unix only), `remote
+trust-sources create`, `update` and `disable`, send the write on one
+connection after the instance check (create and update the `--body`
+file, a JSON object of at most 64 KiB checked for syntax only): exit 0
+when it is applied, and exit 0 too when it is pending, not applied until
+a distinct `security_admin` approves it; 1 refused, 6 not sent, 5 sent
+with its outcome unknown (reconcile as the message says before running
+it again). A flag's value may also be given as `--flag=VALUE`, the one
+way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 
 ```bash

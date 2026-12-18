@@ -52,7 +52,19 @@
 //!   and then failed, or answered outside its route's 200 (an approve's
 //!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
 //!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
+//! - S9b, PR 1b-b, the trust source writes: [`write_source`] (`remote
+//!   trust-sources create`, `update` and `disable`, a [`SourceWrite`]),
+//!   the instance read then the write on one connection. The `--body`
+//!   file ([`read_body`], at most [`MAX_BODY_BYTES`], read as `--cert` is)
+//!   is checked for JSON syntax only ([`Syntax`], exit 1), a member its
+//!   flag gives refused in it ([`FlagMember`], exit 2), and sent as given
+//!   with the flags' members appended. The answer is [`Written`]: the
+//!   applied source (201 for a create, 200 for an update or a disable) or
+//!   the pending operation (202), each checked against its read's shape;
+//!   any other 2xx is exit 5.
 
+#[cfg(unix)]
+mod body;
 #[cfg(unix)]
 mod client;
 pub mod config;
@@ -73,8 +85,12 @@ mod reads;
 #[cfg(unix)]
 mod route;
 #[cfg(unix)]
+mod source_write;
+#[cfg(unix)]
 mod tls;
 
+#[cfg(unix)]
+pub use body::{BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, Syntax};
 #[cfg(unix)]
 pub use client::{
     Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
@@ -89,7 +105,7 @@ pub use config::{
 #[cfg(unix)]
 pub use credential::{
     CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag, FileProblem,
-    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES,
+    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, read_body,
 };
 #[cfg(unix)]
 pub use decide::{
@@ -106,5 +122,7 @@ pub use http::{
 pub use json::{MAX_DEPTH, Value};
 #[cfg(unix)]
 pub use reads::{Object, Page};
+#[cfg(unix)]
+pub use source_write::{CREATE_KIND, SourceVerb, SourceWrite, UPDATE_KIND, Written, write_source};
 #[cfg(unix)]
 pub use tls::{ALPN_HTTP_1_1, ClientTls, KX_GROUPS};

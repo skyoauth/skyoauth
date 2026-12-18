@@ -176,6 +176,13 @@ impl Object {
         matches!(value, Value::Object(members) if fits(members, &TRUST_SOURCE, &tenant_of(tenant)))
     }
 
+    /// Whether `value` is an operation object of the instance (no
+    /// `tenant`) or of `tenant`, as a `get` reads one (a write's pending
+    /// `operation`, [`super::source_write`]); checked borrowed.
+    pub(crate) fn is_operation(value: &Value, tenant: Option<&PathValue>) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &OPERATION, &tenant_of(tenant)))
+    }
+
     /// Whether the object's `id` (its first member) is `id`.
     fn is(&self, id: &PathValue) -> bool {
         self.0
@@ -280,9 +287,10 @@ fn page(
         // `--after=--x` could send it back (only `--after --x` is a usage
         // error). Lead ruling 2026-12-18: the refusal stays in this PR and
         // is lifted in a follow-up, which accepts such a `next` and prints
-        // the next line in the `--after=<cursor>` form; a base64url cursor
-        // starts with `--` once in 4096 pages, so the refusal makes paging
-        // fail at random.
+        // the next line in the `--after=<cursor>` form. Generated operation
+        // and source IDs are `oper_`/`tsrc_` base32, so current paging does
+        // not meet such a cursor; the lift is opaque-cursor future-proofing
+        // (low priority).
         Value::String(next) if !next.starts_with("--") => {
             Some(PathValue::parse(&next).map_err(|_| SHAPE)?)
         }

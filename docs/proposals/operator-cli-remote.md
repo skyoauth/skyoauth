@@ -163,7 +163,8 @@ A `remote` command family in the existing binary, built on a library
    client's writes and the decisions (`remote operations approve`,
    `cancel` and `reject`; built, [as built](#s9b-pr-1b-a-the-writes-as-built));
    PR 1b-b, the operation-creating writes (`remote trust-sources create`,
-   `update` and `disable`, their `202 pending`, the `--body` file; open).
+   `update` and `disable`, their `202 pending`, the `--body` file; built,
+   [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)).
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -785,6 +786,12 @@ instance-identity body, the catalogue's refusal bodies) and their request
 bytes, and S4's harness must then make the real router's bytes match the
 committed fixture; nothing in S9a is captured from a router. (The fixture
 and its harness are the test work of S9a and S4, not of this PR.)
+As built: the `_wire/admin_http.v1.json` fixture is not built; the byte
+match of the real router against a wire fixture is conditional on a
+committed fixture and stays open until then (lead ruling, 2026-12-18). The
+bodies the operator and the service share are
+`operator/tests/fixtures/admin_bodies.v1.json`, which a service test checks
+byte for byte.
 A refusal body must be exactly `{"error":"<code>"}` with a code of
 [`_wire/errors.v1.json`](../../tests/conformance/fixtures/_wire/errors.v1.json)
 and that code's one status. A 2xx body with an unknown member, a missing
@@ -1032,12 +1039,30 @@ of a create, and not a second pending operation. As D2 (ruling 1), after
 exit 5 the command prints, on standard error, what to run, and never runs
 it itself; one write per invocation, never repeated:
 
+- **First, let the request settle** (as built for the trust source writes,
+  S9b PR 1b-b): a lost answer can leave the request in flight, and each
+  read below is its own snapshot, so the request can commit a pending
+  operation between two reads without advancing the object's revision,
+  and an empty list with an unchanged revision would then queue a second
+  proposal. The reads start only after the request has settled: at least
+  the write class's request deadline (50 s at the listener's default
+  bounds, longer where they are raised: [Timeouts](#timeouts)) plus
+  `--idle-wait` after the command ended.
 - **Updates** (a PATCH or disable with an expected revision): first, for
   an update the server may have gated (a binding or grant update that is
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
-  N10). Then read the object (the toggle reads the instance security
+  N10). As built in S9b PR 1b-b: only an operation whose expected
+  revision and plan values match the write's is equivalent to it (two
+  proposals can target one object at one revision with different values),
+  and even an equivalent one may be an earlier acknowledged command's, so
+  the operator checks its `actor_id` and `expires_at` before relying on
+  it or cancelling it; a trust source write without
+  `--acknowledge-widening` leaves nothing pending (the service applies a
+  disable-only update and refuses any other unacknowledged write), so its
+  reconcile skips this step. Then
+  read the object (the toggle reads the instance security
   policy's `GET`), through the family's single-object `GET` (each family
   on the router has one,
   [The S9b routes today](#the-s9b-routes-today)), or, for a family
@@ -1080,7 +1105,11 @@ it itself; one write per invocation, never repeated:
 - **Gated writes**: list the open operations (`remote operations list`,
   instance or tenant) for one of the write's kind and plan. An open
   operation found: do not send the write again; let it be approved or
-  cancel it. None found does not mean nothing was written: under
+  cancel it, after checking its `actor_id` and `expires_at`, since an
+  equivalent operation may be an earlier command's (as built in S9b PR
+  1b-b; the list prints each operation's members, its plan included, so
+  `remote operations get` is not needed to compare it). None found does
+  not mean nothing was written: under
   `single_actor_mode` (or with the toggle off) the write may have applied
   at once and left no operation. Then a gated update, whose target it
   knows, reads that target as for updates (its family's single-object
@@ -1440,6 +1469,118 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   were only a `KeyUpdate` reply counts as sent, a conservative exception
   ("Sent", above, and the phase table of [Timeouts](#timeouts)).
 
+### S9b PR 1b-b, the trust-source writes, as built
+
+Built: `remote trust-sources create CONN --tenant ID --body FILE
+[--acknowledge-widening]`, `update CONN --tenant ID --source ID --body
+FILE --expected-revision N [--acknowledge-widening]` and `disable CONN
+--tenant ID --source ID --expected-revision N`, over PR 1b-a's client
+write. Where the note was silent, PR 1b-b decided **(pick)**:
+
+- **The flow**: one connection, the instance read then the write, its
+  last request (`Connection: close`), with 1b-a's checks before the write
+  (no bytes waiting, the time left at least `--idle-wait`) and its count
+  of sent. A create is `POST /admin/v1/tenants/{tenant}/trust-sources`,
+  an update and a disable `PATCH .../trust-sources/{source}`. The waits
+  are the write class's, as cancel's and reject's. A refusal of the
+  instance read or another instance is exit 1, any other failure before
+  the write exit 6.
+- **The `--body` file**: read after the credential files and before any
+  connection, as a certificate file is read (a regular file, not a
+  symbolic link, the same file once opened, at most 65,536 bytes; else
+  exit 3, the message naming `--body` and the fault, never the path). Its
+  contents are checked for JSON syntax only (UTF-8 without a byte order
+  mark, exactly one object, no member name twice in one object at any
+  depth, compared after unescaping, no NUL in a string or a name, at most
+  32 arrays and objects nested, a `\u` surrogate only as a pair, nothing
+  but whitespace after it): a fault is exit 1 and names its kind, never a
+  member, a value or an offset. The server's schema is the one check of
+  the members. A top-level `acknowledge_widening` is exit 2 whether or not
+  the flag is given (only the flag acknowledges a widening), and so is a
+  top-level `expected_revision` when `--expected-revision` gives it.
+- **The body sent**: the file's bytes unchanged when no flag adds a
+  member; otherwise its trailing whitespace and final `}` taken off,
+  `,"expected_revision":N` (an update) and `,"acknowledge_widening":true`
+  (the flag) appended in that order, then `}` (no comma after the `{` of
+  an empty object). Over 65,536 bytes with the appended members is exit 3,
+  as a file over its limit (the note's exit codes for `--body`; the brief
+  had 2: a question for the lead). The library's constructors also refuse
+  a file over 65,536 bytes before its scan (`BodyError::FileTooLarge`,
+  exit 3), whoever read it. A disable sends exactly
+  `{"status":"disabled","expected_revision":N}`.
+- **The answer**: applied is the route's own status only, 201 for a
+  create, 200 for an update and a disable, with
+  `{"result":"applied","object":...}`, the object of the trust source
+  read's exact shape, its `tenant_id` the `--tenant`, its `id` the
+  `--source` (an update, a disable), its `status` `disabled` (a
+  disable) and its `revision` the one the service writes: 1 for a create
+  (a new row), `--expected-revision` plus one for an update and a disable
+  (each advances the row by one; `--expected-revision
+  9223372036854775807` has no successor, so no answer to it is applied).
+  Pending is 202 only, with `{"result":"pending","operation":...}`, the
+  operation of the operation read's exact shape, its `tenant_id` the
+  `--tenant`, its `outcome` `pending`, its own `revision` 1 (a new
+  operation), its `kind` the write's (`trust_source_create`,
+  `trust_source_update`), its `expected_revision` 0 for a create (the
+  service's: a create has no target revision) and the flag's for an
+  update, and an update's `plan` (a JSON object's text) of `source_id`
+  the `--source`. Each revision is compared as the exact integer, so a
+  negative one never fits. A disable is never gated, so a 202 to it is
+  not pending. Anything else, a 200 to a create or a 201 to an update
+  included, is exit 5: the write may have been applied.
+- **Output**: applied, the source's members as `remote trust-sources get`
+  prints them, then `result: applied` (`--json`: the members and
+  `"result":"applied"` last). Pending, `result: pending, not applied:
+  needs a distinct security_admin's approval` first, then the operation's
+  `operation_id`, `request_digest`, `expected_revision` and `expires_at`
+  (`--json`: those four and `"result":"pending"`), exit 0, never "applied"
+  or "created".
+- **Messages**: exit 1 adds the hint of `widening_not_acknowledged`
+  (create, update: "this write widens access: review it, then repeat with
+  --acknowledge-widening"), of `stale_revision` (update, disable: read
+  the object and compare its revision and values, `remote trust-sources
+  get`) and of `conflict` (create: find the source by its natural key, its
+  name, in `remote trust-sources list --tenant`). Exit 5 adds `Reconcile
+  first:`, which starts with waiting until the request has settled (at
+  least the write's request deadline, 50 s at the listener's default
+  bounds, plus `--idle-wait` after the command ended: each read is its own
+  snapshot, and a request still in flight can commit between them), then
+  the reads for the verb. Without `--acknowledge-widening` nothing can be
+  pending from the command (the service refuses an unacknowledged create
+  and applies a disable-only update or refuses any other), so the text
+  skips the open operations: a create finds the source by name, an update
+  reads the source's revision. With the flag, it first lists the open
+  operations (`remote operations list` prints each one's `actor_id`,
+  `expected_revision`, `expires_at` and plan, so `get` is not needed) for
+  a pending operation of the write's kind whose plan holds the body's
+  values (and, for an update, `--source`, at `--expected-revision`): an
+  equivalent proposal, perhaps an earlier command's, whose `actor_id` and
+  `expires_at` the operator checks before relying on it or cancelling it,
+  and never runs the command again while it is pending; then the source as
+  without the flag. A disable, never gated, reads the source's revision
+  and status only (past it and disabled, the source is disabled, by this
+  disable or another write: not run again). None of those reads is run by
+  the command.
+  A write the server answered whose output cannot be written is exit 3,
+  its line neutral (the server answered; list the open operations and read
+  the source before writing again), never saying applied or created; when
+  standard error cannot be written either, exit 5. On Unix the output and
+  that message are written through a duplicate of the stream's descriptor,
+  as a decision's review is, since the standard library takes a closed
+  standard output or error for a write that succeeded. An empty output
+  (every failure's) is not written and duplicates nothing, and an output
+  that cannot be written never lowers an exit 5.
+- **Where the code is**: the scanner and the appended members in
+  `remote/body.rs`, the file read in `remote/credential.rs`
+  (`read_body`), the routes in `remote/route.rs`, the flow and the answer
+  checks in `remote/source_write.rs` (the operation's shape through
+  `reads.rs`'s `is_operation`); the commands share `remote status`'s
+  binary file.
+- **The command line**: with this PR every value flag also takes
+  `--flag=VALUE`, split at the first `=`, the one way to give a value that
+  begins with `--` (a request digest can); a value given as the next
+  argument still may not ([Commands](#commands)).
+
 ## S9c, the signer seam
 
 (lead, 2026-12-03, item 15) A real OS or hardware signer needs a foreign
@@ -1724,8 +1865,9 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 10. **The `--`-leading `next` cursor.** **Ruled** (lead, 2026-12-18): the
     refusal (exit 6) is kept in S9b PR 1a and 1b, and is to be lifted in a
     follow-up PR: accept such a `next` and print the next line in the
-    `--after=<cursor>` form. A base64url cursor starts with `--` once in
-    4096 pages, so the refusal makes paging fail at random.
+    `--after=<cursor>` form. Low priority: generated operation and source
+    IDs are `oper_`/`tsrc_` base32, so current paging does not meet such a
+    cursor; the lift is opaque-cursor future-proofing.
 
 ## Not verified
 

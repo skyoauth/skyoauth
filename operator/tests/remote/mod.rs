@@ -5,7 +5,9 @@
 //! against in-process TLS servers, and (`reads`, S9b PR 1a) the reads'
 //! session: the instance read, then the command's request on the same
 //! connection, and (`decisions`, S9b PR 1b-a) the decisions' two
-//! connections: the review on the first, the write on the second.
+//! connections: the review on the first, the write on the second, and
+//! (`source_writes`, S9b PR 1b-b) the trust source writes: the instance
+//! read, then the write, on one connection.
 
 #[cfg(unix)]
 mod decisions;
@@ -13,6 +15,8 @@ mod decisions;
 pub(crate) mod exchange;
 #[cfg(unix)]
 mod reads;
+#[cfg(unix)]
+mod source_writes;
 
 use std::{fs, path::Path};
 

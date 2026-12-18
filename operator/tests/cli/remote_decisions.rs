@@ -214,7 +214,7 @@ fn the_help_shows_the_decisions() {
         "for a trust\nsource operation, a trust source of the tenant",
         "a review that\ncannot be written is exit 3, the decision not sent.",
         "6 nothing was changed: the request was not sent (a remote decision: the\ndecision was \
-         not sent)",
+         not sent;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -570,6 +570,66 @@ mod unix {
                 std::io::ErrorKind::BrokenPipe
             )
         );
+    }
+
+    // Mutant: the result written through standard output's lock, whose
+    // `EBADF` `std` takes for success (exit 0, the result lost). (With
+    // standard error read-only too, the review fails first: exit 3, the
+    // decision not sent, `a_decision_whose_review_fails_is_exit_3_and_not_sent`.)
+    #[test]
+    fn a_decision_whose_output_is_read_only_is_exit_3() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let read_only = files.ca.with_file_name("read-only.txt");
+        std::fs::write(&read_only, b"").unwrap();
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(
+            "cancel",
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            DECISIONS[1].1,
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::open(&read_only).unwrap())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        assert_eq!(seen[1].requests.len(), 2);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        let after = stderr.strip_prefix(&review()).unwrap();
+        assert!(
+            after.starts_with("skyoauth-operator: the output cannot be written ("),
+            "{stderr}"
+        );
+        assert!(
+            after.ends_with(
+                ")\nthe decision committed, but its output cannot be written: read the \
+                 operation's outcome with remote operations get\n"
+            ),
+            "{stderr}"
+        );
+        assert!(std::fs::read(&read_only).unwrap().is_empty());
     }
 
     // Mutants: the review's write or flush error ignored (the decision sent

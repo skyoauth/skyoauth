@@ -610,8 +610,9 @@ fn the_local_client_never_names_the_signer() {
 /// The check fails if it does not read the module's `mod.rs`, its
 /// configuration, [`REMOTE_READING_FILE`], [`REMOTE_NETWORK_FILE`], its
 /// TLS configuration, its HTTP parser, its routes, its JSON parser, its
-/// reads' shapes and its decisions (their unit tests too: they write no
-/// file and stand in for no socket).
+/// reads' shapes, its decisions, its `--body` scanner and its trust source
+/// writes (their unit tests too: they write no file and stand in for no
+/// socket).
 #[test]
 fn the_remote_module_reads_its_credential_files_only() {
     let src = source_dir();
@@ -636,6 +637,10 @@ fn the_remote_module_reads_its_credential_files_only() {
         "remote/reads.rs",
         "remote/decide.rs",
         "remote/decide/tests.rs",
+        "remote/body.rs",
+        "remote/body/tests.rs",
+        "remote/source_write.rs",
+        "remote/source_write/tests.rs",
     ] {
         assert!(
             sources.iter().any(|(path, _)| *path == src.join(read)),
