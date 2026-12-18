@@ -68,21 +68,27 @@
 //! the route's 128 KiB), builds an enable's or a disable's body itself,
 //! then sends the write as [`run_source_write`] does ([`write_keyset`])
 //! and prints its answer the same way; its exit 5 names its own reads.
+//!
+//! The instance security policy (S9b PR 3): `remote
+//! instance-security-policy get` is one more read, and `update` one more
+//! write, [`run_policy_write`] ([`write_policy`], its body the client's
+//! own), printed as a keyset version write's; its exit 5 names the policy
+//! read and the instance's open operations.
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, KeysetWrite, Object, Page, ReadFailure, Remote, RemoteError, Request,
-    SourceWrite, Step, Value, Waits, Written, decide, read_body, read_instance_identity,
-    read_keyset_body, read_route, write_keyset, write_source,
+    DecisionKind, KeysetWrite, Object, Page, PolicyWrite, ReadFailure, Remote, RemoteError,
+    Request, SourceWrite, Step, Value, Waits, Written, decide, read_body, read_instance_identity,
+    read_keyset_body, read_route, write_keyset, write_policy, write_source,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        Conn, Decide, KeysetWriteFlags, Read, RemoteDecide, RemoteKeysetWrite, RemoteRead,
-        RemoteSourceWrite, RemoteStatus, SourceWriteFlags,
+        Conn, Decide, KeysetWriteFlags, Read, RemoteDecide, RemoteKeysetWrite, RemotePolicyWrite,
+        RemoteRead, RemoteSourceWrite, RemoteStatus, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -146,6 +152,7 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             keyset,
             version,
         } => Request::keyset_version(tenant, keyset, version),
+        Read::Policy => Request::instance_security_policy(),
     };
     let shown = read_route(
         &tls,
@@ -190,6 +197,7 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
                 &Object::keyset_version(body, tenant, keyset, version)?,
                 conn.json,
             ),
+            Read::Policy => object(&Object::policy(body, &conn.instance_id)?, conn.json),
         })
     });
     match shown {
@@ -722,10 +730,12 @@ macro_rules! version_read {
 /// The hint of a write whose response had a status the service never
 /// answers to it (whole, or failed after its status line): `$why` says
 /// why, `$read` what to read of the written object (by default, the
-/// keyset's versions). The answer contradicts the service, so the outcome
-/// is unknown; unlike [`keyset_reconcile`]'s and [`reconcile`]'s, this
-/// hint does not say the write did nothing, nor that it queued nothing,
-/// and it advises no retry before the reads.
+/// keyset's versions), `$scope` whose open operations are listed (by
+/// default the tenant's, with `--tenant`; the instance's without it). The
+/// answer contradicts the service, so the outcome is unknown; unlike
+/// [`keyset_reconcile`]'s and [`reconcile`]'s, this hint does not say the
+/// write did nothing, nor that it queued nothing, and it advises no retry
+/// before the reads.
 macro_rules! contradicted {
     ($why:literal) => {
         contradicted!(
@@ -735,15 +745,22 @@ macro_rules! contradicted {
         )
     };
     ($why:literal, $read:literal) => {
+        contradicted!($why, $read, "tenant's", " --tenant")
+    };
+    ($why:literal, $read:literal, $scope:literal, $flag:literal) => {
         concat!(
             "Reconcile first: the service answered ",
             $why,
             ", so its outcome is unknown. Do not run this command again now: read ",
             $read,
-            " and the tenant's open operations with remote operations list --tenant --json \
-             (every page), and get independent confirmation outside this command (from the \
-             tenant's other operators and approvers) of what was applied or queued before any \
-             retry."
+            " and the ",
+            $scope,
+            " open operations with remote operations list",
+            $flag,
+            " --json (every page), and get independent confirmation outside this command (from \
+             the ",
+            $scope,
+            " other operators and approvers) of what was applied or queued before any retry."
         )
     };
 }
@@ -900,6 +917,122 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
         RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
             "if an earlier create may have committed, find it by its window (its effective_at \
              and expires_at, in remote keyset-versions list --tenant --keyset)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// The instance security policy's toggle: the credential files, then the
+/// instance read and the write on one connection; its answer printed as a
+/// keyset version write's, the applied policy as `get` prints it.
+pub fn run_policy_write(flags: &RemotePolicyWrite) -> Outcome {
+    let conn = &flags.conn;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let write = PolicyWrite::update(
+        flags.widening_second_approver,
+        flags.expected_revision,
+        flags.acknowledge_widening,
+    );
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_policy(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(policy)) => Outcome {
+            output: shown(&policy, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => policy_written(&write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for the toggle to `false` sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
+/// instance's operations, listed without `--tenant`.
+const POLICY_CONTRADICTED: &str = contradicted!(
+    "this toggle to false, sent without --acknowledge-widening, with a 2xx (success) status, \
+     which it never does (it refuses every unacknowledged toggle to false)",
+    "the policy with remote instance-security-policy get",
+    "instance's",
+    ""
+);
+
+/// What to run, after the toggle's exit 5, before it is run again
+/// ("Reconcile first"), as [`keyset_reconcile`] for a keyset version
+/// write. The service refuses the toggle to `false` without
+/// `--acknowledge-widening` before it writes anything
+/// (`service/src/operation/toggle.rs`), so such a toggle did nothing when no
+/// 2xx status was received for it (one that was is
+/// [`POLICY_CONTRADICTED`]'s). Any other toggle can have applied or left a
+/// pending operation: the policy and the instance's open operations are
+/// read. The toggle has no idempotency key, and one to the value the policy
+/// holds still raises its revision, so a higher revision proves nothing of
+/// this request.
+const fn policy_reconcile(write: &PolicyWrite) -> &'static str {
+    if write.is_unacknowledged() {
+        return "Without --acknowledge-widening the service refuses every toggle of \
+                widening_second_approver to false before it writes anything, so nothing was \
+                changed by this command and no operation is pending from it. If the toggle is \
+                intended, review it, then run it with --acknowledge-widening.";
+    }
+    concat!(
+        settled!(),
+        "read the policy with remote instance-security-policy get and compare its revision and \
+         widening_second_approver with --expected-revision and --widening-second-approver; and \
+         list the instance's open operations with remote operations list --json (without \
+         --tenant), every page (follow next), which prints each operation's actor_id, \
+         expected_revision, expires_at and plan: a pending instance_security_policy_update \
+         whose expected_revision is --expected-revision and whose plan holds \
+         --widening-second-approver (as widening_second_approver) ",
+        equivalent!(),
+        decoded!(),
+        " and compare its widening_second_approver with --widening-second-approver (the plan \
+         adds requester_credential_id). The toggle has no idempotency key, and one to the value \
+         the policy already holds still raises its revision by one, so a revision past \
+         --expected-revision does not prove that this request applied. Its revision still \
+         --expected-revision with no equivalent proposal means the toggle had not applied when \
+         read; past it with the value sent, the value is set (by this toggle or by another \
+         write): do not run it again; past it with the other value, another write intervened: \
+         review before writing.",
+        unqueued!("a pending toggle leaves the revision unchanged")
+    )
+}
+
+/// The failure of the toggle, as [`keyset_written`]'s: exit 1 for a
+/// refusal, with the hint of a `widening_not_acknowledged` (the toggle to
+/// `false` only: the toggle to `true` needs no acknowledgement) or a
+/// `stale_revision`; exit 5 when it was sent and its outcome is unknown,
+/// with the reads that reconcile it ([`POLICY_CONTRADICTED`] for a 2xx to
+/// the unacknowledged toggle to `false`); else 6.
+fn policy_written(write: &PolicyWrite, error: RemoteError) -> Failure {
+    let name = RemotePolicyWrite::NAME;
+    let message = format!("{name}: {error}");
+    if error == RemoteError::WriteFailed(ReadFailure::Unacknowledged) {
+        return Failure::Unknown(message).with_line(POLICY_CONTRADICTED);
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(policy_reconcile(write));
+    }
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if !write.widening_second_approver() => {
+            Failure::Refused(message).with_line(
+                "this write widens access: review it, then repeat with --acknowledge-widening",
+            )
+        }
+        RemoteError::Refused("stale_revision") => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the policy and compare \
+             its revision and widening_second_approver before writing again (remote \
+             instance-security-policy get)",
         ),
         _ => refused(name, error),
     }

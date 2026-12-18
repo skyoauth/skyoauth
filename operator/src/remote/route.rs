@@ -24,6 +24,10 @@
 //!   `POST .../keysets/{keyset}/versions` (a create) and
 //!   `PATCH .../versions/{version}` (an enable or a disable, its body the
 //!   client's own).
+//! - the instance security policy (S9b PR 3), a single row with no ID:
+//!   `GET /admin/v1/instance-security-policy`, and the toggle of its second
+//!   approver, crate-internal: a `PATCH` to the same path, its body the
+//!   client's own.
 //!
 //! A list sends no `limit` (the lead's ruling of 2026-12-17: the server's
 //! default page): its query is `after=<cursor>` when a cursor is given,
@@ -44,6 +48,7 @@ const VERSIONS: &str = "versions";
 const APPROVE: &str = "approve";
 const CANCEL: &str = "cancel";
 const REJECT: &str = "reject";
+const INSTANCE_SECURITY_POLICY: &str = "instance-security-policy";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -216,6 +221,44 @@ impl Request {
         let mut segments = versions(tenant, keyset);
         segments.push(Segment::Value(version));
         Self::patch(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The instance security policy, a single row with no ID:
+    /// `GET /admin/v1/instance-security-policy`.
+    #[must_use]
+    pub fn instance_security_policy() -> Self {
+        Self::get(
+            &[Segment::Fixed(INSTANCE_SECURITY_POLICY)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// The toggle of the instance security policy's second approver:
+    /// `PATCH /admin/v1/instance-security-policy` with exactly
+    /// `{"widening_second_approver":true|false,"expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening`.
+    pub(crate) fn instance_security_policy_update(
+        widening_second_approver: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let acknowledgement = if acknowledge_widening {
+            ",\"acknowledge_widening\":true"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{{\"widening_second_approver\":{widening_second_approver},\"expected_revision\":{}\
+             {acknowledgement}}}",
+            expected_revision.get()
+        );
+        Self::patch(
+            &[Segment::Fixed(INSTANCE_SECURITY_POLICY)],
+            body.into_bytes(),
+            MAX_WRITE_BODY_BYTES,
+        )
     }
 
     /// `POST .../operations/{operation}/{action}` with `body`.
@@ -550,5 +593,53 @@ mod tests {
         // The longest body the client builds, far under the route's cap.
         assert_eq!(longest.len(), 89);
         assert!(longest.len() < 65_536);
+    }
+
+    // Mutants: the policy's path misspelled or under a tenant; the read
+    // not a `GET` or not of an object's cap; the toggle not a `PATCH`, its
+    // value quoted or fixed, its members in another order, the
+    // acknowledgement added without its flag, dropped with it, or placed
+    // elsewhere; the toggle's cap not the write's.
+    #[test]
+    fn each_policy_route_is_its_method_path_and_body() {
+        let read = Request::instance_security_policy();
+        assert_eq!(read.method(), Method::Get);
+        assert_eq!(
+            line(&read),
+            "GET /admin/v1/instance-security-policy HTTP/1.1"
+        );
+        assert_eq!(read.success_cap(), MAX_OBJECT_BODY_BYTES);
+        let max = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let first = ExpectedRevision::parse("1").unwrap();
+        for (request, body) in [
+            (
+                Request::instance_security_policy_update(true, first, false),
+                r#"{"widening_second_approver":true,"expected_revision":1}"#,
+            ),
+            (
+                Request::instance_security_policy_update(false, max, false),
+                r#"{"widening_second_approver":false,"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::instance_security_policy_update(false, first, true),
+                r#"{"widening_second_approver":false,"expected_revision":1,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::instance_security_policy_update(true, max, true),
+                r#"{"widening_second_approver":true,"expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+        ] {
+            assert_eq!(request.method(), Method::Patch);
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "PATCH /admin/v1/instance-security-policy HTTP/1.1\r\nHost: h:1\r\nAccept: \
+                     application/json\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+        }
     }
 }

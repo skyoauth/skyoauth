@@ -62,7 +62,11 @@
 //! `remote trust-sources create`, `update` and `disable`, each the instance
 //! read and then the write on one connection, the `--body` file (create,
 //! update) checked for JSON syntax and sent as given; a write left pending
-//! for a second approver exits 0 and says it was not applied.
+//! for a second approver exits 0 and says it was not applied. Three more
+//! write a keyset version (S9b PR 2b): `remote keyset-versions create`,
+//! `enable` and `disable`. One more reads and one writes the instance
+//! security policy (S9b PR 3): `remote instance-security-policy get` and
+//! `update`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -164,9 +168,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// whether it applied (`server_error`, another `auth_unavailable`, a
 /// failure or a malformed answer): the next line says to read the
 /// operation's outcome first. So does a remote trust source write
-/// (`remote trust-sources create`, `update`, `disable`) and a remote keyset
-/// version write (`remote keyset-versions create`, `enable`, `disable`):
-/// the next line says what to read before writing again.
+/// (`remote trust-sources create`, `update`, `disable`), a remote keyset
+/// version write (`remote keyset-versions create`, `enable`, `disable`) and
+/// the policy toggle (`remote instance-security-policy update`): the next
+/// line says what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -328,6 +333,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemotePolicyWrite(flags) => cmd_remote_status::run_policy_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemotePolicyWrite(_) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            args::RemotePolicyWrite::NAME
+        ))
+        .into(),
     }
 }
 
@@ -362,6 +375,11 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the keyset version write, but its output cannot be written: \
              list the tenant's open operations (remote operations list) and read the keyset \
              version (remote keyset-versions list or get) before writing again",
+        ),
+        Command::RemotePolicyWrite(_) => Some(
+            "the server answered the instance security policy update, but its output cannot be \
+             written: list the instance's open operations (remote operations list) and read the \
+             policy (remote instance-security-policy get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

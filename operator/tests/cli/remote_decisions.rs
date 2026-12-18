@@ -245,19 +245,30 @@ mod unix {
         },
     };
 
-    /// The instance operation of the shared bodies, as the service writes
-    /// it.
-    fn operation() -> String {
+    /// The shared body `name`, as the service writes it.
+    fn shared(name: &str) -> String {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/admin_bodies.v1.json"
         ))
         .unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"]["operation_instance"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
+    /// The instance operation of the shared bodies, as the service writes
+    /// it.
+    fn operation() -> String {
+        shared("operation_instance")
+    }
+
+    /// The approve's answer of the operation `id`: the policy of the shared
+    /// bodies, as [`operation`]'s plan leaves it (S9b PR 3).
+    fn approved(id: &str) -> String {
+        format!(
+            r#"{{"result":"applied","operation_id":"{id}","object":{}}}"#,
+            shared("policy")
+        )
     }
 
     /// The review lines of [`operation`].
@@ -322,30 +333,35 @@ mod unix {
     // approve's `result` member printed.
     #[test]
     fn each_decision_prints_its_review_then_its_answer() {
+        // The policy is printed as received, its members in order.
+        let policy = shared("policy");
         for (command, flags) in DECISIONS {
             let (answer, stdout, json) = match command {
                 "approve" => (
-                    r#"{"result":"applied","operation_id":"op_instance_1","object":{"n":[1]}}"#,
-                    "operation_id: \"op_instance_1\"\nobject: {\"n\":[1]}\nresult: applied\n",
-                    r#"{"operation_id":"op_instance_1","object":{"n":[1]},"result":"applied"}"#,
+                    approved("op_instance_1"),
+                    format!("operation_id: \"op_instance_1\"\nobject: {policy}\nresult: applied\n"),
+                    format!(
+                        r#"{{"operation_id":"op_instance_1","object":{policy},"result":"applied"}}"#
+                    ),
                 ),
                 "cancel" => (
-                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#,
-                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n",
-                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#,
+                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#.to_owned(),
+                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n".to_owned(),
+                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#.to_owned(),
                 ),
                 _ => (
-                    r#"{"id":"op_instance_1","outcome":"rejected"}"#,
-                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n",
-                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#,
+                    r#"{"id":"op_instance_1","outcome":"rejected"}"#.to_owned(),
+                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n".to_owned(),
+                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#.to_owned(),
                 ),
             };
             let read = operation();
-            let good = |more: &[&str]| run(command, more, &read, response("200 OK", answer), false);
+            let good =
+                |more: &[&str]| run(command, more, &read, response("200 OK", &answer), false);
             let (printed, seen) = good(flags);
             let expected = Run {
                 code: 0,
-                stdout: stdout.to_owned(),
+                stdout,
                 stderr: review(),
             };
             assert_eq!(printed, expected, "{command}");
@@ -484,12 +500,15 @@ mod unix {
             "--expected-revision",
             "7",
         ];
-        let answer = r#"{"result":"applied","operation_id":"op_dash_678","object":{}}"#;
-        let (printed, seen) = run("approve", &flags, &read, response("200 OK", answer), false);
+        let answer = approved("op_dash_678");
+        let (printed, seen) = run("approve", &flags, &read, response("200 OK", &answer), false);
         assert_eq!(printed.code, 0, "{printed:?}");
         assert_eq!(
             printed.stdout,
-            "operation_id: \"op_dash_678\"\nobject: {}\nresult: applied\n"
+            format!(
+                "operation_id: \"op_dash_678\"\nobject: {}\nresult: applied\n",
+                shared("policy")
+            )
         );
         assert!(
             printed

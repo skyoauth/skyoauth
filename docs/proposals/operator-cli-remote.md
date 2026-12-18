@@ -227,6 +227,10 @@ skyoauth-operator remote keyset-versions enable CONN --tenant ID --keyset ID
     --version ID --expected-revision N [--acknowledge-widening]
 skyoauth-operator remote keyset-versions disable CONN --tenant ID --keyset ID
     --version ID --expected-revision N
+skyoauth-operator remote instance-security-policy get CONN
+skyoauth-operator remote instance-security-policy update CONN
+    --widening-second-approver true|false --expected-revision N
+    [--acknowledge-widening]
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -298,8 +302,14 @@ router but no `remote` command yet (tasks §13, "S4 write router: open
 tasks", (f) and (l), done). The keyset versions' writes (create, enable,
 disable) are `remote keyset-versions create`, `enable` and `disable`
 since S9b PR 2b ([S9b PR 2b, the keyset-version writes, as
-built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance security policy, a single row with no ID, has its
-`GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
+built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance
+security policy, a single row with no ID, is read by `remote
+instance-security-policy get` (its `GET`, #335) and toggled by `remote
+instance-security-policy update` (its `PATCH`) since S9b PR 3 ([S9b PR
+3, the instance security policy commands, as
+built](#s9b-pr-3-the-instance-security-policy-commands-as-built)): the
+get takes no ID flag, and the update's `--widening-second-approver` is
+`true` or `false` exactly. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
 
@@ -335,7 +345,8 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   answers the policy object the `PATCH` and the approve of a toggle
   answer (six members, the audit sink's digest and validation time
   included), whose `revision` the `PATCH` echoes; see the public-api row
-  of `/admin/v1/instance-security-policy`.
+  of `/admin/v1/instance-security-policy`. Both are `remote
+  instance-security-policy get` and `update` since S9b PR 3.
 - **Keyset versions** (S4-3, #288; the read, #317, bounded per page by
   #330 and #333):
   `POST` and `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
@@ -1461,9 +1472,18 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   Since S9b PR 2a, for
   `trust_keyset_version_create` and `trust_keyset_version_enable` the
   `object` must be of the keyset version read's exact shape (`remote
-  keyset-versions get`'s), its `tenant_id` the `--tenant`. The client has
-  no read of the other kinds' objects, so for them the `object` need only
-  be a JSON object, shown as received: `instance_security_policy_update`,
+  keyset-versions get`'s), its `tenant_id` the `--tenant`. Since S9b PR 3,
+  for `instance_security_policy_update` the `object` must be of the policy
+  read's exact shape (`remote instance-security-policy get`'s), its
+  `widening_second_approver` the plan's (the plan exactly its two members,
+  `requester_credential_id` and `widening_second_approver`) and its
+  `revision` the operation's `expected_revision` plus one (from 1); its
+  `instance_id` is not compared (the same connection's instance read
+  checked the server), nor its `single_actor_mode` beyond its type ([S9b
+  PR 3, the instance security policy commands, as
+  built](#s9b-pr-3-the-instance-security-policy-commands-as-built)). The
+  client has no read of the other kinds' objects, so for them the
+  `object` need only be a JSON object, shown as received:
   `operator_enroll`, `operator_credential_add`,
   `operator_role_binding_create`, `operator_role_binding_enable`,
   `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`
@@ -2200,6 +2220,140 @@ left open"): the approve's `keyset_id` and `id` against the plan (the
 approve's answer is checked for its shape, tenant, window and revision
 since PR 2a's review, but not against the plan: not trivial, the answer
 check takes no plan) and a real-router test of the two routes.
+
+### S9b PR 3, the instance security policy commands, as built
+
+Built: `remote instance-security-policy get CONN` and `remote
+instance-security-policy update CONN --widening-second-approver
+true|false --expected-revision N [--acknowledge-widening]`, PR 2a's read
+and PR 2b's write over `GET` and `PATCH /admin/v1/instance-security-policy`
+(`service/src/admin_http/policy.rs`, `service/src/operation/toggle.rs`).
+Where the note was silent, PR 3 decided **(pick)**:
+
+- **The read**: one object, no ID flag (`--tenant` and every other ID
+  flag are exit 2). The policy is of exactly six members, in this order:
+  `instance_id` (a string, which must be the `--instance-id`: the same
+  connection's instance read compared it with the service's),
+  `widening_second_approver` and `single_actor_mode` (booleans),
+  `audit_sink_config_digest` (lowercase hex of whole bytes, non-empty, or
+  `null`: the service writes `crate::hex::lowercase` of a digest of at
+  least one byte), `audit_sink_validated_at` (an integer or `null`) and
+  `revision` (from 1: the row's `CHECK (revision >= 1)`). Any other
+  shape, another instance's policy included, is exit 6. It is printed as
+  every get prints its object (`remote/reads.rs`, `Object::policy`).
+- **The write**: as a keyset version enable's, one connection, the
+  instance read then the write with `Connection: close`, the write
+  class's waits (51 s at least, `--idle-wait` 60 s by default). The body
+  is the client's own, exactly
+  `{"widening_second_approver":<bool>,"expected_revision":N}`, with
+  `,"acknowledge_widening":true` for the flag (`route.rs`,
+  `instance_security_policy_update`); `--widening-second-approver` is
+  `true` or `false` exactly (any other value, another case included, is
+  exit 2), and `--expected-revision` is from 1 (0 is exit 2 before any
+  connection, `ExpectedRevision::is_stored`: the row starts at 1).
+- **The acknowledgement**: setting the second approver off always widens
+  (whatever the current value), and the service refuses it without
+  `acknowledge_widening` (422 `widening_not_acknowledged`) after the
+  authorization and before the policy row's lock or any write
+  (`toggle.rs` l.247-252). As for a keyset version enable, the client
+  sends the toggle off without the flag as given and reports the
+  service's refusal (exit 1, the widening hint); it never refuses it
+  locally. The toggle on needs no acknowledgement, and its 422 (which
+  the service never answers) has no hint.
+- **The answer**: applied is 200 only, under `single_actor_mode`
+  (`toggle.rs` l.254-263): the policy of the read's exact shape, its
+  `instance_id` the `--instance-id`, its `widening_second_approver` the
+  value sent and its `revision` the successor of `--expected-revision`;
+  its `single_actor_mode` is checked for its type only (the toggle does
+  not change it, and the applied answer itself shows the mode the
+  service was in). Pending is 202 only (l.264-277): the operation of the
+  operation read's shape, the instance's (`tenant_id` `null`), of kind
+  `instance_security_policy_update`, `outcome` `pending`, its own
+  `revision` 1, its `expected_revision` the flag's, and its `plan` (a
+  JSON object's text) exactly the service's two members
+  (`TogglePlan::to_plan`): `requester_credential_id`, a non-empty string
+  compared with nothing, and `widening_second_approver`, the value sent.
+  Anything else is exit 5 (`ReadFailure::Shape`). The output is PR 2b's:
+  the policy as the get prints it, then `result: applied`; or the
+  pending lines.
+- **The answer matrix** (as PR 2b's, at the commit this PR started from):
+
+  | Toggle | Flag | The service | Applied | Pending | Contradiction (exit 5) |
+  | --- | --- | --- | --- | --- | --- |
+  | to `false` | without | 422 before writing: `toggle.rs` l.250-252 (`require_acknowledged`) | never | never | any 2xx, whole or after: `Unacknowledged` |
+  | to `false` | with | the mode: `toggle.rs` l.254-277 | 200, the policy of `false` at N + 1 | 202 `instance_security_policy_update`, plan `false` | none |
+  | to `true` | without or with | the mode, as above | 200, the policy of `true` at N + 1 | 202, plan `true` | none |
+
+  A 202 is never a contradiction: the service queues the toggle, either
+  value, whenever the instance is not in single actor mode. Every other
+  2xx, or a 2xx of another shape, is `ReadFailure::Shape` (exit 5). Not
+  compared: `single_actor_mode` beyond its type; a pending plan's
+  `requester_credential_id` (the requester's own credential, which the
+  client cannot know); the audit sink's `audit_sink_config_digest` and
+  `audit_sink_validated_at` beyond their shape (the toggle does not write
+  them); and any other instance state.
+- **The approve of a toggle** (`remote operations approve` of an
+  `instance_security_policy_update`; [S9b PR 1b-a, the writes, as
+  built](#s9b-pr-1b-a-the-writes-as-built), "The approve's object, by
+  kind"): its `object` must be of the policy read's exact shape, its
+  `widening_second_approver` the plan's (the plan in its exact two-member
+  form, else exit 5) and its `revision` the operation's
+  `expected_revision` plus one (from 1). Its `instance_id` is not
+  compared: the approve's answer check takes no `--instance-id`, and the
+  same connection's instance read compared the server's with it.
+  `single_actor_mode` is not required to be either value (an approve is
+  the path when the mode is off, and the mode may have changed since).
+- **Messages**: exit 1 adds the widening hint ("this write widens access:
+  review it, then repeat with --acknowledge-widening") for a
+  `widening_not_acknowledged` to the toggle off, and the stale hint for
+  `stale_revision`: "if an earlier attempt of this write may have
+  committed, read the policy and compare its revision and
+  widening_second_approver before writing again (remote
+  instance-security-policy get)". Exit 5's `Reconcile first:`:
+  - The toggle off without `--acknowledge-widening` whose answer was lost
+    before any 2xx status: "Without --acknowledge-widening the service
+    refuses every toggle of widening_second_approver to false before it
+    writes anything, so nothing was changed by this command and no
+    operation is pending from it. If the toggle is intended, review it,
+    then run it with --acknowledge-widening." No wait, no read.
+  - A 2xx to it, whole or failed after its status line: the
+    `contradicted!` text, its scope the instance's: "Reconcile first: the
+    service answered this toggle to false, sent without
+    --acknowledge-widening, with a 2xx (success) status, which it never
+    does (it refuses every unacknowledged toggle to false), so its
+    outcome is unknown. Do not run this command again now: read the
+    policy with remote instance-security-policy get and the instance's
+    open operations with remote operations list --json (every page), and
+    get independent confirmation outside this command (from the
+    instance's other operators and approvers) of what was applied or
+    queued before any retry."
+  - Every other toggle: settle (50 s plus `--idle-wait`, a minimum, not
+    proof, both rounds to agree), read the policy and compare its
+    `revision` and `widening_second_approver`, and list the instance's
+    open operations with `remote operations list --json` (without
+    `--tenant`): a pending `instance_security_policy_update` at
+    `--expected-revision` whose decoded plan holds the value sent is an
+    equivalent proposal. The toggle has no idempotency key, and one to
+    the value the policy already holds still raises its revision by one,
+    so a revision past `--expected-revision` does not prove this request
+    applied. The text ends with round 5's clause ("a pending toggle
+    leaves the revision unchanged").
+
+  A toggle the server answered whose output cannot be written is exit 3
+  with its own line ("the server answered the instance security policy
+  update, but its output cannot be written: list the instance's open
+  operations (remote operations list) and read the policy (remote
+  instance-security-policy get) before writing again"), or 5.
+- **Where the code is**: `remote/policy_write.rs` (the flow, the answer
+  checks and `toggle_plan`, shared with `decide.rs`), the routes in
+  `remote/route.rs`, the shape in `remote/reads.rs`; the commands share
+  `remote status`'s binary file.
+- **Tests**: the read's and an applied toggle's policy, and a pending
+  toggle off, are the shared fixture's (`policy`, `policy_open`; the
+  service's own serializer, `admin_http/operations.rs`,
+  `the_shared_bodies_are_the_serializers_output`), the pending toggle on
+  its `operation_instance`; an answer of another value, revision or
+  instance is built in the test.
 
 ## S9c, the signer seam
 

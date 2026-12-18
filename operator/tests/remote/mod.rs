@@ -8,7 +8,8 @@
 //! connections: the review on the first, the write on the second, and
 //! (`source_writes`, S9b PR 1b-b) the trust source writes: the instance
 //! read, then the write, on one connection, and (`keyset_writes`, S9b PR
-//! 2b) the keyset version writes, the same way.
+//! 2b) the keyset version writes, the same way, and (`policy_writes`, S9b
+//! PR 3) the instance security policy's toggle, the same way.
 
 #[cfg(unix)]
 mod decisions;
@@ -16,6 +17,8 @@ mod decisions;
 pub(crate) mod exchange;
 #[cfg(unix)]
 mod keyset_writes;
+#[cfg(unix)]
+mod policy_writes;
 #[cfg(unix)]
 mod reads;
 #[cfg(unix)]

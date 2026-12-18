@@ -31,7 +31,9 @@
 //! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], a keyset version of
 //! the `--tenant` for [`KEYSET_VERSION_KINDS`], each at the revision its
 //! write leaves from the operation's `expected_revision`, which must be one
-//! the service gives such an operation; any object for the kinds
+//! the service gives such an operation; the instance security policy for
+//! [`POLICY_UPDATE_KIND`], of its plan's `widening_second_approver`, one
+//! revision past the operation's; any object for the kinds
 //! whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
@@ -56,6 +58,7 @@ use super::{
     },
     http::Request,
     json::{self, Value, member_in},
+    policy_write::{POLICY_UPDATE_KIND, toggle_plan},
     reads::Object,
     tls::ClientTls,
 };
@@ -97,10 +100,12 @@ impl fmt::Display for Mismatch {
 /// create's 1 from `--expected-revision` 0, an update's one past
 /// `--expected-revision`, itself from 1; its `proof_bounds` an object, not
 /// the read's `null`. With [`KEYSET_VERSION_KINDS`], the kinds the client
-/// has a read of; the other kinds' `object` is checked to be an
-/// object only, and shown as received: `instance_security_policy_update`,
-/// `operator_enroll`, `operator_credential_add`,
-/// `operator_role_binding_create`, `operator_role_binding_enable`,
+/// has a read of, and [`POLICY_UPDATE_KIND`] (S9b PR 3: the instance
+/// security policy, of the plan's `widening_second_approver`, one revision
+/// past `--expected-revision`); the other kinds' `object` is checked to be
+/// an object only, and shown as received: `operator_enroll`,
+/// `operator_credential_add`, `operator_role_binding_create`,
+/// `operator_role_binding_enable`,
 /// `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`, and
 /// any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
@@ -222,13 +227,32 @@ impl Decision {
     /// write of that kind answers (public-api, the approve row), checked
     /// against its read's shape where the client has one
     /// ([`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`]), else only an
-    /// object.
+    /// object. The operation's plan is not given: an approve of
+    /// [`POLICY_UPDATE_KIND`], whose `object` is checked against its plan,
+    /// is answered by [`Self::answer_planned`] only.
     ///
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
     /// other status or shape: exit 5.
     pub fn answer(&self, kind: &str, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
+        self.answer_planned(kind, "", status, body)
+    }
+
+    /// [`Self::answer`], `plan` the reviewed operation's `plan` (its text):
+    /// an approve of [`POLICY_UPDATE_KIND`] answers the instance security
+    /// policy of the plan's `widening_second_approver`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::answer`].
+    pub fn answer_planned(
+        &self,
+        kind: &str,
+        plan: &str,
+        status: u16,
+        body: &[u8],
+    ) -> Result<Object, RemoteError> {
         let shape = RemoteError::WriteFailed(ReadFailure::Shape);
         let Some(Value::Object(members)) = json::parse(body).filter(|_| status == 200) else {
             return Err(shape);
@@ -252,6 +276,7 @@ impl Decision {
                     && object == "object"
                     && is_of_kind(
                         kind,
+                        plan,
                         applied_object,
                         self.tenant.as_ref(),
                         *expected_revision,
@@ -322,6 +347,7 @@ pub fn decide(
     review(&operation)?;
     decision.check(&operation)?;
     let kind = text(&operation, "kind").unwrap_or_default().to_owned();
+    let plan = text(&operation, "plan").unwrap_or_default().to_owned();
     let certificate = first.end_entity().map(<[u8]>::to_vec);
     // The first connection ends (its `close_notify` was sent after the
     // operation read) before the second is made.
@@ -345,7 +371,7 @@ pub fn decide(
     // sent.
     second.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = second.write(&decision.request(), progress)?;
-    decision.answer(&kind, status, answer.as_bytes())
+    decision.answer_planned(&kind, &plan, status, answer.as_bytes())
 }
 
 /// Whether an approve's `object` is the object of an operation of `kind`
@@ -354,9 +380,15 @@ pub fn decide(
 /// object for another kind (the caller matched an object). A trust source
 /// and a keyset version are also at the revision the approved write
 /// leaves ([`is_applied`]), and a trust source's `proof_bounds` is an
-/// object ([`has_bounds`]).
+/// object ([`has_bounds`]). For [`POLICY_UPDATE_KIND`] (S9b PR 3), the
+/// instance security policy of its read's shape, its
+/// `widening_second_approver` the one of the operation's `plan` (which
+/// must be the toggle's exact two members, [`toggle_plan`]), at the
+/// revision its write leaves; its `instance_id` and `single_actor_mode`
+/// are not compared.
 fn is_of_kind(
     kind: &str,
+    plan: &str,
     object: &Value,
     tenant: Option<&PathValue>,
     expected_revision: ExpectedRevision,
@@ -367,6 +399,12 @@ fn is_of_kind(
             && is_applied(kind, object, expected_revision)
     } else if KEYSET_VERSION_KINDS.contains(&kind) {
         Object::is_keyset_version(object, tenant) && is_applied(kind, object, expected_revision)
+    } else if kind == POLICY_UPDATE_KIND {
+        Object::is_policy(object, None)
+            && toggle_plan(plan).is_some_and(|widening| {
+                object.member("widening_second_approver") == Some(&Value::Bool(widening))
+            })
+            && is_applied(kind, object, expected_revision)
     } else {
         true
     }
@@ -384,7 +422,8 @@ pub(super) fn has_bounds(object: &Value) -> bool {
 }
 
 /// Whether `object` is what the approved operation of `kind` (of
-/// [`TRUST_SOURCE_KINDS`] or [`KEYSET_VERSION_KINDS`]) at
+/// [`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`] or
+/// [`POLICY_UPDATE_KIND`], whose policy row is from revision 1 too) at
 /// `expected_revision` (the approve's `--expected-revision`, already
 /// checked equal to the operation's) wrote. A create has no target
 /// revision: the service gives its operation `expected_revision` 0
@@ -403,9 +442,11 @@ fn is_applied(kind: &str, object: &Value, expected_revision: ExpectedRevision) -
         "trust_source_create" | "trust_keyset_version_create" => {
             (expected_revision.get() == 0).then_some(1)
         }
-        "trust_source_update" | "trust_keyset_version_enable" => expected_revision
-            .successor()
-            .filter(|_| expected_revision.is_stored()),
+        "trust_source_update" | "trust_keyset_version_enable" | POLICY_UPDATE_KIND => {
+            expected_revision
+                .successor()
+                .filter(|_| expected_revision.is_stored())
+        }
         _ => None,
     };
     let enabled = kind != "trust_keyset_version_enable"

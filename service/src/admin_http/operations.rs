@@ -647,18 +647,20 @@ mod tests {
     /// The remote operator client's shared bodies are, byte for byte, what
     /// the reads write: an instance operation, a tenant's (its plan with
     /// characters the writer escapes, a non-ASCII one and an integer past
-    /// 2^53), each with the real digest of its envelope, a trust source and
-    /// two keyset versions (`operator/tests/remote/reads.rs` parses the same
+    /// 2^53), each with the real digest of its envelope, a trust source,
+    /// two keyset versions, the instance security policy and a pending
+    /// toggle of it (`operator/tests/remote/reads.rs` parses the same
     /// text). Byte for byte, so a change of the member order fails here
     /// before every client read of the object does.
     #[test]
     fn the_shared_bodies_are_the_serializers_output() {
         use std::time::{Duration, UNIX_EPOCH};
 
-        use crate::admin_http::objects::{KeysetVersionObject, SourceObject};
+        use crate::admin_http::objects::{KeysetVersionObject, PolicyObject, SourceObject};
         use crate::operation::OperationKind;
         use crate::persistence::registry::{
-            AssertionProfile, ReplayMode, Status, TrustKeysetVersion, TrustSource, TrustSourceKind,
+            AssertionProfile, InstanceSecurityPolicy, ReplayMode, Status, TrustKeysetVersion,
+            TrustSource, TrustSourceKind,
         };
         let instance = shared_operation(
             "op_instance_1",
@@ -736,12 +738,38 @@ mod tests {
             ..version("tkv_2")
         })
         .unwrap();
+        // The instance security policy, as its read and an applied toggle
+        // answer it (the client's CLI tests' instance ID, revision 8: one
+        // past the operations' expected revision 7), and a pending toggle to
+        // `false`.
+        let policy = PolicyObject::try_from(InstanceSecurityPolicy {
+            instance_id: "019a9f3c-5b2e-7c41-9d8e-0000000c1001".into(),
+            widening_second_approver: true,
+            single_actor_mode: true,
+            audit_sink_config_digest: Some(vec![0x0a, 0x1b, 0xff]),
+            audit_sink_validated_at: Some(
+                UNIX_EPOCH + Duration::from_micros(1_790_086_400_123_456),
+            ),
+            revision: 8,
+        })
+        .unwrap();
+        let policy_open = shared_operation(
+            "op_policy_1",
+            None,
+            OperationKind::InstanceSecurityPolicyUpdate,
+            &serde_json::json!({
+                "widening_second_approver": false,
+                "requester_credential_id": "crd_2",
+            }),
+        );
         for (name, written) in [
             ("operation_instance", serde_json::to_string(&instance)),
             ("operation_tenant", serde_json::to_string(&tenant)),
             ("trust_source", serde_json::to_string(&source)),
             ("keyset_version", serde_json::to_string(&expiring)),
             ("keyset_version_open", serde_json::to_string(&open)),
+            ("policy", serde_json::to_string(&policy)),
+            ("policy_open", serde_json::to_string(&policy_open)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

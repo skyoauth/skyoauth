@@ -146,7 +146,8 @@ fn an_approve_is_checked_against_its_review() {
 fn a_decisions_answer_is_its_exact_200() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     let applied = r#"{"result":"applied","operation_id":"op_1","object":{"a":[1]}}"#;
-    let policy = "instance_security_policy_update";
+    // A kind whose read the client lacks: any object.
+    let policy = "operator_enroll";
     let shown = approve(FIRST, "3")
         .answer(policy, 200, applied.as_bytes())
         .unwrap();
@@ -295,13 +296,13 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
     let source = trust_source_at("disabled", "4");
     // A kind whose read the client lacks: any object, as received.
     for kind in [
-        "instance_security_policy_update",
         "operator_enroll",
         "egress_allowlist_entry_create",
         "a_kind_not_known",
     ] {
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
         assert!(!KEYSET_VERSION_KINDS.contains(&kind), "{kind}");
+        assert_ne!(kind, POLICY_UPDATE_KIND);
         for object in ["{}", r#"{"a":1}"#, source.as_str()] {
             let shown = tenant_approve.answer(kind, 200, &answer(object)).unwrap();
             assert_eq!(
@@ -615,4 +616,143 @@ fn the_flags_of_an_approve_are_canonical() {
     for text in refused.into_iter().chain(["9223372036854775808"]) {
         assert!(ExpectedRevision::parse(text).is_err(), "{text}");
     }
+}
+
+/// An instance security policy, as a `get` reads it, of `widening` at
+/// `revision`.
+fn policy_at(widening: bool, revision: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"instance_id":"inst_1","widening_second_approver":{},"#,
+            r#""single_actor_mode":false,"audit_sink_config_digest":"00ff","#,
+            r#""audit_sink_validated_at":-1,"revision":{}}}"#
+        ),
+        widening, revision
+    )
+}
+
+/// The toggle's plan text of `widening`, as the service writes it.
+fn toggle(widening: bool) -> String {
+    format!(r#"{{"requester_credential_id":"crd_1","widening_second_approver":{widening}}}"#)
+}
+
+// Mutants: the policy kind's `object` taken as any object (the check
+// dropped, or the kind misspelt); its shape not checked (a member
+// missing, of another type, a digest of upper case or odd length); its
+// `widening_second_approver` not compared with the plan's, or the plan
+// taken in another form (a third member, a member missing, out of order,
+// an empty credential, a string for the bool); its `revision` not the
+// successor of the expected revision, or taken from 0 or at 2^63 - 1;
+// `single_actor_mode` required to be either value; the answer without a
+// plan (`answer`) taking a policy.
+#[test]
+fn a_policy_approves_object_is_the_policy_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(POLICY_UPDATE_KIND, "instance_security_policy_update");
+    for widening in [true, false] {
+        let plan = toggle(widening);
+        let good = policy_at(widening, "4");
+        let decision = approve(FIRST, "3");
+        let shown = decision
+            .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(&good))
+            .unwrap();
+        assert_eq!(shown.members()[1].1, json::parse(good.as_bytes()).unwrap());
+        // Either single actor mode, either audit sink: not compared.
+        for other in [
+            good.replace(
+                r#""single_actor_mode":false"#,
+                r#""single_actor_mode":true"#,
+            ),
+            good.replace(
+                r#""audit_sink_config_digest":"00ff","audit_sink_validated_at":-1"#,
+                r#""audit_sink_config_digest":null,"audit_sink_validated_at":null"#,
+            ),
+        ] {
+            assert!(
+                decision
+                    .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(&other))
+                    .is_ok(),
+                "{other}"
+            );
+        }
+        // No plan given: never a policy.
+        assert_eq!(
+            decision
+                .answer(POLICY_UPDATE_KIND, 200, &approved(&good))
+                .map(|_| ()),
+            shape
+        );
+        let objects = [
+            "{}".to_owned(),
+            policy_at(!widening, "4"),
+            policy_at(widening, "3"),
+            policy_at(widening, "5"),
+            good.replace(
+                r#""single_actor_mode":false"#,
+                r#""single_actor_mode":null"#,
+            ),
+            good.replace(r#""00ff""#, r#""00FF""#),
+            good.replace(r#""00ff""#, r#""0ff""#),
+            good.replace(r#""00ff""#, r#""""#),
+            good.replace(r#","revision":4"#, ""),
+            good.replace(r#""instance_id":"inst_1""#, r#""instance_id":null"#),
+        ];
+        for object in &objects {
+            assert_eq!(
+                decision
+                    .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(object))
+                    .map(|_| ()),
+                shape,
+                "{object}"
+            );
+        }
+        let plans = [
+            String::new(),
+            toggle(!widening),
+            format!(r#"{{"widening_second_approver":{widening}}}"#),
+            format!(r#"{{"widening_second_approver":{widening},"requester_credential_id":"c"}}"#),
+            format!(r#"{{"requester_credential_id":"","widening_second_approver":{widening}}}"#),
+            format!(r#"{{"requester_credential_id":"c","widening_second_approver":"{widening}"}}"#),
+            format!(
+                r#"{{"requester_credential_id":"c","widening_second_approver":{widening},"x":1}}"#
+            ),
+        ];
+        for plan in &plans {
+            assert_eq!(
+                decision
+                    .answer_planned(POLICY_UPDATE_KIND, plan, 200, &approved(&good))
+                    .map(|_| ()),
+                shape,
+                "{plan}"
+            );
+        }
+    }
+    // The revision is the successor of a stored one: from 1, never past
+    // 2^63 - 1.
+    let plan = toggle(true);
+    let at = |expected: &str, revision: &str| {
+        approve(FIRST, expected)
+            .answer_planned(
+                POLICY_UPDATE_KIND,
+                &plan,
+                200,
+                &approved(&policy_at(true, revision)),
+            )
+            .map(|_| ())
+    };
+    assert_eq!(at("1", "2"), Ok(()));
+    assert_eq!(at("0", "1"), shape);
+    assert_eq!(at("9223372036854775807", "9223372036854775807"), shape);
+    // Another kind's object is never taken for the policy's.
+    assert_eq!(
+        approve(FIRST, "3")
+            .answer_planned(
+                POLICY_UPDATE_KIND,
+                &plan,
+                200,
+                &approved(&keyset_version_at("ten_a", "enabled", "4"))
+            )
+            .map(|_| ()),
+        shape
+    );
 }
