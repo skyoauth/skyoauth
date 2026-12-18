@@ -265,7 +265,8 @@ fn the_help_shows_the_egress_writes() {
         "remote egress-allowlist create, enable and disable write the instance's\negress \
          allowlist (no --tenant)",
         "No\nmessage repeats the destination.",
-        "an applied create makes a repeat a conflict, a pending one does not.",
+        "and a repeated create may be refused (conflict, when the gate applies it)\nor queue \
+         another open operation (202, when it is pending), even when the\nentry exists.",
         "for an egress allowlist\ncreate or enable, the entry of the operation's plan",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
@@ -309,14 +310,16 @@ mod unix {
 
     // The shared bodies read here: `egress_entry` (`egr_1`, enabled at 3);
     // `operation_egress_create`, a pending create of a `jwks` entry enabled
-    // at `DESTINATION`; `operation_egress_enable`, a pending enable of
+    // at `DESTINATION`, its digest the service's; `operation_egress_enable`,
+    // a pending enable of
     // `egr_1` at 1.
 
-    /// The destination of the shared pending create.
-    const DESTINATION: &str = "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d";
+    /// The destination of the shared pending create, one the service's rule
+    /// takes, as every applied or queued create's.
+    const DESTINATION: &str = "https://jwks.example/.well-known/jwks.json";
 
     /// [`DESTINATION`] as the body writes it.
-    const ESCAPED: &str = "\"https://jwks.example/k\u{e9}ys?a=\\\"b\\\"&c=\\\\d\"";
+    const ESCAPED: &str = "\"https://jwks.example/.well-known/jwks.json\"";
 
     /// The create's flags of [`DESTINATION`], `status`.
     fn create_flags(status: &str) -> Vec<String> {
@@ -342,8 +345,7 @@ mod unix {
     /// [`entry`]'s text lines, then `result: applied`.
     fn entry_text(id: &str, status: &str, revision: i64) -> String {
         format!(
-            "id: \"{id}\"\npurpose: \"jwks\"\nexact_destination: \
-             \"https://jwks.example/k\\u{{e9}}ys?a=\\\"b\\\"&c=\\\\d\"\nstatus: \
+            "id: \"{id}\"\npurpose: \"jwks\"\nexact_destination: {ESCAPED}\nstatus: \
              \"{status}\"\nrevision: {revision}\nresult: applied\n"
         )
     }
@@ -465,7 +467,25 @@ mod unix {
         let mut expected: Value = serde_json::from_str(&entry("egr_3", "enabled", 1)).unwrap();
         expected["result"] = "applied".into();
         assert_eq!(shown, expected);
-        assert!(printed.stdout.contains("k\\u00e9ys"), "{printed:?}");
+
+        // A destination the service's rule refuses (400) is sent as the
+        // flag's JSON string all the same: its quote and backslash escaped,
+        // its non-ASCII character as is.
+        let mut flags = create_flags("enabled");
+        flags[3] = "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d".to_owned();
+        let (printed, seen) = run_at(
+            "create",
+            &flags[..],
+            INSTANCE,
+            error("400 Bad Request", "invalid_request"),
+        );
+        assert_eq!(printed.code, 1, "{printed:?}");
+        sent(
+            &seen,
+            "POST /admin/v1/egress-allowlist HTTP/1.1\r\n",
+            "{\"purpose\":\"jwks\",\"exact_destination\":\
+             \"https://jwks.example/k\u{e9}ys?a=\\\"b\\\"&c=\\\\d\",\"status\":\"enabled\"}",
+        );
 
         let (answer, lines) = pending("operation_egress_create");
         let (printed, seen) = run(
@@ -716,8 +736,10 @@ mod unix {
              --exact-destination and --status ",
             "Then find the entry by its purpose and exact_destination in remote \
              egress-allowlist list --json, every page",
-            "The service has no idempotency key, but an applied create makes a repeat a \
-             conflict; a pending one does not.",
+            "The service has no idempotency key: a repeated create may be refused (conflict) \
+             or queue another open operation (202), even when the entry exists, so find the \
+             entry and the open operations first and do not run it again until the first \
+             create's outcome is established.",
             "(a pending create leaves no entry)",
         ]) {
             assert!(printed.stderr.contains(text), "{text}: {printed:?}");

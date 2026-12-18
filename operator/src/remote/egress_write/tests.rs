@@ -338,8 +338,9 @@ fn common_bad(good: &str) -> Vec<String> {
 }
 
 // Mutants: the plan accepted with a member missing, more, in another
-// order, of another type, empty where it must not be, a purpose or status
-// the store never holds, or a destination past its bound.
+// order, of another type, empty where it must not be, an ID past 255
+// bytes, a purpose or status the store never holds, or a destination past
+// its bound.
 #[test]
 fn an_egress_plan_is_exactly_its_five_members() {
     let good = |entry: &str, destination: &str, purpose: &str, credential: &str, status: &str| {
@@ -368,10 +369,17 @@ fn an_egress_plan_is_exactly_its_five_members() {
         ))
         .is_some()
     );
+    // Both IDs from 1 to 255 bytes, the columns' bound.
+    let id_at = format!("\"{}\"", "i".repeat(255));
+    let id_over = format!("\"{}\"", "i".repeat(256));
+    let id_at_plan = good(&id_at, r#""d""#, r#""jwks""#, &id_at, r#""enabled""#);
+    assert!(EgressPlan::parse(&id_at_plan).is_some());
     let longer = format!("\"{}\"", "d".repeat(MAX_DESTINATION_BYTES + 1));
     for plan in [
         good(r#""""#, r#""d""#, r#""jwks""#, r#""c""#, r#""enabled""#),
         good(r#""e""#, r#""d""#, r#""jwks""#, r#""""#, r#""enabled""#),
+        good(&id_over, r#""d""#, r#""jwks""#, r#""c""#, r#""enabled""#),
+        good(r#""e""#, r#""d""#, r#""jwks""#, &id_over, r#""enabled""#),
         good(r#""e""#, &longer, r#""jwks""#, r#""c""#, r#""enabled""#),
         good(r#""e""#, r#""""#, r#""jwks""#, r#""c""#, r#""enabled""#),
         good(r#""e""#, r#""d e""#, r#""jwks""#, r#""c""#, r#""enabled""#),

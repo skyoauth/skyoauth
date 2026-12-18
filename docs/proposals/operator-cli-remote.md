@@ -251,6 +251,12 @@ skyoauth-operator remote instance-security-policy update CONN
     [--acknowledge-widening]
 skyoauth-operator remote egress-allowlist list CONN [--after ID]
 skyoauth-operator remote egress-allowlist get CONN --entry ID
+skyoauth-operator remote egress-allowlist create CONN --purpose P
+    --exact-destination URL --status S [--acknowledge-widening]
+skyoauth-operator remote egress-allowlist enable CONN --entry ID
+    --expected-revision N [--acknowledge-widening]
+skyoauth-operator remote egress-allowlist disable CONN --entry ID
+    --expected-revision N
 skyoauth-operator remote operators list CONN [--after ID]
 skyoauth-operator remote operators get CONN --operator ID
 skyoauth-operator remote credentials list CONN --operator ID [--after ID]
@@ -1876,8 +1882,8 @@ Where the note was silent, PR 2a decided **(pick)**:
   `status` (`enabled` or `disabled`); `provenance` (an object of any
   members, never `null`: the service's member is a `JsonObject`);
   `revision` (an integer from 1: `trust_keyset_version_revision_check`,
-  migration 0007). Since S9b PR 4b the `id` is a non-empty string, as an
-  egress entry's (an empty one, in a page or a get, is exit 6). The
+  migration 0007). Since S9b PR 4b the `id` is a string of 1 to 255
+  bytes, as an egress entry's (another, in a page or a get, is exit 6). The
   version's key set is never a member, so nothing key-like is printed. Its
   `tenant_id` must be the `--tenant` and its `keyset_id` the `--keyset`;
   a get's `id` must be the `--version`. The fingerprint is not decoded:
@@ -2483,7 +2489,7 @@ Where the note was silent, PR 4a decided **(pick)**:
   `EgressEntryObject` (`service/src/admin_http/objects.rs`), in its
   order: `id` (a string of 1 to 255 bytes since S9b PR 4b, the column's
   bounds: `CHECK (id <> '')`, `service/migrations/0002_foundation.sql`
-  l.310, and `egress_allowlist_entry_id_octet_length_check`,
+  l.311, and `egress_allowlist_entry_id_octet_length_check`,
   `service/migrations/0005_operator.sql` l.65-66; its `egr_` prefix is not
   read, IR-023 and IR-024), `purpose` (`oidc_discovery`, `jwks` or
   `token_review`, the stored names of `EgressPurpose`),
@@ -2591,8 +2597,8 @@ silent, PR 4b decided **(pick)**:
 
   | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
   |---|---|---|---|---|
-  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` non-empty | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` non-empty |
-  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination a string of at most 2048 bytes |
+  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes |
+  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes |
   | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
   A contradiction holds whole or cut after the status line, as for the
@@ -2615,8 +2621,14 @@ silent, PR 4b decided **(pick)**:
   operations with `--json` (no `--tenant`) and decode the plan, then read
   the entry (`remote egress-allowlist get`, an enable, a disable) or look
   for a create in the allowlist by its purpose and exact_destination. The
-  service has no idempotency key, but the pair is unique: an applied
-  create makes a repeat a `conflict`, a pending one does not. A write
+  service has no idempotency key, and it queues a pending create before
+  it reads the unique pair (`service/src/admin/egress.rs`,
+  `create_egress_entry`): a repeated create applied at once is refused
+  (`conflict`), and one with the gate on (a second approver, not
+  single-actor) queues another open operation (202), even when the entry
+  exists, whose approve is then refused (409 `not_approvable`). So the
+  entry and the open operations are found first, and the create is not
+  run again until the first one's outcome is established. A write
   with the flag is run again only once the request is confirmed settled
   and to have neither applied nor queued it. An output that cannot be
   written after the answer is exit 3 with the line to list the open
@@ -2634,19 +2646,27 @@ silent, PR 4b decided **(pick)**:
   (`requester_role` in `service/src/operation/mod.rs`): the policy
   update, the two egress kinds and the four operator kinds
   (`INSTANCE_KINDS`): a decision of one with `--tenant` is never sent.
-- **The keyset version's `id`** (a fix to PR 2a's shape): a non-empty
-  string, as an entry's, so a page or a get with an empty `id` is exit 6.
-  No shared body or test used an empty keyset version `id`.
+- **The keyset version's `id`** (a fix to PR 2a's shape): a string of 1
+  to 255 bytes, as an entry's (`trust_keyset_version_id_octet_length_check`,
+  `service/migrations/0004_trust_binding_grant.sql` l.96-98), so a page
+  or a get with an empty `id`, or one over 255 bytes, is exit 6. No
+  shared body or test used such a keyset version `id`.
 - **The entry's `id` and destination** (a fix to PR 4a's shape, review of
   PR 4a): an entry's `id` is 1 to 255 bytes and its `exact_destination`
   one the column can hold (1 to 2048 bytes, no ASCII whitespace, no
   control character), [as PR 4a's section now
   says](#s9b-pr-4a-the-egress-allowlist-reads-as-built); an egress plan's
-  `exact_destination` is held to the same rule. Anything else, in a read,
+  `exact_destination` is held to the same rule, and its `entry_id` and
+  `requester_credential_id` to 1 to 255 bytes (the entry's column, and
+  `admin_credential_id_octet_length_check`,
+  `service/migrations/0005_operator.sql` l.112-114). Anything else, in a read,
   a write's answer or an approve's object, is exit 6 or 5 as before.
 - **The shared bodies**: `operation_egress_create` (a pending create at
-  0, its destination with a quote, a backslash and a non-ASCII
-  character) and `operation_egress_enable` (a pending enable of `egr_1`
+  0, its destination one the service's rule takes, as every applied or
+  queued create's, `is_valid_destination` asserted in the service test;
+  the body's escaping of a quote, a backslash and a non-ASCII character is
+  checked on a create the service refuses, 400) and
+  `operation_egress_enable` (a pending enable of `egr_1`
   at 1), each plan the service's `EgressEntryPlan::to_plan` and its real
   digest, compared byte for byte in
   `the_shared_bodies_are_the_serializers_output`.

@@ -12,8 +12,9 @@
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
 //!   `revision`.
 //! - A trust source: its 21 members, `tenant_id` the `--tenant`.
-//! - A keyset version (S9b PR 2a): `id` (a non-empty string, since S9b PR
-//!   4b, as an egress entry's), `tenant_id` (the `--tenant`),
+//! - A keyset version (S9b PR 2a): `id` (a string of 1 to
+//!   [`MAX_ID_BYTES`] bytes, since S9b PR 4b, as an egress entry's),
+//!   `tenant_id` (the `--tenant`),
 //!   `keyset_id` (the `--keyset`), `fingerprint`, `effective_at` (an
 //!   integer), `expires_at` (an integer or `null`), `status` (`enabled` or
 //!   `disabled`), `provenance` (an object, never `null`) and `revision`
@@ -27,8 +28,8 @@
 //!   (`null`, or a stored time when the digest is not `null`: only a
 //!   configured sink can have been validated) and `revision` (an integer
 //!   of at least 1).
-//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to 255
-//!   bytes, the column's bound; its prefix is not read), `purpose`
+//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to
+//!   [`MAX_ID_BYTES`] bytes, the column's bound; its prefix is not read), `purpose`
 //!   (`oidc_discovery`, `jwks` or `token_review`), `exact_destination` (a
 //!   string the column can hold, as received, since S9b PR 4b
 //!   ([`is_destination`]): 1 to [`MAX_DESTINATION_BYTES`] bytes, no ASCII
@@ -82,8 +83,6 @@ enum Kind {
     Text,
     /// A string or `null`.
     TextOrNull,
-    /// A string of at least one byte.
-    NonEmpty,
     /// A string of at least one byte and at most this many.
     NonEmptyUpTo(usize),
     /// A string as [`Kind::NonEmptyUpTo`], or `null`.
@@ -175,7 +174,7 @@ const TRUST_SOURCE: [(&str, Kind); 21] = [
 /// The keyset version object's members (`service/src/admin_http/objects.rs`,
 /// `KeysetVersionObject`): never its key set.
 const KEYSET_VERSION: [(&str, Kind); 9] = [
-    ("id", Kind::NonEmpty),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     ("tenant_id", Kind::Text),
     ("keyset_id", Kind::Text),
     ("fingerprint", Kind::Text),
@@ -268,16 +267,16 @@ const ROLES: [&str; 5] = [
     "auditor",
 ];
 
-/// The longest ID, in bytes: the columns' bound
-/// (`service/migrations/0005_operator.sql` l.65-66,
-/// `egress_allowlist_entry_id_octet_length_check`, an egress entry's;
-/// l.103-104, l.113-117, l.168-172 and l.178-179, an operator's, a
-/// credential's, a role binding's, their `admin_id` and a binding's
-/// `tenant_id`: each `octet_length(...) <= 255`). An ID is non-empty
-/// (`service/migrations/0002_foundation.sql` l.310, an egress entry's
-/// `CHECK (id <> '')`; `service/migrations/0005_operator.sql` l.102, l.112
-/// and l.167).
-const MAX_ID_BYTES: usize = 255;
+/// The longest stored ID, in bytes, each non-empty too (`CHECK (id <> '')`):
+/// an egress entry's (`service/migrations/0002_foundation.sql` l.311, and
+/// `egress_allowlist_entry_id_octet_length_check`,
+/// `service/migrations/0005_operator.sql` l.65-66), a keyset version's
+/// (`trust_keyset_version_id_octet_length_check`,
+/// `service/migrations/0004_trust_binding_grant.sql` l.96-98) and an admin
+/// credential's, an egress plan's `requester_credential_id`
+/// (`admin_credential_id_octet_length_check`, `0005_operator.sql`
+/// l.112-114): `octet_length(id) <= 255`.
+pub(super) const MAX_ID_BYTES: usize = 255;
 
 /// The prefix of a credential's public identity: a copy of the service's
 /// `PUBLIC_IDENTITY_PREFIX` (`service/src/identity.rs`).
@@ -963,7 +962,6 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
 /// Whether `value` is of `kind`.
 fn is(value: &Value, kind: Kind) -> bool {
     match (kind, value) {
-        (Kind::NonEmpty, Value::String(text)) => !text.is_empty(),
         (Kind::NonEmptyUpTo(most) | Kind::NonEmptyUpToOrNull(most), Value::String(text)) => {
             !text.is_empty() && text.len() <= most
         }
