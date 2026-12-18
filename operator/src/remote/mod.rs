@@ -51,7 +51,9 @@
 //!   to the same server certificate, after its instance read. A write sent
 //!   and then failed, or answered outside its route's 200 (an approve's
 //!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
-//!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
+//!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]);
+//!   since S9b PR 2a also [`KEYSET_VERSION_KINDS`], whose `object` is
+//!   checked against the keyset version read's shape.
 //! - S9b, PR 1b-b, the trust source writes: [`write_source`] (`remote
 //!   trust-sources create`, `update` and `disable`, a [`SourceWrite`]),
 //!   the instance read then the write on one connection. The `--body`
@@ -62,6 +64,12 @@
 //!   applied source (201 for a create, 200 for an update or a disable) or
 //!   the pending operation (202), each checked against its read's shape;
 //!   any other 2xx is exit 5.
+//! - S9b PR 2a, the keyset version reads: the routes of a keyset's
+//!   versions ([`Request::keyset_versions_list`],
+//!   [`Request::keyset_version`]) and their shapes
+//!   ([`Object::keyset_version`], [`Page::keyset_versions`]: the version's
+//!   nine members, no key, of the `--tenant` and the `--keyset`, a page's
+//!   `next` its last element's ID), read by [`read_route`] as the others.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -113,7 +121,8 @@ pub use credential::{
 };
 #[cfg(unix)]
 pub use decide::{
-    Decision, DecisionKind, Mismatch, Remote, TRUST_SOURCE_KINDS, decide, recomputed_digest,
+    Decision, DecisionKind, KEYSET_VERSION_KINDS, Mismatch, Remote, TRUST_SOURCE_KINDS, decide,
+    recomputed_digest,
 };
 #[cfg(unix)]
 pub use der::KeyKind;

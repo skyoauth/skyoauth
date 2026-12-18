@@ -50,7 +50,9 @@
 //! commands read (S9b, PR 1a): `remote operations list` and `get`,
 //! `remote trust-sources list` and `get`, each the instance read and then
 //! its one `GET` on the same connection, its response checked against the
-//! route's exact shape and printed. A read changes nothing: none exits 5.
+//! route's exact shape and printed. Two more read a keyset's versions
+//! (S9b, PR 2a): `remote keyset-versions list` and `get`. A read changes
+//! nothing: none exits 5.
 //! Three remote commands write (S9b, PR 1b-a): `remote operations
 //! approve`, `cancel` and `reject`, each a decision on a pending
 //! operation, sent on a second connection after the operation was read

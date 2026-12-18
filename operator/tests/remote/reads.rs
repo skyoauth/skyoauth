@@ -155,6 +155,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::trust_source(&tenant, &id("src_1")),
             "/admin/v1/tenants/ten_a/trust-sources/src_1",
         ),
+        (
+            Request::keyset_versions_list(&tenant, &id("kset_1"), None),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions",
+        ),
+        (
+            Request::keyset_versions_list(&tenant, &id("kset_1"), Some(&id("kver_9"))),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions?after=kver_9",
+        ),
+        (
+            Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -288,6 +300,8 @@ fn a_body_over_its_cap_is_refused() {
         Request::trust_sources_list(&tenant, None),
         Request::operation(None, &id("op_1")),
         Request::trust_source(&tenant, &id("src_1")),
+        Request::keyset_versions_list(&tenant, &id("kset_1"), None),
+        Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
     ] {
         let at_cap = read(
             &request,

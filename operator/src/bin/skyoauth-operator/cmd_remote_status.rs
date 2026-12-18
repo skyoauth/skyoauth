@@ -32,7 +32,9 @@
 //! read's one `GET` after the instance read on the same connection
 //! ([`read_route`]), checks the 200's body against the route's shape
 //! ([`Object`], [`Page`]: anything else is exit 6) and prints its members,
-//! in the response's order, then `result: ok`.
+//! in the response's order, then `result: ok`. The keyset version reads
+//! (S9b PR 2a: `remote keyset-versions list` and `get`) are two more of
+//! them, printed the same way.
 
 //!
 //! The decisions on a pending operation (S9b, PR 1b-a: `remote operations
@@ -126,6 +128,16 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Operation { tenant, operation } => Request::operation(tenant.as_ref(), operation),
         Read::TrustSources { tenant, after } => Request::trust_sources_list(tenant, after.as_ref()),
         Read::TrustSource { tenant, source } => Request::trust_source(tenant, source),
+        Read::KeysetVersions {
+            tenant,
+            keyset,
+            after,
+        } => Request::keyset_versions_list(tenant, keyset, after.as_ref()),
+        Read::KeysetVersion {
+            tenant,
+            keyset,
+            version,
+        } => Request::keyset_version(tenant, keyset, version),
     };
     let shown = read_route(
         &tls,
@@ -153,6 +165,19 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::TrustSource { tenant, source } => {
                 object(&Object::trust_source(body, tenant, source)?, conn.json)
             }
+            Read::KeysetVersions { tenant, keyset, .. } => page(
+                &Page::keyset_versions(body, tenant, keyset)?,
+                conn.json,
+                size,
+            ),
+            Read::KeysetVersion {
+                tenant,
+                keyset,
+                version,
+            } => object(
+                &Object::keyset_version(body, tenant, keyset, version)?,
+                conn.json,
+            ),
         })
     });
     match shown {

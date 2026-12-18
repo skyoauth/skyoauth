@@ -28,8 +28,9 @@
 //! The answer must be the decision's exact 200: an approve's
 //! `{"result":"applied","operation_id":"<--operation>","object":{...}}`,
 //! its `object` of the operation's kind ([`Decision::answer`]: a trust
-//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], any object for the
-//! kinds whose read the client lacks), a cancel's
+//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], a keyset version of
+//! the `--tenant` for [`KEYSET_VERSION_KINDS`], any object for the kinds
+//! whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
@@ -90,15 +91,20 @@ impl fmt::Display for Mismatch {
 
 /// The operation kinds whose approve answers a trust source as its
 /// `object`, checked against the trust source read's shape, its
-/// `tenant_id` the `--tenant`. The client has no read of the other kinds'
-/// objects, so their `object` is checked to be an object only, and shown
-/// as received: `trust_keyset_version_create`,
-/// `trust_keyset_version_enable`, `instance_security_policy_update`,
+/// `tenant_id` the `--tenant`. With [`KEYSET_VERSION_KINDS`], the kinds
+/// the client has a read of; the other kinds' `object` is checked to be an
+/// object only, and shown as received: `instance_security_policy_update`,
 /// `operator_enroll`, `operator_credential_add`,
 /// `operator_role_binding_create`, `operator_role_binding_enable`,
 /// `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`, and
 /// any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
+
+/// The operation kinds whose approve answers a keyset version as its
+/// `object` (S9b PR 2a), checked against the keyset version read's shape
+/// (its nine members), its `tenant_id` the `--tenant`.
+pub const KEYSET_VERSION_KINDS: [&str; 2] =
+    ["trust_keyset_version_create", "trust_keyset_version_enable"];
 
 /// The decision a command sends on the pending operation `operation` (the
 /// instance's without `tenant`, the tenant's with it). `Debug` prints the
@@ -207,7 +213,8 @@ impl Decision {
     /// reviewed operation's: an approve's `object` is the object the direct
     /// write of that kind answers (public-api, the approve row), checked
     /// against its read's shape where the client has one
-    /// ([`TRUST_SOURCE_KINDS`]), else only an object.
+    /// ([`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`]), else only an
+    /// object.
     ///
     /// # Errors
     ///
@@ -233,8 +240,7 @@ impl Decision {
                     && operation_id == "operation_id"
                     && *value == id
                     && object == "object"
-                    && (!TRUST_SOURCE_KINDS.contains(&kind)
-                        || Object::is_trust_source(applied_object, self.tenant.as_ref()))
+                    && is_of_kind(kind, applied_object, self.tenant.as_ref())
             }
             (
                 DecisionKind::Cancel | DecisionKind::Reject,
@@ -325,6 +331,20 @@ pub fn decide(
     second.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = second.write(&decision.request(), progress)?;
     decision.answer(&kind, status, answer.as_bytes())
+}
+
+/// Whether an approve's `object` is the object of an operation of `kind`
+/// of `tenant`: a trust source for [`TRUST_SOURCE_KINDS`], a keyset
+/// version for [`KEYSET_VERSION_KINDS`], each of its read's shape; any
+/// object for another kind (the caller matched an object).
+fn is_of_kind(kind: &str, object: &Value, tenant: Option<&PathValue>) -> bool {
+    if TRUST_SOURCE_KINDS.contains(&kind) {
+        Object::is_trust_source(object, tenant)
+    } else if KEYSET_VERSION_KINDS.contains(&kind) {
+        Object::is_keyset_version(object, tenant)
+    } else {
+        true
+    }
 }
 
 /// Whether the second connection's end-entity certificate is the first's,

@@ -275,12 +275,12 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
     // A kind whose read the client lacks: any object, as received.
     for kind in [
         "instance_security_policy_update",
-        "trust_keyset_version_create",
         "operator_enroll",
         "egress_allowlist_entry_create",
         "a_kind_not_known",
     ] {
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
+        assert!(!KEYSET_VERSION_KINDS.contains(&kind), "{kind}");
         for object in ["{}", r#"{"a":1}"#, source.as_str()] {
             let shown = tenant_approve.answer(kind, 200, &answer(object)).unwrap();
             assert_eq!(
@@ -298,6 +298,93 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
                 "{kind} {object}"
             );
         }
+    }
+}
+
+/// A keyset version of `tenant`, as a `get` reads it.
+fn keyset_version(tenant: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"id":"kver_1","tenant_id":"{}","keyset_id":"kset_1","#,
+            r#""fingerprint":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
+            r#""effective_at":1767225600000000,"expires_at":null,"status":"enabled","#,
+            r#""provenance":{{"by":"ci"}},"revision":1}}"#
+        ),
+        tenant
+    )
+}
+
+// Mutants: the keyset version kinds' `object` taken as any object (the
+// stricter check dropped, or a kind misspelt or left out of the list);
+// its shape (a member missing, renamed, of another type, a `revision` of
+// 0) or its `tenant_id` not checked; a trust source taken for a keyset
+// version or the other way round; another kind held to the version's
+// shape.
+#[test]
+fn a_keyset_version_approves_object_is_a_keyset_version() {
+    let tenant_approve = Decision {
+        tenant: Some(value("ten_a")),
+        ..approve(FIRST, "3")
+    };
+    let answer = |object: &str| {
+        format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
+    };
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let good = keyset_version("ten_a");
+    // The code's list, and the service's kinds as it spells them.
+    assert_eq!(
+        KEYSET_VERSION_KINDS,
+        ["trust_keyset_version_create", "trust_keyset_version_enable"]
+    );
+    for kind in KEYSET_VERSION_KINDS {
+        assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
+        let shown = tenant_approve.answer(kind, 200, &answer(&good)).unwrap();
+        assert_eq!(
+            shown.members()[1].1,
+            json::parse(good.as_bytes()).unwrap(),
+            "{kind}"
+        );
+        for object in [
+            "{}".to_owned(),
+            r#"{"a":1}"#.to_owned(),
+            keyset_version("ten_b"),
+            trust_source("ten_a", "a"),
+            good.replace(r#""revision":1"#, r#""revision":0"#),
+            good.replace(r#""enabled""#, r#""on""#),
+            good.replace(r#"{"by":"ci"}"#, "null"),
+            good.replace(r#""expires_at":null"#, r#""expires_at":"1""#),
+            good.replace(r#","revision":1"#, ""),
+            good.replace(r#""keyset_id""#, r#""keyset""#),
+        ] {
+            assert_eq!(
+                tenant_approve
+                    .answer(kind, 200, &answer(&object))
+                    .map(|_| ()),
+                shape,
+                "{kind} {object}"
+            );
+        }
+        // No keyset version is the instance's.
+        assert_eq!(
+            approve(FIRST, "3")
+                .answer(kind, 200, &answer(&good))
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+    }
+    // A trust source kind still takes a trust source only, and another
+    // kind any object, a keyset version included.
+    for kind in TRUST_SOURCE_KINDS {
+        assert_eq!(
+            tenant_approve.answer(kind, 200, &answer(&good)).map(|_| ()),
+            shape,
+            "{kind}"
+        );
+    }
+    for kind in ["operator_enroll", "trust_keyset_version_disable"] {
+        assert!(tenant_approve.answer(kind, 200, &answer("{}")).is_ok());
+        assert!(tenant_approve.answer(kind, 200, &answer(&good)).is_ok());
     }
 }
 

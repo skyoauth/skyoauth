@@ -213,6 +213,10 @@ skyoauth-operator remote trust-sources update CONN --tenant ID --source ID
     --body FILE --expected-revision N [--acknowledge-widening]
 skyoauth-operator remote trust-sources disable CONN --tenant ID --source ID
     --expected-revision N
+skyoauth-operator remote keyset-versions list CONN --tenant ID --keyset ID
+    [--after ID]
+skyoauth-operator remote keyset-versions get CONN --tenant ID --keyset ID
+    --version ID
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -271,10 +275,13 @@ flag that takes no value (`--json`, `--verbose`, and
 
 `remote <family> get` is available for a family only once that family's
 single-object `GET` exists: S9b's first PRs give `remote operations get`
-and `remote trust-sources get`; the operators,
-credentials, role bindings and keyset versions have one on the admin
+and `remote trust-sources get`, and S9b PR 2a gives `remote
+keyset-versions get` (and `list`; [S9b PR 2a, the keyset-version reads, as
+built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the operators,
+credentials and role bindings have one on the admin
 router but no `remote` command yet (tasks §13, "S4 write router: open
-tasks", (f) and (l), done). The instance security policy, a single row with no ID, has its
+tasks", (f) and (l), done). The keyset versions' writes (create, enable,
+disable) have no `remote` command yet either: they are a later PR. The instance security policy, a single row with no ID, has its
 `GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -318,7 +325,8 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   (create; the versions read, in pages) and
   `PATCH .../versions/{version}` (enable or disable). The single version
   read, `GET .../versions/{version}` (tasks §13, "S4 write router: open
-  tasks", (l)), answers the object the page lists.
+  tasks", (l)), answers the object the page lists. Both reads are
+  `remote keyset-versions list` and `get` since S9b PR 2a.
 - **Trust sources** (S4-2, #322): `POST /admin/v1/tenants/{tenant}/trust-sources`
   and `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`, the
   `PATCH` also taking the disable-only body
@@ -1391,10 +1399,12 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   `kind`, as reviewed, is carried into the answer's check. For
   `trust_source_create` and `trust_source_update` the `object` must be
   of the trust source read's exact shape (`remote trust-sources get`'s),
-  its `tenant_id` the `--tenant`. The client has no read of the other
-  kinds' objects, so for them the `object` need only be a JSON object,
-  shown as received: `trust_keyset_version_create`,
-  `trust_keyset_version_enable`, `instance_security_policy_update`,
+  its `tenant_id` the `--tenant`. Since S9b PR 2a, for
+  `trust_keyset_version_create` and `trust_keyset_version_enable` the
+  `object` must be of the keyset version read's exact shape (`remote
+  keyset-versions get`'s), its `tenant_id` the `--tenant`. The client has
+  no read of the other kinds' objects, so for them the `object` need only
+  be a JSON object, shown as received: `instance_security_policy_update`,
   `operator_enroll`, `operator_credential_add`,
   `operator_role_binding_create`, `operator_role_binding_enable`,
   `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`
@@ -1628,6 +1638,65 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   `--flag=VALUE`, split at the first `=`, the one way to give a value that
   begins with `--` (a request digest can); a value given as the next
   argument still may not ([Commands](#commands)).
+
+### S9b PR 2a, the keyset-version reads, as built
+
+Built: `remote keyset-versions list CONN --tenant ID --keyset ID [--after
+ID]` and `get CONN --tenant ID --keyset ID --version ID`, PR 1a's reads
+over the keyset versions' two `GET` routes
+(`/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
+`.../versions/{version}`), and a stricter check of an approve's answer.
+Where the note was silent, PR 2a decided **(pick)**:
+
+- **The family and its flags**: `keyset-versions`, its IDs
+  `--tenant`, `--keyset` and `--version`, each required where its route
+  has it, each a path value ([HTTP](#http)); a list takes `--after` and
+  sends no `limit`, as the other lists (lead ruling, 2026-12-18), so there
+  is no `--limit`. The family has no write command yet: `create`,
+  `enable` and `disable` are a later PR, and any other command is a usage
+  error.
+- **The object's shape**: exactly the nine members of the service's
+  `KeysetVersionObject` (`service/src/admin_http/objects.rs`), in its
+  order: `id`, `tenant_id`, `keyset_id`, `fingerprint` (strings);
+  `effective_at` (an integer); `expires_at` (an integer or `null`);
+  `status` (`enabled` or `disabled`); `provenance` (an object of any
+  members, never `null`: the service's member is a `JsonObject`);
+  `revision` (an integer from 1: `trust_keyset_version_revision_check`,
+  migration 0007). The version's
+  key set is never a member, so nothing key-like is printed. Its
+  `tenant_id` must be the `--tenant` and its `keyset_id` the `--keyset`;
+  a get's `id` must be the `--version`. The fingerprint is not decoded:
+  the client compares nothing with it, and a reconcile reads it as text.
+- **The page**: `{"versions":[...],"next":...}`, each element of that
+  shape, tenant and keyset, under the same 1 MiB cap. Its `next`, when
+  not `null`, must be the last element's `id`: the service sets it to
+  exactly that when a version follows (its list handler), so a `next` on
+  an empty page, or any other ID, is refused (exit 6). The operations and
+  trust sources pages keep PR 1a's looser rule (any path value), a
+  follow-up's to tighten if wanted. A `next` that starts with `--` stays
+  refused as for every list. Output as PR 1a's: `versions: N`,
+  `versions[I].NAME: value` (the provenance on one line), `next:` and
+  `result: ok`, or one JSON object with `--json`.
+- **The approve's answer**: for `trust_keyset_version_create` and
+  `trust_keyset_version_enable`, the `object` is checked as the get
+  checks one, but only for its tenant: the approve names no keyset and
+  no version, so its `keyset_id` and `id` are not compared with the
+  operation's plan (a later task, with the writes). A disable is not gated
+  and answers no operation.
+- **Exits**: as PR 1a's reads: 1 for the server's catalogue and another
+  instance, 6 for a body not of the route's shape, never 5.
+- **Where the code is**: the shape and the page rule in `remote/reads.rs`
+  (`Object::keyset_version`, `Page::keyset_versions`, the approve's
+  `is_keyset_version`), the routes in `remote/route.rs`, the kinds in
+  `remote/decide.rs` (`KEYSET_VERSION_KINDS`); the commands share `remote
+  status`'s binary file.
+
+Left open (tasks §13, "Operator remote keyset-version reads: open"): the
+shared admin-bodies fixture has no keyset version yet (adding one is a
+service-test change); the approve's `keyset_id` and `id` against the plan;
+whether the other lists take the stricter `next` rule; and the service's
+re-disable of a disabled version (tasks §13, "Keyset version
+re-disable"), which the client does not block.
 
 ## S9c, the signer seam
 
@@ -1916,6 +1985,14 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
     `--after=<cursor>` form. Low priority: generated operation and source
     IDs are `oper_`/`tsrc_` base32, so current paging does not meet such a
     cursor; the lift is opaque-cursor future-proofing.
+11. **The keyset version create's body cap.** **Decided**, for the
+    keyset-version writes PR (not S9b PR 2a, which reads only): the
+    create's `--body` cap is 128 KiB, the route's own
+    (`KEYSET_UPLOAD_BODY_LIMIT`, `service/src/admin_http/write.rs`), and
+    the enable or disable `PATCH`'s 64 KiB, as every other write's; each
+    counted on the raw bytes sent, after the client appends any flag
+    member. The write text
+    above (the 64 KiB body of [HTTP](#http)) is unchanged until that PR.
 
 ## Not verified
 
