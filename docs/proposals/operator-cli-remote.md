@@ -222,7 +222,8 @@ The first two families are fixed as above (lead ruling, 2026-12-17); a
 later family follows the same pattern **(pick)**: `list`, `get`, `create`,
 `update` and `disable` as its routes have them, each path value a flag of
 its own. D1's rules hold: flags
-only, each `--flag VALUE` once, no configuration file, no environment, no
+only, each `--flag VALUE` (or `--flag=VALUE`, the one way to give a value
+that begins with `--`, such as a request digest that does) once, no configuration file, no environment, no
 default endpoint, help only where a command or a flag is expected. Every
 command, `remote status` included, requires `--instance-id`.
 
@@ -1227,8 +1228,9 @@ PR 1a decided **(pick)**:
 - **`next`**: `null`, or a string that is a path value, which the next
   invocation can send back as `--after`; anything else is exit 6. A path
   value that starts with `--` is refused too (exit 6): the command line
-  reads such a value as a flag (`--after --x` is exit 2), so it could
-  not be sent back, and the parse is not weakened to take it. It is
+  reads such a value given as the next argument as a flag (`--after --x`
+  is exit 2). Since `--flag=VALUE` came in, `--after=--x` could send
+  one back, but the refusal stands until the lead rules on it. It is
   not compared with the page's last ID: an empty page with a `next` is
   taken.
 - **Output**: text as D2's `status` pages, `operations: N` (or

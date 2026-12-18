@@ -463,6 +463,59 @@ mod unix {
         assert!(run_6.stderr.ends_with(UNCHANGED_NEXT), "{run_6:?}");
     }
 
+    /// An operation like [`operation`], `op_dash_678`, whose recomputed
+    /// digest (OQ-API-14's preimage, as for the shared bodies) begins with
+    /// `--`: about one digest in 4096 does.
+    const DASH_DIGEST: &str = "--RIPPAwz6Nhe--aT7k-buCc5Et3a6-AfTh09zH3pEg";
+
+    // Mutants: a value after `--request-digest=` refused for beginning
+    // with `--` (the approval of such an operation impossible); the
+    // argument split at its last `=`; the digest re-encoded on its way to
+    // the body.
+    #[test]
+    fn a_digest_that_begins_with_two_hyphens_is_given_after_an_equals_sign() {
+        let read = operation()
+            .replace("op_instance_1", "op_dash_678")
+            .replace(DIGEST, DASH_DIGEST);
+        let joined = format!("--request-digest={DASH_DIGEST}");
+        let flags = [
+            "--operation=op_dash_678",
+            joined.as_str(),
+            "--expected-revision",
+            "7",
+        ];
+        let answer = r#"{"result":"applied","operation_id":"op_dash_678","object":{}}"#;
+        let (printed, seen) = run("approve", &flags, &read, response("200 OK", answer), false);
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(
+            printed.stdout,
+            "operation_id: \"op_dash_678\"\nobject: {}\nresult: applied\n"
+        );
+        assert!(
+            printed
+                .stderr
+                .contains(&format!("review: request_digest: \"{DASH_DIGEST}\"\n")),
+            "{printed:?}"
+        );
+        let body = format!(r#"{{"request_digest":"{DASH_DIGEST}","expected_revision":7}}"#);
+        assert!(seen.requests[1].starts_with(b"POST /admin/v1/operations/op_dash_678/approve "));
+        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{body}").as_bytes()));
+
+        // As the next argument, it is read as a flag: a usage error.
+        let separate = [
+            "--operation",
+            "op_dash_678",
+            "--request-digest",
+            DASH_DIGEST,
+            "--expected-revision",
+            "7",
+        ];
+        assert_eq!(
+            remote(&super::unread("approve", &separate), &[]),
+            super::usage("--request-digest needs a value")
+        );
+    }
+
     // Mutants: a decision that committed but whose output cannot be
     // written (standard output a pipe whose reading end is closed) not
     // exit 3, or without the line that says it committed and what to read.

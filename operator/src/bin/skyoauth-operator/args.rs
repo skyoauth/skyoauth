@@ -1,8 +1,11 @@
 //! The command line, parsed by hand: a command, then its flags, each flag
-//! followed by its value as the next argument (`--flag VALUE`). A flag is
-//! given at most once, every required flag must be given, and a value may
-//! not be empty or begin with `--`. No flag takes a private key: `sign`
-//! takes the path of a seed file (`--seed-file`), never the seed. Nothing
+//! followed by its value as the next argument (`--flag VALUE`) or in the
+//! same argument after an `=` (`--flag=VALUE`, split at the first `=`). A
+//! flag is given at most once, in either form, every required flag must be
+//! given, and a value may not be empty, nor begin with `--` as the next
+//! argument: such a value is given as `--flag=VALUE`. No flag takes a
+//! private key: `sign` takes the path of a seed file (`--seed-file`),
+//! never the seed. Nothing
 //! is read from the environment or a configuration file.
 //!
 //! A refused argument is named by its flag, or by its position when it is
@@ -94,6 +97,9 @@ Usage:
   CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
       --instance-id UUID [--server-name NAME]
       [--total-wait SECONDS] [--idle-wait SECONDS] [--json] [--verbose]
+  A flag's value may also be given in the flag's argument, --flag=VALUE,
+  split at the first =. That is the one way to give a value that begins
+  with --, such as a request digest that does: --request-digest=--...
 
 verify-challenge reads the challenge artifact (the issue_challenge reply
 line, verbatim), checks it against the given values and the clock, and
@@ -1183,7 +1189,10 @@ impl Given {
 
     /// [`Given::read`], with `switches`, flags that take no value (each
     /// given at most once too), and the position of the first argument,
-    /// counted from 1 at the first command.
+    /// counted from 1 at the first command. A flag of `allowed` may also
+    /// be given with its value in one argument, `--flag=value` ([`joined`]),
+    /// whose value may begin with `--`; a value given as the next argument
+    /// may not.
     fn read_at(
         command: &str,
         allowed: &[&'static str],
@@ -1198,11 +1207,12 @@ impl Given {
             if is_help(argument) {
                 return Ok(None);
             }
+            let joined = joined(argument, allowed)?;
             let switch = switches.iter().copied().find(|flag| argument == *flag);
-            let Some(flag) = allowed
-                .iter()
-                .copied()
-                .find(|flag| argument == *flag)
+            let Some(flag) = joined
+                .as_ref()
+                .map(|(flag, _)| *flag)
+                .or_else(|| allowed.iter().copied().find(|flag| argument == *flag))
                 .or(switch)
             else {
                 return Err(usage(match argument.to_str() {
@@ -1217,6 +1227,13 @@ impl Given {
             }
             if switch.is_some() {
                 values.push((flag, OsString::new()));
+                continue;
+            }
+            if let Some((_, value)) = joined {
+                if value.is_empty() {
+                    return Err(usage(format!("{flag} has an empty value")));
+                }
+                values.push((flag, value));
                 continue;
             }
             let value = match rest.next() {
@@ -1416,6 +1433,44 @@ impl Given {
             })
             .transpose()
     }
+}
+
+/// `argument` as `--flag=value`, split at its first `=`, when what comes
+/// before it is a flag of `allowed` (one that takes a value): the flag and
+/// the value, which may be empty (refused by the caller, as an empty
+/// value is) or begin with `--` (the one way to give such a value, a
+/// request digest's say). `None` when it is not of that form: the caller
+/// reads it as a flag, or refuses it as today.
+///
+/// # Errors
+///
+/// [`Failure::Usage`] when the argument is not UTF-8: the value is split
+/// from the text, so a value that is not UTF-8 is given as the argument
+/// after its flag.
+fn joined(
+    argument: &OsString,
+    allowed: &[&'static str],
+) -> Result<Option<(&'static str, OsString)>, Failure> {
+    // The argument's own bytes, of which ASCII (each flag's name and `=`)
+    // is a subset.
+    let bytes = argument.as_encoded_bytes();
+    let Some(at) = bytes.iter().position(|byte| *byte == b'=') else {
+        return Ok(None);
+    };
+    let Some(flag) = allowed
+        .iter()
+        .copied()
+        .find(|flag| flag.as_bytes() == &bytes[..at])
+    else {
+        return Ok(None);
+    };
+    let Some(text) = argument.to_str() else {
+        return Err(usage(format!(
+            "{flag}=VALUE is not UTF-8: give such a value as the argument after {flag}"
+        )));
+    };
+    // `at` is the byte offset of an ASCII `=`, a character boundary.
+    Ok(Some((flag, OsString::from(&text[at + 1..]))))
 }
 
 /// Whether `text` looks like a flag name, `--` and lowercase letters,

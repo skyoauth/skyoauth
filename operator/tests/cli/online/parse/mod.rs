@@ -295,3 +295,243 @@ fn remote_status_parses_conn_with_its_defaults() {
     assert!(given.server_name == ServerName::parse("192.0.2.1").unwrap());
     assert_eq!((given.json, given.verbose), (true, false));
 }
+
+/// CONN for the remote commands below, its files not read by the parse.
+const CONN: [&str; 10] = [
+    "--endpoint",
+    "admin.example:8443",
+    "--ca",
+    "ca.pem",
+    "--cert",
+    "cert.pem",
+    "--key",
+    "key.pem",
+    "--instance-id",
+    "019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+];
+
+/// `remote operations COMMAND` with CONN, then `more`, parsed.
+fn remote_operations(command: &str, more: &[&str]) -> Result<Command, Failure> {
+    let mut arguments = vec!["remote", "operations", command];
+    arguments.extend(CONN);
+    arguments.extend(more);
+    parse(arguments.iter().map(OsString::from))
+}
+
+/// A digest of 43 characters of unpadded base64url that begins with `--`.
+const DASH_DIGEST: &str = "--RIPPAwz6Nhe--aT7k-buCc5Et3a6-AfTh09zH3pEg";
+
+/// A flag's value given in its own argument, `--flag=VALUE` (lead ruling,
+/// 2026-12-18): for every flag that takes a value, split at the first
+/// `=`, the value kept whole (an `=` in it, a leading `--`), the argument
+/// counted as one; refused as a value given apart is (empty, twice); a
+/// name before the `=` that is no flag of the command is refused as
+/// before; and a value given as the next argument still may not begin
+/// with `--`.
+// Mutants: the argument split at its last `=`; the `--` refusal applied to
+// the value after the `=`; a next argument that begins with `--` taken as
+// a value; the `=` form taken for a switch or a flag of another command,
+// or not counted once against "given more than once".
+#[test]
+fn a_value_may_follow_its_flag_after_an_equals_sign() {
+    use args::{Decide, Read};
+    let usage = |message: &str| Some(Failure::Usage(message.to_owned()));
+    // The socket flags and a file of the online commands, `=` in a value
+    // kept, a value that begins with `--` taken after the `=`.
+    let flags = socket_flags(&[
+        "preview",
+        "--response",
+        "r",
+        "--socket=/run/a=b/local.sock",
+        "--service-uid=1000",
+        "--total-wait=7",
+    ]);
+    assert_eq!(flags.socket, PathBuf::from("/run/a=b/local.sock"));
+    assert_eq!(
+        (flags.service_uid, flags.total_wait),
+        (1000, Duration::from_secs(7))
+    );
+    for (value, path) in [("--response=a=b", "a=b"), ("--response=--r", "--r")] {
+        match parse(
+            ["preview", "--service-uid", "1", value]
+                .iter()
+                .map(OsString::from),
+        ) {
+            Ok(Command::Preview(preview)) => assert_eq!(preview.response, PathBuf::from(path)),
+            Ok(_) => panic!("not preview: {value}"),
+            Err(failure) => panic!("{failure:?}: {value}"),
+        }
+    }
+    // The approve of a digest that begins with `--`, CONN and the IDs in
+    // either form.
+    let joined = format!("--request-digest={DASH_DIGEST}");
+    match remote_operations(
+        "approve",
+        &[
+            "--tenant=ten_a",
+            "--operation=op_1",
+            &joined,
+            "--expected-revision=7",
+        ],
+    ) {
+        Ok(Command::RemoteDecide(decide)) => {
+            assert_eq!(decide.tenant.unwrap().as_str(), "ten_a");
+            assert_eq!(decide.operation.as_str(), "op_1");
+            let Decide::Approve {
+                request_digest,
+                expected_revision,
+            } = decide.decide
+            else {
+                panic!("not an approve");
+            };
+            assert_eq!(request_digest.as_str(), DASH_DIGEST);
+            assert_eq!(expected_revision.get(), 7);
+        }
+        Ok(_) => panic!("not a decision"),
+        Err(failure) => panic!("{failure:?}"),
+    }
+    match remote_operations("list", &["--after=op_9", "--json"]) {
+        Ok(Command::RemoteRead(read)) => {
+            let Read::Operations { tenant, after } = read.read else {
+                panic!("not the operations list");
+            };
+            assert!(tenant.is_none());
+            assert_eq!(after.unwrap().as_str(), "op_9");
+            assert!(read.conn.json);
+        }
+        Ok(_) => panic!("not a read"),
+        Err(failure) => panic!("{failure:?}"),
+    }
+    // CONN's own flags, in the `=` form.
+    match parse(
+        [
+            "remote",
+            "status",
+            "--endpoint=admin.example:8443",
+            "--ca=c=a.pem",
+            "--cert",
+            "cert.pem",
+            "--key=key.pem",
+            "--instance-id=019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+            "--idle-wait=57",
+        ]
+        .iter()
+        .map(OsString::from),
+    ) {
+        Ok(Command::RemoteStatus(status)) => {
+            assert_eq!(status.conn.ca, PathBuf::from("c=a.pem"));
+            assert_eq!(status.conn.key, PathBuf::from("key.pem"));
+            assert_eq!(status.conn.idle_wait, Duration::from_secs(57));
+        }
+        Ok(_) => panic!("not remote status"),
+        Err(failure) => panic!("{failure:?}"),
+    }
+
+    let refused = |command: &str, more: &[&str]| remote_operations(command, more).err();
+    let approve = |more: &[&str]| {
+        let mut all = vec!["--operation", "op_1", "--expected-revision", "7"];
+        all.extend(more);
+        refused("approve", &all)
+    };
+    // The value after the first `=` is the flag's, an `=` in it included.
+    let Some(Failure::Usage(message)) = approve(&["--request-digest=a=b"]) else {
+        panic!("a digest of a=b");
+    };
+    assert!(
+        message.starts_with("--request-digest is refused: "),
+        "{message}"
+    );
+    // A digest that begins with `--`, as the next argument: a flag.
+    assert_eq!(
+        approve(&["--request-digest", DASH_DIGEST]),
+        usage("--request-digest needs a value")
+    );
+    assert_eq!(
+        refused(
+            "approve",
+            &[
+                "--operation",
+                "op_1",
+                "--request-digest",
+                "--expected-revision",
+                "7"
+            ]
+        ),
+        usage("--request-digest needs a value")
+    );
+    assert_eq!(
+        refused("get", &["--operation", "--x"]),
+        usage("--operation needs a value")
+    );
+    // Empty after the `=`, as an empty value given apart.
+    assert_eq!(
+        approve(&["--request-digest="]),
+        usage("--request-digest has an empty value")
+    );
+    assert_eq!(
+        refused("get", &["--operation="]),
+        usage("--operation has an empty value")
+    );
+    // At most once, whichever the forms.
+    for twice in [
+        ["--operation=op_1", "--operation", "op_2"],
+        ["--operation", "op_1", "--operation=op_2"],
+    ] {
+        assert_eq!(
+            refused("get", &twice),
+            usage("--operation is given more than once"),
+            "{twice:?}"
+        );
+    }
+    assert_eq!(
+        refused("get", &["--operation=op_1", "--operation=op_2"]),
+        usage("--operation is given more than once")
+    );
+    // No flag of the command before the `=`: refused as before, the `=`
+    // form counted as one argument (`remote operations get` and CONN are
+    // arguments 1 to 13, `--operation=op_1` 14).
+    for argument in [
+        "--bogus=1",
+        "--json=1",
+        "--operation-x=1",
+        "=op_1",
+        "--request-digest=x",
+        "x",
+    ] {
+        assert_eq!(
+            refused("get", &["--operation=op_1", argument]),
+            usage("argument 15 is not a flag of remote operations get"),
+            "{argument}"
+        );
+    }
+    // The help where a flag is expected, never as the `=` form's value.
+    assert!(!matches!(
+        remote_operations("get", &["--operation=-h"]),
+        Ok(Command::Help)
+    ));
+    assert!(matches!(
+        remote_operations("get", &["--operation=op_1", "-h"]),
+        Ok(Command::Help)
+    ));
+}
+
+/// A `--flag=VALUE` argument that is not UTF-8 is refused, naming the
+/// flag: the value is split from the argument's text.
+// Mutant: such an argument taken for an unknown flag, or its bytes split.
+#[cfg(unix)]
+#[test]
+fn a_joined_value_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut arguments: Vec<OsString> = ["preview", "--service-uid", "1"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    arguments.push(OsString::from_vec(b"--response=\xff".to_vec()));
+    assert_eq!(
+        parse(arguments).err(),
+        Some(Failure::Usage(
+            "--response=VALUE is not UTF-8: give such a value as the argument after --response"
+                .to_owned()
+        ))
+    );
+}

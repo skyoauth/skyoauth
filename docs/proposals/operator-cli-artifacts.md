@@ -71,8 +71,14 @@ skyoauth-operator verify-response --challenge FILE --response FILE --key HEX
 skyoauth-operator --help
 ```
 
-Flags only, each `--flag VALUE` with the value as the next argument, each
-given at most once; a value may not be empty or begin with `--`. Integers
+Flags only, each `--flag VALUE` with the value as the next argument, or
+`--flag=VALUE` in one argument, split at its first `=` and taken only
+when the part before it is a flag of the command (otherwise the argument
+is an unknown flag). Each flag is given at most once, in either form. A
+value may not be empty; a value given as the next argument may not begin
+with `--`, so `--flag=VALUE` is the one way to give a value that does
+(a request digest can). The joined form needs an argument that is UTF-8.
+Integers
 (`--epoch`, `--now`) are 64-bit, in their shortest decimal form. A key
 (`--new-recovery-key`, `--key`) is a recovery public key, 64 lowercase
 hexadecimal digits, refused as the service refuses it (not canonical, of
@@ -83,8 +89,9 @@ value: `help` only as the command (alone), `--help` and `-h` as the command
 or where a flag of a command is expected. There it prints the help and exits
 0. Anywhere else it is a usage error: `verify-challenge help` (`help` is not
 a flag), `bogus -h`, `--help verify-challenge`, and `--instance-id --help`
-(a value may not begin with `--`); `--challenge -h` reads the file named
-`-h`.
+(a value given as the next argument may not begin with `--`);
+`--challenge -h` reads the file named `-h`, as `--instance-id=--help`
+reads the value `--help`.
 
 `verify-challenge` reads the challenge artifact, then the clock, checks the
 challenge with `parse_challenge` and `check_challenge` against the given

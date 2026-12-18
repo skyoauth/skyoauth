@@ -104,7 +104,8 @@ SOCKET is: [--socket PATH] --service-uid UID
     [--total-wait SECONDS] [--idle-wait SECONDS]
 ```
 
-D1's rules hold unchanged: flags only, each `--flag VALUE` once, no
+D1's rules hold unchanged: flags only, each `--flag VALUE` (or
+`--flag=VALUE`) once, no
 configuration file, no environment, help recognised only where a command
 or a flag is expected. A key (`--recovery-key`, `--new-recovery-key`) is
 read as D1 reads one (`RecoveryPublicKey::from_hex`, a usage error when
