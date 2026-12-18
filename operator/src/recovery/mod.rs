@@ -69,7 +69,7 @@
 //!
 //! No I/O, clock or random source is used: the time is the caller's.
 
-mod canonical;
+pub(crate) mod canonical;
 mod challenge;
 mod key;
 mod sign;

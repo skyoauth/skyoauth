@@ -42,12 +42,24 @@
 //!   [`Value`] of the service's compact JSON): a body of another shape,
 //!   or a page whose `next` is not an ID the client can send back, is
 //!   exit 6.
+//! - S9b, PR 1b-a, the decisions: [`decide`] (`remote operations
+//!   approve`, `cancel` and `reject`, a [`Decision`]): the operation read
+//!   and its review on a first connection (an approve's
+//!   [`RequestDigest`] and [`ExpectedRevision`] checked against it, the
+//!   digest recomputed by [`recomputed_digest`]; a [`Mismatch`] is exit 1
+//!   and the decision is not sent), then the write on a second connection
+//!   to the same server certificate, after its instance read. A write sent
+//!   and then failed, or answered outside its route's 200 (an approve's
+//!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
+//!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
 
 #[cfg(unix)]
 mod client;
 pub mod config;
 #[cfg(unix)]
 mod credential;
+#[cfg(unix)]
+mod decide;
 #[cfg(unix)]
 mod der;
 #[cfg(unix)]
@@ -69,8 +81,10 @@ pub use client::{
     read_instance_identity, read_route,
 };
 pub use config::{
-    DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_READ_WAIT,
-    PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, ServerName, ValueError,
+    APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision,
+    Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_READ_WAIT,
+    MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
+    ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
@@ -78,11 +92,15 @@ pub use credential::{
     MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES,
 };
 #[cfg(unix)]
+pub use decide::{
+    Decision, DecisionKind, Mismatch, Remote, TRUST_SOURCE_KINDS, decide, recomputed_digest,
+};
+#[cfg(unix)]
 pub use der::KeyKind;
 #[cfg(unix)]
 pub use http::{
-    MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed,
-    Method, Request,
+    MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,
+    MAX_WRITE_BODY_BYTES, Malformed, Method, Request,
 };
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};

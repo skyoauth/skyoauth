@@ -130,7 +130,7 @@ impl Object {
         operation: &PathValue,
     ) -> Result<Self, RemoteError> {
         let object = parse(body)
-            .and_then(|value| checked(value, &OPERATION, tenant_of(tenant)))
+            .and_then(|value| checked(value, &OPERATION, &tenant_of(tenant)))
             .filter(|object| object.is(operation))
             .ok_or(SHAPE)?;
         Ok(object)
@@ -149,7 +149,7 @@ impl Object {
         source: &PathValue,
     ) -> Result<Self, RemoteError> {
         let object = parse(body)
-            .and_then(|value| checked(value, &TRUST_SOURCE, Value::String(tenant.as_str().into())))
+            .and_then(|value| checked(value, &TRUST_SOURCE, &Value::String(tenant.as_str().into())))
             .filter(|object| object.is(source))
             .ok_or(SHAPE)?;
         Ok(object)
@@ -159,6 +159,20 @@ impl Object {
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
         &self.0
+    }
+
+    /// The object of `members`, checked by the caller (a decision's
+    /// answer, [`super::decide`]).
+    pub(crate) const fn of_members(members: Vec<(String, Value)>) -> Self {
+        Self(members)
+    }
+
+    /// Whether `value` is a trust source object of `tenant`, as a `get`
+    /// reads one (an approve's `object`, [`super::decide`]); no trust
+    /// source is the instance's (`tenant` `None`). Checked borrowed, as
+    /// [`checked`] checks a read's object.
+    pub(crate) fn is_trust_source(value: &Value, tenant: Option<&PathValue>) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &TRUST_SOURCE, &tenant_of(tenant)))
     }
 
     /// Whether the object's `id` (its first member) is `id`.
@@ -271,7 +285,7 @@ fn page(
     };
     let objects = elements
         .into_iter()
-        .map(|element| checked(element, shape, tenant.clone()).ok_or(SHAPE))
+        .map(|element| checked(element, shape, tenant).ok_or(SHAPE))
         .collect::<Result<_, _>>()?;
     Ok(Page {
         name,
@@ -282,19 +296,24 @@ fn page(
 
 /// `value` as an object of exactly the members of `shape`, in its order,
 /// each of its kind, and its `tenant_id` `tenant`.
-fn checked(value: Value, shape: &[(&str, Kind)], tenant: Value) -> Option<Object> {
+fn checked(value: Value, shape: &[(&str, Kind)], tenant: &Value) -> Option<Object> {
     let Value::Object(members) = value else {
         return None;
     };
-    let fits = members.len() == shape.len()
+    fits(&members, shape, tenant).then_some(Object(members))
+}
+
+/// Whether `members` are exactly those of `shape`, in its order, each of
+/// its kind, with a `tenant_id` of `tenant`; borrowed, nothing copied.
+fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], tenant: &Value) -> bool {
+    members.len() == shape.len()
         && members
             .iter()
             .zip(shape)
             .all(|((name, value), (expected, kind))| name == expected && is(value, *kind))
         && members
             .iter()
-            .any(|(name, value)| name == "tenant_id" && *value == tenant);
-    fits.then_some(Object(members))
+            .any(|(name, value)| name == "tenant_id" && value == tenant)
 }
 
 /// Whether `value` is of `kind`.

@@ -159,9 +159,12 @@ A `remote` command family in the existing binary, built on a library
    PR 1a, the reads (`remote operations list` and `get`,
    `remote trust-sources list` and `get`, over a client that can send
    several requests on one connection); PR 1b, the writes and the
-   two-connection flows (`remote trust-sources create`, `update` and
-   `disable`; `remote operations approve`, `cancel` and `reject`), built
-   on 1a. 1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
+   two-connection flows, built on 1a, itself split in two: PR 1b-a, the
+   client's writes and the decisions (`remote operations approve`,
+   `cancel` and `reject`; built, [as built](#s9b-pr-1b-a-the-writes-as-built));
+   PR 1b-b, the operation-creating writes (`remote trust-sources create`,
+   `update` and `disable`, their `202 pending`, the `--body` file; open).
+   1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
    and S7, the listener being served. Which of its routes exist today
@@ -704,10 +707,13 @@ malformed: exit 5 after a write was sent, exit 6 after a read.
 - **Refused:** any `Transfer-Encoding`, any `Content-Encoding`, a second
   `Content-Type` or `Content-Length`, and `Connection: close` on the
   response to any request that is not the connection's last: the instance
-  read of a write command, and the instance read and the operation read
-  on the first connection of `approve`, `cancel` and `reject` (a request meant to
-  follow on the same connection could not: exit 6, and the write is never
-  sent).
+  read of a write command (on the second connection of `approve`,
+  `cancel` and `reject` too), and the instance read on their first
+  connection (a request meant to follow on the same connection could
+  not: exit 6, and the write is never sent). The operation read is the
+  first connection's last request, sent with `Connection: close`, so its
+  response may close the connection (lead, 2026-12-17, amending the
+  earlier text, which listed it here).
 - **Kept: `Retry-After`** (lead, 2026-12-12; review of PR #362). Every
   `Retry-After` field is kept, its name compared case-insensitively, its
   value as the field grammar above gives it (the OWS around it removed,
@@ -908,7 +914,7 @@ or any other 503 (no `Retry-After`, a duplicate, another value) is 5
 | `instance_id` mismatch; the write is never sent | 1 |
 | a read command's request, sent or not | 6 |
 | a write, before any of its bytes is handed to the socket | 6 |
-| a write, once any of its bytes was handed to the socket (`write_tls` returned more than zero for a record that carries it), until its response is parsed | 5 |
+| a write, once any of its bytes was handed to the socket (`write_tls` returned more than zero for a record that carries it), until its response is parsed; as built, also once a `write_tls` took part of a `KeyUpdate` reply queued ahead of its first record (a conservative exception: [S9b PR 1b-a, the writes, as built](#s9b-pr-1b-a-the-writes-as-built), "Sent") | 5 |
 | after a complete, parsed response to the write: nothing more is awaited | (the write's result) |
 
 **S9b: sending a write in turns** (lead, 2026-12-17; PR 1b). `rustls`
@@ -990,7 +996,7 @@ and [Exit codes](#exit-codes), applied):
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
-| 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
+| 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2; a decision's review that cannot be written is exit 3 before the decision is sent, its message never saying it committed: [as built](#s9b-pr-1b-a-the-writes-as-built), "The flow"). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
 | 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or a read before the write failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). Not a catalogue error after a read: that, 500 and 503 included, is 1. The same command may be run again. |
@@ -1256,6 +1262,170 @@ PR 1a decided **(pick)**:
   and fails when the client's table of codes and statuses differs from
   it.
 
+### S9b PR 1b-a, the writes, as built
+
+Built: the client's writes and `remote operations approve`, `cancel` and
+`reject` over two connections. Not built here, left to PR 1b-b: the
+operation-creating writes (`remote trust-sources create`, `update` and
+`disable`, with their `202 pending` result) and the `--body` file and its
+syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
+
+- **The flow**: the first connection sends the instance read, then the
+  operation read (`GET .../operations/{op}`, the instance's or with
+  `--tenant` the tenant's, its last request), checked as `remote
+  operations get` checks it. Every member of the operation is printed on
+  standard error, `skyoauth-operator: review: NAME: value` in the
+  response's order (as a `get` prints them), before any check, for the
+  three decisions, then flushed. The review is required before the
+  decision: if its write or flush fails, the command exits 3 (the output
+  that cannot be written) before the second connection is made, nothing
+  sent, and its message says "the decision was not sent: its review
+  cannot be written (KIND)", never that anything committed (lead,
+  2026-12-17, second review of PR #417). The review is written through a
+  `File` of a duplicate of descriptor 2 (`as_fd().try_clone_to_owned()`,
+  under standard error's lock), not through the lock: `std` takes an
+  `EBADF` on standard error for success, so a descriptor 2 that is closed
+  or open read-only would show nothing and let the decision go (third
+  review of PR #417). For an approve, then, in this
+  order: the `request_digest` recomputed from the read (OQ-API-14) must
+  equal the read's own, then `--request-digest`, the read's `expected_revision`
+  must equal `--expected-revision` (its text, compared with the flag's
+  shortest form), and its `outcome` must be `pending`; the first that
+  does not is exit 1 ("the decision was not sent: the operation is not
+  pending", say: the first connection's reads were sent), and nothing
+  more is sent. A cancel and a reject check nothing of the read: the
+  server decides. An operation read of another shape is exit 6, and so is
+  any failure of the first connection but a refusal and another instance
+  (exit 1): no second connection is made. The operation read, the
+  connection's last, may close the connection. The first connection is ended (its
+  `close_notify` sent after the operation read, then the socket closed)
+  before the second is made, within the same `--total-wait`.
+- **The second connection**: its server end-entity certificate must be
+  byte for byte the first's (`peer_certificates`' first, taken after the
+  handshake and the client checks), else exit 6 ("the server's
+  certificate on the second connection is not the first connection's"),
+  nothing sent on it; then the instance read, then the write, its last
+  request, with `Connection: close`. On the second connection a complete
+  refusal of the instance read (a catalogue error with its status) or an
+  `instance_id` that is not `--instance-id` is exit 1, and any other
+  failure before the write (the handshake, a client check, the
+  certificate, the instance read cut off, malformed or answered with
+  `Connection: close`, the time left) exit 6: the decision is not sent
+  (lead, 2026-12-17; this supersedes the earlier "a failure of the second
+  connection before the write is exit 6 whatever its phase").
+- **The bodies**: an approve sends exactly
+  `{"request_digest":"<flag>","expected_revision":<flag>}`, no
+  `acknowledge_widening`; a cancel and a reject send exactly `{}`; each
+  with `Content-Type: application/json` and its `Content-Length`. The
+  answer must be the route's exact 200 (approve `result`, `operation_id`
+  the `--operation`, `object` the direct write's object of the
+  operation's kind; cancel and reject `id` the `--operation`, `outcome`
+  `cancelled` or `rejected`), else exit 5. The write's 2xx cap is 1 MiB.
+- **The approve's object, by kind** (lead, 2026-12-17): the operation's
+  `kind`, as reviewed, is carried into the answer's check. For
+  `trust_source_create` and `trust_source_update` the `object` must be
+  of the trust source read's exact shape (`remote trust-sources get`'s),
+  its `tenant_id` the `--tenant`. The client has no read of the other
+  kinds' objects, so for them the `object` need only be a JSON object,
+  shown as received: `trust_keyset_version_create`,
+  `trust_keyset_version_enable`, `instance_security_policy_update`,
+  `operator_enroll`, `operator_credential_add`,
+  `operator_role_binding_create`, `operator_role_binding_enable`,
+  `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`
+  (and any kind the client does not know). Checking their shapes is left
+  to a later task. A malformed answer is exit 5.
+- **The waits**: cancel and reject are of the write class, approve of the
+  approve class ([Timeouts](#timeouts)): `--idle-wait` defaults 60 and
+  140, both waits from 51 and from 131 to 1,000,000,000. "No write the
+  client cannot wait out" is checked once, just before the write's first
+  byte is handed to the TLS writer, after the check for bytes below and
+  the request's serialization (so the time they took is counted): the
+  time left must be at least the command's `--idle-wait`, else exit 6
+  ("less of --total-wait is left than --idle-wait, so its answer might
+  not be waited for").
+- **Bytes before the write**: the check is one `read_tls` of the socket
+  with a read timeout of 1 ms (a standard socket refuses a zero
+  timeout; kept, lead, 2026-12-17); a byte, an end of stream or any error
+  but a timeout is exit 6, and so is a socket whose read timeout cannot
+  be set. A read interrupted by a signal (`EINTR`) is no sign of the
+  server's: it is read again, as every other read is. A close that
+  arrives after it can still meet the write: that is the race the note
+  names, and the write's failure (exit 5).
+- **Sent**: counted as the note says, the first `write_tls` of the
+  write that returns more than zero; the request is handed over in turns
+  (the writer's `write` of what is left, then `write_tls` until nothing
+  waits). After a socket error or a stall once sent, the client reads
+  what the server may already have answered (an early 503 or 400 before
+  it read the body); a complete answer decides as any answer does (a
+  catalogue 4xx is 1, `auth_unavailable` 503 with one `Retry-After: 1` is
+  1), and only without one is it exit 5. (The earlier text's "an end of
+  stream or a TLS alert while sending is exit 5 without that read" was
+  wrong and is dropped: a send sees neither, only the socket's error,
+  which that read follows.) A write interrupted by a signal is written
+  again. **A conservative exception** (lead, 2026-12-17, review of PR
+  #417): when the server sent a `KeyUpdate` asking for one, `rustls`
+  queues the client's reply ahead of the request's first record, and the
+  first `write_tls` that returns more than zero counts as sent even when
+  it took only bytes of that reply: a failure then is exit 5 where the
+  phase table's "a record that carries it" says 6. The client does not
+  tell control traffic apart: 5 is the safe side (reconcile, never
+  repeat blindly). The test
+  `a_write_that_sent_only_a_key_update_reply_is_sent` pins it.
+- **The connect budget**: each address is given the time left divided by
+  the addresses not yet tried, at least 1 ms, so one that hangs leaves
+  the others their time (reads and writes alike).
+- **Output**: as a `get`, the answer's members then `result: applied`
+  (an approve's `result` member is not repeated: `operation_id`, then
+  `object` on one line); `--json` one compact object, the members and
+  `"result":"applied"` last.
+- **Messages**: exit 5 adds `Reconcile first: read the operation with
+  remote operations get (the same --operation and --tenant) before
+  running this command again: an outcome of <applied, cancelled or
+  rejected> means the <decision> committed; pending means it did not:
+  pending and unexpired, it may be run again; an expired operation still
+  reads pending: approve is refused, cancel and reject may still
+  succeed.` The `not_approvable` hint is added after a cancel and a
+  reject too (ratified, lead, 2026-12-17: a repeated cancel or reject of
+  an operation already revoked is 409 `not_approvable`), the
+  `stale_revision` hint as the note words it; the help glosses
+  `not_approvable` as refused on the operation's stored state (it may
+  still read pending, as an expired one does: approve is refused, cancel
+  and reject still work). A review that does not match says "the
+  decision was not sent", never "nothing was sent": the first
+  connection's reads were sent. A decision that committed but whose
+  output cannot be written is exit 3, the message saying it committed and
+  to read the operation's outcome, as D2. The help's exit codes name a
+  remote decision under 5, with bootstrap, issue-challenge and restore.
+- **Test fixture**: `operator/tests/fixtures/admin_bodies.v1.json` holds
+  an instance and a tenant operation and a trust source as the service's
+  serializer writes them, checked byte for byte by a service unit test
+  (`the_shared_bodies_are_the_serializers_output`, no database) and read
+  by the client's tests: the reads, the digest recomputation and the
+  decisions run on the service's own bytes. The operator crate gains no
+  dependency on the service. It stays under `operator/tests/fixtures/`,
+  not `tests/conformance/fixtures/_wire/`: that tree's layout is held by
+  the conformance registry and its checks, which this PR does not change
+  (lead, 2026-12-17).
+- **Where the code is**: the write in `client.rs`, the bodies in
+  `route.rs`, the flags' values in `config.rs`, the flow, the review's
+  checks, the digest and the answers in `decide.rs` (the digest's
+  strings escaped by the recovery challenge writer's `push_string`,
+  `recovery/canonical.rs`, each with its own test vectors); the commands
+  share `remote status`'s binary file.
+- **Amendments** (lead, 2026-12-17, review of PR #417), superseding the
+  earlier text where it differs: the operation read on the first
+  connection is that connection's last request and may close it (the
+  "Refused" list of [HTTP](#http)); on the second connection a complete
+  refusal of the instance read or another instance is exit 1, any other
+  failure before the write exit 6 (above, and [Exit codes](#exit-codes)
+  as built); the approve's `object` is checked by the operation's kind;
+  the time left is checked just before the first write; the false
+  sentence on an end of stream while sending is dropped. From the
+  second review of the PR: a review that cannot be written is exit 3,
+  the decision not sent ("The flow", above); a write whose first bytes
+  were only a `KeyUpdate` reply counts as sent, a conservative exception
+  ("Sent", above, and the phase table of [Timeouts](#timeouts)).
+
 ## S9c, the signer seam
 
 (lead, 2026-12-03, item 15) A real OS or hardware signer needs a foreign
@@ -1364,10 +1534,13 @@ what).
   duplicate and a missing `Content-Length`; a duplicate `Content-Type`; a
   `text/plain` type; obs-fold; a bare LF; a 100, a 101, a 204, a 302 and a
   304; a truncated body; bytes after the body; header names in mixed case
-  accepted; `Connection: close` on the instance read and on approve's
-  operation read; a server that keeps the connection open after a
-  complete write response (the command ends at once with the response's
-  exit code, without waiting for the end of the stream); no `limit`
+  accepted; `Connection: close` on the instance read of either connection
+  of a decision (exit 6, the decision not sent), and on the operation
+  read, the first connection's last request, taken (lead, 2026-12-17,
+  amending "and on approve's operation read"); a server that keeps the
+  connection open after a complete write response (the command ends at
+  once with the response's exit code, without waiting for the end of the
+  stream); no `limit`
   on either list family (the request line of a first page has no query,
   and `--after` adds only the `after` cursor).
 - **Body files:** a create and an update `--body` file naming

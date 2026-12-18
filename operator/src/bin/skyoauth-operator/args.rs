@@ -22,7 +22,10 @@
 //! (`remote operations list` and `get`, `remote trust-sources list` and
 //! `get`) take CONN and their IDs (`--tenant`, `--operation`, `--source`,
 //! `--after`), each a path value (`PathValue`), refused here when it is
-//! not one.
+//! not one. The decisions (`remote operations approve`, `cancel` and
+//! `reject`) take CONN, `--tenant` and `--operation`, approve also
+//! `--request-digest` and `--expected-revision`, each refused here when it
+//! is not canonical; their waits have the minimums of their classes.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -34,8 +37,9 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use skyoauth_operator::{
     recovery::RecoveryPublicKey,
     remote::{
-        DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, MAX_WAIT, MIN_READ_WAIT, PathValue,
-        READ_IDLE_WAIT, ServerName,
+        APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision, InstanceId, MAX_WAIT,
+        MIN_APPROVE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, RequestDigest,
+        ServerName, WRITE_IDLE_WAIT,
     },
 };
 
@@ -72,6 +76,11 @@ Usage:
   skyoauth-operator remote operations list CONN [--tenant ID]
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote operations get CONN [--tenant ID]
+      --operation ID                                               (Unix only)
+  skyoauth-operator remote operations approve CONN [--tenant ID]
+      --operation ID --request-digest DIGEST
+      --expected-revision N                                        (Unix only)
+  skyoauth-operator remote operations cancel|reject CONN [--tenant ID]
       --operation ID                                               (Unix only)
   skyoauth-operator remote trust-sources list CONN --tenant ID
       [--after ID]                                                 (Unix only)
@@ -265,11 +274,44 @@ of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
 exit, as for remote status.
 
+remote operations approve, cancel and reject decide a pending operation
+(--operation, of the instance or with --tenant of the tenant) over two
+connections. The first reads the instance identity, then the operation,
+and prints its members on standard error as review: NAME: VALUE lines; for
+approve, the operation's request_digest recomputed from its members must
+equal both its own and --request-digest (43 characters of unpadded
+base64url), its expected_revision must equal --expected-revision (an
+integer from 0, in its shortest form), and its outcome must be pending,
+else the command exits 1 and the decision is not sent; a review that
+cannot be written is exit 3, the decision not sent. The second
+connection must show the server's same end-entity certificate, byte for
+byte, else exit 6 and nothing is sent on it; it reads the instance
+identity again (another instance ID or an error of the catalogue: exit 1;
+any other failure: exit 6, the decision not sent), then sends the
+decision, its last request (Connection: close): approve sends the digest
+and the expected revision, cancel and reject an empty JSON object. The
+answer must be the route's exact 200 (an approve's object, for a trust
+source operation, a trust source of the tenant), printed as a read's, then
+result: applied. The waits are whole seconds from 51 (cancel, reject;
+--idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
+1000000000, and the time left must cover --idle-wait just before the
+decision is sent (else exit 6). Exit 1: another instance ID, a review that
+does not match, an error of the catalogue (not_approvable: refused on the
+operation's stored state; it may still read pending, as an expired one
+does: approve is refused, cancel and reject still work; stale_revision:
+read it again), or auth_unavailable answered with Retry-After: 1 (nothing
+was applied). Exit 6: the decision was not sent.
+Exit 5: the decision was sent and its outcome is unknown (another 503, a
+500, an answer outside the catalogue or not of its shape, a wait run out
+after the send): read the operation with remote operations get before
+running the command again.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
-read: also its response of its shape), or the help was printed; 1 refused
+read: also its response of its shape; a remote decision: applied), or the
+help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
@@ -280,12 +322,13 @@ that exists; after a write that succeeded, the message says what was
 committed, as does an issue whose --out cannot then be written; a 5 stays
 5, and such a write whose standard error cannot be written either is 5);
 4 (verify-challenge) every given check passed, but the replacement is not
-confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore)
-is unknown: do not repeat a bootstrap or a restore, reconcile first as the
-message says; an issue-challenge cannot be reconciled: issue again;
-6 nothing was changed: the request was not sent, or the reply of preview,
-status, remote status or a remote read cannot be believed; the same command
-may be run again.
+confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
+a remote decision) is unknown: do not repeat a bootstrap, a restore or a
+remote decision, reconcile first as the message says; an issue-challenge
+cannot be reconciled: issue again;
+6 nothing was changed: the request was not sent (a remote decision: the
+decision was not sent), or the reply of preview, status, remote status or
+a remote read cannot be believed; the same command may be run again.
 ";
 
 /// A command and its flags.
@@ -321,6 +364,10 @@ pub enum Command {
     /// `get` (their flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteRead(RemoteRead),
+    /// `remote operations approve`, `cancel` or `reject` (their flags are
+    /// read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteDecide(RemoteDecide),
 }
 
 /// The flags of `verify-challenge`.
@@ -543,6 +590,43 @@ impl Read {
     }
 }
 
+/// The flags of `remote operations approve`, `cancel` or `reject`: a
+/// decision on the pending operation `--operation`, of the instance or of
+/// `--tenant`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteDecide {
+    pub conn: Conn,
+    pub tenant: Option<PathValue>,
+    pub operation: PathValue,
+    pub decide: Decide,
+}
+
+/// Which decision, with what an approve echoes.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum Decide {
+    /// `approve`: `--request-digest` and `--expected-revision`.
+    Approve {
+        request_digest: RequestDigest,
+        expected_revision: ExpectedRevision,
+    },
+    /// `cancel`.
+    Cancel,
+    /// `reject`.
+    Reject,
+}
+
+impl Decide {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Approve { .. } => "remote operations approve",
+            Self::Cancel => "remote operations cancel",
+            Self::Reject => "remote operations reject",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -558,7 +642,8 @@ impl Command {
             | Self::Sign(_)
             | Self::VerifyResponse(_)
             | Self::RemoteStatus(_)
-            | Self::RemoteRead(_) => None,
+            | Self::RemoteRead(_)
+            | Self::RemoteDecide(_) => None,
         }
     }
 }
@@ -578,6 +663,9 @@ const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
 const LIST: &str = "list";
 const GET: &str = "get";
+const APPROVE: &str = "approve";
+const CANCEL: &str = "cancel";
+const REJECT: &str = "reject";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -608,6 +696,8 @@ const TENANT: &str = "--tenant";
 const AFTER: &str = "--after";
 const OPERATION: &str = "--operation";
 const SOURCE: &str = "--source";
+const REQUEST_DIGEST: &str = "--request-digest";
+const EXPECTED_REVISION: &str = "--expected-revision";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -915,6 +1005,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
             Err(usage("the help takes no other argument"))
         };
     }
+    if let (OPERATIONS, Some(decision @ (APPROVE | CANCEL | REJECT))) = (family, command.to_str()) {
+        return remote_decide(decision, flags);
+    }
     let (name, ids): (&str, [&'static str; 2]) = match (family, command.to_str()) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", [TENANT, AFTER]),
         (OPERATIONS, Some(GET)) => ("remote operations get", [TENANT, OPERATION]),
@@ -957,6 +1050,58 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         },
     };
     Ok(Command::RemoteRead(RemoteRead { conn, read }))
+}
+
+/// A decision on a pending operation (`approve`, `cancel` or `reject`,
+/// `decision`), from its flags: CONN, `--tenant` and `--operation`, and
+/// for an approve `--request-digest` and `--expected-revision`, each
+/// checked here; its waits are its class's (an approve's 131 s at least,
+/// 140 s idle by default; a cancel's and a reject's 51 s and 60 s).
+/// Nothing here reads a file.
+fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let approve = decision == APPROVE;
+    let (name, ids): (&str, &[&'static str]) = match decision {
+        APPROVE => (
+            "remote operations approve",
+            &[TENANT, OPERATION, REQUEST_DIGEST, EXPECTED_REVISION],
+        ),
+        CANCEL => ("remote operations cancel", &[TENANT, OPERATION]),
+        _ => ("remote operations reject", &[TENANT, OPERATION]),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = if approve {
+        given.conn(APPROVE_IDLE_WAIT, MIN_APPROVE_WAIT)?
+    } else {
+        given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?
+    };
+    let tenant = given.path_value(TENANT)?;
+    let operation = given.required_path_value(OPERATION)?;
+    let decide = match decision {
+        APPROVE => Decide::Approve {
+            request_digest: RequestDigest::parse(&given.required_text(REQUEST_DIGEST)?)
+                .map_err(|err| usage(format!("{REQUEST_DIGEST} is refused: {err}")))?,
+            expected_revision: ExpectedRevision::parse(&given.required_text(EXPECTED_REVISION)?)
+                .map_err(|err| usage(format!("{EXPECTED_REVISION} is refused: {err}")))?,
+        },
+        CANCEL => Decide::Cancel,
+        _ => Decide::Reject,
+    };
+    Ok(Command::RemoteDecide(RemoteDecide {
+        conn,
+        tenant,
+        operation,
+        decide,
+    }))
 }
 
 /// What `status` asks, from its flags but the socket's: a selector

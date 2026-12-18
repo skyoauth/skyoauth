@@ -9,19 +9,28 @@
 //!   `GET /admin/v1/tenants/{tenant}/trust-sources` and
 //!   `.../trust-sources/{source}`.
 //!
+//! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
+//!   that one is sent only after its review: `POST .../operations/
+//!   {operation}/approve`, `.../cancel` and `.../reject`, instance and
+//!   tenant.
+//!
 //! A list sends no `limit` (the lead's ruling of 2026-12-17: the server's
 //! default page): its query is `after=<cursor>` when a cursor is given,
 //! else none. Its page is at most [`MAX_PAGE_BODY_BYTES`], a single object
-//! at most [`MAX_OBJECT_BODY_BYTES`].
+//! at most [`MAX_OBJECT_BODY_BYTES`], a decision's answer at most
+//! [`MAX_WRITE_BODY_BYTES`].
 
 use super::{
-    config::PathValue,
-    http::{MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Request, Segment},
+    config::{ExpectedRevision, PathValue, RequestDigest},
+    http::{MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, MAX_WRITE_BODY_BYTES, Request, Segment},
 };
 
 const TENANTS: &str = "tenants";
 const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
+const APPROVE: &str = "approve";
+const CANCEL: &str = "cancel";
+const REJECT: &str = "reject";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -59,6 +68,54 @@ impl Request {
         let mut segments = scope(Some(tenant));
         segments.extend([Segment::Fixed(TRUST_SOURCES), Segment::Value(source)]);
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// The approve of the pending operation `operation` (the instance's
+    /// without `tenant`, the tenant's with it): its body exactly
+    /// `{"request_digest":"<digest>","expected_revision":<N>}`, the digest
+    /// and the integer written as given (neither needs an escape), and no
+    /// other member: never `acknowledge_widening` (public-api §7.1, the
+    /// approve rows).
+    pub(crate) fn approve(
+        tenant: Option<&PathValue>,
+        operation: &PathValue,
+        request_digest: &RequestDigest,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!(
+            "{{\"request_digest\":\"{}\",\"expected_revision\":{}}}",
+            request_digest.as_str(),
+            expected_revision.get()
+        );
+        Self::decision(tenant, operation, APPROVE, body.into_bytes())
+    }
+
+    /// The cancel of the pending operation `operation`: its body exactly
+    /// `{}`.
+    pub(crate) fn cancel(tenant: Option<&PathValue>, operation: &PathValue) -> Self {
+        Self::decision(tenant, operation, CANCEL, b"{}".to_vec())
+    }
+
+    /// The reject of the pending operation `operation`: its body exactly
+    /// `{}`.
+    pub(crate) fn reject(tenant: Option<&PathValue>, operation: &PathValue) -> Self {
+        Self::decision(tenant, operation, REJECT, b"{}".to_vec())
+    }
+
+    /// `POST .../operations/{operation}/{action}` with `body`.
+    fn decision(
+        tenant: Option<&PathValue>,
+        operation: &PathValue,
+        action: &'static str,
+        body: Vec<u8>,
+    ) -> Self {
+        let mut segments = scope(tenant);
+        segments.extend([
+            Segment::Fixed(OPERATIONS),
+            Segment::Value(operation),
+            Segment::Fixed(action),
+        ]);
+        Self::post(&segments, body, MAX_WRITE_BODY_BYTES)
     }
 }
 
@@ -155,5 +212,75 @@ mod tests {
         }
         assert_eq!(MAX_PAGE_BODY_BYTES, 1_048_576);
         assert_eq!(MAX_OBJECT_BODY_BYTES, 1_048_576);
+    }
+
+    // Mutants: a decision's path or action wrong; the approve body's
+    // members renamed, reordered, quoted wrong, or with one more
+    // (`acknowledge_widening`); cancel or reject sending anything but
+    // `{}`; `Content-Length` not the body's; `Connection: close` dropped
+    // from the connection's last request or sent on another; the cap not
+    // the write's.
+    #[test]
+    fn each_decision_is_its_path_and_exact_body() {
+        let tenant = value("ten_a");
+        let op = value("op_1");
+        let digest = RequestDigest::parse("KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI").unwrap();
+        let revision = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let approve = concat!(
+            r#"{"request_digest":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
+            r#""expected_revision":9223372036854775807}"#
+        );
+        for (request, target, body) in [
+            (
+                Request::approve(None, &op, &digest, revision),
+                "/admin/v1/operations/op_1/approve",
+                approve,
+            ),
+            (
+                Request::approve(Some(&tenant), &op, &digest, revision),
+                "/admin/v1/tenants/ten_a/operations/op_1/approve",
+                approve,
+            ),
+            (
+                Request::cancel(None, &op),
+                "/admin/v1/operations/op_1/cancel",
+                "{}",
+            ),
+            (
+                Request::cancel(Some(&tenant), &op),
+                "/admin/v1/tenants/ten_a/operations/op_1/cancel",
+                "{}",
+            ),
+            (
+                Request::reject(None, &op),
+                "/admin/v1/operations/op_1/reject",
+                "{}",
+            ),
+            (
+                Request::reject(Some(&tenant), &op),
+                "/admin/v1/tenants/ten_a/operations/op_1/reject",
+                "{}",
+            ),
+        ] {
+            let head = format!(
+                "POST {target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\nContent-Type: \
+                 application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!("{head}Connection: close\r\n\r\n{body}")
+            );
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", false)).unwrap(),
+                format!("{head}\r\n{body}")
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+            assert_eq!(format!("{request:?}"), "Request(Post ..)");
+        }
+        let zero = ExpectedRevision::parse("0").unwrap();
+        let bytes = Request::approve(None, &op, &digest, zero).bytes("h:1", true);
+        assert!(bytes.ends_with(b",\"expected_revision\":0}"));
+        assert_eq!(MAX_WRITE_BODY_BYTES, 1_048_576);
     }
 }

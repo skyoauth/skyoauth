@@ -4,8 +4,11 @@
 //! dependency", "Pin test"), and (Unix only, `exchange`) its instance read
 //! against in-process TLS servers, and (`reads`, S9b PR 1a) the reads'
 //! session: the instance read, then the command's request on the same
-//! connection.
+//! connection, and (`decisions`, S9b PR 1b-a) the decisions' two
+//! connections: the review on the first, the write on the second.
 
+#[cfg(unix)]
+mod decisions;
 #[cfg(unix)]
 pub(crate) mod exchange;
 #[cfg(unix)]

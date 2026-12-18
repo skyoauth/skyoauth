@@ -3,8 +3,10 @@
 //! "Timeouts"): `--endpoint HOST:PORT`, `--server-name NAME` and
 //! `--instance-id UUID`, and the default waits; and the path values of
 //! the S9b commands (`--tenant`, `--operation`, `--source`, `--after`,
-//! [`PathValue`]). Each is parsed from the text of its flag alone: no name
-//! is resolved, nothing is read.
+//! [`PathValue`]), and an approve's `--request-digest` ([`RequestDigest`])
+//! and `--expected-revision` ([`ExpectedRevision`]), and the default waits
+//! of each command class. Each is parsed from the text of its flag alone:
+//! no name is resolved, nothing is read.
 //!
 //! No type here shows its value: `Debug` prints the type's name only, and
 //! no type implements `Display`, so the endpoint, the server name and the
@@ -39,6 +41,34 @@ pub const READ_REQUEST_DEADLINE: Duration = Duration::from_secs(50);
 /// client never uses an idle wait below it), so a shorter wait is a usage
 /// error ("a wait out of range"), refused before any file is read.
 pub const MIN_READ_WAIT: Duration = Duration::from_secs(READ_REQUEST_DEADLINE.as_secs() + 1);
+
+/// The default of `--idle-wait` for `remote operations cancel` and
+/// `reject`: the write class's request deadline (a write that
+/// authenticates inside its own transaction, [`WRITE_REQUEST_DEADLINE`])
+/// plus a 10 s margin ("Idle wait per command class").
+pub const WRITE_IDLE_WAIT: Duration = Duration::from_secs(60);
+
+/// The write class's request deadline at the listener's default bounds,
+/// 50 s (S7's numbers, "Idle wait per command class").
+pub const WRITE_REQUEST_DEADLINE: Duration = Duration::from_secs(50);
+
+/// The shortest waits of `remote operations cancel` and `reject`, 51 s:
+/// over the write class's request deadline.
+pub const MIN_WRITE_WAIT: Duration = Duration::from_secs(WRITE_REQUEST_DEADLINE.as_secs() + 1);
+
+/// The default of `--idle-wait` for `remote operations approve`: the
+/// approve class's request deadline ([`APPROVE_REQUEST_DEADLINE`]) plus a
+/// 10 s margin ("Idle wait per command class": the longest class a
+/// command's phases reach decides it).
+pub const APPROVE_IDLE_WAIT: Duration = Duration::from_secs(140);
+
+/// The approve class's request deadline at the listener's default bounds,
+/// 130 s (S7's numbers, "Idle wait per command class").
+pub const APPROVE_REQUEST_DEADLINE: Duration = Duration::from_secs(130);
+
+/// The shortest waits of `remote operations approve`, 131 s: over the
+/// approve class's request deadline.
+pub const MIN_APPROVE_WAIT: Duration = Duration::from_secs(APPROVE_REQUEST_DEADLINE.as_secs() + 1);
 
 /// The longest `--total-wait` and `--idle-wait`, 1,000,000,000 s (about 31
 /// years). The proposal sets no upper bound; this cap is the client's own,
@@ -78,6 +108,11 @@ pub enum ValueError {
     /// A path value (`--tenant`, `--operation`, `--source`, `--after`) is
     /// not 1 to 128 bytes of `0-9`, `a-z`, `_` and `-`.
     PathValue,
+    /// `--request-digest` is not canonical unpadded base64url of 32 bytes.
+    RequestDigest,
+    /// `--expected-revision` is not an integer from 0 to 2^63 - 1 in its
+    /// shortest decimal form.
+    ExpectedRevision,
 }
 
 impl fmt::Display for ValueError {
@@ -90,6 +125,10 @@ impl fmt::Display for ValueError {
             Self::ServerName => "not a DNS name or an IP address",
             Self::InstanceId => "not a UUID in lowercase hexadecimal with its four hyphens",
             Self::PathValue => "not 1 to 128 bytes of 0-9, a-z, _ and -",
+            Self::RequestDigest => "not canonical unpadded base64url of 32 bytes (43 characters)",
+            Self::ExpectedRevision => {
+                "not an integer from 0 to 9223372036854775807 in its shortest decimal form"
+            }
         })
     }
 }
@@ -318,6 +357,94 @@ impl PathValue {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// `--request-digest`: a pending operation's `request_digest`, canonical
+/// unpadded base64url of 32 bytes (public-api OQ-API-14): 43 characters
+/// of `A-Z`, `a-z`, `0-9`, `-` and `_`, the last one's two low bits zero
+/// (one of `AEIMQUYcgkosw048`), so it is the only text of its 32 bytes.
+/// Compared byte for byte, and sent as given: nothing in it needs an
+/// escape.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestDigest(String);
+
+/// The length of an unpadded base64url SHA-256 digest.
+pub(crate) const DIGEST_TEXT_BYTES: usize = 43;
+
+/// The last characters of a canonical [`DIGEST_TEXT_BYTES`] text: those
+/// whose two low bits, past the 256 bits, are zero.
+const DIGEST_LAST: &[u8] = b"AEIMQUYcgkosw048";
+
+impl fmt::Debug for RequestDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RequestDigest(..)")
+    }
+}
+
+impl RequestDigest {
+    /// The digest of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::RequestDigest`] when `text` is not canonical unpadded
+    /// base64url of 32 bytes.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        let bytes = text.as_bytes();
+        let valid = bytes.len() == DIGEST_TEXT_BYTES
+            && bytes
+                .iter()
+                .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+            && bytes.last().is_some_and(|last| DIGEST_LAST.contains(last));
+        if valid {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::RequestDigest)
+        }
+    }
+
+    /// The digest's text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// `--expected-revision`: a revision, an integer from 0 to 2^63 - 1, given
+/// in its shortest decimal form (no sign, no leading zero).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedRevision(i64);
+
+impl fmt::Debug for ExpectedRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExpectedRevision(..)")
+    }
+}
+
+impl ExpectedRevision {
+    /// The revision of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::ExpectedRevision`] when `text` is not such an
+    /// integer.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        let shortest = match text.as_bytes() {
+            [b'0'] => true,
+            [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+            _ => false,
+        };
+        text.parse()
+            .ok()
+            .filter(|_| shortest)
+            .map(Self)
+            .ok_or(ValueError::ExpectedRevision)
+    }
+
+    /// The revision.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
     }
 }
 

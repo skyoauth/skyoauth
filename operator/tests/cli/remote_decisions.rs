@@ -1,0 +1,588 @@
+//! The decisions (docs/proposals/operator-cli-remote.md, S9b PR 1b-a:
+//! `remote operations approve`, `cancel` and `reject`), run as a process.
+//!
+//! Portable: their usage errors (exit 2, before any file is read: the
+//! files named do not exist, and a run would be exit 3), the approve's
+//! flags checked as canonical, each class's shortest waits, and the help.
+//! Unix: against `exchange`'s in-process TLS server serving the two
+//! connections in turn: the review lines on standard error, the answer and
+//! `result: applied` (`--json` too), and each failure's exit code and
+//! lines: 1 with its hint (`not_approvable`, `stale_revision`), 1 for a
+//! review that does not match ("the decision was not sent"), 5 with the
+//! read that reconciles it, 6 for another certificate on the second
+//! connection, 3 with the line that it committed when its output cannot be
+//! written, and 3 with nothing sent when its review cannot be written on
+//! standard error (a closed pipe, or a file open read-only, whose `EBADF`
+//! `std` would take for success; standard output working). Every run is
+//! checked as
+//! `super::remote::remote` checks one: the endpoint, a path and the key
+//! file never printed.
+
+use std::ffi::OsString;
+
+use super::{
+    HINT, Run,
+    remote::{ENDPOINT, INSTANCE, remote, usage},
+};
+
+/// A file that does not exist: a usage error comes before it is read.
+const NONE: &str = "no-such-file";
+
+/// The digest of the instance operation of the shared bodies
+/// (`tests/fixtures/admin_bodies.v1.json`).
+const DIGEST: &str = "ADLXFPdej2fUMHet8yKrWYW7ghkwLoSe-DV2TB3L8x0";
+
+/// Each decision, with the flags that make it parse.
+const DECISIONS: [(&str, &[&str]); 3] = [
+    (
+        "approve",
+        &[
+            "--operation",
+            "op_instance_1",
+            "--request-digest",
+            DIGEST,
+            "--expected-revision",
+            "7",
+        ],
+    ),
+    ("cancel", &["--operation", "op_instance_1"]),
+    ("reject", &["--operation", "op_instance_1"]),
+];
+
+/// `remote operations DECISION` with CONN at `endpoint` and the files
+/// `ca`, `cert` and `key`, then `more`.
+fn decision(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["remote", "operations", command, "--endpoint", endpoint]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
+        arguments.push(flag.into());
+        arguments.push(path.clone());
+    }
+    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
+    arguments.extend(more.iter().map(OsString::from));
+    arguments
+}
+
+/// [`decision`] at [`ENDPOINT`] with files that do not exist.
+fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
+    let none = OsString::from(NONE);
+    decision(command, ENDPOINT, [&none, &none, &none], more)
+}
+
+/// The run of a decision whose flags parse: off Unix exit 2 with its fixed
+/// text; on Unix exit 3, the first file read and missing.
+fn parsed(command: &str) -> Run {
+    if cfg!(unix) {
+        Run {
+            code: 3,
+            stdout: String::new(),
+            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                .to_owned(),
+        }
+    } else {
+        Run {
+            code: 2,
+            stdout: String::new(),
+            stderr: format!(
+                "skyoauth-operator: remote operations {command} needs a Unix system: the first \
+                 release is Linux only\n{HINT}"
+            ),
+        }
+    }
+}
+
+// Mutants: a required flag of a decision made optional; a flag of another
+// command taken (`--request-digest` by a cancel); `RequestDigest::parse`
+// or `ExpectedRevision::parse` not called; a decision of the trust
+// sources taken.
+#[test]
+fn a_decision_takes_its_own_flags_each_canonical() {
+    for (command, flags) in DECISIONS {
+        let run = remote(&unread(command, flags), &[]);
+        assert_eq!(run, parsed(command), "{command}");
+        for pair in flags.chunks(2) {
+            let more: Vec<&str> = flags
+                .chunks(2)
+                .filter(|other| other[0] != pair[0])
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                usage(&format!("{} is required", pair[0])),
+                "{command} {}",
+                pair[0]
+            );
+        }
+        if command != "approve" {
+            let mut more = flags.to_vec();
+            more.extend(["--request-digest", DIGEST]);
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                usage(&format!(
+                    "remote operations {command} has no flag --request-digest"
+                )),
+                "{command}"
+            );
+        }
+    }
+    let approve = |digest: &str, revision: &str| {
+        unread(
+            "approve",
+            &[
+                "--operation",
+                "op_1",
+                "--request-digest",
+                digest,
+                "--expected-revision",
+                revision,
+            ],
+        )
+    };
+    for digest in [&DIGEST[..42], "ADLXFPdej2fUMHet8yKrWYW7ghkwLoSe-DV2TB3L8x1"] {
+        assert_eq!(
+            remote(&approve(digest, "7"), &[]),
+            usage(
+                "--request-digest is refused: not canonical unpadded base64url of 32 bytes (43 \
+                 characters)"
+            ),
+            "{digest}"
+        );
+    }
+    for revision in ["-1", "07", "9223372036854775808"] {
+        assert_eq!(
+            remote(&approve(DIGEST, revision), &[]),
+            usage(
+                "--expected-revision is refused: not an integer from 0 to 9223372036854775807 \
+                 in its shortest decimal form"
+            ),
+            "{revision}"
+        );
+    }
+    assert_eq!(
+        remote(&["remote", "trust-sources", "approve"], &[]),
+        usage("unknown remote trust-sources command (argument 3)")
+    );
+}
+
+// Mutants: an approve's waits of the write class (or a read's), a cancel's
+// of the approve class; a bound off by one.
+#[test]
+fn each_decision_takes_the_waits_of_its_class() {
+    for (command, flags) in DECISIONS {
+        let shortest = if command == "approve" { "131" } else { "51" };
+        let under = if command == "approve" { "130" } else { "50" };
+        for flag in ["--total-wait", "--idle-wait"] {
+            let mut more = flags.to_vec();
+            more.extend([flag, under]);
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                usage(&format!(
+                    "{flag} is out of range: {shortest} to 1000000000 seconds for this command"
+                )),
+                "{command} {flag}"
+            );
+            let mut more = flags.to_vec();
+            more.extend([flag, shortest]);
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                parsed(command),
+                "{command} {flag}"
+            );
+        }
+    }
+}
+
+// Mutant: the decisions' lines dropped from the help.
+#[test]
+fn the_help_shows_the_decisions() {
+    let help = remote(&["--help"], &[]);
+    assert_eq!(help.code, 0);
+    for text in [
+        "skyoauth-operator remote operations approve CONN [--tenant ID]\n      --operation ID \
+         --request-digest DIGEST",
+        "skyoauth-operator remote operations cancel|reject CONN [--tenant ID]",
+        "review: NAME: VALUE",
+        "Exit 6: the decision was not sent.\nExit 5: the decision was sent and its outcome is \
+         unknown",
+        "not_approvable: refused on the\noperation's stored state; it may still read pending, \
+         as an expired one\ndoes: approve is refused, cancel and reject still work;",
+        "another instance ID or an error of the catalogue: exit 1;\nany other failure: exit 6, \
+         the decision not sent",
+        "for a trust\nsource operation, a trust source of the tenant",
+        "a review that\ncannot be written is exit 3, the decision not sent.",
+        "6 nothing was changed: the request was not sent (a remote decision: the\ndecision was \
+         not sent)",
+    ] {
+        assert!(help.stdout.contains(text), "{text}: {help:?}");
+    }
+    assert_eq!(
+        remote(&["remote", "operations", "approve", "--help"], &[]),
+        help
+    );
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::OsString;
+
+    use serde_json::Value;
+
+    use super::{DECISIONS, DIGEST, INSTANCE, decision};
+    use crate::{
+        cli::{
+            Run,
+            remote::{
+                UNCHANGED_NEXT, remote,
+                unix::{Files, tls_fixture},
+            },
+        },
+        remote::exchange::{
+            ClientAuth, OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, kept_identity,
+            response, server_config,
+        },
+    };
+
+    /// The instance operation of the shared bodies, as the service writes
+    /// it.
+    fn operation() -> String {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/admin_bodies.v1.json"
+        ))
+        .unwrap();
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        fixture["bodies"]["operation_instance"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The review lines of [`operation`].
+    fn review() -> String {
+        [
+            "id: \"op_instance_1\"",
+            "tenant_id: null",
+            "actor_id: \"adm_requester\"",
+            "kind: \"instance_security_policy_update\"",
+            &format!("request_digest: \"{DIGEST}\""),
+            "expected_revision: 7",
+            "expires_at: 1790086400123456",
+            "plan: \"{\\\"requester_credential_id\\\":\\\"crd_1\\\",\\\"widening_second_approver\\\":true}\"",
+            "outcome: \"pending\"",
+            "revision: 1",
+        ]
+        .iter()
+        .map(|line| format!("skyoauth-operator: review: {line}\n"))
+        .collect()
+    }
+
+    /// Runs `remote operations COMMAND` (`more` after CONN) against a
+    /// server whose first connection answers the operation `read` and
+    /// whose second (of another server certificate when `other`) answers
+    /// `answer` after its instance read: the run and what the second
+    /// connection saw.
+    fn run(command: &str, more: &[&str], read: &str, answer: Vec<u8>, other: bool) -> (Run, Seen) {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let second = if other {
+            server_config(
+                &fixture,
+                "server_localhost_ed25519",
+                ClientAuth::Required,
+                &[b"http/1.1"],
+            )
+        } else {
+            good_server(&fixture)
+        };
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", read)]),
+            ),
+            Script::Tls(
+                second,
+                Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let mut hidden = files.hidden.clone();
+        hidden.extend([host, OTHER_INSTANCE.to_owned()]);
+        let run = remote(&arguments, &hidden);
+        let mut seen = server.seen_each();
+        (run, seen.remove(1))
+    }
+
+    // Mutants: the review not shown, or not first; the answer printed in
+    // another form, `result` other than `applied`, `--json` ignored; an
+    // approve's `result` member printed.
+    #[test]
+    fn each_decision_prints_its_review_then_its_answer() {
+        for (command, flags) in DECISIONS {
+            let (answer, stdout, json) = match command {
+                "approve" => (
+                    r#"{"result":"applied","operation_id":"op_instance_1","object":{"n":[1]}}"#,
+                    "operation_id: \"op_instance_1\"\nobject: {\"n\":[1]}\nresult: applied\n",
+                    r#"{"operation_id":"op_instance_1","object":{"n":[1]},"result":"applied"}"#,
+                ),
+                "cancel" => (
+                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#,
+                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n",
+                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#,
+                ),
+                _ => (
+                    r#"{"id":"op_instance_1","outcome":"rejected"}"#,
+                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n",
+                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#,
+                ),
+            };
+            let read = operation();
+            let good = |more: &[&str]| run(command, more, &read, response("200 OK", answer), false);
+            let (printed, seen) = good(flags);
+            let expected = Run {
+                code: 0,
+                stdout: stdout.to_owned(),
+                stderr: review(),
+            };
+            assert_eq!(printed, expected, "{command}");
+            assert_eq!(seen.requests.len(), 2, "{command}");
+            let mut more = flags.to_vec();
+            more.push("--json");
+            let (printed, _) = good(&more);
+            let expected = Run {
+                stdout: format!("{json}\n"),
+                ..expected
+            };
+            assert_eq!(printed, expected, "{command}");
+        }
+    }
+
+    // Mutants: a refusal after the write printed without its hint; an
+    // unknown outcome without the read that reconciles it, or as exit 6;
+    // a review mismatch sent, or not exit 1; another certificate on the
+    // second connection written to, or not exit 6.
+    #[test]
+    fn each_failure_of_a_decision_has_its_exit_and_lines() {
+        let approve = DECISIONS[0].1;
+        let (run_1, seen) = run(
+            "approve",
+            approve,
+            &operation(),
+            response("409 Conflict", r#"{"error":"not_approvable"}"#),
+            false,
+        );
+        assert_eq!(run_1.code, 1, "{run_1:?}");
+        assert_eq!(seen.requests.len(), 2);
+        assert!(
+            run_1.stderr.ends_with(
+                "skyoauth-operator: remote operations approve: refused by the server: \
+                 not_approvable\nif an earlier approve of this operation may have committed, \
+                 read the operation's outcome (remote operations get)\n"
+            ),
+            "{run_1:?}"
+        );
+
+        let (run_5, seen) = run(
+            "cancel",
+            DECISIONS[1].1,
+            &operation(),
+            response("500 Internal Server Error", r#"{"error":"server_error"}"#),
+            false,
+        );
+        assert_eq!(run_5.code, 5, "{run_5:?}");
+        assert_eq!(seen.requests.len(), 2);
+        assert!(run_5.stdout.is_empty());
+        assert!(run_5.stderr.starts_with(&review()), "{run_5:?}");
+        assert!(
+            run_5.stderr.ends_with(
+                "\nReconcile first: read the operation with remote operations get (the same --operation and --tenant) before running this command again: an \
+                 outcome of cancelled means the cancel committed; pending means it did not: \
+                 pending and unexpired, it may be run again; an expired operation still reads \
+                 pending: approve is refused, cancel and reject may still succeed.\n"
+            ),
+            "{run_5:?}"
+        );
+
+        let (run_stale, seen) = run(
+            "approve",
+            approve,
+            &operation(),
+            response("409 Conflict", r#"{"error":"stale_revision"}"#),
+            false,
+        );
+        assert_eq!(run_stale.code, 1, "{run_stale:?}");
+        assert_eq!(seen.requests.len(), 2);
+        assert_eq!(
+            run_stale.stderr,
+            format!(
+                "{}skyoauth-operator: remote operations approve: refused by the server: \
+                 stale_revision\nif an earlier attempt of this write may have committed, read \
+                 the object and compare its revision and values before writing again\n",
+                review()
+            ),
+            "{run_stale:?}"
+        );
+
+        // The flag is not the digest read: the decision is not sent.
+        let mut other = approve.to_vec();
+        other[3] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let (run_mismatch, seen) = run(
+            "approve",
+            &other,
+            &operation(),
+            response("200 OK", "{}"),
+            false,
+        );
+        assert_eq!(
+            run_mismatch,
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "{}skyoauth-operator: remote operations approve: the decision was not sent: \
+                     the operation's digest is not --request-digest\n",
+                    review()
+                ),
+            }
+        );
+        assert!(!seen.handshake);
+
+        let (run_6, seen) = run(
+            "reject",
+            DECISIONS[2].1,
+            &operation(),
+            response("200 OK", "{}"),
+            true,
+        );
+        assert_eq!(run_6.code, 6, "{run_6:?}");
+        assert!(seen.handshake && seen.request.is_empty());
+        assert!(run_6.stderr.ends_with(UNCHANGED_NEXT), "{run_6:?}");
+    }
+
+    // Mutants: a decision that committed but whose output cannot be
+    // written (standard output a pipe whose reading end is closed) not
+    // exit 3, or without the line that says it committed and what to read.
+    #[test]
+    fn a_decision_whose_output_fails_is_exit_3() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(
+            "cancel",
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            DECISIONS[1].1,
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        assert_eq!(seen[1].requests.len(), 2);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "{}skyoauth-operator: the output cannot be written ({})\nthe decision committed, \
+                 but its output cannot be written: read the operation's outcome with remote \
+                 operations get\n",
+                review(),
+                std::io::ErrorKind::BrokenPipe
+            )
+        );
+    }
+
+    // Mutants: the review's write or flush error ignored (the decision sent
+    // without its review shown, exit 0), or taken as exit 6 or 5; the
+    // review written through standard error's lock, which takes the
+    // `EBADF` of a read-only descriptor 2 for success.
+    #[test]
+    fn a_decision_whose_review_fails_is_exit_3_and_not_sent() {
+        for read_only in [false, true] {
+            for (command, flags) in DECISIONS {
+                review_fails(command, flags, read_only);
+            }
+        }
+    }
+
+    /// Runs `remote operations COMMAND` with standard output working and
+    /// standard error a pipe whose reading end is closed, or, when
+    /// `read_only`, a file opened only for reading: exit 3, nothing on
+    /// standard output, no second connection.
+    fn review_fails(command: &str, flags: &[&str], read_only: bool) {
+        let case = format!("{command} read-only {read_only}");
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
+        // An empty file beside the credential files, in their directory.
+        let stderr_path = files.ca.with_file_name("stderr");
+        let stderr = if read_only {
+            std::fs::write(&stderr_path, b"").unwrap();
+            std::process::Stdio::from(std::fs::File::open(&stderr_path).unwrap())
+        } else {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            std::process::Stdio::from(writer)
+        };
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        assert_eq!(output.status.code(), Some(3), "{case}");
+        assert!(output.stdout.is_empty(), "{case}");
+        assert!(!seen[1].handshake, "{case}");
+        assert!(seen[1].requests.is_empty(), "{case}");
+        if read_only {
+            assert!(std::fs::read(&stderr_path).unwrap().is_empty(), "{case}");
+        }
+    }
+}

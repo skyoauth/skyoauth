@@ -1,6 +1,7 @@
 //! The instance read (`skyoauth_operator::remote::read_instance_identity`)
 //! against in-process servers: `std` TCP listeners on 127.0.0.1, port 0,
-//! each serving one connection on a thread of its own, as a `rustls` TLS
+//! each serving one connection (or a few in turn: `decisions`) on a
+//! thread of its own, as a `rustls` TLS
 //! 1.3 server with the shared TLS fixture's certificates
 //! (`tests/conformance/fixtures/_tls/tls.test-key.json`) or as a plain
 //! socket that answers canned bytes. Both sides run at the fixture's clock
@@ -41,15 +42,15 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use rustls::{
-    AlertDescription, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    ServerConnection, SignatureScheme,
+    AlertDescription, DigitallySignedStruct, DistinguishedName, HandshakeKind, RootCertStore,
+    ServerConfig, ServerConnection, SignatureScheme,
     client::danger::HandshakeSignatureValid,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject as _},
@@ -299,6 +300,16 @@ pub(crate) fn good_server(fixture: &Value) -> Arc<ServerConfig> {
     )
 }
 
+/// [`good_server`]'s configuration, but offering two TLS 1.3 session
+/// tickets on each connection (stateful, the server's session cache):
+/// one configuration shared by two connections would resume the first's
+/// session on the second, were the client to offer it.
+pub(crate) fn ticket_server(fixture: &Value) -> Arc<ServerConfig> {
+    let mut config = (*good_server(fixture)).clone();
+    config.send_tls13_tickets = 2;
+    Arc::new(config)
+}
+
 /// What a TLS server does once it has read the request.
 pub(crate) enum Reply {
     /// Writes these bytes, then `close_notify`.
@@ -315,10 +326,15 @@ pub(crate) enum Reply {
     /// closes it.
     Pieces(Vec<Vec<u8>>),
     /// Writes the first reply, then for each further reply reads the next
-    /// request up to its empty line and writes it; then `close_notify`, and
+    /// request up to its empty line, and its body by its `Content-Length`,
+    /// and writes it; then `close_notify`, and
     /// reads the client's stream to its end ([`Seen::close_notify`]).
     /// Every request read is kept in [`Seen::requests`].
     Exchanges(Vec<Vec<u8>>),
+    /// As [`Reply::Exchanges`], then reads one more request whole (kept in
+    /// [`Seen::requests`]) and answers nothing: no byte, no
+    /// `close_notify`, until the client ends its stream.
+    Unanswered(Vec<Vec<u8>>),
 }
 
 /// What a server does with its one connection.
@@ -337,6 +353,8 @@ pub(crate) enum Script {
 pub(crate) struct Seen {
     /// Whether the TLS handshake completed.
     pub(crate) handshake: bool,
+    /// Whether the handshake resumed an earlier session.
+    pub(crate) resumed: bool,
     /// The client's certificates, as the TLS server received them.
     pub(crate) peer_certificates: Vec<Vec<u8>>,
     /// The request's bytes, as far as they came.
@@ -350,39 +368,44 @@ pub(crate) struct Seen {
     pub(crate) after: Vec<u8>,
 }
 
-/// A server of one connection, on 127.0.0.1.
+/// A server of one connection, or of a few in turn, on 127.0.0.1.
 pub(crate) struct Server {
     pub(crate) address: SocketAddr,
-    thread: thread::JoinHandle<Seen>,
+    thread: thread::JoinHandle<Vec<Seen>>,
+    /// Set once the client is done: a connection not yet accepted is no
+    /// longer waited for.
+    done: Arc<AtomicBool>,
 }
 
 impl Server {
     pub(crate) fn start(script: Script) -> Self {
+        Self::start_each(vec![script])
+    }
+
+    /// A server that serves `scripts` in turn, one connection each.
+    pub(crate) fn start_each(scripts: Vec<Script>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
         let thread = thread::spawn(move || {
-            let mut seen = Seen::default();
-            let Some(mut socket) = accept_within(&listener) else {
-                return seen;
-            };
-            match script {
-                Script::Tls(config, reply) => serve_tls(&mut socket, config, reply, &mut seen),
-                Script::Raw(answer) => {
-                    let mut header = [0_u8; 5];
-                    if socket.read_exact(&mut header).is_ok() {
-                        let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-                        let mut body = vec![0; length];
-                        if socket.read_exact(&mut body).is_ok() {
-                            let _ = socket.write_all(&answer);
-                        }
-                    }
-                    seen.after = drain(&mut socket);
-                }
-                Script::Silent => seen.after = drain(&mut socket),
+            let mut seen_each = Vec::new();
+            for script in scripts {
+                let mut seen = Seen::default();
+                let Some(mut socket) = accept_within(&listener, &stop) else {
+                    seen_each.push(seen);
+                    break;
+                };
+                serve(&mut socket, script, &mut seen);
+                seen_each.push(seen);
             }
-            seen
+            seen_each
         });
-        Self { address, thread }
+        Self {
+            address,
+            thread,
+            done,
+        }
     }
 
     /// The endpoint's text.
@@ -392,13 +415,39 @@ impl Server {
 
     /// What the server saw, once its connection ended.
     pub(crate) fn seen(self) -> Seen {
+        self.seen_each().remove(0)
+    }
+
+    /// What the server saw on each connection, once they ended; a
+    /// connection never made is seen as nothing.
+    pub(crate) fn seen_each(self) -> Vec<Seen> {
+        self.done.store(true, Ordering::Relaxed);
         self.thread.join().unwrap()
     }
 }
 
-/// The listener's first connection, within [`TEST_WAIT`], blocking with
-/// [`TEST_WAIT`] as its read and write timeouts.
-fn accept_within(listener: &TcpListener) -> Option<TcpStream> {
+/// Serves one connection of `script`.
+fn serve(socket: &mut TcpStream, script: Script, seen: &mut Seen) {
+    match script {
+        Script::Tls(config, reply) => serve_tls(socket, config, reply, seen),
+        Script::Raw(answer) => {
+            let mut header = [0_u8; 5];
+            if socket.read_exact(&mut header).is_ok() {
+                let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                let mut body = vec![0; length];
+                if socket.read_exact(&mut body).is_ok() {
+                    let _ = socket.write_all(&answer);
+                }
+            }
+            seen.after = drain(socket);
+        }
+        Script::Silent => seen.after = drain(socket),
+    }
+}
+
+/// The listener's next connection, within [`TEST_WAIT`] and until `stop`,
+/// blocking with [`TEST_WAIT`] as its read and write timeouts.
+fn accept_within(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
     listener.set_nonblocking(true).unwrap();
     let start = Instant::now();
     loop {
@@ -409,7 +458,11 @@ fn accept_within(listener: &TcpListener) -> Option<TcpStream> {
                 socket.set_write_timeout(Some(TEST_WAIT)).unwrap();
                 return Some(socket);
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock && start.elapsed() < TEST_WAIT => {
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    && start.elapsed() < TEST_WAIT
+                    && !stop.load(Ordering::Relaxed) =>
+            {
                 thread::sleep(Duration::from_millis(5));
             }
             Err(_) => return None,
@@ -450,6 +503,7 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
         }
     }
     seen.handshake = true;
+    seen.resumed = connection.handshake_kind() == Some(HandshakeKind::Resumed);
     seen.peer_certificates = connection
         .peer_certificates()
         .unwrap_or_default()
@@ -493,30 +547,53 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
             }
         }
         Reply::Exchanges(replies) => {
-            seen.requests.push(seen.request.clone());
-            for (at, bytes) in replies.iter().enumerate() {
-                if at > 0 {
-                    let mut request = Vec::new();
-                    let complete = read_head(&mut connection, socket, &mut request);
-                    if !request.is_empty() {
-                        seen.requests.push(request);
-                    }
-                    if !complete {
-                        drain(socket);
-                        return;
-                    }
-                }
-                if send(&mut connection, socket, bytes).is_err() {
-                    drain(socket);
-                    return;
+            if exchanges(&mut connection, socket, seen, &replies) {
+                connection.send_close_notify();
+                let _ = flush(&mut connection, socket);
+                seen.close_notify = closed_cleanly(&mut connection, socket);
+            }
+        }
+        Reply::Unanswered(replies) => {
+            if exchanges(&mut connection, socket, seen, &replies) {
+                let mut request = Vec::new();
+                read_head(&mut connection, socket, &mut request);
+                read_content(&mut connection, socket, &mut request);
+                if !request.is_empty() {
+                    seen.requests.push(request);
                 }
             }
-            connection.send_close_notify();
-            let _ = flush(&mut connection, socket);
-            seen.close_notify = closed_cleanly(&mut connection, socket);
         }
     }
     drain(socket);
+}
+
+/// Writes the first of `replies`, then for each further one reads the next
+/// request whole and writes it, each request kept in [`Seen::requests`]:
+/// whether every request came whole and every reply was written.
+fn exchanges(
+    connection: &mut ServerConnection,
+    socket: &mut TcpStream,
+    seen: &mut Seen,
+    replies: &[Vec<u8>],
+) -> bool {
+    seen.requests.push(seen.request.clone());
+    for (at, bytes) in replies.iter().enumerate() {
+        if at > 0 {
+            let mut request = Vec::new();
+            let complete = read_head(connection, socket, &mut request)
+                && read_content(connection, socket, &mut request);
+            if !request.is_empty() {
+                seen.requests.push(request);
+            }
+            if !complete {
+                return false;
+            }
+        }
+        if send(connection, socket, bytes).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Reads the client's stream to its end: whether it ended with
@@ -560,6 +637,30 @@ fn read_head(
         }
     }
     true
+}
+
+/// Reads the body of the request whose head is `request`, as long as its
+/// `Content-Length` says (none without the field), onto `request`: whether
+/// it came whole.
+fn read_content(
+    connection: &mut ServerConnection,
+    socket: &mut TcpStream,
+    request: &mut Vec<u8>,
+) -> bool {
+    let head = String::from_utf8_lossy(request).to_ascii_lowercase();
+    let Some(length) = head
+        .split("\r\n")
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .and_then(|length| length.parse::<usize>().ok())
+    else {
+        return true;
+    };
+    let mut body = vec![0_u8; length];
+    let whole = rustls::Stream::new(connection, socket)
+        .read_exact(&mut body)
+        .is_ok();
+    request.extend_from_slice(&body);
+    whole
 }
 
 /// A response of `status` (its line's rest) with a JSON `body`.
