@@ -90,6 +90,12 @@
 //!   [`PolicyWrite`]), one connection as [`write_keyset`]'s, its body the
 //!   client's own. The answer is [`Written`]: the applied policy or the
 //!   pending operation of [`POLICY_UPDATE_KIND`].
+//! - S9b PR 4a, the egress allowlist reads: the instance's routes
+//!   ([`Request::egress_allowlist_list`], [`Request::egress_allowlist_entry`])
+//!   and their shapes ([`Object::egress_entry`], [`Page::egress_allowlist`]:
+//!   the entry's five members, a page's IDs increasing past `--after` and
+//!   its `next` its last element's ID), read by [`read_route`] as the
+//!   others.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.

@@ -74,6 +74,9 @@
 //! write, [`run_policy_write`] ([`write_policy`], its body the client's
 //! own), printed as a keyset version write's; its exit 5 names the policy
 //! read and the instance's open operations.
+//!
+//! The egress allowlist reads (S9b PR 4a: `remote egress-allowlist list`
+//! and `get`) are two more reads, printed the same way.
 
 use std::io::{self, Write as _};
 
@@ -153,6 +156,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             version,
         } => Request::keyset_version(tenant, keyset, version),
         Read::Policy => Request::instance_security_policy(),
+        Read::EgressEntries { after } => Request::egress_allowlist_list(after.as_ref()),
+        Read::EgressEntry { entry } => Request::egress_allowlist_entry(entry),
     };
     let shown = read_route(
         &tls,
@@ -198,6 +203,12 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
                 conn.json,
             ),
             Read::Policy => object(&Object::policy(body, &conn.instance_id)?, conn.json),
+            Read::EgressEntries { after } => page(
+                &Page::egress_allowlist(body, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::EgressEntry { entry } => object(&Object::egress_entry(body, entry)?, conn.json),
         })
     });
     match shown {

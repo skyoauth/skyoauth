@@ -649,18 +649,21 @@ mod tests {
     /// characters the writer escapes, a non-ASCII one and an integer past
     /// 2^53), each with the real digest of its envelope, a trust source,
     /// two keyset versions, the instance security policy and a pending
-    /// toggle of it (`operator/tests/remote/reads.rs` parses the same
-    /// text). Byte for byte, so a change of the member order fails here
-    /// before every client read of the object does.
+    /// toggle of it, an egress allowlist entry and a page of two
+    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// byte, so a change of the member order fails here before every client
+    /// read of the object does.
     #[test]
     fn the_shared_bodies_are_the_serializers_output() {
         use std::time::{Duration, UNIX_EPOCH};
 
-        use crate::admin_http::objects::{KeysetVersionObject, PolicyObject, SourceObject};
+        use crate::admin_http::objects::{
+            EgressEntryObject, KeysetVersionObject, PolicyObject, SourceObject,
+        };
         use crate::operation::OperationKind;
         use crate::persistence::registry::{
-            AssertionProfile, InstanceSecurityPolicy, ReplayMode, Status, TrustKeysetVersion,
-            TrustSource, TrustSourceKind,
+            AssertionProfile, EgressAllowlistEntry, EgressPurpose, InstanceSecurityPolicy,
+            ReplayMode, Status, TrustKeysetVersion, TrustSource, TrustSourceKind,
         };
         let instance = shared_operation(
             "op_instance_1",
@@ -762,6 +765,45 @@ mod tests {
                 "requester_credential_id": "crd_2",
             }),
         );
+        // An egress allowlist entry, as its read and the list answer it (its
+        // destination with characters the writer escapes and a non-ASCII
+        // one), and a page of two entries with `next` set, as the list
+        // writes a full page.
+        let egress = |id: &str, purpose, destination: &str, status, revision| {
+            EgressEntryObject::from(EgressAllowlistEntry {
+                id: id.into(),
+                purpose,
+                exact_destination: destination.into(),
+                status,
+                revision,
+            })
+        };
+        let egress_entry = egress(
+            "egr_1",
+            EgressPurpose::Jwks,
+            "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
+            Status::Enabled,
+            3,
+        );
+        let egress_page = crate::admin_http::egress::tests::page(
+            vec![
+                egress(
+                    "egr_1",
+                    EgressPurpose::OidcDiscovery,
+                    "https://issuer.example/.well-known/openid-configuration",
+                    Status::Disabled,
+                    1,
+                ),
+                egress(
+                    "egr_2",
+                    EgressPurpose::TokenReview,
+                    "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
+                    Status::Enabled,
+                    2,
+                ),
+            ],
+            Some("egr_2".into()),
+        );
         for (name, written) in [
             ("operation_instance", serde_json::to_string(&instance)),
             ("operation_tenant", serde_json::to_string(&tenant)),
@@ -770,6 +812,8 @@ mod tests {
             ("keyset_version_open", serde_json::to_string(&open)),
             ("policy", serde_json::to_string(&policy)),
             ("policy_open", serde_json::to_string(&policy_open)),
+            ("egress_entry", serde_json::to_string(&egress_entry)),
+            ("egress_page", serde_json::to_string(&egress_page)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }
