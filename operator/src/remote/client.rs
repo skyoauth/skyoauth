@@ -289,7 +289,9 @@ pub enum ReadFailure {
     /// A 2xx (success) status to a keyset version create whose body lacks
     /// a `status`, an `effective_at` or an `expires_at` in the form the
     /// service takes (`service/src/admin_http/keysets.rs`, `CreateBody`,
-    /// each required), whether or not the rest of the response came
+    /// each required), or holds a window the service refuses (its
+    /// `window`: a time outside its range, an `expires_at` not after
+    /// `effective_at`), whether or not the rest of the response came
     /// whole: the service refuses such a body (400), so the answer
     /// contradicts it and the outcome is unknown (S9b PR 2b).
     Unaccepted,
@@ -503,8 +505,8 @@ impl ReadFailure {
             ),
             Self::Unaccepted => f.write_str(
                 "it was answered with a 2xx (success) status although its body lacks a status, \
-                 effective_at or expires_at in the form the service takes, which the service \
-                 never accepts",
+                 effective_at or expires_at in the form the service takes, or a window it \
+                 refuses, which the service never accepts",
             ),
         }
     }

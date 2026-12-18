@@ -927,6 +927,65 @@ fn an_early_answer_during_the_send_is_read_first() {
     );
 }
 
+// Mutants: a send that failed after the server began a 2xx answer (a
+// partial 201 or 204) reported as no 2xx (a keyset write the service
+// refuses would then give the lost answer's text, nothing written,
+// instead of the contradiction's); a partial refusal reported as a 2xx.
+#[test]
+fn a_failed_send_reports_a_partial_2xx() {
+    let request = write_request(vec![b'x'; 100 * 1024]);
+    let created = http_response("201 Created", CANCELLED, true);
+    let empty = b"HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n";
+    let refused = http_response(
+        "422 Unprocessable Entity",
+        r#"{"error":"widening_not_acknowledged"}"#,
+        true,
+    );
+    for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::WouldBlock] {
+        let failure = if kind == io::ErrorKind::WouldBlock {
+            ReadFailure::IdleWait
+        } else {
+            ReadFailure::Io(kind)
+        };
+        for (answer, success) in [
+            (&created[..30], true),
+            (&created[..13], true),
+            (&empty[..], true),
+            (&empty[..20], true),
+            // Cut inside the status, once its `2` came: no other class.
+            (&created[..10], true),
+            (&created[..11], true),
+            (&refused[..30], false),
+            (&refused[..10], false),
+            // Cut before the status's first digit: any class.
+            (&created[..9], false),
+            (&b"HTTP/1.1 2x"[..], false),
+            (&b"HTTP/1.1 2011"[..], false),
+            (&b"HTTP/1.0 201 "[..], false),
+        ] {
+            let (connection, mut server) = pair();
+            let mut socket = Answering::new(20 * 1024, kind, Vec::new());
+            socket.answer = records(&mut server, answer);
+            let mut session = Session {
+                connection,
+                socket,
+                deadline: waits(),
+                host: "localhost:8443".to_owned(),
+            };
+            let shown = String::from_utf8_lossy(answer).into_owned();
+            let (error, seen) = session.write_seen(&request, &mut |_| {}).unwrap_err();
+            assert_eq!(seen, success, "{kind:?} {shown:?}");
+            assert_eq!(
+                error,
+                RemoteError::WriteFailed(failure),
+                "{kind:?} {shown:?}"
+            );
+            assert_eq!(session.socket.written.len(), 20 * 1024);
+        }
+    }
+}
+
 // Mutants: the write sent with less time left than the idle wait, or
 // after the server sent something since the last response.
 #[test]

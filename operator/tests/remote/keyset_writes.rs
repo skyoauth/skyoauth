@@ -611,17 +611,34 @@ fn a_failure_after_a_2xx_status_contradicts_a_refused_write() {
             );
         }
     }
-    // Cut off before any 2xx status: the failure itself.
-    for (write, _, _, _) in &cases {
-        let mut refused = response(
+    for (write, _, _, contradiction) in &cases {
+        // Cut off before the status's first digit, or inside a refusal's
+        // status: the failure itself.
+        let refused = response(
             "422 Unprocessable Entity",
             r#"{"error":"widening_not_acknowledged"}"#,
         );
-        refused.truncate(9);
-        assert_eq!(write_answered(write, refused).result.unwrap_err(), cut_off);
-        let mut partial = response("201 Created", "{}");
-        partial.truncate(10);
-        assert_eq!(write_answered(write, partial).result.unwrap_err(), cut_off);
+        for at in [9, 10, 13] {
+            assert_eq!(
+                write_answered(write, refused[..at].to_vec())
+                    .result
+                    .unwrap_err(),
+                cut_off,
+                "{at}"
+            );
+        }
+        // Cut off inside a status once its `2` came, which only a 2xx
+        // begins with: the contradiction.
+        let partial = response("201 Created", "{}");
+        for at in [10, 11, 12] {
+            assert_eq!(
+                write_answered(write, partial[..at].to_vec())
+                    .result
+                    .unwrap_err(),
+                *contradiction,
+                "{at}"
+            );
+        }
     }
 }
 
@@ -641,8 +658,9 @@ fn an_applied_version_is_the_one_the_write_names() {
     let enabled = shared_body("keyset_version");
     assert!(open.contains(r#""effective_at":-5,"expires_at":null"#));
     assert!(enabled.contains(r#""effective_at":1767225600000000,"expires_at":1798761600123456"#));
-    // A body of a window the service refuses, copied as it is: the version
-    // read's shape, not the comparison, refuses the answer's window.
+    // A body of a window the service refuses (400, its `window`): a 201
+    // echoing that window, which the version read's shape refuses too, is
+    // the refused body's contradiction, never compared.
     let windowed = |file: &str| {
         KeysetWrite::create(value("ten_a"), value("tks_1"), file.as_bytes(), true).unwrap()
     };
@@ -651,21 +669,24 @@ fn an_applied_version_is_the_one_the_write_names() {
         response("201 Created", &applied(&open)),
     );
     assert!(matches!(wrote.result, Ok(Written::Applied(_))));
-    let new = version("tkv_9", "enabled", 1);
-    for (write, status, answer) in [
+    for (file, answer) in [
         (
-            windowed(&open_file().replace("-5", "-210866803200000001")),
-            "201 Created",
+            open_file().replace("-5", "-210866803200000001"),
             open.replace(
                 r#""effective_at":-5"#,
                 r#""effective_at":-210866803200000001"#,
             ),
         ),
         (
-            windowed(&open_file().replace(r#""expires_at":null"#, r#""expires_at":-5"#)),
-            "201 Created",
+            open_file().replace(r#""expires_at":null"#, r#""expires_at":-5"#),
             open.replace(r#""expires_at":null"#, r#""expires_at":-5"#),
         ),
+    ] {
+        let wrote = write_answered(&windowed(&file), response("201 Created", &applied(&answer)));
+        assert_eq!(wrote.result.unwrap_err(), UNACCEPTED, "{answer}");
+    }
+    let new = version("tkv_9", "enabled", 1);
+    for (write, status, answer) in [
         // Not [`FILE`]'s status or window.
         (create(true), "201 Created", version("tkv_9", "disabled", 1)),
         (

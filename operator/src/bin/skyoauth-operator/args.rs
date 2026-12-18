@@ -424,10 +424,12 @@ plan, must have the body's status, effective_at and expires_at, else
 exit 5. A 2xx (success) status, whole or failed after its status line,
 to a create or an enable sent without --acknowledge-widening, or to a
 create whose body lacks its status, effective_at or expires_at (or holds
-one in a form the service refuses; it is sent, and the service's 400 is
-exit 1), contradicts the service: exit 5, and the command is not run
-again before the keyset's versions and the tenant's open operations are
-read and what was written is confirmed outside it. The waits of create
+one in a form the service refuses, or a window it refuses: a time out of
+its range, an expires_at not after effective_at; it is sent, and the
+service's 400 is exit 1), contradicts the service: exit 5, and the
+command is not run again before the keyset's versions and the tenant's
+open operations are read and what was written is confirmed outside it.
+The waits of create
 are whole seconds from 91 (--idle-wait default 100), those of enable
 and disable those of cancel and reject. The exit codes are those of the
 trust source writes (stale_revision: read the version again; conflict:

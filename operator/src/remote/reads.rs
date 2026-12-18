@@ -404,12 +404,22 @@ fn text(value: &PathValue) -> Value {
 }
 
 /// Whether the keyset version of `members` (of [`KEYSET_VERSION`]'s shape)
-/// has a window the service takes (`window` and `time` in
-/// `service/src/admin_http/keysets.rs`): `effective_at` and `expires_at`,
-/// when set, each from [`EARLIEST_MICROSECONDS`] to
-/// [`LATEST_MICROSECONDS`], and `expires_at` after `effective_at`.
+/// has a window the service takes ([`is_window`]).
 fn in_window(members: &[(String, Value)]) -> bool {
     let member = |name: &str| json::member_in(members, name);
+    match (member("effective_at"), member("expires_at")) {
+        (Some(effective), Some(expires)) => is_window(effective, expires),
+        _ => false,
+    }
+}
+
+/// Whether `effective` and `expires` are a window the service takes
+/// (`window` and `time` in `service/src/admin_http/keysets.rs`): each an
+/// integer from [`EARLIEST_MICROSECONDS`] to [`LATEST_MICROSECONDS`],
+/// `expires` `null` (no expiry) or after `effective`. A version read's
+/// window, and a create's body's (`body::keyset_body`: the service refuses
+/// any other, 400).
+pub(super) fn is_window(effective: &Value, expires: &Value) -> bool {
     // A time of the range, as an integer.
     let time = |value: &Value| match value {
         Value::Number(text) => text
@@ -418,12 +428,9 @@ fn in_window(members: &[(String, Value)]) -> bool {
             .filter(|at| (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(at)),
         _ => None,
     };
-    match (member("effective_at"), member("expires_at")) {
-        (Some(effective), Some(Value::Null)) => time(effective).is_some(),
-        (Some(effective), Some(expires)) => {
-            matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start)
-        }
-        _ => false,
+    match expires {
+        Value::Null => time(effective).is_some(),
+        _ => matches!((time(effective), time(expires)), (Some(start), Some(end)) if end > start),
     }
 }
 

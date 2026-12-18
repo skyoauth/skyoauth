@@ -405,7 +405,9 @@ fn each_message_names_the_flag_and_the_kind() {
 // `null` taken for another member; a number the service does not take as
 // an `i64` (a fraction, an exponent, a leading zero or `-0`, out of range)
 // taken; a body without one of the three, or with one in another form,
-// giving members (a partial or empty set compared); the file the scan
+// giving members (a partial or empty set compared); a window the service
+// refuses (an `expires_at` not after `effective_at`, a time out of its
+// range, either bound off by one) giving members; the file the scan
 // refuses giving a body.
 #[test]
 fn the_members_the_service_copies_are_taken_as_it_takes_them() {
@@ -421,13 +423,22 @@ fn the_members_the_service_copies_are_taken_as_it_takes_them() {
             ("expires_at", Value::Null),
         ])
     );
+    // The window's bounds: the service's earliest and latest times.
     assert_eq!(
-        copied(br#"{"status":"dis\u0061bled","effective_at":0,"expires_at":9223372036854775807}"#),
+        copied(br#"{"status":"dis\u0061bled","effective_at":0,"expires_at":9223372036854775806}"#),
         Some([
             ("status", Value::String("disabled".to_owned())),
             ("effective_at", number("0")),
-            ("expires_at", number("9223372036854775807")),
+            ("expires_at", number("9223372036854775806")),
         ])
+    );
+    assert!(
+        copied(br#"{"status":"enabled","effective_at":-210866803200000000,"expires_at":null}"#)
+            .is_some()
+    );
+    assert!(
+        copied(br#"{"status":"enabled","effective_at":-210866803200000000,"expires_at":-210866803199999999}"#)
+            .is_some()
     );
     let whole = r#""status":"enabled","effective_at":1,"expires_at":null"#;
     for members in [
@@ -452,12 +463,20 @@ fn the_members_the_service_copies_are_taken_as_it_takes_them() {
         r#""status":"enabled","effective_at":1,"expires_at":true"#,
         r#""status":"enabled","effective_at":1,"expires_at":{}"#,
         r#""p":{"status":"enabled","effective_at":1,"expires_at":null}"#,
+        // A window the service refuses (`window`): an `expires_at` not
+        // after `effective_at`, a time out of its range.
+        r#""status":"enabled","effective_at":1,"expires_at":1"#,
+        r#""status":"enabled","effective_at":2,"expires_at":1"#,
+        r#""status":"enabled","effective_at":-210866803200000001,"expires_at":null"#,
+        r#""status":"enabled","effective_at":-9223372036854775808,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1,"expires_at":9223372036854775807"#,
+        r#""status":"enabled","effective_at":9223372036854775807,"expires_at":null"#,
         "",
     ] {
         assert_ne!(members, whole);
         let file = format!("{{{members}}}");
         let scanned = keyset_body(file.as_bytes(), false);
-        if members.contains("01") {
+        if members.contains(":01,") {
             // A leading zero is no JSON number: the scan refuses it.
             assert!(scanned.is_err(), "{file}");
             continue;

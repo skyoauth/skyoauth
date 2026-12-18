@@ -23,9 +23,12 @@
 //! An applied `object` must be of the trust source read's exact shape, its
 //! `tenant_id` the `--tenant`, its `id` the `--source` (an update, a
 //! disable), its `status` `disabled` (a disable), its `proof_bounds` an
-//! object (a create: the service answers the bounds it stored; an update's
-//! may be `null`, as a short disable's answer can be, for stored bounds it
-//! cannot render), its `revision` the one the service writes: 1 for a
+//! object (a create and an update's full replacement: the service answers
+//! the bounds it stored), or `null` only in the answer of the short
+//! disable (`disable`, or an update whose body file is exactly
+//! `{"status":"disabled"}`, without `--acknowledge-widening`), a disabled
+//! source whose stored bounds the service cannot render, its `revision`
+//! the one the service writes: 1 for a
 //! create, `--expected-revision` plus one for an update and a disable
 //! (from 1: [`ExpectedRevision::is_stored`]). A pending `operation` must be
 //! of the operation read's exact shape, its `tenant_id` the `--tenant`, of
@@ -43,7 +46,7 @@
 use std::fmt;
 
 use super::{
-    body::{BodyError, source_body},
+    body::{BodyError, source_body, update_body},
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::{Remote, has_bounds},
@@ -86,11 +89,14 @@ impl fmt::Debug for SourceWrite {
 enum Target {
     /// A create, its body.
     Create { body: Vec<u8> },
-    /// An update of `source`, its body (the revision appended to it).
+    /// An update of `source`, its body (the revision appended to it), and
+    /// whether that body is the service's short disable
+    /// ([`update_body`]).
     Update {
         source: PathValue,
         expected_revision: ExpectedRevision,
         body: Vec<u8>,
+        short_disable: bool,
     },
     /// The short disable of `source`.
     Disable {
@@ -150,13 +156,14 @@ impl SourceWrite {
         expected_revision: ExpectedRevision,
         acknowledge_widening: bool,
     ) -> Result<Self, BodyError> {
-        let body = source_body(file, Some(expected_revision), acknowledge_widening)?;
+        let (body, short_disable) = update_body(file, expected_revision, acknowledge_widening)?;
         Ok(Self {
             tenant,
             target: Target::Update {
                 source,
                 expected_revision,
                 body,
+                short_disable,
             },
         })
     }
@@ -229,36 +236,39 @@ impl SourceWrite {
     /// than `--expected-revision` for an update and a disable (each writes
     /// the row at that revision and advances it by one). An expected
     /// revision with no successor, or below a stored source's 1
-    /// ([`ExpectedRevision::is_stored`]), cannot have been applied. A
-    /// created source's `proof_bounds` is an object ([`has_bounds`]: the
-    /// service answers the bounds it stored); an update's is not checked,
-    /// as a `{"status":"disabled"}` body is the short disable, whose answer
-    /// holds `null` for stored bounds it cannot render.
+    /// ([`ExpectedRevision::is_stored`]), cannot have been applied. The
+    /// source's `proof_bounds` is an object ([`has_bounds`]: a create and
+    /// an update's full replacement answer the bounds they stored), except
+    /// for the short disable (`disable`, or an update whose body is exactly
+    /// that form, [`update_body`]): its answer, a disabled source, holds
+    /// `null` for stored bounds the service cannot render.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_trust_source(value, Some(&self.tenant)) {
             return false;
         }
-        let (source, revision) = match &self.target {
-            Target::Create { .. } => (None, has_bounds(value).then_some(1)),
+        let (source, revision, short_disable) = match &self.target {
+            Target::Create { .. } => (None, Some(1), false),
             Target::Update {
                 source,
                 expected_revision,
+                short_disable,
                 ..
-            }
-            | Target::Disable {
-                source,
-                expected_revision,
             } => (
                 Some(source),
-                expected_revision
-                    .successor()
-                    .filter(|_| expected_revision.is_stored()),
+                stored_successor(*expected_revision),
+                *short_disable,
             ),
+            Target::Disable {
+                source,
+                expected_revision,
+            } => (Some(source), stored_successor(*expected_revision), true),
         };
-        let disabled = !matches!(self.target, Target::Disable { .. })
-            || text(value, "status") == Some("disabled");
+        let is_disabled = text(value, "status") == Some("disabled");
+        let disabled = !matches!(self.target, Target::Disable { .. }) || is_disabled;
+        let bounds = has_bounds(value) || short_disable && is_disabled;
         source.is_none_or(|source| text(value, "id") == Some(source.as_str()))
             && disabled
+            && bounds
             && revision.is_some_and(|revision| is_integer(value, "revision", revision))
     }
 
@@ -295,6 +305,15 @@ impl SourceWrite {
                     .is_some_and(|plan| text(&plan, "source_id") == Some(source.as_str()))
             })
     }
+}
+
+/// The revision an update or a disable at `expected_revision` writes: its
+/// successor, for a stored source's revision only
+/// ([`ExpectedRevision::is_stored`]).
+fn stored_successor(expected_revision: ExpectedRevision) -> Option<i64> {
+    expected_revision
+        .successor()
+        .filter(|_| expected_revision.is_stored())
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then

@@ -349,6 +349,12 @@ fn a_created_version_has_the_bodys_status_and_window() {
         br#"{"status":1,"effective_at":1,"expires_at":null}"#,
         br#"{"status":"enabled","effective_at":"1","expires_at":null}"#,
         br#"{"status":"enabled","effective_at":1,"expires_at":"null"}"#,
+        // A window the service refuses (`window`, 400): an `expires_at`
+        // not after `effective_at`, a time out of its range.
+        br#"{"status":"enabled","effective_at":1,"expires_at":1}"#,
+        br#"{"status":"enabled","effective_at":2,"expires_at":1}"#,
+        br#"{"status":"enabled","effective_at":-9223372036854775808,"expires_at":null}"#,
+        br#"{"status":"enabled","effective_at":1,"expires_at":9223372036854775807}"#,
     ] {
         for (status, body) in [
             (201, applied(&new)),
@@ -369,12 +375,42 @@ fn a_created_version_has_the_bodys_status_and_window() {
                 .ends_with(br#""acknowledge_widening":true}"#)
         );
         refused(&create(file), 400, br#"{"error":"invalid_request"}"#);
-        // Without the flag the acknowledgement's refusal comes first.
+        // Without the flag, the client names the missing acknowledgement:
+        // its diagnostic choice, as either contradicts the service (which
+        // decodes the body first, 400, then checks the window, 400, and
+        // only then the gate, 422).
         let unacknowledged =
             KeysetWrite::create(value("ten_a"), value("ks_1"), file, false).unwrap();
         assert_eq!(
             unacknowledged.answer(201, &applied(&new)).unwrap_err(),
             UNACKNOWLEDGED
+        );
+    }
+    // A 202 whose plan echoes the refused window is no more pending.
+    let empty = br#"{"status":"enabled","effective_at":1,"expires_at":1}"#;
+    let echoed = pending(
+        &operation("ten_a", KEYSET_CREATE_KIND, "0")
+            .replace(r#"\"expires_at_us\":null"#, r#"\"expires_at_us\":1"#),
+    );
+    assert_ne!(echoed, queued);
+    assert_eq!(create(empty).answer(202, &echoed).unwrap_err(), UNACCEPTED);
+    // A window the service takes: before the epoch, at the range's ends,
+    // with or without an expiry.
+    for (effective, expires) in [
+        ("-5", "null"),
+        ("-5", "1"),
+        ("-210866803200000000", "null"),
+        ("1", "9223372036854775806"),
+    ] {
+        let file =
+            format!(r#"{{"status":"enabled","effective_at":{effective},"expires_at":{expires}}}"#);
+        let answer = new.replace(
+            r#""effective_at":1,"expires_at":null"#,
+            &format!(r#""effective_at":{effective},"expires_at":{expires}"#),
+        );
+        assert!(
+            is_applied(create(file.as_bytes()).answer(201, &applied(&answer))),
+            "{file}"
         );
     }
 }

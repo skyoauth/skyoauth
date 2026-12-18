@@ -281,10 +281,11 @@ fn the_help_shows_the_keyset_version_writes() {
          effective_at and expires_at, else\nexit 5.",
         "A 2xx (success) status, whole or failed after its status line,\nto a create or an \
          enable sent without --acknowledge-widening, or to a\ncreate whose body lacks its \
-         status, effective_at or expires_at (or holds\none in a form the service refuses; it \
-         is sent, and the service's 400 is\nexit 1), contradicts the service: exit 5, and the \
-         command is not run\nagain before the keyset's versions and the tenant's open \
-         operations are\nread and what was written is confirmed outside it.",
+         status, effective_at or expires_at (or holds\none in a form the service refuses, or \
+         a window it refuses: a time out of\nits range, an expires_at not after effective_at; \
+         it is sent, and the\nservice's 400 is exit 1), contradicts the service: exit 5, and \
+         the\ncommand is not run again before the keyset's versions and the tenant's\nopen \
+         operations are read and what was written is confirmed outside it.",
         "A create or an enable without\n--acknowledge-widening whose answer was lost before \
          any 2xx status did\nnothing (the service refuses it before writing).",
         "the tenant's open operations with --json",
@@ -721,15 +722,15 @@ mod unix {
 
     /// The message and hint of a 2xx (success) status to a create whose
     /// body lacks a member the service requires, or holds one in a form
-    /// it refuses.
+    /// it refuses, or a window it refuses.
     const UNACCEPTED: &str = "skyoauth-operator: remote keyset-versions create: the write was \
                               sent, but it was answered with a 2xx (success) status although \
                               its body lacks a status, effective_at or expires_at in the form \
-                              the service takes, which the service never accepts\nReconcile \
-                              first: the service answered this create with a 2xx (success) \
-                              status, but its body lacks a status, effective_at or expires_at \
-                              in the form the service takes, which it refuses (400 \
-                              invalid_request)";
+                              the service takes, or a window it refuses, which the service \
+                              never accepts\nReconcile first: the service answered this create \
+                              with a 2xx (success) status, but its body lacks a status, \
+                              effective_at or expires_at in the form the service takes, or a \
+                              window it refuses (it answers such a body 400 invalid_request)";
 
     /// Responses of `status` (a 2xx) that fail after their status line: a
     /// cut-off of `object`'s applied answer, one whose body is over the
@@ -927,19 +928,33 @@ mod unix {
     }
 
     // Mutants: a create whose body lacks its status, `effective_at` or
-    // `expires_at`, or holds one in a form the service refuses, taken as
-    // applied or pending when answered 201 or 202 (an empty or partial
-    // comparison passing), or given another reconcile; such a body not
-    // sent (the service's 400 is the caller's: exit 1).
+    // `expires_at`, or holds one in a form the service refuses, or a
+    // window it refuses (an `expires_at` not after `effective_at`, a time
+    // out of its range), taken as applied or pending when answered 201 or
+    // 202 (an empty or partial comparison passing), or given another
+    // reconcile; such a body not sent (the service's 400 is the caller's:
+    // exit 1).
     #[test]
     fn a_2xx_to_a_create_of_an_incomplete_body_is_exit_5() {
         let new = version("tkv_9", "enabled", 1);
+        let window = r#""effective_at":1767225600000000,"expires_at":null"#;
+        let windowed = |effective: &str, expires: &str| {
+            assert!(FILE.contains(window));
+            FILE.replace(
+                window,
+                &format!(r#""effective_at":{effective},"expires_at":{expires}"#),
+            )
+        };
         let bodies = [
             FILE.replace(r#""status":"enabled","#, ""),
             FILE.replace(r#""effective_at":1767225600000000,"#, ""),
             FILE.replace(r#""expires_at":null,"#, ""),
             FILE.replace(r#""status":"enabled""#, r#""status":1"#),
             FILE.replace("1767225600000000", r#""1767225600000000""#),
+            windowed("1", "1"),
+            windowed("2", "1"),
+            windowed(&i64::MIN.to_string(), "null"),
+            windowed("1", &i64::MAX.to_string()),
         ];
         for file in &bodies {
             assert_ne!(file, FILE);

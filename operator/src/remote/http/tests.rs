@@ -578,3 +578,36 @@ fn no_malformed_response_shows_a_byte() {
         assert!(!malformed.to_string().is_empty());
     }
 }
+
+// Mutants: a 2xx status not seen once its `2` came (whole, or cut inside
+// it); another class, a cut before the status's first digit, another
+// version or a status not of three digits and a space seen as one.
+#[test]
+fn a_2xx_status_is_seen_from_its_first_digit() {
+    for received in [
+        "HTTP/1.1 2",
+        "HTTP/1.1 20",
+        "HTTP/1.1 201",
+        "HTTP/1.1 201 ",
+        "HTTP/1.1 204 No Content\r\n",
+        "HTTP/1.1 299 X\r\nContent-Length: 9",
+    ] {
+        assert!(success_status(received.as_bytes()), "{received:?}");
+    }
+    for received in [
+        "",
+        "HTTP/1.1",
+        "HTTP/1.1 ",
+        "HTTP/1.1 1",
+        "HTTP/1.1 3",
+        "HTTP/1.1 422 ",
+        "HTTP/1.1 2x",
+        "HTTP/1.1 20x",
+        "HTTP/1.1 2011",
+        "HTTP/1.1  201 ",
+        "HTTP/1.0 201 ",
+        "http/1.1 201 ",
+    ] {
+        assert!(!success_status(received.as_bytes()), "{received:?}");
+    }
+}

@@ -233,8 +233,10 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
     assert!(is_applied(
         create(true).answer(201, &applied(&created_source("ten_a", "tsrc_9")))
     ));
-    assert!(is_applied(update(false).answer(200, &applied(&enabled))));
-    assert!(is_applied(update(false).answer(200, &applied(&disabled))));
+    // A full replacement's answer holds the bounds it stored.
+    let bounded = |object: &str| applied(&object.replace(NO_BOUNDS, BOUNDS));
+    assert!(is_applied(update(false).answer(200, &bounded(&enabled))));
+    assert!(is_applied(update(false).answer(200, &bounded(&disabled))));
     assert!(is_applied(disable().answer(200, &applied(&disabled))));
     let Ok(Written::Applied(object)) = create(false).answer(201, &applied(&new)) else {
         panic!("applied");
@@ -252,7 +254,7 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
         (
             update(false),
             200,
-            applied(&source("ten_a", "tsrc_2", "enabled")),
+            bounded(&source("ten_a", "tsrc_2", "enabled")),
         ),
         (
             disable(),
@@ -301,11 +303,15 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
     }
 }
 
-// Mutants: a created source's `proof_bounds` `null` taken (the service
-// answers the object a create stored); the bounds required of an update
-// or a disable, whose short disable answers `null`.
+// Mutants: a source's `proof_bounds` `null` taken from a create or from an
+// update's full replacement (the service answers the object either
+// stored), or from a short disable's answer that is not disabled; the
+// short disable's `null` refused (`disable`, or an update whose body is
+// exactly `{"status":"disabled"}` and its revision); a body of another
+// member, of another status, or with the acknowledgement, taken for the
+// short disable.
 #[test]
-fn a_created_source_has_its_bounds() {
+fn a_source_has_its_bounds_but_from_the_short_disable() {
     let new = created_source("ten_a", "tsrc_1");
     assert!(new.contains(BOUNDS));
     assert!(is_applied(create(true).answer(201, &applied(&new))));
@@ -318,13 +324,46 @@ fn a_created_source_has_its_bounds() {
     let enabled = source("ten_a", "tsrc_1", "enabled");
     let disabled = source("ten_a", "tsrc_1", "disabled");
     assert!(enabled.contains(NO_BOUNDS));
-    assert!(is_applied(update(false).answer(200, &applied(&disabled))));
-    assert!(is_applied(disable().answer(200, &applied(&disabled))));
-    for write in [update(true), update(false)] {
-        assert!(is_applied(write.answer(200, &applied(&enabled))));
+    let with = |file: &[u8], flag| {
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), file, revision("7"), flag).unwrap()
+    };
+    // The short disable: `disable`, or an update of exactly its form (the
+    // status's escape decoded, whitespace around it).
+    let short = [
+        disable(),
+        with(br#"{"status":"disabled"}"#, false),
+        with(b" { \"status\" : \"dis\\u0061bled\" }\n", false),
+    ];
+    for write in &short {
+        assert!(is_applied(write.answer(200, &applied(&disabled))));
         assert!(is_applied(
-            write.answer(200, &applied(&enabled.replace(NO_BOUNDS, BOUNDS)))
+            write.answer(200, &applied(&disabled.replace(NO_BOUNDS, BOUNDS)))
         ));
+    }
+    for write in &short[1..] {
+        assert_eq!(write.answer(200, &applied(&enabled)).unwrap_err(), SHAPE);
+    }
+    // A full replacement, whatever status it writes: the bounds stored.
+    for write in [
+        update(true),
+        update(false),
+        with(br#"{"status":"disabled"}"#, true),
+        with(br#"{"status":"disabled","name":"x"}"#, false),
+        with(br#"{"status":"enabled"}"#, false),
+        with(br#"{"status":["disabled"]}"#, false),
+        with(br#"{"p":{"status":"disabled"}}"#, false),
+        with(b"{}", false),
+    ] {
+        for object in [&enabled, &disabled] {
+            assert_eq!(
+                write.answer(200, &applied(object)).unwrap_err(),
+                SHAPE,
+                "{object}"
+            );
+            assert!(is_applied(
+                write.answer(200, &applied(&object.replace(NO_BOUNDS, BOUNDS)))
+            ));
+        }
     }
 }
 
@@ -340,7 +379,7 @@ fn an_applied_source_is_at_the_revision_the_service_writes() {
         applied(&at_revision("ten_a", "tsrc_1", "enabled", revision).replace(NO_BOUNDS, BOUNDS))
     };
     assert!(is_applied(create(false).answer(201, &new(1))));
-    assert!(is_applied(update(false).answer(200, &at("enabled", 8))));
+    assert!(is_applied(update(false).answer(200, &new(8))));
     assert!(is_applied(disable().answer(200, &at("disabled", 8))));
     for revision in [0, 2, 7, 8] {
         assert_eq!(
@@ -351,9 +390,7 @@ fn an_applied_source_is_at_the_revision_the_service_writes() {
     }
     for revision in [1, 4, 6, 7, 9] {
         assert_eq!(
-            update(false)
-                .answer(200, &at("enabled", revision))
-                .unwrap_err(),
+            update(false).answer(200, &new(revision)).unwrap_err(),
             SHAPE,
             "update {revision}"
         );
@@ -379,9 +416,7 @@ fn an_applied_source_is_at_the_revision_the_service_writes() {
             "disable {revision}"
         );
         assert_eq!(
-            update_last
-                .answer(200, &at("enabled", revision))
-                .unwrap_err(),
+            update_last.answer(200, &new(revision)).unwrap_err(),
             SHAPE,
             "update {revision}"
         );
@@ -407,9 +442,7 @@ fn an_applied_source_is_at_the_revision_the_service_writes() {
             "disable {revision}"
         );
         assert_eq!(
-            update_zero
-                .answer(200, &at("enabled", revision))
-                .unwrap_err(),
+            update_zero.answer(200, &new(revision)).unwrap_err(),
             SHAPE,
             "update {revision}"
         );

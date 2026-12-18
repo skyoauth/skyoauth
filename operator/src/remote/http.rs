@@ -452,13 +452,27 @@ pub(crate) fn parse_response(
 /// Whether `received`, a response read in part or whole, begins with a 2xx
 /// (success) status: `HTTP/1.1 SP 2DD SP`, its status line complete or
 /// not, whatever follows it (a 204, which [`parse_response`] refuses,
-/// included). A write's response that fails after it was a success to the
-/// server ([`super::client::Session::write_seen`]).
+/// included), or cut off inside that status once its `2` was received
+/// (`HTTP/1.1 2`, `HTTP/1.1 20`, `HTTP/1.1 201`: no other class begins
+/// so). A cut-off before the status's first digit is not one. A write's
+/// response that fails after it was a success to the server
+/// ([`super::client::Session::write_seen`]).
 pub(crate) fn success_status(received: &[u8]) -> bool {
-    matches!(
-        received.strip_prefix(b"HTTP/1.1 "),
-        Some([b'2', b'0'..=b'9', b'0'..=b'9', b' ', ..])
-    )
+    let Some(status) = received.strip_prefix(b"HTTP/1.1 ") else {
+        return false;
+    };
+    // `2`, two digits and a space, as far as they were received.
+    let expected = |at: usize, byte: &u8| match at {
+        0 => *byte == b'2',
+        1 | 2 => byte.is_ascii_digit(),
+        _ => *byte == b' ',
+    };
+    !status.is_empty()
+        && status
+            .iter()
+            .take(4)
+            .enumerate()
+            .all(|(at, byte)| expected(at, byte))
 }
 
 /// The status of a status line, without its CRLF.

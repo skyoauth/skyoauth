@@ -1619,7 +1619,12 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the `--source`. Each revision is compared as the exact integer, so a
   negative one never fits. A disable is never gated, so a 202 to it is
   not pending. Anything else, a 200 to a create or a 201 to an update
-  included, is exit 5: the write may have been applied. Open (the review
+  included, is exit 5: the write may have been applied. Since S9b PR 2b
+  (the review of #425), the applied source's `proof_bounds` is an object
+  (the bounds stored) for a create and an update's full replacement, and
+  may be `null` only in a disabled source answered to the short disable
+  (`disable`, or an update whose body file is exactly
+  `{"status":"disabled"}` without `--acknowledge-widening`). Open (the review
   of #425, a task row): `SourceWrite::create` keeps no acknowledge flag,
   so a 201 to an unacknowledged create, which the service refuses (a
   create always widens, `service/src/trust/source.rs`), still prints
@@ -1920,30 +1925,43 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   response then failed (a 204, which the client never takes; a 2xx cut
   off, or with a `Content-Length` over the write's 1 MiB cap):
   `Session::write_seen` returns, with any failure after the write was
-  sent, whether what was received began with `HTTP/1.1 2DD `
-  (`http::success_status`), and `KeysetWrite::failed` turns such a
-  failure of a refused write into the refusal's failure, so the lost
-  answer's text (nothing was written) is given only when no 2xx status
-  was seen (the review of #425, round 5). A disable is never gated: its
-  200 is checked as any.
+  sent, whether what was received began with `HTTP/1.1 2DD `, or was cut
+  inside that status once its `2` came (`HTTP/1.1 2`, `HTTP/1.1 20`: no
+  other class begins so; a cut before the first digit is not one; the
+  review of #425, round 6) (`http::success_status`), and
+  `KeysetWrite::failed` turns such a failure of a refused write into the
+  refusal's failure, so the lost answer's text (nothing was written) is
+  given only when no 2xx status was seen (the review of #425, round 5).
+  A disable is never gated: its 200 is checked as any.
 - **A body the service refuses**: a create's body must hold `status`
   (`"enabled"` or `"disabled"`), `effective_at` (an integer in the form
   the service takes as an `i64`) and `expires_at` (the same, or `null`);
   the service requires all three (`CreateBody`) and refuses a body that
-  lacks one or holds one in another form (400 `invalid_request`). The
-  client still sends such a body as it is (the service's 400 reaches the
-  caller: exit 1), but a 2xx to it, whole or failed after its status
-  line, contradicts the service: exit 5 (`ReadFailure::Unaccepted`, "it
-  was answered with a 2xx (success) status although its body lacks a
-  status, effective_at or expires_at in the form the service takes,
+  lacks one or holds one in another form (400 `invalid_request`), and a
+  window it refuses (400 `invalid_request`, its `window`, before the
+  gate: a time outside `EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS`, an
+  `expires_at` not after `effective_at`; the client checks it with the
+  keyset version read's own rule, `reads::is_window`). The client still
+  sends such a body as it is (the service's 400 reaches the caller:
+  exit 1), but a 2xx to it, whole or failed after its status line, a
+  202 whose plan echoes the window included, contradicts the service:
+  exit 5 (`ReadFailure::Unaccepted`, "it was answered with a 2xx
+  (success) status although its body lacks a status, effective_at or
+  expires_at in the form the service takes, or a window it refuses,
   which the service never accepts"), with a sibling of the text above
   from the same macro (`contradicted!`): "Reconcile first: the service
   answered this create with a 2xx (success) status, but its body lacks a
-  status, effective_at or expires_at in the form the service takes,
-  which it refuses (400 invalid_request), so its outcome is unknown." and
-  the same reads, confirmation and no retry. Without the flag the
-  unacknowledged text comes first (the gate is the service's first
-  refusal of the two).
+  status, effective_at or expires_at in the form the service takes, or a
+  window it refuses (it answers such a body 400 invalid_request), so its
+  outcome is unknown." and the same reads, confirmation and no retry.
+  Without the flag the client gives the unacknowledged text: its
+  diagnostic choice, as either refusal contradicts a 2xx; the service
+  itself decodes the body first (400), then checks the window (400), and
+  only then the gate (422). The client treats as contradictions only the
+  refusals its comparison depends on (the acknowledgement, the three
+  copied members and the window), not every refusal of the service (a
+  `public_jwks` or `provenance` the service would refuse is not checked:
+  its 2xx is checked as any answer).
 - **The answer**: applied is 201 for a create, 200 for an enable and a
   disable, the object of the keyset version read's exact shape and window
   (PR 2a's), its `tenant_id` the `--tenant` and its `keyset_id` the
@@ -1977,11 +1995,19 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   trust source create's applied answer (201) must also have its
   `proof_bounds` an object (`decide::has_bounds`, as an approved create's
   since PR 2a's review): the service answers the bounds the create
-  stored. An update's is not held to it: an update body of only
-  `{"status":"disabled"}` takes the service's short disable path, whose
-  answer can have `proof_bounds` `null`, so requiring the object there
-  would turn an applied write into exit 5. The update and the disable
-  also match no answer for an `--expected-revision` below 1, as above.
+  stored. So must an update's full replacement's (round 6 of the review
+  of #425: the service answers the object it stored,
+  `service/src/admin_http/objects.rs`, `SourceObject`). Only the short
+  disable's answer may have `proof_bounds` `null`, and only for a
+  disabled source: `disable`, or an update whose body is exactly that
+  form (`DisableBody`, `service/src/admin_http/sources.rs`: `status`
+  `"disabled"` and `expected_revision`, no other member, so the file's
+  one top-level member `status`, the string `disabled`, and no
+  `--acknowledge-widening`; `body::update_body` tells it from the same
+  scan). An enabled source with `null`, or a `null` to any other update
+  body (one that says `disabled` among other members included), is exit
+  5. The update and the disable also match no answer for an
+  `--expected-revision` below 1, as above.
 - **Messages**: exit 1 adds the widening hint (create, enable), the
   stale hint (enable, disable, naming `remote keyset-versions get`) and
   the conflict hint (create: find it by its window, its `effective_at` and

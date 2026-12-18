@@ -377,7 +377,7 @@ fn is_of_kind(
 /// write stored, an object (`service/src/admin_http/objects.rs`,
 /// `SourceObject`). The read's shape also takes `null`, which only a read
 /// or the short disable answers, for stored bounds it cannot render. A
-/// direct create's applied answer is held to it too
+/// direct create's or full replacement's applied answer is held to it too
 /// ([`SourceWrite`](super::SourceWrite)).
 pub(super) fn has_bounds(object: &Value) -> bool {
     matches!(object.member("proof_bounds"), Some(Value::Object(_)))

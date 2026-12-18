@@ -734,11 +734,12 @@ const CONTRADICTED: &str = contradicted!(
 );
 
 /// [`contradicted!`] for a create whose body lacks a member the service
-/// requires, or holds one in a form it refuses
+/// requires, or holds one in a form it refuses, or a window it refuses
 /// ([`ReadFailure::Unaccepted`]).
 const UNACCEPTED: &str = contradicted!(
     "this create with a 2xx (success) status, but its body lacks a status, effective_at or \
-     expires_at in the form the service takes, which it refuses (400 invalid_request)"
+     expires_at in the form the service takes, or a window it refuses (it answers such a body \
+     400 invalid_request)"
 );
 
 /// What to run, after a keyset version write's exit 5, before it is run

@@ -38,7 +38,7 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range, str};
 
-use super::{config::ExpectedRevision, json::Value};
+use super::{config::ExpectedRevision, json::Value, reads};
 
 /// The largest `--body` file, and the largest body sent from one: 65,536
 /// bytes, the server's bound of a write's body (public-api API-157).
@@ -156,6 +156,39 @@ pub(crate) fn source_body(
     .map(|(body, _)| body)
 }
 
+/// [`source_body`] for a trust source update, with whether the body sent
+/// is the service's short disable (`DisableBody` in
+/// `service/src/admin_http/sources.rs`: exactly `status` `"disabled"` and
+/// `expected_revision`, no other member, `acknowledge_widening` included):
+/// the file's one top-level member `status`, the string `disabled`, and no
+/// `--acknowledge-widening`. Only that body's answer may hold
+/// `proof_bounds` `null` (the service's full replacement answers the
+/// bounds it stored).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, bool), BodyError> {
+    let (body, members) = scanned_body(
+        file,
+        MAX_BODY_BYTES,
+        Some(expected_revision),
+        acknowledge_widening,
+    )?;
+    let status = members
+        .get("status")
+        .and_then(|span| str::from_utf8(&file[span.clone()]).ok())
+        .and_then(|text| copied("status", text));
+    let short = !acknowledge_widening
+        && members.len() == 1
+        && status == Some(Value::String("disabled".to_owned()));
+    Ok((body, short))
+}
+
 /// The members of a keyset version create's body that the service copies
 /// into the version ([`copied_members`]): `status`, `effective_at` and
 /// `expires_at`, in that order.
@@ -236,18 +269,22 @@ fn scanned_body(
 /// requires all three (`CreateBody`): `None` when the file leaves one out
 /// or holds one in another form (another type or status, `-0`, a fraction,
 /// an exponent, an integer beyond 64 bits), which the service refuses (400
-/// `invalid_request`, its schema). The values are compared with the
-/// answer only, never shown.
+/// `invalid_request`, its schema), or when the two times are a window it
+/// refuses (400 `invalid_request`, its `window`: a time outside its range,
+/// an `expires_at` not after `effective_at`; [`reads::is_window`], the
+/// version read's own rule). The values are compared with the answer
+/// only, never shown.
 fn copied_members(file: &[u8], members: &Members) -> Option<Copied> {
     let member = |name: &'static str| {
         let text = str::from_utf8(&file[members.get(name)?.clone()]).ok()?;
         copied(name, text).map(|value| (name, value))
     };
-    Some([
+    let copied = [
         member("status")?,
         member("effective_at")?,
         member("expires_at")?,
-    ])
+    ];
+    reads::is_window(&copied[1].1, &copied[2].1).then_some(copied)
 }
 
 /// The value `text` of the copied member `name` ([`copied_members`]), as
