@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use skyoauth_operator::remote::{
     Endpoint, ExpectedRevision, InstanceId, NotSent, Object, PathValue, ReadFailure, Remote,
-    RemoteError, ServerName, SourceWrite, Step, Waits, Written, write_source,
+    RemoteError, ServerName, SourceWrite, Step, Waits, Written, recomputed_digest, write_source,
 };
 
 use super::{
@@ -56,30 +56,61 @@ fn create(acknowledge_widening: bool) -> SourceWrite {
     SourceWrite::create(value("ten_a"), FILE, acknowledge_widening).unwrap()
 }
 
-fn update(acknowledge_widening: bool) -> SourceWrite {
+/// An update at `expected_revision`.
+fn update_at(expected_revision: &str, acknowledge_widening: bool) -> SourceWrite {
     SourceWrite::update(
         value("ten_a"),
         value("tsrc_1"),
         FILE,
-        revision("7"),
+        revision(expected_revision),
         acknowledge_widening,
     )
     .unwrap()
 }
 
-fn disable() -> SourceWrite {
-    SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("7"))
+/// An update at revision 3, which the service's source (revision 4)
+/// answers when applied.
+fn update(acknowledge_widening: bool) -> SourceWrite {
+    update_at("3", acknowledge_widening)
 }
 
-/// The service's trust source (`tsrc_1` of `ten_a`, disabled).
+/// A disable at revision 3, as [`update`].
+fn disable() -> SourceWrite {
+    SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("3"))
+}
+
+/// The service's trust source (`tsrc_1` of `ten_a`, disabled, revision
+/// 4): an update's or a disable's at 3.
 fn source() -> String {
     shared_body("trust_source")
 }
 
+/// [`source`] as a create writes it: revision 1.
+fn created() -> String {
+    let source = source();
+    assert!(source.ends_with(r#","revision":4}"#));
+    source.replace(r#","revision":4}"#, r#","revision":1}"#)
+}
+
 /// The service's pending `trust_source_update` of `ten_a` (expected
-/// revision 7), or as a `trust_source_create`.
+/// revision 7: [`update_at`] 7's), or, for `trust_source_create`, as the
+/// service inserts a create's: expected revision 0, its digest recomputed.
 fn operation(kind: &str) -> String {
-    shared_body("operation_tenant").replace("trust_source_update", kind)
+    let update = shared_body("operation_tenant");
+    if kind == "trust_source_update" {
+        return update;
+    }
+    let other = update
+        .replace("trust_source_update", kind)
+        .replace(r#""expected_revision":7,"#, r#""expected_revision":0,"#);
+    let read = Object::operation(
+        other.as_bytes(),
+        Some(&value("ten_a")),
+        &value("op_tenant_1"),
+    )
+    .unwrap();
+    let digest = recomputed_digest(&read).unwrap();
+    other.replace("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54", &digest)
 }
 
 fn applied(object: &str) -> String {
@@ -212,7 +243,6 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
     let collection = "/admin/v1/tenants/ten_a/trust-sources";
     let one = "/admin/v1/tenants/ten_a/trust-sources/tsrc_1";
     let name = r#"{"name":"jwks \u00e9""#;
-    let source = source();
     for (write, method, target, body, status) in [
         (
             create(false),
@@ -232,24 +262,31 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
             update(false),
             "PATCH",
             one,
-            format!(r#"{name},"expected_revision":7}}"#),
+            format!(r#"{name},"expected_revision":3}}"#),
             "200 OK",
         ),
         (
             update(true),
             "PATCH",
             one,
-            format!(r#"{name},"expected_revision":7,"acknowledge_widening":true}}"#),
+            format!(r#"{name},"expected_revision":3,"acknowledge_widening":true}}"#),
             "200 OK",
         ),
         (
             disable(),
             "PATCH",
             one,
-            r#"{"status":"disabled","expected_revision":7}"#.to_owned(),
+            r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
             "200 OK",
         ),
     ] {
+        // A create's source at revision 1, an update's and a disable's at
+        // 4, one more than the 3 sent.
+        let source = if method == "POST" {
+            created()
+        } else {
+            source()
+        };
         let wrote = write_answered(&write, response(status, &applied(&source)));
         let host = wrote.host.as_str();
         let code: u16 = status[..3].parse().unwrap();
@@ -271,13 +308,15 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
 
 // Mutants: a 202 taken as applied, or a pending answer of 200 or 201
 // taken as pending; the pending operation's kind not checked against the
-// write's (a create's, an update's), or a disable's pending accepted.
+// write's (a create's, an update's), or a disable's pending accepted; the
+// revisions of the service's answers not checked (an applied source's,
+// a pending operation's expected revision).
 #[test]
 fn a_202_is_pending_never_applied() {
     for (write, answer) in [
         (create(false), operation("trust_source_create")),
         (create(true), operation("trust_source_create")),
-        (update(true), operation("trust_source_update")),
+        (update_at("7", true), operation("trust_source_update")),
     ] {
         let wrote = write_answered(&write, response("202 Accepted", &pending(&answer)));
         let written = wrote.result.unwrap();
@@ -313,13 +352,64 @@ fn a_202_is_pending_never_applied() {
         assert_eq!(wrote.seen.requests.len(), 2);
     }
     // An applied answer with a 202, and a create's 201 to an update.
-    for (write, status) in [
-        (create(false), "202 Accepted"),
-        (update(false), "201 Created"),
-        (create(false), "200 OK"),
+    for (write, status, source) in [
+        (create(false), "202 Accepted", created()),
+        (update(false), "201 Created", source()),
+        (create(false), "200 OK", created()),
     ] {
-        let wrote = write_answered(&write, response(status, &applied(&source())));
+        let wrote = write_answered(&write, response(status, &applied(&source)));
         assert_eq!(wrote.result.unwrap_err(), shape, "{status}");
+    }
+    // The service's own answers at another revision than it writes: a
+    // create's source not at 1, an update's or a disable's not one more
+    // than the revision sent, a pending create's operation not at expected
+    // revision 0, a pending update's not at the one sent or its plan of
+    // another source. Each was sent: unknown (exit 5).
+    for (write, status, answer) in [
+        (create(false), "201 Created", applied(&source())),
+        (update_at("4", false), "200 OK", applied(&source())),
+        (update_at("2", false), "200 OK", applied(&source())),
+        (
+            SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("4")),
+            "200 OK",
+            applied(&source()),
+        ),
+        (
+            SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("7")),
+            "200 OK",
+            applied(&source()),
+        ),
+        (
+            create(false),
+            "202 Accepted",
+            pending(
+                &shared_body("operation_tenant")
+                    .replace("trust_source_update", "trust_source_create"),
+            ),
+        ),
+        (
+            update_at("6", true),
+            "202 Accepted",
+            pending(&operation("trust_source_update")),
+        ),
+        (
+            update_at("8", true),
+            "202 Accepted",
+            pending(&operation("trust_source_update")),
+        ),
+        // A pending update of another source than `--source`.
+        (
+            SourceWrite::update(value("ten_a"), value("tsrc_2"), FILE, revision("7"), true)
+                .unwrap(),
+            "202 Accepted",
+            pending(&operation("trust_source_update")),
+        ),
+    ] {
+        let wrote = write_answered(&write, response(status, &answer));
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, shape, "{status} {answer}");
+        assert!(error.is_unknown());
+        assert_eq!(wrote.seen.requests.len(), 2);
     }
 }
 
@@ -334,7 +424,7 @@ fn each_answer_to_a_write_has_its_exit() {
         r#"{"error":"auth_unavailable"}"#
     )
     .into_bytes();
-    let mut cut = response("201 Created", &applied(&source()));
+    let mut cut = response("201 Created", &applied(&created()));
     cut.truncate(cut.len() - 5);
     for (answer, outcome) in [
         (unavailable_once, RemoteError::NotApplied),
@@ -388,7 +478,7 @@ fn each_answer_to_a_write_has_its_exit() {
 #[test]
 fn a_write_is_sent_only_after_a_matching_instance_read() {
     let fixture = fixture();
-    let answer = response("201 Created", &applied(&source()));
+    let answer = response("201 Created", &applied(&created()));
     for (replies, outcome) in [
         (
             vec![kept_identity(OTHER_INSTANCE), answer.clone()],

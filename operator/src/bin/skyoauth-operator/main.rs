@@ -102,6 +102,8 @@ mod out_file;
 mod seed_file;
 mod show;
 
+#[cfg(unix)]
+use std::{fs::File, os::fd::AsFd};
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -367,11 +369,31 @@ fn no_socket(command: &Command) -> Outcome {
     .into()
 }
 
-/// Writes `output` to standard output, flushed.
+/// Writes `output` to standard output, flushed ([`write_locked`]).
 fn write_output(output: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(output.as_bytes())?;
-    stdout.flush()
+    write_locked(io::stdout().lock(), output.as_bytes())
+}
+
+/// Writes `bytes` to the stream of `lock` (standard output's or standard
+/// error's, held until written), flushed, through a [`File`] of a
+/// duplicate of the stream's descriptor, not through the lock itself:
+/// `std` takes `EBADF` on these streams for success, so a descriptor that
+/// is closed or open read-only would lose the result or the message
+/// without an error, and its exit code would not say so. The duplicate
+/// shares the descriptor's open file, so the bytes keep their place among
+/// the stream's others. Its error is the write's.
+#[cfg(unix)]
+fn write_locked<L: Write + AsFd>(lock: L, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::from(lock.as_fd().try_clone_to_owned()?);
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+/// Writes `bytes` through `lock`, flushed (no descriptor to duplicate).
+#[cfg(not(unix))]
+fn write_locked<L: Write>(mut lock: L, bytes: &[u8]) -> io::Result<()> {
+    lock.write_all(bytes)?;
+    lock.flush()
 }
 
 fn main() -> ExitCode {
@@ -412,16 +434,11 @@ fn main() -> ExitCode {
         }
     }
     if !errors.is_empty() {
-        let mut stderr = io::stderr().lock();
         // Standard error is the last channel: its failure is reported by the
         // exit code alone. It never lowers a 5; and a write that committed,
         // which no channel could then say, is 5: its outcome is unknown to
         // the operator, who must not repeat it.
-        if stderr
-            .write_all(errors.as_bytes())
-            .and_then(|()| stderr.flush())
-            .is_err()
-        {
+        if write_locked(io::stderr().lock(), errors.as_bytes()).is_err() {
             if says_committed {
                 code = EXIT_UNKNOWN;
             } else if code != EXIT_UNKNOWN {

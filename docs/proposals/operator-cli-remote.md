@@ -776,6 +776,12 @@ instance-identity body, the catalogue's refusal bodies) and their request
 bytes, and S4's harness must then make the real router's bytes match the
 committed fixture; nothing in S9a is captured from a router. (The fixture
 and its harness are the test work of S9a and S4, not of this PR.)
+As built: the `_wire/admin_http.v1.json` fixture is not built; the byte
+match of the real router against a wire fixture is conditional on a
+committed fixture and stays open until then (lead ruling, 2026-12-18). The
+bodies the operator and the service share are
+`operator/tests/fixtures/admin_bodies.v1.json`, which a service test checks
+byte for byte.
 A refusal body must be exactly `{"error":"<code>"}` with a code of
 [`_wire/errors.v1.json`](../../tests/conformance/fixtures/_wire/errors.v1.json)
 and that code's one status. A 2xx body with an unknown member, a missing
@@ -1464,20 +1470,30 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   (the flag) appended in that order, then `}` (no comma after the `{` of
   an empty object). Over 65,536 bytes with the appended members is exit 3,
   as a file over its limit (the note's exit codes for `--body`; the brief
-  had 2: a question for the lead). A disable sends exactly
+  had 2: a question for the lead). The library's constructors also refuse
+  a file over 65,536 bytes before its scan (`BodyError::FileTooLarge`,
+  exit 3), whoever read it. A disable sends exactly
   `{"status":"disabled","expected_revision":N}`.
 - **The answer**: applied is the route's own status only, 201 for a
   create, 200 for an update and a disable, with
   `{"result":"applied","object":...}`, the object of the trust source
   read's exact shape, its `tenant_id` the `--tenant`, its `id` the
-  `--source` (an update, a disable) and its `status` `disabled` (a
-  disable). Pending is 202 only, with `{"result":"pending","operation":...}`,
-  the operation of the operation read's exact shape, its `tenant_id` the
-  `--tenant`, its `outcome` `pending`, its `kind` the write's
-  (`trust_source_create`, `trust_source_update`) and, for an update, its
-  `expected_revision` the flag's. A disable is never gated, so a 202 to
-  it is not pending. Anything else, a 200 to a create or a 201 to an
-  update included, is exit 5: the write may have been applied.
+  `--source` (an update, a disable), its `status` `disabled` (a
+  disable) and its `revision` the one the service writes: 1 for a create
+  (a new row), `--expected-revision` plus one for an update and a disable
+  (each advances the row by one; `--expected-revision
+  9223372036854775807` has no successor, so no answer to it is applied).
+  Pending is 202 only, with `{"result":"pending","operation":...}`, the
+  operation of the operation read's exact shape, its `tenant_id` the
+  `--tenant`, its `outcome` `pending`, its own `revision` 1 (a new
+  operation), its `kind` the write's (`trust_source_create`,
+  `trust_source_update`), its `expected_revision` 0 for a create (the
+  service's: a create has no target revision) and the flag's for an
+  update, and an update's `plan` (a JSON object's text) of `source_id`
+  the `--source`. Each revision is compared as the exact integer, so a
+  negative one never fits. A disable is never gated, so a 202 to it is
+  not pending. Anything else, a 200 to a create or a 201 to an update
+  included, is exit 5: the write may have been applied.
 - **Output**: applied, the source's members as `remote trust-sources get`
   prints them, then `result: applied` (`--json`: the members and
   `"result":"applied"` last). Pending, `result: pending, not applied:
@@ -1498,7 +1514,11 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   source's revision and status. None of those reads is run by the command.
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
-  the source before writing again), never saying applied or created.
+  the source before writing again), never saying applied or created; when
+  standard error cannot be written either, exit 5. On Unix the output and
+  that message are written through a duplicate of the stream's descriptor,
+  as a decision's review is, since the standard library takes a closed
+  standard output or error for a write that succeeded.
 - **Where the code is**: the scanner and the appended members in
   `remote/body.rs`, the file read in `remote/credential.rs`
   (`read_body`), the routes in `remote/route.rs`, the flow and the answer

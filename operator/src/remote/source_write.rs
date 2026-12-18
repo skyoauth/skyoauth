@@ -22,10 +22,15 @@
 //!
 //! An applied `object` must be of the trust source read's exact shape, its
 //! `tenant_id` the `--tenant`, its `id` the `--source` (an update, a
-//! disable), its `status` `disabled` (a disable). A pending `operation`
-//! must be of the operation read's exact shape, its `tenant_id` the
-//! `--tenant`, of the write's kind, its `outcome` `pending`. Applied versus
-//! pending is decided by the answer's shape and status alone (D3), never
+//! disable), its `status` `disabled` (a disable), its `revision` the one
+//! the service writes: 1 for a create, `--expected-revision` plus one for
+//! an update and a disable. A pending `operation` must be of the operation
+//! read's exact shape, its `tenant_id` the `--tenant`, of the write's kind,
+//! its `outcome` `pending`, its own `revision` 1 (a new operation), its
+//! `expected_revision` 0 for a create and `--expected-revision` for an
+//! update, an update's `plan` of `source_id` `--source`. Each revision is
+//! compared as the exact integer, so a negative one never fits. Applied
+//! versus pending is decided by the answer's shape and status alone (D3), never
 //! by the write. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
 //! write may have been applied. No error holds a byte of the body, of the
@@ -225,40 +230,63 @@ impl SourceWrite {
         }
     }
 
-    /// Whether `value` is the trust source the write applied.
+    /// Whether `value` is the trust source the write applied, at the
+    /// revision the service writes: 1 for a create (a new row), one more
+    /// than `--expected-revision` for an update and a disable (each writes
+    /// the row at that revision and advances it by one). An expected
+    /// revision with no successor cannot have been applied.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_trust_source(value, Some(&self.tenant)) {
             return false;
         }
-        match &self.target {
-            Target::Create { .. } => true,
-            Target::Update { source, .. } => text(value, "id") == Some(source.as_str()),
-            Target::Disable { source, .. } => {
-                text(value, "id") == Some(source.as_str())
-                    && text(value, "status") == Some("disabled")
+        let (source, revision) = match &self.target {
+            Target::Create { .. } => (None, Some(1)),
+            Target::Update {
+                source,
+                expected_revision,
+                ..
             }
-        }
+            | Target::Disable {
+                source,
+                expected_revision,
+            } => (Some(source), expected_revision.get().checked_add(1)),
+        };
+        let disabled = !matches!(self.target, Target::Disable { .. })
+            || text(value, "status") == Some("disabled");
+        source.is_none_or(|source| text(value, "id") == Some(source.as_str()))
+            && disabled
+            && revision.is_some_and(|revision| is_integer(value, "revision", revision))
     }
 
-    /// Whether `value` is the pending operation of the write: a disable is
+    /// Whether `value` is the pending operation of the write, as the
+    /// service inserts it: of the write's kind, `outcome` `pending`, its
+    /// own `revision` 1, its `expected_revision` 0 for a create (no target
+    /// revision) and `--expected-revision` for an update, whose `plan` (a
+    /// JSON object's text) has the `source_id` `--source`. A disable is
     /// never gated.
     fn is_pending(&self, value: &Value) -> bool {
         if !Object::is_operation(value, Some(&self.tenant))
             || text(value, "outcome") != Some("pending")
+            || !is_integer(value, "revision", 1)
         {
             return false;
         }
-        match &self.target {
-            Target::Create { .. } => text(value, "kind") == Some(CREATE_KIND),
+        let (kind, expected_revision, source) = match &self.target {
+            Target::Create { .. } => (CREATE_KIND, 0, None),
             Target::Update {
-                expected_revision, ..
-            } => {
-                text(value, "kind") == Some(UPDATE_KIND)
-                    && member(value, "expected_revision")
-                        == Some(&Value::Number(expected_revision.get().to_string()))
-            }
-            Target::Disable { .. } => false,
-        }
+                source,
+                expected_revision,
+                ..
+            } => (UPDATE_KIND, expected_revision.get(), Some(source)),
+            Target::Disable { .. } => return false,
+        };
+        text(value, "kind") == Some(kind)
+            && is_integer(value, "expected_revision", expected_revision)
+            && source.is_none_or(|source| {
+                text(value, "plan")
+                    .and_then(|plan| json::parse(plan.as_bytes()))
+                    .is_some_and(|plan| text(&plan, "source_id") == Some(source.as_str()))
+            })
     }
 }
 
@@ -299,6 +327,13 @@ fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
         .iter()
         .find(|(member, _)| member == name)
         .map(|(_, value)| value)
+}
+
+/// Whether the member `name` of the object `value` is the integer
+/// `expected`, in its shortest form (the shape checks hold it to that
+/// form).
+fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
+    member(value, name) == Some(&Value::Number(expected.to_string()))
 }
 
 /// The string member `name` of the object `value`.

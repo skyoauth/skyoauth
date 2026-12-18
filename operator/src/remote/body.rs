@@ -29,6 +29,8 @@
 //! and `,"acknowledge_widening":true` appended as their flags give them
 //! (no comma after the `{` of an empty object), then `}`; the result must
 //! still be at most [`MAX_BODY_BYTES`] ([`BodyError::TooLarge`], exit 3).
+//! The file itself is held to [`MAX_BODY_BYTES`] first, before any scan
+//! ([`BodyError::FileTooLarge`], exit 3), whoever read it.
 //! A body to which no flag adds a member is the file's bytes, unchanged.
 
 use std::{collections::BTreeSet, fmt, str};
@@ -86,6 +88,9 @@ pub enum BodyError {
     /// The body with the flags' members is larger than [`MAX_BODY_BYTES`]:
     /// exit 3.
     TooLarge,
+    /// The file itself is larger than [`MAX_BODY_BYTES`], checked before
+    /// it is scanned (whoever read it): exit 3.
+    FileTooLarge,
 }
 
 impl fmt::Display for BodyError {
@@ -114,6 +119,7 @@ impl fmt::Display for BodyError {
                 f,
                 "with the members its flags add, the body is larger than {MAX_BODY_BYTES} bytes"
             ),
+            Self::FileTooLarge => write!(f, "the file is larger than {MAX_BODY_BYTES} bytes"),
         }
     }
 }
@@ -133,6 +139,11 @@ pub(crate) fn source_body(
     expected_revision: Option<ExpectedRevision>,
     acknowledge_widening: bool,
 ) -> Result<Vec<u8>, BodyError> {
+    // The file's own cap, before any scan: the reader caps what it reads,
+    // but a caller of the library may hand over any bytes.
+    if file.len() > MAX_BODY_BYTES {
+        return Err(BodyError::FileTooLarge);
+    }
     let names = top_level_names(file).map_err(BodyError::Syntax)?;
     if names.contains("acknowledge_widening") {
         return Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));

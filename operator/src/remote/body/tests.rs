@@ -104,6 +104,59 @@ fn each_syntax_fault_is_refused_with_its_kind() {
     }
 }
 
+// Mutants: the depth bound off by one for objects (the nesting counted
+// for arrays only, or an object's level not counted).
+#[test]
+fn at_most_32_objects_nest() {
+    let objects = |depth: usize| {
+        let mut file = "{\"b\":".repeat(depth - 1);
+        file.push_str("{}");
+        file.push_str(&"}".repeat(depth - 1));
+        file
+    };
+    let deepest = objects(MAX_BODY_DEPTH);
+    assert_eq!(deepest.matches('{').count(), 32);
+    assert_eq!(syntax(deepest.as_bytes()), Ok(deepest.into_bytes()));
+    let deeper = objects(MAX_BODY_DEPTH + 1);
+    assert_eq!(deeper.matches('{').count(), 33);
+    assert_eq!(
+        syntax(deeper.as_bytes()),
+        Err(BodyError::Syntax(Syntax::TooDeep))
+    );
+}
+
+// Mutants: a surrogate pair decoded to another character than its own (the
+// high or the low half dropped or misread), so that a member name written
+// with the pair and with the character itself are not one duplicate.
+#[test]
+fn a_surrogate_pair_is_decoded_to_its_character() {
+    for file in [
+        "{\"\\ud83d\\ude00\":1,\"\u{1f600}\":2}",
+        "{\"\u{1f600}\":1,\"\\uD83D\\uDE00\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\\uD83D\\uDE00\":2}",
+    ] {
+        assert_eq!(
+            syntax(file.as_bytes()),
+            Err(BodyError::Syntax(Syntax::DuplicateMember)),
+            "{file}"
+        );
+    }
+    // Another low half, another high half, the pair without its 0x10000
+    // offset: other names.
+    for file in [
+        "{\"\\ud83d\\ude00\":1,\"\\ud83d\\ude01\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\\ud83e\\ude00\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\u{1f601}\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\u{f600}\":2}",
+    ] {
+        assert_eq!(
+            syntax(file.as_bytes()),
+            Ok(file.as_bytes().to_vec()),
+            "{file}"
+        );
+    }
+}
+
 // Mutants: a top-level `acknowledge_widening` taken (with or without the
 // flag, whatever its value); a top-level `expected_revision` taken with
 // `--expected-revision`, or refused without it; the names compared before
@@ -210,7 +263,43 @@ fn the_body_with_its_members_is_at_most_64_kib() {
     // Nothing appended: the file alone, at its cap.
     let whole = file(MAX_BODY_BYTES);
     assert_eq!(source_body(&whole, None, false), Ok(whole.clone()));
+    // At its cap, the members push it over.
+    assert_eq!(source_body(&whole, None, true), Err(BodyError::TooLarge));
+    assert_eq!(
+        source_body(&whole, revision("7"), false),
+        Err(BodyError::TooLarge)
+    );
     assert_eq!(MAX_BODY_BYTES, 65_536);
+}
+
+// Mutants: the file's own cap not checked before the scan, or off by one;
+// checked after the members are appended (whose trimming of trailing
+// whitespace could bring a larger file under the cap).
+#[test]
+fn a_file_over_64_kib_is_refused_before_its_scan() {
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    // One byte over, of whitespace the append would trim.
+    let mut padded = file(MAX_BODY_BYTES);
+    padded.push(b' ');
+    // One byte over, not JSON at all: the size is checked first.
+    let junk = vec![b'x'; MAX_BODY_BYTES + 1];
+    for over in [&padded, &junk] {
+        for (expected_revision, flag) in [(None, false), (None, true), (revision("7"), true)] {
+            assert_eq!(
+                source_body(over, expected_revision, flag),
+                Err(BodyError::FileTooLarge)
+            );
+        }
+    }
+    // At the cap, the junk is a syntax fault, not a size.
+    assert_eq!(
+        source_body(&junk[1..], None, false),
+        Err(BodyError::Syntax(Syntax::NotAnObject))
+    );
+    assert_eq!(
+        BodyError::FileTooLarge.to_string(),
+        "--body: the file is larger than 65536 bytes"
+    );
 }
 
 // Mutant: a message naming a member, a value or an offset of the file.

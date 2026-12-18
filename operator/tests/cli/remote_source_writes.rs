@@ -290,6 +290,7 @@ mod unix {
     use std::{ffi::OsString, fs, os::unix::fs::symlink, path::Path, path::PathBuf};
 
     use serde_json::Value;
+    use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
     use super::{ENDPOINT, HINT, INSTANCE, write};
     use crate::{
@@ -329,9 +330,11 @@ mod unix {
     }
 
     /// The arguments of `remote trust-sources COMMAND` at `endpoint` with
-    /// `files`, its flags (`--tenant ten_a`, and `--source tsrc_1
-    /// --expected-revision 7` but for a create), `more`, then the
-    /// `--body` file at `body` (but for a disable).
+    /// `files`, its flags (`--tenant ten_a`, and `--source tsrc_1` and,
+    /// unless `more` gives it, `--expected-revision 3` but for a create:
+    /// the shared source, at revision 4, is the answer of an update or a
+    /// disable at 3), `more`, then the `--body` file at `body` (but for a
+    /// disable).
     fn arguments(
         command: &str,
         endpoint: &str,
@@ -342,7 +345,10 @@ mod unix {
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
         let mut flags = vec!["--tenant", "ten_a"];
         if command != "create" {
-            flags.extend(["--source", "tsrc_1", "--expected-revision", "7"]);
+            flags.extend(["--source", "tsrc_1"]);
+            if !more.contains(&"--expected-revision") {
+                flags.extend(["--expected-revision", "3"]);
+            }
         }
         flags.extend(more);
         let mut arguments = write(command, endpoint, [&paths[0], &paths[1], &paths[2]], &flags);
@@ -379,27 +385,65 @@ mod unix {
         )
     }
 
-    /// The pending output of the shared tenant operation.
-    const PENDING_LINES: &str = "result: pending, not applied: needs a distinct \
-                                 security_admin's approval\n\
-                                 operation_id: \"op_tenant_1\"\n\
-                                 request_digest: \"d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54\"\n\
-                                 expected_revision: 7\nexpires_at: 1790086400123456\n";
+    /// The shared tenant operation's digest: a pending update at 7.
+    const UPDATE_DIGEST: &str = "d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54";
 
-    /// The shared tenant operation as a pending answer, its kind `kind`.
-    fn pending(kind: &str) -> String {
+    /// The pending output of an operation of `digest` at
+    /// `expected_revision`.
+    fn pending_lines(digest: &str, expected_revision: i64) -> String {
         format!(
-            r#"{{"result":"pending","operation":{}}}"#,
-            shared("operation_tenant").replace("trust_source_update", kind)
+            "result: pending, not applied: needs a distinct security_admin's approval\n\
+             operation_id: \"op_tenant_1\"\nrequest_digest: \"{digest}\"\n\
+             expected_revision: {expected_revision}\nexpires_at: 1790086400123456\n"
         )
     }
 
-    /// The shared trust source as an applied answer.
+    /// The shared tenant operation, a pending `trust_source_update` at 7,
+    /// or, for `trust_source_create`, as the service inserts a create's:
+    /// expected revision 0 and its digest recomputed. The operation and its
+    /// digest.
+    fn operation(kind: &str) -> (String, String) {
+        let update = shared("operation_tenant");
+        if kind == "trust_source_update" {
+            return (update, UPDATE_DIGEST.to_owned());
+        }
+        let other = update
+            .replace("trust_source_update", kind)
+            .replace(r#""expected_revision":7,"#, r#""expected_revision":0,"#);
+        let tenant = PathValue::parse("ten_a").unwrap();
+        let id = PathValue::parse("op_tenant_1").unwrap();
+        let read = Object::operation(other.as_bytes(), Some(&tenant), &id).unwrap();
+        let digest = recomputed_digest(&read).unwrap();
+        (other.replace(UPDATE_DIGEST, &digest), digest)
+    }
+
+    /// [`operation`] as a pending answer.
+    fn pending(kind: &str) -> String {
+        format!(
+            r#"{{"result":"pending","operation":{}}}"#,
+            operation(kind).0
+        )
+    }
+
+    /// The shared trust source as an applied answer: revision 4, an update's
+    /// or a disable's at 3.
     fn applied() -> String {
         format!(
             r#"{{"result":"applied","object":{}}}"#,
             shared("trust_source")
         )
+    }
+
+    /// The shared trust source as a create writes it (revision 1).
+    fn created() -> String {
+        let source = shared("trust_source");
+        assert!(source.ends_with(r#","revision":4}"#));
+        source.replace(r#","revision":4}"#, r#","revision":1}"#)
+    }
+
+    /// [`created`] as an applied answer.
+    fn applied_created() -> String {
+        format!(r#"{{"result":"applied","object":{}}}"#, created())
     }
 
     // Mutants: an applied answer printed in another form, `result` other
@@ -436,17 +480,17 @@ mod unix {
             "{}",
             String::from_utf8_lossy(request)
         );
-        assert!(request.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":7}"));
+        assert!(request.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":3}"));
 
         let (printed, seen) = run(
             "create",
             &["--json"],
             FILE.as_bytes(),
-            response("201 Created", &applied()),
+            response("201 Created", &applied_created()),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
         let shown: Value = serde_json::from_str(&printed.stdout).unwrap();
-        let mut expected: Value = serde_json::from_str(&shared("trust_source")).unwrap();
+        let mut expected: Value = serde_json::from_str(&created()).unwrap();
         expected["result"] = "applied".into();
         assert_eq!(shown, expected);
         assert!(printed.stdout.ends_with(",\"result\":\"applied\"}\n"));
@@ -460,7 +504,7 @@ mod unix {
 
         let (printed, seen) = run(
             "update",
-            &["--acknowledge-widening"],
+            &["--acknowledge-widening", "--expected-revision", "7"],
             FILE.as_bytes(),
             response("202 Accepted", &pending("trust_source_update")),
         );
@@ -468,7 +512,7 @@ mod unix {
             printed,
             Run {
                 code: 0,
-                stdout: PENDING_LINES.to_owned(),
+                stdout: pending_lines(UPDATE_DIGEST, 7),
                 stderr: String::new(),
             }
         );
@@ -479,15 +523,17 @@ mod unix {
         ));
         let (printed, _) = run(
             "update",
-            &["--json"],
+            &["--json", "--expected-revision", "7"],
             FILE.as_bytes(),
             response("202 Accepted", &pending("trust_source_update")),
         );
         assert_eq!(
             printed.stdout,
-            "{\"operation_id\":\"op_tenant_1\",\"request_digest\":\
-             \"d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54\",\"expected_revision\":7,\
-             \"expires_at\":1790086400123456,\"result\":\"pending\"}\n"
+            format!(
+                "{{\"operation_id\":\"op_tenant_1\",\"request_digest\":\"{UPDATE_DIGEST}\",\
+                 \"expected_revision\":7,\"expires_at\":1790086400123456,\
+                 \"result\":\"pending\"}}\n"
+            )
         );
         let (printed, _) = run(
             "create",
@@ -495,8 +541,90 @@ mod unix {
             FILE.as_bytes(),
             response("202 Accepted", &pending("trust_source_create")),
         );
-        assert_eq!(printed.stdout, PENDING_LINES, "{printed:?}");
-        assert!(!PENDING_LINES.contains("result: applied") && !PENDING_LINES.contains("created"));
+        let (_, digest) = operation("trust_source_create");
+        assert_ne!(digest, UPDATE_DIGEST);
+        let lines = pending_lines(&digest, 0);
+        assert_eq!(printed.stdout, lines, "{printed:?}");
+        assert!(!lines.contains("result: applied") && !lines.contains("created"));
+    }
+
+    // Mutants: an applied source's revision not checked, or off by one (a
+    // create's 1, an update's or a disable's `--expected-revision` plus
+    // one); a pending operation's expected revision not checked (a
+    // create's 0, an update's `--expected-revision`). Each is exit 5 with
+    // the reads that reconcile it, nothing on standard output.
+    #[test]
+    fn an_answer_at_another_revision_is_exit_5() {
+        let other_create = format!(
+            r#"{{"result":"pending","operation":{}}}"#,
+            shared("operation_tenant").replace("trust_source_update", "trust_source_create")
+        );
+        let named = r#"\"source_id\":\"tsrc_1\""#;
+        let update_at_7 = pending("trust_source_update");
+        assert!(update_at_7.contains(named));
+        let other_source = update_at_7.replace(named, r#"\"source_id\":\"tsrc_2\""#);
+        for (command, more, answer, reconcile) in [
+            // The source at 4: not a create's 1.
+            (
+                "create",
+                &[][..],
+                response("201 Created", &applied()),
+                "for a pending trust_source_create",
+            ),
+            // The source at 4: not one more than 4, nor than 2.
+            (
+                "update",
+                &["--expected-revision", "4"][..],
+                response("200 OK", &applied()),
+                "for a pending trust_source_update",
+            ),
+            (
+                "disable",
+                &["--expected-revision", "2"][..],
+                response("200 OK", &applied()),
+                "past it and disabled, it committed",
+            ),
+            (
+                "disable",
+                &["--expected-revision", "7"][..],
+                response("200 OK", &applied()),
+                "past it and disabled, it committed",
+            ),
+            // A create's operation at expected revision 7, not 0.
+            (
+                "create",
+                &[][..],
+                response("202 Accepted", &other_create),
+                "for a pending trust_source_create",
+            ),
+            // An update at 3 answered with the operation at 7.
+            (
+                "update",
+                &[][..],
+                response("202 Accepted", &pending("trust_source_update")),
+                "for a pending trust_source_update",
+            ),
+            // An update at 7 answered with another source's operation.
+            (
+                "update",
+                &["--expected-revision", "7"][..],
+                response("202 Accepted", &other_source),
+                "for a pending trust_source_update",
+            ),
+        ] {
+            let (printed, seen) = run(command, more, FILE.as_bytes(), answer);
+            assert_eq!(printed.code, 5, "{command} {more:?}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(&format!(
+                    "skyoauth-operator: remote trust-sources {command}: the write was sent, \
+                     but its response is not of the route's shape\nReconcile first: "
+                )),
+                "{printed:?}"
+            );
+            assert!(printed.stderr.contains(reconcile), "{printed:?}");
+            assert_eq!(seen.requests.len(), 2);
+        }
     }
 
     // Mutants: the `--body` file read without its checks (a symbolic link
@@ -510,7 +638,12 @@ mod unix {
         let mut exact = b"{\"a\":\"".to_vec();
         exact.resize(cap - 2, b'x');
         exact.extend_from_slice(b"\"}");
-        let (printed, seen) = run("create", &[], &exact, response("201 Created", &applied()));
+        let (printed, seen) = run(
+            "create",
+            &[],
+            &exact,
+            response("201 Created", &applied_created()),
+        );
         assert_eq!(printed.code, 0, "{printed:?}");
         assert!(seen.requests[1].ends_with(&exact));
         let mut over = exact.clone();
@@ -598,9 +731,10 @@ mod unix {
     }
 
     // Mutants: a refusal after the write printed without its hint, or with
-    // another's; an unknown outcome without the reads that reconcile it, or
-    // as exit 6; a 202 to a disable taken as pending; another instance
-    // written to.
+    // another's (the widening hint for a create only, the stale hint for an
+    // update only); an unknown outcome without the reads that reconcile it
+    // (an update's without the open operations first), or as exit 6; a 202
+    // to a disable taken as pending; another instance written to.
     #[test]
     fn each_failure_of_a_write_has_its_exit_and_lines() {
         let body = FILE.as_bytes();
@@ -640,6 +774,22 @@ mod unix {
                 ),
                 "refused by the server: widening_not_acknowledged",
             ),
+            (
+                "update",
+                response(
+                    "422 Unprocessable Entity",
+                    r#"{"error":"widening_not_acknowledged"}"#,
+                ),
+                "refused by the server: widening_not_acknowledged\nthis write widens access: \
+                 review it, then repeat with --acknowledge-widening",
+            ),
+            (
+                "disable",
+                response("409 Conflict", r#"{"error":"stale_revision"}"#),
+                "refused by the server: stale_revision\nif an earlier attempt of this write may \
+                 have committed, read the object and compare its revision and values before \
+                 writing again (remote trust-sources get)",
+            ),
         ] {
             let (printed, seen) = run(command, &[], body, answer);
             assert_eq!(
@@ -672,6 +822,35 @@ mod unix {
                 .contains("then find the source by its name in remote trust-sources list"),
             "{printed:?}"
         );
+        // An update answered 500: unknown, its reconcile the open
+        // operations first, then the source's revision.
+        let (printed, seen) = run(
+            "update",
+            &[],
+            body,
+            response("500 Internal Server Error", r#"{"error":"server_error"}"#),
+        );
+        assert_eq!(printed.code, 5, "{printed:?}");
+        assert_eq!(seen.requests.len(), 2);
+        assert!(printed.stdout.is_empty());
+        assert!(
+            printed
+                .stderr
+                .starts_with("skyoauth-operator: remote trust-sources update: "),
+            "{printed:?}"
+        );
+        assert!(
+            printed.stderr.ends_with(
+                "\nReconcile first: list the tenant's open operations with remote operations \
+                 list --tenant, every page (follow next), for a pending trust_source_update of \
+                 --source: one found means do not run this command again; then read the source \
+                 with remote trust-sources get (the same --tenant and --source): its revision \
+                 still --expected-revision means the update was not applied and may be run \
+                 again; past it with the values sent, it committed: do not run it again; past \
+                 it with other values, another write intervened: review before writing.\n"
+            ),
+            "{printed:?}"
+        );
         // A 202 to a disable, which is never gated: unknown.
         let (printed, _) = run(
             "disable",
@@ -689,7 +868,7 @@ mod unix {
         );
         assert!(printed.stdout.is_empty());
         // A 200 to a create: unknown, never printed as applied.
-        let (printed, _) = run("create", &[], body, response("200 OK", &applied()));
+        let (printed, _) = run("create", &[], body, response("200 OK", &applied_created()));
         assert_eq!(printed.code, 5, "{printed:?}");
         assert!(printed.stdout.is_empty());
 
@@ -699,7 +878,7 @@ mod unix {
             good_server(&fixture),
             Reply::Exchanges(vec![
                 kept_identity(OTHER_INSTANCE),
-                response("201 Created", &applied()),
+                response("201 Created", &applied_created()),
             ]),
         ));
         let host = server.endpoint();
@@ -755,5 +934,94 @@ mod unix {
             )
         );
         assert!(!stderr.contains("applied") && !stderr.contains("created"));
+    }
+
+    /// The line after an answered write's output that cannot be written.
+    const ANSWERED: &str = "the server answered the trust source write, but its output cannot \
+                            be written: list the tenant's open operations (remote operations \
+                            list) and read the trust source (remote trust-sources list or get) \
+                            before writing again\n";
+
+    /// Runs `remote trust-sources COMMAND` (`more` after its flags) against
+    /// a server answering `answer`, with standard output a file open only
+    /// for reading, and standard error a pipe or, when `both`, that file
+    /// too: the exit code, standard error and the requests the server saw.
+    fn run_unwritable(
+        command: &str,
+        more: &[&str],
+        answer: Vec<u8>,
+        both: bool,
+    ) -> (Option<i32>, String, usize) {
+        let fixture = tls_fixture();
+        let (files, path) = files(FILE.as_bytes());
+        let read_only = path.with_file_name("read-only.txt");
+        fs::write(&read_only, b"").unwrap();
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ));
+        let host = server.endpoint();
+        let stderr = if both {
+            std::process::Stdio::from(fs::File::open(&read_only).unwrap())
+        } else {
+            std::process::Stdio::piped()
+        };
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(arguments(command, &host, &files, &path, more))
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::open(&read_only).unwrap())
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        // Nothing reached the file.
+        assert!(fs::read(&read_only).unwrap().is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        (output.status.code(), stderr, server.seen().requests.len())
+    }
+
+    // Mutants: the result written through standard output's lock (whose
+    // `EBADF` `std` takes for success: exit 0, the result lost), or the
+    // message through standard error's (exit 3 where no channel said the
+    // write was answered: it must be 5).
+    #[test]
+    fn a_write_whose_output_is_read_only_is_exit_3_or_5() {
+        for (command, more, answer) in [
+            (
+                "create",
+                &[][..],
+                response("201 Created", &applied_created()),
+            ),
+            (
+                "create",
+                &[][..],
+                response("202 Accepted", &pending("trust_source_create")),
+            ),
+            (
+                "update",
+                &["--expected-revision", "7"][..],
+                response("202 Accepted", &pending("trust_source_update")),
+            ),
+            ("update", &[][..], response("200 OK", &applied())),
+            ("disable", &[][..], response("200 OK", &applied())),
+        ] {
+            let case = format!("{command} {}", String::from_utf8_lossy(&answer[..12]));
+            let (code, stderr, requests) = run_unwritable(command, more, answer.clone(), false);
+            assert_eq!(requests, 2, "{case}");
+            assert_eq!(code, Some(3), "{case}: {stderr}");
+            assert!(
+                stderr.starts_with("skyoauth-operator: the output cannot be written ("),
+                "{case}: {stderr}"
+            );
+            assert!(
+                stderr.ends_with(&format!(")\n{ANSWERED}")),
+                "{case}: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 2, "{case}: {stderr}");
+            // Neither channel: the operator cannot know the write was
+            // answered.
+            let (code, stderr, requests) = run_unwritable(command, more, answer, true);
+            assert_eq!(requests, 2, "{case}");
+            assert_eq!(code, Some(5), "{case}: {stderr}");
+        }
     }
 }

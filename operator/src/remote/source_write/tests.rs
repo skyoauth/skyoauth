@@ -31,8 +31,14 @@ fn disable() -> SourceWrite {
     SourceWrite::disable(value("ten_a"), value("tsrc_1"), revision("7"))
 }
 
-/// A trust source of `tenant` as a `get` reads it: `id`, `status`.
+/// A trust source of `tenant` as a `get` reads it: `id`, `status`, at
+/// revision 8 (an update or a disable at 7 writes 8).
 fn source(tenant: &str, id: &str, status: &str) -> String {
+    at_revision(tenant, id, status, 8)
+}
+
+/// [`source`] at `revision`.
+fn at_revision(tenant: &str, id: &str, status: &str, revision: i64) -> String {
     format!(
         concat!(
             r#"{{"id":"{}","tenant_id":"{}","name":"x","kind":"uploaded_jwks","#,
@@ -42,21 +48,27 @@ fn source(tenant: &str, id: &str, status: &str) -> String {
             r#""review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"#,
             r#""proof_bounds":null,"assertion_profile":"reusable_jwt","#,
             r#""stale_revocation_acknowledged":null,"replay_mode":"single_use","#,
-            r#""status":"{}","revision":8}}"#
+            r#""status":"{}","revision":{}}}"#
         ),
-        id, tenant, status
+        id, tenant, status, revision
     )
 }
 
+/// A new source of `tenant` as a create writes it: revision 1.
+fn created_source(tenant: &str, id: &str) -> String {
+    at_revision(tenant, id, "enabled", 1)
+}
+
 /// A pending operation of `tenant` as a `get` reads it: `kind`,
-/// `expected_revision`, `outcome`.
+/// `expected_revision`, `outcome`, its own revision 1, its plan's
+/// `source_id` `tsrc_1`.
 fn operation(tenant: &str, kind: &str, expected_revision: &str, outcome: &str) -> String {
     format!(
         concat!(
             r#"{{"id":"op_1","tenant_id":"{}","actor_id":"adm_1","kind":"{}","#,
             r#""request_digest":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
             r#""expected_revision":{},"expires_at":1790086400123456,"#,
-            r#""plan":"{{\"name\":\"x\"}}","outcome":"{}","revision":1}}"#
+            r#""plan":"{{\"name\":\"x\",\"source_id\":\"tsrc_1\"}}","outcome":"{}","revision":1}}"#
         ),
         tenant, kind, expected_revision, outcome
     )
@@ -147,6 +159,35 @@ fn each_write_sends_its_method_path_and_body() {
     }
 }
 
+// Mutants: the input's own 64 KiB cap not checked by the public
+// constructors, or off by one; the cap after the members dropped.
+#[test]
+fn a_write_takes_at_most_64_kib_of_input() {
+    use crate::remote::body::MAX_BODY_BYTES;
+    // `{"a":"xx..x"}` of `size` bytes.
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    let whole = file(MAX_BODY_BYTES);
+    let mut over = whole.clone();
+    over.push(b' ');
+    let create = |file: &[u8], flag| SourceWrite::create(value("ten_a"), file, flag);
+    let update = |file: &[u8], flag| {
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), file, revision("7"), flag)
+    };
+    // Exactly 64 KiB: sent as it is.
+    let sent = create(&whole, false).unwrap().request();
+    assert!(sent.bytes("h:1", true).ends_with(&whole));
+    // One byte more: refused before the scan, whatever the flags.
+    for flag in [false, true] {
+        assert_eq!(create(&over, flag).unwrap_err(), BodyError::FileTooLarge);
+        assert_eq!(update(&over, flag).unwrap_err(), BodyError::FileTooLarge);
+    }
+    // Under the cap, the members push it over: still refused (exit 3).
+    let under = file(MAX_BODY_BYTES - 10);
+    assert!(create(&under, false).is_ok());
+    assert_eq!(create(&under, true).unwrap_err(), BodyError::TooLarge);
+    assert_eq!(update(&under, false).unwrap_err(), BodyError::TooLarge);
+}
+
 // Mutants: the file's check skipped for a create or an update.
 #[test]
 fn a_body_the_check_refuses_builds_no_write() {
@@ -178,26 +219,27 @@ fn a_body_the_check_refuses_builds_no_write() {
 // `result` of another value, or another member, accepted.
 #[test]
 fn an_applied_answer_is_the_writes_status_and_its_source() {
+    let new = created_source("ten_a", "tsrc_1");
     let enabled = source("ten_a", "tsrc_1", "enabled");
     let disabled = source("ten_a", "tsrc_1", "disabled");
-    assert!(is_applied(create(false).answer(201, &applied(&enabled))));
+    assert!(is_applied(create(false).answer(201, &applied(&new))));
     assert!(is_applied(
-        create(true).answer(201, &applied(&source("ten_a", "tsrc_9", "enabled")))
+        create(true).answer(201, &applied(&created_source("ten_a", "tsrc_9")))
     ));
     assert!(is_applied(update(false).answer(200, &applied(&enabled))));
     assert!(is_applied(update(false).answer(200, &applied(&disabled))));
     assert!(is_applied(disable().answer(200, &applied(&disabled))));
-    let Ok(Written::Applied(object)) = create(false).answer(201, &applied(&enabled)) else {
+    let Ok(Written::Applied(object)) = create(false).answer(201, &applied(&new)) else {
         panic!("applied");
     };
     assert_eq!(object.members().len(), 21);
     assert_eq!(object.members()[0].0, "id");
     for (write, status, body) in [
         // The status of the other write.
-        (create(false), 200, applied(&enabled)),
+        (create(false), 200, applied(&new)),
         (update(false), 201, applied(&enabled)),
         (disable(), 201, applied(&disabled)),
-        (create(false), 202, applied(&enabled)),
+        (create(false), 202, applied(&new)),
         (update(false), 204, applied(&enabled)),
         // Another source, another tenant, another status.
         (
@@ -214,13 +256,13 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
         (
             create(false),
             201,
-            applied(&source("ten_b", "tsrc_1", "enabled")),
+            applied(&created_source("ten_b", "tsrc_1")),
         ),
         // Not of the shape.
         (
             create(false),
             201,
-            applied(&enabled.replace(r#","revision":8"#, "")),
+            applied(&new.replace(r#","revision":1"#, "")),
         ),
         (create(false), 201, applied(r#"{"id":"tsrc_1"}"#)),
         (create(false), 201, applied("null")),
@@ -250,6 +292,170 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
             String::from_utf8_lossy(&body)
         );
     }
+}
+
+// Mutants: the applied source's revision not checked, or off by one, for a
+// create (1), an update and a disable (`--expected-revision` plus one); an
+// expected revision with no successor taken as applied.
+#[test]
+fn an_applied_source_is_at_the_revision_the_service_writes() {
+    let at =
+        |status: &str, revision: i64| applied(&at_revision("ten_a", "tsrc_1", status, revision));
+    assert!(is_applied(create(false).answer(201, &at("enabled", 1))));
+    assert!(is_applied(update(false).answer(200, &at("enabled", 8))));
+    assert!(is_applied(disable().answer(200, &at("disabled", 8))));
+    for revision in [0, 2, 7, 8] {
+        assert_eq!(
+            create(false)
+                .answer(201, &at("enabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "create {revision}"
+        );
+    }
+    for revision in [1, 4, 6, 7, 9] {
+        assert_eq!(
+            update(false)
+                .answer(200, &at("enabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "update {revision}"
+        );
+        assert_eq!(
+            disable()
+                .answer(200, &at("disabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "disable {revision}"
+        );
+    }
+    // At the last revision there is none after it: never applied.
+    let last = revision(&i64::MAX.to_string());
+    let disable_last = SourceWrite::disable(value("ten_a"), value("tsrc_1"), last);
+    let update_last =
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), b"{}", last, false).unwrap();
+    for revision in [i64::MAX, i64::MIN, 0, 1] {
+        assert_eq!(
+            disable_last
+                .answer(200, &at("disabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "disable {revision}"
+        );
+        assert_eq!(
+            update_last
+                .answer(200, &at("enabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "update {revision}"
+        );
+    }
+    // The revision as a string, or not in its shortest form: not the
+    // integer the service writes.
+    let quoted = at_revision("ten_a", "tsrc_1", "disabled", 8)
+        .replace(r#""revision":8"#, r#""revision":"8""#);
+    assert_eq!(disable().answer(200, &applied(&quoted)).unwrap_err(), SHAPE);
+}
+
+// Mutants: the pending operation's expected revision not checked, or off
+// by one, for a create (0) or an update (`--expected-revision`); its own
+// revision (1, a new operation) not checked.
+#[test]
+fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
+    let with = |kind: &str, expected: &str, revision: &str| {
+        pending(
+            &operation("ten_a", kind, expected, "pending")
+                .replace(r#""revision":1"#, &format!(r#""revision":{revision}"#)),
+        )
+    };
+    assert!(is_pending(
+        create(false).answer(202, &with(CREATE_KIND, "0", "1"))
+    ));
+    assert!(is_pending(
+        update(false).answer(202, &with(UPDATE_KIND, "7", "1"))
+    ));
+    for (expected, revision) in [("1", "1"), ("7", "1"), ("0", "2"), ("0", "0")] {
+        assert_eq!(
+            create(false)
+                .answer(202, &with(CREATE_KIND, expected, revision))
+                .unwrap_err(),
+            SHAPE,
+            "create {expected} {revision}"
+        );
+    }
+    for (expected, revision) in [("6", "1"), ("8", "1"), ("0", "1"), ("7", "2"), ("7", "0")] {
+        assert_eq!(
+            update(false)
+                .answer(202, &with(UPDATE_KIND, expected, revision))
+                .unwrap_err(),
+            SHAPE,
+            "update {expected} {revision}"
+        );
+    }
+    // A negative revision is an integer the shape takes, never one the
+    // service writes.
+    for (expected, revision) in [("-1", "1"), ("0", "-1")] {
+        assert_eq!(
+            create(false)
+                .answer(202, &with(CREATE_KIND, expected, revision))
+                .unwrap_err(),
+            SHAPE,
+            "create {expected} {revision}"
+        );
+    }
+    for (expected, revision) in [("-7", "1"), ("7", "-1")] {
+        assert_eq!(
+            update(false)
+                .answer(202, &with(UPDATE_KIND, expected, revision))
+                .unwrap_err(),
+            SHAPE,
+            "update {expected} {revision}"
+        );
+    }
+    let negative = at_revision("ten_a", "tsrc_1", "enabled", -1);
+    assert_eq!(
+        create(false).answer(201, &applied(&negative)).unwrap_err(),
+        SHAPE
+    );
+}
+
+// Mutants: an update's pending operation not tied to `--source` by its
+// plan's `source_id`; the plan's text not parsed (a member of another name,
+// or of another type, taken).
+#[test]
+fn a_pending_update_is_of_the_source_its_plan_names() {
+    let updated = operation("ten_a", UPDATE_KIND, "7", "pending");
+    let plan = r#""plan":"{\"name\":\"x\",\"source_id\":\"tsrc_1\"}""#;
+    assert!(updated.contains(plan));
+    let with = |other: &str| pending(&updated.replace(plan, &format!(r#""plan":"{other}""#)));
+    assert!(is_pending(
+        update(false).answer(202, &with(r#"{\"source_id\":\"tsrc_1\"}"#))
+    ));
+    for other in [
+        r#"{\"name\":\"x\",\"source_id\":\"tsrc_2\"}"#,
+        r#"{\"name\":\"x\"}"#,
+        r#"{\"id\":\"tsrc_1\"}"#,
+        r#"{\"source_id\":[\"tsrc_1\"]}"#,
+        r#"{\"source_id\":null}"#,
+        r#"{\"source_id\":\"tsrc_1\"} "#,
+        r#"[\"tsrc_1\"]"#,
+        r#"\"tsrc_1\""#,
+        "",
+    ] {
+        assert_eq!(
+            update(false).answer(202, &with(other)).unwrap_err(),
+            SHAPE,
+            "{other}"
+        );
+    }
+    // Another source's update: its `--source` is not the plan's.
+    let other =
+        SourceWrite::update(value("ten_a"), value("tsrc_2"), b"{}", revision("7"), false).unwrap();
+    assert_eq!(other.answer(202, &pending(&updated)).unwrap_err(), SHAPE);
+    // A create's plan names no source (its `id` is the new one's).
+    let created = operation("ten_a", CREATE_KIND, "0", "pending");
+    let without = created.replace(plan, r#""plan":"{\"id\":\"tsrc_9\"}""#);
+    assert!(is_pending(create(false).answer(202, &pending(&without))));
 }
 
 // Mutants: a 202 taken as applied; a pending answer of 200 or 201
