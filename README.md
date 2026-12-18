@@ -646,16 +646,24 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Eight remote reads (Unix only), `remote operations list` and `get`,
+5. Fourteen remote reads (Unix only), `remote operations list` and `get`,
 `remote trust-sources list` and `get`, `remote keyset-versions list`
-and `get` and `remote egress-allowlist list` and `get`, make the same
+and `get`, `remote egress-allowlist list` and `get`, `remote operators
+list` and `get`, `remote credentials list` and `get` and `remote
+operator-roles list` and `get`, make the same
 connection and
 instance check, then send their one `GET` on it: the instance's
 operations, or a tenant's with `--tenant`, a tenant's trust sources,
 the versions of a tenant's keyset (`--tenant` and `--keyset`; each
 version's fingerprint, window, status, provenance and revision, never its
-keys) and the entries of the instance's egress allowlist (a get's
-`--entry`; each entry's purpose, exact destination, status and revision).
+keys), the entries of the instance's egress allowlist (a get's
+`--entry`; each entry's purpose, exact destination, status and revision),
+the instance's operators (a get's `--operator`), an operator's
+credentials (`--operator`, a get's `--credential`; each one's status and
+revocation time, a get's also its public identity and trust anchor
+reference, never key material) and the role bindings (a get's
+`--binding`; each one's operator, role, tenant or `null`, status and
+revision).
 A list prints one page and its `next`, the `--after` of the following
 page (`null` after the last); each response must be exactly its route's
 shape, at most 1 MiB. Their exit codes are those of `remote status`.

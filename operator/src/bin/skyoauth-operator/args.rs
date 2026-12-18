@@ -24,8 +24,10 @@
 //! `--instance-id`; there is no default endpoint. The remote reads
 //! (`remote operations list` and `get`, `remote trust-sources list` and
 //! `get`, `remote keyset-versions list` and `get`, `remote egress-allowlist
-//! list` and `get`) take CONN and their IDs (`--tenant`, `--operation`,
-//! `--source`, `--keyset`, `--version`, `--entry`, `--after`), each a path
+//! list` and `get`, `remote operators`, `remote credentials` and `remote
+//! operator-roles list` and `get`) take CONN and their IDs (`--tenant`,
+//! `--operation`, `--source`, `--keyset`, `--version`, `--entry`,
+//! `--operator`, `--credential`, `--binding`, `--after`), each a path
 //! value (`PathValue`), refused here when it is
 //! not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
@@ -140,6 +142,14 @@ Usage:
       --expected-revision N [--acknowledge-widening]               (Unix only)
   skyoauth-operator remote egress-allowlist disable CONN --entry ID
       --expected-revision N                                        (Unix only)
+  skyoauth-operator remote operators list CONN [--after ID]        (Unix only)
+  skyoauth-operator remote operators get CONN --operator ID        (Unix only)
+  skyoauth-operator remote credentials list CONN --operator ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote credentials get CONN --operator ID
+      --credential ID                                              (Unix only)
+  skyoauth-operator remote operator-roles list CONN [--after ID]   (Unix only)
+  skyoauth-operator remote operator-roles get CONN --binding ID    (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -307,8 +317,9 @@ response that is malformed or outside the catalogue):
 nothing was changed. It never exits 5.
 
 remote operations list and get, remote trust-sources list and get,
-remote keyset-versions list and get and remote egress-allowlist list
-and get are
+remote keyset-versions list and get, remote egress-allowlist list
+and get, remote operators list and get, remote credentials list and get
+and remote operator-roles list and get are
 reads of the admin API: each makes one connection as remote status does,
 reads and compares the instance identity on it, then sends its one GET on
 the same connection, after the identity's response. remote operations
@@ -319,29 +330,46 @@ required; remote keyset-versions reads the versions of a tenant's keyset
 status, provenance and revision, never its keys; remote egress-allowlist
 reads the instance's egress allowlist (no --tenant), each entry's id,
 purpose, exact_destination (as received), status and revision, and get
-takes the entry's ID as --entry. --tenant, --operation, --source,
---keyset, --version, --entry and --after are IDs: 1 to 128
+takes the entry's ID as --entry; remote operators reads the instance's
+operators (no --tenant), each one's id, status and created_at, and get
+takes its ID as --operator; remote credentials reads the credentials of
+--operator (required), a list each one's id, admin_id, status and
+revoked_at, a get (--credential) also its public_identity and
+trust_anchor_ref (as received); remote operator-roles reads the role
+bindings, each one's id, admin_id, role, tenant_id (null for the
+instance), status and revision, and get takes its ID as --binding.
+--tenant, --operation, --source, --keyset, --version, --entry,
+--operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
-its own: operations: N (sources: N, versions: N, egress_allowlist: N), the
+its own: operations: N (sources: N, versions: N, egress_allowlist: N,
+operators: N, credentials: N, operator_roles: N), the
 page's length, then each element's members as operations[I].NAME:
-(sources[I].NAME:, versions[I].NAME:, egress_allowlist[I].NAME:), then
+(sources[I].NAME: and so on, by the page's name), then
 next:,
 the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
-an empty page of operations or sources too; an empty page of versions or
-entries carries null). A get prints the object asked
+an empty page of operations or sources too; an empty page of versions,
+entries, operators, credentials or role bindings carries null). A get
+prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
 --json one JSON object, the response's members and \"result\":\"ok\", every
 character but printable ASCII escaped. The response must be exactly its
 route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
-above --after, so that paging advances; an entries page's the same), and
+above --after, so that paging advances; an entries, operators,
+credentials or role bindings page's the same), and
 a get's object the one asked
-for, of the --tenant (and the --keyset); a version's expires_at, when set,
+for, of the --tenant (and the --keyset), a credential of the --operator;
+a version's expires_at, when set,
 after its effective_at, both in the service's range of times; an entry's
-exact_destination at most 2048 bytes.
+exact_destination at most 2048 bytes; an operator's created_at and a
+credential's revoked_at in that range, a revoked credential disabled, a
+credential's public_identity spki-sha256: and 64 lowercase hex digits,
+a binding's role security_admin, trust_admin, client_admin,
+provider_admin or auditor, its tenant_id null for security_admin, set
+for the other three tenant roles, either for auditor.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -868,6 +896,27 @@ pub enum Read {
     EgressEntries { after: Option<PathValue> },
     /// `remote egress-allowlist get`: the entry `--entry`.
     EgressEntry { entry: PathValue },
+    /// `remote operators list`: the instance's operators, the page after
+    /// `--after`.
+    Operators { after: Option<PathValue> },
+    /// `remote operators get`: the operator `--operator`.
+    Operator { operator: PathValue },
+    /// `remote credentials list`: the credentials of `--operator`, the
+    /// page after `--after`.
+    Credentials {
+        operator: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote credentials get`: `--credential` of `--operator`.
+    Credential {
+        operator: PathValue,
+        credential: PathValue,
+    },
+    /// `remote operator-roles list`: the role bindings, the page after
+    /// `--after`.
+    OperatorRoles { after: Option<PathValue> },
+    /// `remote operator-roles get`: the role binding `--binding`.
+    OperatorRole { binding: PathValue },
 }
 
 impl Read {
@@ -884,6 +933,12 @@ impl Read {
             Self::Policy => "remote instance-security-policy get",
             Self::EgressEntries { .. } => "remote egress-allowlist list",
             Self::EgressEntry { .. } => "remote egress-allowlist get",
+            Self::Operators { .. } => "remote operators list",
+            Self::Operator { .. } => "remote operators get",
+            Self::Credentials { .. } => "remote credentials list",
+            Self::Credential { .. } => "remote credentials get",
+            Self::OperatorRoles { .. } => "remote operator-roles list",
+            Self::OperatorRole { .. } => "remote operator-roles get",
         }
     }
 }
@@ -1117,6 +1172,9 @@ const TRUST_SOURCES: &str = "trust-sources";
 const KEYSET_VERSIONS: &str = "keyset-versions";
 const INSTANCE_SECURITY_POLICY: &str = "instance-security-policy";
 const EGRESS_ALLOWLIST: &str = "egress-allowlist";
+const OPERATORS: &str = "operators";
+const CREDENTIALS: &str = "credentials";
+const OPERATOR_ROLES: &str = "operator-roles";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -1159,6 +1217,9 @@ const SOURCE: &str = "--source";
 const KEYSET: &str = "--keyset";
 const VERSION: &str = "--version";
 const ENTRY: &str = "--entry";
+const OPERATOR: &str = "--operator";
+const CREDENTIAL: &str = "--credential";
+const BINDING: &str = "--binding";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
@@ -1456,13 +1517,17 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(KEYSET_VERSIONS) => remote_read(KEYSET_VERSIONS, flags),
         Some(INSTANCE_SECURITY_POLICY) => remote_read(INSTANCE_SECURITY_POLICY, flags),
         Some(EGRESS_ALLOWLIST) => remote_read(EGRESS_ALLOWLIST, flags),
+        Some(OPERATORS) => remote_read(OPERATORS, flags),
+        Some(CREDENTIALS) => remote_read(CREDENTIALS, flags),
+        Some(OPERATOR_ROLES) => remote_read(OPERATOR_ROLES, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
 
 /// A remote read of `family` (`operations`, `trust-sources`,
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
-/// ID, or `egress-allowlist`), from the
+/// ID, `egress-allowlist`, `operators`, `credentials` or
+/// `operator-roles`), from the
 /// arguments after the family: its command, `list` or `get` (where the
 /// help may also be asked for), then its flags, the connection flags first
 /// and the IDs after them, each a path value. Nothing here reads a file.
@@ -1508,6 +1573,12 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (INSTANCE_SECURITY_POLICY, Some(GET)) => ("remote instance-security-policy get", &[]),
         (EGRESS_ALLOWLIST, Some(LIST)) => ("remote egress-allowlist list", &[AFTER]),
         (EGRESS_ALLOWLIST, Some(GET)) => ("remote egress-allowlist get", &[ENTRY]),
+        (OPERATORS, Some(LIST)) => ("remote operators list", &[AFTER]),
+        (OPERATORS, Some(GET)) => ("remote operators get", &[OPERATOR]),
+        (CREDENTIALS, Some(LIST)) => ("remote credentials list", &[OPERATOR, AFTER]),
+        (CREDENTIALS, Some(GET)) => ("remote credentials get", &[OPERATOR, CREDENTIAL]),
+        (OPERATOR_ROLES, Some(LIST)) => ("remote operator-roles list", &[AFTER]),
+        (OPERATOR_ROLES, Some(GET)) => ("remote operator-roles get", &[BINDING]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -1551,6 +1622,26 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         },
         (EGRESS_ALLOWLIST, false) => Read::EgressEntry {
             entry: given.required_path_value(ENTRY)?,
+        },
+        (OPERATORS, true) => Read::Operators {
+            after: given.path_value(AFTER)?,
+        },
+        (OPERATORS, false) => Read::Operator {
+            operator: given.required_path_value(OPERATOR)?,
+        },
+        (CREDENTIALS, true) => Read::Credentials {
+            operator: given.required_path_value(OPERATOR)?,
+            after: given.path_value(AFTER)?,
+        },
+        (CREDENTIALS, false) => Read::Credential {
+            operator: given.required_path_value(OPERATOR)?,
+            credential: given.required_path_value(CREDENTIAL)?,
+        },
+        (OPERATOR_ROLES, true) => Read::OperatorRoles {
+            after: given.path_value(AFTER)?,
+        },
+        (OPERATOR_ROLES, false) => Read::OperatorRole {
+            binding: given.required_path_value(BINDING)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,

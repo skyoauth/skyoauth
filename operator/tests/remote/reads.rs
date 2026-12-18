@@ -183,6 +183,28 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::egress_allowlist_entry(&id("egr_1")),
             "/admin/v1/egress-allowlist/egr_1",
         ),
+        (Request::operators_list(None), "/admin/v1/operators"),
+        (
+            Request::operators_list(Some(&id("adm_9"))),
+            "/admin/v1/operators?after=adm_9",
+        ),
+        (Request::operator(&id("adm_1")), "/admin/v1/operators/adm_1"),
+        (
+            Request::credentials_list(&id("adm_1"), Some(&id("crd_9"))),
+            "/admin/v1/operators/adm_1/credentials?after=crd_9",
+        ),
+        (
+            Request::credential(&id("adm_1"), &id("crd_1")),
+            "/admin/v1/operators/adm_1/credentials/crd_1",
+        ),
+        (
+            Request::operator_roles_list(None),
+            "/admin/v1/operator-roles",
+        ),
+        (
+            Request::operator_role(&id("arb_1")),
+            "/admin/v1/operator-roles/arb_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -320,6 +342,12 @@ fn a_body_over_its_cap_is_refused() {
         Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
         Request::egress_allowlist_list(None),
         Request::egress_allowlist_entry(&id("egr_1")),
+        Request::operators_list(None),
+        Request::operator(&id("adm_1")),
+        Request::credentials_list(&id("adm_1"), None),
+        Request::credential(&id("adm_1"), &id("crd_1")),
+        Request::operator_roles_list(None),
+        Request::operator_role(&id("arb_1")),
     ] {
         let at_cap = read(
             &request,
@@ -685,4 +713,111 @@ fn the_services_egress_bodies_are_read() {
     // Past its first entry, the page repeats the cursor's.
     assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_1"))).is_err());
     assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_0"))).is_ok());
+}
+
+/// The shared body `name`, received as the answer to `request`.
+fn received(request: &Request, name: &str) -> String {
+    let body = shared_body(name);
+    let run = read(
+        request,
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    assert_eq!(received.as_bytes(), body.as_bytes(), "{name}");
+    body
+}
+
+/// The names of `object`'s members.
+fn names(object: &Object) -> Vec<&str> {
+    object
+        .members()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+// Mutants: an operator's, a credential's or a role binding's shape
+// drifting from the service's (a member given another name, reordered,
+// missing or one more; a status, a role or a scope the service writes
+// refused; a time the service writes refused); the credential's public
+// identity or trust anchor reference not read as received; a revoked
+// credential refused; a page's array named otherwise, or its `next` (the
+// last element's ID, as the service writes a full page) refused.
+#[test]
+fn the_services_operator_bodies_are_read() {
+    let (adm, crd, arb) = (id("adm_1"), id("crd_1"), id("arb_1"));
+    let body = received(&Request::operator(&adm), "operator");
+    let operator = Object::operator(body.as_bytes(), &adm).unwrap();
+    assert_eq!(names(&operator), ["id", "status", "created_at"]);
+    assert_eq!(
+        *member(&operator, "created_at"),
+        Value::Number("1790000000123456".to_owned())
+    );
+
+    let body = received(&Request::operators_list(None), "operators_page");
+    let page = Page::operators(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "operators");
+    assert_eq!(page.next().map(PathValue::as_str), Some("adm_2"));
+    assert_eq!(*member(&page.objects()[1], "status"), text("disabled"));
+    assert!(Page::operators(body.as_bytes(), Some(&adm)).is_err());
+
+    let body = received(&Request::credential(&adm, &crd), "credential");
+    let credential = Object::credential(body.as_bytes(), &adm, &crd).unwrap();
+    assert_eq!(
+        names(&credential),
+        [
+            "id",
+            "admin_id",
+            "public_identity",
+            "trust_anchor_ref",
+            "status",
+            "revoked_at"
+        ]
+    );
+    assert_eq!(
+        *member(&credential, "public_identity"),
+        text("spki-sha256:280292eab9838fde657039d990410c3525af3bcf2882b2cbee438d905d6e877f")
+    );
+    assert_eq!(
+        *member(&credential, "trust_anchor_ref"),
+        text("deployment/operator-c\u{e9}a?a=\"b\"&c=\\d")
+    );
+    assert_eq!(*member(&credential, "status"), text("disabled"));
+    assert!(Object::credential(body.as_bytes(), &id("adm_2"), &crd).is_err());
+
+    let body = received(&Request::credentials_list(&adm, None), "credentials_page");
+    let page = Page::credentials(body.as_bytes(), &adm, None).unwrap();
+    assert_eq!(page.name(), "credentials");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(page.next(), None);
+    assert_eq!(
+        names(&page.objects()[0]),
+        ["id", "admin_id", "status", "revoked_at"]
+    );
+    assert_eq!(*member(&page.objects()[1], "revoked_at"), Value::Null);
+
+    for (name, role, tenant) in [
+        ("role_binding_instance", "security_admin", Value::Null),
+        ("role_binding_tenant", "trust_admin", text("ten_a")),
+    ] {
+        let asked = if tenant == Value::Null {
+            &arb
+        } else {
+            &id("arb_2")
+        };
+        let body = received(&Request::operator_role(asked), name);
+        let binding = Object::operator_role(body.as_bytes(), asked).unwrap();
+        assert_eq!(
+            names(&binding),
+            ["id", "admin_id", "role", "tenant_id", "status", "revision"]
+        );
+        assert_eq!(*member(&binding, "role"), text(role));
+        assert_eq!(*member(&binding, "tenant_id"), tenant);
+    }
+
+    let body = received(&Request::operator_roles_list(None), "operator_roles_page");
+    let page = Page::operator_roles(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "operator_roles");
+    assert_eq!(page.next().map(PathValue::as_str), Some("arb_3"));
+    assert_eq!(*member(&page.objects()[1], "role"), text("auditor"));
 }

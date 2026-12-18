@@ -660,8 +660,9 @@ mod tests {
     /// characters the writer escapes, a non-ASCII one and an integer past
     /// 2^53), each with the real digest of its envelope, a trust source,
     /// two keyset versions, the instance security policy and a pending
-    /// toggle of it, an egress allowlist entry and a page of two, and a
-    /// pending egress allowlist create and enable
+    /// toggle of it, an egress allowlist entry and a page of two, a
+    /// pending egress allowlist create and enable, and an operator, a
+    /// credential, two role bindings and a page of each
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -670,10 +671,12 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         use crate::admin_http::objects::{
-            EgressEntryObject, KeysetVersionObject, PolicyObject, SourceObject,
+            CredentialObject, CredentialSummaryObject, EgressEntryObject, KeysetVersionObject,
+            OperatorObject, PolicyObject, RoleBindingObject, SourceObject,
         };
         use crate::operation::OperationKind;
         use crate::persistence::registry::{
+            AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRole, AdminRoleBinding,
             AssertionProfile, EgressAllowlistEntry, EgressPurpose, InstanceSecurityPolicy,
             ReplayMode, Status, TrustKeysetVersion, TrustSource, TrustSourceKind,
         };
@@ -861,7 +864,92 @@ mod tests {
                 "crd_3",
             ),
         );
+        // The operator reads (S9b PR 5a): an operator and a page of two
+        // with `next` set, as the list writes a full page; a revoked
+        // credential, whole, its trust anchor reference with characters the
+        // writer escapes and a non-ASCII one, and a last page of two
+        // summaries of the same operator; an instance and a tenant role
+        // binding, and a full page of two.
+        let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
+        let operator = |id: &str, status| {
+            OperatorObject::try_from(AdminIdentity {
+                id: id.into(),
+                status,
+                created_at: at(1_790_000_000_123_456),
+            })
+            .unwrap()
+        };
+        let summary = |id: &str, status, revoked_at| {
+            CredentialSummaryObject::try_from(AdminCredentialSummary {
+                id: id.into(),
+                admin_id: "adm_1".into(),
+                status,
+                revoked_at,
+            })
+            .unwrap()
+        };
+        let binding = |id: &str, role, tenant_id: Option<&str>, status, revision| {
+            RoleBindingObject::from(AdminRoleBinding {
+                id: id.into(),
+                admin_id: "adm_1".into(),
+                role,
+                tenant_id: tenant_id.map(Into::into),
+                status,
+                revision,
+            })
+        };
+        let operator_one = operator("adm_1", Status::Enabled);
+        let operators_page = crate::admin_http::operators::tests::operators_page(
+            vec![
+                operator("adm_1", Status::Enabled),
+                operator("adm_2", Status::Disabled),
+            ],
+            Some("adm_2".into()),
+        );
+        let credential = CredentialObject::try_from(AdminCredential {
+            id: "crd_1".into(),
+            admin_id: "adm_1".into(),
+            public_identity:
+                "spki-sha256:280292eab9838fde657039d990410c3525af3bcf2882b2cbee438d905d6e877f"
+                    .into(),
+            trust_anchor_ref: "deployment/operator-c\u{e9}a?a=\"b\"&c=\\d".into(),
+            status: Status::Disabled,
+            revoked_at: Some(at(1_790_000_000_654_321)),
+        })
+        .unwrap();
+        let credentials_page = crate::admin_http::operators::tests::credentials_page(
+            vec![
+                summary("crd_1", Status::Disabled, Some(at(1_790_000_000_654_321))),
+                summary("crd_2", Status::Enabled, None),
+            ],
+            None,
+        );
+        let role_instance = binding("arb_1", AdminRole::SecurityAdmin, None, Status::Enabled, 1);
+        let role_tenant = binding(
+            "arb_2",
+            AdminRole::TrustAdmin,
+            Some("ten_a"),
+            Status::Disabled,
+            4,
+        );
+        let roles_page = crate::admin_http::operators::tests::roles_page(
+            vec![
+                binding("arb_1", AdminRole::SecurityAdmin, None, Status::Enabled, 1),
+                binding("arb_3", AdminRole::Auditor, None, Status::Disabled, 2),
+            ],
+            Some("arb_3".into()),
+        );
         for (name, written) in [
+            ("operator", serde_json::to_string(&operator_one)),
+            ("operators_page", serde_json::to_string(&operators_page)),
+            ("credential", serde_json::to_string(&credential)),
+            ("credentials_page", serde_json::to_string(&credentials_page)),
+            (
+                "role_binding_instance",
+                serde_json::to_string(&role_instance),
+            ),
+            ("role_binding_tenant", serde_json::to_string(&role_tenant)),
+            ("operator_roles_page", serde_json::to_string(&roles_page)),
             ("operation_instance", serde_json::to_string(&instance)),
             ("operation_tenant", serde_json::to_string(&tenant)),
             ("trust_source", serde_json::to_string(&source)),

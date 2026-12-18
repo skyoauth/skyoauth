@@ -81,6 +81,10 @@
 //! ([`write_egress`], each body the client's own), printed as a keyset
 //! version write's; its exit 5 names the allowlist read and the instance's
 //! open operations, and no message holds the destination.
+//!
+//! The operator, credential and role binding reads (S9b PR 5a: `remote
+//! operators`, `remote credentials` and `remote operator-roles`, `list` and
+//! `get`) are six more reads, printed the same way.
 
 use std::io::{self, Write as _};
 
@@ -164,6 +168,17 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Policy => Request::instance_security_policy(),
         Read::EgressEntries { after } => Request::egress_allowlist_list(after.as_ref()),
         Read::EgressEntry { entry } => Request::egress_allowlist_entry(entry),
+        Read::Operators { after } => Request::operators_list(after.as_ref()),
+        Read::Operator { operator } => Request::operator(operator),
+        Read::Credentials { operator, after } => {
+            Request::credentials_list(operator, after.as_ref())
+        }
+        Read::Credential {
+            operator,
+            credential,
+        } => Request::credential(operator, credential),
+        Read::OperatorRoles { after } => Request::operator_roles_list(after.as_ref()),
+        Read::OperatorRole { binding } => Request::operator_role(binding),
     };
     let shown = read_route(
         &tls,
@@ -215,6 +230,27 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
                 size,
             ),
             Read::EgressEntry { entry } => object(&Object::egress_entry(body, entry)?, conn.json),
+            Read::Operators { after } => {
+                page(&Page::operators(body, after.as_ref())?, conn.json, size)
+            }
+            Read::Operator { operator } => object(&Object::operator(body, operator)?, conn.json),
+            Read::Credentials { operator, after } => page(
+                &Page::credentials(body, operator, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Credential {
+                operator,
+                credential,
+            } => object(&Object::credential(body, operator, credential)?, conn.json),
+            Read::OperatorRoles { after } => page(
+                &Page::operator_roles(body, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::OperatorRole { binding } => {
+                object(&Object::operator_role(body, binding)?, conn.json)
+            }
         })
     });
     match shown {

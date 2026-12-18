@@ -581,13 +581,43 @@ pub(super) async fn list_roles(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use axum::{
         http::{StatusCode, header},
         response::IntoResponse,
     };
 
     use super::*;
+
+    /// The page of `operators` and `next`, as [`super::list_operators`]
+    /// builds one (the shared bodies' test in `operations.rs`).
+    pub(in crate::admin_http) fn operators_page(
+        operators: Vec<OperatorObject>,
+        next: Option<String>,
+    ) -> OperatorsPage {
+        OperatorsPage { operators, next }
+    }
+
+    /// The page of `credentials` and `next`, as
+    /// [`super::list_credentials`] builds one.
+    pub(in crate::admin_http) fn credentials_page(
+        credentials: Vec<CredentialSummaryObject>,
+        next: Option<String>,
+    ) -> CredentialsPage {
+        CredentialsPage { credentials, next }
+    }
+
+    /// The page of `operator_roles` and `next`, as [`super::list_roles`]
+    /// builds one.
+    pub(in crate::admin_http) fn roles_page(
+        operator_roles: Vec<RoleBindingObject>,
+        next: Option<String>,
+    ) -> RolesPage {
+        RolesPage {
+            operator_roles,
+            next,
+        }
+    }
 
     /// A list's store failure maps as on every other route: a
     /// [`RegistryError::Retry`] (`40001`, `40P01`) is 503 with

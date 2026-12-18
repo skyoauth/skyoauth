@@ -910,3 +910,467 @@ fn an_egress_allowlist_page_advances_and_ends_at_next() {
         assert_eq!(read_entries(&body, after), Err(SHAPE), "{body} {after:?}");
     }
 }
+
+/// The earliest stored time and one before it, the latest and one after
+/// it (`service/migrations/0007_registry_shape.sql` l.99-107).
+const EARLIEST: &str = "-210866803200000000";
+const BEFORE_EARLIEST: &str = "-210866803200000001";
+const LATEST: &str = "9223372036854775806";
+const AFTER_LATEST: &str = "9223372036854775807";
+
+/// A credential's public identity as the service derives one.
+const IDENTITY: &str =
+    "spki-sha256:280292eab9838fde657039d990410c3525af3bcf2882b2cbee438d905d6e877f";
+
+/// An operator, as the service's `OperatorObject` writes it.
+fn operator(id: &str) -> String {
+    format!(r#"{{"id":"{id}","status":"enabled","created_at":1790000000123456}}"#)
+}
+
+/// A credential `crd_1` of `adm_1`, whole, of `status` and `revoked_at`
+/// (JSON).
+fn credential(status: &str, revoked_at: &str) -> String {
+    format!(
+        r#"{{"id":"crd_1","admin_id":"adm_1","public_identity":"{IDENTITY}","trust_anchor_ref":"deployment/operator-ca","status":"{status}","revoked_at":{revoked_at}}}"#
+    )
+}
+
+/// A credential summary `id` of `adm_1`, of `status` and `revoked_at`.
+fn summary(id: &str, status: &str, revoked_at: &str) -> String {
+    format!(r#"{{"id":"{id}","admin_id":"adm_1","status":"{status}","revoked_at":{revoked_at}}}"#)
+}
+
+/// A role binding `arb_1` of `adm_1`, of `role` and `tenant` (JSON).
+fn binding(role: &str, tenant: &str) -> String {
+    format!(
+        r#"{{"id":"arb_1","admin_id":"adm_1","role":"{role}","tenant_id":{tenant},"status":"enabled","revision":1}}"#
+    )
+}
+
+/// The names of `object`'s members.
+fn names(object: &Object) -> Vec<&str> {
+    object.members().iter().map(|(n, _)| n.as_str()).collect()
+}
+
+/// An operator is exactly its three members, in the service's order: `id`
+/// a string of 1 to 255 bytes, `status` `enabled` or `disabled`,
+/// `created_at` an integer in the store's range of times; a get's `id`
+/// the `--operator`.
+// Mutants: a member's name, place or type not checked, or the count (one
+// more, one fewer); `status` not checked against its values; the time's
+// range dropped or off by one at either end, or a time not an integer in
+// its shortest form taken; an empty `id` taken; the `id` not compared with
+// `--operator`.
+#[test]
+fn an_operator_is_exactly_its_shape() {
+    let read = |body: &str, asked: &str| Object::operator(body.as_bytes(), &id(asked));
+    let good = operator("adm_1");
+    let object = read(&good, "adm_1").unwrap();
+    assert_eq!(names(&object), ["id", "status", "created_at"]);
+    assert_eq!(format!("{object:?}"), "Object(..)");
+    let created = r#""created_at":1790000000123456"#;
+    let at = |time: &str| with(&good, created, &format!(r#""created_at":{time}"#));
+    for body in [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        at(EARLIEST),
+        at(LATEST),
+        at("0"),
+        at("-1"),
+    ] {
+        assert!(read(&body, "adm_1").is_ok(), "{body}");
+    }
+    let bad = [
+        with(&good, r#""enabled""#, r#""Enabled""#),
+        with(&good, r#""enabled""#, r#""revoked""#),
+        with(&good, r#""enabled""#, "null"),
+        at(BEFORE_EARLIEST),
+        at(AFTER_LATEST),
+        at("9223372036854775808"),
+        at("-0"),
+        at("1.0"),
+        at("1e3"),
+        at(r#""1""#),
+        at("null"),
+        with(&good, r#""id":"adm_1""#, r#""id":"""#),
+        with(&good, r#""id":"adm_1""#, r#""id":1"#),
+        with(&good, r#""status""#, r#""state""#),
+        with(&good, r#""created_at""#, r#""created""#),
+        with(&good, r#""status":"enabled","#, ""),
+        with(&good, &format!(",{created}"), ""),
+        with(&good, "}", r#","revision":1}"#),
+        with(
+            &good,
+            r#""id":"adm_1","status":"enabled""#,
+            r#""status":"enabled","id":"adm_1""#,
+        ),
+        format!("[{good}]"),
+        String::new(),
+    ];
+    for body in &bad {
+        assert_eq!(read(body, "adm_1").unwrap_err(), SHAPE, "{body}");
+    }
+    for asked in ["adm_2", "adm_", "adm_10"] {
+        assert_eq!(read(&good, asked).unwrap_err(), SHAPE, "{asked}");
+    }
+}
+
+/// A credential read whole is exactly its six members, in the service's
+/// order: `id` and `admin_id` strings of 1 to 255 bytes, the `admin_id`
+/// the `--operator`; `public_identity` `spki-sha256:` and 64 lowercase
+/// hexadecimal digits; `trust_anchor_ref` a string the column holds (1 to
+/// 2048 bytes, no space, no control character) as received; `status`;
+/// `revoked_at` `null` or a stored time, set only when `disabled`
+/// (`service/migrations/0005_operator.sql` l.154-155); a get's `id` the
+/// `--credential`.
+// Mutants: a member's name, place or type not checked, or the count; the
+// summary's shape taken for a get; the public identity's prefix, length
+// (63, 65) or lowercase hexadecimal not checked; the reference's bound
+// dropped or off by one, an empty one, a space or a control character
+// taken, or a non-ASCII space refused; the pairing dropped, inverted, or
+// a disabled credential with no time refused; the time's range dropped;
+// the `admin_id` or the `id` not compared with the flags.
+#[test]
+fn a_credential_is_exactly_its_shape_and_revoked_only_if_disabled() {
+    let read = |body: &str, operator: &str, asked: &str| {
+        Object::credential(body.as_bytes(), &id(operator), &id(asked))
+    };
+    let good = credential("enabled", "null");
+    let object = read(&good, "adm_1", "crd_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "admin_id",
+            "public_identity",
+            "trust_anchor_ref",
+            "status",
+            "revoked_at"
+        ]
+    );
+    let anchor = r#""deployment/operator-ca""#;
+    let identity = |text: &str| with(&good, IDENTITY, text);
+    let reference = |text: &str| with(&good, anchor, &format!("\"{text}\""));
+    let digest = &IDENTITY["spki-sha256:".len()..];
+    let also_good = [
+        credential("disabled", "null"),
+        credential("disabled", "1790000000654321"),
+        credential("disabled", EARLIEST),
+        credential("disabled", LATEST),
+        identity(&format!("spki-sha256:{}", "f".repeat(64))),
+        identity(&format!("spki-sha256:{}", "0".repeat(64))),
+        reference("a"),
+        reference(&"a".repeat(2048)),
+        reference(&"\u{e9}".repeat(1024)),
+        reference("ca\u{a0}b\u{2028}c"),
+        reference(r#"ca/\"q\"\\x"#),
+    ];
+    for body in &also_good {
+        assert!(read(body, "adm_1", "crd_1").is_ok(), "{body}");
+    }
+    let bad = [
+        // Revoked, yet enabled; a time out of the store's range or not one.
+        credential("enabled", "1790000000654321"),
+        credential("enabled", "0"),
+        credential("disabled", BEFORE_EARLIEST),
+        credential("disabled", AFTER_LATEST),
+        credential("disabled", "-0"),
+        credential("disabled", "1.5"),
+        credential("disabled", r#""1""#),
+        credential("revoked", "null"),
+        credential("Disabled", "1"),
+        // The public identity: its prefix, its length, its digits.
+        identity(&format!("spki-sha256:{}", &digest[1..])),
+        identity(&format!("spki-sha256:{digest}0")),
+        identity(&format!("spki-sha256:{}A", &digest[1..])),
+        identity(&format!("spki-sha256:{}g", &digest[1..])),
+        identity(&format!("spki-sha256:{}\u{e9}", &digest[2..])),
+        identity(&format!("SPKI-SHA256:{digest}")),
+        identity(&format!("spki-sha384:{digest}")),
+        identity(&format!("spki-sha256{digest}")),
+        identity(&format!(" spki-sha256:{digest}")),
+        identity(digest),
+        identity("spki-sha256:"),
+        identity(""),
+        with(&good, &format!("\"{IDENTITY}\""), "null"),
+        // The reference: empty, one byte over, a space, a control
+        // character, not a string.
+        reference(""),
+        reference(&"a".repeat(2049)),
+        reference(&format!("{}a", "\u{e9}".repeat(1024))),
+        reference("operator ca"),
+        reference("ca\\t"),
+        reference("ca\\n"),
+        reference("ca\u{7f}"),
+        reference("ca\u{85}"),
+        reference("ca\\u0000"),
+        with(&good, anchor, "null"),
+        with(&good, anchor, "7"),
+        // The IDs.
+        with(&good, r#""id":"crd_1""#, r#""id":"""#),
+        with(&good, r#""admin_id":"adm_1""#, r#""admin_id":"""#),
+        with(&good, r#""admin_id":"adm_1""#, r#""admin_id":null"#),
+        // The names, the order and the count.
+        with(&good, r#""public_identity""#, r#""identity""#),
+        with(&good, r#""trust_anchor_ref""#, r#""trust_anchor""#),
+        with(&good, &format!(r#""public_identity":"{IDENTITY}","#), ""),
+        with(&good, &format!(r#""trust_anchor_ref":{anchor},"#), ""),
+        with(&good, r#","revoked_at":null"#, ""),
+        with(&good, "}", r#","key_algorithm":"ed25519"}"#),
+        summary("crd_1", "enabled", "null"),
+        format!("[{good}]"),
+    ];
+    for body in &bad {
+        assert_eq!(read(body, "adm_1", "crd_1").unwrap_err(), SHAPE, "{body}");
+    }
+    // The credential asked for, of the operator asked for.
+    for (operator, asked) in [("adm_2", "crd_1"), ("adm_", "crd_1"), ("adm_1", "crd_2")] {
+        assert_eq!(
+            read(&good, operator, asked).unwrap_err(),
+            SHAPE,
+            "{operator} {asked}"
+        );
+    }
+}
+
+/// A role binding is exactly its six members, in the service's order: `id`
+/// and `admin_id` strings of 1 to 255 bytes, `role` one of the five stored
+/// names, `tenant_id` `null` or a string of 1 to 255 bytes, `status`,
+/// `revision` an integer of at least 1; its scope one its role takes
+/// (`service/migrations/0005_operator.sql` l.183-184): `security_admin`
+/// the instance's only, the three tenant roles a tenant's only, `auditor`
+/// either; a get's `id` the `--binding`.
+// Mutants: a member's name, place or type not checked, or the count; a
+// role name dropped, added or compared loosely; the scope check dropped,
+// inverted, or `auditor` held to one scope; an empty `tenant_id` taken or
+// its bound dropped or off by one; an empty `admin_id` taken or its bound
+// dropped; `revision` taken at 0; the `id` not compared with `--binding`.
+#[test]
+fn a_role_binding_is_exactly_its_shape_and_scope() {
+    let read = |body: &str, asked: &str| Object::operator_role(body.as_bytes(), &id(asked));
+    let good = binding("auditor", "null");
+    let object = read(&good, "arb_1").unwrap();
+    assert_eq!(
+        names(&object),
+        ["id", "admin_id", "role", "tenant_id", "status", "revision"]
+    );
+    let tenant = r#""ten_a""#;
+    for (role, instance, tenant_scope) in [
+        ("security_admin", true, false),
+        ("trust_admin", false, true),
+        ("client_admin", false, true),
+        ("provider_admin", false, true),
+        ("auditor", true, true),
+    ] {
+        assert_eq!(
+            read(&binding(role, "null"), "arb_1").is_ok(),
+            instance,
+            "{role}"
+        );
+        assert_eq!(
+            read(&binding(role, tenant), "arb_1").is_ok(),
+            tenant_scope,
+            "{role}"
+        );
+    }
+    for role in [
+        "Security_admin",
+        "security-admin",
+        "admin",
+        "operator",
+        "auditors",
+        "",
+    ] {
+        for scope in ["null", tenant] {
+            let body = binding(role, scope);
+            assert_eq!(read(&body, "arb_1").unwrap_err(), SHAPE, "{body}");
+        }
+    }
+    let at = |member: &str, from: &str, to: &str| {
+        with(
+            &good,
+            &format!(r#""{member}":{from}"#),
+            &format!(r#""{member}":{to}"#),
+        )
+    };
+    let longest = format!("\"{}\"", "a".repeat(255));
+    let longer = format!("\"{}\"", "a".repeat(256));
+    for body in [
+        at("tenant_id", "null", &longest),
+        at("tenant_id", "null", r#""t""#),
+        at("admin_id", r#""adm_1""#, &longest),
+        at("status", r#""enabled""#, r#""disabled""#),
+        at("revision", "1", "9223372036854775807"),
+    ] {
+        assert!(read(&body, "arb_1").is_ok(), "{body}");
+    }
+    let bad = [
+        at("tenant_id", "null", r#""""#),
+        at("tenant_id", "null", &longer),
+        at("tenant_id", "null", "1"),
+        at("tenant_id", "null", r#"["ten_a"]"#),
+        at("admin_id", r#""adm_1""#, r#""""#),
+        at("admin_id", r#""adm_1""#, &longer),
+        at("admin_id", r#""adm_1""#, "null"),
+        at("role", r#""auditor""#, "null"),
+        at("status", r#""enabled""#, r#""Disabled""#),
+        at("revision", "1", "0"),
+        at("revision", "1", "-1"),
+        at("revision", "1", r#""1""#),
+        at("revision", "1", "null"),
+        at("id", r#""arb_1""#, r#""""#),
+        with(&good, r#""role""#, r#""roles""#),
+        with(&good, r#""tenant_id""#, r#""tenant""#),
+        with(&good, r#","tenant_id":null"#, ""),
+        with(&good, r#","revision":1"#, ""),
+        with(&good, "}", r#","x":1}"#),
+        with(
+            &good,
+            r#""role":"auditor","tenant_id":null"#,
+            r#""tenant_id":null,"role":"auditor""#,
+        ),
+        format!("[{good}]"),
+    ];
+    for body in &bad {
+        assert_eq!(read(body, "arb_1").unwrap_err(), SHAPE, "{body}");
+    }
+    for asked in ["arb_2", "arb_", "arb_10"] {
+        assert_eq!(read(&good, asked).unwrap_err(), SHAPE, "{asked}");
+    }
+}
+
+/// A page's read of a body after its cursor: the page's length.
+type PageRead<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<usize, RemoteError>;
+
+/// The rule of a page of `name`, its element of ID `id` from `element`,
+/// read by `read` after its cursor (its length): as an egress allowlist
+/// page's ([`an_egress_allowlist_page_advances_and_ends_at_next`]).
+fn advances_and_ends_at_next(name: &str, element: &dyn Fn(&str) -> String, read: PageRead<'_>) {
+    let page = |ids: &[&str], next: &str| {
+        let objects: Vec<String> = ids.iter().map(|id| element(id)).collect();
+        format!(r#"{{"{name}":[{}],"next":{next}}}"#, objects.join(","))
+    };
+    let longest = format!("x_{}", "a".repeat(253));
+    let longer = format!("{longest}a");
+    assert_eq!((longest.len(), longer.len()), (255, 256));
+    for (body, after, length) in [
+        (page(&["x_1", "x_2"], r#""x_2""#), None, 2),
+        (page(&["x_1", "x_2"], "null"), None, 2),
+        (page(&["x_2", "x_3"], r#""x_3""#), Some("x_1"), 2),
+        (page(&["x_10", "x_2"], "null"), Some("x_1"), 2),
+        (page(&[], "null"), None, 0),
+        (page(&[], "null"), Some("x_9"), 0),
+        (page(&["x_1", &longest], "null"), None, 2),
+    ] {
+        assert_eq!(read(&body, after), Ok(length), "{body} {after:?}");
+    }
+    let good = element("x_1");
+    for (body, after) in [
+        (page(&[""], "null"), None),
+        (page(&["x_1", &longer], "null"), None),
+        (page(&[&longest], &format!("\"{longest}\"")), None),
+        (page(&["x_1", "x_2"], r#""x_1""#), None),
+        (page(&["x_1", "x_2"], r#""x_3""#), None),
+        (page(&[], r#""x_1""#), None),
+        (page(&["x_1"], r#""--x""#), None),
+        (page(&["x_1"], "1"), None),
+        (page(&["x_1", "x_2"], "null"), Some("x_1")),
+        (page(&["x_2"], "null"), Some("x_3")),
+        (page(&["x_2", "x_2"], "null"), None),
+        (page(&["x_3", "x_2"], "null"), None),
+        (format!(r#"{{"{name}":[{good},7],"next":null}}"#), None),
+        (
+            format!(r#"{{"{name}":[{good}],"next":null,"limit":1}}"#),
+            None,
+        ),
+        (format!(r#"{{"next":null,"{name}":[{good}]}}"#), None),
+        (format!(r#"{{"{name}":[{good}]}}"#), None),
+        (
+            format!(r#"{{"egress_allowlist":[{good}],"next":null}}"#),
+            None,
+        ),
+        (format!(r#"{{"{name}":{good},"next":null}}"#), None),
+    ] {
+        assert_eq!(read(&body, after), Err(SHAPE), "{body} {after:?}");
+    }
+}
+
+/// An operators page: `operators` then `next`, each element an operator,
+/// the page rule of an egress allowlist page.
+// Mutants: the array's name; an element not checked (a time out of range);
+// the page rule not applied (`advances`).
+#[test]
+fn an_operators_page_advances_and_ends_at_next() {
+    let read = |body: &str, after: Option<&str>| {
+        Page::operators(body.as_bytes(), after.map(id).as_ref()).map(|page| page.objects().len())
+    };
+    advances_and_ends_at_next("operators", &operator, &read);
+    let body = format!(r#"{{"operators":[{}],"next":null}}"#, operator("adm_1"));
+    let page = Page::operators(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "operators");
+    let bad = with(&body, "1790000000123456", AFTER_LATEST);
+    assert_eq!(read(&bad, None), Err(SHAPE));
+}
+
+/// A credentials page: `credentials` then `next`, each element a summary
+/// of the `--operator`, revoked only if disabled, the page rule of an
+/// egress allowlist page.
+// Mutants: the array's name; the summary's shape not checked (a whole
+// credential taken); the `admin_id` not compared with `--operator`; the
+// pairing not applied to an element; the page rule not applied.
+#[test]
+fn a_credentials_page_is_of_its_operator_and_advances() {
+    let read_of = |operator: &str, body: &str, after: Option<&str>| {
+        Page::credentials(body.as_bytes(), &id(operator), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("adm_1", body, after);
+    let element = |id: &str| summary(id, "disabled", "1790000000654321");
+    advances_and_ends_at_next("credentials", &element, &read);
+    let page =
+        |elements: &[String]| format!(r#"{{"credentials":[{}],"next":null}}"#, elements.join(","));
+    let good = page(&[
+        summary("crd_1", "disabled", "1"),
+        summary("crd_2", "enabled", "null"),
+        summary("crd_3", "disabled", "null"),
+    ]);
+    assert_eq!(read(&good, None), Ok(3));
+    let named = Page::credentials(good.as_bytes(), &id("adm_1"), None).unwrap();
+    assert_eq!(named.name(), "credentials");
+    assert_eq!(read_of("adm_2", &good, None), Err(SHAPE));
+    for bad in [
+        page(&[summary("crd_1", "enabled", "1")]),
+        page(&[summary("crd_1", "disabled", AFTER_LATEST)]),
+        page(&[credential("disabled", "1")]),
+        page(&[with(&summary("crd_1", "enabled", "null"), "adm_1", "adm_2")]),
+    ] {
+        assert_eq!(read(&bad, None), Err(SHAPE), "{bad}");
+    }
+}
+
+/// A role bindings page: `operator_roles` then `next`, each element a
+/// binding of a scope its role takes, the page rule of an egress allowlist
+/// page.
+// Mutants: the array's name; the scope not checked on an element; the
+// page rule not applied.
+#[test]
+fn an_operator_roles_page_advances_and_ends_at_next() {
+    let read = |body: &str, after: Option<&str>| {
+        Page::operator_roles(body.as_bytes(), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let element = |id: &str| with(&binding("trust_admin", r#""ten_a""#), "arb_1", id);
+    advances_and_ends_at_next("operator_roles", &element, &read);
+    let body = format!(
+        r#"{{"operator_roles":[{},{}],"next":null}}"#,
+        binding("security_admin", "null"),
+        with(&binding("auditor", r#""ten_a""#), "arb_1", "arb_2")
+    );
+    let page = Page::operator_roles(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "operator_roles");
+    assert_eq!(page.objects().len(), 2);
+    let bad = format!(
+        r#"{{"operator_roles":[{}],"next":null}}"#,
+        binding("security_admin", r#""ten_a""#)
+    );
+    assert_eq!(read(&bad, None), Err(SHAPE));
+}

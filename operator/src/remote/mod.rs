@@ -104,6 +104,16 @@
 //!   [`Written`]: the applied entry or the pending operation of
 //!   [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`]. A decision of an
 //!   operation of [`INSTANCE_KINDS`] with `--tenant` is never sent.
+//! - S9b PR 5a, the operator, credential and role binding reads: the
+//!   instance's routes ([`Request::operators_list`], [`Request::operator`],
+//!   [`Request::credentials_list`], [`Request::credential`],
+//!   [`Request::operator_roles_list`], [`Request::operator_role`]) and
+//!   their shapes ([`Object::operator`], [`Object::credential`],
+//!   [`Object::operator_role`], [`Page::operators`], [`Page::credentials`],
+//!   [`Page::operator_roles`]: a credential revoked only if disabled, a
+//!   binding's scope one its role takes, each page as an egress allowlist
+//!   page), read by [`read_route`] as the others. Their writes have no
+//!   command yet.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.

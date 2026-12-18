@@ -36,17 +36,34 @@
 //!   service's), `status` (`enabled` or `disabled`) and `revision` (an
 //!   integer of at least 1). It names no tenant: an entry is the
 //!   instance's.
+//! - An operator (S9b PR 5a): `id` (1 to [`MAX_ID_BYTES`] bytes), `status`
+//!   (`enabled` or `disabled`) and `created_at` (a stored time). No
+//!   revision (OQ-IR-16).
+//! - A credential: `id`, `admin_id` (each 1 to [`MAX_ID_BYTES`] bytes, the
+//!   `admin_id` the `--operator`), `public_identity` (`spki-sha256:` and
+//!   64 lowercase hexadecimal digits, [`is_public_identity`]),
+//!   `trust_anchor_ref` (a string the column can hold, as received: the
+//!   rule of an egress destination, [`is_destination`]), `status` and
+//!   `revoked_at` (`null` or a stored time, set only on a disabled
+//!   credential, [`is_revocation`]). A list's summary is the same without
+//!   `public_identity` and `trust_anchor_ref`.
+//! - A role binding: `id`, `admin_id`, `role` (a stored role name,
+//!   [`ROLES`]), `tenant_id` (`null` or 1 to [`MAX_ID_BYTES`] bytes; `null`
+//!   exactly for `security_admin`, either for `auditor`, [`is_scope`]),
+//!   `status` and `revision` (an integer of at least 1).
 //! - A page: `{"operations":[...],"next":...}`,
-//!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}` or
-//!   `{"egress_allowlist":[...],"next":...}`,
+//!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
+//!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
+//!   "next":...}`, `{"credentials":[...],"next":...}` or
+//!   `{"operator_roles":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
 //!   back, and the refusal is lifted in a follow-up PR, lead ruling
-//!   2026-12-18). A versions or an egress allowlist page's `next` is also
-//!   its last element's ID, as the service writes it, and its IDs strictly
-//!   increasing, each above the `--after` cursor, so that paging advances
-//!   ([`advances`]).
+//!   2026-12-18). A page's `next`, but an operations or a sources page's,
+//!   is also its last element's ID, as the service writes it, and its IDs
+//!   strictly increasing, each above the `--after` cursor, so that paging
+//!   advances ([`advances`]).
 //! - A `get`'s object has the `id` asked for.
 //!
 //! A body that is not of its shape is [`ReadFailure::Shape`] of the request:
@@ -69,8 +86,19 @@ enum Kind {
     NonEmpty,
     /// A string of at least one byte and at most this many.
     NonEmptyUpTo(usize),
+    /// A string as [`Kind::NonEmptyUpTo`], or `null`.
+    NonEmptyUpToOrNull(usize),
     /// An egress destination as the column stores one ([`is_destination`]).
     Destination,
+    /// A credential's trust anchor reference: its column's checks are a
+    /// destination's ([`is_destination`]).
+    Reference,
+    /// A credential's public identity ([`is_public_identity`]).
+    PublicIdentity,
+    /// A stored time ([`time`]).
+    Time,
+    /// A stored time, or `null`.
+    TimeOrNull,
     /// One of these strings.
     OneOf(&'static [&'static str]),
     /// An integer that a 64-bit signed integer holds.
@@ -174,7 +202,7 @@ const POLICY: [(&str, Kind); 6] = [
 /// The egress allowlist entry's members (`service/src/admin_http/objects.rs`,
 /// `EgressEntryObject`): no tenant.
 const EGRESS_ENTRY: [(&str, Kind); 5] = [
-    ("id", Kind::NonEmptyUpTo(MAX_ENTRY_ID_BYTES)),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     (
         "purpose",
         Kind::OneOf(&["oidc_discovery", "jwks", "token_review"]),
@@ -184,12 +212,76 @@ const EGRESS_ENTRY: [(&str, Kind); 5] = [
     ("revision", Kind::Positive),
 ];
 
-/// The longest egress entry `id`, in bytes: the column's bound
+/// The operator object's members (`service/src/admin_http/objects.rs`,
+/// `OperatorObject`; `service/migrations/0005_operator.sql` l.101-107, its
+/// time's range `service/migrations/0007_registry_shape.sql` l.99-102).
+const OPERATOR: [(&str, Kind); 3] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("created_at", Kind::Time),
+];
+
+/// The credential object's members (`service/src/admin_http/objects.rs`,
+/// `CredentialObject`; `service/migrations/0005_operator.sql` l.111-156,
+/// the revocation time's range `service/migrations/0007_registry_shape.sql`
+/// l.104-107). Its `admin_id` is an operator's `id`
+/// (`admin_credential_admin_id_fkey`), so non-empty too.
+const CREDENTIAL: [(&str, Kind); 6] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("admin_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("public_identity", Kind::PublicIdentity),
+    ("trust_anchor_ref", Kind::Reference),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revoked_at", Kind::TimeOrNull),
+];
+
+/// A credential as a list returns it (`CredentialSummaryObject`): the
+/// credential without its public identity and trust anchor reference.
+const CREDENTIAL_SUMMARY: [(&str, Kind); 4] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("admin_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revoked_at", Kind::TimeOrNull),
+];
+
+/// The role binding object's members (`service/src/admin_http/objects.rs`,
+/// `RoleBindingObject`; `service/migrations/0005_operator.sql` l.166-189).
+/// Its `tenant_id` is a tenant's `id` (`admin_role_binding_tenant_id_fkey`,
+/// non-empty by `service/migrations/0002_foundation.sql` l.72) or `null`.
+const ROLE_BINDING: [(&str, Kind); 6] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("admin_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("role", Kind::OneOf(&ROLES)),
+    ("tenant_id", Kind::NonEmptyUpToOrNull(MAX_ID_BYTES)),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
+/// The stored role names: the service's `AdminRole`
+/// (`service/src/persistence/registry/model.rs`), the column's check
+/// (`service/migrations/0005_operator.sql` l.174-176).
+const ROLES: [&str; 5] = [
+    "security_admin",
+    "trust_admin",
+    "client_admin",
+    "provider_admin",
+    "auditor",
+];
+
+/// The longest ID, in bytes: the columns' bound
 /// (`service/migrations/0005_operator.sql` l.65-66,
-/// `egress_allowlist_entry_id_octet_length_check`,
-/// `octet_length(id) <= 255`; non-empty by
-/// `service/migrations/0002_foundation.sql` l.310, `CHECK (id <> '')`).
-const MAX_ENTRY_ID_BYTES: usize = 255;
+/// `egress_allowlist_entry_id_octet_length_check`, an egress entry's;
+/// l.103-104, l.113-117, l.168-172 and l.178-179, an operator's, a
+/// credential's, a role binding's, their `admin_id` and a binding's
+/// `tenant_id`: each `octet_length(...) <= 255`). An ID is non-empty
+/// (`service/migrations/0002_foundation.sql` l.310, an egress entry's
+/// `CHECK (id <> '')`; `service/migrations/0005_operator.sql` l.102, l.112
+/// and l.167).
+const MAX_ID_BYTES: usize = 255;
+
+/// The prefix of a credential's public identity: a copy of the service's
+/// `PUBLIC_IDENTITY_PREFIX` (`service/src/identity.rs`).
+const PUBLIC_IDENTITY_PREFIX: &str = "spki-sha256:";
 
 /// The longest `exact_destination`, in bytes: a copy of the service's
 /// `MAX_DESTINATION_BYTES` (`service/src/admin/egress.rs`), the column's
@@ -235,6 +327,14 @@ const SOURCES: &str = "sources";
 const VERSIONS: &str = "versions";
 /// The name of the egress allowlist page's array.
 const EGRESS_ALLOWLIST: &str = "egress_allowlist";
+/// The name of the operators page's array.
+const OPERATORS: &str = "operators";
+/// The name of an operator's credentials page's array.
+const CREDENTIALS: &str = "credentials";
+/// The name of the role bindings page's array.
+const OPERATOR_ROLES: &str = "operator_roles";
+/// The member that names a credential's operator.
+const ADMIN_ID: &str = "admin_id";
 /// The name of a page's cursor.
 const NEXT: &str = "next";
 /// The member that names an object's tenant.
@@ -308,11 +408,7 @@ impl Object {
         version: &PathValue,
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
-        let object = parse(body)
-            .and_then(|value| checked(value, &KEYSET_VERSION, &pinned))
-            .filter(|object| object.is(version) && in_window(object.members()))
-            .ok_or(SHAPE)?;
-        Ok(object)
+        one(body, &KEYSET_VERSION, &pinned, version, in_window)
     }
 
     /// The instance security policy of the instance `instance` (the
@@ -340,11 +436,48 @@ impl Object {
     /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
     /// is not that entry's object.
     pub fn egress_entry(body: &[u8], entry: &PathValue) -> Result<Self, RemoteError> {
-        let object = parse(body)
-            .and_then(|value| checked(value, &EGRESS_ENTRY, &[]))
-            .filter(|object| object.is(entry))
-            .ok_or(SHAPE)?;
-        Ok(object)
+        one(body, &EGRESS_ENTRY, &[], entry, |_| true)
+    }
+
+    /// The operator `operator`, from the body of
+    /// `GET /admin/v1/operators/{admin}`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that operator's object.
+    pub fn operator(body: &[u8], operator: &PathValue) -> Result<Self, RemoteError> {
+        one(body, &OPERATOR, &[], operator, |_| true)
+    }
+
+    /// The credential `credential` of the operator `operator` (its
+    /// `admin_id`), whole, from the body of
+    /// `GET /admin/v1/operators/{admin}/credentials/{credential}`: revoked
+    /// only if disabled (`is_revocation`).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that credential's object.
+    pub fn credential(
+        body: &[u8],
+        operator: &PathValue,
+        credential: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(ADMIN_ID, &text(operator))];
+        one(body, &CREDENTIAL, &pinned, credential, is_revocation)
+    }
+
+    /// The role binding `binding`, from the body of
+    /// `GET /admin/v1/operator-roles/{binding}`: its scope one its role
+    /// takes (`is_scope`).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that binding's object.
+    pub fn operator_role(body: &[u8], binding: &PathValue) -> Result<Self, RemoteError> {
+        one(body, &ROLE_BINDING, &[], binding, is_scope)
     }
 
     /// The object's members, in the service's order.
@@ -492,16 +625,7 @@ impl Page {
         after: Option<&PathValue>,
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
-        let page = page(body, VERSIONS, &KEYSET_VERSION, &pinned)?;
-        let windows = page
-            .objects
-            .iter()
-            .all(|object| in_window(object.members()));
-        if windows && advances(&page, after) {
-            Ok(page)
-        } else {
-            Err(SHAPE)
-        }
+        advancing(body, VERSIONS, &KEYSET_VERSION, &pinned, after, in_window)
     }
 
     /// A page of the instance's egress allowlist entries after the cursor
@@ -517,16 +641,56 @@ impl Page {
     /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
     /// is not such a page.
     pub fn egress_allowlist(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
-        let page = page(body, EGRESS_ALLOWLIST, &EGRESS_ENTRY, &[])?;
-        if advances(&page, after) {
-            Ok(page)
-        } else {
-            Err(SHAPE)
-        }
+        advancing(body, EGRESS_ALLOWLIST, &EGRESS_ENTRY, &[], after, |_| true)
     }
 
-    /// The name of the page's array: `operations`, `sources`, `versions`
-    /// or `egress_allowlist`.
+    /// A page of the instance's operators after the cursor `after`, from
+    /// the body of `GET /admin/v1/operators`, with an egress allowlist
+    /// page's rule (`advances`; the service sets `next` when the page is
+    /// full).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn operators(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
+        advancing(body, OPERATORS, &OPERATOR, &[], after, |_| true)
+    }
+
+    /// A page of the credentials of the operator `operator` after the
+    /// cursor `after`, as summaries, from the body of
+    /// `GET /admin/v1/operators/{admin}/credentials`: each of that
+    /// operator (its `admin_id`), revoked only if disabled
+    /// (`is_revocation`), with an egress allowlist page's rule.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn credentials(
+        body: &[u8],
+        operator: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(ADMIN_ID, &text(operator))];
+        let shape = &CREDENTIAL_SUMMARY;
+        advancing(body, CREDENTIALS, shape, &pinned, after, is_revocation)
+    }
+
+    /// A page of the role bindings after the cursor `after`, from the body
+    /// of `GET /admin/v1/operator-roles`: each of a scope its role takes
+    /// (`is_scope`), with an egress allowlist page's rule.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn operator_roles(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
+        advancing(body, OPERATOR_ROLES, &ROLE_BINDING, &[], after, is_scope)
+    }
+
+    /// The name of the page's array: `operations`, `sources`, `versions`,
+    /// `egress_allowlist`, `operators`, `credentials` or `operator_roles`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -605,8 +769,8 @@ fn time(value: &Value) -> Option<i64> {
 
 /// Whether `page` advances past the cursor `after`: its elements' IDs
 /// strictly increasing byte-wise, the first above `after` when given, and
-/// its `next`, when set, its last element's ID. A versions page's rule and
-/// an egress allowlist page's.
+/// its `next`, when set, its last element's ID. The rule of every page but
+/// an operations or a sources page ([`advancing`]).
 fn advances(page: &Page, after: Option<&PathValue>) -> bool {
     let mut previous = after.map(PathValue::as_str);
     for object in &page.objects {
@@ -642,10 +806,87 @@ fn is_sink(members: &[(String, Value)]) -> bool {
     }
 }
 
+/// Whether the credential of `members` (of [`CREDENTIAL`]'s or
+/// [`CREDENTIAL_SUMMARY`]'s shape) is revoked only if disabled: the
+/// store's `admin_credential_revoked_disabled_check`
+/// (`service/migrations/0005_operator.sql` l.154-155, `revoked_at IS NULL
+/// OR status = 'disabled'`). A disabled credential with no revocation time
+/// passes, as the column takes it, though the service's writes set both.
+fn is_revocation(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| json::member_in(members, name);
+    member("revoked_at") == Some(&Value::Null)
+        || member("status").and_then(Value::as_str) == Some("disabled")
+}
+
+/// Whether the role binding of `members` (of [`ROLE_BINDING`]'s shape) has
+/// a scope its role takes: the store's `admin_role_binding_scope_check`
+/// (`service/migrations/0005_operator.sql` l.183-184, `role = 'auditor' OR
+/// (tenant_id IS NULL) = (role = 'security_admin')`): `security_admin`
+/// the instance's only, `trust_admin`, `client_admin` and `provider_admin`
+/// a tenant's only, `auditor` either.
+fn is_scope(members: &[(String, Value)]) -> bool {
+    let role = json::member_in(members, "role").and_then(Value::as_str);
+    let instance = json::member_in(members, TENANT_ID) == Some(&Value::Null);
+    role == Some("auditor") || instance == (role == Some("security_admin"))
+}
+
+/// Whether `text` is a credential's public identity as the service derives
+/// one (`canonical_public_identity`, `service/src/identity.rs`):
+/// [`PUBLIC_IDENTITY_PREFIX`] and the 64 lowercase hexadecimal digits of a
+/// SHA-256 digest. The column takes any string of 1 to 2048 bytes
+/// (`service/migrations/0005_operator.sql` l.127-129), but no write of the
+/// service stores another: only its `test-support` bootstrap input does.
+fn is_public_identity(text: &str) -> bool {
+    text.strip_prefix(PUBLIC_IDENTITY_PREFIX)
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 /// Whether `value` is an object of `shape` whose `tenant_id` is `tenant`'s
 /// ([`tenant_of`]); checked borrowed, nothing copied.
 fn is_of(value: &Value, shape: &[(&str, Kind)], tenant: Option<&PathValue>) -> bool {
     matches!(value, Value::Object(members) if fits(members, shape, &[(TENANT_ID, &tenant_of(tenant))]))
+}
+
+/// The members of a checked object, for a rule beyond their kinds.
+type Rule = fn(&[(String, Value)]) -> bool;
+
+/// The object `id` of `shape` in `body`, its members named in `pinned` of
+/// their values there, `rule` holding of it: a `get`'s object.
+fn one(
+    body: &[u8],
+    shape: &[(&str, Kind)],
+    pinned: &[(&str, &Value)],
+    id: &PathValue,
+    rule: Rule,
+) -> Result<Object, RemoteError> {
+    parse(body)
+        .and_then(|value| checked(value, shape, pinned))
+        .filter(|object| object.is(id) && rule(object.members()))
+        .ok_or(SHAPE)
+}
+
+/// The page named `name` of `body` ([`page`]) after the cursor `after`,
+/// `rule` holding of each element, that [`advances`].
+fn advancing(
+    body: &[u8],
+    name: &'static str,
+    shape: &[(&str, Kind)],
+    pinned: &[(&str, &Value)],
+    after: Option<&PathValue>,
+    rule: Rule,
+) -> Result<Page, RemoteError> {
+    let page = page(body, name, shape, pinned)?;
+    let ruled = page.objects.iter().all(|object| rule(object.members()));
+    if ruled && advances(&page, after) {
+        Ok(page)
+    } else {
+        Err(SHAPE)
+    }
 }
 
 /// The page named `name` of `body`, its elements objects of `shape` whose
@@ -723,15 +964,23 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
 fn is(value: &Value, kind: Kind) -> bool {
     match (kind, value) {
         (Kind::NonEmpty, Value::String(text)) => !text.is_empty(),
-        (Kind::NonEmptyUpTo(most), Value::String(text)) => !text.is_empty() && text.len() <= most,
-        (Kind::Destination, Value::String(text)) => is_destination(text),
+        (Kind::NonEmptyUpTo(most) | Kind::NonEmptyUpToOrNull(most), Value::String(text)) => {
+            !text.is_empty() && text.len() <= most
+        }
+        (Kind::Destination | Kind::Reference, Value::String(text)) => is_destination(text),
+        (Kind::PublicIdentity, Value::String(text)) => is_public_identity(text),
+        (Kind::Time | Kind::TimeOrNull, Value::Number(text)) => {
+            is_integer(text) && time(value).is_some()
+        }
         (Kind::Text | Kind::TextOrNull, Value::String(_))
         | (
             Kind::TextOrNull
             | Kind::IntegerOrNull
             | Kind::BoolOrNull
             | Kind::TextsOrNull
-            | Kind::ObjectOrNull,
+            | Kind::ObjectOrNull
+            | Kind::NonEmptyUpToOrNull(_)
+            | Kind::TimeOrNull,
             Value::Null,
         )
         | (Kind::Bool | Kind::BoolOrNull, Value::Bool(_))

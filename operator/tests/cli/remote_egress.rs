@@ -180,7 +180,7 @@ fn the_help_shows_the_egress_reads() {
         "skyoauth-operator remote egress-allowlist list CONN [--after ID] (Unix only)",
         "skyoauth-operator remote egress-allowlist get CONN --entry ID    (Unix only)",
         "remote egress-allowlist\nreads the instance's egress allowlist (no --tenant)",
-        "--keyset, --version, --entry and --after are IDs: 1 to 128",
+        "--keyset, --version, --entry,\n--operator, --credential, --binding and --after are IDs: 1 to 128",
         "an entry's\nexact_destination at most 2048 bytes",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
