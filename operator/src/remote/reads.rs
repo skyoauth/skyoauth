@@ -239,6 +239,18 @@ impl Object {
         is_of(value, &KEYSET_VERSION, tenant)
     }
 
+    /// Whether `value` is a version of the keyset `keyset` of `tenant`, as
+    /// a `get` reads one (a keyset version write's applied `object`,
+    /// [`super::keyset_write`]); checked borrowed.
+    pub(crate) fn is_keyset_version_in(
+        value: &Value,
+        tenant: &PathValue,
+        keyset: &PathValue,
+    ) -> bool {
+        let pinned = [(TENANT_ID, &text(tenant)), (KEYSET_ID, &text(keyset))];
+        matches!(value, Value::Object(members) if fits(members, &KEYSET_VERSION, &pinned))
+    }
+
     /// Whether `value` is an operation object of the instance (no
     /// `tenant`) or of `tenant`, as a `get` reads one (a write's pending
     /// `operation`, [`super::source_write`]); checked borrowed.

@@ -1,0 +1,1072 @@
+//! The keyset version writes (docs/proposals/operator-cli-remote.md, S9b
+//! PR 2b: `remote keyset-versions create`, `enable` and `disable`), run as
+//! a process.
+//!
+//! Portable: their usage errors (exit 2, before any file is read), each
+//! write's own flags (`--acknowledge-widening` refused by a disable), each
+//! write's class's shortest waits (a create's 91 s, an enable's and a
+//! disable's 51 s), and the help. Unix: the create's `--body` file's
+//! refusals before any connection (3 for the file over 131,072 bytes or
+//! over them with the acknowledgement, 1 for its syntax, 2 for
+//! `acknowledge_widening` in it), and a file of exactly 131,072 bytes sent
+//! as it is; against `exchange`'s in-process TLS server, the applied
+//! version and `result: applied`, the pending operation with `result:
+//! pending, not applied` first, each failure's exit code and lines (1 with
+//! its hint, 5 with the reads that reconcile it), and exit 3 or 5 when the
+//! output cannot be written. Every run is checked as `super::remote::remote`
+//! checks one, and also never to print a byte of the body file: a value in
+//! its keys and one in its provenance, in every path.
+
+use std::ffi::OsString;
+
+use super::{
+    HINT, Run,
+    remote::{ENDPOINT, INSTANCE, remote, usage},
+};
+
+/// A file that does not exist: a usage error comes before it is read.
+const NONE: &str = "no-such-file";
+
+/// Each write, with the flags that make it parse.
+const WRITES: [(&str, &[&str]); 3] = [
+    (
+        "create",
+        &["--tenant", "ten_a", "--keyset", "kset_1", "--body", NONE],
+    ),
+    (
+        "enable",
+        &[
+            "--tenant",
+            "ten_a",
+            "--keyset",
+            "kset_1",
+            "--version",
+            "kver_1",
+            "--expected-revision",
+            "7",
+        ],
+    ),
+    (
+        "disable",
+        &[
+            "--tenant",
+            "ten_a",
+            "--keyset",
+            "kset_1",
+            "--version",
+            "kver_1",
+            "--expected-revision",
+            "7",
+        ],
+    ),
+];
+
+/// `remote keyset-versions WRITE` with CONN at `endpoint` and the files
+/// `ca`, `cert` and `key`, then `more`.
+fn write(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> =
+        ["remote", "keyset-versions", command, "--endpoint", endpoint]
+            .iter()
+            .map(OsString::from)
+            .collect();
+    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
+        arguments.push(flag.into());
+        arguments.push(path.clone());
+    }
+    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
+    arguments.extend(more.iter().map(OsString::from));
+    arguments
+}
+
+/// [`write`] at [`ENDPOINT`] with files that do not exist.
+fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
+    let none = OsString::from(NONE);
+    write(command, ENDPOINT, [&none, &none, &none], more)
+}
+
+/// The run of a write whose flags parse: off Unix exit 2 with its fixed
+/// text; on Unix exit 3, the first file read and missing.
+fn parsed(command: &str) -> Run {
+    if cfg!(unix) {
+        Run {
+            code: 3,
+            stdout: String::new(),
+            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                .to_owned(),
+        }
+    } else {
+        Run {
+            code: 2,
+            stdout: String::new(),
+            stderr: format!(
+                "skyoauth-operator: remote keyset-versions {command} needs a Unix system: the \
+                 first release is Linux only\n{HINT}"
+            ),
+        }
+    }
+}
+
+// Mutants: a required flag of a write made optional; a flag of another
+// write taken (`--body` by an enable or a disable, `--version` or
+// `--expected-revision` by a create, `--acknowledge-widening` by a
+// disable); the switch taking a value or given twice; a path value or the
+// revision not checked.
+#[test]
+fn a_write_takes_its_own_flags() {
+    for (command, flags) in WRITES {
+        assert_eq!(
+            remote(&unread(command, flags), &[]),
+            parsed(command),
+            "{command}"
+        );
+        for pair in flags.chunks(2) {
+            let more: Vec<&str> = flags
+                .chunks(2)
+                .filter(|other| other[0] != pair[0])
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                usage(&format!("{} is required", pair[0])),
+                "{command} {}",
+                pair[0]
+            );
+        }
+        let mut more = flags.to_vec();
+        more.push("--acknowledge-widening");
+        let expected = if command == "disable" {
+            usage("remote keyset-versions disable has no flag --acknowledge-widening")
+        } else {
+            parsed(command)
+        };
+        assert_eq!(remote(&unread(command, &more), &[]), expected, "{command}");
+        if command != "disable" {
+            more.push("--acknowledge-widening");
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                usage("--acknowledge-widening is given more than once"),
+                "{command}"
+            );
+            for extra in [
+                &["--acknowledge-widening", "true"][..],
+                &["--acknowledge-widening=true"],
+            ] {
+                let mut valued = flags.to_vec();
+                valued.extend(extra);
+                assert_eq!(
+                    remote(&unread(command, &valued), &[]),
+                    usage(&format!(
+                        "argument {} is not a flag of remote keyset-versions {command}",
+                        valued.len() + 13
+                    )),
+                    "{command} {extra:?}"
+                );
+            }
+        }
+    }
+    for (command, flag, value) in [
+        ("disable", "--body", NONE),
+        ("enable", "--body", NONE),
+        ("create", "--expected-revision", "7"),
+        ("create", "--version", "kver_1"),
+        ("enable", "--source", "tsrc_1"),
+    ] {
+        let mut more = WRITES
+            .iter()
+            .find(|(name, _)| *name == command)
+            .unwrap()
+            .1
+            .to_vec();
+        more.extend([flag, value]);
+        assert_eq!(
+            remote(&unread(command, &more), &[]),
+            usage(&format!(
+                "remote keyset-versions {command} has no flag {flag}"
+            )),
+            "{command} {flag}"
+        );
+    }
+    for (flag, value) in [
+        ("--keyset", "Kset_1"),
+        ("--version", "kver/1"),
+        ("--expected-revision", "-1"),
+    ] {
+        let mut more = WRITES[2].1.to_vec();
+        let at = more.iter().position(|name| *name == flag).unwrap();
+        more[at + 1] = value;
+        let run = remote(&unread("disable", &more), &[]);
+        assert_eq!(run.code, 2, "{flag}: {run:?}");
+        assert!(
+            run.stderr
+                .starts_with(&format!("skyoauth-operator: {flag} is refused: ")),
+            "{flag}: {run:?}"
+        );
+    }
+}
+
+// Mutant: a write's waits of another class than its own (a create's the
+// keyset version create class's, 91 s at least; an enable's and a
+// disable's the write class's, 51 s at least).
+#[test]
+fn each_write_has_its_class_waits() {
+    for (command, flags) in WRITES {
+        let least = if command == "create" { 91 } else { 51 };
+        for flag in ["--total-wait", "--idle-wait"] {
+            let mut more = flags.to_vec();
+            let under = (least - 1).to_string();
+            more.extend([flag, under.as_str()]);
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                usage(&format!(
+                    "{flag} is out of range: {least} to 1000000000 seconds for this command"
+                )),
+                "{command} {flag}"
+            );
+            let mut more = flags.to_vec();
+            let at = least.to_string();
+            more.extend([flag, at.as_str()]);
+            assert_eq!(
+                remote(&unread(command, &more), &[]),
+                parsed(command),
+                "{command} {flag}"
+            );
+        }
+    }
+}
+
+// Mutant: the writes' lines dropped from the help.
+#[test]
+fn the_help_shows_the_keyset_version_writes() {
+    let help = remote(&["--help"], &[]);
+    assert_eq!(help.code, 0);
+    for text in [
+        "skyoauth-operator remote keyset-versions create CONN --tenant ID\n      --keyset ID \
+         --body FILE [--acknowledge-widening]",
+        "skyoauth-operator remote keyset-versions enable CONN --tenant ID\n      --keyset ID \
+         --version ID --expected-revision N\n      [--acknowledge-widening]",
+        "skyoauth-operator remote keyset-versions disable CONN --tenant ID\n      --keyset ID \
+         --version ID --expected-revision N",
+        "a regular file of at most 131072\nbytes",
+        "a remote\nkeyset version write: the same",
+    ] {
+        assert!(help.stdout.contains(text), "{text}: {help:?}");
+    }
+    for arguments in [
+        vec!["remote", "keyset-versions", "create", "--help"],
+        vec![
+            "remote",
+            "keyset-versions",
+            "enable",
+            "--tenant",
+            "ten_a",
+            "-h",
+        ],
+    ] {
+        assert_eq!(remote(&arguments, &[]), help, "{arguments:?}");
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::{ffi::OsString, fs, os::unix::fs::symlink, path::Path, path::PathBuf};
+
+    use serde_json::Value;
+    use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
+
+    use super::{ENDPOINT, HINT, INSTANCE, write};
+    use crate::{
+        cli::{
+            Run,
+            remote::{
+                remote,
+                unix::{Files, failed, tls_fixture},
+            },
+        },
+        remote::exchange::{
+            OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, kept_identity, response,
+        },
+    };
+
+    /// The distinctive values of the body file: one in its keys, one in its
+    /// provenance. No run prints either.
+    const NEEDLES: [&str; 2] = ["jwksneedle", "provneedle"];
+
+    /// The create's `--body` file, the service's five members, whitespace
+    /// after it, which an appended member replaces.
+    const FILE: &str = concat!(
+        r#"{"public_jwks":{"keys":[{"kty":"OKP","crv":"Ed25519","use":"sig","#,
+        r#""x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"jwksneedle"}]},"#,
+        r#""effective_at":1767225600000000,"expires_at":null,"status":"enabled","#,
+        r#""provenance":{"ticket":"provneedle"}}"#,
+        "\n"
+    );
+
+    /// The credential files and a `--body` file of `body` beside them.
+    fn files(body: &[u8]) -> (Files, PathBuf) {
+        let files = Files::new(&tls_fixture(), "client_ed25519");
+        let path = files.ca.with_file_name("body.json");
+        fs::write(&path, body).unwrap();
+        (files, path)
+    }
+
+    /// The arguments of `remote keyset-versions COMMAND` at `endpoint` with
+    /// `files`: `--tenant ten_a --keyset kset_1`, and for an enable or a
+    /// disable `--version kver_1` and, unless `more` gives it,
+    /// `--expected-revision 3` (the answers' version is at 4); `more`; then
+    /// a create's `--body` file at `body`.
+    fn arguments(
+        command: &str,
+        endpoint: &str,
+        files: &Files,
+        body: &Path,
+        more: &[&str],
+    ) -> Vec<OsString> {
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let mut flags = vec!["--tenant", "ten_a", "--keyset", "kset_1"];
+        if command != "create" {
+            flags.extend(["--version", "kver_1"]);
+            if !more.contains(&"--expected-revision") {
+                flags.extend(["--expected-revision", "3"]);
+            }
+        }
+        flags.extend(more);
+        let mut arguments = write(command, endpoint, [&paths[0], &paths[1], &paths[2]], &flags);
+        if command == "create" {
+            arguments.extend([OsString::from("--body"), body.into()]);
+        }
+        arguments
+    }
+
+    /// The hidden values of a run: the files', the endpoint's and the body
+    /// file's.
+    fn hidden(files: &Files, host: &str) -> Vec<String> {
+        let mut hidden = files.hidden.clone();
+        hidden.extend([host.to_owned(), OTHER_INSTANCE.to_owned()]);
+        hidden.extend(NEEDLES.map(str::to_owned));
+        hidden
+    }
+
+    /// Runs `remote keyset-versions COMMAND` (`more` after its flags) with
+    /// the `--body` file `body` against a server answering the instance
+    /// read, then `answer`: the run and what the server saw.
+    fn run(command: &str, more: &[&str], body: &[u8], answer: Vec<u8>) -> (Run, Seen) {
+        let fixture = tls_fixture();
+        let (files, path) = files(body);
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ));
+        let host = server.endpoint();
+        let arguments = arguments(command, &host, &files, &path, more);
+        let run = remote(&arguments, &hidden(&files, &host));
+        (run, server.seen())
+    }
+
+    /// Runs `remote keyset-versions COMMAND` with the `--body` file `body`
+    /// at an endpoint never reached: the refusals before any connection.
+    fn refused(command: &str, more: &[&str], body: &[u8]) -> Run {
+        let (files, path) = files(body);
+        remote(
+            &arguments(command, ENDPOINT, &files, &path, more),
+            &hidden(&files, ENDPOINT),
+        )
+    }
+
+    /// A version of `ten_a`'s `kset_1` as the service writes it: no key,
+    /// its provenance not the body's (a run that printed the body's would
+    /// show its needle).
+    fn version(id: &str, status: &str, revision: i64) -> String {
+        format!(
+            concat!(
+                r#"{{"id":"{}","tenant_id":"ten_a","keyset_id":"kset_1","#,
+                r#""fingerprint":"sha256:6a1cf5b2d7c84a3f","effective_at":1767225600000000,"#,
+                r#""expires_at":null,"status":"{}","provenance":{{"ticket":"t-1"}},"#,
+                r#""revision":{}}}"#
+            ),
+            id, status, revision
+        )
+    }
+
+    fn applied(object: &str) -> String {
+        format!(r#"{{"result":"applied","object":{object}}}"#)
+    }
+
+    /// The plan of [`FILE`]'s create (its keys and provenance as the
+    /// server keeps them: the needles are in it, and are not printed), or
+    /// of an enable of `kver_1`.
+    fn plan(kind: &str) -> String {
+        if kind == "trust_keyset_version_enable" {
+            return serde_json::json!({
+                "fingerprint": "sha256:6a1cf5b2d7c84a3f",
+                "keyset_id": "kset_1",
+                "requester_credential_id": "cred_requester",
+                "version_id": "kver_1",
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "allowed_algorithms": ["EdDSA"],
+            "effective_at_us": 1_767_225_600_000_000_i64,
+            "expires_at_us": null,
+            "fingerprint": "sha256:6a1cf5b2d7c84a3f",
+            "keyset_id": "kset_1",
+            "provenance": r#"{"ticket":"provneedle"}"#,
+            "public_jwks": r#"{"keys":[{"crv":"Ed25519","kid":"jwksneedle","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+            "requester_credential_id": "cred_requester",
+            "status": "enabled",
+            "version_id": "kver_9",
+        })
+        .to_string()
+    }
+
+    /// The service's pending operation of `kind` at `expected_revision`,
+    /// its digest recomputed: the operation and its digest.
+    fn operation(kind: &str, expected_revision: i64) -> (String, String) {
+        let at = |digest: &str| {
+            format!(
+                concat!(
+                    r#"{{"id":"oper_1","tenant_id":"ten_a","actor_id":"adm_requester","#,
+                    r#""kind":"{}","request_digest":"{}","expected_revision":{},"#,
+                    r#""expires_at":1790086400123456,"plan":{},"outcome":"pending","#,
+                    r#""revision":1}}"#
+                ),
+                kind,
+                digest,
+                expected_revision,
+                Value::String(plan(kind))
+            )
+        };
+        let placeholder = at("KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI");
+        let tenant = PathValue::parse("ten_a").unwrap();
+        let id = PathValue::parse("oper_1").unwrap();
+        let read = Object::operation(placeholder.as_bytes(), Some(&tenant), &id).unwrap();
+        let digest = recomputed_digest(&read).unwrap();
+        (at(&digest), digest)
+    }
+
+    /// [`operation`] as a pending answer.
+    fn pending(kind: &str, expected_revision: i64) -> String {
+        format!(
+            r#"{{"result":"pending","operation":{}}}"#,
+            operation(kind, expected_revision).0
+        )
+    }
+
+    /// The pending output of an operation of `digest` at
+    /// `expected_revision`.
+    fn pending_lines(digest: &str, expected_revision: i64) -> String {
+        format!(
+            "result: pending, not applied: needs a distinct security_admin's approval\n\
+             operation_id: \"oper_1\"\nrequest_digest: \"{digest}\"\n\
+             expected_revision: {expected_revision}\nexpires_at: 1790086400123456\n"
+        )
+    }
+
+    const CREATE: &str = "trust_keyset_version_create";
+    const ENABLE: &str = "trust_keyset_version_enable";
+    const VERSIONS: &[u8] = b"POST /admin/v1/tenants/ten_a/keysets/kset_1/versions HTTP/1.1\r\n";
+    const ONE: &[u8] = b"PATCH /admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1 HTTP/1.1\r\n";
+
+    // Mutants: an applied answer printed in another form, `--json`
+    // ignored; a pending answer printed as applied, or with its plan (the
+    // body's values in it); the write's method, path or body wrong: the
+    // acknowledgement without its flag or dropped with it, a disable's
+    // body with it, another status member.
+    #[test]
+    fn each_write_prints_its_answer() {
+        let body = FILE.as_bytes();
+        let (printed, seen) = run(
+            "create",
+            &[],
+            body,
+            response("201 Created", &applied(&version("kver_9", "enabled", 1))),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(printed.stderr.is_empty(), "{printed:?}");
+        assert_eq!(
+            printed.stdout,
+            "id: \"kver_9\"\ntenant_id: \"ten_a\"\nkeyset_id: \"kset_1\"\n\
+             fingerprint: \"sha256:6a1cf5b2d7c84a3f\"\neffective_at: 1767225600000000\n\
+             expires_at: null\nstatus: \"enabled\"\nprovenance: {\"ticket\":\"t-1\"}\n\
+             revision: 1\nresult: applied\n"
+        );
+        assert!(seen.requests[1].starts_with(VERSIONS));
+        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{FILE}").as_bytes()));
+
+        let (printed, seen) = run(
+            "create",
+            &["--acknowledge-widening", "--json"],
+            body,
+            response("201 Created", &applied(&version("kver_9", "disabled", 1))),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        let shown: Value = serde_json::from_str(&printed.stdout).unwrap();
+        let mut expected: Value = serde_json::from_str(&version("kver_9", "disabled", 1)).unwrap();
+        expected["result"] = "applied".into();
+        assert_eq!(shown, expected);
+        let acknowledged = format!(
+            "{},\"acknowledge_widening\":true}}",
+            &FILE.trim_end()[..FILE.trim_end().len() - 1]
+        );
+        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{acknowledged}").as_bytes()));
+
+        let (_, digest) = operation(CREATE, 0);
+        let (printed, _) = run(
+            "create",
+            &["--acknowledge-widening"],
+            body,
+            response("202 Accepted", &pending(CREATE, 0)),
+        );
+        assert_eq!(
+            printed,
+            Run {
+                code: 0,
+                stdout: pending_lines(&digest, 0),
+                stderr: String::new(),
+            }
+        );
+
+        let (_, digest) = operation(ENABLE, 3);
+        for (more, sent) in [
+            (
+                &["--acknowledge-widening"][..],
+                r#"{"status":"enabled","expected_revision":3,"acknowledge_widening":true}"#,
+            ),
+            (&[][..], r#"{"status":"enabled","expected_revision":3}"#),
+        ] {
+            let (printed, seen) = run(
+                "enable",
+                more,
+                body,
+                response("202 Accepted", &pending(ENABLE, 3)),
+            );
+            assert_eq!(printed.stdout, pending_lines(&digest, 3), "{printed:?}");
+            assert!(seen.requests[1].starts_with(ONE));
+            assert!(seen.requests[1].ends_with(format!("\r\n\r\n{sent}").as_bytes()));
+        }
+        let (printed, _) = run(
+            "enable",
+            &["--json", "--acknowledge-widening"],
+            body,
+            response("202 Accepted", &pending(ENABLE, 3)),
+        );
+        assert_eq!(
+            printed.stdout,
+            format!(
+                "{{\"operation_id\":\"oper_1\",\"request_digest\":\"{digest}\",\
+                 \"expected_revision\":3,\"expires_at\":1790086400123456,\
+                 \"result\":\"pending\"}}\n"
+            )
+        );
+        for (command, status) in [("enable", "enabled"), ("disable", "disabled")] {
+            let (printed, seen) = run(
+                command,
+                &[],
+                body,
+                response("200 OK", &applied(&version("kver_1", status, 4))),
+            );
+            assert_eq!(printed.code, 0, "{printed:?}");
+            assert!(
+                printed.stdout.ends_with(&format!(
+                    "status: \"{status}\"\nprovenance: {{\"ticket\":\"t-1\"}}\nrevision: 4\n\
+                     result: applied\n"
+                )),
+                "{printed:?}"
+            );
+            assert!(seen.requests[1].starts_with(ONE));
+            assert!(seen.requests[1].ends_with(
+                format!("\r\n\r\n{{\"status\":\"{status}\",\"expected_revision\":3}}").as_bytes()
+            ));
+        }
+    }
+
+    // Mutants: the create's `--body` cap off by one, or the trust source's
+    // 65,536 taken for it; the file read without its checks (a symbolic
+    // link followed); its syntax fault not exit 1, `acknowledge_widening`
+    // in it not exit 2, a body over the cap with the member not exit 3;
+    // anything sent before these checks; a message naming the file's
+    // contents.
+    #[test]
+    fn a_body_the_client_refuses_is_never_sent() {
+        let cap = 131_072;
+        // Exactly 128 KiB, the needles in it: read, and sent as it is.
+        let mut exact = b"{\"jwksneedle\":\"provneedle".to_vec();
+        exact.resize(cap - 2, b'x');
+        exact.extend_from_slice(b"\"}");
+        let answer = || response("201 Created", &applied(&version("kver_9", "enabled", 1)));
+        let (printed, seen) = run("create", &[], &exact, answer());
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(seen.requests[1].ends_with(&exact));
+        // Over the trust source's 64 KiB, under the create's own cap.
+        let mut between = exact[..cap / 2 - 1].to_vec();
+        between.extend_from_slice(b"\"}");
+        assert_eq!(between.len(), 65_537);
+        let (printed, seen) = run("create", &[], &between, answer());
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(seen.requests[1].ends_with(&between));
+        let mut over = exact.clone();
+        over.insert(1, b' ');
+        assert_eq!(
+            refused("create", &[], &over),
+            failed(3, "--body: the file is larger than 131072 bytes")
+        );
+        assert_eq!(
+            refused("create", &["--acknowledge-widening"], &exact),
+            failed(
+                3,
+                "remote keyset-versions create: --body: with the members its flags add, the \
+                 body is larger than 131072 bytes"
+            )
+        );
+        for (file, fault) in [
+            (
+                r#"{"public_jwks":{"jwksneedle":1,"jwksneedle":2}}"#,
+                "names a member twice in one object",
+            ),
+            (r#"["provneedle"]"#, "is not one JSON object"),
+            (
+                r#"{"provneedle":"\u0000"}"#,
+                "holds a NUL in a string or a member name",
+            ),
+        ] {
+            assert_eq!(
+                refused("create", &[], file.as_bytes()),
+                failed(
+                    1,
+                    &format!("remote keyset-versions create: --body: the file {fault}")
+                ),
+                "{file}"
+            );
+        }
+        for more in [&[][..], &["--acknowledge-widening"]] {
+            assert_eq!(
+                refused(
+                    "create",
+                    more,
+                    br#"{"provenance":{"jwksneedle":1},"acknowledge_widening":true}"#
+                ),
+                Run {
+                    code: 2,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "skyoauth-operator: remote keyset-versions create: --body: the file \
+                         names acknowledge_widening, which only --acknowledge-widening gives: \
+                         take it out of the file\n{HINT}"
+                    ),
+                },
+                "{more:?}"
+            );
+        }
+        // A create's body names `status`, `expected_revision` or any member
+        // the server refuses: forwarded, the server's to check.
+        let named = br#"{"status":"enabled","expected_revision":1,"provenance":{"jwksneedle":1}}"#;
+        let (printed, seen) = run("create", &[], named, answer());
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(seen.requests[1].ends_with(named));
+        let (files, path) = files(FILE.as_bytes());
+        let link = path.with_file_name("link.json");
+        symlink(&path, &link).unwrap();
+        assert_eq!(
+            remote(
+                &arguments("create", ENDPOINT, &files, &link, &[]),
+                &hidden(&files, ENDPOINT)
+            ),
+            failed(3, "--body: a symbolic link, not the file itself")
+        );
+    }
+
+    /// A catalogue error's answer.
+    fn error(status: &str, code: &str) -> Vec<u8> {
+        response(status, &format!("{{\"error\":\"{code}\"}}"))
+    }
+
+    const WIDENING: &str = "this write widens access: review it, then repeat with \
+                            --acknowledge-widening";
+    const STALE: &str = "if an earlier attempt of this write may have committed, read the \
+                         object and compare its revision and values before writing again \
+                         (remote keyset-versions get)";
+    const CONFLICT: &str = "if an earlier create may have committed, find it by its window (its \
+                            effective_at and expires_at, in remote keyset-versions list \
+                            --tenant --keyset)";
+
+    // Mutants: a refusal after the write printed without its hint, or with
+    // another's (the widening hint for a create and an enable, never a
+    // disable; the stale hint for an enable and a disable; the conflict
+    // hint for a create); a refusal taken as exit 5 or 6; another instance
+    // written to; a message naming a byte of the body.
+    #[test]
+    fn each_refusal_of_a_write_has_its_exit_and_hint() {
+        let body = FILE.as_bytes();
+        let unavailable_once = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+             Content-Length: 28\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{}",
+            r#"{"error":"auth_unavailable"}"#
+        )
+        .into_bytes();
+        let cases = [
+            (
+                "create",
+                "422 Unprocessable Entity",
+                "widening_not_acknowledged",
+                Some(WIDENING),
+            ),
+            (
+                "enable",
+                "422 Unprocessable Entity",
+                "widening_not_acknowledged",
+                Some(WIDENING),
+            ),
+            (
+                "disable",
+                "422 Unprocessable Entity",
+                "widening_not_acknowledged",
+                None,
+            ),
+            ("enable", "409 Conflict", "stale_revision", Some(STALE)),
+            ("disable", "409 Conflict", "stale_revision", Some(STALE)),
+            ("create", "409 Conflict", "stale_revision", None),
+            ("create", "409 Conflict", "conflict", Some(CONFLICT)),
+            ("enable", "409 Conflict", "conflict", None),
+            ("disable", "409 Conflict", "tenant_disabled", None),
+            ("create", "409 Conflict", "tenant_disabled", None),
+            ("enable", "404 Not Found", "not_found", None),
+            ("create", "400 Bad Request", "invalid_request", None),
+            ("disable", "403 Forbidden", "forbidden", None),
+        ];
+        for (command, status, code, hint) in cases {
+            let (printed, seen) = run(command, &[], body, error(status, code));
+            let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
+            assert_eq!(
+                printed,
+                failed(
+                    1,
+                    &format!(
+                        "remote keyset-versions {command}: refused by the server: {code}{line}"
+                    )
+                ),
+                "{command} {code}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+        let (printed, _) = run("create", &[], body, unavailable_once);
+        assert_eq!(
+            printed,
+            failed(
+                1,
+                "remote keyset-versions create: refused by the server: auth_unavailable, not \
+                 applied, retry later"
+            )
+        );
+
+        let fixture = tls_fixture();
+        let (files, path) = files(body);
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![
+                kept_identity(OTHER_INSTANCE),
+                response("201 Created", &applied(&version("kver_9", "enabled", 1))),
+            ]),
+        ));
+        let host = server.endpoint();
+        let printed = remote(
+            &arguments("create", &host, &files, &path, &[]),
+            &hidden(&files, &host),
+        );
+        assert_eq!(
+            printed,
+            failed(
+                1,
+                "remote keyset-versions create: the server's instance_id is not \
+                 --instance-id: this endpoint is not the expected installation, or \
+                 --instance-id is wrong"
+            )
+        );
+        assert_eq!(server.seen().requests.len(), 1);
+    }
+
+    /// The settle clause of a write whose class's deadline is `deadline`.
+    fn settle(deadline: &str) -> String {
+        format!(
+            "\nReconcile first: wait until the request has settled, at least the write's \
+             request deadline ({deadline} at the listener's default bounds, longer where they \
+             are raised) plus --idle-wait after this command ended. That wait is a minimum, \
+             not proof: a COMMIT the database already received can still complete after the \
+             deadline, so repeat the reads below after a further wait, and run this command \
+             again only if both rounds agree. Then "
+        )
+    }
+
+    const LISTED: &str = "list the tenant's open operations with remote operations list \
+                          --tenant, every page (follow next), which prints each operation's \
+                          actor_id, expected_revision, expires_at and plan: ";
+    const EQUIVALENT: &str = "is an equivalent proposal, perhaps of an earlier command: check \
+                              its actor_id and expires_at before you rely on it or cancel it, \
+                              and do not run this command again while it is pending. ";
+    const FOUND: &str = "find the version in remote keyset-versions list (the same --tenant and \
+                         --keyset), every page, by its effective_at, expires_at and status (the \
+                         client cannot compute a version's fingerprint): one whose \
+                         effective_at, expires_at and status are this body's means a create \
+                         committed: do not run it again. An empty search is inconclusive: a \
+                         version keeps its ID, but another write can since have enabled or \
+                         disabled it (the list shows no history), so a version of this window \
+                         with another status may be this create, or another write's: review it \
+                         before writing.";
+
+    /// What `remote keyset-versions get` settles for a write of `status`.
+    fn read(status: &str) -> String {
+        format!(
+            "read the version with remote keyset-versions get (the same --tenant, --keyset and \
+             --version): its revision still --expected-revision means the write was not \
+             applied and may be run again; past it and {status}, the version is {status} (by \
+             this write or by another): do not run it again; past it and not {status}, another \
+             write intervened: review before writing."
+        )
+    }
+
+    // Mutants: an unknown outcome without the reads that reconcile it, or
+    // as exit 6; a create's settle of the write class's 50 s, not its own
+    // 90 s; the minimum-not-proof clause, the plan's decode (and a create's
+    // decode of public_jwks and provenance) or the empty search's caveat
+    // dropped; a disable's 202 taken as pending; an answer at another
+    // revision than the service writes taken as applied or pending.
+    #[test]
+    fn each_unknown_outcome_has_its_reconcile() {
+        let body = FILE.as_bytes();
+        let server_error = || error("500 Internal Server Error", "server_error");
+        let create_match = "To match a plan, decode plan (a JSON string) into an object, then \
+                            its public_jwks and provenance (JSON text again, where the body has \
+                            objects), and compare as JSON values, not as text: this body's \
+                            effective_at and expires_at with the plan's effective_at_us and \
+                            expires_at_us, its status and provenance with the plan's members of \
+                            the same name, its public_jwks with the plan's, which is the \
+                            server's projection of it (its keys sorted by kid, each with only \
+                            its alg, crv, e, n, x, y, kid and kty) (the plan adds version_id, \
+                            keyset_id, fingerprint, allowed_algorithms and \
+                            requester_credential_id). Then ";
+        let enable_match = "To match a plan, decode plan (a JSON string) into an object and \
+                            compare its version_id and keyset_id with --version and --keyset \
+                            (the plan adds fingerprint and requester_credential_id). Then, with \
+                            no equivalent proposal, ";
+        let cases = [
+            (
+                "create",
+                &[][..],
+                server_error(),
+                format!(
+                    "{}{FOUND} Without --acknowledge-widening the service refuses every create \
+                     and leaves none pending, so no pending operation is from this command. \
+                     Run it again only if none is found.\n",
+                    settle("90 s")
+                ),
+            ),
+            (
+                "create",
+                &["--acknowledge-widening"][..],
+                server_error(),
+                format!(
+                    "{}{LISTED}a pending trust_keyset_version_create whose plan holds --keyset \
+                     (as keyset_id) and the values of this body {EQUIVALENT}{create_match}\
+                     {FOUND} Run it again only if neither is found.\n",
+                    settle("90 s")
+                ),
+            ),
+            (
+                "enable",
+                &[][..],
+                server_error(),
+                format!(
+                    "{}{} Without --acknowledge-widening the service refuses every enable and \
+                     leaves none pending, so no pending operation is from this command.\n",
+                    settle("50 s"),
+                    read("enabled")
+                ),
+            ),
+            (
+                "enable",
+                &["--acknowledge-widening"][..],
+                server_error(),
+                format!(
+                    "{}{LISTED}a pending trust_keyset_version_enable whose expected_revision is \
+                     --expected-revision and whose plan holds --version (as version_id) and \
+                     --keyset (as keyset_id) {EQUIVALENT}{enable_match}{}\n",
+                    settle("50 s"),
+                    read("enabled")
+                ),
+            ),
+            // A 202 to a disable, which is never gated: unknown.
+            (
+                "disable",
+                &[][..],
+                response("202 Accepted", &pending(ENABLE, 3)),
+                format!(
+                    "{}{} A disable is never gated: no pending operation is from it.\n",
+                    settle("50 s"),
+                    read("disabled")
+                ),
+            ),
+        ];
+        for (command, more, answer, reconcile) in cases {
+            let (printed, seen) = run(command, more, body, answer);
+            assert_eq!(printed.code, 5, "{command} {more:?}: {printed:?}");
+            assert_eq!(seen.requests.len(), 2);
+            assert!(printed.stdout.is_empty());
+            assert!(
+                printed.stderr.starts_with(&format!(
+                    "skyoauth-operator: remote keyset-versions {command}: "
+                )),
+                "{printed:?}"
+            );
+            assert!(
+                printed.stderr.ends_with(&reconcile),
+                "{command} {more:?}: {printed:?}"
+            );
+            assert!(
+                printed
+                    .stderr
+                    .contains("That wait is a minimum, not proof: a COMMIT"),
+                "{printed:?}"
+            );
+            assert_eq!(
+                printed.stderr.contains("decode plan (a JSON string)"),
+                !more.is_empty(),
+                "{printed:?}"
+            );
+        }
+        // The service's answers at another revision, or of another
+        // keyset or version: exit 5, nothing on standard output.
+        let other_keyset = pending(CREATE, 0)
+            .replace(r#"\"keyset_id\":\"kset_1\""#, r#"\"keyset_id\":\"kset_2\""#);
+        for (command, more, answer) in [
+            (
+                "create",
+                &[][..],
+                response("201 Created", &applied(&version("kver_9", "enabled", 2))),
+            ),
+            (
+                "create",
+                &[][..],
+                response("202 Accepted", &pending(CREATE, 1)),
+            ),
+            ("create", &[][..], response("202 Accepted", &other_keyset)),
+            (
+                "enable",
+                &[][..],
+                response("200 OK", &applied(&version("kver_1", "enabled", 3))),
+            ),
+            (
+                "enable",
+                &[][..],
+                response("202 Accepted", &pending(ENABLE, 4)),
+            ),
+            (
+                "enable",
+                &["--expected-revision", "4"][..],
+                response("200 OK", &applied(&version("kver_1", "enabled", 4))),
+            ),
+            (
+                "disable",
+                &[][..],
+                response("200 OK", &applied(&version("kver_1", "enabled", 4))),
+            ),
+            (
+                "disable",
+                &[][..],
+                response("201 Created", &applied(&version("kver_1", "disabled", 4))),
+            ),
+        ] {
+            let (printed, seen) = run(command, more, body, answer);
+            assert_eq!(printed.code, 5, "{command} {more:?}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(&format!(
+                    "skyoauth-operator: remote keyset-versions {command}: the write was sent, \
+                     but its response is not of the route's shape\nReconcile first: "
+                )),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+    }
+
+    /// The line after an answered write's output that cannot be written.
+    const ANSWERED: &str = "the server answered the keyset version write, but its output \
+                            cannot be written: list the tenant's open operations (remote \
+                            operations list) and read the keyset version (remote \
+                            keyset-versions list or get) before writing again\n";
+
+    // Mutants: a write the server answered (applied or pending) whose
+    // output cannot be written not exit 3, or without the line that says
+    // what to read, or with the trust source's; that line saying applied
+    // or created; exit 3 where no channel could say the write was
+    // answered (it must be 5).
+    #[test]
+    fn a_write_whose_output_is_read_only_is_exit_3_or_5() {
+        for (command, more, answer) in [
+            (
+                "create",
+                &[][..],
+                response("201 Created", &applied(&version("kver_9", "enabled", 1))),
+            ),
+            (
+                "create",
+                &["--acknowledge-widening"][..],
+                response("202 Accepted", &pending(CREATE, 0)),
+            ),
+            (
+                "enable",
+                &["--acknowledge-widening"][..],
+                response("202 Accepted", &pending(ENABLE, 3)),
+            ),
+            (
+                "disable",
+                &[][..],
+                response("200 OK", &applied(&version("kver_1", "disabled", 4))),
+            ),
+        ] {
+            for both in [false, true] {
+                let fixture = tls_fixture();
+                let (files, path) = files(FILE.as_bytes());
+                let read_only = path.with_file_name("read-only.txt");
+                fs::write(&read_only, b"").unwrap();
+                let server = Server::start(Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![kept_identity(INSTANCE), answer.clone()]),
+                ));
+                let host = server.endpoint();
+                let stderr = if both {
+                    std::process::Stdio::from(fs::File::open(&read_only).unwrap())
+                } else {
+                    std::process::Stdio::piped()
+                };
+                let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+                    .args(arguments(command, &host, &files, &path, more))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(fs::File::open(&read_only).unwrap())
+                    .stderr(stderr)
+                    .output()
+                    .unwrap();
+                assert!(fs::read(&read_only).unwrap().is_empty());
+                assert_eq!(server.seen().requests.len(), 2);
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                let case = format!("{command} {more:?} {both}");
+                if both {
+                    assert_eq!(output.status.code(), Some(5), "{case}: {stderr}");
+                    continue;
+                }
+                assert_eq!(output.status.code(), Some(3), "{case}: {stderr}");
+                assert!(
+                    stderr.starts_with("skyoauth-operator: the output cannot be written ("),
+                    "{case}: {stderr}"
+                );
+                assert!(
+                    stderr.ends_with(&format!(")\n{ANSWERED}")),
+                    "{case}: {stderr}"
+                );
+                for needle in NEEDLES.iter().chain([&host.as_str()]) {
+                    assert!(!stderr.contains(needle), "{case}: {stderr}");
+                }
+            }
+        }
+    }
+}

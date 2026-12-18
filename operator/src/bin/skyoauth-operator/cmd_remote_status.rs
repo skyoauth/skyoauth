@@ -61,20 +61,28 @@
 //! pending, not applied: ...` first, then the operation's ID, digest,
 //! expected revision and expiry; exit 0. Exit 5 when the write was sent and
 //! its outcome is unknown, with the reads that reconcile it.
+//!
+//! The keyset version writes (S9b PR 2b: `remote keyset-versions create`,
+//! `enable` and `disable`) share them too: [`run_keyset_write`] reads a
+//! create's `--body` file as a trust source's ([`read_keyset_body`], to
+//! the route's 128 KiB), builds an enable's or a disable's body itself,
+//! then sends the write as [`run_source_write`] does ([`write_keyset`])
+//! and prints its answer the same way; its exit 5 names its own reads.
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, Object, Page, Remote, RemoteError, Request, SourceWrite, Step, Value, Waits,
-    Written, decide, read_body, read_instance_identity, read_route, write_source,
+    DecisionKind, KeysetWrite, Object, Page, Remote, RemoteError, Request, SourceWrite, Step,
+    Value, Waits, Written, decide, read_body, read_instance_identity, read_keyset_body, read_route,
+    write_keyset, write_source,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        Conn, Decide, Read, RemoteDecide, RemoteRead, RemoteSourceWrite, RemoteStatus,
-        SourceWriteFlags,
+        Conn, Decide, KeysetWriteFlags, Read, RemoteDecide, RemoteKeysetWrite, RemoteRead,
+        RemoteSourceWrite, RemoteStatus, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -350,14 +358,22 @@ fn pending(operation: &Object, json: bool) -> String {
 /// The wait is a minimum, not proof: past the deadline the listener drops
 /// the request, but a `COMMIT` the database already received is not
 /// bounded by it (`service/src/admin_http/serve.rs`, the deadlines), so the
-/// reads are repeated before a retry.
+/// reads are repeated before a retry. A keyset version create's class has
+/// its own deadline, 90 s (`settled!("90 s")`).
 macro_rules! settled {
     () => {
-        "Reconcile first: wait until the request has settled, at least the write's request \
-         deadline (50 s at the listener's default bounds, longer where they are raised) plus \
-         --idle-wait after this command ended. That wait is a minimum, not proof: a COMMIT the \
-         database already received can still complete after the deadline, so repeat the reads \
-         below after a further wait, and run this command again only if both rounds agree. Then "
+        settled!("50 s")
+    };
+    ($deadline:literal) => {
+        concat!(
+            "Reconcile first: wait until the request has settled, at least the write's request \
+             deadline (",
+            $deadline,
+            " at the listener's default bounds, longer where they are raised) plus --idle-wait \
+             after this command ended. That wait is a minimum, not proof: a COMMIT the database \
+             already received can still complete after the deadline, so repeat the reads below \
+             after a further wait, and run this command again only if both rounds agree. Then "
+        )
     };
 }
 
@@ -518,6 +534,192 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
         RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
             "if an earlier create may have committed, find it by its natural key (its name, in \
              remote trust-sources list --tenant)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// A keyset version write: the credential files, then (a create) the
+/// `--body` file, read and checked, the acknowledgement appended for its
+/// flag; then the instance read and the write on one connection; its
+/// answer printed as a trust source write's.
+pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let (tenant, keyset) = (flags.tenant.clone(), flags.keyset.clone());
+    let write = match &flags.write {
+        KeysetWriteFlags::Create {
+            body,
+            acknowledge_widening,
+        } => match read_keyset_body(body).map_err(failure).and_then(|file| {
+            KeysetWrite::create(tenant, keyset, &file, *acknowledge_widening)
+                .map_err(|error| body_failure(name, error))
+        }) {
+            Ok(write) => write,
+            Err(failure) => return failure.into(),
+        },
+        KeysetWriteFlags::Enable {
+            version,
+            expected_revision,
+            acknowledge_widening,
+        } => KeysetWrite::enable(
+            tenant,
+            keyset,
+            version.clone(),
+            *expected_revision,
+            *acknowledge_widening,
+        ),
+        KeysetWriteFlags::Disable {
+            version,
+            expected_revision,
+        } => KeysetWrite::disable(tenant, keyset, version.clone(), *expected_revision),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_keyset(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(version)) => Outcome {
+            output: shown(&version, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => keyset_written(&flags.write, error).into(),
+    }
+}
+
+/// How a keyset version create is found among its keyset's versions: the
+/// client cannot compute a version's fingerprint (the server's, of the
+/// keys it projects), so it compares the window and the status; a version
+/// keeps its ID, but its status can be changed by a later write.
+macro_rules! version_found {
+    () => {
+        "find the version in remote keyset-versions list (the same --tenant and --keyset), \
+         every page, by its effective_at, expires_at and status (the client cannot compute a \
+         version's fingerprint): one whose effective_at, expires_at and status are this \
+         body's means a create committed: do not run it again. An empty search is \
+         inconclusive: a version keeps its ID, but another write can since have enabled or \
+         disabled it (the list shows no history), so a version of this window with another \
+         status may be this create, or another write's: review it before writing."
+    };
+}
+
+/// What `remote keyset-versions get` settles after an enable's or a
+/// disable's exit 5, `$status` the status written.
+macro_rules! version_read {
+    ($status:literal) => {
+        concat!(
+            "read the version with remote keyset-versions get (the same --tenant, --keyset and \
+             --version): its revision still --expected-revision means the write was not \
+             applied and may be run again; past it and ",
+            $status,
+            ", the version is ",
+            $status,
+            " (by this write or by another): do not run it again; past it and not ",
+            $status,
+            ", another write intervened: review before writing."
+        )
+    };
+}
+
+/// What to run, after a keyset version write's exit 5, before it is run
+/// again ("Reconcile first"), as [`reconcile`] for a trust source write.
+/// The service refuses every create and every enable without
+/// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`), so
+/// only a write with the flag can have left a pending operation.
+const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
+    match write {
+        KeysetWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!("90 s"),
+            version_found!(),
+            " Without --acknowledge-widening the service refuses every create and leaves none \
+             pending, so no pending operation is from this command. Run it again only if none \
+             is found."
+        ),
+        KeysetWriteFlags::Create { .. } => concat!(
+            settled!("90 s"),
+            listed!(),
+            "a pending trust_keyset_version_create whose plan holds --keyset (as keyset_id) and \
+             the values of this body ",
+            equivalent!(),
+            "To match a plan, decode plan (a JSON string) into an object, then its public_jwks \
+             and provenance (JSON text again, where the body has objects), and compare as JSON \
+             values, not as text: this body's effective_at and expires_at with the plan's \
+             effective_at_us and expires_at_us, its status and provenance with the plan's \
+             members of the same name, its public_jwks with the plan's, which is the server's \
+             projection of it (its keys sorted by kid, each with only its alg, crv, e, n, x, y, \
+             kid and kty) (the plan adds version_id, keyset_id, fingerprint, allowed_algorithms \
+             and requester_credential_id). Then ",
+            version_found!(),
+            " Run it again only if neither is found."
+        ),
+        KeysetWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!(),
+            version_read!("enabled"),
+            " Without --acknowledge-widening the service refuses every enable and leaves none \
+             pending, so no pending operation is from this command."
+        ),
+        KeysetWriteFlags::Enable { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_keyset_version_enable whose expected_revision is \
+             --expected-revision and whose plan holds --version (as version_id) and --keyset \
+             (as keyset_id) ",
+            equivalent!(),
+            "To match a plan, decode plan (a JSON string) into an object and compare its \
+             version_id and keyset_id with --version and --keyset (the plan adds fingerprint and \
+             requester_credential_id). Then, with no equivalent proposal, ",
+            version_read!("enabled")
+        ),
+        KeysetWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            version_read!("disabled"),
+            " A disable is never gated: no pending operation is from it."
+        ),
+    }
+}
+
+/// The failure of a keyset version write, as [`source_written`]'s: exit 1
+/// for a refusal, with the hint of a `widening_not_acknowledged` (a create,
+/// an enable), a `stale_revision` (an enable, a disable) or a `conflict`
+/// (a create); exit 5 when it was sent and its outcome is unknown, with
+/// the reads that reconcile it; else 6.
+fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(keyset_reconcile(write));
+    }
+    let create = matches!(write, KeysetWriteFlags::Create { .. });
+    let disable = matches!(write, KeysetWriteFlags::Disable { .. });
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if !disable => Failure::Refused(message)
+            .with_line(
+                "this write widens access: review it, then repeat with --acknowledge-widening",
+            ),
+        RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the object and compare \
+             its revision and values before writing again (remote keyset-versions get)",
+        ),
+        RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
+            "if an earlier create may have committed, find it by its window (its effective_at \
+             and expires_at, in remote keyset-versions list --tenant --keyset)",
         ),
         _ => refused(name, error),
     }

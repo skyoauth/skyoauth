@@ -671,7 +671,13 @@ file, a JSON object of at most 64 KiB checked for syntax only): exit 0
 when it is applied, and exit 0 too when it is pending, not applied until
 a distinct `security_admin` approves it; 1 refused, 6 not sent, 5 sent
 with its outcome unknown (reconcile as the message says before running
-it again). A flag's value may also be given as `--flag=VALUE`, the one
+it again). Three keyset version writes (Unix only), `remote
+keyset-versions create`, `enable` and `disable`, are sent the same way
+(create the `--body` file, a JSON object of at most 128 KiB checked for
+syntax only; enable and disable a `--version` at an
+`--expected-revision`, with no body file), with the same exit codes; a
+create or an enable without `--acknowledge-widening` is sent and the
+service's refusal reported (exit 1), and a disable is never gated. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 

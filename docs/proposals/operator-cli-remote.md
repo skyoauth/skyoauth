@@ -217,6 +217,12 @@ skyoauth-operator remote keyset-versions list CONN --tenant ID --keyset ID
     [--after ID]
 skyoauth-operator remote keyset-versions get CONN --tenant ID --keyset ID
     --version ID
+skyoauth-operator remote keyset-versions create CONN --tenant ID --keyset ID
+    --body FILE [--acknowledge-widening]
+skyoauth-operator remote keyset-versions enable CONN --tenant ID --keyset ID
+    --version ID --expected-revision N [--acknowledge-widening]
+skyoauth-operator remote keyset-versions disable CONN --tenant ID --keyset ID
+    --version ID --expected-revision N
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -281,7 +287,9 @@ built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the operators,
 credentials and role bindings have one on the admin
 router but no `remote` command yet (tasks §13, "S4 write router: open
 tasks", (f) and (l), done). The keyset versions' writes (create, enable,
-disable) have no `remote` command yet either: they are a later PR. The instance security policy, a single row with no ID, has its
+disable) are `remote keyset-versions create`, `enable` and `disable`
+since S9b PR 2b ([S9b PR 2b, the keyset-version writes, as
+built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance security policy, a single row with no ID, has its
 `GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -676,8 +684,11 @@ and the user's call (open question 5).
   escapes them (`\"`, `\\`, the five short control escapes, `\u` and four
   lowercase digits for another control character, everything else as
   UTF-8), as D2's `wire.rs` does. `--body FILE` is read as D1 reads an
-  artifact (a regular file, size checked first, at most 64 KiB, 65,536
-  bytes, the server's write bound, API-157). **Syntax only** (lead
+  artifact (a regular file, size checked first, at most its route's cap:
+  64 KiB, 65,536 bytes, the server's write bound, API-157, for a trust
+  source write; 128 KiB, 131,072 bytes, the route's own
+  `KEYSET_UPLOAD_BODY_LIMIT`, for a keyset version create, open question
+  11). **Syntax only** (lead
   ruling, 2026-12-17; public-api API-157: the members of a write's row
   are its whole schema, and the server's 400 is its check): the client
   checks the file for UTF-8 without a byte order mark, exactly one
@@ -692,8 +703,10 @@ and the user's call (open question 5).
   `,"expected_revision":N` and `,"acknowledge_widening":true` as their
   flags give them (without the comma after a `{` that opens an empty
   object), then `}`; a file that already names that member is exit 2
-  ([Commands](#commands)), and the result is checked against 65,536 bytes
-  again (exit 3 over it).
+  ([Commands](#commands)), and the result is checked against the route's
+  cap again, on the raw bytes sent (exit 3 over it). The enable and
+  disable `PATCH` of a keyset version (64 KiB) take no `--body`: the
+  client builds their body, at most 89 bytes.
 - **Lists** send no `limit` (lead ruling, 2026-12-17): the server's
   default page, `after` when `--after` is given, one page per invocation
   ([Commands](#commands)), under the 1 MiB list cap below. A short page
@@ -1652,9 +1665,9 @@ Where the note was silent, PR 2a decided **(pick)**:
   `--tenant`, `--keyset` and `--version`, each required where its route
   has it, each a path value ([HTTP](#http)); a list takes `--after` and
   sends no `limit`, as the other lists (lead ruling, 2026-12-18), so there
-  is no `--limit`. The family has no write command yet: `create`,
-  `enable` and `disable` are a later PR, and any other command is a usage
-  error.
+  is no `--limit`. The family had no write command yet: `create`,
+  `enable` and `disable` came with PR 2b (below), and any other command
+  is a usage error.
 - **The object's shape**: exactly the nine members of the service's
   `KeysetVersionObject` (`service/src/admin_http/objects.rs`), in its
   order: `id`, `tenant_id`, `keyset_id`, `fingerprint` (strings);
@@ -1697,6 +1710,116 @@ service-test change); the approve's `keyset_id` and `id` against the plan;
 whether the other lists take the stricter `next` rule; and the service's
 re-disable of a disabled version (tasks §13, "Keyset version
 re-disable"), which the client does not block.
+
+### S9b PR 2b, the keyset-version writes, as built
+
+Built: `remote keyset-versions create CONN --tenant ID --keyset ID --body
+FILE [--acknowledge-widening]`, `enable CONN --tenant ID --keyset ID
+--version ID --expected-revision N [--acknowledge-widening]` and `disable
+CONN --tenant ID --keyset ID --version ID --expected-revision N`, PR
+1b-b's writes over the keyset versions' `POST .../keysets/{keyset}/
+versions` and `PATCH .../versions/{version}`. Where the note was silent,
+PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
+
+- **The flow**: as PR 1b-b's, one connection, the instance read then the
+  write with `Connection: close`. A create's waits are the keyset version
+  create class's (at least 91 s; `--idle-wait` 100 s by default: its
+  request deadline is 90 s at the listener's default bounds,
+  [Timeouts](#timeouts)), an enable's and a disable's the write class's
+  (51 s, 60 s). The time left must cover `--idle-wait` before the write
+  is sent, as for every write.
+- **The body caps, per route** (open question 11, closed): the create's
+  `--body` file is at most 131,072 bytes (the route's
+  `KEYSET_UPLOAD_BODY_LIMIT`), read as a trust source's file is to that
+  cap (`read_keyset_body`), refused before its scan over it
+  (`BodyError::FileTooLarge(131072)`, exit 3), and checked again on the
+  raw bytes sent after `,"acknowledge_widening":true` is appended
+  (`BodyError::TooLarge(131072)`, exit 3); each message names that cap
+  alone. The scanner is the trust sources' (`remote/body.rs`), its cap a
+  parameter; a trust source write keeps its 65,536 bytes and its
+  messages. The enable and disable `PATCH` (64 KiB) take no `--body`: the
+  client builds `{"status":"enabled"|"disabled","expected_revision":N}`,
+  with `,"acknowledge_widening":true` for an enable's flag, at most 89
+  bytes, so the route's cap cannot be met.
+- **The create's body**: its five members (`public_jwks`, `effective_at`,
+  `expires_at`, `status`, `provenance`) are the server's to check; the
+  client checks the syntax only, as for a trust source, and forwards
+  every member as given (one named `status` or `expected_revision`
+  included). A top-level `acknowledge_widening` is exit 2: only the flag
+  gives it.
+- **The acknowledgement**: the service gates every create and every
+  enable as a widening, and refuses one without `acknowledge_widening`
+  with 422 `widening_not_acknowledged` (a create of a disabled version
+  too). As a trust source's gated verb, the client sends an enable without
+  `--acknowledge-widening` as given (`{"status":"enabled",
+  "expected_revision":N}`) and reports the service's refusal (exit 1, the
+  widening hint); it never refuses it locally. A disable never sends the
+  member: `--acknowledge-widening` on a disable is a usage error (exit 2).
+- **The answer**: applied is 201 for a create, 200 for an enable and a
+  disable, the object of the keyset version read's exact shape, its
+  `tenant_id` the `--tenant` and its `keyset_id` the `--keyset` (both
+  pinned), its `revision` 1 for a create (its `id`, the server's, not
+  compared), and for an enable or a disable its `id` the `--version`,
+  its `status` the one written and its `revision` the
+  `--expected-revision` plus one (no successor, no applied answer). Pending
+  is 202 only, for a create (`trust_keyset_version_create`, the
+  operation's `expected_revision` 0) or an enable
+  (`trust_keyset_version_enable`, its `expected_revision` the flag's),
+  the operation of the operation read's shape, of the `--tenant`, its
+  `outcome` `pending`, its own `revision` 1, and its `plan` (a JSON
+  object's text) of `keyset_id` the `--keyset` and, for an enable,
+  `version_id` the `--version`. A 202 to a disable, and anything else, is
+  exit 5. Output is PR 1b-b's.
+- **Messages**: exit 1 adds the widening hint (create, enable), the
+  stale hint (enable, disable, naming `remote keyset-versions get`) and
+  the conflict hint (create: find it by its window, its `effective_at` and
+  `expires_at`, in `remote keyset-versions list --tenant --keyset`). Exit
+  5's `Reconcile first:` follows round 3 of PR 1b-b's text: settle first
+  (at least the request deadline, 90 s for a create, 50 s for an enable
+  and a disable, plus `--idle-wait`), the wait a minimum, not proof, the
+  reads repeated and the write run again only if both rounds agree. With
+  the flag, the open operations first: a pending create whose plan holds
+  the `--keyset` and the body's values is an equivalent proposal, matched
+  by decoding `plan`, then its `public_jwks` and `provenance` (JSON text
+  again), and comparing as JSON values the body's `effective_at` and
+  `expires_at` with the plan's `effective_at_us` and `expires_at_us`, its
+  `status` and `provenance` by name, and its `public_jwks` with the plan's
+  server projection (keys sorted by `kid`, only `alg`, `crv`, `e`, `n`,
+  `x`, `y`, `kid` and `kty`); the plan adds `version_id`, `keyset_id`,
+  `fingerprint`, `allowed_algorithms` and `requester_credential_id`. A
+  pending enable at `--expected-revision` whose decoded plan holds the
+  `--version` and the `--keyset` is one too. A create has no natural key
+  the client can compute (the fingerprint is the server's), so it is found
+  in `remote keyset-versions list` by its `effective_at`, `expires_at` and
+  `status`; an empty search is inconclusive (a version keeps its ID,
+  but another write can since have changed its status), so a version of
+  the window with another status is reviewed. An enable or a disable reads
+  the version: at `--expected-revision`, not applied; past it with the
+  status written, done by this or another write; past it with another
+  status, reviewed. Without the flag the service refuses every create
+  and every enable, so the text says no pending operation is from the
+  command. No hint names a value of the body. A write the server answered
+  whose output cannot be written is exit 3 with its own neutral line (or
+  5), as PR 1b-b's.
+- **Redaction**: no message, hint or output holds a byte of the body
+  file, the endpoint, a path or a key file's contents; the tests put a
+  distinctive value in the keys and in the provenance of the body and
+  check every path (success, each refusal and exit, exit 5, exit 3). The
+  pending operation's `plan`, which holds the server's projection of the
+  keys, is the server's text: `remote operations list|get|approve` show
+  it as received.
+- **Where the code is**: `remote/keyset_write.rs` (the flow and the
+  answer checks, sharing `source_write.rs`'s answer classifier and
+  helpers), the routes in `remote/route.rs`
+  (`keyset_version_create`, `keyset_version_patch`), the cap in
+  `remote/body.rs` (`keyset_body`, `MAX_KEYSET_BODY_BYTES`), the file read
+  in `remote/credential.rs` (`read_keyset_body`), the waits in
+  `remote/config.rs`; the commands share `remote status`'s binary file.
+
+Left open (tasks §13, "Operator remote keyset-version writes: what 2b
+left open"): the approve's `keyset_id` and `id` against the plan (not
+trivial: the approve's answer check takes no plan), a real-router test of
+the two routes, and the shared fixture's keyset version.
 
 ## S9c, the signer seam
 
@@ -1991,8 +2114,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
     (`KEYSET_UPLOAD_BODY_LIMIT`, `service/src/admin_http/write.rs`), and
     the enable or disable `PATCH`'s 64 KiB, as every other write's; each
     counted on the raw bytes sent, after the client appends any flag
-    member. The write text
-    above (the 64 KiB body of [HTTP](#http)) is unchanged until that PR.
+    member. **Closed** by S9b PR 2b: [HTTP](#http) states the per-route
+    caps, and the create sends at most 131,072 bytes ([S9b PR 2b, the
+    keyset-version writes, as
+    built](#s9b-pr-2b-the-keyset-version-writes-as-built)).
 
 ## Not verified
 

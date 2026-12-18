@@ -259,17 +259,67 @@ fn the_body_with_its_members_is_at_most_64_kib() {
         MAX_BODY_BYTES
     );
     let over = file(MAX_BODY_BYTES - member.len() + 1);
-    assert_eq!(source_body(&over, None, true), Err(BodyError::TooLarge));
+    let too_large = Err(BodyError::TooLarge(MAX_BODY_BYTES));
+    assert_eq!(source_body(&over, None, true), too_large);
     // Nothing appended: the file alone, at its cap.
     let whole = file(MAX_BODY_BYTES);
     assert_eq!(source_body(&whole, None, false), Ok(whole.clone()));
     // At its cap, the members push it over.
-    assert_eq!(source_body(&whole, None, true), Err(BodyError::TooLarge));
-    assert_eq!(
-        source_body(&whole, revision("7"), false),
-        Err(BodyError::TooLarge)
-    );
+    assert_eq!(source_body(&whole, None, true), too_large);
+    assert_eq!(source_body(&whole, revision("7"), false), too_large);
     assert_eq!(MAX_BODY_BYTES, 65_536);
+}
+
+// Mutants: the keyset create's cap off by one, or the trust source's cap
+// taken for it (or the other way round); `acknowledge_widening` appended
+// without the flag, dropped with it; an `expected_revision` refused or
+// added; the scan skipped for a keyset body.
+#[test]
+fn a_keyset_body_is_at_most_128_kib_with_its_member() {
+    let member = ",\"acknowledge_widening\":true";
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    let fits = file(MAX_KEYSET_BODY_BYTES - member.len());
+    let sent = keyset_body(&fits, true).unwrap();
+    assert_eq!(sent.len(), MAX_KEYSET_BODY_BYTES);
+    assert!(sent.ends_with(br#"x","acknowledge_widening":true}"#));
+    let over = file(MAX_KEYSET_BODY_BYTES - member.len() + 1);
+    let too_large = Err(BodyError::TooLarge(MAX_KEYSET_BODY_BYTES));
+    assert_eq!(keyset_body(&over, true), too_large);
+    let whole = file(MAX_KEYSET_BODY_BYTES);
+    assert_eq!(keyset_body(&whole, false), Ok(whole.clone()));
+    assert_eq!(keyset_body(&whole, true), too_large);
+    let mut padded = whole.clone();
+    padded.push(b' ');
+    for flag in [false, true] {
+        assert_eq!(
+            keyset_body(&padded, flag),
+            Err(BodyError::FileTooLarge(MAX_KEYSET_BODY_BYTES))
+        );
+    }
+    // Over the trust source's cap, under the keyset create's.
+    let between = file(MAX_BODY_BYTES + 1);
+    assert_eq!(keyset_body(&between, false), Ok(between.clone()));
+    assert_eq!(
+        source_body(&between, None, false),
+        Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
+    );
+    // The members: `expected_revision` is forwarded as any member, the
+    // acknowledgement only with the flag, never from the file.
+    let named = br#"{"expected_revision":1}"#;
+    assert_eq!(keyset_body(named, false), Ok(named.to_vec()));
+    assert_eq!(
+        keyset_body(br#"{"acknowledge_widening":true}"#, true),
+        Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening))
+    );
+    assert_eq!(
+        keyset_body(b"{}", true),
+        Ok(br#"{"acknowledge_widening":true}"#.to_vec())
+    );
+    assert_eq!(
+        keyset_body(br#"{"a":1,"a":2}"#, true),
+        Err(BodyError::Syntax(Syntax::DuplicateMember))
+    );
+    assert_eq!(MAX_KEYSET_BODY_BYTES, 131_072);
 }
 
 // Mutants: the file's own cap not checked before the scan, or off by one;
@@ -287,7 +337,7 @@ fn a_file_over_64_kib_is_refused_before_its_scan() {
         for (expected_revision, flag) in [(None, false), (None, true), (revision("7"), true)] {
             assert_eq!(
                 source_body(over, expected_revision, flag),
-                Err(BodyError::FileTooLarge)
+                Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
             );
         }
     }
@@ -297,7 +347,7 @@ fn a_file_over_64_kib_is_refused_before_its_scan() {
         Err(BodyError::Syntax(Syntax::NotAnObject))
     );
     assert_eq!(
-        BodyError::FileTooLarge.to_string(),
+        BodyError::FileTooLarge(MAX_BODY_BYTES).to_string(),
         "--body: the file is larger than 65536 bytes"
     );
 }
@@ -321,8 +371,16 @@ fn each_message_names_the_flag_and_the_kind() {
              out of the file",
         ),
         (
-            BodyError::TooLarge,
+            BodyError::TooLarge(MAX_BODY_BYTES),
             "--body: with the members its flags add, the body is larger than 65536 bytes",
+        ),
+        (
+            BodyError::TooLarge(MAX_KEYSET_BODY_BYTES),
+            "--body: with the members its flags add, the body is larger than 131072 bytes",
+        ),
+        (
+            BodyError::FileTooLarge(MAX_KEYSET_BODY_BYTES),
+            "--body: the file is larger than 131072 bytes",
         ),
     ] {
         assert_eq!(error.to_string(), text);

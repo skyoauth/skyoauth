@@ -1,9 +1,12 @@
-//! The `--body` file of `remote trust-sources create` and `update`
-//! (`docs/proposals/operator-cli-remote.md`, "HTTP", JSON bodies, and
-//! "Commands"): checked for JSON syntax only, sent as given, the flags'
-//! members appended to it as text. The file is read by the caller (at most
-//! [`MAX_BODY_BYTES`], as the credential files are read); nothing here
-//! reads a file.
+//! The `--body` file of `remote trust-sources create` and `update`, and of
+//! `remote keyset-versions create` (`docs/proposals/operator-cli-remote.md`,
+//! "HTTP", JSON bodies, and "Commands"): checked for JSON syntax only, sent
+//! as given, the flags' members appended to it as text. The file is read by
+//! the caller (at most its route's cap, as the credential files are read);
+//! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
+//! for a trust source write ([`source_body`]), [`MAX_KEYSET_BODY_BYTES`]
+//! for a keyset version's create ([`keyset_body`]), each counted on the
+//! file and again on the body sent.
 //!
 //! # The syntax check
 //!
@@ -28,8 +31,8 @@
 //! whitespace and its final `}` are taken off, `,"expected_revision":N`
 //! and `,"acknowledge_widening":true` appended as their flags give them
 //! (no comma after the `{` of an empty object), then `}`; the result must
-//! still be at most [`MAX_BODY_BYTES`] ([`BodyError::TooLarge`], exit 3).
-//! The file itself is held to [`MAX_BODY_BYTES`] first, before any scan
+//! still be at most the route's cap ([`BodyError::TooLarge`], exit 3).
+//! The file itself is held to that cap first, before any scan
 //! ([`BodyError::FileTooLarge`], exit 3), whoever read it.
 //! A body to which no flag adds a member is the file's bytes, unchanged.
 
@@ -40,6 +43,11 @@ use super::config::ExpectedRevision;
 /// The largest `--body` file, and the largest body sent from one: 65,536
 /// bytes, the server's bound of a write's body (public-api API-157).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The largest `--body` file of a keyset version's create, and the largest
+/// body sent from one: 131,072 bytes, the server's bound of that route's
+/// raw body (public-api, the `/keysets/{keyset}/versions` row).
+pub const MAX_KEYSET_BODY_BYTES: usize = 128 * 1024;
 
 /// The most arrays and objects nested in a `--body` file, its top-level
 /// object included.
@@ -85,12 +93,12 @@ pub enum BodyError {
     Syntax(Syntax),
     /// The file names a member a flag gives: exit 2.
     FlagMember(FlagMember),
-    /// The body with the flags' members is larger than [`MAX_BODY_BYTES`]:
-    /// exit 3.
-    TooLarge,
-    /// The file itself is larger than [`MAX_BODY_BYTES`], checked before
-    /// it is scanned (whoever read it): exit 3.
-    FileTooLarge,
+    /// The body with the flags' members is larger than the route's cap,
+    /// the bytes held: exit 3.
+    TooLarge(usize),
+    /// The file itself is larger than the route's cap, the bytes held,
+    /// checked before it is scanned (whoever read it): exit 3.
+    FileTooLarge(usize),
 }
 
 impl fmt::Display for BodyError {
@@ -115,21 +123,21 @@ impl fmt::Display for BodyError {
                 "the file names acknowledge_widening, which only --acknowledge-widening gives: \
                  take it out of the file",
             ),
-            Self::TooLarge => write!(
+            Self::TooLarge(cap) => write!(
                 f,
-                "with the members its flags add, the body is larger than {MAX_BODY_BYTES} bytes"
+                "with the members its flags add, the body is larger than {cap} bytes"
             ),
-            Self::FileTooLarge => write!(f, "the file is larger than {MAX_BODY_BYTES} bytes"),
+            Self::FileTooLarge(cap) => write!(f, "the file is larger than {cap} bytes"),
         }
     }
 }
 
 impl std::error::Error for BodyError {}
 
-/// The body sent for the `--body` file `file`: checked, then with
-/// `"expected_revision":N` when `expected_revision` is given and
-/// `"acknowledge_widening":true` when `acknowledge_widening`, appended
-/// (the module docs).
+/// The body sent for the `--body` file `file` of a trust source write:
+/// checked, then with `"expected_revision":N` when `expected_revision` is
+/// given and `"acknowledge_widening":true` when `acknowledge_widening`,
+/// appended (the module docs), at most [`MAX_BODY_BYTES`].
 ///
 /// # Errors
 ///
@@ -139,10 +147,37 @@ pub(crate) fn source_body(
     expected_revision: Option<ExpectedRevision>,
     acknowledge_widening: bool,
 ) -> Result<Vec<u8>, BodyError> {
+    scanned_body(
+        file,
+        MAX_BODY_BYTES,
+        expected_revision,
+        acknowledge_widening,
+    )
+}
+
+/// The body sent for the `--body` file `file` of a keyset version's
+/// create: checked, then with `"acknowledge_widening":true` appended when
+/// `acknowledge_widening` (the module docs), at most
+/// [`MAX_KEYSET_BODY_BYTES`]. The create takes no `expected_revision`.
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn keyset_body(file: &[u8], acknowledge_widening: bool) -> Result<Vec<u8>, BodyError> {
+    scanned_body(file, MAX_KEYSET_BODY_BYTES, None, acknowledge_widening)
+}
+
+/// [`source_body`] and [`keyset_body`], with the route's `cap`.
+fn scanned_body(
+    file: &[u8],
+    cap: usize,
+    expected_revision: Option<ExpectedRevision>,
+    acknowledge_widening: bool,
+) -> Result<Vec<u8>, BodyError> {
     // The file's own cap, before any scan: the reader caps what it reads,
     // but a caller of the library may hand over any bytes.
-    if file.len() > MAX_BODY_BYTES {
-        return Err(BodyError::FileTooLarge);
+    if file.len() > cap {
+        return Err(BodyError::FileTooLarge(cap));
     }
     let names = top_level_names(file).map_err(BodyError::Syntax)?;
     if names.contains("acknowledge_widening") {
@@ -171,8 +206,8 @@ pub(crate) fn source_body(
         body.extend_from_slice(member.as_bytes());
     }
     body.push(b'}');
-    if body.len() > MAX_BODY_BYTES {
-        return Err(BodyError::TooLarge);
+    if body.len() > cap {
+        return Err(BodyError::TooLarge(cap));
     }
     Ok(body)
 }

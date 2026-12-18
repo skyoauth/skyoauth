@@ -95,12 +95,14 @@ enum Target {
     },
 }
 
-/// The answer of a trust source write: one of these two (public-api
+/// The answer of a trust source write, or of a keyset version write
+/// ([`KeysetWrite`](super::KeysetWrite)): one of these two (public-api
 /// API-158 and API-159), a closed set.
 #[derive(Debug)]
 pub enum Written {
-    /// The write applied: the trust source as the answer's `object` holds
-    /// it (201 for a create, 200 for an update or a disable).
+    /// The write applied: the trust source (or the keyset version) as the
+    /// answer's `object` holds it (201 for a create, 200 for an update, an
+    /// enable or a disable).
     Applied(Object),
     /// The write waits for a second approver, nothing applied (202): the
     /// pending operation.
@@ -201,33 +203,16 @@ impl SourceWrite {
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
     /// other status or shape: exit 5.
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
-        let shape = RemoteError::WriteFailed(ReadFailure::Shape);
-        let Some(Value::Object(members)) = json::parse(body) else {
-            return Err(shape);
-        };
-        let Ok([(result, Value::String(outcome)), (name, value)]) = <[_; 2]>::try_from(members)
-        else {
-            return Err(shape);
-        };
-        if result != "result" {
-            return Err(shape);
-        }
         let applied_status = match self.target {
             Target::Create { .. } => 201,
             Target::Update { .. } | Target::Disable { .. } => 200,
         };
-        let (written, fits): (fn(Object) -> Written, bool) =
-            match (outcome.as_str(), name.as_str(), status) {
-                ("applied", "object", status) if status == applied_status => {
-                    (Written::Applied, self.is_applied(&value))
-                }
-                ("pending", "operation", 202) => (Written::Pending, self.is_pending(&value)),
-                _ => return Err(shape),
-            };
-        match value {
-            Value::Object(members) if fits => Ok(written(Object::of_members(members))),
-            _ => Err(shape),
-        }
+        classified(
+            (status, body),
+            applied_status,
+            |value| self.is_applied(value),
+            |value| self.is_pending(value),
+        )
     }
 
     /// Whether `value` is the trust source the write applied, at the
@@ -318,8 +303,48 @@ pub fn write_source(
     write.answer(status, answer.as_bytes())
 }
 
+/// A write's `answer` of its status and body: `{"result":"applied",
+/// "object":...}` of `applied_status` whose object `is_applied` accepts,
+/// or `{"result":"pending","operation":...}` of 202 whose operation
+/// `is_pending` accepts (a keyset version write's too,
+/// [`super::keyset_write`]).
+///
+/// # Errors
+///
+/// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
+/// other status or shape: exit 5.
+pub(super) fn classified(
+    (status, body): (u16, &[u8]),
+    applied_status: u16,
+    is_applied: impl Fn(&Value) -> bool,
+    is_pending: impl Fn(&Value) -> bool,
+) -> Result<Written, RemoteError> {
+    let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+    let Some(Value::Object(members)) = json::parse(body) else {
+        return Err(shape);
+    };
+    let Ok([(result, Value::String(outcome)), (name, value)]) = <[_; 2]>::try_from(members) else {
+        return Err(shape);
+    };
+    if result != "result" {
+        return Err(shape);
+    }
+    let (written, fits): (fn(Object) -> Written, bool) =
+        match (outcome.as_str(), name.as_str(), status) {
+            ("applied", "object", status) if status == applied_status => {
+                (Written::Applied, is_applied(&value))
+            }
+            ("pending", "operation", 202) => (Written::Pending, is_pending(&value)),
+            _ => return Err(shape),
+        };
+    match value {
+        Value::Object(members) if fits => Ok(written(Object::of_members(members))),
+        _ => Err(shape),
+    }
+}
+
 /// The member `name` of the object `value`.
-fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+pub(super) fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     let Value::Object(members) = value else {
         return None;
     };
@@ -332,12 +357,12 @@ fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
 /// Whether the member `name` of the object `value` is the integer
 /// `expected`, in its shortest form (the shape checks hold it to that
 /// form).
-fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
+pub(super) fn is_integer(value: &Value, name: &str, expected: i64) -> bool {
     member(value, name) == Some(&Value::Number(expected.to_string()))
 }
 
 /// The string member `name` of the object `value`.
-fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
     member(value, name).and_then(Value::as_str)
 }
 

@@ -597,6 +597,43 @@ fn a_body_file_is_a_regular_file_of_at_most_64_kib() {
     );
 }
 
+// Mutants: the keyset create's `--body` cap off by one, or the trust
+// source's cap taken for it; its message naming another cap or flag.
+#[test]
+fn a_keyset_body_file_is_a_regular_file_of_at_most_128_kib() {
+    let dir = TempDir::new();
+    let body = |error| CredentialError::Io {
+        flag: CredentialFlag::KeysetBody,
+        problem: error,
+    };
+    let at_cap = vec![b'{'; MAX_KEYSET_BODY_BYTES];
+    let path = dir.file("cap.json", &at_cap, 0o644);
+    assert_eq!(read_keyset_body(&path).unwrap(), at_cap);
+    assert_eq!(
+        read_body(&path).unwrap_err().to_string(),
+        "--body: the file is larger than 65536 bytes"
+    );
+    let over = dir.file("over.json", &[b'{'; MAX_KEYSET_BODY_BYTES + 1], 0o644);
+    assert_eq!(
+        read_keyset_body(&over).unwrap_err(),
+        body(FileProblem::TooLarge)
+    );
+    assert_eq!(
+        read_keyset_body(&over).unwrap_err().to_string(),
+        "--body: the file is larger than 131072 bytes"
+    );
+    let link = dir.0.join("link.json");
+    symlink(&path, &link).unwrap();
+    assert_eq!(
+        read_keyset_body(&link).unwrap_err(),
+        body(FileProblem::SymbolicLink)
+    );
+    assert_eq!(
+        CertificateChain::load(&path, CredentialFlag::KeysetBody).unwrap_err(),
+        cert_error(CredentialFlag::KeysetBody, ContentProblem::OtherSection)
+    );
+}
+
 /// The ways `bytes` could be shown: hexadecimal (lower and upper case,
 /// whole and the first 8 bytes), the start of the `Debug` of the bytes
 /// (decimal and hexadecimal), base64 (standard and URL-safe, padded and

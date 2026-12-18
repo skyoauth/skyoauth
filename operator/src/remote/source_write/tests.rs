@@ -178,14 +178,16 @@ fn a_write_takes_at_most_64_kib_of_input() {
     assert!(sent.bytes("h:1", true).ends_with(&whole));
     // One byte more: refused before the scan, whatever the flags.
     for flag in [false, true] {
-        assert_eq!(create(&over, flag).unwrap_err(), BodyError::FileTooLarge);
-        assert_eq!(update(&over, flag).unwrap_err(), BodyError::FileTooLarge);
+        let file_too_large = BodyError::FileTooLarge(MAX_BODY_BYTES);
+        assert_eq!(create(&over, flag).unwrap_err(), file_too_large);
+        assert_eq!(update(&over, flag).unwrap_err(), file_too_large);
     }
     // Under the cap, the members push it over: still refused (exit 3).
     let under = file(MAX_BODY_BYTES - 10);
     assert!(create(&under, false).is_ok());
-    assert_eq!(create(&under, true).unwrap_err(), BodyError::TooLarge);
-    assert_eq!(update(&under, false).unwrap_err(), BodyError::TooLarge);
+    let too_large = BodyError::TooLarge(MAX_BODY_BYTES);
+    assert_eq!(create(&under, true).unwrap_err(), too_large);
+    assert_eq!(update(&under, false).unwrap_err(), too_large);
 }
 
 // Mutants: the file's check skipped for a create or an update.

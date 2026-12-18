@@ -20,6 +20,10 @@
 //!   is sent only once checked: `POST .../trust-sources` (a create),
 //!   `PATCH .../trust-sources/{source}` (an update, and the short
 //!   disable).
+//! - the keyset version writes (S9b PR 2b), crate-internal as well:
+//!   `POST .../keysets/{keyset}/versions` (a create) and
+//!   `PATCH .../versions/{version}` (an enable or a disable, its body the
+//!   client's own).
 //!
 //! A list sends no `limit` (the lead's ruling of 2026-12-17: the server's
 //! default page): its query is `after=<cursor>` when a cursor is given,
@@ -170,6 +174,48 @@ impl Request {
             expected_revision.get()
         );
         Self::trust_source_update(tenant, source, body.into_bytes())
+    }
+
+    /// The create of a version of the keyset `keyset` of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` with
+    /// `body`, the `--body` file as
+    /// [`keyset_body`](super::body::keyset_body) made it.
+    pub(crate) fn keyset_version_create(
+        tenant: &PathValue,
+        keyset: &PathValue,
+        body: Vec<u8>,
+    ) -> Self {
+        Self::post(&versions(tenant, keyset), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The enable (`enabled`) or the disable of the version `version` of
+    /// the keyset `keyset` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}`
+    /// with exactly `{"status":"enabled"|"disabled","expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening` (the caller never gives it to a disable). At
+    /// most 89 bytes, far under the route's 64 KiB.
+    pub(crate) fn keyset_version_patch(
+        tenant: &PathValue,
+        keyset: &PathValue,
+        version: &PathValue,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let status = if enabled { "enabled" } else { "disabled" };
+        let acknowledgement = if acknowledge_widening {
+            ",\"acknowledge_widening\":true"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{{\"status\":\"{status}\",\"expected_revision\":{}{acknowledgement}}}",
+            expected_revision.get()
+        );
+        let mut segments = versions(tenant, keyset);
+        segments.push(Segment::Value(version));
+        Self::patch(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
     }
 
     /// `POST .../operations/{operation}/{action}` with `body`.
@@ -437,5 +483,71 @@ mod tests {
         let zero = ExpectedRevision::parse("0").unwrap();
         let bytes = Request::trust_source_disable(&tenant, &source, zero).bytes("h:1", false);
         assert!(bytes.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":0}"));
+    }
+
+    // Mutants: a keyset version write's method swapped (`PATCH` for the
+    // create, `POST` for the enable or the disable); its tenant, keyset or
+    // version dropped from the path or swapped; its status member changed;
+    // the acknowledgement added without its flag or dropped with it, or
+    // placed elsewhere; the cap not the write's; the body over the route's
+    // 64 KiB (it cannot be).
+    #[test]
+    fn each_keyset_version_write_is_its_method_path_and_body() {
+        let (tenant, keyset, version) = (value("ten_a"), value("ks_1"), value("kv_1"));
+        let max = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let patch = |enabled, flag| {
+            Request::keyset_version_patch(&tenant, &keyset, &version, enabled, max, flag)
+        };
+        let path = "/admin/v1/tenants/ten_a/keysets/ks_1/versions";
+        let at_version = "/admin/v1/tenants/ten_a/keysets/ks_1/versions/kv_1";
+        let longest = r#"{"status":"disabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#;
+        for (request, method, target, body) in [
+            (
+                Request::keyset_version_create(&tenant, &keyset, br#"{"a":1}"#.to_vec()),
+                Method::Post,
+                path,
+                r#"{"a":1}"#,
+            ),
+            (
+                patch(true, true),
+                Method::Patch,
+                at_version,
+                r#"{"status":"enabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                patch(true, false),
+                Method::Patch,
+                at_version,
+                r#"{"status":"enabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                patch(false, false),
+                Method::Patch,
+                at_version,
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (patch(false, true), Method::Patch, at_version, longest),
+        ] {
+            assert_eq!(request.method(), method);
+            let method = if method == Method::Post {
+                "POST"
+            } else {
+                "PATCH"
+            };
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "{method} {target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+            assert!(!format!("{request:?}").contains("ks_1"));
+        }
+        // The longest body the client builds, far under the route's cap.
+        assert_eq!(longest.len(), 89);
+        assert!(longest.len() < 65_536);
     }
 }

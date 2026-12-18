@@ -24,6 +24,7 @@
 mod online;
 mod remote;
 mod remote_decisions;
+mod remote_keyset_writes;
 mod remote_reads;
 mod remote_source_writes;
 mod sign;
