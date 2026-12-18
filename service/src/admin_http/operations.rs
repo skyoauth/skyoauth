@@ -900,6 +900,9 @@ mod tests {
             })
         };
         let operator_one = operator("adm_1", Status::Enabled);
+        // The operator as its disable answers it (S9b PR 5c); the revoked
+        // `credential` below is what a revocation answers.
+        let operator_disabled = operator("adm_1", Status::Disabled);
         let operators_page = crate::admin_http::operators::tests::operators_page(
             vec![
                 operator("adm_1", Status::Enabled),
@@ -973,6 +976,10 @@ mod tests {
         );
         for (name, written) in [
             ("operator", serde_json::to_string(&operator_one)),
+            (
+                "operator_disabled",
+                serde_json::to_string(&operator_disabled),
+            ),
             ("operators_page", serde_json::to_string(&operators_page)),
             ("credential", serde_json::to_string(&credential)),
             ("credentials_page", serde_json::to_string(&credentials_page)),

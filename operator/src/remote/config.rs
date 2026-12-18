@@ -547,6 +547,19 @@ impl OperatorRole {
         Self::Auditor,
     ];
 
+    /// The stored names of [`Self::ALL`], in its order: the one list of
+    /// them, which a role binding read's `role` is checked against too
+    /// (S9b PR 5c).
+    pub const NAMES: [&'static str; 5] = {
+        let mut names = [""; 5];
+        let mut at = 0;
+        while at < names.len() {
+            names[at] = Self::ALL[at].as_str();
+            at += 1;
+        }
+        names
+    };
+
     /// The role named `text` exactly, else `None`.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {

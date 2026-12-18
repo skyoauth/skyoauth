@@ -1374,3 +1374,35 @@ fn an_operator_roles_page_advances_and_ends_at_next() {
     );
     assert_eq!(read(&bad, None), Err(SHAPE));
 }
+
+/// The role names a binding read takes are [`OperatorRole`]'s, one list
+/// (S9b PR 5c): the five stored names, in the service's order, each the
+/// name of the role of its place.
+// Mutants: the read's list not `OperatorRole::NAMES` (a name dropped,
+// added, misspelled or out of order); `NAMES` not the names of `ALL`.
+#[test]
+fn the_role_names_read_are_the_operator_roles() {
+    use crate::remote::OperatorRole;
+    let names = [
+        "security_admin",
+        "trust_admin",
+        "client_admin",
+        "provider_admin",
+        "auditor",
+    ];
+    assert_eq!(super::ROLES, names);
+    assert_eq!(OperatorRole::NAMES, names);
+    assert_eq!(OperatorRole::ALL.map(OperatorRole::as_str), names);
+    for role in OperatorRole::ALL {
+        let scope = if role == OperatorRole::SecurityAdmin {
+            "null"
+        } else {
+            r#""ten_a""#
+        };
+        let body = binding(role.as_str(), scope);
+        assert!(
+            Object::operator_role(body.as_bytes(), &id("arb_1")).is_ok(),
+            "{body}"
+        );
+    }
+}

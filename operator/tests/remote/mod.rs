@@ -11,7 +11,9 @@
 //! 2b) the keyset version writes, the same way, and (`policy_writes`, S9b
 //! PR 3) the instance security policy's toggle, the same way, and
 //! (`egress_writes`, S9b PR 4b) the egress allowlist writes, the same way,
-//! and (`role_writes`, S9b PR 5b) the role binding writes, the same way.
+//! and (`role_writes`, S9b PR 5b) the role binding writes, the same way,
+//! and (`operator_writes`, S9b PR 5c) the operator disable and the
+//! credential revocation, the same way.
 
 #[cfg(unix)]
 mod decisions;
@@ -21,6 +23,8 @@ mod egress_writes;
 pub(crate) mod exchange;
 #[cfg(unix)]
 mod keyset_writes;
+#[cfg(unix)]
+mod operator_writes;
 #[cfg(unix)]
 mod policy_writes;
 #[cfg(unix)]

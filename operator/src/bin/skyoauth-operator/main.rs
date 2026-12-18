@@ -72,7 +72,9 @@
 //! operator's credentials and the role bindings (S9b PR 5a): `remote
 //! operators`, `remote credentials` and `remote operator-roles`, `list`
 //! and `get`; three more write a role binding (S9b PR 5b): `remote
-//! operator-roles create`, `enable` and `disable`.
+//! operator-roles create`, `enable` and `disable`; two more narrow (S9b PR
+//! 5c): `remote operators disable` and `remote credentials revoke`, never
+//! gated.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -178,8 +180,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// version write (`remote keyset-versions create`, `enable`, `disable`),
 /// the policy toggle (`remote instance-security-policy update`), an egress
 /// allowlist write (`remote egress-allowlist create`, `enable`, `disable`)
-/// and a role binding write (`remote operator-roles create`, `enable`,
-/// `disable`): the next line says what to read before writing again.
+/// a role binding write (`remote operator-roles create`, `enable`,
+/// `disable`) and a narrowing (`remote operators disable`, `remote
+/// credentials revoke`): the next line says what to read before writing
+/// again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -365,6 +369,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteOperatorWrite(flags) => cmd_remote_status::run_operator_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteOperatorWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -414,6 +426,12 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the role binding write, but its output cannot be written: list \
              the instance's open operations (remote operations list) and read the role bindings \
              (remote operator-roles list or get) before writing again",
+        ),
+        // Never pending: the server applied the narrowing.
+        Command::RemoteOperatorWrite(_) => Some(
+            "the server answered the operator or credential write, but its output cannot be \
+             written: read the operator (remote operators get) or the credential (remote \
+             credentials get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)
