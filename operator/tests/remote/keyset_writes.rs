@@ -18,9 +18,12 @@
 //!   `server_error`, another `auth_unavailable`, a cut-off or no answer
 //!   within the idle wait exit 5.
 //!
-//! The fixtures are the service's shapes, built here: the shared
-//! `tests/fixtures/admin_bodies.v1.json` holds no keyset version. Each test
-//! names, in a comment, the mutants it kills.
+//! An applied create's and enable's answer is the service's own version
+//! (`tests/fixtures/admin_bodies.v1.json`, `keyset_version_open` and
+//! `keyset_version`, the serializer's bytes); the other answers, of another
+//! revision, status, ID or window, and the pending operations are the
+//! service's shapes, built here. Each test names, in a comment, the
+//! mutants it kills.
 
 use std::time::{Duration, Instant};
 
@@ -30,9 +33,12 @@ use skyoauth_operator::remote::{
     RemoteError, ServerName, Step, Waits, Written, recomputed_digest, write_keyset,
 };
 
-use super::exchange::{
-    INSTANCE, OTHER_INSTANCE, Reply, Script, Seen, Server, TEST_WAIT, client, fixture, good_server,
-    identity, kept_identity, response,
+use super::{
+    exchange::{
+        INSTANCE, OTHER_INSTANCE, Reply, Script, Seen, Server, TEST_WAIT, client, fixture,
+        good_server, identity, kept_identity, response,
+    },
+    reads::shared_body,
 };
 
 /// Waits with room for the write: its idle wait under the time left.
@@ -68,7 +74,7 @@ fn create_plan(keyset: &str) -> String {
         "public_jwks": jwks,
         "requester_credential_id": "cred_requester",
         "status": "enabled",
-        "version_id": "kver_9",
+        "version_id": "tkv_9",
     })
     .to_string()
 }
@@ -77,7 +83,7 @@ fn create_plan(keyset: &str) -> String {
 fn enable_plan(version: &str) -> String {
     serde_json::json!({
         "fingerprint": "sha256:6a1cf5b2d7c84a3f",
-        "keyset_id": "kset_1",
+        "keyset_id": "tks_1",
         "requester_credential_id": "cred_requester",
         "version_id": version,
     })
@@ -95,7 +101,7 @@ fn revision(text: &str) -> ExpectedRevision {
 fn create(acknowledge_widening: bool) -> KeysetWrite {
     KeysetWrite::create(
         value("ten_a"),
-        value("kset_1"),
+        value("tks_1"),
         FILE.as_bytes(),
         acknowledge_widening,
     )
@@ -105,8 +111,8 @@ fn create(acknowledge_widening: bool) -> KeysetWrite {
 fn enable(expected_revision: &str, acknowledge_widening: bool) -> KeysetWrite {
     KeysetWrite::enable(
         value("ten_a"),
-        value("kset_1"),
-        value("kver_1"),
+        value("tks_1"),
+        value("tkv_1"),
         revision(expected_revision),
         acknowledge_widening,
     )
@@ -115,17 +121,17 @@ fn enable(expected_revision: &str, acknowledge_widening: bool) -> KeysetWrite {
 fn disable(expected_revision: &str) -> KeysetWrite {
     KeysetWrite::disable(
         value("ten_a"),
-        value("kset_1"),
-        value("kver_1"),
+        value("tks_1"),
+        value("tkv_1"),
         revision(expected_revision),
     )
 }
 
-/// A version of `ten_a`'s `kset_1` as the service writes it: no key.
+/// A version of `ten_a`'s `tks_1` as the service writes it: no key.
 fn version(id: &str, status: &str, revision: i64) -> String {
     format!(
         concat!(
-            r#"{{"id":"{}","tenant_id":"ten_a","keyset_id":"kset_1","#,
+            r#"{{"id":"{}","tenant_id":"ten_a","keyset_id":"tks_1","#,
             r#""fingerprint":"sha256:6a1cf5b2d7c84a3f","effective_at":1767225600000000,"#,
             r#""expires_at":null,"status":"{}","provenance":{{"ticket":"provneedle"}},"#,
             r#""revision":{}}}"#
@@ -207,8 +213,8 @@ fn write_with(write: &KeysetWrite, waits: Waits, script: Script) -> Wrote {
             INSTANCE,
             OTHER_INSTANCE,
             "ten_a",
-            "kset_",
-            "kver_",
+            "tks_",
+            "tkv_",
             "jwksneedle",
             "provneedle",
         ] {
@@ -279,13 +285,18 @@ const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 // or without `Connection: close`; no `close_notify` after the answer.
 #[test]
 fn each_write_is_sent_after_the_instance_read_on_one_connection() {
-    let versions = "/admin/v1/tenants/ten_a/keysets/kset_1/versions";
-    let one = "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1";
+    let versions = "/admin/v1/tenants/ten_a/keysets/tks_1/versions";
+    let one = "/admin/v1/tenants/ten_a/keysets/tks_1/versions/tkv_1";
     let file = FILE.trim_end();
     let acknowledged = format!(
         "{},\"acknowledge_widening\":true}}",
         &file[..file.len() - 1]
     );
+    // The service's own versions where they fit: a new row at revision 1
+    // for a create (`keyset_version_open`), `tkv_1` enabled at 2 for an
+    // enable at 1 (`keyset_version`); a disable's answer is built here.
+    let created = shared_body("keyset_version_open");
+    let enabled = shared_body("keyset_version");
     for (write, method, target, body, status, answer) in [
         (
             create(false),
@@ -293,7 +304,7 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
             versions,
             FILE.to_owned(),
             "201 Created",
-            version("kver_9", "enabled", 1),
+            created.clone(),
         ),
         (
             create(true),
@@ -301,23 +312,23 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
             versions,
             acknowledged,
             "201 Created",
-            version("kver_9", "enabled", 1),
+            created,
         ),
         (
-            enable("3", false),
+            enable("1", false),
             "PATCH",
             one,
-            r#"{"status":"enabled","expected_revision":3}"#.to_owned(),
+            r#"{"status":"enabled","expected_revision":1}"#.to_owned(),
             "200 OK",
-            version("kver_1", "enabled", 4),
+            enabled.clone(),
         ),
         (
-            enable("3", true),
+            enable("1", true),
             "PATCH",
             one,
-            r#"{"status":"enabled","expected_revision":3,"acknowledge_widening":true}"#.to_owned(),
+            r#"{"status":"enabled","expected_revision":1,"acknowledge_widening":true}"#.to_owned(),
             "200 OK",
-            version("kver_1", "enabled", 4),
+            enabled,
         ),
         (
             disable("3"),
@@ -325,7 +336,7 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
             one,
             r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
             "200 OK",
-            version("kver_1", "disabled", 4),
+            version("tkv_1", "disabled", 4),
         ),
     ] {
         let wrote = write_answered(&write, response(status, &applied(&answer)));
@@ -364,8 +375,8 @@ fn a_create_sends_at_most_its_routes_128_kib() {
         (&with_member, true, &acknowledged),
     ] {
         let write =
-            KeysetWrite::create(value("ten_a"), value("kset_1"), text.as_bytes(), flag).unwrap();
-        let answer = response("201 Created", &applied(&version("kver_9", "enabled", 1)));
+            KeysetWrite::create(value("ten_a"), value("tks_1"), text.as_bytes(), flag).unwrap();
+        let answer = response("201 Created", &applied(&version("tkv_9", "enabled", 1)));
         let wrote = write_answered(&write, answer);
         assert!(matches!(wrote.result, Ok(Written::Applied(_))));
         let host = wrote.host.as_str();
@@ -373,7 +384,7 @@ fn a_create_sends_at_most_its_routes_128_kib() {
             wrote.seen.requests[1],
             sent(
                 "POST",
-                "/admin/v1/tenants/ten_a/keysets/kset_1/versions",
+                "/admin/v1/tenants/ten_a/keysets/tks_1/versions",
                 host,
                 body
             )
@@ -383,7 +394,7 @@ fn a_create_sends_at_most_its_routes_128_kib() {
     // sent (exit 3).
     let over = file(MAX_KEYSET_BODY_BYTES + 1);
     let create = |text: &str, flag| {
-        KeysetWrite::create(value("ten_a"), value("kset_1"), text.as_bytes(), flag).unwrap_err()
+        KeysetWrite::create(value("ten_a"), value("tks_1"), text.as_bytes(), flag).unwrap_err()
     };
     assert_eq!(
         create(&over, false),
@@ -406,8 +417,8 @@ fn a_create_sends_at_most_its_routes_128_kib() {
 // enable) or plan (its `keyset_id`, an enable's `version_id`) not checked.
 #[test]
 fn a_202_is_pending_never_applied() {
-    let created = operation(KEYSET_CREATE_KIND, 0, &create_plan("kset_1"));
-    let enabled = operation(KEYSET_ENABLE_KIND, 7, &enable_plan("kver_1"));
+    let created = operation(KEYSET_CREATE_KIND, 0, &create_plan("tks_1"));
+    let enabled = operation(KEYSET_ENABLE_KIND, 7, &enable_plan("tkv_1"));
     for (write, answer) in [
         (create(true), &created),
         (create(false), &created),
@@ -437,34 +448,34 @@ fn a_202_is_pending_never_applied() {
         (
             create(true),
             "202 Accepted",
-            pending(&operation(KEYSET_CREATE_KIND, 1, &create_plan("kset_1"))),
+            pending(&operation(KEYSET_CREATE_KIND, 1, &create_plan("tks_1"))),
         ),
         (
             create(true),
             "202 Accepted",
-            pending(&operation(KEYSET_CREATE_KIND, 0, &create_plan("kset_2"))),
+            pending(&operation(KEYSET_CREATE_KIND, 0, &create_plan("tks_2"))),
         ),
         (
             enable("7", true),
             "202 Accepted",
-            pending(&operation(KEYSET_ENABLE_KIND, 7, &enable_plan("kver_2"))),
+            pending(&operation(KEYSET_ENABLE_KIND, 7, &enable_plan("tkv_2"))),
         ),
         // An applied version answered with a 202, or with the other
         // write's status.
         (
             create(true),
             "202 Accepted",
-            applied(&version("kver_9", "enabled", 1)),
+            applied(&version("tkv_9", "enabled", 1)),
         ),
         (
             create(true),
             "200 OK",
-            applied(&version("kver_9", "enabled", 1)),
+            applied(&version("tkv_9", "enabled", 1)),
         ),
         (
             enable("3", true),
             "201 Created",
-            applied(&version("kver_1", "enabled", 4)),
+            applied(&version("tkv_1", "enabled", 4)),
         ),
     ] {
         let wrote = write_answered(&write, response(status, &answer));
@@ -476,43 +487,69 @@ fn a_202_is_pending_never_applied() {
 }
 
 // Mutants: the applied version's revision not the one the service writes
-// (a create's 1, an enable's or a disable's `--expected-revision` plus
-// one, its `checked_add` replaced by 0, 2 or a wrapping add); its status
-// not the one written; its `id` not `--version`; its keyset or tenant not
-// the flags'.
+// (a create's 1, an enable's or a disable's `--expected-revision`'s
+// successor, replaced by the revision itself or the one after it); its
+// status not the one written; its `id` not `--version`; its keyset or
+// tenant not the flags'; its window not checked (a time outside the
+// registry's range, an `expires_at` not after `effective_at`). A wrapping
+// successor is not a mutant to kill: the shape takes no revision below 1,
+// so `i64::MIN` is refused either way.
 #[test]
 fn an_applied_version_is_the_one_the_write_names() {
     let max = i64::MAX.to_string();
+    let open = shared_body("keyset_version_open");
+    let enabled = shared_body("keyset_version");
+    assert!(open.contains(r#""effective_at":-5,"expires_at":null"#));
+    assert!(enabled.contains(r#""effective_at":1767225600000000,"expires_at":1798761600123456"#));
     for (write, status, answer) in [
-        (create(true), "201 Created", version("kver_9", "enabled", 2)),
-        (create(true), "201 Created", version("kver_9", "enabled", 0)),
-        (enable("3", true), "200 OK", version("kver_1", "enabled", 3)),
-        (enable("3", true), "200 OK", version("kver_1", "enabled", 5)),
-        (enable("3", true), "200 OK", version("kver_1", "enabled", 1)),
-        (
-            enable("3", true),
-            "200 OK",
-            version("kver_1", "disabled", 4),
-        ),
-        (enable("3", true), "200 OK", version("kver_2", "enabled", 4)),
-        (disable("3"), "200 OK", version("kver_1", "disabled", 3)),
-        (disable("3"), "200 OK", version("kver_1", "disabled", 5)),
-        (disable("3"), "200 OK", version("kver_1", "enabled", 4)),
-        (
-            disable(&max),
-            "200 OK",
-            version("kver_1", "disabled", i64::MIN),
-        ),
-        (disable(&max), "200 OK", version("kver_1", "disabled", 1)),
         (
             create(true),
             "201 Created",
-            version("kver_9", "enabled", 1).replace("kset_1", "kset_2"),
+            open.replace(
+                r#""effective_at":-5"#,
+                r#""effective_at":-210866803200000001"#,
+            ),
+        ),
+        (
+            create(true),
+            "201 Created",
+            open.replace(r#""expires_at":null"#, r#""expires_at":-5"#),
+        ),
+        (
+            enable("1", true),
+            "200 OK",
+            enabled.replace("1798761600123456", "1767225600000000"),
+        ),
+        (
+            enable("1", true),
+            "200 OK",
+            enabled.replace("1798761600123456", &i64::MAX.to_string()),
+        ),
+        (create(true), "201 Created", version("tkv_9", "enabled", 2)),
+        (create(true), "201 Created", version("tkv_9", "enabled", 0)),
+        (enable("3", true), "200 OK", version("tkv_1", "enabled", 3)),
+        (enable("3", true), "200 OK", version("tkv_1", "enabled", 5)),
+        (enable("3", true), "200 OK", version("tkv_1", "enabled", 1)),
+        (enable("3", true), "200 OK", version("tkv_1", "disabled", 4)),
+        (enable("3", true), "200 OK", version("tkv_2", "enabled", 4)),
+        (disable("3"), "200 OK", version("tkv_1", "disabled", 3)),
+        (disable("3"), "200 OK", version("tkv_1", "disabled", 5)),
+        (disable("3"), "200 OK", version("tkv_1", "enabled", 4)),
+        (
+            disable(&max),
+            "200 OK",
+            version("tkv_1", "disabled", i64::MIN),
+        ),
+        (disable(&max), "200 OK", version("tkv_1", "disabled", 1)),
+        (
+            create(true),
+            "201 Created",
+            version("tkv_9", "enabled", 1).replace("tks_1", "tks_2"),
         ),
         (
             disable("3"),
             "200 OK",
-            version("kver_1", "disabled", 4).replace("ten_a", "ten_b"),
+            version("tkv_1", "disabled", 4).replace("ten_a", "ten_b"),
         ),
     ] {
         let wrote = write_answered(&write, response(status, &applied(&answer)));
@@ -531,7 +568,7 @@ fn each_answer_to_a_write_has_its_exit() {
         r#"{"error":"auth_unavailable"}"#
     )
     .into_bytes();
-    let mut cut = response("200 OK", &applied(&version("kver_1", "enabled", 4)));
+    let mut cut = response("200 OK", &applied(&version("tkv_1", "enabled", 4)));
     cut.truncate(cut.len() - 5);
     let error = |status: &str, code: &str| response(status, &format!("{{\"error\":\"{code}\"}}"));
     for (answer, outcome) in [
@@ -594,7 +631,7 @@ fn each_answer_to_a_write_has_its_exit() {
 #[test]
 fn a_write_is_sent_only_after_a_matching_instance_read() {
     let fixture = fixture();
-    let answer = response("201 Created", &applied(&version("kver_9", "enabled", 1)));
+    let answer = response("201 Created", &applied(&version("tkv_9", "enabled", 1)));
     for replies in [
         vec![kept_identity(OTHER_INSTANCE), answer.clone()],
         vec![identity(INSTANCE), answer.clone()],

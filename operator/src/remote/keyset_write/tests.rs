@@ -196,8 +196,8 @@ fn a_create_takes_at_most_128_kib_of_input() {
 // Mutants: a create's 201 and an enable's or a disable's 200 accepted for
 // each other; the `id` of an enable or a disable not checked against
 // `--version`; the status written not checked; the object not held to the
-// keyset version read's shape, its `tenant_id` to `--tenant` or its
-// `keyset_id` to `--keyset`.
+// keyset version read's shape and window, its `tenant_id` to `--tenant` or
+// its `keyset_id` to `--keyset`.
 #[test]
 fn an_applied_answer_is_the_writes_status_and_its_version() {
     let new = version("ten_a", "ks_1", "kv_9", "enabled", 1);
@@ -253,6 +253,21 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
             201,
             applied(&new.replace(r#""fingerprint":"sha256:abc","#, "")),
         ),
+        // A window the service does not take: `expires_at` not after
+        // `effective_at`, a time outside the registry's range.
+        (
+            create(false),
+            201,
+            applied(&new.replace(r#""expires_at":null"#, r#""expires_at":1"#)),
+        ),
+        (
+            disable(),
+            200,
+            applied(&disabled.replace(
+                r#""effective_at":1,"#,
+                r#""effective_at":-210866803200000001,"#,
+            )),
+        ),
         (create(false), 201, applied("null")),
         (create(false), 201, new.clone().into_bytes()),
         (create(false), 201, Vec::new()),
@@ -262,9 +277,11 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
 }
 
 // Mutants: the applied version's revision not checked, or off by one, for
-// a create (1), an enable and a disable (`--expected-revision` plus one,
-// `checked_add` replaced by 0, 2 or a wrapping add); an expected revision
-// with no successor taken as applied; a negative revision taken.
+// a create (1), an enable and a disable (`--expected-revision`'s
+// `successor`, replaced by the revision itself or the one after it); an
+// expected revision with no successor taken as applied; a negative
+// revision taken. (A wrapping successor is refused either way: the shape
+// takes no revision below 1.)
 #[test]
 fn an_applied_version_is_at_the_revision_the_service_writes() {
     let at = |id: &str, status: &str, revision: i64| {

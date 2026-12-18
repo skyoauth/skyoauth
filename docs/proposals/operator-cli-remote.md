@@ -164,7 +164,11 @@ A `remote` command family in the existing binary, built on a library
    `cancel` and `reject`; built, [as built](#s9b-pr-1b-a-the-writes-as-built));
    PR 1b-b, the operation-creating writes (`remote trust-sources create`,
    `update` and `disable`, their `202 pending`, the `--body` file; built,
-   [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)).
+   [as built](#s9b-pr-1b-b-the-trust-source-writes-as-built)). Then PR
+   2a, the keyset-version reads (`remote keyset-versions list` and `get`,
+   and the approve's check of a keyset version; built,
+   [as built](#s9b-pr-2a-the-keyset-version-reads-as-built)); the
+   keyset-version writes are the next PR.
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -1124,7 +1128,15 @@ it itself; one write per invocation, never repeated:
   client shows no history, so the list is also searched for a source with
   the body's `kind`, `exact_issuer` and `audiences` under another name,
   which may be the create renamed (an issuer is not unique: review it).
-  Find the object by
+  Neither search is conclusive: one update can change both the name and
+  the audiences, so an applied create matches neither on every round.
+  While the settlement or an intervening change remains uncertain, the
+  operator gets independent confirmation outside the command (the
+  client has no read of the history or the audit trail; from the
+  tenant's other operators and approvers) before running it again (as
+  built in S9b PR 2a). A trust source create without
+  `--acknowledge-widening` needs none of this: the service refuses it
+  before it writes anything, so nothing was created. Find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
   exact destination). A family without a unique natural key (a tenant,
@@ -1141,7 +1153,10 @@ it itself; one write per invocation, never repeated:
   cancel it, after checking its `actor_id` and `expires_at`, since an
   equivalent operation may be an earlier command's (as built in S9b PR
   1b-b; the list prints each operation's members, its plan included, so
-  `remote operations get` is not needed to compare it). A trust source
+  `remote operations get` is not needed to compare it). The list is read
+  with `--json`: the text output escapes a character outside printable
+  ASCII as `\u{fc}`, which is not JSON, so a plan with such a character
+  decodes only from `--json`'s output (`\u00fc`). A trust source
   plan is compared decoded: `plan` is a JSON string holding the plan's
   JSON text, and the plan's `proof_bounds` is JSON text again where the
   body has an object (`"{}"` against `{}`), so the operator decodes both
@@ -1594,8 +1609,12 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   the reads for the verb. Without `--acknowledge-widening` nothing can be
   pending from the command (the service refuses an unacknowledged create
   and applies a disable-only update or refuses any other), so the text
-  skips the open operations: a create finds the source by name, an update
-  reads the source's revision. With the flag, it first lists the open
+  skips the open operations: an update reads the source's revision; a
+  create's text says that the service refuses an unacknowledged create
+  before it writes anything, so nothing was created by the command (since
+  S9b PR 2a: it no longer has a search to run, nor a settlement to wait
+  for), and to run it with `--acknowledge-widening` if the create is
+  intended. With the flag, it first lists the open
   operations (`remote operations list` prints each one's `actor_id`,
   `expected_revision`, `expires_at` and plan, so `get` is not needed) for
   a pending operation of the write's kind whose plan holds the body's
@@ -1615,11 +1634,23 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   body's members with the plan's members of the same names as JSON values;
   a create's plan adds `id`, `tenant_id`, `cluster_id` and
   `requester_credential_id`, an update's `source_id`, `changed` and
-  `requester_credential_id`); and a create's text, with or without the
-  flag, says an empty search by name is inconclusive (the create may have
+  `requester_credential_id`); and a create's text says an empty search by
+  name is inconclusive (the create may have
   been renamed; the list shows no history), so the list is also searched
   for a source with the body's `kind`, `exact_issuer` and `audiences`
   under another name, reviewed before writing (an issuer is not unique).
+  Round 4 (review of S9b PR 2a): the plan is matched from the open
+  operations listed with `--json`, whose `plan` decodes (the text output
+  escapes a character outside printable ASCII as `\u{fc}`, not JSON); the
+  create's search texts are only those of a create with the flag (one
+  without it created nothing, above); and that text adds that neither
+  search is conclusive (an applied create that a later update changed in
+  both its name and its audiences matches neither), so while the
+  settlement or an intervening change remains uncertain the operator gets
+  independent confirmation outside the command (from the tenant's other
+  operators and approvers: the client has no read of the history or the
+  audit trail) and runs it again only if neither search finds one and
+  that is confirmed.
   A write the server answered whose output cannot be written is exit 3,
   its line neutral (the server answered; list the open operations and read
   the source before writing again), never saying applied or created; when
@@ -1680,11 +1711,28 @@ Where the note was silent, PR 2a decided **(pick)**:
   `tenant_id` must be the `--tenant` and its `keyset_id` the `--keyset`;
   a get's `id` must be the `--version`. The fingerprint is not decoded:
   the client compares nothing with it, and a reconcile reads it as text.
+  Its window is one the service takes (`window` and `time` in
+  `service/src/admin_http/keysets.rs`): `effective_at` and `expires_at`,
+  when set, each from `EARLIEST_MICROSECONDS`
+  (-210,866,803,200,000,000, PostgreSQL's earliest `timestamptz`) to
+  `LATEST_MICROSECONDS` (`i64::MAX - 1`), and `expires_at` after
+  `effective_at`; a time before the epoch is taken. The client cannot
+  import the service's constants
+  (`service/src/persistence/registry/model.rs`), so `remote/reads.rs`
+  copies them, each naming its source; a drift check is a TEST task
+  (tasks §13, "Operator remote keyset-version reads: open"). The window is
+  part of the shape: a list's, a get's and an approve's object alike.
 - **The page**: `{"versions":[...],"next":...}`, each element of that
   shape, tenant and keyset, under the same 1 MiB cap. Its `next`, when
   not `null`, must be the last element's `id`: the service sets it to
   exactly that when a version follows (its list handler), so a `next` on
-  an empty page, or any other ID, is refused (exit 6). The operations and
+  an empty page, or any other ID, is refused (exit 6). The page advances:
+  its IDs strictly increasing byte-wise and each above `--after` (the
+  service lists `id > after` by ID, `COLLATE "C"`,
+  `service/src/persistence/registry/trust.rs`), so a page repeated at its
+  own `next`, or one whose first ID is the cursor's, is refused (exit 6)
+  and paging cannot loop. An empty page after a cursor is taken with
+  `next` `null` only. The operations and
   trust sources pages keep PR 1a's looser rule (any path value), a
   follow-up's to tighten if wanted. A `next` that starts with `--` stays
   refused as for every list. Output as PR 1a's: `versions: N`,
@@ -1694,20 +1742,47 @@ Where the note was silent, PR 2a decided **(pick)**:
   `trust_keyset_version_enable`, the `object` is checked as the get
   checks one, but only for its tenant: the approve names no keyset and
   no version, so its `keyset_id` and `id` are not compared with the
-  operation's plan (a later task, with the writes). A disable is not gated
-  and answers no operation.
+  operation's plan (a later task, still open after PR 2b). It must also be at
+  the revision its write leaves (review of PR 2a): a create's new row at
+  revision 1, `enabled` or `disabled` as its body asked; an enable's row
+  `enabled` at one past the operation's `expected_revision` (which is
+  `--expected-revision`, checked before the approve is sent), the same
+  checked successor as a trust source write's (`ExpectedRevision::
+  successor`), so an expected revision of 2^63 - 1 has none and no answer
+  matches. A mismatch is classified as every other approve answer not of
+  its shape: `WriteFailed(Shape)`, exit 5 (the approve was sent and may
+  have been applied; reconcile with `remote operations get`). A disable
+  is not gated and answers no operation.
 - **Exits**: as PR 1a's reads: 1 for the server's catalogue and another
-  instance, 6 for a body not of the route's shape, never 5.
-- **Where the code is**: the shape and the page rule in `remote/reads.rs`
-  (`Object::keyset_version`, `Page::keyset_versions`, the approve's
-  `is_keyset_version`), the routes in `remote/route.rs`, the kinds in
-  `remote/decide.rs` (`KEYSET_VERSION_KINDS`); the commands share `remote
-  status`'s binary file.
+  instance, 6 for a body not of the route's shape; a read is never 5. An
+  approve's answer that is not the version its write leaves is 5, as
+  above.
+- **The command is the verb**: a read is chosen by its family and its
+  command (`list` or `get`), never by its flags or their order.
+- **The shared bodies**: the fixture `operator/tests/fixtures/
+  admin_bodies.v1.json` holds two keyset versions (one expiring and
+  enabled, its provenance with a non-ASCII character and a fraction; one
+  with no expiry, before the epoch, disabled), checked byte for byte
+  against the service's serializer (its unit test in
+  `service/src/admin_http/operations.rs`), so a change of the member order
+  fails there, and read by the operator's tests as a get, a page and an
+  approve's answer.
+- **The reconcile texts (round 4)**: with this PR the trust source
+  writes' exit-5 texts changed as [1b-b's Messages](#s9b-pr-1b-b-the-trust-source-writes-as-built)
+  says in its round 4: the plan hint names `--json`, a create without
+  `--acknowledge-widening` says nothing was created, and a create with it
+  says neither search is conclusive.
+- **Where the code is**: the shape, the window and the page rule in
+  `remote/reads.rs` (`Object::keyset_version`, `Page::keyset_versions`,
+  the approve's `is_keyset_version`, `in_window`), the routes in
+  `remote/route.rs`, the kinds and the revision rule in `remote/decide.rs`
+  (`KEYSET_VERSION_KINDS`, `is_keyset_version_applied`); the commands
+  share `remote status`'s binary file.
 
 Left open (tasks §13, "Operator remote keyset-version reads: open"): the
-shared admin-bodies fixture has no keyset version yet (adding one is a
-service-test change); the approve's `keyset_id` and `id` against the plan;
-whether the other lists take the stricter `next` rule; and the service's
+approve's `keyset_id` and `id` against the plan; a drift check of the
+copied time range; whether the other lists take the stricter `next` and
+advance rules; and the service's
 re-disable of a disabled version (tasks §13, "Keyset version
 re-disable"), which the client does not block.
 
@@ -1756,12 +1831,13 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   widening hint); it never refuses it locally. A disable never sends the
   member: `--acknowledge-widening` on a disable is a usage error (exit 2).
 - **The answer**: applied is 201 for a create, 200 for an enable and a
-  disable, the object of the keyset version read's exact shape, its
-  `tenant_id` the `--tenant` and its `keyset_id` the `--keyset` (both
-  pinned), its `revision` 1 for a create (its `id`, the server's, not
-  compared), and for an enable or a disable its `id` the `--version`,
-  its `status` the one written and its `revision` the
-  `--expected-revision` plus one (no successor, no applied answer). Pending
+  disable, the object of the keyset version read's exact shape and window
+  (PR 2a's), its `tenant_id` the `--tenant` and its `keyset_id` the
+  `--keyset` (both pinned), its `revision` 1 for a create (its `id`, the
+  server's, not compared), and for an enable or a disable its `id` the
+  `--version`, its `status` the one written and its `revision` the
+  successor of `--expected-revision` (`ExpectedRevision::successor`, the
+  approve's own rule; 2^63 - 1 has none, so no answer is applied). Pending
   is 202 only, for a create (`trust_keyset_version_create`, the
   operation's `expected_revision` 0) or an enable
   (`trust_keyset_version_enable`, its `expected_revision` the flag's),
@@ -1774,33 +1850,56 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   stale hint (enable, disable, naming `remote keyset-versions get`) and
   the conflict hint (create: find it by its window, its `effective_at` and
   `expires_at`, in `remote keyset-versions list --tenant --keyset`). Exit
-  5's `Reconcile first:` follows round 3 of PR 1b-b's text: settle first
-  (at least the request deadline, 90 s for a create, 50 s for an enable
-  and a disable, plus `--idle-wait`), the wait a minimum, not proof, the
-  reads repeated and the write run again only if both rounds agree. With
-  the flag, the open operations first: a pending create whose plan holds
-  the `--keyset` and the body's values is an equivalent proposal, matched
-  by decoding `plan`, then its `public_jwks` and `provenance` (JSON text
-  again), and comparing as JSON values the body's `effective_at` and
-  `expires_at` with the plan's `effective_at_us` and `expires_at_us`, its
-  `status` and `provenance` by name, and its `public_jwks` with the plan's
-  server projection (keys sorted by `kid`, only `alg`, `crv`, `e`, `n`,
-  `x`, `y`, `kid` and `kty`); the plan adds `version_id`, `keyset_id`,
-  `fingerprint`, `allowed_algorithms` and `requester_credential_id`. A
-  pending enable at `--expected-revision` whose decoded plan holds the
-  `--version` and the `--keyset` is one too. A create has no natural key
-  the client can compute (the fingerprint is the server's), so it is found
-  in `remote keyset-versions list` by its `effective_at`, `expires_at` and
-  `status`; an empty search is inconclusive (a version keeps its ID,
-  but another write can since have changed its status), so a version of
-  the window with another status is reviewed. An enable or a disable reads
-  the version: at `--expected-revision`, not applied; past it with the
-  status written, done by this or another write; past it with another
-  status, reviewed. Without the flag the service refuses every create
-  and every enable, so the text says no pending operation is from the
-  command. No hint names a value of the body. A write the server answered
-  whose output cannot be written is exit 3 with its own neutral line (or
-  5), as PR 1b-b's.
+  5's `Reconcile first:` follows round 4 of PR 1b-b's text (PR 2a's
+  review):
+  - A create without `--acknowledge-widening`: the service refuses every
+    keyset version create before it writes anything
+    (`widening_not_acknowledged`, a create of a disabled version too), so
+    the text says nothing was created by this command and no operation
+    is pending from it, and to review the create and run it with the
+    flag if it is intended. It names no search and no settle wait.
+  - Every other write settles first (at least the request deadline, 90 s
+    for a create, 50 s for an enable and a disable, plus `--idle-wait`),
+    the wait a minimum, not proof, the reads repeated and the write run
+    again only if both rounds agree.
+  - With the flag, the open operations first, listed with `--json` (the
+    text output escapes a character outside printable ASCII as `\u{fc}`,
+    which is not JSON, so only `--json`'s `plan` decodes): a pending
+    create whose plan holds the `--keyset` and the body's values is an
+    equivalent proposal, matched by decoding `plan`, then its
+    `public_jwks` and `provenance` (JSON text again), and comparing as
+    JSON values the body's `effective_at` and `expires_at` with the
+    plan's `effective_at_us` and `expires_at_us`, its `status` and
+    `provenance` by name, and its `public_jwks` with the plan's server
+    projection (keys sorted by `kid`, only `alg`, `crv`, `e`, `n`, `x`,
+    `y`, `kid` and `kty`); the plan adds `version_id`, `keyset_id`,
+    `fingerprint`, `allowed_algorithms` and `requester_credential_id`. A
+    pending enable at `--expected-revision` whose decoded plan holds the
+    `--version` and the `--keyset` is one too.
+  - An acknowledged create is then looked for in `remote keyset-versions
+    list`. A version has no natural key, and the client cannot compute
+    its fingerprint (the server's), so a lost answer is matched by the
+    body's `effective_at`, `expires_at` and `status` only. Nothing of a
+    version changes after its create but its status (an enable or a
+    disable changes it; a version is never deleted and its window, keys
+    and provenance are never rewritten), so the window is looked for
+    under either status. Neither search is conclusive: a version of the
+    window may be another write's (two creates can share a window), and
+    an empty search does not show that no create commits later. While the
+    settlement, or a change by another write, remains uncertain, the text
+    asks for independent confirmation outside the command (from the
+    tenant's other operators and approvers) that no such version was
+    created, and the create is run again only if neither search finds one
+    and that is confirmed.
+  - An enable or a disable reads the version: at `--expected-revision`,
+    not applied; past it with the status written, done by this or
+    another write; past it with another status, reviewed. Without the
+    flag the service refuses every enable, so no pending operation is
+    from it; a disable is never gated.
+
+  No hint names a value of the body. A write the server answered whose
+  output cannot be written is exit 3 with its own neutral line (or 5), as
+  PR 1b-b's.
 - **Redaction**: no message, hint or output holds a byte of the body
   file, the endpoint, a path or a key file's contents; the tests put a
   distinctive value in the keys and in the provenance of the body and
@@ -1815,11 +1914,19 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   `remote/body.rs` (`keyset_body`, `MAX_KEYSET_BODY_BYTES`), the file read
   in `remote/credential.rs` (`read_keyset_body`), the waits in
   `remote/config.rs`; the commands share `remote status`'s binary file.
+- **Tests**: an applied create's and an enable's answer in the operator's
+  integration and CLI tests is the shared fixture's version
+  (`keyset_version_open`, a new row at revision 1; `keyset_version`,
+  enabled at 2 for an enable at 1), the serializer's bytes; a disable's,
+  and every answer of another revision, status, ID or window, is built
+  in the test.
 
 Left open (tasks §13, "Operator remote keyset-version writes: what 2b
-left open"): the approve's `keyset_id` and `id` against the plan (not
-trivial: the approve's answer check takes no plan), a real-router test of
-the two routes, and the shared fixture's keyset version.
+left open"): the approve's `keyset_id` and `id` against the plan (the
+approve's answer is checked for its shape, tenant, window and revision
+since PR 2a's review, but not against the plan: not trivial, the answer
+check takes no plan), a real-router test of the two routes, and whether
+an enable without the flag should be refused before it is sent.
 
 ## S9c, the signer seam
 

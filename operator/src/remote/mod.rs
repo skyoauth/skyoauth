@@ -53,7 +53,8 @@
 //!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
 //!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]);
 //!   since S9b PR 2a also [`KEYSET_VERSION_KINDS`], whose `object` is
-//!   checked against the keyset version read's shape.
+//!   checked against the keyset version read's shape, at the revision its
+//!   write leaves (a create's 1, an enable's one past the expected one).
 //! - S9b, PR 1b-b, the trust source writes: [`write_source`] (`remote
 //!   trust-sources create`, `update` and `disable`, a [`SourceWrite`]),
 //!   the instance read then the write on one connection. The `--body`
@@ -68,8 +69,10 @@
 //!   versions ([`Request::keyset_versions_list`],
 //!   [`Request::keyset_version`]) and their shapes
 //!   ([`Object::keyset_version`], [`Page::keyset_versions`]: the version's
-//!   nine members, no key, of the `--tenant` and the `--keyset`, a page's
-//!   `next` its last element's ID), read by [`read_route`] as the others.
+//!   nine members, no key, of the `--tenant` and the `--keyset`, in a
+//!   window the service takes, a page's IDs increasing past `--after` and
+//!   its `next` its last element's ID), read by [`read_route`] as the
+//!   others.
 //! - S9b PR 2b, the keyset version writes: [`write_keyset`] (`remote
 //!   keyset-versions create`, `enable` and `disable`, a [`KeysetWrite`]),
 //!   one connection as [`write_source`]'s. The create's `--body` file

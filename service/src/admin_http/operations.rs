@@ -647,14 +647,18 @@ mod tests {
     /// The remote operator client's shared bodies are, byte for byte, what
     /// the reads write: an instance operation, a tenant's (its plan with
     /// characters the writer escapes, a non-ASCII one and an integer past
-    /// 2^53), each with the real digest of its envelope, and a trust
-    /// source (`operator/tests/remote/reads.rs` parses the same text).
+    /// 2^53), each with the real digest of its envelope, a trust source and
+    /// two keyset versions (`operator/tests/remote/reads.rs` parses the same
+    /// text). Byte for byte, so a change of the member order fails here
+    /// before every client read of the object does.
     #[test]
     fn the_shared_bodies_are_the_serializers_output() {
-        use crate::admin_http::objects::SourceObject;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::admin_http::objects::{KeysetVersionObject, SourceObject};
         use crate::operation::OperationKind;
         use crate::persistence::registry::{
-            AssertionProfile, ReplayMode, Status, TrustSource, TrustSourceKind,
+            AssertionProfile, ReplayMode, Status, TrustKeysetVersion, TrustSource, TrustSourceKind,
         };
         let instance = shared_operation(
             "op_instance_1",
@@ -702,10 +706,42 @@ mod tests {
             status: Status::Disabled,
             revision: 4,
         });
+        // Two keyset versions, as the versions read and every keyset write
+        // answer them (members in the struct's order, byte for byte): one
+        // expiring, enabled, its provenance with a non-ASCII character and
+        // a fraction; one with no expiry, before the epoch, disabled.
+        let members = |value: serde_json::Value| match value {
+            serde_json::Value::Object(members) => members,
+            _ => unreachable!(),
+        };
+        let version = |id: &str| TrustKeysetVersion {
+            id: id.into(),
+            tenant_id: "ten_a".into(),
+            keyset_id: "tks_1".into(),
+            public_jwks: members(serde_json::json!({"keys": [{"kty": "OKP"}]})),
+            fingerprint: "KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI".into(),
+            effective_at: UNIX_EPOCH + Duration::from_micros(1_767_225_600_000_000),
+            expires_at: Some(UNIX_EPOCH + Duration::from_micros(1_798_761_600_123_456)),
+            status: Status::Enabled,
+            provenance: members(serde_json::json!({"n": [1.5, null, {}], "by": "operator \u{e9}"})),
+            revision: 2,
+        };
+        let expiring = KeysetVersionObject::try_from(version("tkv_1")).unwrap();
+        let open = KeysetVersionObject::try_from(TrustKeysetVersion {
+            effective_at: UNIX_EPOCH - Duration::from_micros(5),
+            expires_at: None,
+            status: Status::Disabled,
+            provenance: serde_json::Map::new(),
+            revision: 1,
+            ..version("tkv_2")
+        })
+        .unwrap();
         for (name, written) in [
             ("operation_instance", serde_json::to_string(&instance)),
             ("operation_tenant", serde_json::to_string(&tenant)),
             ("trust_source", serde_json::to_string(&source)),
+            ("keyset_version", serde_json::to_string(&expiring)),
+            ("keyset_version_open", serde_json::to_string(&open)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

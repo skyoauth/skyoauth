@@ -31,7 +31,7 @@ const NONE: &str = "no-such-file";
 const WRITES: [(&str, &[&str]); 3] = [
     (
         "create",
-        &["--tenant", "ten_a", "--keyset", "kset_1", "--body", NONE],
+        &["--tenant", "ten_a", "--keyset", "tks_1", "--body", NONE],
     ),
     (
         "enable",
@@ -39,9 +39,9 @@ const WRITES: [(&str, &[&str]); 3] = [
             "--tenant",
             "ten_a",
             "--keyset",
-            "kset_1",
+            "tks_1",
             "--version",
-            "kver_1",
+            "tkv_1",
             "--expected-revision",
             "7",
         ],
@@ -52,9 +52,9 @@ const WRITES: [(&str, &[&str]); 3] = [
             "--tenant",
             "ten_a",
             "--keyset",
-            "kset_1",
+            "tks_1",
             "--version",
-            "kver_1",
+            "tkv_1",
             "--expected-revision",
             "7",
         ],
@@ -169,7 +169,7 @@ fn a_write_takes_its_own_flags() {
         ("disable", "--body", NONE),
         ("enable", "--body", NONE),
         ("create", "--expected-revision", "7"),
-        ("create", "--version", "kver_1"),
+        ("create", "--version", "tkv_1"),
         ("enable", "--source", "tsrc_1"),
     ] {
         let mut more = WRITES
@@ -249,6 +249,12 @@ fn the_help_shows_the_keyset_version_writes() {
          --version ID --expected-revision N",
         "a regular file of at most 131072\nbytes",
         "a remote\nkeyset version write: the same",
+        "A create without --acknowledge-widening created nothing\n(the service refuses it \
+         before writing).",
+        "tenant's open operations with --json",
+        "by its effective_at and expires_at under either status\n(as neither search is \
+         conclusive, a create is run again only with\nindependent confirmation outside this \
+         command).",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -311,8 +317,8 @@ mod unix {
     }
 
     /// The arguments of `remote keyset-versions COMMAND` at `endpoint` with
-    /// `files`: `--tenant ten_a --keyset kset_1`, and for an enable or a
-    /// disable `--version kver_1` and, unless `more` gives it,
+    /// `files`: `--tenant ten_a --keyset tks_1`, and for an enable or a
+    /// disable `--version tkv_1` and, unless `more` gives it,
     /// `--expected-revision 3` (the answers' version is at 4); `more`; then
     /// a create's `--body` file at `body`.
     fn arguments(
@@ -323,9 +329,9 @@ mod unix {
         more: &[&str],
     ) -> Vec<OsString> {
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let mut flags = vec!["--tenant", "ten_a", "--keyset", "kset_1"];
+        let mut flags = vec!["--tenant", "ten_a", "--keyset", "tks_1"];
         if command != "create" {
-            flags.extend(["--version", "kver_1"]);
+            flags.extend(["--version", "tkv_1"]);
             if !more.contains(&"--expected-revision") {
                 flags.extend(["--expected-revision", "3"]);
             }
@@ -373,13 +379,28 @@ mod unix {
         )
     }
 
-    /// A version of `ten_a`'s `kset_1` as the service writes it: no key,
+    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`):
+    /// `keyset_version_open`, `tks_1`'s `tkv_2` at revision 1 (a create's
+    /// answer), and `keyset_version`, its `tkv_1` enabled at 2 (an enable's
+    /// at 1), the serializer's bytes.
+    fn shared(name: &str) -> String {
+        let text = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/admin_bodies.v1.json"
+        ))
+        .unwrap();
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
+    /// A version of `ten_a`'s `tks_1` as the service writes it, where a
+    /// case needs another revision or status than the shared ones: no key,
     /// its provenance not the body's (a run that printed the body's would
     /// show its needle).
     fn version(id: &str, status: &str, revision: i64) -> String {
         format!(
             concat!(
-                r#"{{"id":"{}","tenant_id":"ten_a","keyset_id":"kset_1","#,
+                r#"{{"id":"{}","tenant_id":"ten_a","keyset_id":"tks_1","#,
                 r#""fingerprint":"sha256:6a1cf5b2d7c84a3f","effective_at":1767225600000000,"#,
                 r#""expires_at":null,"status":"{}","provenance":{{"ticket":"t-1"}},"#,
                 r#""revision":{}}}"#
@@ -394,14 +415,14 @@ mod unix {
 
     /// The plan of [`FILE`]'s create (its keys and provenance as the
     /// server keeps them: the needles are in it, and are not printed), or
-    /// of an enable of `kver_1`.
+    /// of an enable of `tkv_1`.
     fn plan(kind: &str) -> String {
         if kind == "trust_keyset_version_enable" {
             return serde_json::json!({
                 "fingerprint": "sha256:6a1cf5b2d7c84a3f",
-                "keyset_id": "kset_1",
+                "keyset_id": "tks_1",
                 "requester_credential_id": "cred_requester",
-                "version_id": "kver_1",
+                "version_id": "tkv_1",
             })
             .to_string();
         }
@@ -410,12 +431,12 @@ mod unix {
             "effective_at_us": 1_767_225_600_000_000_i64,
             "expires_at_us": null,
             "fingerprint": "sha256:6a1cf5b2d7c84a3f",
-            "keyset_id": "kset_1",
+            "keyset_id": "tks_1",
             "provenance": r#"{"ticket":"provneedle"}"#,
             "public_jwks": r#"{"keys":[{"crv":"Ed25519","kid":"jwksneedle","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
             "requester_credential_id": "cred_requester",
             "status": "enabled",
-            "version_id": "kver_9",
+            "version_id": "tkv_9",
         })
         .to_string()
     }
@@ -465,8 +486,8 @@ mod unix {
 
     const CREATE: &str = "trust_keyset_version_create";
     const ENABLE: &str = "trust_keyset_version_enable";
-    const VERSIONS: &[u8] = b"POST /admin/v1/tenants/ten_a/keysets/kset_1/versions HTTP/1.1\r\n";
-    const ONE: &[u8] = b"PATCH /admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1 HTTP/1.1\r\n";
+    const VERSIONS: &[u8] = b"POST /admin/v1/tenants/ten_a/keysets/tks_1/versions HTTP/1.1\r\n";
+    const ONE: &[u8] = b"PATCH /admin/v1/tenants/ten_a/keysets/tks_1/versions/tkv_1 HTTP/1.1\r\n";
 
     // Mutants: an applied answer printed in another form, `--json`
     // ignored; a pending answer printed as applied, or with its plan (the
@@ -480,15 +501,15 @@ mod unix {
             "create",
             &[],
             body,
-            response("201 Created", &applied(&version("kver_9", "enabled", 1))),
+            response("201 Created", &applied(&shared("keyset_version_open"))),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
         assert!(printed.stderr.is_empty(), "{printed:?}");
         assert_eq!(
             printed.stdout,
-            "id: \"kver_9\"\ntenant_id: \"ten_a\"\nkeyset_id: \"kset_1\"\n\
-             fingerprint: \"sha256:6a1cf5b2d7c84a3f\"\neffective_at: 1767225600000000\n\
-             expires_at: null\nstatus: \"enabled\"\nprovenance: {\"ticket\":\"t-1\"}\n\
+            "id: \"tkv_2\"\ntenant_id: \"ten_a\"\nkeyset_id: \"tks_1\"\n\
+             fingerprint: \"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI\"\neffective_at: -5\n\
+             expires_at: null\nstatus: \"disabled\"\nprovenance: {}\n\
              revision: 1\nresult: applied\n"
         );
         assert!(seen.requests[1].starts_with(VERSIONS));
@@ -498,11 +519,11 @@ mod unix {
             "create",
             &["--acknowledge-widening", "--json"],
             body,
-            response("201 Created", &applied(&version("kver_9", "disabled", 1))),
+            response("201 Created", &applied(&version("tkv_9", "disabled", 1))),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
         let shown: Value = serde_json::from_str(&printed.stdout).unwrap();
-        let mut expected: Value = serde_json::from_str(&version("kver_9", "disabled", 1)).unwrap();
+        let mut expected: Value = serde_json::from_str(&version("tkv_9", "disabled", 1)).unwrap();
         expected["result"] = "applied".into();
         assert_eq!(shown, expected);
         let acknowledged = format!(
@@ -559,26 +580,43 @@ mod unix {
                  \"result\":\"pending\"}}\n"
             )
         );
-        for (command, status) in [("enable", "enabled"), ("disable", "disabled")] {
-            let (printed, seen) = run(
-                command,
-                &[],
-                body,
-                response("200 OK", &applied(&version("kver_1", status, 4))),
-            );
-            assert_eq!(printed.code, 0, "{printed:?}");
-            assert!(
-                printed.stdout.ends_with(&format!(
-                    "status: \"{status}\"\nprovenance: {{\"ticket\":\"t-1\"}}\nrevision: 4\n\
-                     result: applied\n"
-                )),
-                "{printed:?}"
-            );
-            assert!(seen.requests[1].starts_with(ONE));
-            assert!(seen.requests[1].ends_with(
-                format!("\r\n\r\n{{\"status\":\"{status}\",\"expected_revision\":3}}").as_bytes()
-            ));
-        }
+        // The service's own `tkv_1`, enabled at 2, its provenance of a
+        // character outside ASCII: an enable at 1, printed with `--json`.
+        let enabled = shared("keyset_version");
+        let (printed, seen) = run(
+            "enable",
+            &["--expected-revision", "1", "--json"],
+            body,
+            response("200 OK", &applied(&enabled)),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        let shown: Value = serde_json::from_str(&printed.stdout).unwrap();
+        let mut expected: Value = serde_json::from_str(&enabled).unwrap();
+        expected["result"] = "applied".into();
+        assert_eq!(shown, expected);
+        assert!(seen.requests[1].starts_with(ONE));
+        assert!(
+            seen.requests[1].ends_with(b"\r\n\r\n{\"status\":\"enabled\",\"expected_revision\":1}")
+        );
+        let (printed, seen) = run(
+            "disable",
+            &[],
+            body,
+            response("200 OK", &applied(&version("tkv_1", "disabled", 4))),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(
+            printed.stdout.ends_with(
+                "status: \"disabled\"\nprovenance: {\"ticket\":\"t-1\"}\nrevision: 4\n\
+                 result: applied\n"
+            ),
+            "{printed:?}"
+        );
+        assert!(seen.requests[1].starts_with(ONE));
+        assert!(
+            seen.requests[1]
+                .ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":3}")
+        );
     }
 
     // Mutants: the create's `--body` cap off by one, or the trust source's
@@ -594,7 +632,7 @@ mod unix {
         let mut exact = b"{\"jwksneedle\":\"provneedle".to_vec();
         exact.resize(cap - 2, b'x');
         exact.extend_from_slice(b"\"}");
-        let answer = || response("201 Created", &applied(&version("kver_9", "enabled", 1)));
+        let answer = || response("201 Created", &applied(&version("tkv_9", "enabled", 1)));
         let (printed, seen) = run("create", &[], &exact, answer());
         assert_eq!(printed.code, 0, "{printed:?}");
         assert!(seen.requests[1].ends_with(&exact));
@@ -765,7 +803,7 @@ mod unix {
             good_server(&fixture),
             Reply::Exchanges(vec![
                 kept_identity(OTHER_INSTANCE),
-                response("201 Created", &applied(&version("kver_9", "enabled", 1))),
+                response("201 Created", &applied(&version("tkv_9", "enabled", 1))),
             ]),
         ));
         let host = server.endpoint();
@@ -803,15 +841,24 @@ mod unix {
     const EQUIVALENT: &str = "is an equivalent proposal, perhaps of an earlier command: check \
                               its actor_id and expires_at before you rely on it or cancel it, \
                               and do not run this command again while it is pending. ";
-    const FOUND: &str = "find the version in remote keyset-versions list (the same --tenant and \
-                         --keyset), every page, by its effective_at, expires_at and status (the \
-                         client cannot compute a version's fingerprint): one whose \
-                         effective_at, expires_at and status are this body's means a create \
-                         committed: do not run it again. An empty search is inconclusive: a \
-                         version keeps its ID, but another write can since have enabled or \
-                         disabled it (the list shows no history), so a version of this window \
-                         with another status may be this create, or another write's: review it \
-                         before writing.";
+    const SEARCHED: &str = "find the version in remote keyset-versions list (the same --tenant \
+                            and --keyset), every page: a version has no natural key and the \
+                            client cannot compute its fingerprint, so a lost answer is matched \
+                            by this body's effective_at, expires_at and status only. Nothing of \
+                            a version changes after its create but its status, which a later \
+                            enable or disable changes, so look for this window under either \
+                            status. Neither search is conclusive: a version of this window may \
+                            be another write's (two creates can share a window), and an empty \
+                            search does not show that no create commits later. While the \
+                            settlement, or a change by another write, remains uncertain, get \
+                            independent confirmation outside this command (from the tenant's \
+                            other operators and approvers) that no such version was created; \
+                            run this command again only if neither search finds one and that is \
+                            confirmed.";
+    /// How a plan is read: listed with `--json`, then decoded.
+    const DECODED: &str = "To match a plan, list with --json (the text output escapes other \
+                           characters than printable ASCII in a form that is not JSON), decode \
+                           plan (a JSON string) into an object";
 
     /// What `remote keyset-versions get` settles for a write of `status`.
     fn read(status: &str) -> String {
@@ -826,39 +873,41 @@ mod unix {
 
     // Mutants: an unknown outcome without the reads that reconcile it, or
     // as exit 6; a create's settle of the write class's 50 s, not its own
-    // 90 s; the minimum-not-proof clause, the plan's decode (and a create's
-    // decode of public_jwks and provenance) or the empty search's caveat
-    // dropped; a disable's 202 taken as pending; an answer at another
-    // revision than the service writes taken as applied or pending.
+    // 90 s; the minimum-not-proof clause, the list's `--json`, the plan's
+    // decode (and a create's decode of public_jwks and provenance), the
+    // search's match by effective_at, expires_at and status, its "either
+    // status", its "neither search is conclusive" or the independent
+    // confirmation dropped; a create without the flag sent to a search (it
+    // created nothing); a disable's 202 taken as pending; an answer at
+    // another revision than the service writes taken as applied or pending.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
         let body = FILE.as_bytes();
         let server_error = || error("500 Internal Server Error", "server_error");
-        let create_match = "To match a plan, decode plan (a JSON string) into an object, then \
-                            its public_jwks and provenance (JSON text again, where the body has \
-                            objects), and compare as JSON values, not as text: this body's \
-                            effective_at and expires_at with the plan's effective_at_us and \
-                            expires_at_us, its status and provenance with the plan's members of \
-                            the same name, its public_jwks with the plan's, which is the \
-                            server's projection of it (its keys sorted by kid, each with only \
-                            its alg, crv, e, n, x, y, kid and kty) (the plan adds version_id, \
-                            keyset_id, fingerprint, allowed_algorithms and \
-                            requester_credential_id). Then ";
-        let enable_match = "To match a plan, decode plan (a JSON string) into an object and \
-                            compare its version_id and keyset_id with --version and --keyset \
-                            (the plan adds fingerprint and requester_credential_id). Then, with \
-                            no equivalent proposal, ";
+        let create_match = format!(
+            "{DECODED}, then its public_jwks and provenance (JSON text again, where the body \
+             has objects), and compare as JSON values, not as text: this body's effective_at \
+             and expires_at with the plan's effective_at_us and expires_at_us, its status and \
+             provenance with the plan's members of the same name, its public_jwks with the \
+             plan's, which is the server's projection of it (its keys sorted by kid, each with \
+             only its alg, crv, e, n, x, y, kid and kty) (the plan adds version_id, keyset_id, \
+             fingerprint, allowed_algorithms and requester_credential_id). Then "
+        );
+        let enable_match = format!(
+            "{DECODED} and compare its version_id and keyset_id with --version and --keyset \
+             (the plan adds fingerprint and requester_credential_id). Then, with no equivalent \
+             proposal, "
+        );
         let cases = [
             (
                 "create",
                 &[][..],
                 server_error(),
-                format!(
-                    "{}{FOUND} Without --acknowledge-widening the service refuses every create \
-                     and leaves none pending, so no pending operation is from this command. \
-                     Run it again only if none is found.\n",
-                    settle("90 s")
-                ),
+                "\nWithout --acknowledge-widening the service refuses every keyset version create \
+                 before it writes anything, so nothing was created by this command and no \
+                 operation is pending from it. If the create is intended, review it, then run it \
+                 with --acknowledge-widening.\n"
+                    .to_owned(),
             ),
             (
                 "create",
@@ -867,7 +916,7 @@ mod unix {
                 format!(
                     "{}{LISTED}a pending trust_keyset_version_create whose plan holds --keyset \
                      (as keyset_id) and the values of this body {EQUIVALENT}{create_match}\
-                     {FOUND} Run it again only if neither is found.\n",
+                     {SEARCHED}\n",
                     settle("90 s")
                 ),
             ),
@@ -921,38 +970,49 @@ mod unix {
                 printed.stderr.ends_with(&reconcile),
                 "{command} {more:?}: {printed:?}"
             );
-            assert!(
+            let created_nothing = command == "create" && more.is_empty();
+            assert_eq!(
                 printed
                     .stderr
                     .contains("That wait is a minimum, not proof: a COMMIT"),
+                !created_nothing,
                 "{printed:?}"
             );
             assert_eq!(
-                printed.stderr.contains("decode plan (a JSON string)"),
+                printed.stderr.contains(DECODED),
                 !more.is_empty(),
+                "{printed:?}"
+            );
+            assert_eq!(
+                printed.stderr.contains("keyset-versions list"),
+                command == "create" && !more.is_empty(),
                 "{printed:?}"
             );
         }
         // The service's answers at another revision, or of another
         // keyset or version: exit 5, nothing on standard output.
-        let other_keyset = pending(CREATE, 0)
-            .replace(r#"\"keyset_id\":\"kset_1\""#, r#"\"keyset_id\":\"kset_2\""#);
+        let other_keyset =
+            pending(CREATE, 0).replace(r#"\"keyset_id\":\"tks_1\""#, r#"\"keyset_id\":\"tks_2\""#);
         for (command, more, answer) in [
             (
                 "create",
-                &[][..],
-                response("201 Created", &applied(&version("kver_9", "enabled", 2))),
+                &["--acknowledge-widening"][..],
+                response("201 Created", &applied(&version("tkv_9", "enabled", 2))),
             ),
             (
                 "create",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("202 Accepted", &pending(CREATE, 1)),
             ),
-            ("create", &[][..], response("202 Accepted", &other_keyset)),
+            (
+                "create",
+                &["--acknowledge-widening"][..],
+                response("202 Accepted", &other_keyset),
+            ),
             (
                 "enable",
                 &[][..],
-                response("200 OK", &applied(&version("kver_1", "enabled", 3))),
+                response("200 OK", &applied(&version("tkv_1", "enabled", 3))),
             ),
             (
                 "enable",
@@ -962,17 +1022,17 @@ mod unix {
             (
                 "enable",
                 &["--expected-revision", "4"][..],
-                response("200 OK", &applied(&version("kver_1", "enabled", 4))),
+                response("200 OK", &applied(&version("tkv_1", "enabled", 4))),
             ),
             (
                 "disable",
                 &[][..],
-                response("200 OK", &applied(&version("kver_1", "enabled", 4))),
+                response("200 OK", &applied(&version("tkv_1", "enabled", 4))),
             ),
             (
                 "disable",
                 &[][..],
-                response("201 Created", &applied(&version("kver_1", "disabled", 4))),
+                response("201 Created", &applied(&version("tkv_1", "disabled", 4))),
             ),
         ] {
             let (printed, seen) = run(command, more, body, answer);
@@ -1006,7 +1066,7 @@ mod unix {
             (
                 "create",
                 &[][..],
-                response("201 Created", &applied(&version("kver_9", "enabled", 1))),
+                response("201 Created", &applied(&version("tkv_9", "enabled", 1))),
             ),
             (
                 "create",
@@ -1021,7 +1081,7 @@ mod unix {
             (
                 "disable",
                 &[][..],
-                response("200 OK", &applied(&version("kver_1", "disabled", 4))),
+                response("200 OK", &applied(&version("tkv_1", "disabled", 4))),
             ),
         ] {
             for both in [false, true] {

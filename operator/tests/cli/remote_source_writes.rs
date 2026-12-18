@@ -567,9 +567,9 @@ mod unix {
             // The source at 4: not a create's 1.
             (
                 "create",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("201 Created", &applied()),
-                "the service leaves no create pending",
+                "Neither search is conclusive",
             ),
             // The source at 4: not one more than 4, nor than 2.
             (
@@ -593,9 +593,9 @@ mod unix {
             // A create's operation at expected revision 7, not 0.
             (
                 "create",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("202 Accepted", &other_create),
-                "the service leaves no create pending",
+                "Neither search is conclusive",
             ),
             // An update at 3 answered with the operation at 7.
             (
@@ -736,8 +736,10 @@ mod unix {
     // (an update's without the open operations first), or as exit 6; a 202
     // to a disable taken as pending; another instance written to; a
     // reconcile without the settlement caveat (the wait a minimum, not
-    // proof), a plan match without its decode of plan and proof_bounds, a
-    // create's without the rename warning.
+    // proof), a plan match without its decode of plan and proof_bounds or
+    // without --json, a create's without the rename warning or without the
+    // independent confirmation; a create without the flag told to search
+    // for what the service never wrote.
     #[test]
     fn each_failure_of_a_write_has_its_exit_and_lines() {
         let body = FILE.as_bytes();
@@ -817,12 +819,14 @@ mod unix {
                       further wait, and run this command again only if both rounds agree. Then ";
         // A plan is JSON text in a string, its proof_bounds JSON text again:
         // both are decoded, and the body's members compared as values.
+        // The list read with --json: the text output's escapes are not JSON.
         let matched = |adds: &str| {
             format!(
-                "To match a plan, decode plan (a JSON string) into an object, then its \
-                 proof_bounds (JSON text again, where the body has an object), and compare each \
-                 member of this body with the plan's member of the same name as JSON values, not \
-                 as text (the plan adds {adds}). "
+                "To match a plan, list with --json (the text output escapes other characters \
+                 than printable ASCII in a form that is not JSON), decode plan (a JSON string) \
+                 into an object, then its proof_bounds (JSON text again, where the body has an \
+                 object), and compare each member of this body with the plan's member of the \
+                 same name as JSON values, not as text (the plan adds {adds}). "
             )
         };
         // A create renamed since leaves its name free: the search by name
@@ -832,6 +836,16 @@ mod unix {
                        so also look in that list for a source with this body's kind, \
                        exact_issuer and audiences under another name: it may be this create \
                        (an issuer is not unique): review it before writing.";
+        // One update can change both the name and the audiences: neither
+        // search settles it, so the retry waits on a confirmation from
+        // outside the command.
+        let unconfirmed = " Neither search is conclusive: an applied create that a later update \
+                           changed in both its name and its audiences matches neither. While \
+                           the settlement, or a change by another write, remains uncertain, get \
+                           independent confirmation outside this command (from the tenant's \
+                           other operators and approvers) that no such source was created; run \
+                           this command again only if neither search finds one and that is \
+                           confirmed.\n";
         let listed = "list the tenant's open operations with remote operations list --tenant, \
                       every page (follow next), which prints each operation's actor_id, \
                       expected_revision, expires_at and plan: ";
@@ -851,12 +865,13 @@ mod unix {
                 "create",
                 &[][..],
                 server_error(),
-                format!(
-                    "{settle}find the source by its name in remote trust-sources list --tenant, \
-                     every page. Without --acknowledge-widening the service leaves no create \
-                     pending, so no pending operation is from this command. {found}{renamed} \
-                     Run it again only if none is found.\n"
-                ),
+                // Without the flag the service refuses every create before
+                // it writes anything: nothing to reconcile.
+                "\nWithout --acknowledge-widening the service refuses every trust source create \
+                 before it writes anything, so nothing was created by this command and no \
+                 operation is pending from it. If the create is intended, review it, then run it \
+                 with --acknowledge-widening.\n"
+                    .to_owned(),
             ),
             (
                 "create",
@@ -865,8 +880,7 @@ mod unix {
                 format!(
                     "{settle}{listed}a pending trust_source_create whose plan holds the values \
                      of this body {equivalent}{}Then find the source by its name in remote \
-                     trust-sources list --tenant, every page. {found}{renamed} Run it again \
-                     only if neither is found.\n",
+                     trust-sources list --tenant, every page. {found}{renamed}{unconfirmed}",
                     matched("id, tenant_id, cluster_id and requester_credential_id")
                 ),
             ),
@@ -929,32 +943,53 @@ mod unix {
                 assert!(!printed.stderr.contains("cancel"), "{printed:?}");
                 assert!(!printed.stderr.contains("this attempt"), "{printed:?}");
             }
-            // Every text: the wait alone proves nothing; the reads are
-            // repeated before a retry.
-            assert!(
+            // Every text that reads: the wait alone proves nothing; the
+            // reads are repeated before a retry. A create without the
+            // flag has nothing to read: the service refused it unwritten.
+            let unwritten = command == "create" && more.is_empty();
+            assert_eq!(
                 printed
                     .stderr
                     .contains("That wait is a minimum, not proof: a COMMIT"),
+                !unwritten,
                 "{printed:?}"
             );
-            // With the flag, a plan is matched decoded: plan, then its
-            // proof_bounds, compared as JSON values.
+            assert_eq!(
+                printed
+                    .stderr
+                    .contains("nothing was created by this command"),
+                unwritten,
+                "{printed:?}"
+            );
+            // With the flag, a plan is matched decoded from the --json
+            // list: plan, then its proof_bounds, compared as JSON values.
             let plan = !more.is_empty();
-            for needle in ["decode plan (a JSON string)", "then its proof_bounds"] {
+            for needle in [
+                "list with --json",
+                "decode plan (a JSON string)",
+                "then its proof_bounds",
+            ] {
                 assert_eq!(
                     printed.stderr.contains(needle),
                     plan,
                     "{command} {more:?}: {printed:?}"
                 );
             }
-            // A create's search by name alone is inconclusive (renamed).
-            assert_eq!(
-                printed
-                    .stderr
-                    .contains("An empty search by name is inconclusive"),
-                command == "create",
-                "{command} {more:?}: {printed:?}"
-            );
+            // A create with the flag: its search by name alone is
+            // inconclusive (renamed), and neither search settles it, so a
+            // retry waits on an independent confirmation.
+            let searched = command == "create" && plan;
+            for needle in [
+                "An empty search by name is inconclusive",
+                "Neither search is conclusive",
+                "independent confirmation outside this command",
+            ] {
+                assert_eq!(
+                    printed.stderr.contains(needle),
+                    searched,
+                    "{command} {more:?}: {printed:?}"
+                );
+            }
         }
         // A 200 to a create: unknown, never printed as applied.
         let (printed, _) = run("create", &[], body, response("200 OK", &applied_created()));

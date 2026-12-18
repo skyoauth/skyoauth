@@ -173,8 +173,12 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::TrustSource { tenant, source } => {
                 object(&Object::trust_source(body, tenant, source)?, conn.json)
             }
-            Read::KeysetVersions { tenant, keyset, .. } => page(
-                &Page::keyset_versions(body, tenant, keyset)?,
+            Read::KeysetVersions {
+                tenant,
+                keyset,
+                after,
+            } => page(
+                &Page::keyset_versions(body, tenant, keyset, after.as_ref())?,
                 conn.json,
                 size,
             ),
@@ -383,14 +387,17 @@ macro_rules! settled {
 /// both are decoded and the body's members compared as JSON values. Each
 /// body member is the plan's member of the same name
 /// (`docs/proposals/second-approver-gated-writes.md`, "The plan"); the
-/// plan adds `$adds`.
+/// plan adds `$adds`. The list is read with `--json`: its text output
+/// escapes a character outside printable ASCII as `\u{fc}`, which is not
+/// JSON, so only `--json`'s `plan` (`\u00fc`) decodes.
 macro_rules! matched {
     ($adds:literal) => {
         concat!(
-            "To match a plan, decode plan (a JSON string) into an object, then its proof_bounds \
-             (JSON text again, where the body has an object), and compare each member of this \
-             body with the plan's member of the same name as JSON values, not as text (the plan \
-             adds ",
+            "To match a plan, list with --json (the text output escapes other characters than \
+             printable ASCII in a form that is not JSON), decode plan (a JSON string) into an \
+             object, then its proof_bounds (JSON text again, where the body has an object), and \
+             compare each member of this body with the plan's member of the same name as JSON \
+             values, not as text (the plan adds ",
             $adds,
             "). "
         )
@@ -409,6 +416,20 @@ macro_rules! other_name {
          another name by an update (the list shows no history), so also look in that list for a \
          source with this body's kind, exact_issuer and audiences under another name: it may be \
          this create (an issuer is not unique): review it before writing."
+    };
+}
+
+/// Why no search settles a create: one update can change both its name
+/// and its audiences, so an applied create matches neither search, on every
+/// round. What is left is a confirmation the command cannot give (the
+/// client has no read of the history or the audit trail).
+macro_rules! unconfirmed {
+    () => {
+        " Neither search is conclusive: an applied create that a later update changed in both \
+         its name and its audiences matches neither. While the settlement, or a change by \
+         another write, remains uncertain, get independent confirmation outside this command \
+         (from the tenant's other operators and approvers) that no such source was created; run \
+         this command again only if neither search finds one and that is confirmed."
     };
 }
 
@@ -443,24 +464,23 @@ macro_rules! found {
 
 /// What to run, after a trust source write's exit 5, before it is run
 /// again ("Reconcile first"): never run by the command itself. Without
-/// `--acknowledge-widening` the service refuses every create and leaves no
-/// update pending (it applies a disable-only one and refuses any other),
-/// so only a write with the flag can have left a pending operation, and
-/// even then an equivalent one may be an earlier command's.
+/// `--acknowledge-widening` the service refuses every create before it
+/// writes anything (`widening_not_acknowledged`) and leaves no update
+/// pending (it applies a disable-only one and refuses any other), so a
+/// create without the flag created nothing, and only a write with the flag
+/// can have left a pending operation, and even then an equivalent one may
+/// be an earlier command's.
 const fn reconcile(write: &SourceWriteFlags) -> &'static str {
     match write {
         SourceWriteFlags::Create {
             acknowledge_widening: false,
             ..
-        } => concat!(
-            settled!(),
-            "find the source by its name in remote trust-sources list --tenant, every page. \
-             Without --acknowledge-widening the service leaves no create pending, so no pending \
-             operation is from this command. ",
-            found!(),
-            other_name!(),
-            " Run it again only if none is found."
-        ),
+        } => {
+            "Without --acknowledge-widening the service refuses every trust source create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
         SourceWriteFlags::Create { .. } => concat!(
             settled!(),
             listed!(),
@@ -471,7 +491,7 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
              page. ",
             found!(),
             other_name!(),
-            " Run it again only if neither is found."
+            unconfirmed!()
         ),
         SourceWriteFlags::Update {
             acknowledge_widening: false,
@@ -598,19 +618,41 @@ pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
     }
 }
 
-/// How a keyset version create is found among its keyset's versions: the
-/// client cannot compute a version's fingerprint (the server's, of the
-/// keys it projects), so it compares the window and the status; a version
-/// keeps its ID, but its status can be changed by a later write.
-macro_rules! version_found {
+/// How an acknowledged keyset version create is looked for among its
+/// keyset's versions, and why no search settles it. A version has no
+/// natural key, and the client cannot compute its fingerprint (the
+/// server's, of the keys it projects), so a lost answer is matched by the
+/// body's `effective_at`, `expires_at` and `status` only. Nothing of a
+/// version changes after its create but its status (an enable, a
+/// disable), so the window is looked for under either status. Two creates
+/// can share a window, and a create can still commit after the reads (the
+/// settle wait is a minimum): what is left is a confirmation the command
+/// cannot give (the client has no read of the history or the audit
+/// trail).
+macro_rules! version_searched {
     () => {
         "find the version in remote keyset-versions list (the same --tenant and --keyset), \
-         every page, by its effective_at, expires_at and status (the client cannot compute a \
-         version's fingerprint): one whose effective_at, expires_at and status are this \
-         body's means a create committed: do not run it again. An empty search is \
-         inconclusive: a version keeps its ID, but another write can since have enabled or \
-         disabled it (the list shows no history), so a version of this window with another \
-         status may be this create, or another write's: review it before writing."
+         every page: a version has no natural key and the client cannot compute its \
+         fingerprint, so a lost answer is matched by this body's effective_at, expires_at and \
+         status only. Nothing of a version changes after its create but its status, which a \
+         later enable or disable changes, so look for this window under either status. Neither \
+         search is conclusive: a version of this window may be another write's (two creates \
+         can share a window), and an empty search does not show that no create commits later. \
+         While the settlement, or a change by another write, remains uncertain, get \
+         independent confirmation outside this command (from the tenant's other operators and \
+         approvers) that no such version was created; run this command again only if neither \
+         search finds one and that is confirmed."
+    };
+}
+
+/// How a pending operation's plan is read before it is compared: the list
+/// is read with `--json` (its text output escapes a character outside
+/// printable ASCII as `\u{fc}`, which is not JSON), then `plan` decoded.
+macro_rules! decoded {
+    () => {
+        "To match a plan, list with --json (the text output escapes other characters than \
+         printable ASCII in a form that is not JSON), decode plan (a JSON string) into an \
+         object"
     };
 }
 
@@ -635,36 +677,36 @@ macro_rules! version_read {
 /// What to run, after a keyset version write's exit 5, before it is run
 /// again ("Reconcile first"), as [`reconcile`] for a trust source write.
 /// The service refuses every create and every enable without
-/// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`), so
-/// only a write with the flag can have left a pending operation.
+/// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`), a
+/// create before it writes anything, so a create without the flag created
+/// nothing, and only a write with the flag can have left a pending
+/// operation.
 const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
     match write {
         KeysetWriteFlags::Create {
             acknowledge_widening: false,
             ..
-        } => concat!(
-            settled!("90 s"),
-            version_found!(),
-            " Without --acknowledge-widening the service refuses every create and leaves none \
-             pending, so no pending operation is from this command. Run it again only if none \
-             is found."
-        ),
+        } => {
+            "Without --acknowledge-widening the service refuses every keyset version create \
+             before it writes anything, so nothing was created by this command and no \
+             operation is pending from it. If the create is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
         KeysetWriteFlags::Create { .. } => concat!(
             settled!("90 s"),
             listed!(),
             "a pending trust_keyset_version_create whose plan holds --keyset (as keyset_id) and \
              the values of this body ",
             equivalent!(),
-            "To match a plan, decode plan (a JSON string) into an object, then its public_jwks \
-             and provenance (JSON text again, where the body has objects), and compare as JSON \
-             values, not as text: this body's effective_at and expires_at with the plan's \
-             effective_at_us and expires_at_us, its status and provenance with the plan's \
-             members of the same name, its public_jwks with the plan's, which is the server's \
-             projection of it (its keys sorted by kid, each with only its alg, crv, e, n, x, y, \
-             kid and kty) (the plan adds version_id, keyset_id, fingerprint, allowed_algorithms \
-             and requester_credential_id). Then ",
-            version_found!(),
-            " Run it again only if neither is found."
+            decoded!(),
+            ", then its public_jwks and provenance (JSON text again, where the body has \
+             objects), and compare as JSON values, not as text: this body's effective_at and \
+             expires_at with the plan's effective_at_us and expires_at_us, its status and \
+             provenance with the plan's members of the same name, its public_jwks with the \
+             plan's, which is the server's projection of it (its keys sorted by kid, each with \
+             only its alg, crv, e, n, x, y, kid and kty) (the plan adds version_id, keyset_id, \
+             fingerprint, allowed_algorithms and requester_credential_id). Then ",
+            version_searched!()
         ),
         KeysetWriteFlags::Enable {
             acknowledge_widening: false,
@@ -682,9 +724,9 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
              --expected-revision and whose plan holds --version (as version_id) and --keyset \
              (as keyset_id) ",
             equivalent!(),
-            "To match a plan, decode plan (a JSON string) into an object and compare its \
-             version_id and keyset_id with --version and --keyset (the plan adds fingerprint and \
-             requester_credential_id). Then, with no equivalent proposal, ",
+            decoded!(),
+            " and compare its version_id and keyset_id with --version and --keyset (the plan \
+             adds fingerprint and requester_credential_id). Then, with no equivalent proposal, ",
             version_read!("enabled")
         ),
         KeysetWriteFlags::Disable { .. } => concat!(

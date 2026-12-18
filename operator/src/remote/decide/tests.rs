@@ -301,17 +301,31 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
     }
 }
 
-/// A keyset version of `tenant`, as a `get` reads it.
-fn keyset_version(tenant: &str) -> String {
+/// A keyset version of `tenant`, as a `get` reads it, of `status` at
+/// `revision`.
+fn keyset_version_at(tenant: &str, status: &str, revision: &str) -> String {
     format!(
         concat!(
             r#"{{"id":"kver_1","tenant_id":"{}","keyset_id":"kset_1","#,
             r#""fingerprint":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
-            r#""effective_at":1767225600000000,"expires_at":null,"status":"enabled","#,
-            r#""provenance":{{"by":"ci"}},"revision":1}}"#
+            r#""effective_at":1767225600000000,"expires_at":null,"status":"{}","#,
+            r#""provenance":{{"by":"ci"}},"revision":{}}}"#
         ),
-        tenant
+        tenant, status, revision
     )
+}
+
+/// An approve's answer of `object`.
+fn approved(object: &str) -> Vec<u8> {
+    format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
+}
+
+/// An approve of `ten_a`'s operation `op_1` at `expected_revision`.
+fn tenant_approve(expected_revision: &str) -> Decision {
+    Decision {
+        tenant: Some(value("ten_a")),
+        ..approve(FIRST, expected_revision)
+    }
 }
 
 // Mutants: the keyset version kinds' `object` taken as any object (the
@@ -322,21 +336,26 @@ fn keyset_version(tenant: &str) -> String {
 // shape.
 #[test]
 fn a_keyset_version_approves_object_is_a_keyset_version() {
-    let tenant_approve = Decision {
-        tenant: Some(value("ten_a")),
-        ..approve(FIRST, "3")
-    };
-    let answer = |object: &str| {
-        format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
-    };
+    let tenant_approve = tenant_approve("3");
+    let answer = |object: &str| approved(object);
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
-    let good = keyset_version("ten_a");
     // The code's list, and the service's kinds as it spells them.
     assert_eq!(
         KEYSET_VERSION_KINDS,
         ["trust_keyset_version_create", "trust_keyset_version_enable"]
     );
-    for kind in KEYSET_VERSION_KINDS {
+    // Each kind's applied version: a create's at 1, an enable's at one
+    // more than the expected revision 3.
+    for (kind, good) in [
+        (
+            KEYSET_VERSION_KINDS[0],
+            keyset_version_at("ten_a", "enabled", "1"),
+        ),
+        (
+            KEYSET_VERSION_KINDS[1],
+            keyset_version_at("ten_a", "enabled", "4"),
+        ),
+    ] {
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
         let shown = tenant_approve.answer(kind, 200, &answer(&good)).unwrap();
         assert_eq!(
@@ -344,16 +363,19 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
             json::parse(good.as_bytes()).unwrap(),
             "{kind}"
         );
+        let without_revision = format!("{}}}", good.split(r#","revision""#).next().unwrap());
         for object in [
             "{}".to_owned(),
             r#"{"a":1}"#.to_owned(),
-            keyset_version("ten_b"),
+            good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
             trust_source("ten_a", "a"),
-            good.replace(r#""revision":1"#, r#""revision":0"#),
+            keyset_version_at("ten_a", "enabled", "0"),
             good.replace(r#""enabled""#, r#""on""#),
             good.replace(r#"{"by":"ci"}"#, "null"),
             good.replace(r#""expires_at":null"#, r#""expires_at":"1""#),
-            good.replace(r#","revision":1"#, ""),
+            // Out of its window: an expiry before the effective time.
+            good.replace(r#""expires_at":null"#, r#""expires_at":1"#),
+            without_revision,
             good.replace(r#""keyset_id""#, r#""keyset""#),
         ] {
             assert_eq!(
@@ -375,6 +397,7 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
     }
     // A trust source kind still takes a trust source only, and another
     // kind any object, a keyset version included.
+    let good = keyset_version_at("ten_a", "enabled", "1");
     for kind in TRUST_SOURCE_KINDS {
         assert_eq!(
             tenant_approve.answer(kind, 200, &answer(&good)).map(|_| ()),
@@ -386,6 +409,49 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
         assert!(tenant_approve.answer(kind, 200, &answer("{}")).is_ok());
         assert!(tenant_approve.answer(kind, 200, &answer(&good)).is_ok());
     }
+}
+
+// Mutants: an enable's revision not compared, compared with the expected
+// revision itself or with 1, its successor wrapped or saturated at 2^63 -
+// 1; its status not compared; a create's revision not compared, or
+// compared with the successor; the two kinds' rules swapped.
+#[test]
+fn a_keyset_version_approve_answers_the_revision_its_write_leaves() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, enable] = KEYSET_VERSION_KINDS;
+    let check = |expected: &str, kind: &str, status: &str, revision: &str| {
+        tenant_approve(expected)
+            .answer(
+                kind,
+                200,
+                &approved(&keyset_version_at("ten_a", status, revision)),
+            )
+            .map(|_| ())
+    };
+    // An enable at expected revision 3 leaves the version enabled at 4.
+    assert_eq!(check("3", enable, "enabled", "4"), Ok(()));
+    for revision in ["1", "3", "5", "9223372036854775807"] {
+        assert_eq!(check("3", enable, "enabled", revision), shape, "{revision}");
+    }
+    assert_eq!(check("3", enable, "disabled", "4"), shape);
+    assert_eq!(check("0", enable, "enabled", "1"), Ok(()));
+    assert_eq!(check("0", enable, "enabled", "2"), shape);
+    // An expected revision with no successor cannot have been applied.
+    for revision in ["1", "9223372036854775807"] {
+        assert_eq!(
+            check("9223372036854775807", enable, "enabled", revision),
+            shape,
+            "{revision}"
+        );
+    }
+    // A create writes a new row at revision 1, enabled or disabled as its
+    // body asked, whatever the operation's expected revision (0).
+    for status in ["enabled", "disabled"] {
+        assert_eq!(check("0", create, status, "1"), Ok(()), "{status}");
+        assert_eq!(check("0", create, status, "2"), shape, "{status}");
+    }
+    assert_eq!(check("3", create, "enabled", "1"), Ok(()));
+    assert_eq!(check("3", create, "enabled", "4"), shape);
 }
 
 // Mutants: the certificates compared by length, by a prefix or by their

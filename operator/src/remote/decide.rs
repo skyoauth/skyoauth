@@ -29,7 +29,8 @@
 //! `{"result":"applied","operation_id":"<--operation>","object":{...}}`,
 //! its `object` of the operation's kind ([`Decision::answer`]: a trust
 //! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], a keyset version of
-//! the `--tenant` for [`KEYSET_VERSION_KINDS`], any object for the kinds
+//! the `--tenant` at the revision its write leaves for
+//! [`KEYSET_VERSION_KINDS`], any object for the kinds
 //! whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
@@ -102,7 +103,9 @@ pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_
 
 /// The operation kinds whose approve answers a keyset version as its
 /// `object` (S9b PR 2a), checked against the keyset version read's shape
-/// (its nine members), its `tenant_id` the `--tenant`.
+/// (its nine members and its window), its `tenant_id` the `--tenant`, and
+/// at the revision its write leaves: a create's 1, an enable's one past
+/// `--expected-revision`, `enabled`.
 pub const KEYSET_VERSION_KINDS: [&str; 2] =
     ["trust_keyset_version_create", "trust_keyset_version_enable"];
 
@@ -228,7 +231,9 @@ impl Decision {
         let id = Value::String(self.operation.as_str().to_owned());
         let fits = match (&self.kind, members.as_slice()) {
             (
-                DecisionKind::Approve { .. },
+                DecisionKind::Approve {
+                    expected_revision, ..
+                },
                 [
                     (result, Value::String(applied)),
                     (operation_id, value),
@@ -240,7 +245,12 @@ impl Decision {
                     && operation_id == "operation_id"
                     && *value == id
                     && object == "object"
-                    && is_of_kind(kind, applied_object, self.tenant.as_ref())
+                    && is_of_kind(
+                        kind,
+                        applied_object,
+                        self.tenant.as_ref(),
+                        *expected_revision,
+                    )
             }
             (
                 DecisionKind::Cancel | DecisionKind::Reject,
@@ -336,15 +346,59 @@ pub fn decide(
 /// Whether an approve's `object` is the object of an operation of `kind`
 /// of `tenant`: a trust source for [`TRUST_SOURCE_KINDS`], a keyset
 /// version for [`KEYSET_VERSION_KINDS`], each of its read's shape; any
-/// object for another kind (the caller matched an object).
-fn is_of_kind(kind: &str, object: &Value, tenant: Option<&PathValue>) -> bool {
+/// object for another kind (the caller matched an object). A keyset
+/// version is also at the revision the approved write leaves
+/// ([`is_keyset_version_applied`]).
+fn is_of_kind(
+    kind: &str,
+    object: &Value,
+    tenant: Option<&PathValue>,
+    expected_revision: ExpectedRevision,
+) -> bool {
     if TRUST_SOURCE_KINDS.contains(&kind) {
         Object::is_trust_source(object, tenant)
     } else if KEYSET_VERSION_KINDS.contains(&kind) {
         Object::is_keyset_version(object, tenant)
+            && is_keyset_version_applied(kind, object, expected_revision)
     } else {
         true
     }
+}
+
+/// Whether the keyset version `object` is what the approved operation of
+/// `kind` wrote: a create's new row, at revision 1 (enabled or disabled,
+/// as its body asked); an enable's row, `enabled` at one more than the
+/// operation's `expected_revision` (the approve's `--expected-revision`,
+/// already checked equal to it), which has no successor at 2^63 - 1. The
+/// version's `id` and `keyset_id` are not compared with the operation's
+/// plan (a later task).
+fn is_keyset_version_applied(
+    kind: &str,
+    object: &Value,
+    expected_revision: ExpectedRevision,
+) -> bool {
+    let revision = |expected: Option<i64>| {
+        expected.is_some_and(|expected| {
+            value_member(object, "revision") == Some(&Value::Number(expected.to_string()))
+        })
+    };
+    if kind == "trust_keyset_version_enable" {
+        value_member(object, "status").and_then(Value::as_str) == Some("enabled")
+            && revision(expected_revision.successor())
+    } else {
+        revision(Some(1))
+    }
+}
+
+/// The member `name` of the JSON object `value`.
+fn value_member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Object(members) = value else {
+        return None;
+    };
+    members
+        .iter()
+        .find(|(member, _)| member == name)
+        .map(|(_, value)| value)
 }
 
 /// Whether the second connection's end-entity certificate is the first's,

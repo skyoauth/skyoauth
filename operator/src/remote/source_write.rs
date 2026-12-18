@@ -234,7 +234,7 @@ impl SourceWrite {
             | Target::Disable {
                 source,
                 expected_revision,
-            } => (Some(source), expected_revision.get().checked_add(1)),
+            } => (Some(source), expected_revision.successor()),
         };
         let disabled = !matches!(self.target, Target::Disable { .. })
             || text(value, "status") == Some("disabled");

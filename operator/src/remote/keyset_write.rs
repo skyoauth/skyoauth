@@ -20,11 +20,12 @@
 //!   `{"status":"disabled","expected_revision":N}`, never gated and never
 //!   acknowledged: its answer is 200 applied only.
 //!
-//! An applied `object` must be of the keyset version read's exact shape,
-//! its `tenant_id` the `--tenant`, its `keyset_id` the `--keyset`, its
-//! `id` the `--version` (an enable, a disable), its `status` the one
-//! written (an enable, a disable), its `revision` the one the service
-//! writes: 1 for a create, `--expected-revision` plus one for an enable
+//! An applied `object` must be of the keyset version read's exact shape
+//! and window, its `tenant_id` the `--tenant`, its `keyset_id` the
+//! `--keyset`, its `id` the `--version` (an enable, a disable), its
+//! `status` the one written (an enable, a disable), its `revision` the one
+//! the service writes: 1 for a create, the successor of
+//! `--expected-revision` ([`ExpectedRevision::successor`]) for an enable
 //! and a disable. A pending `operation` must be of the operation read's
 //! exact shape, its `tenant_id` the `--tenant`, of the write's kind, its
 //! `outcome` `pending`, its own `revision` 1, its `expected_revision` 0
@@ -231,8 +232,7 @@ impl KeysetWrite {
                 text(value, "id") == Some(version.as_str())
                     && text(value, "status") == Some(status)
                     && expected_revision
-                        .get()
-                        .checked_add(1)
+                        .successor()
                         .is_some_and(|revision| is_integer(value, "revision", revision))
             }
         }
