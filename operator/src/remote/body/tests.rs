@@ -388,3 +388,45 @@ fn each_message_names_the_flag_and_the_kind() {
     let refused = syntax(br#"{"SENTINEL":1,"SENTINEL":2}"#).unwrap_err();
     assert!(!format!("{refused} {refused:?}").contains("SENTINEL"));
 }
+
+// Mutants: a copied member not taken, or taken from a nested object; a
+// value's span off (its whitespace or the next member's text in it); the
+// status's escape not decoded; a `null` `expires_at` not taken, or a
+// `null` taken for another member; a number the service does not take as
+// an `i64` (a fraction, an exponent, a leading zero or `-0`, out of range)
+// taken; a file the scan refuses giving members.
+#[test]
+fn the_members_the_service_copies_are_taken_as_it_takes_them() {
+    let number = |text: &str| Value::Number(text.to_owned());
+    assert_eq!(
+        copied_members(
+            br#"{ "p":{"status":"x"}, "expires_at" : null , "status" : "en\u0061bled" ,
+            "effective_at" : -1767225600000000 }"#
+        ),
+        vec![
+            ("status", Value::String("enabled".to_owned())),
+            ("effective_at", number("-1767225600000000")),
+            ("expires_at", Value::Null),
+        ]
+    );
+    assert_eq!(
+        copied_members(br#"{"effective_at":0,"expires_at":9223372036854775807}"#),
+        vec![
+            ("effective_at", number("0")),
+            ("expires_at", number("9223372036854775807")),
+        ]
+    );
+    for file in [
+        r#"{"status":1,"effective_at":"1","expires_at":"null"}"#,
+        r#"{"status":null,"effective_at":null,"expires_at":true}"#,
+        r#"{"status":["enabled"],"effective_at":1.0,"expires_at":1e3}"#,
+        r#"{"effective_at":-0,"expires_at":9223372036854775808}"#,
+        r#"{"effective_at":-9223372036854775809,"expires_at":{}}"#,
+        r#"{"p":{"status":"enabled","effective_at":1,"expires_at":null}}"#,
+        r#"{"status":"enabled","effective_at":1,"expires_at":null"#,
+        r#"{"status":"enabled","status":"enabled"}"#,
+        "",
+    ] {
+        assert_eq!(copied_members(file.as_bytes()), Vec::new(), "{file}");
+    }
+}

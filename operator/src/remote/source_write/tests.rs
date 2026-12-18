@@ -54,10 +54,15 @@ fn at_revision(tenant: &str, id: &str, status: &str, revision: i64) -> String {
     )
 }
 
-/// A new source of `tenant` as a create writes it: revision 1.
+/// A new source of `tenant` as a create writes it: revision 1, its
+/// `proof_bounds` the object it stored.
 fn created_source(tenant: &str, id: &str) -> String {
-    at_revision(tenant, id, "enabled", 1)
+    at_revision(tenant, id, "enabled", 1).replace(NO_BOUNDS, BOUNDS)
 }
+
+/// The `proof_bounds` of [`at_revision`], and of [`created_source`].
+const NO_BOUNDS: &str = r#""proof_bounds":null"#;
+const BOUNDS: &str = r#""proof_bounds":{"max_age_s":60}"#;
 
 /// A pending operation of `tenant` as a `get` reads it: `kind`,
 /// `expected_revision`, `outcome`, its own revision 1, its plan's
@@ -296,21 +301,50 @@ fn an_applied_answer_is_the_writes_status_and_its_source() {
     }
 }
 
+// Mutants: a created source's `proof_bounds` `null` taken (the service
+// answers the object a create stored); the bounds required of an update
+// or a disable, whose short disable answers `null`.
+#[test]
+fn a_created_source_has_its_bounds() {
+    let new = created_source("ten_a", "tsrc_1");
+    assert!(new.contains(BOUNDS));
+    assert!(is_applied(create(true).answer(201, &applied(&new))));
+    assert_eq!(
+        create(true)
+            .answer(201, &applied(&new.replace(BOUNDS, NO_BOUNDS)))
+            .unwrap_err(),
+        SHAPE
+    );
+    let enabled = source("ten_a", "tsrc_1", "enabled");
+    let disabled = source("ten_a", "tsrc_1", "disabled");
+    assert!(enabled.contains(NO_BOUNDS));
+    assert!(is_applied(update(false).answer(200, &applied(&disabled))));
+    assert!(is_applied(disable().answer(200, &applied(&disabled))));
+    for write in [update(true), update(false)] {
+        assert!(is_applied(write.answer(200, &applied(&enabled))));
+        assert!(is_applied(
+            write.answer(200, &applied(&enabled.replace(NO_BOUNDS, BOUNDS)))
+        ));
+    }
+}
+
 // Mutants: the applied source's revision not checked, or off by one, for a
 // create (1), an update and a disable (`--expected-revision` plus one); an
-// expected revision with no successor taken as applied.
+// expected revision with no successor taken as applied; an expected
+// revision below a stored source's 1 taken.
 #[test]
 fn an_applied_source_is_at_the_revision_the_service_writes() {
     let at =
         |status: &str, revision: i64| applied(&at_revision("ten_a", "tsrc_1", status, revision));
-    assert!(is_applied(create(false).answer(201, &at("enabled", 1))));
+    let new = |revision: i64| {
+        applied(&at_revision("ten_a", "tsrc_1", "enabled", revision).replace(NO_BOUNDS, BOUNDS))
+    };
+    assert!(is_applied(create(false).answer(201, &new(1))));
     assert!(is_applied(update(false).answer(200, &at("enabled", 8))));
     assert!(is_applied(disable().answer(200, &at("disabled", 8))));
     for revision in [0, 2, 7, 8] {
         assert_eq!(
-            create(false)
-                .answer(201, &at("enabled", revision))
-                .unwrap_err(),
+            create(false).answer(201, &new(revision)).unwrap_err(),
             SHAPE,
             "create {revision}"
         );
@@ -357,6 +391,29 @@ fn an_applied_source_is_at_the_revision_the_service_writes() {
     let quoted = at_revision("ten_a", "tsrc_1", "disabled", 8)
         .replace(r#""revision":8"#, r#""revision":"8""#);
     assert_eq!(disable().answer(200, &applied(&quoted)).unwrap_err(), SHAPE);
+    // An expected revision below a stored source's 1 answers nothing: the
+    // service has no such source to write (its successor, 1, is a revision
+    // the shape takes).
+    let zero = revision("0");
+    let disable_zero = SourceWrite::disable(value("ten_a"), value("tsrc_1"), zero);
+    let update_zero =
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), b"{}", zero, false).unwrap();
+    for revision in [1, 2, i64::MAX] {
+        assert_eq!(
+            disable_zero
+                .answer(200, &at("disabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "disable {revision}"
+        );
+        assert_eq!(
+            update_zero
+                .answer(200, &at("enabled", revision))
+                .unwrap_err(),
+            SHAPE,
+            "update {revision}"
+        );
+    }
 }
 
 // Mutants: the pending operation's expected revision not checked, or off
@@ -414,11 +471,23 @@ fn a_pending_operation_is_at_the_revisions_the_service_inserts() {
             "update {expected} {revision}"
         );
     }
-    let negative = at_revision("ten_a", "tsrc_1", "enabled", -1);
+    let negative = at_revision("ten_a", "tsrc_1", "enabled", -1).replace(NO_BOUNDS, BOUNDS);
     assert_eq!(
         create(false).answer(201, &applied(&negative)).unwrap_err(),
         SHAPE
     );
+    // An update's expected revision below a stored source's 1: no
+    // operation is of it.
+    let zero =
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), b"{}", revision("0"), true).unwrap();
+    for expected in ["0", "1", "-1"] {
+        assert_eq!(
+            zero.answer(202, &with(UPDATE_KIND, expected, "1"))
+                .unwrap_err(),
+            SHAPE,
+            "update {expected}"
+        );
+    }
 }
 
 // Mutants: an update's pending operation not tied to `--source` by its

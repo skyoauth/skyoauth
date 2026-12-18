@@ -73,9 +73,9 @@ use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, KeysetWrite, Object, Page, Remote, RemoteError, Request, SourceWrite, Step,
-    Value, Waits, Written, decide, read_body, read_instance_identity, read_keyset_body, read_route,
-    write_keyset, write_source,
+    DecisionKind, KeysetWrite, Object, Page, ReadFailure, Remote, RemoteError, Request,
+    SourceWrite, Step, Value, Waits, Written, decide, read_body, read_instance_identity,
+    read_keyset_body, read_route, write_keyset, write_source,
 };
 
 use crate::{
@@ -645,24 +645,25 @@ pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
 /// keyset's versions, and why no search settles it. A version has no
 /// natural key, and the client cannot compute its fingerprint (the
 /// server's, of the keys it projects), so a lost answer is matched by the
-/// body's `effective_at`, `expires_at` and `status` only. Nothing of a
-/// version changes after its create but its status (an enable, a
-/// disable), so the window is looked for under either status. Two creates
-/// can share a window, and a create can still commit after the reads (the
-/// settle wait is a minimum): what is left is a confirmation the command
+/// body's window (`effective_at`, `expires_at`) only: its status may have
+/// changed since (a later enable or disable). Two creates can share a
+/// window, a create can still commit after the reads (the settle wait is a
+/// minimum), and the service has no idempotency key, so a repeated create
+/// makes another version: what is left is a confirmation the command
 /// cannot give (the client has no read of the history or the audit
 /// trail), then [`unqueued!`]'s.
 macro_rules! version_searched {
     () => {
         "find the version in remote keyset-versions list (the same --tenant and --keyset), \
          every page: a version has no natural key and the client cannot compute its \
-         fingerprint, so a lost answer is matched by this body's effective_at, expires_at and \
-         status only. Nothing of a version changes after its create but its status, which a \
-         later enable or disable changes, so look for this window under either status. Neither \
-         search is conclusive: a version of this window may be another write's (two creates \
-         can share a window), and an empty search does not show that no create commits later, \
-         so get independent confirmation outside this command (from the tenant's other \
-         operators and approvers) that no such version was created."
+         fingerprint, so a lost answer is matched on this body's window (effective_at and \
+         expires_at) only, not on its status, which a later enable or disable may have \
+         changed since. Neither search is conclusive: a version of this window may be another \
+         write's (two creates can share a window), and an empty search does not show that no \
+         create commits later, so get independent confirmation outside this command (from the \
+         tenant's other operators and approvers) that no such version was created. The \
+         service has no idempotency key: running this create again makes another version \
+         even if this one was created."
     };
 }
 
@@ -704,13 +705,27 @@ macro_rules! version_read {
     };
 }
 
+/// The hint of a keyset version create or enable sent without
+/// `--acknowledge-widening` and answered with a 2xx: the service refuses
+/// every such write before it writes anything, so the answer contradicts
+/// it and the outcome is unknown; unlike [`keyset_reconcile`]'s, this hint
+/// does not say the write did nothing, and it advises no retry.
+const CONTRADICTED: &str = "Reconcile first: the service answered this write, sent without \
+     --acknowledge-widening, as applied or pending, which it never does (it refuses every \
+     unacknowledged keyset version create and enable), so its outcome is unknown. Do not run \
+     this command again now: read the keyset's versions with remote keyset-versions list (the \
+     same --tenant and --keyset, every page) and the tenant's open operations with remote \
+     operations list --tenant --json (every page), and get independent confirmation outside \
+     this command (from the tenant's other operators and approvers) of what was applied or \
+     queued before any retry.";
+
 /// What to run, after a keyset version write's exit 5, before it is run
 /// again ("Reconcile first"), as [`reconcile`] for a trust source write.
 /// The service refuses every create and every enable without
-/// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`), a
-/// create before it writes anything, so a create without the flag created
-/// nothing, and only a write with the flag can have left a pending
-/// operation.
+/// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`)
+/// before it writes anything, so a create or an enable without the flag
+/// did nothing (a 2xx answer to one is [`CONTRADICTED`]'s), and only a
+/// write with the flag can have left a pending operation.
 const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
     match write {
         KeysetWriteFlags::Create {
@@ -742,12 +757,12 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
         KeysetWriteFlags::Enable {
             acknowledge_widening: false,
             ..
-        } => concat!(
-            settled!(),
-            version_read!("enabled"),
-            " Without --acknowledge-widening the service refuses every enable and leaves none \
-             pending, so no pending operation is from this command."
-        ),
+        } => {
+            "Without --acknowledge-widening the service refuses every keyset version enable \
+             before it writes anything, so nothing was enabled by this command and no \
+             operation is pending from it. If the enable is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
         KeysetWriteFlags::Enable { .. } => concat!(
             settled!(),
             listed!(),
@@ -776,10 +791,14 @@ const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
 /// for a refusal, with the hint of a `widening_not_acknowledged` (a create,
 /// an enable), a `stale_revision` (an enable, a disable) or a `conflict`
 /// (a create); exit 5 when it was sent and its outcome is unknown, with
-/// the reads that reconcile it; else 6.
+/// the reads that reconcile it (a 2xx to an unacknowledged create or
+/// enable, which contradicts the service, with [`CONTRADICTED`]); else 6.
 fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
+    if matches!(error, RemoteError::WriteFailed(ReadFailure::Unacknowledged)) {
+        return Failure::Unknown(message).with_line(CONTRADICTED);
+    }
     if error.is_unknown() {
         return Failure::Unknown(message).with_line(keyset_reconcile(write));
     }

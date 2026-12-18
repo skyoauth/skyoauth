@@ -23,25 +23,29 @@
 //! An applied `object` must be of the keyset version read's exact shape
 //! and window, its `tenant_id` the `--tenant`, its `keyset_id` the
 //! `--keyset`, its `id` the `--version` (an enable, a disable), its
-//! `status` the one written (an enable, a disable), its `revision` the one
-//! the service writes: 1 for a create, the successor of
-//! `--expected-revision` ([`ExpectedRevision::successor`]) for an enable
-//! and a disable. A pending `operation` must be of the operation read's
-//! exact shape, its `tenant_id` the `--tenant`, of the write's kind, its
-//! `outcome` `pending`, its own `revision` 1, its `expected_revision` 0
-//! for a create and `--expected-revision` for an enable, its `plan` (a
-//! JSON object's text) of `keyset_id` `--keyset` and, for an enable,
-//! `version_id` `--version`. Any other 2xx, or one of another shape, is
-//! [`RemoteError::WriteFailed`] with
-//! [`ReadFailure::Shape`](super::client::ReadFailure::Shape): exit 5, the
-//! write may have been applied. No error holds a byte of the body, of the
-//! answer or of the command line.
+//! `status` the one written (an enable, a disable) or the body's (a
+//! create, with its `effective_at` and `expires_at`: the service copies
+//! them), its `revision` the one the service writes: 1 for a create, the
+//! successor of `--expected-revision` ([`ExpectedRevision::successor`],
+//! from 1: [`ExpectedRevision::is_stored`]) for an enable and a disable. A
+//! pending `operation` must be of the operation read's exact shape, its
+//! `tenant_id` the `--tenant`, of the write's kind, its `outcome`
+//! `pending`, its own `revision` 1, its `expected_revision` 0 for a create
+//! and `--expected-revision` for an enable, its `plan` (a JSON object's
+//! text) of `keyset_id` `--keyset` and, for an enable, `version_id`
+//! `--version`, for a create the body's status and window. Any other 2xx,
+//! or one of another shape, is [`RemoteError::WriteFailed`] with
+//! [`ReadFailure::Shape`]: exit 5, the write may have been applied. Any
+//! 2xx to a create or an enable sent without `--acknowledge-widening`,
+//! which the service refuses, is [`ReadFailure::Unacknowledged`], exit 5.
+//! No error holds a byte of the body, of the answer or of the command
+//! line.
 
 use std::fmt;
 
 use super::{
-    body::{BodyError, keyset_body},
-    client::{Deadline, RemoteError, Session, Step},
+    body::{BodyError, copied_members, keyset_body},
+    client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
     http::Request,
@@ -83,8 +87,14 @@ impl fmt::Debug for KeysetWrite {
 
 /// What the write sends.
 enum Target {
-    /// A create, its body.
-    Create { body: Vec<u8> },
+    /// A create, its body, whether it is acknowledged, and the members of
+    /// the file the service copies into the version
+    /// ([`copied_members`]), which its answer must hold.
+    Create {
+        body: Vec<u8>,
+        acknowledge_widening: bool,
+        copied: Vec<(&'static str, Value)>,
+    },
     /// The enable (`enabled`) or the disable of `version`.
     Status {
         version: PathValue,
@@ -112,7 +122,11 @@ impl KeysetWrite {
         Ok(Self {
             tenant,
             keyset,
-            target: Target::Create { body },
+            target: Target::Create {
+                body,
+                acknowledge_widening,
+                copied: copied_members(file),
+            },
         })
     }
 
@@ -177,7 +191,9 @@ impl KeysetWrite {
     pub(crate) fn request(&self) -> Request {
         let (tenant, keyset) = (&self.tenant, &self.keyset);
         match &self.target {
-            Target::Create { body } => Request::keyset_version_create(tenant, keyset, body.clone()),
+            Target::Create { body, .. } => {
+                Request::keyset_version_create(tenant, keyset, body.clone())
+            }
             Target::Status {
                 version,
                 enabled,
@@ -199,10 +215,27 @@ impl KeysetWrite {
     ///
     /// # Errors
     ///
-    /// [`RemoteError::WriteFailed`] with
-    /// [`ReadFailure::Shape`](super::client::ReadFailure::Shape) for any
-    /// other status or shape: exit 5.
+    /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
+    /// other status or shape: exit 5. With [`ReadFailure::Unacknowledged`]
+    /// for any 2xx to a create or an enable sent without
+    /// `--acknowledge-widening`: the service refuses every one (422
+    /// `widening_not_acknowledged`, `service/src/trust/keyset.rs`, the
+    /// gate), so such an answer contradicts it, exit 5.
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
+        let unacknowledged = matches!(
+            self.target,
+            Target::Create {
+                acknowledge_widening: false,
+                ..
+            } | Target::Status {
+                enabled: true,
+                acknowledge_widening: false,
+                ..
+            }
+        );
+        if unacknowledged && (200..300).contains(&status) {
+            return Err(RemoteError::WriteFailed(ReadFailure::Unacknowledged));
+        }
         let applied_status = match self.target {
             Target::Create { .. } => 201,
             Target::Status { .. } => 200,
@@ -217,15 +250,23 @@ impl KeysetWrite {
 
     /// Whether `value` is the version the write applied, at the revision
     /// the service writes: 1 for a create (a new row; its `id` is the
-    /// server's), one more than `--expected-revision` for an enable and a
-    /// disable, of the status written. An expected revision with no
-    /// successor cannot have been applied.
+    /// server's), its `status`, `effective_at` and `expires_at` the body's
+    /// (the service copies them; each the file holds as the service takes
+    /// it, [`copied_members`]); one more than `--expected-revision` for an
+    /// enable and a disable, of the status written. An expected revision
+    /// with no successor, or below a stored version's 1
+    /// ([`ExpectedRevision::is_stored`]), cannot have been applied.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_keyset_version_in(value, &self.tenant, &self.keyset) {
             return false;
         }
         match &self.target {
-            Target::Create { .. } => is_integer(value, "revision", 1),
+            Target::Create { copied, .. } => {
+                is_integer(value, "revision", 1)
+                    && copied
+                        .iter()
+                        .all(|(name, copied)| value.member(name) == Some(copied))
+            }
             Target::Status {
                 version,
                 enabled,
@@ -233,7 +274,8 @@ impl KeysetWrite {
                 ..
             } => {
                 let status = if *enabled { "enabled" } else { "disabled" };
-                text(value, "id") == Some(version.as_str())
+                expected_revision.is_stored()
+                    && text(value, "id") == Some(version.as_str())
                     && text(value, "status") == Some(status)
                     && expected_revision
                         .successor()
@@ -247,7 +289,12 @@ impl KeysetWrite {
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
     /// revision) and `--expected-revision` for an enable, whose `plan` (a
     /// JSON object's text) has the `keyset_id` `--keyset` and, for an
-    /// enable, the `version_id` `--version`. A disable is never gated.
+    /// enable, the `version_id` `--version`; for a create, the body's
+    /// `status`, `effective_at` and `expires_at` ([`copied_members`]) as
+    /// the plan's `status`, `effective_at_us` and `expires_at_us`
+    /// (`service/src/operation/keyset_plan.rs`). An enable's
+    /// `--expected-revision` is a stored version's, from 1
+    /// ([`ExpectedRevision::is_stored`]). A disable is never gated.
     fn is_pending(&self, value: &Value) -> bool {
         if !Object::is_operation(value, Some(&self.tenant))
             || text(value, "outcome") != Some("pending")
@@ -255,15 +302,20 @@ impl KeysetWrite {
         {
             return false;
         }
-        let (kind, expected_revision, version) = match &self.target {
-            Target::Create { .. } => (KEYSET_CREATE_KIND, 0, None),
+        let (kind, expected_revision, version, copied) = match &self.target {
+            Target::Create { copied, .. } => (KEYSET_CREATE_KIND, 0, None, &copied[..]),
             Target::Status {
                 version,
                 enabled: true,
                 expected_revision,
                 ..
-            } => (KEYSET_ENABLE_KIND, expected_revision.get(), Some(version)),
-            Target::Status { enabled: false, .. } => return false,
+            } if expected_revision.is_stored() => (
+                KEYSET_ENABLE_KIND,
+                expected_revision.get(),
+                Some(version),
+                &[][..],
+            ),
+            Target::Status { .. } => return false,
         };
         let plan = text(value, "plan").and_then(|plan| json::parse(plan.as_bytes()));
         text(value, "kind") == Some(kind)
@@ -272,6 +324,14 @@ impl KeysetWrite {
                 text(&plan, "keyset_id") == Some(self.keyset.as_str())
                     && version
                         .is_none_or(|version| text(&plan, "version_id") == Some(version.as_str()))
+                    && copied.iter().all(|(name, copied)| {
+                        let planned = match *name {
+                            "effective_at" => "effective_at_us",
+                            "expires_at" => "expires_at_us",
+                            other => other,
+                        };
+                        plan.member(planned) == Some(copied)
+                    })
             })
     }
 }

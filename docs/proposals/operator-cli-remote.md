@@ -1889,8 +1889,27 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   too). As a trust source's gated verb, the client sends an enable without
   `--acknowledge-widening` as given (`{"status":"enabled",
   "expected_revision":N}`) and reports the service's refusal (exit 1, the
-  widening hint); it never refuses it locally. A disable never sends the
-  member: `--acknowledge-widening` on a disable is a usage error (exit 2).
+  widening hint); it never refuses it locally (the lead's ruling of
+  2026-12-18, as for #422: the 422 reaches the caller). A disable never
+  sends the member: `--acknowledge-widening` on a disable is a usage
+  error (exit 2).
+- **A contradictory answer**: the service refuses every create and every
+  enable without the acknowledgement before it writes anything
+  (`service/src/trust/keyset.rs`, the gate), so any 2xx to one sent
+  without the flag (201 or 202 to a create, 200 or 202 to an enable, or
+  another) contradicts it: exit 5 (`ReadFailure::Unacknowledged`, "it was
+  answered as applied or pending without --acknowledge-widening, which
+  the service never does"), with its own text, which advises no retry:
+  "Reconcile first: the service answered this write, sent without
+  --acknowledge-widening, as applied or pending, which it never does (it
+  refuses every unacknowledged keyset version create and enable), so its
+  outcome is unknown. Do not run this command again now: read the
+  keyset's versions with remote keyset-versions list (the same --tenant
+  and --keyset, every page) and the tenant's open operations with remote
+  operations list --tenant --json (every page), and get independent
+  confirmation outside this command (from the tenant's other operators
+  and approvers) of what was applied or queued before any retry." A
+  disable is never gated: its 200 is checked as any.
 - **The answer**: applied is 201 for a create, 200 for an enable and a
   disable, the object of the keyset version read's exact shape and window
   (PR 2a's), its `tenant_id` the `--tenant` and its `keyset_id` the
@@ -1898,27 +1917,54 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   server's, not compared), and for an enable or a disable its `id` the
   `--version`, its `status` the one written and its `revision` the
   successor of `--expected-revision` (`ExpectedRevision::successor`, the
-  approve's own rule; 2^63 - 1 has none, so no answer is applied). Pending
+  approve's own rule; 2^63 - 1 has none, so no answer is applied; an
+  `--expected-revision` below a stored version's 1,
+  `ExpectedRevision::is_stored`, which the command line refuses, matches
+  no answer either). A created version's `status`, `effective_at` and
+  `expires_at` must be the body file's (the service copies them,
+  `service/src/admin_http/keysets.rs`): the client takes them from the
+  file it scanned (`body::copied_members`: a string `status`, an integer
+  `effective_at` and `expires_at` in the form the service takes as an
+  `i64`, or `expires_at` `null`), compares them internally and prints
+  none; a member the file lacks, or holds in a form the service refuses
+  (400), is not compared. Another status or window is exit 5. Pending
   is 202 only, for a create (`trust_keyset_version_create`, the
   operation's `expected_revision` 0) or an enable
-  (`trust_keyset_version_enable`, its `expected_revision` the flag's),
-  the operation of the operation read's shape, of the `--tenant`, its
-  `outcome` `pending`, its own `revision` 1, and its `plan` (a JSON
-  object's text) of `keyset_id` the `--keyset` and, for an enable,
-  `version_id` the `--version`. A 202 to a disable, and anything else, is
-  exit 5. Output is PR 1b-b's.
+  (`trust_keyset_version_enable`, its `expected_revision` the flag's,
+  from 1), the operation of the operation read's shape, of the
+  `--tenant`, its `outcome` `pending`, its own `revision` 1, and its
+  `plan` (a JSON object's text) of `keyset_id` the `--keyset` and, for an
+  enable, `version_id` the `--version`; for a create, the same members of
+  the body as the plan's `status`, `effective_at_us` and `expires_at_us`
+  (`service/src/operation/keyset_plan.rs`). A 202 to a disable, and
+  anything else, is exit 5. Output is PR 1b-b's.
+- **A trust source create's bounds** (the lead's question on #425): a
+  trust source create's applied answer (201) must also have its
+  `proof_bounds` an object (`decide::has_bounds`, as an approved create's
+  since PR 2a's review): the service answers the bounds the create
+  stored. An update's is not held to it: an update body of only
+  `{"status":"disabled"}` takes the service's short disable path, whose
+  answer can have `proof_bounds` `null`, so requiring the object there
+  would turn an applied write into exit 5. The update and the disable
+  also match no answer for an `--expected-revision` below 1, as above.
 - **Messages**: exit 1 adds the widening hint (create, enable), the
   stale hint (enable, disable, naming `remote keyset-versions get`) and
   the conflict hint (create: find it by its window, its `effective_at` and
   `expires_at`, in `remote keyset-versions list --tenant --keyset`). Exit
   5's `Reconcile first:` follows round 4 of PR 1b-b's text (PR 2a's
   review) and round 5 (the review of #424, below):
-  - A create without `--acknowledge-widening`: the service refuses every
-    keyset version create before it writes anything
-    (`widening_not_acknowledged`, a create of a disabled version too), so
-    the text says nothing was created by this command and no operation
-    is pending from it, and to review the create and run it with the
-    flag if it is intended. It names no search and no settle wait.
+  - A create or an enable without `--acknowledge-widening` whose answer
+    was lost: the service refuses every keyset version create and enable
+    before it writes anything (`widening_not_acknowledged`, a create of a
+    disabled version too), so the text says nothing was created (enabled)
+    by this command and no operation is pending from it, and to review
+    the write and run it with the flag if it is intended: "Without
+    --acknowledge-widening the service refuses every keyset version
+    enable before it writes anything, so nothing was enabled by this
+    command and no operation is pending from it. If the enable is
+    intended, review it, then run it with --acknowledge-widening." (the
+    create's: "create", "created"). It names no search, no read and no
+    settle wait. A 2xx to such a write is the contradictory answer above.
   - Every other write settles first (at least the request deadline, 90 s
     for a create, 50 s for an enable and a disable, plus `--idle-wait`),
     the wait a minimum, not proof, the reads repeated and the write run
@@ -1939,24 +1985,26 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
     `--version` and the `--keyset` is one too.
   - An acknowledged create is then looked for in `remote keyset-versions
     list`. A version has no natural key, and the client cannot compute
-    its fingerprint (the server's), so a lost answer is matched by the
-    body's `effective_at`, `expires_at` and `status` only. Nothing of a
-    version changes after its create but its status (an enable or a
-    disable changes it; a version is never deleted and its window, keys
-    and provenance are never rewritten), so the window is looked for
-    under either status. Neither search is conclusive: a version of the
-    window may be another write's (two creates can share a window), and
-    an empty search does not show that no create commits later, so the
-    text asks for independent confirmation outside the command (from the
-    tenant's other operators and approvers) that no such version was
-    created.
-  - An enable or a disable reads the version: at `--expected-revision`,
-    not applied (an acknowledged enable's: with no equivalent proposal,
-    "had not applied when read"); past it with the status written, done
-    by this or another write; past it with another status, reviewed.
-    Without the flag the service refuses every enable, so no pending
-    operation is from it, and the text says it may be run again; a
-    disable is never gated.
+    its fingerprint (the server's), so a lost answer is matched on the
+    body's window (`effective_at`, `expires_at`) only, not on its status:
+    an enable or a disable may have changed it since (a version is never
+    deleted and its window, keys and provenance are never rewritten).
+    Neither search is conclusive: a version of the window may be another
+    write's (two creates can share a window), and an empty search does
+    not show that no create commits later, so the text asks for
+    independent confirmation outside the command (from the tenant's
+    other operators and approvers) that no such version was created; and
+    the service has no idempotency key, so the text says a repeated
+    create makes another version even if this one was created: "...
+    matched on this body's window (effective_at and expires_at) only, not
+    on its status, which a later enable or disable may have changed
+    since. ... The service has no idempotency key: running this create
+    again makes another version even if this one was created."
+  - An acknowledged enable or a disable reads the version: at
+    `--expected-revision`, not applied (an acknowledged enable's: with no
+    equivalent proposal, "had not applied when read"); past it with the
+    status written, done by this or another write; past it with another
+    status, reviewed. A disable is never gated.
   - Round 5: an acknowledged create's and enable's text ends "Before
     running this command again, confirm that the original request has
     settled and that it neither applied nor queued the write: these reads
@@ -1970,13 +2018,22 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   No hint names a value of the body. A write the server answered whose
   output cannot be written is exit 3 with its own neutral line (or 5), as
   PR 1b-b's.
-- **Redaction**: no message, hint or output holds a byte of the body
-  file, the endpoint, a path or a key file's contents; the tests put a
+- **Redaction**: no message or hint holds a byte of the body file, the
+  endpoint, a path or a key file's contents. An applied write's output
+  is the server's version object, printed as a get prints it: its
+  `provenance` included (for a create, the body's, which the service
+  copies; the round trip is tested with the shared fixture's provenance,
+  of a character outside ASCII), never a key (a version object holds
+  none). A pending write's output is the operation's `operation_id`,
+  `request_digest`, `expected_revision` and `expires_at` (with `--json`,
+  those and `result`), never its `plan`, which holds the server's
+  projection of the keys and the provenance; `remote operations
+  list|get|approve` show the plan as received. The tests put a
   distinctive value in the keys and in the provenance of the body and
-  check every path (success, each refusal and exit, exit 5, exit 3). The
-  pending operation's `plan`, which holds the server's projection of the
-  keys, is the server's text: `remote operations list|get|approve` show
-  it as received.
+  check that no run prints either (success, a pending answer, each
+  refusal and exit, exit 5, exit 3), the answers built in the tests
+  carrying a provenance of their own; the round trip's body keeps the
+  key's value, which its output does not show.
 - **Where the code is**: `remote/keyset_write.rs` (the flow and the
   answer checks, sharing `source_write.rs`'s answer classifier and
   helpers), the routes in `remote/route.rs`
@@ -1986,17 +2043,18 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   `remote/config.rs`; the commands share `remote status`'s binary file.
 - **Tests**: an applied create's and an enable's answer in the operator's
   integration and CLI tests is the shared fixture's version
-  (`keyset_version_open`, a new row at revision 1; `keyset_version`,
-  enabled at 2 for an enable at 1), the serializer's bytes; a disable's,
-  and every answer of another revision, status, ID or window, is built
-  in the test.
+  (`keyset_version_open`, a new row at revision 1, for a body of its
+  status and window; `keyset_version`, enabled at 2 for an enable at 1,
+  and at revision 1 for the CLI's round trip of a body of its status,
+  window and provenance), the serializer's bytes; a disable's, and every
+  answer of another revision, status, ID or window, is built in the
+  test.
 
 Left open (tasks §13, "Operator remote keyset-version writes: what 2b
 left open"): the approve's `keyset_id` and `id` against the plan (the
 approve's answer is checked for its shape, tenant, window and revision
 since PR 2a's review, but not against the plan: not trivial, the answer
-check takes no plan), a real-router test of the two routes, and whether
-an enable without the flag should be refused before it is sent.
+check takes no plan) and a real-router test of the two routes.
 
 ## S9c, the signer seam
 

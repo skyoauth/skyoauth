@@ -13,7 +13,7 @@ fn revision(text: &str) -> ExpectedRevision {
     ExpectedRevision::parse(text).unwrap()
 }
 
-const FILE: &[u8] = br#"{"status":"enabled","effective_at":1}"#;
+const FILE: &[u8] = br#"{"status":"enabled","effective_at":1,"expires_at":null}"#;
 
 fn create(acknowledge_widening: bool) -> KeysetWrite {
     KeysetWrite::create(value("ten_a"), value("ks_1"), FILE, acknowledge_widening).unwrap()
@@ -46,20 +46,27 @@ fn version(tenant: &str, keyset: &str, id: &str, status: &str, revision: i64) ->
 }
 
 /// A pending operation of `tenant` as a `get` reads it: `kind`,
-/// `expected_revision`, its own revision 1, its plan's `keyset_id` `ks_1`
-/// and `version_id` `kv_1`.
+/// `expected_revision`, its own revision 1, its plan's `keyset_id` `ks_1`,
+/// `version_id` `kv_1` and [`FILE`]'s status and window.
 fn operation(tenant: &str, kind: &str, expected_revision: &str) -> String {
     format!(
         concat!(
             r#"{{"id":"op_1","tenant_id":"{}","actor_id":"adm_1","kind":"{}","#,
             r#""request_digest":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
-            r#""expected_revision":{},"expires_at":1790086400123456,"#,
-            r#""plan":"{{\"fingerprint\":\"f\",\"keyset_id\":\"ks_1\",\"version_id\":\"kv_1\"}}","#,
+            r#""expected_revision":{},"expires_at":1790086400123456,"plan":"{}","#,
             r#""outcome":"pending","revision":1}}"#
         ),
-        tenant, kind, expected_revision
+        tenant, kind, expected_revision, PLAN
     )
 }
+
+/// The plan of [`operation`], as JSON text in a JSON string.
+const PLAN: &str = concat!(
+    r#"{\"effective_at_us\":1,\"expires_at_us\":null,\"fingerprint\":\"f\","#,
+    r#"\"keyset_id\":\"ks_1\",\"status\":\"enabled\",\"version_id\":\"kv_1\"}"#
+);
+
+const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
 
 fn applied(object: &str) -> Vec<u8> {
     format!(r#"{{"result":"applied","object":{object}}}"#).into_bytes()
@@ -103,14 +110,14 @@ fn each_write_sends_its_method_path_and_body() {
             KeysetVerb::Create,
             Method::Post,
             versions,
-            r#"{"status":"enabled","effective_at":1}"#,
+            r#"{"status":"enabled","effective_at":1,"expires_at":null}"#,
         ),
         (
             create(true),
             KeysetVerb::Create,
             Method::Post,
             versions,
-            r#"{"status":"enabled","effective_at":1,"acknowledge_widening":true}"#,
+            r#"{"status":"enabled","effective_at":1,"expires_at":null,"acknowledge_widening":true}"#,
         ),
         (
             enable(false),
@@ -203,28 +210,22 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
     let new = version("ten_a", "ks_1", "kv_9", "enabled", 1);
     let enabled = version("ten_a", "ks_1", "kv_1", "enabled", 8);
     let disabled = version("ten_a", "ks_1", "kv_1", "disabled", 8);
-    assert!(is_applied(create(false).answer(201, &applied(&new))));
-    // A create's status is the body's: either is applied.
-    let new_disabled = version("ten_a", "ks_1", "kv_9", "disabled", 1);
-    assert!(is_applied(
-        create(true).answer(201, &applied(&new_disabled))
-    ));
-    assert!(is_applied(enable(false).answer(200, &applied(&enabled))));
+    assert!(is_applied(create(true).answer(201, &applied(&new))));
     assert!(is_applied(enable(true).answer(200, &applied(&enabled))));
     assert!(is_applied(disable().answer(200, &applied(&disabled))));
-    let Ok(Written::Applied(object)) = create(false).answer(201, &applied(&new)) else {
+    let Ok(Written::Applied(object)) = create(true).answer(201, &applied(&new)) else {
         panic!("applied");
     };
     assert_eq!(object.members().len(), 9);
     for (write, status, body) in [
-        (create(false), 200, applied(&new)),
-        (create(false), 202, applied(&new)),
-        (enable(false), 201, applied(&enabled)),
+        (create(true), 200, applied(&new)),
+        (create(true), 202, applied(&new)),
+        (enable(true), 201, applied(&enabled)),
         (disable(), 201, applied(&disabled)),
-        (enable(false), 200, applied(&disabled)),
+        (enable(true), 200, applied(&disabled)),
         (disable(), 200, applied(&enabled)),
         (
-            enable(false),
+            enable(true),
             200,
             applied(&version("ten_a", "ks_1", "kv_2", "enabled", 8)),
         ),
@@ -234,12 +235,12 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
             applied(&version("ten_a", "ks_1", "kv_2", "disabled", 8)),
         ),
         (
-            create(false),
+            create(true),
             201,
             applied(&version("ten_b", "ks_1", "kv_9", "enabled", 1)),
         ),
         (
-            create(false),
+            create(true),
             201,
             applied(&version("ten_a", "ks_2", "kv_9", "enabled", 1)),
         ),
@@ -249,14 +250,14 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
             applied(&version("ten_a", "ks_2", "kv_1", "disabled", 8)),
         ),
         (
-            create(false),
+            create(true),
             201,
             applied(&new.replace(r#""fingerprint":"sha256:abc","#, "")),
         ),
         // A window the service does not take: `expires_at` not after
         // `effective_at`, a time outside the registry's range.
         (
-            create(false),
+            create(true),
             201,
             applied(&new.replace(r#""expires_at":null"#, r#""expires_at":1"#)),
         ),
@@ -268,11 +269,84 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
                 r#""effective_at":-210866803200000001,"#,
             )),
         ),
-        (create(false), 201, applied("null")),
-        (create(false), 201, new.clone().into_bytes()),
-        (create(false), 201, Vec::new()),
+        (create(true), 201, applied("null")),
+        (create(true), 201, new.clone().into_bytes()),
+        (create(true), 201, Vec::new()),
     ] {
         refused(&write, status, &body);
+    }
+}
+
+// Mutants: a 2xx to an unacknowledged create or enable checked as an
+// acknowledged one's (taken as applied or pending, or refused as of
+// another shape); the check's range of statuses narrowed or widened; an
+// unacknowledged disable, which the service applies, held to it.
+#[test]
+fn a_2xx_to_an_unacknowledged_create_or_enable_contradicts_the_service() {
+    let new = applied(&version("ten_a", "ks_1", "kv_9", "enabled", 1));
+    let enabled = applied(&version("ten_a", "ks_1", "kv_1", "enabled", 8));
+    let created = pending(&operation("ten_a", KEYSET_CREATE_KIND, "0"));
+    let queued = pending(&operation("ten_a", KEYSET_ENABLE_KIND, "7"));
+    for status in [200, 201, 202, 204, 299] {
+        for body in [&new, &enabled, &created, &queued, &Vec::new()] {
+            for write in [create(false), enable(false)] {
+                assert_eq!(
+                    write.answer(status, body).unwrap_err(),
+                    UNACKNOWLEDGED,
+                    "{:?} {status}",
+                    write.verb()
+                );
+            }
+        }
+    }
+    for status in [199, 300, 422] {
+        refused(&create(false), status, &new);
+        refused(&enable(false), status, &enabled);
+    }
+    assert!(is_applied(create(true).answer(201, &new)));
+    assert!(is_pending(create(true).answer(202, &created)));
+    assert!(is_applied(enable(true).answer(200, &enabled)));
+    assert!(is_pending(enable(true).answer(202, &queued)));
+    let disabled = applied(&version("ten_a", "ks_1", "kv_1", "disabled", 8));
+    assert!(is_applied(disable().answer(200, &disabled)));
+}
+
+// Mutants: a created version's status, `effective_at` or `expires_at` not
+// compared with the body's, or compared as text (a `null` with a time);
+// a member the body does not hold as the service takes it compared.
+#[test]
+fn a_created_version_has_the_bodys_status_and_window() {
+    let new = version("ten_a", "ks_1", "kv_9", "enabled", 1);
+    for changed in [
+        new.replace(r#""status":"enabled""#, r#""status":"disabled""#),
+        new.replace(r#""effective_at":1,"#, r#""effective_at":2,"#),
+        new.replace(r#""expires_at":null"#, r#""expires_at":2"#),
+    ] {
+        refused(&create(true), 201, &applied(&changed));
+    }
+    let create =
+        |file: &[u8]| KeysetWrite::create(value("ten_a"), value("ks_1"), file, true).unwrap();
+    let later = br#"{"status":"enabled","effective_at":1,"expires_at":2}"#;
+    let windowed = new.replace(r#""expires_at":null"#, r#""expires_at":2"#);
+    assert!(is_applied(create(later).answer(201, &applied(&windowed))));
+    refused(&create(later), 201, &applied(&new));
+    let disabled = br#"{"effective_at":1,"expires_at":null,"status":"disabled"}"#;
+    let new_disabled = version("ten_a", "ks_1", "kv_9", "disabled", 1);
+    assert!(is_applied(
+        create(disabled).answer(201, &applied(&new_disabled))
+    ));
+    refused(&create(disabled), 201, &applied(&new));
+    // A body without them, or with one of another type, the service
+    // refuses (400); the client compares only what it holds as the
+    // service takes it.
+    for file in [
+        &br#"{}"#[..],
+        br#"{"status":1,"effective_at":"1","expires_at":"null"}"#,
+    ] {
+        assert!(is_applied(create(file).answer(201, &applied(&new))));
+        assert!(is_applied(
+            create(file).answer(201, &applied(&new_disabled))
+        ));
     }
 }
 
@@ -280,28 +354,36 @@ fn an_applied_answer_is_the_writes_status_and_its_version() {
 // a create (1), an enable and a disable (`--expected-revision`'s
 // `successor`, replaced by the revision itself or the one after it); an
 // expected revision with no successor taken as applied; a negative
-// revision taken. (A wrapping successor is refused either way: the shape
-// takes no revision below 1.)
+// revision taken; an expected revision below a stored version's 1 taken
+// (its successor, 1, is a revision the shape takes). (A wrapping successor
+// is refused either way: the shape takes no revision below 1.)
 #[test]
 fn an_applied_version_is_at_the_revision_the_service_writes() {
     let at = |id: &str, status: &str, revision: i64| {
         applied(&version("ten_a", "ks_1", id, status, revision))
     };
     assert!(is_applied(
-        create(false).answer(201, &at("kv_9", "enabled", 1))
+        create(true).answer(201, &at("kv_9", "enabled", 1))
     ));
     assert!(is_applied(
-        enable(false).answer(200, &at("kv_1", "enabled", 8))
+        enable(true).answer(200, &at("kv_1", "enabled", 8))
     ));
     assert!(is_applied(
         disable().answer(200, &at("kv_1", "disabled", 8))
     ));
     for revision in [-1, 0, 2, 7, 8] {
-        refused(&create(false), 201, &at("kv_9", "enabled", revision));
+        refused(&create(true), 201, &at("kv_9", "enabled", revision));
     }
     for revision in [-8, 0, 1, 2, 6, 7, 9] {
-        refused(&enable(false), 200, &at("kv_1", "enabled", revision));
+        refused(&enable(true), 200, &at("kv_1", "enabled", revision));
         refused(&disable(), 200, &at("kv_1", "disabled", revision));
+    }
+    let zero = revision("0");
+    let enable_zero = KeysetWrite::enable(value("ten_a"), value("ks_1"), value("kv_1"), zero, true);
+    let disable_zero = KeysetWrite::disable(value("ten_a"), value("ks_1"), value("kv_1"), zero);
+    for revision in [1, 2, i64::MAX] {
+        refused(&enable_zero, 200, &at("kv_1", "enabled", revision));
+        refused(&disable_zero, 200, &at("kv_1", "disabled", revision));
     }
     let last = revision(&i64::MAX.to_string());
     let enable_last = KeysetWrite::enable(value("ten_a"), value("ks_1"), value("kv_1"), last, true);
@@ -318,14 +400,28 @@ fn an_applied_version_is_at_the_revision_the_service_writes() {
 // Mutants: the pending operation's kind, its expected revision (0 for a
 // create, `--expected-revision` for an enable, off by one) or its own
 // revision (1) not checked; a disable's 202 taken as pending; an enable's
-// 202 and 200 accepted for each other; a pending answer of 201 accepted.
+// 202 and 200 accepted for each other; a pending answer of 201 accepted;
+// an enable's expected revision below a stored version's 1 taken.
 #[test]
 fn a_pending_answer_is_a_202_of_the_writes_operation() {
     let created = operation("ten_a", KEYSET_CREATE_KIND, "0");
     let enabled = operation("ten_a", KEYSET_ENABLE_KIND, "7");
-    assert!(is_pending(create(false).answer(202, &pending(&created))));
     assert!(is_pending(create(true).answer(202, &pending(&created))));
     assert!(is_pending(enable(true).answer(202, &pending(&enabled))));
+    let zero = KeysetWrite::enable(
+        value("ten_a"),
+        value("ks_1"),
+        value("kv_1"),
+        revision("0"),
+        true,
+    );
+    for expected in ["0", "1", "-1"] {
+        refused(
+            &zero,
+            202,
+            &pending(&operation("ten_a", KEYSET_ENABLE_KIND, expected)),
+        );
+    }
     let Ok(Written::Pending(object)) = enable(true).answer(202, &pending(&enabled)) else {
         panic!("pending");
     };
@@ -334,8 +430,8 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
         pending(&operation.replace(r#""revision":1"#, &format!(r#""revision":{revision}"#)))
     };
     for (write, status, body) in [
-        (create(false), 201, pending(&created)),
-        (create(false), 200, pending(&created)),
+        (create(true), 201, pending(&created)),
+        (create(true), 200, pending(&created)),
         (enable(true), 200, pending(&enabled)),
         (enable(true), 201, pending(&enabled)),
         (disable(), 202, pending(&enabled)),
@@ -344,15 +440,15 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             202,
             pending(&operation("ten_a", KEYSET_ENABLE_KIND, "7").replace("enable", "disable")),
         ),
-        (create(false), 202, pending(&enabled)),
+        (create(true), 202, pending(&enabled)),
         (enable(true), 202, pending(&created)),
         (
-            create(false),
+            create(true),
             202,
             pending(&operation("ten_a", KEYSET_CREATE_KIND, "1")),
         ),
         (
-            create(false),
+            create(true),
             202,
             pending(&operation("ten_a", KEYSET_CREATE_KIND, "-1")),
         ),
@@ -372,12 +468,12 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             pending(&operation("ten_a", KEYSET_ENABLE_KIND, "0")),
         ),
         (
-            create(false),
+            create(true),
             202,
             pending(&operation("ten_b", KEYSET_CREATE_KIND, "0")),
         ),
-        (create(false), 202, own(&created, "2")),
-        (create(false), 202, own(&created, "0")),
+        (create(true), 202, own(&created, "2")),
+        (create(true), 202, own(&created, "0")),
         (enable(true), 202, own(&enabled, "-1")),
         (
             enable(true),
@@ -385,12 +481,12 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             pending(&enabled.replace(r#""outcome":"pending""#, r#""outcome":"applied""#)),
         ),
         (
-            create(false),
+            create(true),
             202,
             format!(r#"{{"result":"applied","operation":{created}}}"#).into_bytes(),
         ),
         (
-            create(false),
+            create(true),
             202,
             applied(&version("ten_a", "ks_1", "kv_9", "enabled", 1)),
         ),
@@ -400,25 +496,44 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
 }
 
 // Mutants: the plan's `keyset_id` or `version_id` not compared, or
-// compared with the wrong flag; the plan's text not parsed.
+// compared with the wrong flag; the plan's text not parsed; a create's
+// plan's `status`, `effective_at_us` or `expires_at_us` not compared with
+// the body's, or compared with another member.
 #[test]
 fn a_pending_write_is_of_the_keyset_and_version_its_plan_names() {
-    let plan = r#""plan":"{\"fingerprint\":\"f\",\"keyset_id\":\"ks_1\",\"version_id\":\"kv_1\"}""#;
+    let plan = format!(r#""plan":"{PLAN}""#);
     let created = operation("ten_a", KEYSET_CREATE_KIND, "0");
     let enabled = operation("ten_a", KEYSET_ENABLE_KIND, "7");
-    assert!(enabled.contains(plan));
+    assert!(enabled.contains(&plan));
     let with = |operation: &str, other: &str| {
-        pending(&operation.replace(plan, &format!(r#""plan":"{other}""#)))
+        pending(&operation.replace(&plan, &format!(r#""plan":"{other}""#)))
     };
     // A create's plan names the new version's ID, which the client does
-    // not know: only its keyset is compared.
-    assert!(is_pending(create(false).answer(
+    // not know: its keyset is compared, and the body's status and window.
+    let window = r#"\"effective_at_us\":1,\"expires_at_us\":null,\"status\":\"enabled\""#;
+    assert!(is_pending(create(true).answer(
         202,
         &with(
             &created,
-            r#"{\"keyset_id\":\"ks_1\",\"version_id\":\"kv_9\"}"#
+            &format!(r#"{{\"keyset_id\":\"ks_1\",\"version_id\":\"kv_9\",{window}}}"#)
         )
     )));
+    for other in [
+        window.replace("enabled", "disabled"),
+        window.replace(r#"\"effective_at_us\":1"#, r#"\"effective_at_us\":2"#),
+        window.replace("null", "2"),
+        window.replace("_us", ""),
+        window.replace(r#",\"status\":\"enabled\""#, ""),
+    ] {
+        refused(
+            &create(true),
+            202,
+            &with(
+                &created,
+                &format!(r#"{{\"keyset_id\":\"ks_1\",\"version_id\":\"kv_9\",{other}}}"#),
+            ),
+        );
+    }
     assert!(is_pending(enable(true).answer(
         202,
         &with(
@@ -439,11 +554,11 @@ fn a_pending_write_is_of_the_keyset_and_version_its_plan_names() {
         refused(&enable(true), 202, &with(&enabled, other));
     }
     for other in [
-        r#"{\"keyset_id\":\"ks_2\",\"version_id\":\"kv_9\"}"#,
-        r#"{\"version_id\":\"kv_9\"}"#,
-        "",
+        format!(r#"{{\"keyset_id\":\"ks_2\",\"version_id\":\"kv_9\",{window}}}"#),
+        format!(r#"{{\"version_id\":\"kv_9\",{window}}}"#),
+        String::new(),
     ] {
-        refused(&create(false), 202, &with(&created, other));
+        refused(&create(true), 202, &with(&created, &other));
     }
     let other = KeysetWrite::enable(
         value("ten_a"),

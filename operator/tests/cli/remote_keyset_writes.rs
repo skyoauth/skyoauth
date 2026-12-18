@@ -277,14 +277,20 @@ fn the_help_shows_the_keyset_version_writes() {
         "their --expected-revision is from 1, as a stored version starts at\nrevision 1 (0: \
          exit 2, before any connection).",
         "a remote\nkeyset version write: the same",
-        "A create without --acknowledge-widening created nothing\n(the service refuses it \
-         before writing).",
-        "tenant's open operations with --json",
-        "by its effective_at and expires_at under either status\n(as neither search is \
-         conclusive, a create is run again only with\nindependent confirmation outside this \
-         command).",
-        "As for a trust source, a\nwrite with --acknowledge-widening is run again only once the \
-         request is\nconfirmed to have neither applied nor queued it.",
+        "A created version, or a pending create's\nplan, must have the body's status, \
+         effective_at and expires_at, else\nexit 5.",
+        "A 2xx to a create or an enable sent without\n--acknowledge-widening contradicts the \
+         service: exit 5, and the command\nis not run again before the keyset's versions and \
+         the tenant's open\noperations are read and what was written is confirmed outside it.",
+        "A create or an enable\nwithout --acknowledge-widening whose answer was lost did \
+         nothing (the\nservice refuses it before writing).",
+        "the tenant's open operations with --json",
+        "by its effective_at and expires_at under\neither status (as neither search is \
+         conclusive, a create is run again\nonly with independent confirmation outside this \
+         command; the service\nhas no idempotency key, so a repeated create makes another \
+         version).",
+        "As\nfor a trust source, a write with --acknowledge-widening is run again\nonly once \
+         the request is confirmed to have neither applied nor queued\nit.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -519,48 +525,88 @@ mod unix {
     const VERSIONS: &[u8] = b"POST /admin/v1/tenants/ten_a/keysets/tks_1/versions HTTP/1.1\r\n";
     const ONE: &[u8] = b"PATCH /admin/v1/tenants/ten_a/keysets/tks_1/versions/tkv_1 HTTP/1.1\r\n";
 
+    /// [`FILE`] with `--acknowledge-widening`'s member appended.
+    fn acknowledged(file: &str) -> String {
+        let file = file.trim_end();
+        format!(
+            "{},\"acknowledge_widening\":true}}",
+            &file[..file.len() - 1]
+        )
+    }
+
     // Mutants: an applied answer printed in another form, `--json`
     // ignored; a pending answer printed as applied, or with its plan (the
     // body's values in it); the write's method, path or body wrong: the
     // acknowledgement without its flag or dropped with it, a disable's
-    // body with it, another status member.
+    // body with it, another status member; a created version of the
+    // body's status, window and provenance refused.
     #[test]
     fn each_write_prints_its_answer() {
         let body = FILE.as_bytes();
+        // The round trip: the service copies the body's status, window and
+        // provenance into the version it creates, here the shared fixture's
+        // `tkv_1` at revision 1, its provenance of a character outside
+        // ASCII. The output is the server's object, its provenance
+        // included; the body's keys are never printed (a version has
+        // none).
+        let provenance = r#"{"by":"operator é","n":[1.5,null,{}]}"#;
+        let round_trip = FILE
+            .replace(r#""expires_at":null"#, r#""expires_at":1798761600123456"#)
+            .replace(r#"{"ticket":"provneedle"}"#, provenance);
+        let created = shared("keyset_version").replace(r#""revision":2"#, r#""revision":1"#);
+        assert!(created.contains(&format!(
+            "\"effective_at\":1767225600000000,\"expires_at\":1798761600123456,\
+             \"status\":\"enabled\",\"provenance\":{provenance},\"revision\":1}}"
+        )));
         let (printed, seen) = run(
             "create",
-            &[],
-            body,
-            response("201 Created", &applied(&shared("keyset_version_open"))),
+            &["--acknowledge-widening"],
+            round_trip.as_bytes(),
+            response("201 Created", &applied(&created)),
         );
-        assert_eq!(printed.code, 0, "{printed:?}");
-        assert!(printed.stderr.is_empty(), "{printed:?}");
         assert_eq!(
-            printed.stdout,
-            "id: \"tkv_2\"\ntenant_id: \"ten_a\"\nkeyset_id: \"tks_1\"\n\
-             fingerprint: \"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI\"\neffective_at: -5\n\
-             expires_at: null\nstatus: \"disabled\"\nprovenance: {}\n\
-             revision: 1\nresult: applied\n"
+            printed,
+            Run {
+                code: 0,
+                stdout: "id: \"tkv_1\"\ntenant_id: \"ten_a\"\nkeyset_id: \"tks_1\"\n\
+                         fingerprint: \"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI\"\n\
+                         effective_at: 1767225600000000\nexpires_at: 1798761600123456\n\
+                         status: \"enabled\"\n\
+                         provenance: {\"by\":\"operator \\u{e9}\",\"n\":[1.5,null,{}]}\n\
+                         revision: 1\nresult: applied\n"
+                    .to_owned(),
+                stderr: String::new(),
+            }
         );
         assert!(seen.requests[1].starts_with(VERSIONS));
-        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{FILE}").as_bytes()));
+        assert!(
+            seen.requests[1].ends_with(format!("\r\n\r\n{}", acknowledged(&round_trip)).as_bytes())
+        );
+        let (printed, _) = run(
+            "create",
+            &["--acknowledge-widening", "--json"],
+            round_trip.as_bytes(),
+            response("201 Created", &applied(&created)),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        let shown: Value = serde_json::from_str(&printed.stdout).unwrap();
+        let mut expected: Value = serde_json::from_str(&created).unwrap();
+        expected["result"] = "applied".into();
+        assert_eq!(shown, expected);
+        assert_eq!(shown["provenance"]["by"], "operator \u{e9}");
 
         let (printed, seen) = run(
             "create",
             &["--acknowledge-widening", "--json"],
             body,
-            response("201 Created", &applied(&version("tkv_9", "disabled", 1))),
+            response("201 Created", &applied(&version("tkv_9", "enabled", 1))),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
         let shown: Value = serde_json::from_str(&printed.stdout).unwrap();
-        let mut expected: Value = serde_json::from_str(&version("tkv_9", "disabled", 1)).unwrap();
+        let mut expected: Value = serde_json::from_str(&version("tkv_9", "enabled", 1)).unwrap();
         expected["result"] = "applied".into();
         assert_eq!(shown, expected);
-        let acknowledged = format!(
-            "{},\"acknowledge_widening\":true}}",
-            &FILE.trim_end()[..FILE.trim_end().len() - 1]
-        );
-        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{acknowledged}").as_bytes()));
+        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{}", acknowledged(FILE)).as_bytes()));
 
         let (_, digest) = operation(CREATE, 0);
         let (printed, _) = run(
@@ -579,23 +625,17 @@ mod unix {
         );
 
         let (_, digest) = operation(ENABLE, 3);
-        for (more, sent) in [
-            (
-                &["--acknowledge-widening"][..],
-                r#"{"status":"enabled","expected_revision":3,"acknowledge_widening":true}"#,
-            ),
-            (&[][..], r#"{"status":"enabled","expected_revision":3}"#),
-        ] {
-            let (printed, seen) = run(
-                "enable",
-                more,
-                body,
-                response("202 Accepted", &pending(ENABLE, 3)),
-            );
-            assert_eq!(printed.stdout, pending_lines(&digest, 3), "{printed:?}");
-            assert!(seen.requests[1].starts_with(ONE));
-            assert!(seen.requests[1].ends_with(format!("\r\n\r\n{sent}").as_bytes()));
-        }
+        let (printed, seen) = run(
+            "enable",
+            &["--acknowledge-widening"],
+            body,
+            response("202 Accepted", &pending(ENABLE, 3)),
+        );
+        assert_eq!(printed.stdout, pending_lines(&digest, 3), "{printed:?}");
+        assert!(seen.requests[1].starts_with(ONE));
+        assert!(seen.requests[1].ends_with(
+            b"\r\n\r\n{\"status\":\"enabled\",\"expected_revision\":3,\"acknowledge_widening\":true}"
+        ));
         let (printed, _) = run(
             "enable",
             &["--json", "--acknowledge-widening"],
@@ -615,7 +655,12 @@ mod unix {
         let enabled = shared("keyset_version");
         let (printed, seen) = run(
             "enable",
-            &["--expected-revision", "1", "--json"],
+            &[
+                "--expected-revision",
+                "1",
+                "--json",
+                "--acknowledge-widening",
+            ],
             body,
             response("200 OK", &applied(&enabled)),
         );
@@ -625,9 +670,9 @@ mod unix {
         expected["result"] = "applied".into();
         assert_eq!(shown, expected);
         assert!(seen.requests[1].starts_with(ONE));
-        assert!(
-            seen.requests[1].ends_with(b"\r\n\r\n{\"status\":\"enabled\",\"expected_revision\":1}")
-        );
+        assert!(seen.requests[1].ends_with(
+            b"\r\n\r\n{\"status\":\"enabled\",\"expected_revision\":1,\"acknowledge_widening\":true}"
+        ));
         let (printed, seen) = run(
             "disable",
             &[],
@@ -649,6 +694,158 @@ mod unix {
         );
     }
 
+    /// The hint of a 2xx to a create or an enable sent without
+    /// `--acknowledge-widening`.
+    const CONTRADICTED: &str = "Reconcile first: the service answered this write, sent without \
+                                --acknowledge-widening, as applied or pending, which it never \
+                                does (it refuses every unacknowledged keyset version create and \
+                                enable), so its outcome is unknown. Do not run this command again \
+                                now: read the keyset's versions with remote keyset-versions list \
+                                (the same --tenant and --keyset, every page) and the tenant's open \
+                                operations with remote operations list --tenant --json (every \
+                                page), and get independent confirmation outside this command \
+                                (from the tenant's other operators and approvers) of what was \
+                                applied or queued before any retry.";
+
+    // Mutants: a 2xx to a create or an enable sent without
+    // `--acknowledge-widening` (which the service refuses before it writes
+    // anything) printed as applied or pending, or given another reconcile
+    // (the one of a lost answer, which says nothing was written, or one
+    // that allows a retry); the write not sent without the flag (the
+    // service's 422 reaches the caller: exit 1).
+    #[test]
+    fn a_2xx_to_an_unacknowledged_create_or_enable_is_exit_5() {
+        let body = FILE.as_bytes();
+        let created = shared("keyset_version").replace(r#""revision":2"#, r#""revision":1"#);
+        for (command, answer, sent) in [
+            (
+                "create",
+                response("201 Created", &applied(&version("tkv_9", "enabled", 1))),
+                FILE,
+            ),
+            ("create", response("201 Created", &applied(&created)), FILE),
+            (
+                "create",
+                response("202 Accepted", &pending(CREATE, 0)),
+                FILE,
+            ),
+            (
+                "enable",
+                response("200 OK", &applied(&version("tkv_1", "enabled", 4))),
+                r#"{"status":"enabled","expected_revision":3}"#,
+            ),
+            (
+                "enable",
+                response("202 Accepted", &pending(ENABLE, 3)),
+                r#"{"status":"enabled","expected_revision":3}"#,
+            ),
+        ] {
+            let (printed, seen) = run(command, &[], body, answer);
+            assert_eq!(
+                printed,
+                Run {
+                    code: 5,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "skyoauth-operator: remote keyset-versions {command}: the write was \
+                         sent, but it was answered as applied or pending without \
+                         --acknowledge-widening, which the service never does\n{CONTRADICTED}\n"
+                    ),
+                },
+                "{command} {sent}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            assert!(seen.requests[1].ends_with(format!("\r\n\r\n{sent}").as_bytes()));
+        }
+        // The service's own answer to such a write: its refusal, exit 1.
+        for command in ["create", "enable"] {
+            let (printed, seen) = run(
+                command,
+                &[],
+                body,
+                error("422 Unprocessable Entity", "widening_not_acknowledged"),
+            );
+            assert_eq!(printed.code, 1, "{printed:?}");
+            assert_eq!(seen.requests.len(), 2);
+        }
+    }
+
+    // Mutants: a created version's status, `effective_at` or `expires_at`
+    // not compared with the body's (the service copies them), or a
+    // pending create's plan's; such an answer printed as applied or
+    // pending.
+    #[test]
+    fn a_created_version_not_of_the_body_is_exit_5() {
+        let body = FILE.as_bytes();
+        let new = version("tkv_9", "enabled", 1);
+        let (plan, _) = operation(CREATE, 0);
+        let other_plan = |from: &str, to: &str| {
+            assert!(plan.contains(from), "{from}");
+            // The digest is not recomputed: the plan check refuses first.
+            format!(
+                r#"{{"result":"pending","operation":{}}}"#,
+                plan.replace(from, to)
+            )
+        };
+        for answer in [
+            response("201 Created", &applied(&version("tkv_9", "disabled", 1))),
+            response(
+                "201 Created",
+                &applied(&new.replace("1767225600000000", "1767225600000001")),
+            ),
+            response(
+                "201 Created",
+                &applied(&new.replace(r#""expires_at":null"#, r#""expires_at":1798761600123456"#)),
+            ),
+            response(
+                "202 Accepted",
+                &other_plan(r#"\"status\":\"enabled\""#, r#"\"status\":\"disabled\""#),
+            ),
+            response(
+                "202 Accepted",
+                &other_plan("1767225600000000", "1767225600000001"),
+            ),
+            response(
+                "202 Accepted",
+                &other_plan(
+                    r#"\"expires_at_us\":null"#,
+                    r#"\"expires_at_us\":1798761600123456"#,
+                ),
+            ),
+        ] {
+            let (printed, seen) = run("create", &["--acknowledge-widening"], body, answer);
+            assert_eq!(printed.code, 5, "{printed:?}");
+            assert!(printed.stdout.is_empty(), "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(
+                    "skyoauth-operator: remote keyset-versions create: the write was sent, but \
+                     its response is not of the route's shape\nReconcile first: "
+                ),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+        // An expiring body: its version expires at the same time.
+        let expiring = FILE.replace(r#""expires_at":null"#, r#""expires_at":1798761600123456"#);
+        let (printed, _) = run(
+            "create",
+            &["--acknowledge-widening"],
+            expiring.as_bytes(),
+            response(
+                "201 Created",
+                &applied(&new.replace(r#""expires_at":null"#, r#""expires_at":1798761600123456"#)),
+            ),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        let (printed, _) = run(
+            "create",
+            &["--acknowledge-widening"],
+            expiring.as_bytes(),
+            response("201 Created", &applied(&new)),
+        );
+        assert_eq!(printed.code, 5, "{printed:?}");
+    }
+
     // Mutants: the create's `--body` cap off by one, or the trust source's
     // 65,536 taken for it; the file read without its checks (a symbolic
     // link followed); its syntax fault not exit 1, `acknowledge_widening`
@@ -662,16 +859,18 @@ mod unix {
         let mut exact = b"{\"jwksneedle\":\"provneedle".to_vec();
         exact.resize(cap - 2, b'x');
         exact.extend_from_slice(b"\"}");
-        let answer = || response("201 Created", &applied(&version("tkv_9", "enabled", 1)));
+        // Sent without the flag, answered as the service answers it: its
+        // refusal (exit 1).
+        let answer = || error("422 Unprocessable Entity", "widening_not_acknowledged");
         let (printed, seen) = run("create", &[], &exact, answer());
-        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(printed.code, 1, "{printed:?}");
         assert!(seen.requests[1].ends_with(&exact));
         // Over the trust source's 64 KiB, under the create's own cap.
         let mut between = exact[..cap / 2 - 1].to_vec();
         between.extend_from_slice(b"\"}");
         assert_eq!(between.len(), 65_537);
         let (printed, seen) = run("create", &[], &between, answer());
-        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(printed.code, 1, "{printed:?}");
         assert!(seen.requests[1].ends_with(&between));
         let mut over = exact.clone();
         over.insert(1, b' ');
@@ -730,7 +929,7 @@ mod unix {
         // the server refuses: forwarded, the server's to check.
         let named = br#"{"status":"enabled","expected_revision":1,"provenance":{"jwksneedle":1}}"#;
         let (printed, seen) = run("create", &[], named, answer());
-        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(printed.code, 1, "{printed:?}");
         assert!(seen.requests[1].ends_with(named));
         let (files, path) = files(FILE.as_bytes());
         let link = path.with_file_name("link.json");
@@ -874,14 +1073,15 @@ mod unix {
     const SEARCHED: &str = "find the version in remote keyset-versions list (the same --tenant \
                             and --keyset), every page: a version has no natural key and the \
                             client cannot compute its fingerprint, so a lost answer is matched \
-                            by this body's effective_at, expires_at and status only. Nothing of \
-                            a version changes after its create but its status, which a later \
-                            enable or disable changes, so look for this window under either \
-                            status. Neither search is conclusive: a version of this window may \
-                            be another write's (two creates can share a window), and an empty \
+                            on this body's window (effective_at and expires_at) only, not on its \
+                            status, which a later enable or disable may have changed since. \
+                            Neither search is conclusive: a version of this window may be \
+                            another write's (two creates can share a window), and an empty \
                             search does not show that no create commits later, so get \
                             independent confirmation outside this command (from the tenant's \
-                            other operators and approvers) that no such version was created.";
+                            other operators and approvers) that no such version was created. \
+                            The service has no idempotency key: running this create again makes \
+                            another version even if this one was created.";
     /// How a plan is read: listed with `--json`, then decoded.
     const DECODED: &str = "To match a plan, list with --json (the text output escapes other \
                            characters than printable ASCII in a form that is not JSON), decode \
@@ -922,15 +1122,17 @@ mod unix {
     // as exit 6; a create's settle of the write class's 50 s, not its own
     // 90 s; the minimum-not-proof clause, the list's `--json`, the plan's
     // decode (and a create's decode of public_jwks and provenance), the
-    // search's match by effective_at, expires_at and status, its "either
-    // status", its "neither search is conclusive" or the independent
-    // confirmation dropped; an acknowledged create's or enable's last
+    // search's match on the window only (not the status, which may have
+    // changed since), its "neither search is conclusive", the independent
+    // confirmation or the missing idempotency (a repeated create makes
+    // another version) dropped; an acknowledged create's or enable's last
     // clause (round 5: neither applied nor queued, else do not run it
     // again) dropped, or given to a write without the flag; an
     // acknowledged enable's unchanged revision said to allow a retry; a
-    // create without the flag sent to a search (it
-    // created nothing); a disable's 202 taken as pending; an answer at
-    // another revision than the service writes taken as applied or pending.
+    // create or an enable without the flag sent to a wait, a search or a
+    // read (the service refuses it before it writes anything: nothing was
+    // written); a disable's 202 taken as pending; an answer at another
+    // revision than the service writes taken as applied or pending.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
         let body = FILE.as_bytes();
@@ -975,12 +1177,11 @@ mod unix {
                 "enable",
                 &[][..],
                 server_error(),
-                format!(
-                    "{}{} Without --acknowledge-widening the service refuses every enable and \
-                     leaves none pending, so no pending operation is from this command.\n",
-                    settle("50 s"),
-                    read("enabled")
-                ),
+                "\nWithout --acknowledge-widening the service refuses every keyset version enable \
+                 before it writes anything, so nothing was enabled by this command and no \
+                 operation is pending from it. If the enable is intended, review it, then run it \
+                 with --acknowledge-widening.\n"
+                    .to_owned(),
             ),
             (
                 "enable",
@@ -1025,12 +1226,19 @@ mod unix {
                 printed.stderr.ends_with(&reconcile),
                 "{command} {more:?}: {printed:?}"
             );
-            let created_nothing = command == "create" && more.is_empty();
+            // A create or an enable without the flag wrote nothing: no
+            // wait, no read.
+            let wrote_nothing = command != "disable" && more.is_empty();
             assert_eq!(
                 printed
                     .stderr
                     .contains("That wait is a minimum, not proof: a COMMIT"),
-                !created_nothing,
+                !wrote_nothing,
+                "{printed:?}"
+            );
+            assert_eq!(
+                printed.stderr.contains("before it writes anything"),
+                wrote_nothing,
                 "{printed:?}"
             );
             assert_eq!(
@@ -1075,17 +1283,17 @@ mod unix {
             ),
             (
                 "enable",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("200 OK", &applied(&version("tkv_1", "enabled", 3))),
             ),
             (
                 "enable",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("202 Accepted", &pending(ENABLE, 4)),
             ),
             (
                 "enable",
-                &["--expected-revision", "4"][..],
+                &["--expected-revision", "4", "--acknowledge-widening"][..],
                 response("200 OK", &applied(&version("tkv_1", "enabled", 4))),
             ),
             (
@@ -1129,7 +1337,7 @@ mod unix {
         for (command, more, answer) in [
             (
                 "create",
-                &[][..],
+                &["--acknowledge-widening"][..],
                 response("201 Created", &applied(&version("tkv_9", "enabled", 1))),
             ),
             (

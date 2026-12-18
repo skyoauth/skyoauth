@@ -13,6 +13,9 @@
 //!   service writes is the applied `object`, the service's pending
 //!   operation of a create or an enable (its plan of the `--keyset`, an
 //!   enable's of the `--version`) is pending; a disable's 202 is exit 5;
+//! - a created version, and a pending create's plan, of the body's status
+//!   and window; a 2xx to a create or an enable without the
+//!   acknowledgement, which the service refuses, exit 5;
 //! - another instance sends no write, too little time left sends nothing;
 //!   after the write was sent, an error of the catalogue is exit 1,
 //!   `server_error`, another `auth_unavailable`, a cut-off or no answer
@@ -277,6 +280,17 @@ fn steps(status: u16) -> Vec<Step> {
 }
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
+const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
+
+/// [`FILE`] of the status and window of the shared fixture's
+/// `keyset_version_open`, which the service copies into the version.
+fn open_file() -> String {
+    let file = FILE
+        .replace("1767225600000000", "-5")
+        .replace(r#""status":"enabled""#, r#""status":"disabled""#);
+    assert!(file.contains(r#""effective_at":-5,"expires_at":null,"status":"disabled""#));
+    file
+}
 
 // Mutants: `POST` and `PATCH` swapped; the tenant, the keyset or the
 // version of the path wrong; the acknowledgement appended without its flag
@@ -287,32 +301,28 @@ const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 fn each_write_is_sent_after_the_instance_read_on_one_connection() {
     let versions = "/admin/v1/tenants/ten_a/keysets/tks_1/versions";
     let one = "/admin/v1/tenants/ten_a/keysets/tks_1/versions/tkv_1";
-    let file = FILE.trim_end();
+    let file = open_file();
+    let trimmed = file.trim_end();
     let acknowledged = format!(
         "{},\"acknowledge_widening\":true}}",
-        &file[..file.len() - 1]
+        &trimmed[..trimmed.len() - 1]
     );
     // The service's own versions where they fit: a new row at revision 1
-    // for a create (`keyset_version_open`), `tkv_1` enabled at 2 for an
-    // enable at 1 (`keyset_version`); a disable's answer is built here.
+    // for a create (`keyset_version_open`, of [`open_file`]'s status and
+    // window), `tkv_1` enabled at 2 for an enable at 1 (`keyset_version`);
+    // a disable's answer is built here.
     let created = shared_body("keyset_version_open");
     let enabled = shared_body("keyset_version");
+    // Without the acknowledgement, the write is sent as it is, and a 2xx
+    // contradicts the service, which refuses it: exit 5.
     for (write, method, target, body, status, answer) in [
         (
-            create(false),
+            KeysetWrite::create(value("ten_a"), value("tks_1"), file.as_bytes(), false).unwrap(),
             "POST",
             versions,
-            FILE.to_owned(),
+            file.clone(),
             "201 Created",
             created.clone(),
-        ),
-        (
-            create(true),
-            "POST",
-            versions,
-            acknowledged,
-            "201 Created",
-            created,
         ),
         (
             enable("1", false),
@@ -321,6 +331,28 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
             r#"{"status":"enabled","expected_revision":1}"#.to_owned(),
             "200 OK",
             enabled.clone(),
+        ),
+    ] {
+        let wrote = write_answered(&write, response(status, &applied(&answer)));
+        let host = wrote.host.as_str();
+        let code: u16 = status[..3].parse().unwrap();
+        assert_eq!(wrote.steps, steps(code), "{method} {body}");
+        assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED, "{method} {body}");
+        assert_eq!(
+            wrote.seen.requests,
+            [instance_read(host), sent(method, target, host, &body)],
+            "{method} {body}"
+        );
+        assert!(wrote.seen.close_notify, "{method} {body}");
+    }
+    for (write, method, target, body, status, answer) in [
+        (
+            KeysetWrite::create(value("ten_a"), value("tks_1"), file.as_bytes(), true).unwrap(),
+            "POST",
+            versions,
+            acknowledged,
+            "201 Created",
+            created,
         ),
         (
             enable("1", true),
@@ -378,7 +410,12 @@ fn a_create_sends_at_most_its_routes_128_kib() {
             KeysetWrite::create(value("ten_a"), value("tks_1"), text.as_bytes(), flag).unwrap();
         let answer = response("201 Created", &applied(&version("tkv_9", "enabled", 1)));
         let wrote = write_answered(&write, answer);
-        assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+        // Without the flag, a 2xx contradicts the service (exit 5).
+        if flag {
+            assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+        } else {
+            assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED);
+        }
         let host = wrote.host.as_str();
         assert_eq!(
             wrote.seen.requests[1],
@@ -414,16 +451,35 @@ fn a_create_sends_at_most_its_routes_128_kib() {
 // Mutants: a 202 taken as applied, or a pending answer of 200 or 201 taken
 // as pending; a disable's 202 taken as pending; the pending operation's
 // kind, expected revision (0 for a create, `--expected-revision` for an
-// enable) or plan (its `keyset_id`, an enable's `version_id`) not checked.
+// enable) or plan (its `keyset_id`, an enable's `version_id`, a create's
+// `status`, `effective_at_us` and `expires_at_us`) not checked; a 202 to
+// an unacknowledged create or enable taken as pending.
 #[test]
 fn a_202_is_pending_never_applied() {
     let created = operation(KEYSET_CREATE_KIND, 0, &create_plan("tks_1"));
     let enabled = operation(KEYSET_ENABLE_KIND, 7, &enable_plan("tkv_1"));
-    for (write, answer) in [
-        (create(true), &created),
-        (create(false), &created),
-        (enable("7", true), &enabled),
+    for (write, answer) in [(create(false), &created), (enable("7", false), &enabled)] {
+        let wrote = write_answered(&write, response("202 Accepted", &pending(answer)));
+        assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED);
+        assert_eq!(wrote.steps, steps(202));
+    }
+    let planned = |from: &str, to: &str| {
+        let plan = create_plan("tks_1");
+        assert!(plan.contains(from), "{from}");
+        pending(&operation(KEYSET_CREATE_KIND, 0, &plan.replace(from, to)))
+    };
+    for answer in [
+        planned(r#""status":"enabled""#, r#""status":"disabled""#),
+        planned("1767225600000000", "1767225600000001"),
+        planned(
+            r#""expires_at_us":null"#,
+            r#""expires_at_us":1798761600123456"#,
+        ),
     ] {
+        let wrote = write_answered(&create(true), response("202 Accepted", &answer));
+        assert_eq!(wrote.result.unwrap_err(), SHAPE, "{answer}");
+    }
+    for (write, answer) in [(create(true), &created), (enable("7", true), &enabled)] {
         let wrote = write_answered(&write, response("202 Accepted", &pending(answer)));
         let Ok(Written::Pending(object)) = wrote.result else {
             panic!("not pending");
@@ -491,9 +547,10 @@ fn a_202_is_pending_never_applied() {
 // successor, replaced by the revision itself or the one after it); its
 // status not the one written; its `id` not `--version`; its keyset or
 // tenant not the flags'; its window not checked (a time outside the
-// registry's range, an `expires_at` not after `effective_at`). A wrapping
-// successor is not a mutant to kill: the shape takes no revision below 1,
-// so `i64::MIN` is refused either way.
+// registry's range, an `expires_at` not after `effective_at`); a created
+// version's status or window not the body's. A wrapping successor is not
+// a mutant to kill: the shape takes no revision below 1, so `i64::MIN` is
+// refused either way.
 #[test]
 fn an_applied_version_is_the_one_the_write_names() {
     let max = i64::MAX.to_string();
@@ -501,9 +558,23 @@ fn an_applied_version_is_the_one_the_write_names() {
     let enabled = shared_body("keyset_version");
     assert!(open.contains(r#""effective_at":-5,"expires_at":null"#));
     assert!(enabled.contains(r#""effective_at":1767225600000000,"expires_at":1798761600123456"#));
+    // A body of no window: only the version read's shape holds the
+    // answer's window.
+    let unwindowed = || {
+        KeysetWrite::create(
+            value("ten_a"),
+            value("tks_1"),
+            br#"{"status":"disabled"}"#,
+            true,
+        )
+        .unwrap()
+    };
+    let wrote = write_answered(&unwindowed(), response("201 Created", &applied(&open)));
+    assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+    let new = version("tkv_9", "enabled", 1);
     for (write, status, answer) in [
         (
-            create(true),
+            unwindowed(),
             "201 Created",
             open.replace(
                 r#""effective_at":-5"#,
@@ -511,9 +582,21 @@ fn an_applied_version_is_the_one_the_write_names() {
             ),
         ),
         (
-            create(true),
+            unwindowed(),
             "201 Created",
             open.replace(r#""expires_at":null"#, r#""expires_at":-5"#),
+        ),
+        // Not [`FILE`]'s status or window.
+        (create(true), "201 Created", version("tkv_9", "disabled", 1)),
+        (
+            create(true),
+            "201 Created",
+            new.replace("1767225600000000", "1767225600000001"),
+        ),
+        (
+            create(true),
+            "201 Created",
+            new.replace(r#""expires_at":null"#, r#""expires_at":1798761600123456"#),
         ),
         (
             enable("1", true),

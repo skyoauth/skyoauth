@@ -279,6 +279,11 @@ pub enum ReadFailure {
     /// `Connection: close`, or the stream ended after it: the next request
     /// could not follow on the connection.
     Closed,
+    /// A 2xx to a write the service refuses without `acknowledge_widening`
+    /// (a keyset version create or enable, `service/src/trust/keyset.rs`,
+    /// the gate), sent without it: the service never answers one so, so
+    /// the answer contradicts it and the outcome is unknown (S9b PR 2b).
+    Unacknowledged,
 }
 
 /// Why a remote read did not answer.
@@ -482,6 +487,10 @@ impl ReadFailure {
             Self::Closed => f.write_str(
                 "the server closed the connection, or said it would, after a response that was \
                  not the connection's last",
+            ),
+            Self::Unacknowledged => f.write_str(
+                "it was answered as applied or pending without --acknowledge-widening, which the \
+                 service never does",
             ),
         }
     }

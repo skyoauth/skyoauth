@@ -22,13 +22,17 @@
 //!
 //! An applied `object` must be of the trust source read's exact shape, its
 //! `tenant_id` the `--tenant`, its `id` the `--source` (an update, a
-//! disable), its `status` `disabled` (a disable), its `revision` the one
-//! the service writes: 1 for a create, `--expected-revision` plus one for
-//! an update and a disable. A pending `operation` must be of the operation
-//! read's exact shape, its `tenant_id` the `--tenant`, of the write's kind,
-//! its `outcome` `pending`, its own `revision` 1 (a new operation), its
-//! `expected_revision` 0 for a create and `--expected-revision` for an
-//! update, an update's `plan` of `source_id` `--source`. Each revision is
+//! disable), its `status` `disabled` (a disable), its `proof_bounds` an
+//! object (a create: the service answers the bounds it stored; an update's
+//! may be `null`, as a short disable's answer can be, for stored bounds it
+//! cannot render), its `revision` the one the service writes: 1 for a
+//! create, `--expected-revision` plus one for an update and a disable
+//! (from 1: [`ExpectedRevision::is_stored`]). A pending `operation` must be
+//! of the operation read's exact shape, its `tenant_id` the `--tenant`, of
+//! the write's kind, its `outcome` `pending`, its own `revision` 1 (a new
+//! operation), its `expected_revision` 0 for a create and
+//! `--expected-revision` (from 1) for an update, an update's `plan` of
+//! `source_id` `--source`. Each revision is
 //! compared as the exact integer, so a negative one never fits. Applied
 //! versus pending is decided by the answer's shape and status alone (D3), never
 //! by the write. Any other 2xx, or one of another shape, is
@@ -42,7 +46,7 @@ use super::{
     body::{BodyError, source_body},
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
-    decide::Remote,
+    decide::{Remote, has_bounds},
     http::Request,
     json::{self, Value},
     reads::Object,
@@ -224,13 +228,18 @@ impl SourceWrite {
     /// revision the service writes: 1 for a create (a new row), one more
     /// than `--expected-revision` for an update and a disable (each writes
     /// the row at that revision and advances it by one). An expected
-    /// revision with no successor cannot have been applied.
+    /// revision with no successor, or below a stored source's 1
+    /// ([`ExpectedRevision::is_stored`]), cannot have been applied. A
+    /// created source's `proof_bounds` is an object ([`has_bounds`]: the
+    /// service answers the bounds it stored); an update's is not checked,
+    /// as a `{"status":"disabled"}` body is the short disable, whose answer
+    /// holds `null` for stored bounds it cannot render.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_trust_source(value, Some(&self.tenant)) {
             return false;
         }
         let (source, revision) = match &self.target {
-            Target::Create { .. } => (None, Some(1)),
+            Target::Create { .. } => (None, has_bounds(value).then_some(1)),
             Target::Update {
                 source,
                 expected_revision,
@@ -239,7 +248,12 @@ impl SourceWrite {
             | Target::Disable {
                 source,
                 expected_revision,
-            } => (Some(source), expected_revision.successor()),
+            } => (
+                Some(source),
+                expected_revision
+                    .successor()
+                    .filter(|_| expected_revision.is_stored()),
+            ),
         };
         let disabled = !matches!(self.target, Target::Disable { .. })
             || text(value, "status") == Some("disabled");
@@ -251,7 +265,8 @@ impl SourceWrite {
     /// Whether `value` is the pending operation of the write, as the
     /// service inserts it: of the write's kind, `outcome` `pending`, its
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
-    /// revision) and `--expected-revision` for an update, whose `plan` (a
+    /// revision) and `--expected-revision` for an update (a stored
+    /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` (a
     /// JSON object's text) has the `source_id` `--source`. A disable is
     /// never gated.
     fn is_pending(&self, value: &Value) -> bool {
@@ -267,8 +282,10 @@ impl SourceWrite {
                 source,
                 expected_revision,
                 ..
-            } => (UPDATE_KIND, expected_revision.get(), Some(source)),
-            Target::Disable { .. } => return false,
+            } if expected_revision.is_stored() => {
+                (UPDATE_KIND, expected_revision.get(), Some(source))
+            }
+            Target::Update { .. } | Target::Disable { .. } => return false,
         };
         text(value, "kind") == Some(kind)
             && is_integer(value, "expected_revision", expected_revision)

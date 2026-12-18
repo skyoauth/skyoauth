@@ -36,9 +36,9 @@
 //! ([`BodyError::FileTooLarge`], exit 3), whoever read it.
 //! A body to which no flag adds a member is the file's bytes, unchanged.
 
-use std::{collections::BTreeSet, fmt, str};
+use std::{collections::BTreeMap, fmt, ops::Range, str};
 
-use super::config::ExpectedRevision;
+use super::{config::ExpectedRevision, json::Value};
 
 /// The largest `--body` file, and the largest body sent from one: 65,536
 /// bytes, the server's bound of a write's body (public-api API-157).
@@ -180,10 +180,10 @@ fn scanned_body(
         return Err(BodyError::FileTooLarge(cap));
     }
     let names = top_level_names(file).map_err(BodyError::Syntax)?;
-    if names.contains("acknowledge_widening") {
+    if names.contains_key("acknowledge_widening") {
         return Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));
     }
-    if expected_revision.is_some() && names.contains("expected_revision") {
+    if expected_revision.is_some() && names.contains_key("expected_revision") {
         return Err(BodyError::FlagMember(FlagMember::ExpectedRevision));
     }
     let mut added = Vec::new();
@@ -212,8 +212,59 @@ fn scanned_body(
     Ok(body)
 }
 
-/// The top-level member names of `file`, once it passed the syntax check.
-fn top_level_names(file: &[u8]) -> Result<BTreeSet<String>, Syntax> {
+/// The members of a keyset version create's `--body` file that the service
+/// copies into the version it creates (`service/src/admin_http/keysets.rs`,
+/// `create`): `status`, `effective_at` and `expires_at`, each as the
+/// service's answer writes it (a string; an integer of 64 bits in its
+/// shortest form; `null` for no expiry). A member the file leaves out, or
+/// holds in another form (another type, `-0`, a fraction, an exponent, an
+/// integer beyond 64 bits), is not among them: the service refuses such a
+/// body (400 `invalid_request`, its schema), so no applied answer is
+/// compared with it. The file is the one [`keyset_body`] checked; one that
+/// fails the check has none. The values are compared with the answer only,
+/// never shown.
+pub(crate) fn copied_members(file: &[u8]) -> Vec<(&'static str, Value)> {
+    let Ok(members) = top_level_names(file) else {
+        return Vec::new();
+    };
+    ["status", "effective_at", "expires_at"]
+        .into_iter()
+        .filter_map(|name| {
+            let text = str::from_utf8(&file[members.get(name)?.clone()]).ok()?;
+            copied(name, text).map(|value| (name, value))
+        })
+        .collect()
+}
+
+/// The value `text` of the copied member `name` ([`copied_members`]), as
+/// the service's answer writes it, if the service takes it.
+fn copied(name: &str, text: &str) -> Option<Value> {
+    if name == "status" {
+        let mut scanner = Scanner {
+            bytes: text.as_bytes(),
+            at: 0,
+        };
+        return (scanner.peek() == Some(b'"'))
+            .then(|| scanner.string().ok())
+            .flatten()
+            .map(Value::String);
+    }
+    if name == "expires_at" && text == "null" {
+        return Some(Value::Null);
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let shortest = text == "0"
+        || digits.starts_with(|digit: char| matches!(digit, '1'..='9'))
+            && digits.bytes().all(|byte| byte.is_ascii_digit());
+    (shortest && text.parse::<i64>().is_ok()).then(|| Value::Number(text.to_owned()))
+}
+
+/// An object's member names, each with where its value is in the file.
+type Members = BTreeMap<String, Range<usize>>;
+
+/// The top-level member names of `file`, once it passed the syntax check,
+/// each with where its value is in it.
+fn top_level_names(file: &[u8]) -> Result<Members, Syntax> {
     let text = str::from_utf8(file).map_err(|_| Syntax::NotUtf8)?;
     if text.starts_with('\u{feff}') {
         return Err(Syntax::ByteOrderMark);
@@ -291,13 +342,14 @@ impl Scanner<'_> {
         }
     }
 
-    /// An object, the `depth`th array or object nested: its member names.
-    fn object(&mut self, depth: usize) -> Result<BTreeSet<String>, Syntax> {
+    /// An object, the `depth`th array or object nested: its member names,
+    /// each with where its value is in the file.
+    fn object(&mut self, depth: usize) -> Result<Members, Syntax> {
         if depth > MAX_BODY_DEPTH {
             return Err(Syntax::TooDeep);
         }
         self.expect(b'{')?;
-        let mut names = BTreeSet::new();
+        let mut names = Members::new();
         self.whitespace();
         if self.peek() == Some(b'}') {
             self.at += 1;
@@ -306,13 +358,15 @@ impl Scanner<'_> {
         loop {
             self.whitespace();
             let name = self.string()?;
-            if !names.insert(name) {
+            if names.contains_key(&name) {
                 return Err(Syntax::DuplicateMember);
             }
             self.whitespace();
             self.expect(b':')?;
             self.whitespace();
+            let start = self.at;
             self.value(depth)?;
+            names.insert(name, start..self.at);
             self.whitespace();
             match self.next()? {
                 b',' => {}
