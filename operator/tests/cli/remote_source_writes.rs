@@ -16,15 +16,10 @@
 //! as `super::remote::remote` checks one: the endpoint, a path and the key
 //! file never printed.
 
-use std::ffi::OsString;
+use super::remote::{NONE, parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "trust-sources";
 
 /// Each write, with the flags that make it parse.
 const WRITES: [(&str, &[&str]); 3] = [
@@ -55,50 +50,6 @@ const WRITES: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// `remote trust-sources WRITE` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn write(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["remote", "trust-sources", command, "--endpoint", endpoint]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`write`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    write(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote trust-sources {command} needs a Unix system: the \
-                 first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
-
 /// The flags of `command` in [`WRITES`].
 fn flags_of(command: &str) -> Vec<&'static str> {
     WRITES
@@ -118,8 +69,8 @@ fn flags_of(command: &str) -> Vec<&'static str> {
 fn a_write_takes_its_own_flags() {
     for (command, flags) in WRITES {
         assert_eq!(
-            remote(&unread(command, flags), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, flags), &[]),
+            parsed(FAMILY, command),
             "{command}"
         );
         for pair in flags.chunks(2) {
@@ -130,7 +81,7 @@ fn a_write_takes_its_own_flags() {
                 .copied()
                 .collect();
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!("{} is required", pair[0])),
                 "{command} {}",
                 pair[0]
@@ -141,20 +92,24 @@ fn a_write_takes_its_own_flags() {
         let expected = if command == "disable" {
             usage("remote trust-sources disable has no flag --acknowledge-widening")
         } else {
-            parsed(command)
+            parsed(FAMILY, command)
         };
-        assert_eq!(remote(&unread(command, &more), &[]), expected, "{command}");
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            expected,
+            "{command}"
+        );
         if command != "disable" {
             more.push("--acknowledge-widening");
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage("--acknowledge-widening is given more than once"),
                 "{command}"
             );
             let mut valued = flags.to_vec();
             valued.extend(["--acknowledge-widening", "true"]);
             assert_eq!(
-                remote(&unread(command, &valued), &[]),
+                remote(&unread(FAMILY, command, &valued), &[]),
                 usage(&format!(
                     "argument {} is not a flag of remote trust-sources {command}",
                     valued.len() + 13
@@ -164,7 +119,7 @@ fn a_write_takes_its_own_flags() {
             let mut joined = flags.to_vec();
             joined.push("--acknowledge-widening=true");
             assert_eq!(
-                remote(&unread(command, &joined), &[]),
+                remote(&unread(FAMILY, command, &joined), &[]),
                 usage(&format!(
                     "argument {} is not a flag of remote trust-sources {command}",
                     joined.len() + 13
@@ -182,7 +137,7 @@ fn a_write_takes_its_own_flags() {
         let mut more = flags_of(command);
         more.extend([flag, value]);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(&format!(
                 "remote trust-sources {command} has no flag {flag}"
             )),
@@ -198,7 +153,7 @@ fn a_write_takes_its_own_flags() {
             "--expected-revision",
             revision,
         ];
-        let run = remote(&unread("disable", &more), &[]);
+        let run = remote(&unread(FAMILY, "disable", &more), &[]);
         assert_eq!(run.code, 2, "{revision}: {run:?}");
         assert!(
             run.stderr
@@ -215,7 +170,7 @@ fn a_write_takes_its_own_flags() {
             "--expected-revision",
             "7",
         ];
-        let run = remote(&unread("disable", &more), &[]);
+        let run = remote(&unread(FAMILY, "disable", &more), &[]);
         assert_eq!(run.code, 2, "{flag}: {run:?}");
         assert!(
             run.stderr
@@ -235,7 +190,7 @@ fn an_update_or_a_disable_needs_a_stored_revision() {
         let at = flags.len() - 1;
         flags[at] = "0";
         assert_eq!(
-            remote(&unread(command, &flags), &[]),
+            remote(&unread(FAMILY, command, &flags), &[]),
             usage(
                 "--expected-revision must be at least 1 for an update, enable or disable: a \
                  stored object starts at revision 1"
@@ -244,8 +199,8 @@ fn an_update_or_a_disable_needs_a_stored_revision() {
         );
         flags[at] = "1";
         assert_eq!(
-            remote(&unread(command, &flags), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, &flags), &[]),
+            parsed(FAMILY, command),
             "{command}"
         );
     }
@@ -260,7 +215,7 @@ fn a_write_has_the_write_class_waits() {
             let mut more = flags.to_vec();
             more.extend([flag, "50"]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!(
                     "{flag} is out of range: 51 to 1000000000 seconds for this command"
                 )),
@@ -269,8 +224,8 @@ fn a_write_has_the_write_class_waits() {
             let mut more = flags.to_vec();
             more.extend([flag, "51"]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
-                parsed(command),
+                remote(&unread(FAMILY, command, &more), &[]),
+                parsed(FAMILY, command),
                 "{command} {flag}"
             );
         }
@@ -332,12 +287,12 @@ mod unix {
     use serde_json::Value;
     use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
-    use super::{ENDPOINT, HINT, INSTANCE, write};
+    use super::FAMILY;
     use crate::{
         cli::{
-            Run,
+            HINT, Run,
             remote::{
-                remote,
+                ENDPOINT, INSTANCE, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
             },
         },
@@ -397,7 +352,13 @@ mod unix {
             }
         }
         flags.extend(more);
-        let mut arguments = write(command, endpoint, [&paths[0], &paths[1], &paths[2]], &flags);
+        let mut arguments = remote_command(
+            FAMILY,
+            command,
+            endpoint,
+            [&paths[0], &paths[1], &paths[2]],
+            &flags,
+        );
         if command != "disable" {
             arguments.extend([OsString::from("--body"), body.into()]);
         }
