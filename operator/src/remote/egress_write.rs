@@ -40,7 +40,14 @@
 //! and `status` those sent, an enable's `entry_id` the `--entry` (its
 //! other members are the stored entry's, compared with nothing). Any other
 //! 2xx, or one of another shape, is [`RemoteError::WriteFailed`] with
-//! [`ReadFailure::Shape`]: exit 5. A response with a 2xx (success) status
+//! [`ReadFailure::Shape`]: exit 5. So is a complete answer with a 2xx
+//! (success) status to a create whose destination the column cannot hold
+//! ([`is_destination`]: empty, over 2048 bytes, or with an ASCII
+//! whitespace or a control character), with the flag or without: the
+//! service refuses it (400 `invalid_request`, 422
+//! `widening_not_acknowledged` first without the flag), so no 2xx is its
+//! answer. A response failed after its 2xx status line is not checked so:
+//! it keeps the failure below, or its own. Else a response with a 2xx status
 //! to a create or an enable sent without `--acknowledge-widening`, whole
 //! or failed after its status line, is exit 5 of
 //! [`ReadFailure::Unacknowledged`]: the service refuses every such write
@@ -237,12 +244,18 @@ impl EgressWrite {
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5. Any 2xx to a create or an enable sent
-    /// without `--acknowledge-widening` is exit 5 of
+    /// other status or shape, and for any complete 2xx answer to a create
+    /// whose destination the column cannot hold (`is_destination`,
+    /// `remote/reads.rs`): exit 5. Else any 2xx to a create or an enable
+    /// sent without `--acknowledge-widening` is exit 5 of
     /// [`ReadFailure::Unacknowledged`], a 202 to a disable of
     /// [`ReadFailure::NeverPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
-        if let Some(failure) = self.contradicted(Seen::of(status)) {
+        let seen = Seen::of(status);
+        if self.is_unheld() && matches!(seen, Seen::Success | Seen::Pending) {
+            return Err(RemoteError::WriteFailed(ReadFailure::Shape));
+        }
+        if let Some(failure) = self.contradicted(seen) {
             return Err(RemoteError::WriteFailed(failure));
         }
         let applied_status = match self.target {
@@ -254,6 +267,19 @@ impl EgressWrite {
             applied_status,
             |value| self.is_applied(value),
             |value| self.is_pending(value),
+        )
+    }
+
+    /// Whether the write is a create whose destination the column cannot
+    /// hold ([`is_destination`]), which the service refuses (400
+    /// `invalid_request` with the flag, 422 `widening_not_acknowledged`
+    /// first without it): no 2xx is its answer, so a complete 2xx answer is
+    /// not of the route's shape. A response cut after its 2xx status line
+    /// is not checked so: its failure is [`Self::failed`]'s.
+    fn is_unheld(&self) -> bool {
+        matches!(
+            &self.target,
+            Target::Create { exact_destination, .. } if !is_destination(exact_destination)
         )
     }
 

@@ -63,23 +63,58 @@ fn status(ca: &OsStr, cert: &OsStr, key: &OsStr, more: &[&str]) -> Vec<OsString>
     arguments
 }
 
-/// The read `words` (`remote`, its family and its command) with CONN at
+/// A file that does not exist: a usage error comes before it is read.
+pub(super) const NONE: &str = "no-such-file";
+
+/// `remote FAMILY COMMAND` (a read, a write or a decision) with CONN at
 /// `endpoint` and the files `ca`, `cert` and `key`, then `more`.
-pub(super) fn read_command(
-    words: &[&str],
+pub(super) fn remote_command<S: AsRef<OsStr>>(
+    family: &str,
+    command: &str,
     endpoint: &str,
     files: [&OsString; 3],
-    more: &[&str],
+    more: &[S],
 ) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = words.iter().map(OsString::from).collect();
-    arguments.extend(["--endpoint", endpoint].iter().map(OsString::from));
+    let mut arguments: Vec<OsString> = ["remote", family, command, "--endpoint", endpoint]
+        .iter()
+        .map(OsString::from)
+        .collect();
     for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
         arguments.push(flag.into());
         arguments.push(path.clone());
     }
     arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
+    arguments.extend(more.iter().map(|value| value.as_ref().to_owned()));
     arguments
+}
+
+/// `remote FAMILY COMMAND` ([`remote_command`]) at [`ENDPOINT`] with
+/// files that do not exist ([`NONE`]), then `more`.
+pub(super) fn unread(family: &str, command: &str, more: &[&str]) -> Vec<OsString> {
+    let none = OsString::from(NONE);
+    remote_command(family, command, ENDPOINT, [&none, &none, &none], more)
+}
+
+/// The run of `remote FAMILY COMMAND` whose flags parse: off Unix exit 2
+/// with its fixed text; on Unix exit 3, the first file read and missing.
+pub(super) fn parsed(family: &str, command: &str) -> Run {
+    if cfg!(unix) {
+        Run {
+            code: 3,
+            stdout: String::new(),
+            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                .to_owned(),
+        }
+    } else {
+        Run {
+            code: 2,
+            stdout: String::new(),
+            stderr: format!(
+                "skyoauth-operator: remote {family} {command} needs a Unix system: the first \
+                 release is Linux only\n{HINT}"
+            ),
+        }
+    }
 }
 
 /// A usage error: exit 2, `message` and the usage hint, nothing on
@@ -576,12 +611,13 @@ pub(super) mod unix {
         fixture["bodies"][name].as_str().unwrap().to_owned()
     }
 
-    /// Runs the read `words` with `more` after CONN against a server
-    /// answering the instance read, then `answer`; none of `hidden`
+    /// Runs `remote FAMILY COMMAND` with `more` after CONN against a
+    /// server answering the instance read, then `answer`; none of `hidden`
     /// printed, nor the client's files, the endpoint or another instance.
     /// The run, what the server saw and its endpoint.
     pub(in crate::cli) fn ask_read(
-        words: &[&str],
+        family: &str,
+        command: &str,
         more: &[&str],
         answer: Vec<u8>,
         hidden: &[&str],
@@ -594,7 +630,13 @@ pub(super) mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = read_command(words, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let arguments = remote_command(
+            family,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
         let mut needles = files.hidden.clone();
         needles.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
         needles.extend(hidden.iter().map(|needle| (*needle).to_owned()));

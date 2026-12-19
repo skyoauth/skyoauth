@@ -14,65 +14,10 @@
 //! 3). Every run is checked as `super::remote::remote` checks one, and a
 //! failure prints no byte of the answer.
 
-use std::ffi::OsString;
+use super::remote::{parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
-
-/// `remote egress-allowlist COMMAND` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn egress(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = [
-        "remote",
-        "egress-allowlist",
-        command,
-        "--endpoint",
-        endpoint,
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`egress`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    egress(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a read whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote egress-allowlist {command} needs a Unix system: the \
-                 first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
+/// The family of every command here.
+const FAMILY: &str = "egress-allowlist";
 
 // Mutants: `--entry` made optional; `PathValue::parse` not called for
 // `--entry` or `--after` (a bad ID taken), or its bound of 128 bytes off by
@@ -81,13 +26,16 @@ fn parsed(command: &str) -> Run {
 // the list); the "more than once" check dropped; a write command taken.
 #[test]
 fn an_egress_read_takes_its_own_flags_each_once() {
-    assert_eq!(remote(&unread("list", &[]), &[]), parsed("list"));
     assert_eq!(
-        remote(&unread("get", &["--entry", "egr_1"]), &[]),
-        parsed("get")
+        remote(&unread(FAMILY, "list", &[]), &[]),
+        parsed(FAMILY, "list")
     );
     assert_eq!(
-        remote(&unread("get", &[]), &[]),
+        remote(&unread(FAMILY, "get", &["--entry", "egr_1"]), &[]),
+        parsed(FAMILY, "get")
+    );
+    assert_eq!(
+        remote(&unread(FAMILY, "get", &[]), &[]),
         usage("--entry is required")
     );
     let long = "a".repeat(128);
@@ -95,14 +43,14 @@ fn an_egress_read_takes_its_own_flags_each_once() {
     for (command, flag) in [("list", "--after"), ("get", "--entry")] {
         for value in [long.as_str(), "egr_1", "-x", "a--"] {
             assert_eq!(
-                remote(&unread(command, &[flag, value]), &[]),
-                parsed(command),
+                remote(&unread(FAMILY, command, &[flag, value]), &[]),
+                parsed(FAMILY, command),
                 "{flag} {value}"
             );
         }
         assert_eq!(
-            remote(&unread(command, &[&format!("{flag}=--x")]), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, &[&format!("{flag}=--x")]), &[]),
+            parsed(FAMILY, command),
             "{flag}"
         );
         for value in [
@@ -116,7 +64,7 @@ fn an_egress_read_takes_its_own_flags_each_once() {
             too_long.as_str(),
         ] {
             assert_eq!(
-                remote(&unread(command, &[flag, value]), &[]),
+                remote(&unread(FAMILY, command, &[flag, value]), &[]),
                 usage(&format!(
                     "{flag} is refused: not 1 to 128 bytes of 0-9, a-z, _ and -"
                 )),
@@ -138,13 +86,16 @@ fn an_egress_read_takes_its_own_flags_each_once() {
             let mut more = own.to_vec();
             more.extend([*other, "x"]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!("{name} has no flag {other}")),
                 "{name} {other}"
             );
         }
         assert_eq!(
-            remote(&unread(command, &[flag, "egr_1", flag, "egr_1"]), &[]),
+            remote(
+                &unread(FAMILY, command, &[flag, "egr_1", flag, "egr_1"]),
+                &[]
+            ),
             usage(&format!("{flag} is given more than once")),
             "{name}"
         );
@@ -208,18 +159,16 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::egress;
+    use super::FAMILY;
     use crate::{
         cli::{
             Run,
             remote::{
-                INSTANCE, UNCHANGED_NEXT, remote,
-                unix::{Files, failed, json_ok, ok, request, shared, tls_fixture},
+                INSTANCE, UNCHANGED_NEXT, remote_command,
+                unix::{Files, ask_read, failed, json_ok, ok, request, shared, tls_fixture},
             },
         },
-        remote::exchange::{
-            OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, kept_identity, response,
-        },
+        remote::exchange::{Reply, Script, Server, good_server, kept_identity, response},
     };
 
     // The shared bodies read here: `egress_entry`, a `jwks` entry whose
@@ -240,26 +189,6 @@ mod unix {
             r#"{{"egress_allowlist":[{}],"next":{next}}}"#,
             entries.join(",")
         )
-    }
-
-    /// Runs `remote egress-allowlist COMMAND` with `more` after CONN
-    /// against a server answering the instance read, then `answer`; none of
-    /// `hidden` printed. The run, what the server saw and its endpoint.
-    fn ask(command: &str, more: &[&str], answer: Vec<u8>, hidden: &[&str]) -> (Run, Seen, String) {
-        let fixture = tls_fixture();
-        let files = Files::new(&fixture, "client_ed25519");
-        let server = Server::start(Script::Tls(
-            good_server(&fixture),
-            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
-        ));
-        let host = server.endpoint();
-        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = egress(command, &host, [&paths[0], &paths[1], &paths[2]], more);
-        let mut needles = files.hidden.clone();
-        needles.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
-        needles.extend(hidden.iter().map(|needle| (*needle).to_owned()));
-        let run = remote(&arguments, &needles);
-        (run, server.seen(), host)
     }
 
     /// The shared page's text lines.
@@ -287,7 +216,7 @@ mod unix {
     #[test]
     fn each_egress_read_sends_its_request_and_prints_its_answer() {
         let listed = shared("egress_page");
-        let (run, seen, host) = ask("list", &[], response("200 OK", &listed), &[]);
+        let (run, seen, host) = ask_read(FAMILY, "list", &[], response("200 OK", &listed), &[]);
         assert_eq!(run, ok(PAGE_TEXT.to_owned()));
         assert_eq!(
             seen.requests[1],
@@ -296,7 +225,8 @@ mod unix {
         assert!(!seen.requests.concat().windows(5).any(|w| w == b"limit"));
 
         for after in [["--after", "egr_0"], ["--after=egr_0", "--json"]] {
-            let (run, seen, host) = ask("list", &after, response("200 OK", &listed), &[]);
+            let (run, seen, host) =
+                ask_read(FAMILY, "list", &after, response("200 OK", &listed), &[]);
             if after[1] == "--json" {
                 assert_eq!(run, json_ok(&listed));
                 let shown: Value = serde_json::from_str(&run.stdout).unwrap();
@@ -313,7 +243,8 @@ mod unix {
 
         // The last page, empty.
         let empty = r#"{"egress_allowlist":[],"next":null}"#;
-        let (run, _, _) = ask(
+        let (run, _, _) = ask_read(
+            FAMILY,
             "list",
             &["--after", "egr_2"],
             response("200 OK", empty),
@@ -325,7 +256,8 @@ mod unix {
         );
 
         let object = shared("egress_entry");
-        let (run, seen, host) = ask(
+        let (run, seen, host) = ask_read(
+            FAMILY,
             "get",
             &["--entry", "egr_1"],
             response("200 OK", &object),
@@ -342,7 +274,8 @@ mod unix {
             seen.requests[1],
             request(&host, "/admin/v1/egress-allowlist/egr_1")
         );
-        let (run, _, _) = ask(
+        let (run, _, _) = ask_read(
+            FAMILY,
             "get",
             &["--entry=egr_1", "--json"],
             response("200 OK", &object),
@@ -405,14 +338,16 @@ mod unix {
         ];
         let hidden = ["leak-marker", "egr_"];
         for element in &bad_entries {
-            let (run, _, _) = ask(
+            let (run, _, _) = ask_read(
+                FAMILY,
                 "list",
                 &[],
                 response("200 OK", &page(std::slice::from_ref(element), "null")),
                 &hidden,
             );
             assert_eq!(run, unchanged("list"), "{element}");
-            let (run, _, _) = ask(
+            let (run, _, _) = ask_read(
+                FAMILY,
                 "get",
                 &["--entry", "egr_1"],
                 response("200 OK", element),
@@ -430,7 +365,8 @@ mod unix {
             "a".repeat(2020)
         )));
         assert_eq!("https://leak-marker.example/".len(), 28);
-        let (run, _, _) = ask(
+        let (run, _, _) = ask_read(
+            FAMILY,
             "get",
             &["--entry", "egr_1"],
             response("200 OK", &at_bound),
@@ -455,10 +391,11 @@ mod unix {
             (format!(r#"{{"entries":[{good}],"next":null}}"#), &[]),
             (good.clone(), &[]),
         ] {
-            let (run, _, _) = ask("list", more, response("200 OK", &body), &hidden);
+            let (run, _, _) = ask_read(FAMILY, "list", more, response("200 OK", &body), &hidden);
             assert_eq!(run, unchanged("list"), "{body} {more:?}");
         }
-        let (run, _, _) = ask(
+        let (run, _, _) = ask_read(
+            FAMILY,
             "list",
             &["--after", "egr_0"],
             response("200 OK", &page(&two, r#""egr_2""#)),
@@ -471,7 +408,8 @@ mod unix {
             ("egr_2", good.clone()),
             ("egr_1", page(std::slice::from_ref(&good), "null")),
         ] {
-            let (run, _, _) = ask(
+            let (run, _, _) = ask_read(
+                FAMILY,
                 "get",
                 &["--entry", asked],
                 response("200 OK", &body),
@@ -492,7 +430,8 @@ mod unix {
             ("503 Service Unavailable", "auth_unavailable"),
         ] {
             let error = || response(status, &format!("{{\"error\":\"{code}\"}}"));
-            let (run, seen, _) = ask("get", &["--entry", "egr_1"], error(), &["egr_1"]);
+            let (run, seen, _) =
+                ask_read(FAMILY, "get", &["--entry", "egr_1"], error(), &["egr_1"]);
             assert_eq!(
                 run,
                 failed(
@@ -502,7 +441,7 @@ mod unix {
                 "{code}"
             );
             assert_eq!(seen.requests.len(), 2);
-            let (run, _, _) = ask("list", &[], error(), &[]);
+            let (run, _, _) = ask_read(FAMILY, "list", &[], error(), &[]);
             assert_eq!(
                 run,
                 failed(
@@ -532,7 +471,13 @@ mod unix {
             ));
             let host = server.endpoint();
             let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-            let arguments = egress(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+            let arguments = remote_command(
+                FAMILY,
+                command,
+                &host,
+                [&paths[0], &paths[1], &paths[2]],
+                more,
+            );
             let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
                 .args(&arguments)
                 .stdin(std::process::Stdio::null())

@@ -691,10 +691,13 @@ mod unix {
                             committed, find it (remote credentials list and get)";
 
     // Mutants: a refusal printed without its hint, or with another's (the
-    // widening hint with the flag given; the conflict hint to another
-    // code); a hint on a refusal that has none (`not_found`,
-    // `invalid_request`, `forbidden`); a refusal taken as exit 5 or 6;
-    // another instance written to.
+    // conflict hint to another code); a hint on a refusal that has none
+    // (`not_found`, `invalid_request`, `forbidden`); a refusal taken as exit
+    // 5 or 6; another instance written to. No row answers an acknowledged
+    // write `widening_not_acknowledged`, which the service never does (its
+    // gate refuses only an unacknowledged one, `service/src/admin/mod.rs`
+    // `widening_mode`), so the widening hint's guard against it is not
+    // driven here.
     #[test]
     fn each_refusal_has_its_exit_and_hint() {
         let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
@@ -702,12 +705,9 @@ mod unix {
         let missing = ("404 Not Found", "not_found");
         let invalid = ("400 Bad Request", "invalid_request");
         let forbidden = ("403 Forbidden", "forbidden");
-        // Deliberately impossible: an acknowledged write's widening refusal.
         for (command, more, (status, code), hint) in [
             ("enroll", &[][..], widening, Some(WIDENING)),
             ("add", &[], widening, Some(WIDENING)),
-            ("enroll", ACK, widening, None),
-            ("add", ACK, widening, None),
             ("enroll", ACK, conflict, Some(CONFLICT)),
             ("add", ACK, conflict, Some(CONFLICT)),
             ("add", ACK, missing, None),
