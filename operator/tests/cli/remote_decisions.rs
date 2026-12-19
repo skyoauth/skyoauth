@@ -13,8 +13,9 @@
 //! connection, 3 with the line that it committed when its output cannot be
 //! written, and 3 with nothing sent when its review cannot be written on
 //! standard error (a closed pipe, or a file open read-only, whose `EBADF`
-//! `std` would take for success; standard output working). Every run is
-//! checked as
+//! `std` would take for success; standard output working), or with its
+//! message when standard error refuses the review alone (a UDP socket, the
+//! review longer than a datagram). Every run is checked as
 //! `super::remote::remote` checks one: the endpoint, a path and the key
 //! file never printed.
 
@@ -795,6 +796,94 @@ mod unix {
         if read_only {
             assert!(std::fs::read(&stderr_path).unwrap().is_empty(), "{case}");
         }
+    }
+
+    /// An `actor_id` whose review line is longer than a UDP datagram can be
+    /// (65,507 bytes of payload).
+    const LONG_ACTOR_BYTES: usize = 70_000;
+
+    // Mutant: a failed review (`NotReviewed`) taken as exit 6 (or 5) in
+    // `decided()`. Standard error must then fail for the review and work
+    // for the message, or `main` raises any failure whose message cannot be
+    // written to 3: a connected UDP socket refuses the review, one write
+    // longer than a datagram (`EMSGSIZE`), and takes the short message.
+    #[test]
+    fn a_decision_whose_review_alone_fails_is_exit_3_with_its_message() {
+        for (command, flags) in DECISIONS {
+            review_too_long(command, flags);
+        }
+    }
+
+    /// Runs `remote operations COMMAND` against an operation whose review
+    /// is longer than a datagram, standard error a UDP socket connected to
+    /// a socket of the test: exit 3, nothing on standard output, no second
+    /// connection, and the failure's message as the one datagram received.
+    fn review_too_long(command: &str, flags: &[&str]) {
+        let long = "a".repeat(LONG_ACTOR_BYTES);
+        let read = operation().replace(
+            r#""actor_id":"adm_requester""#,
+            &format!(r#""actor_id":"{long}""#),
+        );
+        assert_ne!(read, operation());
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", &read)]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        // One write longer than a datagram fails, and sends nothing.
+        let kind = sender
+            .send(&vec![b'a'; LONG_ACTOR_BYTES])
+            .unwrap_err()
+            .kind();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::os::fd::OwnedFd::from(sender))
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        let mut datagram = vec![0_u8; 1 << 16];
+        let length = receiver.recv(&mut datagram).unwrap();
+        let message = String::from_utf8(datagram[..length].to_vec()).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{command}: {message}");
+        assert_eq!(
+            message,
+            format!(
+                "skyoauth-operator: remote operations {command}: the decision was not sent: its \
+                 review cannot be written ({kind})\n"
+            ),
+            "{command}"
+        );
+        assert!(output.stdout.is_empty(), "{command}");
+        assert!(!seen[1].handshake, "{command}");
+        assert!(seen[1].requests.is_empty(), "{command}");
+        // The message was the one datagram: the review sent nothing.
+        receiver.set_nonblocking(true).unwrap();
+        assert_eq!(
+            receiver.recv(&mut datagram).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{command}"
+        );
     }
 
     /// The shared pending egress create's digest (`operation_egress_create`,
