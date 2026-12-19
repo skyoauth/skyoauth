@@ -49,7 +49,15 @@
 //!    [`workload::disable_service_grant`], one statement
 //!    of its own that sets only `status` and `revision`, so the other
 //!    columns are not read into Rust and written back (a `jsonb` number an
-//!    `f64` cannot hold is kept as stored); the egress entry writers'
+//!    `f64` cannot hold is kept as stored); these four and
+//!    [`workload::remove_service_identity_resource_server`] read the stored
+//!    row (step 3) and their answer with the object's free-form `jsonb`
+//!    member rendered from its text
+//!    ([`Rendered`](crate::persistence::registry::Rendered), the trust
+//!    sources' rule), so a stored member that does not decode (nesting of
+//!    128 levels or more, a number beyond `f64` range: only a row written
+//!    outside the service holds one) stops none of these incident writes,
+//!    and their answer's `rendered` is false; the egress entry writers'
 //!    registry status update sets only those two columns too;
 //!    [`workload::disable_principal_binding`] writes the stored columns
 //!    back through the registry writer, since a binding's `jsonb` holds

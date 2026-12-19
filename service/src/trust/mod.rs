@@ -68,5 +68,6 @@ pub use source::{
     submit_disable_source, submit_update_source, submit_update_source_with_flagged_event,
 };
 // Crate-private: the admin API's trust source reads answer each source as
-// the short disable does.
-pub(crate) use source::rendered_source;
+// the short disable does, and the registry's rendered workload reads render
+// their free-form member by the same rule.
+pub(crate) use source::{rendered_json, rendered_source};

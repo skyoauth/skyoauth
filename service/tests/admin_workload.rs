@@ -48,7 +48,7 @@ use skyoauth_service::{
             AuditEvent, BootstrapRequest, ChainVerdict, KeyAlgorithm, NewAdminCredential,
             NewAdminIdentity, NewAdminRoleBinding, NewAudienceTenantAssignment, NewPrincipal,
             NewResourceAction, NewResourceServer, NewResourceServerChecker, NewTenant, Principal,
-            PrincipalKind, PrincipalPatch, Profile, RegistryError, ResourceAction,
+            PrincipalKind, PrincipalPatch, Profile, RegistryError, Rendered, ResourceAction,
             ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
             Status, Tenant, TenantPatch, bootstrap_instance, verify_audit_chain,
         },
@@ -580,6 +580,16 @@ row!(
     ResourceServerChecker,
     ResourceAction
 );
+
+/// A disable's answer, its free-form member rendered.
+impl<T: Row> Row for Rendered<T> {
+    fn id(&self) -> &str {
+        self.row.id()
+    }
+    fn revision(&self) -> i64 {
+        self.row.revision()
+    }
+}
 
 /// What a successful write returned.
 #[derive(Debug)]
@@ -1627,7 +1637,13 @@ async fn every_disable_is_disable_also_when_repeated() {
             revision: revision + 1,
             ..rs.clone()
         };
-        assert_eq!(done.row, expected);
+        assert_eq!(
+            done.row,
+            Rendered {
+                row: expected,
+                rendered: true
+            }
+        );
         actions.push(done.event.action);
         let done = committed(&pool, async |tx| {
             admin::disable_audience_tenant_assignment(tx, &sec, "asgn_b", revision).await
@@ -1639,7 +1655,13 @@ async fn every_disable_is_disable_also_when_repeated() {
             revision: revision + 1,
             ..asgn.clone()
         };
-        assert_eq!(done.row, expected);
+        assert_eq!(
+            done.row,
+            Rendered {
+                row: expected,
+                rendered: true
+            }
+        );
         actions.push(done.event.action);
         let done = committed(&pool, async |tx| {
             admin::disable_resource_server_checker(tx, &sec, "chk_2", revision).await
@@ -1705,13 +1727,13 @@ async fn a_status_only_enable_is_enable() {
         .await
         .unwrap();
         let changes = AudienceTenantAssignmentChanges {
-            allowed_profiles: disabled.row.allowed_profiles.clone(),
-            allowed_scopes: disabled.row.allowed_scopes.clone(),
+            allowed_profiles: disabled.row.row.allowed_profiles.clone(),
+            allowed_scopes: disabled.row.row.allowed_scopes.clone(),
             constraint_versions: vec![versions],
             status: Status::Enabled,
         };
         let done = committed(&pool, async |tx| {
-            let revision = disabled.row.revision;
+            let revision = disabled.row.row.revision;
             admin::update_audience_tenant_assignment(tx, &sec, id, revision, &changes).await
         })
         .await
@@ -1823,10 +1845,10 @@ async fn disables_compare_and_keep_jsonb_as_stored() {
         let done = committed(&pool, async |tx| match table {
             "resource_server" => admin::disable_resource_server(tx, &sec, id, 2)
                 .await
-                .map(|done| (done.row.status, done.row.revision, done.event.action)),
+                .map(|ok| (ok.row.row.status, ok.row.row.revision, ok.event.action)),
             _ => admin::disable_audience_tenant_assignment(tx, &sec, id, 2)
                 .await
-                .map(|done| (done.row.status, done.row.revision, done.event.action)),
+                .map(|ok| (ok.row.row.status, ok.row.row.revision, ok.event.action)),
         })
         .await
         .unwrap();

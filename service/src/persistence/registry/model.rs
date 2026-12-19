@@ -260,6 +260,51 @@ pub(super) fn json<T: DeserializeOwned>(row: &PgRow, column: &str) -> Result<T, 
     Ok(row.try_get::<Json<T>, _>(column)?.0)
 }
 
+/// A workload object read with its free-form `jsonb` member rendered from
+/// the member's text, as the trust sources' `proof_bounds` is rendered
+/// (`docs/proposals/workload-admin-routes.md`, "Objects are built member by
+/// member": a row that cannot be rendered follows the trust sources' rule,
+/// that member `null`, never a 500). The free-form member is the one the
+/// schema lets hold any JSON: `constraint_versions` of a [`ResourceServer`]
+/// and of an [`AudienceTenantAssignment`], `max_resource_constraints` of a
+/// [`ServiceIdentity`] and `resource_constraints` of a [`ServiceGrant`].
+/// Every other `jsonb` member of these rows, and every member of a
+/// [`PrincipalBinding`], is checked by the schema to strings (a string
+/// list domain, or `claim_match_policy`'s object of strings), so it always
+/// decodes and is read as the strict readers read it.
+///
+/// A row written outside the service (SQL, a restore) can hold a member
+/// that the strict readers (`get_service_grant` and the others, the
+/// runtime selection included) fail to decode: nesting that reaches
+/// `serde_json`'s recursion limit of 128 levels, or a number beyond `f64`
+/// range. They still fail on it, so nothing outside these readers ever
+/// takes a placeholder for the stored value. The `*_rendered` readers read
+/// the member as text and render it by the trust sources' rule
+/// (`crate::trust`'s `rendered_json`): a number beyond `f64` range clamped
+/// to the largest finite `f64` of its sign, and a value that still does not
+/// parse not rendered (`rendered` false). The stored value is never
+/// written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rendered<T> {
+    /// The row as the strict reader reads it, but its free-form member: the
+    /// rendered value, or, when [`Self::rendered`] is false, empty (`[]` or
+    /// `{}`), a placeholder that stands for nothing stored and that no
+    /// answer may show as the member (it answers `null`).
+    pub row: T,
+    /// False when the stored free-form member cannot be rendered.
+    pub rendered: bool,
+}
+
+/// The rendered value of the free-form member whose text the column
+/// `column` holds, `None` when it cannot be rendered ([`Rendered`]). The
+/// text column itself must decode, as every other column must.
+fn rendered_member<T: DeserializeOwned>(
+    row: &PgRow,
+    column: &str,
+) -> Result<Option<T>, sqlx::Error> {
+    Ok(crate::trust::rendered_json(row.try_get::<&str, _>(column)?))
+}
+
 /// Reads a nullable `jsonb` column.
 pub(super) fn optional_json<T: DeserializeOwned>(
     row: &PgRow,
@@ -550,6 +595,22 @@ impl FromRow<'_, PgRow> for ResourceServer {
     }
 }
 
+/// A resource server whose `constraint_versions` is rendered from the text
+/// column `constraint_versions_text` (its `constraint_versions` column a
+/// placeholder, `[]`).
+impl FromRow<'_, PgRow> for Rendered<ResourceServer> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut server = ResourceServer::from_row(row)?;
+        let member = rendered_member(row, "constraint_versions_text")?;
+        let rendered = member.is_some();
+        server.constraint_versions = member.unwrap_or_default();
+        Ok(Self {
+            row: server,
+            rendered,
+        })
+    }
+}
+
 /// The input of the crate-private `create_resource_server` (called by
 /// `crate::admin`; tests reach it through the `test-support` feature's
 /// `registry::test_support`).
@@ -601,6 +662,22 @@ impl FromRow<'_, PgRow> for AudienceTenantAssignment {
             constraint_versions: json(row, "constraint_versions")?,
             status: text(row, "status")?,
             revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// An assignment whose `constraint_versions` is rendered from the text
+/// column `constraint_versions_text` (its `constraint_versions` column a
+/// placeholder, `[]`).
+impl FromRow<'_, PgRow> for Rendered<AudienceTenantAssignment> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut assignment = AudienceTenantAssignment::from_row(row)?;
+        let member = rendered_member(row, "constraint_versions_text")?;
+        let rendered = member.is_some();
+        assignment.constraint_versions = member.unwrap_or_default();
+        Ok(Self {
+            row: assignment,
+            rendered,
         })
     }
 }
@@ -1122,6 +1199,22 @@ impl FromRow<'_, PgRow> for ServiceIdentity {
     }
 }
 
+/// A service identity whose `max_resource_constraints` is rendered from the
+/// text column `max_resource_constraints_text` (its
+/// `max_resource_constraints` column a placeholder, `{}`).
+impl FromRow<'_, PgRow> for Rendered<ServiceIdentity> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut identity = ServiceIdentity::from_row(row)?;
+        let member = rendered_member(row, "max_resource_constraints_text")?;
+        let rendered = member.is_some();
+        identity.max_resource_constraints = member.unwrap_or_default();
+        Ok(Self {
+            row: identity,
+            rendered,
+        })
+    }
+}
+
 /// The input of the crate-private `create_service_identity`, which
 /// `crate::admin` calls (tests reach it through the `test-support`
 /// feature), with the identity's initial audiences.
@@ -1201,6 +1294,22 @@ impl FromRow<'_, PgRow> for ServiceGrant {
             allowed_binding_ids: row.try_get("allowed_binding_ids")?,
             resource_server_ids: row.try_get("resource_server_ids")?,
             revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// A grant whose `resource_constraints` is rendered from the text column
+/// `resource_constraints_text` (its `resource_constraints` column a
+/// placeholder, `{}`).
+impl FromRow<'_, PgRow> for Rendered<ServiceGrant> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut grant = ServiceGrant::from_row(row)?;
+        let member = rendered_member(row, "resource_constraints_text")?;
+        let rendered = member.is_some();
+        grant.resource_constraints = member.unwrap_or_default();
+        Ok(Self {
+            row: grant,
+            rendered,
         })
     }
 }

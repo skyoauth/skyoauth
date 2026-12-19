@@ -29,10 +29,10 @@ use crate::persistence::registry::{
     NewAuditEvent, NewPrincipal, NewPrincipalBinding, NewResourceAction, NewResourceServer,
     NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant, OperatorRequest,
     OperatorScope, Principal, PrincipalBinding, PrincipalBindingChanges, PrincipalKind,
-    PrincipalPatch, Profile, RegistryError, ResourceAction, ResourceActionChanges, ResourceServer,
-    ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant,
-    ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch,
-    append_audit_event, authorize_operator_locked, floor_to_microsecond,
+    PrincipalPatch, Profile, RegistryError, Rendered, ResourceAction, ResourceActionChanges,
+    ResourceServer, ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges,
+    ServiceGrant, ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant,
+    TenantPatch, append_audit_event, authorize_operator_locked, floor_to_microsecond,
     validate_claim_match_policy,
 };
 use crate::trust::write::{
@@ -982,17 +982,20 @@ pub async fn update_resource_server(
 }
 
 /// Disables the resource server `id` at `expected_revision`, writing only
-/// its `status` and `revision`, and appends `resource_server.disable`.
+/// its `status` and `revision`, and appends `resource_server.disable`. The
+/// stored row and the answer are read with `constraint_versions` rendered
+/// from its text ([`Rendered`]), so a stored value that cannot be rendered
+/// does not stop the disable (the answer's `rendered` is false).
 pub async fn disable_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     id: &str,
     expected_revision: i64,
-) -> Result<Audited<ResourceServer>, AdminWriteError> {
+) -> Result<Audited<Rendered<ResourceServer>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let before = registry::get_resource_server(&mut **transaction, id).await?;
-        check_revision(before.revision, expected_revision)?;
+        let before = registry::get_resource_server_rendered(&mut **transaction, id).await?;
+        check_revision(before.row.revision, expected_revision)?;
         disable_status(
             transaction,
             DisableTable::ResourceServer,
@@ -1000,13 +1003,13 @@ pub async fn disable_resource_server(
             expected_revision,
         )
         .await?;
-        let row = registry::get_resource_server(&mut **transaction, id).await?;
+        let row = registry::get_resource_server_rendered(&mut **transaction, id).await?;
         let change = changed(
             RESOURCE_SERVER.disable,
             None,
-            &row.id,
+            &row.row.id,
             expected_revision,
-            row.revision,
+            row.row.revision,
         );
         let event = append_event(transaction, request, &requester, change).await?;
         Ok(Audited { row, event })
@@ -1109,25 +1112,28 @@ pub async fn update_audience_tenant_assignment(
 
 /// Disables the assignment `id` at `expected_revision`, writing only its
 /// `status` and `revision`, and appends `audience_tenant_assignment.disable`.
+/// The stored row and the answer are read with `constraint_versions`
+/// rendered ([`Rendered`]), as for [`disable_resource_server`].
 pub async fn disable_audience_tenant_assignment(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     id: &str,
     expected_revision: i64,
-) -> Result<Audited<AudienceTenantAssignment>, AdminWriteError> {
+) -> Result<Audited<Rendered<AudienceTenantAssignment>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let before = registry::get_audience_tenant_assignment(&mut **transaction, id).await?;
-        check_revision(before.revision, expected_revision)?;
-        check_tenant(transaction, &before.tenant_id, true).await?;
+        let before =
+            registry::get_audience_tenant_assignment_rendered(&mut **transaction, id).await?;
+        check_revision(before.row.revision, expected_revision)?;
+        check_tenant(transaction, &before.row.tenant_id, true).await?;
         disable_status(transaction, DisableTable::Assignment, id, expected_revision).await?;
-        let row = registry::get_audience_tenant_assignment(&mut **transaction, id).await?;
+        let row = registry::get_audience_tenant_assignment_rendered(&mut **transaction, id).await?;
         let change = changed(
             ASSIGNMENT.disable,
             None,
-            &row.id,
+            &row.row.id,
             expected_revision,
-            row.revision,
+            row.row.revision,
         );
         let event = append_event(transaction, request, &requester, change).await?;
         Ok(Audited { row, event })
@@ -1501,18 +1507,21 @@ pub async fn update_service_identity(
 /// `expected_revision`, writing only its `status` and `revision`, and
 /// appends `service_identity.disable` in the tenant. Another tenant's
 /// identity is `NotFound`. Its principal is unchanged
-/// ([`disable_principal`] disables that).
+/// ([`disable_principal`] disables that). The stored row and the answer
+/// are read with `max_resource_constraints` rendered ([`Rendered`]), as for
+/// [`disable_resource_server`].
 pub async fn disable_service_identity(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     tenant_id: &str,
     id: &str,
     expected_revision: i64,
-) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
+) -> Result<Audited<Rendered<ServiceIdentity>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
-        let before = registry::get_service_identity(&mut **transaction, tenant_id, id).await?;
-        check_revision(before.revision, expected_revision)?;
+        let before =
+            registry::get_service_identity_rendered(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.row.revision, expected_revision)?;
         check_tenant(transaction, tenant_id, true).await?;
         disable_status(
             transaction,
@@ -1521,13 +1530,14 @@ pub async fn disable_service_identity(
             expected_revision,
         )
         .await?;
-        let row = registry::get_service_identity(&mut **transaction, tenant_id, id).await?;
+        let row =
+            registry::get_service_identity_rendered(&mut **transaction, tenant_id, id).await?;
         let change = changed(
             SERVICE_IDENTITY.disable,
             Some(tenant_id),
-            &row.id,
+            &row.row.id,
             expected_revision,
-            row.revision,
+            row.row.revision,
         );
         let event = append_event(transaction, request, &requester, change).await?;
         Ok(Audited { row, event })
@@ -1578,7 +1588,10 @@ pub async fn add_service_identity_resource_server(
 /// `service_id` of `tenant_id` at `expected_revision` and appends
 /// `service_identity.update` in the tenant. An audience not listed, or an
 /// identity of another tenant, is `NotFound`. The removal only narrows, so
-/// it applies whatever the tenant's status.
+/// it applies whatever the tenant's status. The answer is re-read with
+/// `max_resource_constraints` rendered ([`Rendered`]), so a stored value
+/// that cannot be rendered does not stop the removal, as for
+/// [`disable_service_identity`].
 pub async fn remove_service_identity_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1586,7 +1599,7 @@ pub async fn remove_service_identity_resource_server(
     service_id: &str,
     expected_revision: i64,
     resource_server_id: &str,
-) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
+) -> Result<Audited<Rendered<ServiceIdentity>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
         check_tenant(transaction, tenant_id, true).await?;
@@ -1598,11 +1611,13 @@ pub async fn remove_service_identity_resource_server(
             resource_server_id,
         )
         .await?;
-        let row = registry::get_service_identity(&mut **transaction, tenant_id, service_id).await?;
+        let row =
+            registry::get_service_identity_rendered(&mut **transaction, tenant_id, service_id)
+                .await?;
         let change = changed(
             SERVICE_IDENTITY.update,
             Some(tenant_id),
-            &row.id,
+            &row.row.id,
             expected_revision,
             revision,
         );
@@ -1746,18 +1761,21 @@ pub async fn update_service_grant(
 /// widening (ADR-008 item 3; D3), so it is never gated and applies in a
 /// disabled tenant too. Another tenant's grant is `NotFound`; an
 /// impersonation grant, never updated (`0009`), is the registry's
-/// [`RegistryError::Guard`].
+/// [`RegistryError::Guard`]. The stored row and the answer are read with
+/// `resource_constraints` rendered ([`Rendered`]), as for
+/// [`disable_resource_server`].
 pub async fn disable_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     tenant_id: &str,
     id: &str,
     expected_revision: i64,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Audited<Rendered<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
-        let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
-        check_revision(before.revision, expected_revision)?;
+        let before =
+            registry::get_service_grant_rendered(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.row.revision, expected_revision)?;
         check_tenant(transaction, tenant_id, true).await?;
         disable_status(
             transaction,
@@ -1766,13 +1784,13 @@ pub async fn disable_service_grant(
             expected_revision,
         )
         .await?;
-        let row = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+        let row = registry::get_service_grant_rendered(&mut **transaction, tenant_id, id).await?;
         let change = changed(
             GRANT.disable,
             Some(tenant_id),
-            &row.id,
+            &row.row.id,
             expected_revision,
-            row.revision,
+            row.row.revision,
         );
         let event = append_event(transaction, request, &requester, change).await?;
         Ok(Audited { row, event })
