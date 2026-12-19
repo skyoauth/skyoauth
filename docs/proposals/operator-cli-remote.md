@@ -819,8 +819,10 @@ and the user's call (open question 5).
   are its whole schema, and the server's 400 is its check): the client
   checks the file for UTF-8 without a byte order mark, exactly one
   top-level object, no duplicate member name at any depth (compared after
-  unescaping), no NUL in a string or a member name, a depth cap of 32 and
-  no byte after the value (refused: exit 1, the message naming the kind
+  unescaping), no NUL in a string or a member name, a depth cap of 128
+  (was 32; the lead's ruling of 2026-12-19, how each side counts in
+  [S9b PR 1b-b, as built](#s9b-pr-1b-b-the-trust-source-writes-as-built))
+  and no byte after the value (refused: exit 1, the message naming the kind
   of fault, never a member, a value, an offset or the path), and never
   checks member names or types: a member the schema refuses costs one
   round trip, 400 `invalid_request`, exit 1. The file's bytes are sent
@@ -1572,8 +1574,8 @@ PR 1a decided **(pick)**:
   every other character as its own UTF-8, numbers in the JSON grammar
   kept as their text (a `proof_bounds` number may be `1000000000000000.0`
   or `1.8446744073709552e+19`), no member name twice in an object, at
-  most 160 arrays and objects nested (the service's reader takes 128 in a
-  `proof_bounds`), no byte after the value. The members are exactly the
+  most 160 arrays and objects nested (the service's reader takes 127 in a
+  `proof_bounds`, the top-level object included), no byte after the value. The members are exactly the
   route's, in the service's order, each of its type: a string, a string
   or `null`, an integer in its shortest form that a 64-bit signed integer
   holds (or `null` where the column is nullable), an array of strings,
@@ -1867,11 +1869,32 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   contents are checked for JSON syntax only (UTF-8 without a byte order
   mark, exactly one object, no member name twice in one object at any
   depth, compared after unescaping, no NUL in a string or a name, at most
-  32 arrays and objects nested, a `\u` surrogate only as a pair, nothing
+  128 arrays and objects nested, a `\u` surrogate only as a pair, nothing
   but whitespace after it): a fault is exit 1 and names its kind, never a
   member, a value or an offset. The server's schema is the one check of
-  the members. A top-level `acknowledge_widening` is exit 2 whether or not
-  the flag is given (only the flag acknowledges a widening), and so is a
+  the members. The depth cap (`MAX_BODY_DEPTH`, raised from 32 to 128 by
+  the lead's ruling of 2026-12-19) counts the file's top-level object
+  itself: the deepest file the client sends nests 128 arrays and objects,
+  that object included. The service's reader (`serde_json`'s recursion
+  limit of 128, which refuses the 128th array or object nested) reads at
+  most 127, that object included, so a `proof_bounds` of at most 126
+  levels, its own object included; the client's cap is one above it, so
+  every body the service reads can be sent, and a file nested exactly 128
+  deep is sent and refused by the service (400 `invalid_request`, exit 1).
+  The same limit holds for every route this scanner reaches: the trust
+  source create and update (`service/src/admin_http/sources.rs` l.296 and
+  l.354) and the keyset version create (`keysets.rs` l.287, whose
+  `public_jwks` and `provenance` are `JsonObject`s) all read their body
+  through the one `AdminWrite` extractor, which parses with
+  `serde_json::from_slice` and then walks the bytes again with
+  `is_strict_json` (`write.rs` l.260 and l.344-347), both on a default
+  `serde_json::Deserializer` (1.0.157 in the lock, no `unbounded_depth`);
+  the keyset create differs only in its larger size bound
+  (`KEYSET_UPLOAD_BODY_LIMIT`), not in its depth.
+  The scan recurses once per level; a test scans a body 128 deep, of
+  arrays and of objects, on a thread of a 256 KiB stack in a debug build.
+  A top-level `acknowledge_widening` is exit 2 whether or not the flag is
+  given (only the flag acknowledges a widening), and so is a
   top-level `expected_revision` when `--expected-revision` gives it.
 - **The body sent**: the file's bytes unchanged when no flag adds a
   member; otherwise its trailing whitespace and final `}` taken off,
