@@ -1519,7 +1519,7 @@ named by its title there, with the row "S9b closing" as their index):
 
 | Owner | Rows |
 | --- | --- |
-| coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: compare a pending create's plan with the body"; "Operator remote instance-security-policy: check the pending operation's request_digest, and borrow in decide.rs"; "Operator remote egress allowlist writes: a predictable refusal's message, and one argument builder for the CLI tests"; "Operator remote egress writes: tests with answers the service cannot produce"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
+| coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: a body the service refuses"; "Operator remote instance-security-policy: check the pending operation's request_digest, and borrow in decide.rs"; "Operator remote egress allowlist writes: a predictable refusal's message, and one argument builder for the CLI tests"; "Operator remote egress writes: tests with answers the service cannot produce"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
 | TEST | "Operator remote trust-source approve check against the real service"; "Operator remote trust-source writes: a real-router test"; "Operator remote keyset-version writes: a real-router test"; "Operator remote instance-security-policy: a real-router test for get and update"; "Operator remote egress allowlist: a drift check and a real-listener test"; "Operator remote operator, credential and role binding reads: a drift check and a real-listener test" (its (c) the role binding writes); "Operator remote decisions: what 1b-a left open" (b); "Operator remote keyset-version reads: open" (g); the real-listener test of the 5c and 5d writes, in no row but "S9b closing" |
 | lead or user | Open question 4, the exit code of a pending gated write (the user; the lead interim stands); open question 3, the S9c adapters (the user); open question 8, the identity the commands show (not ruled); keep-alive in the contract (open question 6); "Operator remote trust-source writes: what 1b-b left open" (questions for the lead) |
 
@@ -1872,7 +1872,11 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   `trust_source_update`), its `expected_revision` 0 for a create (the
   service's: a create has no target revision) and the flag's for an
   update, and an update's `plan` (a JSON object's text) of `source_id`
-  the `--source`. Each revision is compared as the exact integer, so a
+  the `--source`, a create's (since 2026-12-19, the rest of the lead
+  decision 2026-12-18 row) of the `name`, `kind`, `exact_issuer` and
+  `status` the body holds as
+  strings, escapes decoded (the answer matrix below, its paragraph after
+  the table). Each revision is compared as the exact integer, so a
   negative one never fits. A disable is never gated, so a 202 to it is
   not pending. Anything else, a 200 to a create or a 201 to an update
   included, is exit 5: the write may have been applied. Since S9b PR 2b
@@ -2332,7 +2336,7 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   | Write | Flag | The service | Applied | Pending | Contradiction (exit 5) |
   | --- | --- | --- | --- | --- | --- |
   | source create | without | 422 before writing: `trust/write.rs` l.301 (`require_acknowledged` in `authorize_widening_write`, called at `trust/source.rs` l.1431) | never | never | any 2xx, whole or after: `Unacknowledged` |
-  | source create | with | the mode table, `trust/write.rs` l.248-280 | 201 | 202 `trust_source_create` | none |
+  | source create | with | the mode table, `trust/write.rs` l.248-280 | 201 | 202 `trust_source_create`, its plan's `name`, `kind`, `exact_issuer` and `status` the body's strings (else `Shape`) | none |
   | source update, full replacement | without | disable-only: applied at once, `trust/source.rs` l.2084-2085; widening: 422, l.2087 | 200 | never | 202, whole or after: `UnacknowledgedPending`; to the status `enabled` (always widening, `update_class`), any 2xx, whole or after: `Unacknowledged` (hardening batch 1) |
   | source update, full replacement | with | disable-only: applied at once; widening: the mode table, l.2088 | 200 | 202 `trust_source_update` | none |
   | source update, the short disable's form (never with the flag) | without | `submit_disable_source`, `admin_http/sources.rs` l.375-381, `trust/source.rs` l.1967-1983 | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
@@ -2360,13 +2364,29 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   members that the body holds as a string, escapes decoded, must be the
   source's, else exit 5 (`Shape`); a member the body leaves out or holds
   as no string is not compared (the service answers such a body 400), nor
-  an update's `kind` (immutable: 400). A pending create's plan is still
-  not compared. Not recommended without a check of the
-  service's rendering first: `proof_bounds` (JSON stored and rendered
-  again, its member order and number forms may differ), `audiences` and
-  `algorithms` (their order and duplicates as stored, not verified), and
-  a pending operation's plan beyond its `source_id` (JSON text to decode
-  as the reconcile does).
+  an update's `kind` (immutable: 400). A pending create's plan too, since
+  2026-12-19 (`SourceWrite::is_pending`): the service
+  builds the plan from the same `NewTrustSource` (`trust/source.rs`
+  l.1463, `CreateSourcePlan::new`, `operation/source_plan.rs` l.297-323),
+  `name` and `exact_issuer` as the body's strings, `kind` and `status` as
+  the stored names (`as_str`, l.210-211, l.243 and l.333), which are the
+  only strings the body's readers take (`stored` and `status`,
+  `admin_http/sources.rs` l.81-89, `admin_http/keysets.rs` l.88-98, each
+  the exact `FromStr` of `persistence/registry/model.rs` l.41-78), and the
+  202 answers the stored plan's canonical text (`admin_http/operations.rs`
+  l.102). So a create's plan must be JSON text, and each of those members
+  that the body holds as a string, escapes decoded on both sides, must be
+  the plan's, else exit 5 (`Shape`, the create's reconcile). Not
+  compared: an update's plan beyond its `source_id` (the row asked for a
+  create's only). Not recommended without a check of the service's
+  rendering first: `proof_bounds` (JSON stored and rendered again, its
+  member order and number forms may differ), `audiences` and `algorithms`
+  (their order and duplicates as stored, not verified). A member the body
+  leaves out or holds as no string still makes no 2xx a contradiction
+  (as the keyset create's `Unaccepted` does): `Unaccepted`'s texts name
+  the keyset create's members, so a trust source's would need texts of
+  its own (the row "Operator remote trust-source writes: a body the
+  service refuses").
 - **Messages**: exit 1 adds the widening hint (create, enable, sent
   without `--acknowledge-widening`: since S9b PR 3), the
   stale hint (enable, disable, naming `remote keyset-versions get`) and

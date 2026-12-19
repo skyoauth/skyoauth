@@ -455,16 +455,38 @@ mod unix {
         )
     }
 
+    /// A complete create body (as `create_value`,
+    /// `service/src/admin_http/sources.rs`), of an `uploaded_jwks` source:
+    /// its `name` [`FILE`]'s, its strings escaped otherwise than the
+    /// service writes them.
+    const CREATE_FILE: &str = r#"{"name":"jwks-\u00e9-\"q\"-\\","kind":"uploaded_jwks","exact_issuer":"https:\/\/issuer.example\/a","discovery_url":null,"jwks_keyset_id":"tks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"proof_bounds":{"max_age_s":60},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"en\u0061bled"}"#;
+
+    /// The plan of a pending create of [`CREATE_FILE`] as the service
+    /// renders it (`CreateSourcePlan::to_plan`,
+    /// `service/src/operation/source_plan.rs`, in its canonical text):
+    /// every member of the new source `tsrc_1`, its `name` [`FILE`]'s,
+    /// decoded.
+    const CREATE_PLAN: &str = r#"{"algorithms":null,"assertion_profile":"reusable_jwt","audiences":["aud_a"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks-é-\"q\"-\\","proof_bounds":"{\"max_age_s\":60}","replay_mode":"single_use","requester_credential_id":"crd_1","review_timeout_ms":null,"reviewer_credential_ref":null,"stale_revocation_acknowledged":null,"status":"enabled","tenant_id":"ten_a","token_review_endpoint":null}"#;
+
     /// The shared tenant operation, a pending `trust_source_update` at 7,
     /// or, for `trust_source_create`, as the service inserts a create's:
-    /// expected revision 0 and its digest recomputed. The operation and its
-    /// digest.
+    /// expected revision 0, its plan [`CREATE_PLAN`] and its digest
+    /// recomputed. The operation and its digest.
     fn operation(kind: &str) -> (String, String) {
-        let update = shared("operation_tenant");
         if kind == "trust_source_update" {
-            return (update, UPDATE_DIGEST.to_owned());
+            return (shared("operation_tenant"), UPDATE_DIGEST.to_owned());
         }
-        let other = update
+        planned(kind, CREATE_PLAN)
+    }
+
+    /// The operation of [`operation`] of `kind` at expected revision 0,
+    /// its plan `plan`, its digest recomputed, and that digest.
+    fn planned(kind: &str, plan: &str) -> (String, String) {
+        let update = shared("operation_tenant");
+        let start = update.find(r#""plan":""#).unwrap() + r#""plan":""#.len();
+        let end = update.find(r#"","outcome":"#).unwrap();
+        let quoted = plan.replace('\\', r"\\").replace('"', r#"\""#);
+        let other = format!("{}{quoted}{}", &update[..start], &update[end..])
             .replace("trust_source_update", kind)
             .replace(r#""expected_revision":7,"#, r#""expected_revision":0,"#);
         let tenant = PathValue::parse("ten_a").unwrap();
@@ -696,6 +718,59 @@ mod unix {
                 "{printed:?}"
             );
             assert!(printed.stderr.contains(reconcile), "{printed:?}");
+            assert_eq!(seen.requests.len(), 2);
+        }
+    }
+
+    // Mutants: a pending create's plan not compared with the body's
+    // `name`, `kind`, `exact_issuer` or `status`, or compared before their
+    // escapes are decoded; such a plan not exit 5, or its lines without the
+    // reads that reconcile a create, or with a byte of the body.
+    #[test]
+    fn a_pending_create_of_another_plan_is_exit_5() {
+        let answer = |plan: &str| {
+            let (created, digest) = planned("trust_source_create", plan);
+            let body = format!(r#"{{"result":"pending","operation":{created}}}"#);
+            (response("202 Accepted", &body), digest)
+        };
+        let more = ["--acknowledge-widening"];
+        let (planned_answer, digest) = answer(CREATE_PLAN);
+        let (printed, _) = run("create", &more, CREATE_FILE.as_bytes(), planned_answer);
+        assert_eq!(
+            printed,
+            Run {
+                code: 0,
+                stdout: pending_lines(&digest, 0),
+                stderr: String::new(),
+            }
+        );
+        for (from, to) in [
+            (r#"-\\""#, r#"-""#),
+            (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+            (r#"issuer.example/a""#, r#"issuer.example/b""#),
+            (r#""status":"enabled""#, r#""status":"disabled""#),
+        ] {
+            let plan = CREATE_PLAN.replace(from, to);
+            assert_ne!(plan, CREATE_PLAN);
+            let (printed, seen) = run("create", &more, CREATE_FILE.as_bytes(), answer(&plan).0);
+            assert_eq!(printed.code, 5, "{to}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(
+                    "skyoauth-operator: remote trust-sources create: the write was sent, but its \
+                     response is not of the route's shape\nReconcile first: "
+                ),
+                "{printed:?}"
+            );
+            assert!(
+                printed
+                    .stderr
+                    .contains("a pending trust_source_create whose plan holds the values"),
+                "{printed:?}"
+            );
+            for needle in ["jwks-", "issuer.example", "tks_1", "aud_a", "max_age_s"] {
+                assert!(!printed.stderr.contains(needle), "{needle}: {printed:?}");
+            }
             assert_eq!(seen.requests.len(), 2);
         }
     }
