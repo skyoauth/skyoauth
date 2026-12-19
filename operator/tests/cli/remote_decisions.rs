@@ -798,7 +798,13 @@ mod unix {
         ]);
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
+        let arguments = remote_command(
+            FAMILY,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            flags,
+        );
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
