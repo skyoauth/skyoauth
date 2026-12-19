@@ -292,12 +292,15 @@ fn a_pending_write_is_its_instance_operation() {
     // The plan's other members are the stored entry's: any valid ones.
     let good = operation(EGRESS_ENABLE_KIND, "7", &plan("egr_1", "disabled"));
     assert!(is_pending(write.answer(202, &pending(&good))));
+    // Another stored destination, one the service's rule takes (its own
+    // test, `service/src/admin/egress.rs`, `a_destination_has_the_writers_bounds`):
+    // the service revalidates the stored one before it queues an enable.
     let stored = operation(
         EGRESS_ENABLE_KIND,
         "7",
         &plan("egr_1", "enabled")
             .replace("oidc_discovery", "jwks")
-            .replace(DESTINATION, "x"),
+            .replace(DESTINATION, "https://idp.example/keys/*/jwks"),
     );
     assert!(is_pending(write.answer(202, &pending(&stored))));
     let mut bad = vec![

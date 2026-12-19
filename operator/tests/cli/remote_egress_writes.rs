@@ -484,7 +484,16 @@ mod unix {
             INSTANCE,
             error("422 Unprocessable Entity", "widening_not_acknowledged"),
         );
-        assert_eq!(printed.code, 1, "{printed:?}");
+        assert_eq!(
+            printed,
+            failed(
+                1,
+                &format!(
+                    "remote egress-allowlist create: refused by the server: \
+                     widening_not_acknowledged\n{WIDENING}"
+                )
+            )
+        );
         sent(
             &seen,
             "POST /admin/v1/egress-allowlist HTTP/1.1\r\n",
