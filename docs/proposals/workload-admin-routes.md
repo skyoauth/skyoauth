@@ -201,7 +201,17 @@ to API-162):
   service identity's audiences and a checker's tenants hold at most 1,024
   members each: a create body over it is 400 `invalid_request`, an
   addition to a full set 409 `conflict` (the stored state's), checked by
-  the library (S3c-2; before the gate, for a gated write). So an object, its write answer and a plan
+  the library (S3c-2; after the authorization and the stored row and
+  before the gate, for a gated write, so that a full set is 409 whether
+  or not the write is acknowledged; the bound is in the library only, not
+  in the schema, and a set made larger through the registry stays
+  readable and can shrink). The last binding of a grant is refused at
+  commit, by the deferred `0004` trigger (a `Guard`, 409 `conflict`), not
+  by a check before the write; replacing it in one transaction is
+  allowed. A disabled binding can be listed (no status check on an add;
+  S3c-2). A list removal is allowed in a disabled tenant, as the
+  identity and checker removals are, and still takes the tenant row
+  `FOR SHARE`. So an object, its write answer and a plan
   that carries it ([What is gated](#what-is-gated-and-why), "Plans") stay
   well under the client's 1 MiB caps with generated IDs. A row written
   outside the service (SQL, a restore) can still hold more: its answer
@@ -451,10 +461,14 @@ domain row, `admin/mod.rs`:392-400):
    binding of the actor (the composite foreign key, `0004`:477-479; a
    grant create and a binding add); each audience assigned to the tenant
    by an enabled assignment (the `0010` rule; a grant create with
-   audiences and an audience add); the list-set bound; for a binding
+   audiences and an audience add); for a binding
    delete, the references of [The binding delete](#the-binding-delete).
-   A refusal is the direct write's (409 `conflict` for a foreign key, a
-   listed member, a full set or a reference; 400 for a predicate). No
+   The list-set bound is not here: the library checks it after the
+   authorization and the stored row and before the gate (step 4), so an
+   unacknowledged add to a full set is 409 `conflict`, not 422 (S3c-2,
+   ruled by the lead, 2026-12-19: the Conventions' order wins). A refusal
+   is the direct write's (409 `conflict` for a foreign key, a listed
+   member or a reference; 400 for a predicate). No
    unique key is read and no check constraint is evaluated: a name or ID
    taken since and a value a `0004` check refuses are the approve's 409
    `not_approvable`, as for the operator kinds;
@@ -635,7 +649,8 @@ calibration counts them), **(pick)**, likely within ±40%.
 | S3c-0 | the lock order of the gated tenant writes ([The pending path](#the-pending-path), "Locks"): the README and `crate::admin` text, stating the whole order (every table of the pending and direct paths, with modes), the two-connection test | 150 | none |
 | S3c-1 | the audited principal binding writes: create, update, disable, delete with its reference check ([The binding delete](#the-binding-delete)), and the registry's `delete_principal_binding`; the gate's steps with `SecondApproverRequired` as the grants have today | 800 | none |
 | S3c-2 | the grant's list-set writes: binding and audience add (gated as S3c-1), removals (direct); the list-set bound of the four sets | 500 | none |
-| S3c-3a | the five grant kinds, their plans (the stored objects, `changed` and `prior`) and approval arms; the tenant re-read at the approve | 1,700 to 2,200 | S3c-0, S3c-2 |
+| S3c-2b | the `null` fallback for a stored too-deep `jsonb` member on the incident paths (the four short disables, the identity audience removal, the list writers' re-read): `Rendered<T>` readers, the trust sources' rule | 300 | S3c-2 |
+| S3c-3a | the five grant kinds, their plans (the stored objects, `changed` and `prior`) and approval arms; the tenant re-read at the approve | 1,700 to 2,200 | S3c-0, S3c-2, S3c-2b |
 | S3c-3b | the three binding kinds | 800 | S3c-1, S3c-3a |
 | S10a-1 | resource servers: routes, objects, budgeted list | 450 | S10-0 |
 | S10a-2 | audience tenant assignments, list by server | 450 | S10a-1 |
@@ -649,7 +664,8 @@ calibration counts them), **(pick)**, likely within ±40%.
 
 Service total about 9,350 non-test lines (library 4,200 with S3c-3a at
 1,950, routes 5,150; the first draft's "8,500" was a sum error for
-8,600, before S3c-0, the list-set bound and S3c-3a's re-estimate).
+8,600, before S3c-0, the list-set bound and S3c-3a's re-estimate), and
+S3c-2b's 300 on top.
 S3c-1 and S3c-2 can merge in either order and before the kinds: they
 apply with the toggle off, or with it on under `single_actor_mode` for a
 `trust_admin` who also holds instance `security_admin`, which the M1a-1
@@ -741,7 +757,7 @@ said; each adds partial tests.
 | --- | --- | --- |
 | S3c-0 | the two-connection test of [The pending path](#the-pending-path), "Locks", beside the README's lock tests | none |
 | S3c-1 | `service/tests/admin_principal_binding.rs` (new): every writer's authorization, tenant rule, revision, audit event, gate modes (a single-actor `trust_admin` without instance `security_admin`: `SecondApproverRequired`), delete guard, foreign key and each reference of the delete | A37 (a predicate removal through the audited write), A29 (crossed references), A48 |
-| S3c-2 | `service/tests/admin_service_grant.rs`: add and remove, the last binding at commit, the `0010` assignment rule, an impersonation grant's sets, the list-set bound, the gate modes | A25, A43, A48 |
+| S3c-2 | `service/tests/admin_grant_list_set.rs` (new): add and remove, the last binding at commit, the `0010` assignment rule, an impersonation grant's sets, the list-set bound, the gate modes | A25, A43, A48 |
 | S3c-3a, S3c-3b | `operation/mod.rs` unit (kinds, `ALL`, `requester_role`); each plan module's shape tests (a `resource_constraints` holding a fraction is stored as text and digests); `service/tests/grant_approval.rs` and `binding_approval.rs` (new): pending, approve, stale plans, a plan's stored object moved (`not_approvable`) or unequal at its revision (`PlanIntegrity`), tenant disabled at approve, self-approval, cancel, reject; for the binding delete, a reference that appears between the request and the approve (a pending `service_grant_binding_add` naming the binding, requested after the delete: the approve is 409 `not_approvable` and the operation stays pending; once that addition is cancelled the approve applies), and the delete's own operation never counted; the two-connection test of S3c-0 through the real request and approve | A48 |
 | S10a-* | `service/tests/admin_http_<family>.rs` (new, one per family, as `admin_http_egress.rs`): every status of the tables above, the parent check, the page rule; `admin_http/error.rs` unit for new `ApprovalError` arms; `service/tests/admin_http_write_timeouts.rs` and `admin_http_writes.rs`, whose route lists are checked against `ADMIN_WRITE_ROUTES` | A22 (the refusals of every new route), A49 (cross-tenant reads), A48 (the chain over the wire) |
 | S10b-* | `operator/src/remote/*/tests.rs`, `operator/tests/remote/*` and `operator/tests/cli/remote_<family>*.rs`, as S9b | A22, A48 with the built binary |

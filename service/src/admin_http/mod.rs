@@ -977,6 +977,8 @@
 //! | | `LastSecurityAdmin` (a narrowing operator write that would leave no active instance `security_admin`) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `SecondApproverRequired` (a grant or binding write with the gate on: no grant or binding operation kind yet; an egress create or enable goes pending instead) | 409 | `conflict` |
+//! | | `ListSetTooLarge` (a create's submitted list set over the list-set bound of 1,024 members) | 400 | `invalid_request` |
+//! | | `ListSetFull` (an addition to a list set that already holds 1,024 members) | 409 | `conflict` |
 //! | | `PolicyUnavailable` (a missing row is effectively unreachable; an unreadable signature algorithm policy: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |

@@ -4,7 +4,15 @@
 //! audience tenant assignments, checkers with their tenant sets, and
 //! resource actions. See the [module docs](super) for who may perform each
 //! write, the steps, the audit event, the lock order and which writes D3
-//! gates (the grant and binding writes only).
+//! gates (the grant and binding writes only; of the changes to a grant's
+//! bindings or audiences, an addition is gated and a removal is direct).
+//!
+//! Every list set (a grant's bindings and audiences, a service identity's
+//! audiences, a checker's tenants) holds at most [`MAX_LIST_SET_MEMBERS`]
+//! members: a create's input over the bound is
+//! [`AdminWriteError::ListSetTooLarge`], an addition to a full set
+//! [`AdminWriteError::ListSetFull`], each before the gate and the tenant
+//! check.
 //!
 //! A create takes an input without an ID ([`TenantCreate`] and the other
 //! `*Create` types): the ID comes from the request's generator. An update
@@ -141,6 +149,18 @@ const BINDING_DELETE: &str = "principal_binding.delete";
 /// reads them, and S3c-3a's plans must use these member names.
 const REFERENCING_GRANT_CREATE: (&str, &str) = ("service_grant_create", "allowed_binding_ids");
 const REFERENCING_BINDING_ADD: (&str, &str) = ("service_grant_binding_add", "binding_id");
+
+/// The list-set bound (`docs/proposals/workload-admin-routes.md`,
+/// "Conventions every new route keeps", **pick**): a grant's bindings, a
+/// grant's audiences, a service identity's audiences and a checker's
+/// tenants hold at most this many members each, so an object, its write
+/// answer and a plan that carries it stay well under the operator client's
+/// 1 MiB caps with generated IDs. A create whose input set is larger is
+/// [`AdminWriteError::ListSetTooLarge`], and an addition to a set that
+/// already holds this many [`AdminWriteError::ListSetFull`]. A row written
+/// outside the service (SQL, a restore) can still hold more; such a set is
+/// full, and a removal still applies to it.
+pub const MAX_LIST_SET_MEMBERS: usize = 1024;
 
 /// The input of [`create_tenant`]: a tenant without its ID and secret
 /// namespace.
@@ -415,6 +435,89 @@ fn check_revision(stored: i64, expected: i64) -> Result<(), AdminWriteError> {
         Ok(())
     } else {
         Err(RegistryError::StaleRevision.into())
+    }
+}
+
+/// The list-set bound of a create's input set of `members` members: more
+/// than [`MAX_LIST_SET_MEMBERS`] is [`AdminWriteError::ListSetTooLarge`].
+fn check_input_set(members: usize) -> Result<(), AdminWriteError> {
+    if members > MAX_LIST_SET_MEMBERS {
+        Err(AdminWriteError::ListSetTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+/// The list-set bound of an addition to a stored set of `members` members:
+/// a set that already holds [`MAX_LIST_SET_MEMBERS`] or more (more only if
+/// written outside the service) is [`AdminWriteError::ListSetFull`].
+fn check_room(members: usize) -> Result<(), AdminWriteError> {
+    if members >= MAX_LIST_SET_MEMBERS {
+        Err(AdminWriteError::ListSetFull)
+    } else {
+        Ok(())
+    }
+}
+
+/// The stored sets [`check_stored_room`] counts, for the additions that read
+/// no stored row of their own before their compare-and-set: a closed set,
+/// so that it runs one of two fixed statements and never one its caller
+/// passes. A grant's sets are counted from the stored grant its additions
+/// read ([`stored_list_grant`]), whose revision they check first.
+#[derive(Clone, Copy)]
+enum CountedSet<'a> {
+    /// The audiences of a service identity of the tenant `tenant_id`, so
+    /// another tenant's identity counts as missing.
+    ServiceIdentityAudiences { tenant_id: &'a str },
+    /// A checker's tenants (an instance object: no tenant).
+    CheckerTenants,
+}
+
+/// [`check_room`] for the set `set` of the row `id`: the owner's revision
+/// and its set's count, read in one statement (one snapshot), without a
+/// lock. The count is used only when that revision is `expected_revision`:
+/// a full set is then [`AdminWriteError::ListSetFull`] at once. A row that
+/// is missing (another tenant's included) is [`RegistryError::NotFound`],
+/// one at another revision [`RegistryError::StaleRevision`]; neither is
+/// returned here but as the inner `Err`, which the caller returns after its
+/// tenant check, where the compare-and-set would have reported it, and
+/// without running the compare-and-set: a request that names a revision
+/// the owner reaches only later (a concurrent addition commits it) must not
+/// apply to a set this read never counted. A set that grows after the read
+/// advances the owner's revision, so the compare-and-set at
+/// `expected_revision` refuses the addition ([`RegistryError::StaleRevision`]):
+/// the count holds for the revision the addition writes from.
+async fn check_stored_room(
+    transaction: &mut Transaction<'_, Postgres>,
+    set: CountedSet<'_>,
+    id: &str,
+    expected_revision: i64,
+) -> Result<Result<(), RegistryError>, AdminWriteError> {
+    let query = match set {
+        CountedSet::ServiceIdentityAudiences { tenant_id } => sqlx::query_as(
+            "SELECT s.revision, (SELECT count(*) FROM service_identity_resource_server r \
+             WHERE r.service_id = s.id) FROM service_identity s \
+             WHERE s.id = $1 AND s.tenant_id = $2",
+        )
+        .bind(id)
+        .bind(tenant_id),
+        CountedSet::CheckerTenants => sqlx::query_as(
+            "SELECT c.revision, (SELECT count(*) FROM resource_server_checker_tenant t \
+             WHERE t.checker_id = c.id) FROM resource_server_checker c WHERE c.id = $1",
+        )
+        .bind(id),
+    };
+    let stored: Option<(i64, i64)> = query.fetch_optional(&mut **transaction).await?;
+    match stored {
+        None => Ok(Err(RegistryError::NotFound)),
+        Some((revision, _)) if revision != expected_revision => {
+            Ok(Err(RegistryError::StaleRevision))
+        }
+        // A count is never negative; one past `usize` would be full anyway.
+        Some((_, members)) => {
+            check_room(usize::try_from(members).unwrap_or(usize::MAX))?;
+            Ok(Ok(()))
+        }
     }
 }
 
@@ -1326,7 +1429,13 @@ pub async fn disable_resource_server_checker(
 /// tenant must exist ([`RegistryError::NotFound`] otherwise) and be enabled
 /// ([`AdminWriteError::TenantDisabled`] otherwise), and needs an assignment
 /// of the checker's resource server, whatever its status (the registry
-/// writer's rules).
+/// writer's rules). A checker at `expected_revision` whose set already
+/// holds [`MAX_LIST_SET_MEMBERS`] tenants is
+/// [`AdminWriteError::ListSetFull`], checked after the authorization and
+/// before the tenant; a missing checker, or one at another revision, is
+/// [`RegistryError::NotFound`] or [`RegistryError::StaleRevision`] after
+/// the tenant check, from the read that counts the set, never applied at a
+/// revision that read did not count.
 pub async fn add_resource_server_checker_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1336,7 +1445,10 @@ pub async fn add_resource_server_checker_tenant(
 ) -> Result<Audited<ResourceServerChecker>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let set = CountedSet::CheckerTenants;
+        let stored = check_stored_room(transaction, set, checker_id, expected_revision).await?;
         check_tenant(transaction, tenant_id, false).await?;
+        stored?;
         let revision = registry::add_resource_server_checker_tenant(
             &mut **transaction,
             checker_id,
@@ -1399,7 +1511,9 @@ pub async fn remove_resource_server_checker_tenant(
 /// before any ID is generated. A name another service principal or service
 /// identity of the tenant has is [`RegistryError::AlreadyExists`]; an
 /// audience not assigned to the tenant, or by a disabled assignment, is the
-/// registry writer's [`RegistryError::Invariant`]. A service identity
+/// registry writer's [`RegistryError::Invariant`]. More than
+/// [`MAX_LIST_SET_MEMBERS`] audiences are [`AdminWriteError::ListSetTooLarge`],
+/// after the authorization and before the tenant. A service identity
 /// carries no credential (IR-044), so nothing here derives a public
 /// identity.
 pub async fn create_service_principal(
@@ -1410,6 +1524,7 @@ pub async fn create_service_principal(
 ) -> Result<ServiceCreated, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
+        check_input_set(new.resource_server_ids.len())?;
         check_tenant(transaction, tenant_id, false).await?;
         let id = request.ids.new_id(IdKind::ServicePrincipal)?;
         let principal = NewPrincipal {
@@ -1550,7 +1665,13 @@ pub async fn disable_service_identity(
 /// `service_identity.update` in the tenant. The tenant must be enabled
 /// ([`AdminWriteError::TenantDisabled`] otherwise); the audience must be
 /// assigned to the tenant by an enabled assignment (the registry writer's
-/// rules). Another tenant's identity is `NotFound`.
+/// rules). Another tenant's identity is `NotFound`. An identity at
+/// `expected_revision` that already has [`MAX_LIST_SET_MEMBERS`] audiences
+/// is [`AdminWriteError::ListSetFull`], checked after the authorization and
+/// before the tenant; a missing identity, or one at another revision, is
+/// [`RegistryError::NotFound`] or [`RegistryError::StaleRevision`] after
+/// the tenant check, from the read that counts the set, never applied at a
+/// revision that read did not count.
 pub async fn add_service_identity_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1561,7 +1682,10 @@ pub async fn add_service_identity_resource_server(
 ) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
+        let set = CountedSet::ServiceIdentityAudiences { tenant_id };
+        let stored = check_stored_room(transaction, set, service_id, expected_revision).await?;
         check_tenant(transaction, tenant_id, false).await?;
+        stored?;
         let revision = registry::add_service_identity_resource_server(
             &mut **transaction,
             tenant_id,
@@ -1643,7 +1767,10 @@ pub async fn remove_service_identity_resource_server(
 /// and the mode, so it applies only with `widening_second_approver` off
 /// (outcome `success_widening`) or single-actor with a requester who also
 /// holds instance `security_admin` (`success_single_actor`), and is
-/// [`AdminWriteError::SecondApproverRequired`] otherwise. Then the tenant
+/// [`AdminWriteError::SecondApproverRequired`] otherwise. Before the gate,
+/// more than [`MAX_LIST_SET_MEMBERS`] bindings or audiences are
+/// [`AdminWriteError::ListSetTooLarge`] (the list-set bound, checked before
+/// the gate for a gated write; a dormant create too). Then the tenant
 /// must exist and be enabled, a dormant impersonation create included, and
 /// an empty binding set is the registry's [`RegistryError::Guard`] (the
 /// commit-time check `service_grant_has_binding` would refuse it), before
@@ -1659,6 +1786,8 @@ pub async fn create_service_grant(
 ) -> Result<Audited<ServiceGrant>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        check_input_set(new.allowed_binding_ids.len())?;
+        check_input_set(new.resource_server_ids.len())?;
         let outcome = if new.is_dormant() {
             OUTCOME_SUCCESS
         } else {
@@ -1841,6 +1970,231 @@ pub async fn delete_service_grant(
         };
         let event = append_event(transaction, request, &gated.requester, change).await?;
         Ok(Audited { row: before, event })
+    })
+    .await
+}
+
+/// Step 3 of a grant list-set write (S3c-2): the grant `id` of `tenant_id`
+/// read without a lock (another tenant's or none is
+/// [`RegistryError::NotFound`]), at `expected_revision`
+/// ([`RegistryError::StaleRevision`] otherwise; the list statement's
+/// compare-and-set checks it again), and not an impersonation grant, whose
+/// list rows never change (`0009`): the registry's [`RegistryError::Guard`],
+/// on the stored row and before the gate, so it writes nothing whatever the
+/// mode.
+async fn stored_list_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+) -> Result<ServiceGrant, AdminWriteError> {
+    let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+    check_revision(before.revision, expected_revision)?;
+    if before.mode == GrantMode::Impersonation {
+        return Err(RegistryError::Guard.into());
+    }
+    Ok(before)
+}
+
+/// Adds the binding `binding_id` to the allowed bindings of the grant
+/// `grant_id` of `tenant_id` at `expected_revision`, and appends
+/// `service_grant.update` in the tenant; the returned row is the grant at
+/// its new revision (one more than `expected_revision`).
+///
+/// A widening write (D3: "adding an allowed binding to a grant"; the kind
+/// `service_grant_binding_add` of `docs/proposals/workload-admin-routes.md`
+/// is S3c-3a's), gated as [`update_service_grant`] is: after the stored
+/// grant's checks ([`RegistryError::NotFound`],
+/// [`RegistryError::StaleRevision`], an impersonation grant's
+/// [`RegistryError::Guard`]) and the list-set bound (a grant that already
+/// has [`MAX_LIST_SET_MEMBERS`] bindings is [`AdminWriteError::ListSetFull`]),
+/// all before the gate, it takes `acknowledge_widening`, the policy row
+/// `FOR SHARE` and the mode, so it applies only with
+/// `widening_second_approver` off (outcome `success_widening`) or
+/// single-actor with a requester who also holds instance `security_admin`
+/// (`success_single_actor`), and is
+/// [`AdminWriteError::SecondApproverRequired`] otherwise, writing nothing.
+/// Then the tenant must exist and be enabled. The registry writer and the
+/// database check the rest: a binding of the grant's tenant and actor
+/// (`service_grant_binding_binding_id_fkey`: another tenant's, another
+/// actor's or none is [`RegistryError::Invariant`]), not listed yet
+/// (`service_grant_binding_pkey`, [`RegistryError::AlreadyExists`]). The
+/// binding's status is not checked (a disabled binding authorizes nothing).
+pub async fn add_service_grant_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, grant_id, expected_revision): (&str, &str, i64),
+    binding_id: &str,
+    acknowledge_widening: bool,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let target = (tenant_id, grant_id, expected_revision);
+        let before = stored_list_grant(transaction, target).await?;
+        check_room(before.allowed_binding_ids.len())?;
+        let outcome =
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        let revision = registry::add_service_grant_binding(
+            &mut **transaction,
+            tenant_id,
+            grant_id,
+            expected_revision,
+            binding_id,
+        )
+        .await?;
+        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
+        let change = changed(
+            GRANT.update,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            revision,
+        );
+        let change = change.with_outcome(outcome);
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Removes the binding `binding_id` from the allowed bindings of the grant
+/// `grant_id` of `tenant_id` at `expected_revision`, and appends
+/// `service_grant.update` in the tenant with outcome `success`; the
+/// returned row is the grant at its new revision.
+///
+/// A list removal only narrows (D3: "applied directly"), so it takes no gate
+/// step, applies in a disabled tenant too (it still locks the tenant row
+/// `FOR SHARE`, as every write in a tenant), and needs no list-set bound.
+/// The stored grant is checked first as for [`add_service_grant_binding`]
+/// (an impersonation grant is [`RegistryError::Guard`]); a binding not
+/// listed is [`RegistryError::NotFound`]. The grant's last binding is
+/// removed here, but the deferred `0004` check (`service_grant_binding_keeps_one`)
+/// refuses the caller's commit with `SK001`, which
+/// [`RegistryError::from`] maps to [`RegistryError::Guard`] (409 `conflict`
+/// at commit), unless a binding is added in the same transaction first.
+pub async fn remove_service_grant_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, grant_id, expected_revision): (&str, &str, i64),
+    binding_id: &str,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        let target = (tenant_id, grant_id, expected_revision);
+        stored_list_grant(transaction, target).await?;
+        check_tenant(transaction, tenant_id, true).await?;
+        let revision = registry::remove_service_grant_binding(
+            &mut **transaction,
+            tenant_id,
+            grant_id,
+            expected_revision,
+            binding_id,
+        )
+        .await?;
+        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
+        let change = changed(
+            GRANT.update,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Adds the audience `resource_server_id` to the grant `grant_id` of
+/// `tenant_id` at `expected_revision`, and appends `service_grant.update`
+/// in the tenant; the returned row is the grant at its new revision.
+///
+/// A widening write gated as a grant update (R1, the user, 2026-12-04; the
+/// kind `service_grant_audience_add` is S3c-3a's), with the steps, the
+/// order and the outcomes of [`add_service_grant_binding`]: the stored
+/// grant's checks and the list-set bound (a grant that already has
+/// [`MAX_LIST_SET_MEMBERS`] audiences is [`AdminWriteError::ListSetFull`])
+/// before the gate, then the gate, then an enabled tenant. The registry
+/// writer and the database check the rest: an audience assigned to the
+/// tenant (`service_grant_resource_server_assignment_fkey`,
+/// [`RegistryError::Invariant`]) by an enabled assignment (the `0010`
+/// guard, [`RegistryError::Invariant`] with
+/// `service_grant_resource_server_assignment_active`, which locks the
+/// assignment `FOR SHARE` until the transaction ends), not listed yet
+/// (`service_grant_resource_server_pkey`, [`RegistryError::AlreadyExists`]).
+pub async fn add_service_grant_resource_server(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, grant_id, expected_revision): (&str, &str, i64),
+    resource_server_id: &str,
+    acknowledge_widening: bool,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let target = (tenant_id, grant_id, expected_revision);
+        let before = stored_list_grant(transaction, target).await?;
+        check_room(before.resource_server_ids.len())?;
+        let outcome =
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        let revision = registry::add_service_grant_resource_server(
+            &mut **transaction,
+            tenant_id,
+            grant_id,
+            expected_revision,
+            resource_server_id,
+        )
+        .await?;
+        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
+        let change = changed(
+            GRANT.update,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            revision,
+        );
+        let change = change.with_outcome(outcome);
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Removes the audience `resource_server_id` from the grant `grant_id` of
+/// `tenant_id` at `expected_revision`, and appends `service_grant.update`
+/// in the tenant with outcome `success`; the returned row is the grant at
+/// its new revision. Applied directly, as [`remove_service_grant_binding`]
+/// is (no gate step, a disabled tenant too, no bound), after the same
+/// stored grant's checks; an audience not listed is
+/// [`RegistryError::NotFound`]. A grant may have no audience left.
+pub async fn remove_service_grant_resource_server(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, grant_id, expected_revision): (&str, &str, i64),
+    resource_server_id: &str,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        let target = (tenant_id, grant_id, expected_revision);
+        stored_list_grant(transaction, target).await?;
+        check_tenant(transaction, tenant_id, true).await?;
+        let revision = registry::remove_service_grant_resource_server(
+            &mut **transaction,
+            tenant_id,
+            grant_id,
+            expected_revision,
+            resource_server_id,
+        )
+        .await?;
+        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
+        let change = changed(
+            GRANT.update,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
     })
     .await
 }
@@ -2315,5 +2669,33 @@ mod tests {
             check_revision(4, 3),
             Err(AdminWriteError::Registry(RegistryError::StaleRevision))
         ));
+    }
+
+    #[test]
+    fn the_list_set_bound_is_1024_members() {
+        assert_eq!(MAX_LIST_SET_MEMBERS, 1024);
+        // A create's input: up to the bound is accepted.
+        for members in [0, 1, MAX_LIST_SET_MEMBERS - 1, MAX_LIST_SET_MEMBERS] {
+            assert!(check_input_set(members).is_ok(), "{members}");
+        }
+        for members in [MAX_LIST_SET_MEMBERS + 1, usize::MAX] {
+            assert!(
+                matches!(
+                    check_input_set(members),
+                    Err(AdminWriteError::ListSetTooLarge)
+                ),
+                "{members}"
+            );
+        }
+        // An addition: room for one more below the bound only.
+        for members in [0, 1, MAX_LIST_SET_MEMBERS - 1] {
+            assert!(check_room(members).is_ok(), "{members}");
+        }
+        for members in [MAX_LIST_SET_MEMBERS, MAX_LIST_SET_MEMBERS + 1, usize::MAX] {
+            assert!(
+                matches!(check_room(members), Err(AdminWriteError::ListSetFull)),
+                "{members}"
+            );
+        }
     }
 }
