@@ -529,11 +529,11 @@ enrolled with the switch off guards it.
 | Command | Change **proposed (pick)** |
 | --- | --- |
 | `keygen` (new; ruled, 2026-12-19) | `keygen --out FILE --public-out FILE`, offline, Linux only; detail below |
-| `verify-challenge` | parses v2 `M`; prints both algorithms and both identities; the replacement key is given by **at most one** of `--new-recovery-key HEX` (Ed25519, where the switch is on) and `--new-recovery-key-file FILE` (a public key file): neither is exit 4, "not confirmed", as today; both is exit 2 (revised 2026-12-19, matching section 7) |
-| `sign` | the signing key by exactly one of `--seed-file FILE` (Ed25519) and `--key-file FILE` (the pair); the replacement key by the same two options as `verify-challenge` (revised 2026-12-19: `sign` checks the plan's `new_recovery_public_key` against it, as it does today against `--new-recovery-key HEX`, so a pair replacement needs the file option); the signing key's algorithm must be `M`'s `recovery_key_algorithm` and its public encoding `M`'s `recovery_public_key` (the format note's pick); signs randomized; verifies its own signature before writing |
+| `verify-challenge` | parses v2 `M`; prints both algorithms and both identities; the replacement key by `--new-recovery-key HEX` (Ed25519, where the switch is on) or `--new-recovery-key-file FILE` (a public key file); the two are **mutually exclusive** (both is exit 2) and **neither is required** here: with neither, today's partial confirmation holds (the help text in `args.rs`:193-203: the output names the value not given, `replacement_confirmed` is not yes, exit 4), as for a missing `--replacement-identity` or `--trust-anchor` (revised 2026-12-19, matching section 7) |
+| `sign` | the signing key by exactly one of `--seed-file FILE` (Ed25519) and `--key-file FILE` (the pair); the replacement key by **exactly one** of the same two mutually exclusive options (required here, as every value is today; neither is exit 2) (revised 2026-12-19: `sign` checks the plan's `new_recovery_public_key` against it, as it does today against `--new-recovery-key HEX`, so a pair replacement needs the file option); the signing key's algorithm must be `M`'s `recovery_key_algorithm` and its public encoding `M`'s `recovery_public_key` (the format note's pick); signs randomized; verifies its own signature before writing |
 | `verify-response` | `--recovery-key-file FILE` (a public key file; revised 2026-12-19, renamed from `--key-file` so that `--key-file` always names a secret) beside `--key HEX`; one `BadSignature` |
 | `preview`, `restore` | today they refuse a signature that is not 64 bytes (`cmd_preview.rs`:8, `cmd_restore.rs`:8; `operator/src/local/mod.rs`:556 holds `[u8; 64]`); the response artifact names no algorithm, so they accept the signature lengths this build supports instead (64 bytes where the Ed25519 switch is on, and 4729), and leave the check of the length against the stored algorithm to the service; in the cutover change (section 9; revised 2026-12-19) |
-| `bootstrap`, `issue-challenge`, `status --reconcile bootstrap` | `--recovery-key-file FILE` and `--new-recovery-key-file FILE` beside the HEX flags |
+| `bootstrap`, `issue-challenge`, `status --reconcile bootstrap` | `--recovery-key-file FILE` and `--new-recovery-key-file FILE` beside the HEX flags; `bootstrap` and `status --reconcile bootstrap` take the file flag **in the same PR** (the cutover, section 9) through **one shared parser**, because an uncertain bootstrap tells the operator to run `status --reconcile bootstrap` "with the same flags" (`cmd_bootstrap.rs`:24-29), and a bootstrap given the file flag must be reconcilable by it (revised 2026-12-19) |
 
 - **`keygen`** **proposed (pick)** in its detail:
   1. draws the 32-byte ML-DSA seed with `aws_lc_rs::rand::fill` and
@@ -634,8 +634,9 @@ schema **proposed (pick)** (revised 2026-12-19):
   the plain `TRUNCATE`; the test's list gains the history. A
   `BEFORE INSERT` trigger requires the new row's `epoch` to be the
   highest epoch plus one (1 for the first; under Appendix B, B1, the
-  trigger is created after the backfilled first row, which takes the
-  state's current epoch). A key is **current** when its epoch is
+  history is first seeded with the state's actual epoch and the trigger
+  is enabled only after that, so a database at epoch 3 next inserts
+  epoch 4). A key is **current** when its epoch is
   `recovery_state.recovery_key_epoch` and **retired** when its epoch is
   lower; there is no `retired_at`, so "at most one unretired row" holds
   by construction. The time of a retirement is in the restore's audit
@@ -898,7 +899,9 @@ and 6). The new cases **proposed (pick)**:
 | key file of at most 256 bytes that starts with `skyoauth-recovery-key-v` but not with a version this build reads | 1 | `--key-file: unknown key file version` |
 | key file, any other layout error (a file without that prefix included) | 1 | `--key-file: the file is not a recovery key file` |
 | seed or scalar refused by the provider | 1 | `--key-file: the key is not valid` |
-| both or neither of `--seed-file` and `--key-file`; both or neither of `--new-recovery-key` and `--new-recovery-key-file` (`sign`; `verify-challenge` allows neither, exit 4 as today) | 2 | usage |
+| `sign`: both or neither of `--seed-file` and `--key-file`, or neither of `--new-recovery-key` and `--new-recovery-key-file` | 2 | usage |
+| `sign` or `verify-challenge`: both `--new-recovery-key` and `--new-recovery-key-file` (mutually exclusive in both commands) | 2 | usage |
+| `verify-challenge`: neither replacement-key option (nor any other value it can be given) | 4 | today's partial confirmation: the value not given is named, not confirmed |
 | key type not `M`'s `recovery_key_algorithm` | 1 | `refused (KeyAlgorithm)` |
 | key's public encoding not `M`'s `recovery_public_key` | 1 | `refused (KeyMismatch)` |
 | the replacement key given is not `M`'s `new_recovery_public_key` | 1 | as today's expectation refusal |
@@ -1009,6 +1012,12 @@ Writing these tests is the test session's job; this is the list.
   today's schema holding an Ed25519 row, and on one with an `ed25519`
   row, fails with the **eligibility error** (the test matches that
   variant), and `_sqlx_migrations` is unchanged after each.
+- **A lost bootstrap reply, then reconciliation** (revised 2026-12-19):
+  `bootstrap --recovery-key-file` whose reply is lost after the commit
+  (the connection dropped before the reply is read) exits as uncertain
+  and prints the reconcile hint; `status --reconcile bootstrap` with the
+  same flags, the file flag included, gives `Matches`; with another
+  pair's file it gives a mismatch; in the same PR as the file flag.
 - **The replacement key at `sign`**: the move from Ed25519 to a pair
   (`--seed-file` with `--new-recovery-key-file`) and a later rotation
   from a pair to a pair (`--key-file` with `--new-recovery-key-file`),
@@ -1079,13 +1088,35 @@ move together.
 | --- | --- | --- |
 | 1a | Pair primitives, nothing switched over: `aws-lc-rs` as a direct dependency of `skyoauth-service` and `skyoauth-operator` (approved by the lead, 2026-12-19: `=1.19.0`, `default-features = false`, `features = ["aws-lc-sys"]`, the migration plan's PR 3 line, no version bump; `Cargo.lock` gains dependency edges only, no package, shown in the PR's lock diff); the public encoding with the weak-key guard and the service's `check_ec`, the signature encoding, the pair verifier, the identity, in both crates; the operator's pair signer from seeds; the key file and public key file parsers in the library crate (`skyoauth_operator::recovery`); the vendored Wycheproof files and `weak_key.v1.json`, `pair_key.v1.json`, `p384_point.v1.json`, `recovery_identity.v1.json`, `key_file.v1.json` with their readers | about 800 to 1100 |
 | 1b | The v2 codec, unused by the binaries: the v2 `C` and `M` encoder and parser in both crates (the eleven-member plan, the `kind` member), and Ed25519 signing and verification over v2 `M`, beside v1; `challenge.v2.json` and `signature.v2.json` | about 500 to 700 |
-| 2 | The cutover, service and workstation together: the schema (`0005` amended in place: algorithm, generated identity, `recovery_key_history`, triggers, deferred foreign key and constraint trigger; the runtime grants); bootstrap, v2-only issue, preview and restore, rotation and history, no-downgrade, the new error variants, the transport's required members and `status`, `local_transport.v2.json`; the operator's strict reply parser (`operator/src/local/wire.rs`, which takes each reply's members exactly and in order) for the new request members and the new `status` members, in step with the service's encoder; the `ed25519-recovery` switch, on by default, and the separate switch-off test build (section 6); the workstation's v2 `verify-challenge` and `sign` (`--key-file`, the replacement-key options), `--recovery-key-file` and `--new-recovery-key-file` on `bootstrap`, `issue-challenge` and `verify-response`, and the per-algorithm signature length of `preview` and `restore`; `tests/demo/m1a_5.rs` and the operator tests moved to v2 in the same PR, and the whole flow (bootstrap, issue, verify, sign, preview, restore, a second rotation) run for Ed25519 and for the pair; the protected tests below, in lockstep | about 1000 |
-| 3 | `keygen`; `status --reconcile bootstrap`'s file flag; exit codes and help text; the contracts and proposals of section 5; the demo's `keygen` step | about 500, of which about 200 docs |
+| 2 | The cutover, service and workstation together: the schema (`0005` amended in place: algorithm, generated identity, `recovery_key_history`, triggers, deferred foreign key and constraint trigger; the runtime grants); bootstrap, v2-only issue, preview and restore, rotation and history, no-downgrade, the new error variants, the transport's required members and `status`, `local_transport.v2.json`; the operator's strict reply parser (`operator/src/local/wire.rs`, which takes each reply's members exactly and in order) for the new request members and the new `status` members, in step with the service's encoder; the `ed25519-recovery` switch, on by default, and the separate switch-off test build (section 6); the workstation's v2 `verify-challenge` and `sign` (`--key-file`, the replacement-key options), `--recovery-key-file` and `--new-recovery-key-file` on `bootstrap`, `status --reconcile bootstrap` (the same flags as `bootstrap`, one shared parser), `issue-challenge` and `verify-response`, and the per-algorithm signature length of `preview` and `restore`; `tests/demo/m1a_5.rs` and the operator tests moved to v2 in the same PR, and the whole flow (bootstrap, issue, verify, sign, preview, restore, a second rotation) run for Ed25519 and for the pair; the protected tests below, in lockstep | about 1000 |
+| 3 | `keygen`; exit codes and help text (the reconcile file flag moved to PR 2, revised 2026-12-19); the contracts and proposals of section 5; the demo's `keygen` step | about 500, of which about 200 docs |
 
 Then the **release-time change** (section 6), a T13.11 sub-item before
 the first tag: the switch off by default and refused by the release
 feature guard, the tightened `recovery_state` `CHECK`, the eligibility
 check in `migrate`, and its acceptance test; about 150 lines.
+
+**What PR 1a needs from the lead** (revised 2026-12-19). The direct
+dependency stands as approved (`aws-lc-rs` `=1.19.0`,
+`default-features = false`, `features = ["aws-lc-sys"]`, no version
+bump). Beyond it, PR 1a asks the lead for:
+
+- the **lock diff** check at review: dependency edges only. If the
+  lock would gain a package or a feature beyond the approved line (for
+  example `prebuilt-nasm`, which the spike enabled and the repository
+  does not need on Linux), PR 1a stops and asks rather than adding it;
+- **vendoring third-party vector files**: the Wycheproof JSON files and
+  the NIST ACVP FIPS 204 vectors, with their source revision and
+  licence noted beside them (section 8 still marks their source and
+  licence "to verify");
+- where the **offline generator** of `weak_key.v1.json`'s forged
+  signatures lives: recorded beside the fixture outside the build, or
+  committed as a script; a pick for the lead (section 8);
+- the **sign-off on TEST's fixture files** under tests/conformance that
+  PR 1a's tests read (section 9, "Protected tests in PR 2", applies the
+  same way).
+
+Nothing else in PR 1a changes a contract, a schema, a wire or a binary.
 
 ### Protected tests in PR 2
 
@@ -1204,9 +1235,11 @@ lead):
   untagged databases recreated), or option B1 (a tagged Ed25519 alpha,
   moved by restoration on a hybrid-aware alpha) or B2 (the format note's
   verify-only Ed25519 path in the release).
-- **Question 9, the timing of PR 2 against the first tag**: under the
-  recommended plan, `0005` is amended in place, since PR 2 merges before
-  the first tag; under B1 or B2, a forward migration (Appendix B).
+- **Question 9, the timing of PR 2 against the first tag**: if PR 2
+  merges before the first tag, as the recommended plan has it, `0005` is
+  amended in place (untagged alpha databases are recreated); if a tag
+  comes first (B1 or B2), the schema arrives by a forward migration
+  (Appendix B).
 
 For the lead, smaller picks this revision makes: the feature name
 `ed25519-recovery`; the service's `check_ec` beside the provider's
@@ -1337,12 +1370,27 @@ accepts", the brief). Differences from section 6:
   `E'\n'` in the preimage), adds the foreign key, then drops the
   default; tracking of retired keys starts at that migration (section
   5);
-- the backfilled row takes the state's **current** epoch, which may be
-  above 1; so the migration creates the history's BEFORE INSERT
-  epoch trigger (each row's epoch one above the last) **after** the
-  backfill, and the deferred constraint trigger (section 5, "No history
-  row ahead of the state") holds at its commit because the backfill
-  sets the history's maximum to the state's epoch (revised 2026-12-19);
+- **epoch seeding** (revised 2026-12-19). The insert-order trigger's
+  first-insert rule (an empty history takes epoch 1) would conflict
+  with the foreign key on a database already rotated: a state at epoch
+  3 needs a history row `(3, identity)`, not `(1, identity)`. So the
+  migration, in this order: (a) creates the history with no
+  insert-order trigger; (b) seeds it with the **actual** epoch,
+  `INSERT INTO recovery_key_history (epoch, ...) SELECT
+  recovery_key_epoch, ... FROM recovery_state` (no row when there is no
+  state); (c) adds the foreign key; (d) only then creates and enables
+  the BEFORE INSERT insert-order trigger, which from then on requires
+  the highest epoch plus one, so the next rotation of that database
+  inserts epoch 4. Epochs 1 and 2 have no rows: those keys were retired
+  before tracking began (section 5). The deferred constraint trigger
+  (section 5, "No history row ahead of the state") holds at the
+  migration's commit because the seed sets the history's maximum to
+  the state's epoch. Test, named
+  `b1_seeds_the_current_epoch_and_the_next_rotation_inserts_the_next`:
+  a database at the alpha's schema rotated twice (state at epoch 3) is
+  migrated; the history holds one row, epoch 3, the state's key; a
+  restore then inserts epoch 4 and moves the state to 4; and an insert
+  at epoch 1, at 3 and at 5 is refused by the trigger;
 - the release's tightened `CHECK` is a forward migration too, the
   **first new migration of that release**, so that its refusal of an
   Ed25519 row stops the run before any other new migration applies
