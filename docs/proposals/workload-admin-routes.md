@@ -1,6 +1,9 @@
 # Proposal: the served admin routes of the workload chain (T13.8, S3c and S10)
 
-Status: proposal, drafted 2026-12-19 for the lead's review. No code,
+Status: proposal, drafted 2026-12-19 for the lead's review, revised the
+same day after it: the lead's rulings on OQ-WR-1 to OQ-WR-9 and OQ-WR-12
+are recorded under [Open questions](#open-questions), and OQ-WR-10 and
+OQ-WR-11 are put to the user. No code,
 contract, migration or test change in this PR; no task box is ticked by
 it. It plans the served routes of the workload provisioning objects
 (tenants, workload and service principals, service identities, principal
@@ -32,10 +35,12 @@ for the shape of a new gated kind, and
   of every tenant-scoped kind (lead, 2026-12-11; tasks:1082, item (b)).
   Pre-beta migrations are amended in place (the user, 2026-11-23;
   [second-approver flow](second-approver-gated-writes.md), Status).
-- **For the lead:** every **(pick)** below and OQ-WR-1 to OQ-WR-12 marked
-  "lead" under [Open questions](#open-questions).
-- **For the user:** OQ-WR-10 (the residual of the user's D3) and
-  OQ-WR-11 (the pending exit code, still a lead interim).
+- **Ruled by the lead (2026-12-19):** OQ-WR-1 to OQ-WR-9 and OQ-WR-12
+  (see [Open questions](#open-questions)). Every **(pick)** below that no
+  ruling names stays for the lead's review of the slice that builds it.
+- **Put to the user, through the lead:** OQ-WR-10 (the residual of the
+  user's D3; the lead's position confirms D3) and OQ-WR-11 (the pending
+  exit code, still a lead interim).
 
 ## Scope
 
@@ -46,8 +51,10 @@ have no served route yet. The explicit roles, the trust sources and the
 keyset versions are served already (S4-2, S4-3, S5d) and are not
 replanned. Out of scope: the M1b part of T13.8, the keyset parent's create
 and update (no writer, no kind; `service/src/admin_http/mod.rs`:88-100),
-the tenant-scope egress read (it needs the tenant read class of OQ-WR-6,
-and is then a small follow-up), import and export (T10.5), and S9c.
+the tenant-scope egress read (a small follow-up: it keeps its own class,
+the tenant's `trust_admin` or `auditor`, public-api §7.1, and reuses the
+lookup helper S10a-5 adds for the tenant read, OQ-WR-6), import and
+export (T10.5), and S9c.
 
 ## What exists today
 
@@ -83,9 +90,12 @@ writing nothing: no grant operation kind exists
    (`service/src/persistence/registry/grant.rs`:166, :235), `pub(super)`
    under `expect(dead_code)`, reached only by tests through
    `test_support` (`registry/mod.rs`:398-407). No registry delete of a
-   binding exists (the only `DELETE`s are the checker tenant, grant and
-   service identity list rows and the grant itself; `grant.rs`:119, :589,
-   :788, `audience.rs`:341). The audit actions exist
+   binding exists (the only `DELETE`s are the list row removal of the
+   `list_remove!` macro, `grant.rs`:119, used for the grant's binding and
+   audience rows and the service identity's audiences; the grant delete,
+   :589-593; and the checker tenant row, `audience.rs`:341; the `DELETE`
+   at `grant.rs`:788 is the macro's expected text in a unit test). The
+   audit actions exist
    (`principal_binding.create` to `.update`,
    `registry/event_actions.rs`:122-126), and so does the `0006` guard
    that a binding is deleted only when disabled
@@ -106,7 +116,8 @@ writing nothing: no grant operation kind exists
    per resource server (public-api §7.1 rows `/admin/v1/resource-servers/{id}/tenant-assignments`,
    `/checker-identities`, `/actions`).
 5. **The `secret_namespace` generator** (IR-034): `crate::ids` has no
-   kind for it (`service/src/ids.rs`:97-104).
+   kind for it (`service/src/ids.rs`:97-104). Its form is ruled
+   (OQ-WR-2); S10a-6 adds it.
 
 ## Slice names
 
@@ -117,15 +128,16 @@ recorded that S3b to S10b were named nowhere beyond those splits
 points here). This
 proposal keeps every name already used for merged work, as the git
 history and the documents use it, and defines the three still open
-(**pick**):
+(OQ-WR-5, ruled by the lead, 2026-12-19; the tasks call them proposed
+until this proposal merges):
 
 | Slice | Meaning | State | Where used |
 | --- | --- | --- | --- |
 | S2a | the egress allowlist writer | merged (#161) | tasks:1038 |
 | S3a | the audited workload writes of `crate::admin` | merged (#154) | `admin_http/mod.rs`:88 |
 | S3b | service identity and grant writes, library level | merged (#235) | `admin/mod.rs`; demo :82 |
-| **S3c** | **defined here:** the audited principal binding writes, the grant's binding and audience set writes, and the grant and binding operation kinds (library) | not started | tasks:1038; open rulings R1; demo :82, :584 |
-| S4 | the admin read router (#162) and write router S4-0 to S4-3 (#283, #322, #288) | merged | tasks:1039 |
+| **S3c** | **defined here:** the lock order of the gated tenant writes, the audited principal binding writes, the grant's binding and audience set writes, and the grant and binding operation kinds (library) | not started | tasks:1038; open rulings R1; demo :82, :584 |
+| S4 | the admin read router (#162); the write router's request layer S4-0 (`admin_http/mod.rs`:3, :178; its PR number not verified) and S4-1 to S4-3 (#283, #322, #288) | merged | tasks:1039 |
 | S5 | operators: S5b writes, S5c kinds (#305), S5d routes (#313) | merged | tasks:187 |
 | S6 | folded into S7b (lead, 2026-12-12) | n/a | tasks:1033 |
 | S7 | the admin listener: S7a, S7b-1 to S7b-4 (#393, #398, #399) | merged | tasks:1033 |
@@ -136,7 +148,8 @@ history and the documents use it, and defines the three still open
 
 S10 is "the T13.8 chain", as the demo proposal guessed (demo :82): S10a
 serves the workload provisioning routes, S10b drives them. A slice's PRs
-are numbered S3c-1, S10a-1 and so on, as S9b's were.
+are numbered S3c-1, S10a-1 and so on, as S9b's were; S3c-0 and S10-0 come
+before their slice's first.
 
 ## Conventions every new route keeps
 
@@ -176,7 +189,25 @@ to API-162):
   own ID; the route checks that a path's parent matches the row
   (`admin/mod.rs`:531-534): a mismatch is 404 `not_found`, after the
   library call authorized the caller, rolling back, as for a keyset
-  version on another keyset (`admin_http/mod.rs`:950).
+  version on another keyset (`admin_http/mod.rs`:950). A value the path
+  gives is never a body member (**pick**): a `tenant_id` in a body on a
+  `/tenants/{tenant}/...` path, or a `resource_server_id` in an action,
+  assignment or checker create under `/resource-servers/{rs}`, is an
+  unknown member, 400 `invalid_request` in the extractor, before any row
+  is read; the library input takes the path's value. A `tenant_id` that
+  names another object's tenant (an assignment's, a checker set member) is
+  a body member, as the tables say.
+- **List sets are bounded (pick).** A grant's binding and audience sets, a
+  service identity's audiences and a checker's tenants hold at most 1,024
+  members each: a create body over it is 400 `invalid_request`, an
+  addition to a full set 409 `conflict` (the stored state's), checked by
+  the library (S3c-2; before the gate, for a gated write). So an object, its write answer and a plan
+  that carries it ([What is gated](#what-is-gated-and-why), "Plans") stay
+  well under the client's 1 MiB caps with generated IDs. A row written
+  outside the service (SQL, a restore) can still hold more: its answer
+  over 1 MiB is the client's failure of its phase, exit 6 after a read and
+  exit 5 after a sent write, whose outcome is then unknown
+  ([remote client](operator-cli-remote.md), "Caps per route").
 - **Operations.** A pending write's digest is the canonical request digest
   of OQ-API-14 over the kind, the tenant, the expected revision, the
   expiry and the plan's canonical text (`service/src/operation/digest.rs`);
@@ -196,9 +227,14 @@ Paths follow OQ-API-11's sibling reading (public-api §7.1). Single-object
 paths (`/{id}`) and the list-set paths are not yet contract rows: the
 contract PR S10-0 adds them (see [Slice plan](#slice-plan)). "Gate"
 says: **direct** (never pending), **gated** (422 without
-`acknowledge_widening`; 201 or 200 applied with the toggle off or under
-single-actor mode; 202 pending otherwise), **open** (D3's open group:
-direct while the toggle is on, the recorded residual). Every write's
+`acknowledge_widening`; 201 or 200 applied with the toggle off, or with
+it on under `single_actor_mode` when the tenant's `trust_admin` who
+requests also holds instance `security_admin` (`success_single_actor`);
+202 pending otherwise, a single-actor request by a `trust_admin` without
+instance `security_admin` included, which the library refuses with
+`SecondApproverRequired` until S3c-3a or S3c-3b adds its kind, before
+these routes exist; `workload.rs`:1584-1589), **open** (D3's open group: direct while the
+toggle is on, the recorded residual). Every write's
 refusals are its library errors through the mapping of
 `admin_http/mod.rs`:932-1020; the "Errors" column names only what is
 specific.
@@ -208,19 +244,27 @@ specific.
 | Method | Path | Body | Success | Gate | Errors |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/admin/v1/tenants` | (query `limit`, `after`) | 200 page `tenants` | read | |
-| POST | `/admin/v1/tenants` | `name`, `status` | 201 | not gated | **not served until OQ-WR-2 is ruled** |
-| GET | `/admin/v1/tenants/{tenant}` | | 200 tenant | read: instance `security_admin` or any tenant role of `{tenant}` (OQ-WR-6) | 404 |
-| PATCH | `/admin/v1/tenants/{tenant}` | `name`, `status`, `expected_revision` | 200 | not gated | 409 `tenant_disabled` for a renaming write to a disabled tenant |
+| POST | `/admin/v1/tenants` | `name`, `status` | 201 | not gated | served from S10a-6, with the generator OQ-WR-2 rules (`secret_namespace` generated, never a body member) |
+| GET | `/admin/v1/tenants/{tenant}` | | 200 tenant | read: instance `security_admin` or any tenant role of `{tenant}`, whatever the tenant's status (OQ-WR-6) | 404 |
+| PATCH | `/admin/v1/tenants/{tenant}` | `name`, `status`, `expected_revision` | 200 | not gated (an enable is open) | 409 `tenant_disabled` for a renaming write to a disabled tenant |
 | GET, POST | `/admin/v1/resource-servers` | create: `audience`, `name`, `allowed_profiles`, `scopes`, `constraint_versions`, `status` | 200 page; 201 | open | 409 `conflict` for a taken audience |
 | GET, PATCH | `/admin/v1/resource-servers/{rs}` | `name`, `allowed_profiles`, `scopes`, `constraint_versions`, `status`, `expected_revision` (`audience` immutable) | 200 | open | |
 | GET, POST | `/admin/v1/resource-servers/{rs}/tenant-assignments` | create: `tenant_id`, `allowed_profiles`, `allowed_scopes`, `constraint_versions`, `status` | 200 page; 201 | open | 409 `tenant_disabled` (the assignment's tenant) |
 | GET, PATCH | `.../tenant-assignments/{assignment}` | `allowed_profiles`, `allowed_scopes`, `constraint_versions`, `status`, `expected_revision` | 200 | open | 404 another server's assignment |
-| GET, POST | `/admin/v1/resource-servers/{rs}/checker-identities` | create: `public_key_der` (canonical unpadded base64url of the DER SPKI, as an enrollment's), `status` | 200 page; 201 | open | 400 a key `canonical_public_identity` refuses, or whose algorithm the policy refuses |
+| GET, POST | `/admin/v1/resource-servers/{rs}/checker-identities` | create: `public_key_der` (canonical unpadded base64url of the DER SPKI, as an enrollment's), `status` | 200 page; 201 | open | 400 a key `canonical_public_identity` refuses, or whose algorithm the policy refuses (both after the authorization) |
 | GET, PATCH | `.../checker-identities/{checker}` | `public_key_der` (`null` keeps the key; a value rotates it), `status`, `expected_revision` | 200 | open | as above |
 | POST | `.../checker-identities/{checker}/tenants` | `tenant_id`, `expected_revision` | 200 checker | open | 409 `tenant_disabled` |
 | DELETE | `.../checker-identities/{checker}/tenants/{tenant}` | `expected_revision` | 200 checker | direct (narrows) | 404 a tenant not in the set |
 | GET, POST | `/admin/v1/resource-servers/{rs}/actions` | create: `action_name`, `required_scopes`, `accepted_profiles`, `required_resource_dimensions`, `live_check_required`, `status` | 200 page; 201 | open | |
 | GET, PATCH | `.../actions/{action}` | the five mutable members and `expected_revision` | 200 | open | |
+
+A `{rs}` that does not exist is 404 `not_found` on every route under it,
+never a 409 or an empty page (**pick**): a list reads the server in its
+snapshot after the role check and before the page; a create's
+foreign-key refusal on the path's server (`Invariant` `ForeignKey` naming
+the child table's resource server key, which the library reaches only
+after it authorized the caller) is mapped to 404 by the route, rolling
+back; a child of another server is the parent rule's 404 above.
 
 The tenant object is `{"id","name","secret_namespace","status",
 "created_at","revision","single_actor_mode","widening_second_approver"}`:
@@ -235,21 +279,21 @@ a member of a write body.
 | Method | Path | Body | Success | Gate | Errors |
 | --- | --- | --- | --- | --- | --- |
 | GET, POST | `/admin/v1/tenants/{tenant}/principals` | create (a workload principal only): `name`, `status` | 200 page; 201 | not gated | 409 `conflict` a taken name; 409 `tenant_disabled` |
-| GET, PATCH | `.../principals/{principal}` | `name`, `status`, `expected_revision` | 200 | not gated (an enable is open) | 403 a human principal (`PrincipalKindNotAllowed`) |
+| GET, PATCH | `.../principals/{principal}` | `name`, `status`, `expected_revision` | 200 | not gated (an enable is open) | 404 a human principal, to the `GET` and the `PATCH` alike (the `PATCH`'s `PrincipalKindNotAllowed`, which the library returns after it authorized the caller and before the revision check, mapped to 404 by the route; **pick**) |
 | GET, POST | `/admin/v1/tenants/{tenant}/services` | `name`, `max_scopes`, `max_resource_constraints`, `resource_server_ids`, `status` | 200 page; 201 the service identity | open | 409 `conflict` (an audience not assigned by an enabled assignment: `Invariant`) |
 | GET, PATCH | `.../services/{service}` | `name`, `max_scopes`, `max_resource_constraints`, `status`, `expected_revision` | 200 | open | |
 | POST | `.../services/{service}/audiences` | `resource_server_id`, `expected_revision` | 200 identity | open | 409 `tenant_disabled` |
 | DELETE | `.../services/{service}/audiences/{rs}` | `expected_revision` | 200 identity | direct | 404 not listed |
 | GET, POST | `/admin/v1/tenants/{tenant}/bindings` | `name`, `trust_source_id`, `profile`, `claim_match_policy`, `workload_principal_id`, `status` | 200 page; 201 or 202 | gated (`principal_binding_create`) | 400 a missing required predicate (`RequiredPredicate`) |
 | GET, PATCH | `.../bindings/{binding}` | `name`, `profile`, `claim_match_policy`, `status`, `expected_revision` | 200 or 202 | disable-only: direct; any other: gated (`principal_binding_update`) | as create |
-| DELETE | `.../bindings/{binding}` | `expected_revision` | 200 (the removed binding) or 202 | gated (`principal_binding_delete`) | 409 `conflict` an enabled binding (`0006`) or one a grant lists (foreign key) |
+| DELETE | `.../bindings/{binding}` | `expected_revision` | 200 (the removed binding) or 202 | gated (`principal_binding_delete`) | 409 `conflict` an enabled binding (`0006`) or a referenced one (see [The binding delete](#the-binding-delete)); at the approve, 409 `not_approvable` for either |
 | GET, POST | `/admin/v1/tenants/{tenant}/grants` | the `GrantCreate` members (`workload.rs`:241-257), `valid_until` as microseconds or `null` | 200 page; 201 or 202 | gated (`service_grant_create`), but a dormant impersonation create: direct | 409 an empty binding set (`Guard`) |
 | GET, PATCH | `.../grants/{grant}` | `name`, `scopes`, `default_scopes`, `resource_constraints`, `max_ttl`, `valid_until`, `status`, `activation_state`, `expected_revision` | 200 or 202 | disable-only: direct; any other: gated (`service_grant_update`) | 409 `conflict` an impersonation grant (`0009`) |
 | DELETE | `.../grants/{grant}` | `expected_revision` | 200 or 202 | gated (`service_grant_delete`) | 409 `conflict` an enabled or impersonation grant |
-| POST | `.../grants/{grant}/bindings` | `binding_id`, `expected_revision` | 200 grant or 202 | gated (`service_grant_binding_add`) | 409 `conflict` another actor's binding (foreign key) or one listed |
-| DELETE | `.../grants/{grant}/bindings/{binding}` | `expected_revision` | 200 grant | direct (a list removal) | 409 `conflict` at commit for the last binding (`SK001`) |
-| POST | `.../grants/{grant}/audiences` | `resource_server_id`, `expected_revision` | 200 grant or 202 | gated (`service_grant_audience_add`, R1) | 409 `conflict` an audience not assigned or by a disabled assignment (`0010`) |
-| DELETE | `.../grants/{grant}/audiences/{rs}` | `expected_revision` | 200 grant | direct | 404 not listed |
+| POST | `.../grants/{grant}/bindings` | `binding_id`, `expected_revision` | 200 grant or 202 | gated (`service_grant_binding_add`) | 409 `conflict` another actor's binding (foreign key), one listed, a full set, or an impersonation grant (`0009`: `Guard` on the stored row, before the gate) |
+| DELETE | `.../grants/{grant}/bindings/{binding}` | `expected_revision` | 200 grant | direct (a list removal) | 409 `conflict` at commit for the last binding (`SK001`), or an impersonation grant (`Guard`, as above) |
+| POST | `.../grants/{grant}/audiences` | `resource_server_id`, `expected_revision` | 200 grant or 202 | gated (`service_grant_audience_add`, R1) | 409 `conflict` an audience not assigned or by a disabled assignment (`0010`), a full set, or an impersonation grant (`Guard`, as above) |
+| DELETE | `.../grants/{grant}/audiences/{rs}` | `expected_revision` | 200 grant | direct | 404 not listed; 409 `conflict` an impersonation grant (`Guard`, as above) |
 
 Every gated route also takes the optional `acknowledge_widening`; a direct
 one refuses it as an unknown member (**pick**: unlike the egress status
@@ -262,7 +306,13 @@ answer is the parent object at its new revision (one more than
 (its ID is the principal's); the principal is read at
 `.../principals/{id}` (**pick**). A principals list lists workload and
 service principals; a human principal is 404 to a `trust_admin`'s read
-(**pick**: outside the role's reach, as an out-of-scope ID).
+and to its `PATCH`, the same bytes as an ID no row holds (**pick**:
+outside the role's reach, as an out-of-scope ID, so neither route tells
+a human principal's ID from a missing one). A list-set write appends
+`service_grant.update` with the gate's outcome (`success` for a removal),
+as the service identity's and the checker's set writes append their
+`.update` (`workload.rs`:1523, :1300); the action table has no `.add` or
+`.remove` action (`registry/event_actions.rs`:142-146), and none is added.
 
 The list-set routes and the `DELETE` bodies are this proposal's reading of
 the contract rows (OQ-WR-7, OQ-WR-8).
@@ -297,10 +347,9 @@ classification is the library's, on the stored row compared in the
 database (`jsonb` equality, as `update_service_grant` does today,
 `workload.rs`:1655-1707); a route never classifies. A write that changes
 nothing but is not disable-only (an enable of an enabled grant) is
-widening, as for every gated family. Every gated request still runs
-every check the direct write runs before it goes pending (the egress
-precedent, `admin/mod.rs`:385-398), and the approve runs them again from
-the plan.
+widening, as for every gated family. A pending request runs exactly the
+checks and takes exactly the locks of [The pending path](#the-pending-path),
+and the approve runs the direct write's checks again from the plan.
 
 **The second approver.** A pending kind here is a tenant operation, so
 its requester is the tenant's `trust_admin` (the kind's `requester_role`,
@@ -308,33 +357,188 @@ its requester is the tenant's `trust_admin` (the kind's `requester_role`,
 distinct instance `security_admin` (IR-054), at
 `POST /admin/v1/tenants/{tenant}/operations/{operation}/approve`. Under
 `single_actor_mode` a `trust_admin` that also holds instance
-`security_admin` applies at once (`success_single_actor`; Q4). The
+`security_admin` applies at once (`success_single_actor`; Q4); one that
+does not goes pending, as without `single_actor_mode`
+(`trust/write.rs`:268-280). The
 approve re-reads the tenant `FOR SHARE` after the operator rows and the
 operation row and before the write's own checks, 409 `tenant_disabled`
 for a disabled tenant with the operation left pending; cancel and reject
 read none (tasks:1082, item (b)). A plan the stored state now refuses (a
 grant or binding moved, a name or ID taken, a binding of another actor,
 an assignment disabled since the request, a grant enabled since a
-delete's request) is 409 `not_approvable`, as for every kind since the
-lead's ruling of 2026-12-12.
+delete's request, a binding referenced since a delete's request) is 409
+`not_approvable`, as for every kind since the lead's ruling of
+2026-12-12.
 
-**Plans (pick, as the egress plans, `operation/egress_plan.rs`:1-20).**
-Each holds `requester_credential_id` and exactly its members, bounded as
-the request body is: a create's generated ID and the create's members
-(`principal_binding_create`: the binding; `service_grant_create`: the
-grant with `allowed_binding_ids` and `resource_server_ids`); an update's
-object ID and the full new mutable members; a delete's object ID; an
-add's parent ID and member ID. The expected revision is the envelope's
-(`expected_revision`, 0 for a create). The approver reads the plan as
-canonical text in the operation read.
+**Plans (pick, as the egress and trust source plans,
+`operation/egress_plan.rs`:1-20, `operation/source_plan.rs`:1-19).**
+Each holds `requester_credential_id` and exactly its members: a create's
+generated ID and the create's members (`principal_binding_create`: the
+binding; `service_grant_create`: the grant with `allowed_binding_ids` and
+`resource_server_ids`); an update's object ID, the full new mutable
+members, `changed` (the members that differ from the stored row, sorted
+byte-wise, as a `trust_source_update` plan's, `source_plan.rs`:144-155)
+and `prior` (the stored values of the members `changed` names); a
+delete's object ID and the stored object (**pick**, for the reason
+below); an add's parent ID and member ID, with the parent grant's stored
+object and, for `service_grant_binding_add`, the binding's stored object
+and its revision. The expected revision is the envelope's
+(`expected_revision`: 0 for a create, the grant's for an add). The
+approver reads the plan as canonical text in the operation read.
 
-**Locks.** A pending grant or binding write creates an
-`administrative_operation`, so it takes the `0005` order ("What 0005
-adds", `service/migrations/README.md`), which the tenant step of
-`crate::admin` does not follow: it locks the tenant `FOR SHARE` before
-the domain rows (`admin/mod.rs`:513-527). S3c-3a reconciles the two
-(take the tenant row once, in its `0005` place) and amends the README's
-lock order; it is text, not a migration (**inferred**).
+The approver sees what it approves in the plan alone (the lead,
+2026-12-19, with OQ-WR-1): an instance `security_admin` cannot read a
+grant or a binding, which public-api §7.1 gives to the tenant's
+`trust_admin` only (the `/bindings` and `/grants` rows), and no read
+class is added for it. A stored object in a plan is the object as its
+read renders it ([Reads and paging](#reads-and-paging)), but for its
+free-form JSON. That JSON, a grant's `resource_constraints` in the new
+members, in `prior` or in a stored grant, is stored as its JSON text (a
+JSON string, `serde_json`'s compact form), as a source plan stores
+`proof_bounds` (`source_plan.rs`:8-17): the plan's canonical digest
+accepts no number but an `i64` (`operation/digest.rs`:16-17, :179), and
+a constraint may hold any JSON number. A binding's `claim_match_policy`
+is a map of strings (`registry/model.rs`:1074) and stays an object;
+`valid_until` is integer microseconds or `null`. At the approve, each
+stored object the plan carries is read again under its lock
+([The pending path](#the-pending-path)): another revision than the
+plan's is 409 `not_approvable` (it moved since the request; the
+operation stays pending); the plan's revision with other content, or a
+`prior` or `changed` that is not the locked row's, is `PlanIntegrity`
+(500), as a keyset enable's keyset or fingerprint unequal to the plan's
+(`operation/mod.rs`:158-161; **inferred**: a revision has one content,
+so only a plan written outside the service can differ). A plan is
+bounded by its request body and the stored objects it carries, which the
+list-set bound keeps under the client's 1 MiB caps
+([Conventions](#conventions-every-new-route-keeps)).
+
+### The pending path
+
+The pending request of each new kind runs these steps in its savepoint,
+in this order (**pick**, after the trust source and keyset pending paths,
+`trust/source.rs`:295-379, and the egress pending enable, which locks no
+domain row, `admin/mod.rs`:392-400):
+
+1. the isolation check, `READ COMMITTED`;
+2. the operator rows `FOR SHARE` in the `0005` order, with the
+   requester's instance `security_admin` binding, if any, in the same
+   statement (`authorize_gated_identity`, `trust/write.rs`:145);
+3. an update, a delete or a list-set write: the stored grant or binding
+   by tenant and ID, without a lock (the plan pins its revision; the
+   approve locks it), another revision being `StaleRevision`; then,
+   before the gate, the stored row's guards, which write nothing whatever
+   the mode: an impersonation grant (`Guard`: never updated, `0009`,
+   never deleted, `0006`, its list rows never changed, `0009`), an
+   enabled grant or binding to delete (`Guard`, `0006`); and the
+   classification (`jsonb` equality, `workload.rs`:549-580), a
+   disable-only write applying at once;
+4. the gate: `acknowledge_widening` (422), the `instance_security_policy`
+   row `FOR SHARE` (503 when missing), the mode (`trust/write.rs`:268-280);
+5. the tenant row `FOR SHARE`, existing and enabled (`check_tenant`, 409
+   `tenant_disabled`), held until the transaction ends;
+6. as reads, the checks the direct write's insert or update leaves to
+   the database, since a pending request writes no domain row: the
+   required predicates (`validate_claim_match_policy`,
+   `registry/predicate.rs`:91; a binding create or update); the binding's
+   trust source and workload principal in the tenant (a binding create);
+   the grant's actor, target and each named binding in the tenant, each
+   binding of the actor (the composite foreign key, `0004`:477-479; a
+   grant create and a binding add); each audience assigned to the tenant
+   by an enabled assignment (the `0010` rule; a grant create with
+   audiences and an audience add); the list-set bound; for a binding
+   delete, the references of [The binding delete](#the-binding-delete).
+   A refusal is the direct write's (409 `conflict` for a foreign key, a
+   listed member, a full set or a reference; 400 for a predicate). No
+   unique key is read and no check constraint is evaluated: a name or ID
+   taken since and a value a `0004` check refuses are the approve's 409
+   `not_approvable`, as for the operator kinds;
+7. the locks of step 6, after the tenant row, one statement per table,
+   the tables by name and the rows by primary key (`ORDER BY id COLLATE
+   "C"`; "What 0005 adds", step 1): the assignments `FOR SHARE` (the
+   mode of the `0010` trigger), then the bindings a create or an add
+   names `FOR SHARE`, so that a binding delete waits for the request or
+   the request for the delete. The target row of step 3, the trust
+   source and the principal stay unlocked (the approve's write checks
+   them again);
+8. the IDs (a create's object first, then the operation's and its
+   event's), the audit head, the `administrative_operation.create` event
+   and the operation ("What 0005 adds", step 2).
+
+The approve takes the operator rows and the operation row as every kind
+does (`operation/mod.rs`:120-146), then the tenant row `FOR SHARE`
+(tasks:1082, item (b)), then the rows of step 7 in the same order and
+mode, then the target row as the direct write takes it (a delete
+`FOR UPDATE` at the expected revision first, as the grant delete,
+`admin/mod.rs`:435-437; an update or an add by its compare-and-set),
+compares the plan's stored objects with the locked rows (above), reruns
+the direct write's checks and write from the plan, samples the clock
+(D28), and takes the audit head last.
+
+**Locks (S3c-0).** A pending write creates an `administrative_operation`,
+so it follows steps 1 to 3 of "What 0005 adds"
+(`service/migrations/README.md`:1508-1534), which order the `0002` to
+`0004` tables by name and so put `tenant` after `principal_binding` and
+`service_grant`. The tenant step of `crate::admin` (`admin/mod.rs`:513-527;
+README:396-411), the trust source and keyset paths
+(`trust/source.rs`:347-371) and the approve's tenant re-read
+(tasks:1082, item (b)) take the tenant row `FOR SHARE` before every
+domain row instead. S3c-0 reconciles them before any kind lands
+(**pick**): the tenant row is taken once, `FOR SHARE`, after the operator
+rows, the operation row (an approve) and the policy row and before every
+`0002` to `0004` domain row, and never again in a stronger mode (the
+operation insert's foreign-key check and the audit append take
+`FOR KEY SHARE` on it, which `FOR SHARE` covers); every other row keeps
+the `0005` order and mode. `FOR SHARE` rather than step 1's
+`FOR NO KEY UPDATE`: neither conflicts with a foreign-key check's
+`FOR KEY SHARE`, and with `FOR SHARE` two gated writes in one tenant do
+not wait for each other (**inferred**). S3c-0 amends the README (step 1
+of "What 0005 adds" and the tenant step's note) and the module docs of
+`crate::admin`, text and no migration, and adds a two-connection test
+with the statements in the new order, as
+`writers_locking_rows_in_key_order_wait_instead_of_deadlocking` does
+(README:1555-1566): a writer holding the tenant `FOR SHARE` and then a
+binding `FOR SHARE`, against a binding delete holding the tenant
+`FOR SHARE` and then the binding `FOR UPDATE`, and against a tenant
+status `UPDATE`, each in both orders: the later one waits, then proceeds
+or is refused, and no `40P01` occurs. S3c-3a and S3c-3b repeat it
+through the real request and approve.
+
+### The binding delete
+
+A binding is deleted only when it is disabled and nothing references it
+(ADR-008 item 3; public-api §7.1, the `/bindings` row: "no grant,
+approval or audit-required record references it"). The database checks
+the status (`0006`:210-213) and a grant's binding row by its foreign key
+(`0004`:477-479); the rest is the service's (migrations
+README:962-967, :1717-1719). The references, checked at the request
+(step 6 above, after the tenant row) and again at the approve (**pick**):
+
+- a grant's binding row (`service_grant_binding.binding_id`, the only
+  column of `0002` to `0012` that names a binding);
+- an operation of the tenant that is neither consumed nor revoked, of
+  kind `service_grant_create` whose plan's `allowed_binding_ids` holds
+  the binding, or `service_grant_binding_add` whose plan's `binding_id`
+  is it, read in `immutable_plan` by tenant and kind. An expired one
+  counts too: the approve reads no clock before its write (D28), and a
+  `trust_admin` may still cancel it;
+- not a reference: the delete's own operation (excluded by its ID at the
+  approve; at the request it does not exist yet), a pending update or
+  delete of the same binding (it adds no reference; its approve then
+  finds no binding, `not_approvable`), and the binding's audit events,
+  which name it as their object (its own history; **inferred**: counting
+  them would forbid every delete, since its create event names it).
+
+A reference is 409 `conflict` at the request and 409 `not_approvable` at
+the approve, where the operation stays pending. The approve, and a delete
+applied at once, lock the binding `FOR UPDATE` at the expected revision
+before they read the references (a pending request reads them without a
+lock, the approve deciding), so a request that
+would add one (step 7 locks the binding `FOR SHARE`) waits for the
+delete and then finds no binding, or the delete waits for it and then
+reads its operation; a grant's binding row insert waits on its
+foreign-key check alike. S3c-1 builds the check whole, the operation
+part included (the kinds' names are fixed here), so S3c-3a adds no step
+to it.
 
 ## Reads and paging
 
@@ -344,13 +548,36 @@ included, and refuses another or a repeated parameter with 400. Two
 `next` rules exist on the router: "the last ID when the page is full"
 (operators, egress; `admin_http/operations.rs`:334-338) and "the last ID
 only when a row follows", with a 1 MiB page budget (operations, trust
-sources, keyset versions; #411). **Pick:** the second for every
-workload list (OQ-WR-9), since services, grants, bindings, assignments
-and actions carry unbounded `jsonb` or arrays; it needs a budgeted page
-reader per table, as `list_trust_source_page` (`registry/trust.rs`:974).
-The lists by resource server need registry readers filtered by
-`resource_server_id` (missing item 4). A single read answers the bare
-object; a query is ignored there, as on the served single reads.
+sources, keyset versions; #411). The second for every workload list
+(OQ-WR-9, ruled by the lead, 2026-12-19), since services, grants,
+bindings, assignments and actions carry unbounded `jsonb` or arrays; it
+needs a budgeted page reader per table, as `list_trust_source_page`
+(`registry/trust.rs`:974). The lists by resource server need registry
+readers filtered by `resource_server_id` (missing item 4). A single read
+answers the bare object; a query is ignored there, as on the served
+single reads.
+
+A read ignores the tenant's status: a disabled tenant's objects read, to
+the roles of the route, as an enabled tenant's do, as the trust source
+and keyset version reads answer them (public-api §7.1, the
+`/trust-sources/{source}` and `/versions/{version}` rows), and a
+disabled tenant is read by its own `GET` (OQ-WR-6). A write in a
+disabled tenant follows the library's tenant rule: 409 `tenant_disabled`
+unless it only narrows.
+
+**The tenant read class (S10a-5, OQ-WR-6).** One lookup helper, a
+`read_as` over a set of roles (`admin_http/operations.rs`:264 reads one
+role in one scope), takes the roles each route allows: the tenant read
+passes every tenant role of `{tenant}` (`trust_admin`, `client_admin`,
+`provider_admin`, `auditor`) and instance `security_admin`; the tenant
+egress read, a later follow-up, passes only the tenant's `trust_admin`
+and `auditor` (public-api §7.1, the `/egress-allowlist` row of a
+tenant). A binding counts on a disabled tenant too, as the source and
+version reads count it (`authorize_operator` reads no tenant row,
+`registry/operator.rs`:783-800). The tests take a role eligible for the
+tenant's metadata alone, a `client_admin` of `{tenant}`: 200 on the
+tenant read and 403 on a `trust_admin` read of the same tenant (S10a-5),
+and 403 on the tenant egress read (its follow-up).
 
 ## Slice plan
 
@@ -377,27 +604,34 @@ calibration counts them), **(pick)**, likely within ±40%.
 
 | PR | Subject | Non-test | Depends on |
 | --- | --- | --- | --- |
-| S10-0 | contract and tasks edits: public-api rows for every path above, the list-set and single-object paths, the eight kinds in IR-052's and the approve rows, the tenant read class; docs only | (docs) | this proposal ruled |
-| S3c-1 | the audited principal binding writes: create, update, disable, delete, and the registry's `delete_principal_binding`; the gate's steps with `SecondApproverRequired` as the grants have today | 800 | none |
-| S3c-2 | the grant's list-set writes: binding and audience add (gated as S3c-1), removals (direct) | 450 | none |
-| S3c-3a | the five grant kinds, their plans and approval arms; the lock order reconciled; the tenant re-read at the approve | 1400 | S3c-2 |
+| S10-0 | contract and tasks edits: public-api rows for every path above, the list-set and single-object paths, the eight kinds in IR-052's and the approve rows, the tenant read class, the list-set bound; docs only | (docs) | this proposal ruled |
+| S3c-0 | the lock order of the gated tenant writes ([The pending path](#the-pending-path), "Locks"): the README and `crate::admin` text, the two-connection test | 150 | none |
+| S3c-1 | the audited principal binding writes: create, update, disable, delete with its reference check ([The binding delete](#the-binding-delete)), and the registry's `delete_principal_binding`; the gate's steps with `SecondApproverRequired` as the grants have today | 800 | none |
+| S3c-2 | the grant's list-set writes: binding and audience add (gated as S3c-1), removals (direct); the list-set bound of the four sets | 500 | none |
+| S3c-3a | the five grant kinds, their plans (the stored objects, `changed` and `prior`) and approval arms; the tenant re-read at the approve | 1,700 to 2,200 | S3c-0, S3c-2 |
 | S3c-3b | the three binding kinds | 800 | S3c-1, S3c-3a |
 | S10a-1 | resource servers: routes, objects, budgeted list | 450 | S10-0 |
 | S10a-2 | audience tenant assignments, list by server | 450 | S10a-1 |
 | S10a-3 | resource actions, list by server | 400 | S10a-1 |
 | S10a-4 | checkers, their key and tenant set routes | 600 | S10a-1 |
 | S10a-5 | tenants: list, read (the tenant read class), update | 600 | S10-0 |
-| S10a-6 | tenant create, with the IR-034 generator | 250 | OQ-WR-2 ruled |
+| S10a-6 | tenant create, with the IR-034 generator (OQ-WR-2, ruled) | 250 | S10a-5 |
 | S10a-7 | principals and services, the service audience routes | 900 | S10-0 |
-| S10a-8 | bindings | 600 | S3c-3b |
-| S10a-9 | grants, their list-set routes | 900 | S3c-3a, S10a-8 |
+| S10a-8 | bindings | 600 | S10-0, S3c-3b |
+| S10a-9 | grants, their list-set routes | 900 | S10-0, S3c-3a (its tests seed bindings through the library, not S10a-8) |
 
-Service total about 8,500 non-test lines (library 3,450, routes 5,150).
-S3c-1 and S3c-2 can merge in either order and before the kinds: with the
-toggle off (or single-actor) they apply, which the M1a-1 journey and the
-A37 scenario need; S3c-3a and S3c-3b replace their `SecondApproverRequired`
-with a pending operation. S10a-1 to S10a-5 and S10a-7 depend on no
-library change.
+Service total about 9,350 non-test lines (library 4,200 with S3c-3a at
+1,950, routes 5,150; the first draft's "8,500" was a sum error for
+8,600, before S3c-0, the list-set bound and S3c-3a's re-estimate).
+S3c-1 and S3c-2 can merge in either order and before the kinds: they
+apply with the toggle off, or with it on under `single_actor_mode` for a
+`trust_admin` who also holds instance `security_admin`, which the M1a-1
+journey and the A37 scenario need. A requester who holds only the
+tenant's `trust_admin` still gets `SecondApproverRequired` under
+`single_actor_mode` until the kinds land (`workload.rs`:1584-1589), and a
+202 pending operation after: S3c-3a and S3c-3b replace that refusal with
+the operation. S10a-1 to S10a-5 and S10a-7 depend on no library change;
+S10a-6 adds the generator to `crate::ids`.
 
 **Operator CLI side** (`skyoauth-operator remote`, one family per PR as
 S9b; each adds its routes to `operator/src/remote/route.rs`, its shape
@@ -408,17 +642,25 @@ checks to `reads.rs` and a `*_write.rs` module):
 | S10b-1 | `remote resource-servers` list, get, create, update, disable | 900 | S10a-1 |
 | S10b-2 | `remote tenant-assignments` | 900 | S10a-2 |
 | S10b-3 | `remote actions` | 800 | S10a-3 |
-| S10b-4 | `remote checkers`, with the key file input of 5d and `tenants add`, `remove` | 1000 | S10a-4 |
+| S10b-4 | `remote checkers`, with the key file input of 5d and `tenants add`, `remove`; the client's `DELETE` (below) | 1050 | S10a-4 |
 | S10b-5 | `remote tenants` list, get, update, disable (create after S10a-6) | 700 | S10a-5 |
 | S10b-6 | `remote principals` | 700 | S10a-7 |
 | S10b-7 | `remote services`, with `audiences add`, `remove` | 1000 | S10a-7 |
-| S10b-8 | `remote bindings`, the gated create, update, delete | 1100 | S10a-8 |
+| S10b-8 | `remote bindings`, the gated create, update, delete, and the approve's answer check for the three binding kinds (`decide.rs`) | 1300 | S10a-8 |
 | S10b-9 | `remote grants` reads | 500 | S10a-9 |
-| S10b-10 | `remote grants` writes, the list-set subcommands, and the approve's answer check for the eight kinds (`decide.rs`) | 1300 | S10b-9 |
+| S10b-10 | `remote grants` writes, the list-set subcommands, and the approve's answer check for the five grant kinds (`decide.rs`) | 1100 | S10b-9 |
 
-CLI total about 8,900 non-test lines. Until S10b-10, an approve of a new
-kind already works: the client accepts any object as the approve's answer
-of a kind it does not know (`operator/src/remote/decide.rs`:118-133).
+CLI total about 8,950 non-test lines. Until S10b-8 and S10b-10, an
+approve of a new kind already works: the client accepts any object as
+the approve's answer of a kind it does not know
+(`operator/src/remote/decide.rs`:118-133).
+
+**The client's `DELETE`.** The client has no `DELETE` today: its
+`Method` is `Get`, `Post` and `Patch` (`operator/src/remote/http.rs`:108,
+`#[non_exhaustive]`), and only `Post` and `Patch` carry a body. The
+first family with a `DELETE` route (S10b-4, `checkers tenants remove`)
+adds `Method::Delete` with a JSON body (OQ-WR-8), sent and answered as a
+`PATCH` is (the write class, `Connection: close`, the 1 MiB 2xx cap).
 
 **Migrations.** None expected (**inferred**): operation kinds are free
 text (`0005_operator.sql`:270-274), as the egress kinds needed none
@@ -426,8 +668,9 @@ text (`0005_operator.sql`:270-274), as the egress kinds needed none
 binding delete guard exists (`0006`:210-213) and a grant's binding row
 references the binding (`0004_trust_binding_grant.sql`:479), so a listed
 binding cannot be deleted; `tenant.secret_namespace` is already `UNIQUE`,
-non-empty and at most 255 bytes (`0002`:76, `0003`:71-72). If the IR-034
-ruling adds a form check, or a slice finds a schema need, it is amended
+non-empty and at most 255 bytes (`0002`:76, `0003`:71-72). If S10a-6
+adds a check of the ruled form (OQ-WR-2), or a slice finds a schema need,
+it is amended
 in place in its pre-beta migration (`0002` to `0012`), not a `0013`
 (the user's ruling of 2026-11-23); a new table would be `0013`.
 
@@ -446,10 +689,16 @@ Only these differ by family:
 | --- | --- | --- | --- | --- | --- | --- |
 | resource-servers, tenant-assignments, actions, principals, services | applied only | as S9b | as S9b; a list-set member value outside the path-value allowlist | `--body` as S9b | also any 202: these writes are never pending (`ReadFailure::NeverPending`, `source_write.rs`:58-60) | as S9b |
 | tenants | applied only | as S9b | `create` refused as a usage error until S10a-6 (**pick**: the command is absent, so the parser's 2) | as S9b | any 202 | as S9b |
-| checkers | applied only | also a key refused locally (algorithm, form), as enroll | as 5d | the key file, as enroll's | any 202 | as S9b |
-| bindings, grants | applied or pending | also `not_approvable` after an approve of their kinds | `--expected-revision` 0 on an update, delete or list-set write, as `ExpectedRevision::is_stored` | as S9b | a 202 to a direct write (a disable, a list removal); any 2xx to an unacknowledged gated write | as S9b |
+| checkers | applied only | also the service's 400 `invalid_request` for a key it refuses after the authorization (`canonical_public_identity`, or an algorithm the signature algorithm policy refuses), as enroll: the client sends it, refusing no algorithm itself | as 5d | the key file, as enroll's: a file, PEM or `SubjectPublicKeyInfo` outline problem, nothing sent | any 202 | as S9b |
+| bindings, grants | applied or pending | also `not_approvable` after an approve of their kinds | `--expected-revision` 0 on an update, delete or list-set write, as `ExpectedRevision::is_stored` | as S9b | a 202 to a direct write (a disable, a list removal, a dormant impersonation grant create); any 2xx to an unacknowledged gated write, but the 201 to a dormant impersonation grant create (mode `impersonation`, `disabled`, `requires_reapproval`, which the client reads in its own body), which the service applies at once, flag or not (`workload.rs`:1605-1606), and which is exit 0 | as S9b |
 
-A delete's answer is the object at `--expected-revision`, not its
+The checker row follows the enroll key rules of S9b PR 5d
+([remote client](operator-cli-remote.md), "S9b PR 5d, enrollment and
+credential add, as built"): the client checks the file and the DER's
+outline only (exit 3), and the service's key checks, its algorithm policy
+included, run after the authorization, so their refusal is an ordinary
+400 (exit 1, no hint). A delete's answer is the object at
+`--expected-revision`, not its
 successor; a list-set answer is the parent at the successor. The hint
 texts of S9b apply (`stale_revision`, `conflict` after a create,
 `widening_not_acknowledged`).
@@ -463,9 +712,10 @@ said; each adds partial tests.
 
 | Slice | Unit and integration (coding session) | Scenario (TEST) |
 | --- | --- | --- |
-| S3c-1 | `service/tests/admin_principal_binding.rs` (new): every writer's authorization, tenant rule, revision, audit event, gate modes, delete guard and foreign key | A37 (a predicate removal through the audited write), A29 (crossed references), A48 |
-| S3c-2 | `service/tests/admin_service_grant.rs`: add and remove, the last binding at commit, the `0010` assignment rule, the gate modes | A25, A43, A48 |
-| S3c-3a, S3c-3b | `operation/mod.rs` unit (kinds, `ALL`, `requester_role`); each plan module's shape tests; `service/tests/grant_approval.rs` and `binding_approval.rs` (new): pending, approve, stale plans, tenant disabled at approve, self-approval, cancel, reject, `PlanIntegrity` | A48 |
+| S3c-0 | the two-connection test of [The pending path](#the-pending-path), "Locks", beside the README's lock tests | none |
+| S3c-1 | `service/tests/admin_principal_binding.rs` (new): every writer's authorization, tenant rule, revision, audit event, gate modes (a single-actor `trust_admin` without instance `security_admin`: `SecondApproverRequired`), delete guard, foreign key and each reference of the delete | A37 (a predicate removal through the audited write), A29 (crossed references), A48 |
+| S3c-2 | `service/tests/admin_service_grant.rs`: add and remove, the last binding at commit, the `0010` assignment rule, an impersonation grant's sets, the list-set bound, the gate modes | A25, A43, A48 |
+| S3c-3a, S3c-3b | `operation/mod.rs` unit (kinds, `ALL`, `requester_role`); each plan module's shape tests (a `resource_constraints` holding a fraction is stored as text and digests); `service/tests/grant_approval.rs` and `binding_approval.rs` (new): pending, approve, stale plans, a plan's stored object moved (`not_approvable`) or unequal at its revision (`PlanIntegrity`), tenant disabled at approve, self-approval, cancel, reject; for the binding delete, a reference that appears between the request and the approve (a pending `service_grant_binding_add` naming the binding, requested after the delete: the approve is 409 `not_approvable` and the operation stays pending; once that addition is cancelled the approve applies), and the delete's own operation never counted; the two-connection test of S3c-0 through the real request and approve | A48 |
 | S10a-* | `service/tests/admin_http_<family>.rs` (new, one per family, as `admin_http_egress.rs`): every status of the tables above, the parent check, the page rule; `admin_http/error.rs` unit for new `ApprovalError` arms; `service/tests/admin_http_write_timeouts.rs` and `admin_http_writes.rs`, whose route lists are checked against `ADMIN_WRITE_ROUTES` | A22 (the refusals of every new route), A49 (cross-tenant reads), A48 (the chain over the wire) |
 | S10b-* | `operator/src/remote/*/tests.rs`, `operator/tests/remote/*` and `operator/tests/cli/remote_<family>*.rs`, as S9b | A22, A48 with the built binary |
 
@@ -476,6 +726,7 @@ edits them):
 | --- | --- | --- |
 | `service/tests/ungated_writes_private.rs` | S3c-1, S3c-2, S3c-3a, S3c-3b | the caller inventory: `create_principal_binding`, `update_principal_binding`, the new `delete_principal_binding` and the four grant list writers gain `crate::admin::workload` callers (:212-247), and the apply functions the approval shares |
 | `tests/security/grant_fixture.rs`, `selection_fixture.rs`, `a37.rs`, `a29.rs` | S3c-1, S3c-3a | fixtures that use the bare binding writers may move to the audited ones; any that expect `SecondApproverRequired` move to a pending result (the egress fixture's precedent) |
+| `tests/demo/m1a_1.rs`, `m1a_2.rs`, `m1a_3.rs` and their goldens `tests/demo/golden/m1a/m1a-1.jsonl` to `m1a-3.jsonl` | S3c-3a | S3c-3a changes `admin::create_service_grant`'s return to the gated result (`Gated`, as `create_egress_entry`'s, `admin/egress.rs`:224), which the three journeys call (`m1a_1.rs`:882); a golden changes only if a step's printed text does |
 | `tests/security/a22_tls_write_refusals.rs` | every S10a PR with a write | a `case_of` arm per new route (:395-440) and the class count (:866), since it iterates `ADMIN_WRITE_ROUTES` and panics on a route it has no write for |
 | `tests/security/a22_wire.rs`, `a49_wire.rs` | every S10a PR | the route tables they iterate (:1540-1544 in A22) and the new read tables |
 | `tests/security/a48.rs`, `a48_tls.rs` | S3c-3a, S10a-9, S10b-10 | the gated grant and binding chain, library and wire |
@@ -487,7 +738,8 @@ edits them):
 
 ## Open questions
 
-Each: the question, the options, the recommendation, who rules.
+Each: the question, the options, the recommendation, who rules, and the
+ruling where there is one.
 
 - **OQ-WR-1. R1's kind shape.** R1 is decided (the user, 2026-12-04,
   option 1, quoted above): the audience add is gated. Open: (a) a kind
@@ -495,7 +747,12 @@ Each: the question, the options, the recommendation, who rules.
   `service_grant_binding_add`; (b) both as `service_grant_update` with a
   plan variant. **Recommendation: (a)**: a kind names one effect and one
   plan shape, the approver sees what is added, and the operator CLI
-  checks the approve's answer per kind. **Lead.**
+  checks the approve's answer per kind. **Lead.** **Ruled (lead,
+  2026-12-19): (a)**, separate kinds, given that their plans carry the
+  stored objects the approver cannot read otherwise, and an update's
+  `changed` and `prior` (see "Plans" under
+  [What is gated](#what-is-gated-and-why)); no read class is added for
+  the approver.
 - **OQ-WR-2. IR-034, the `secret_namespace` generator.** Blocked:
   `POST /admin/v1/tenants` (S10a-6), `remote tenants create`, and so the
   M1a-1 journey with no bare writer; the interim keeps `create_tenant`
@@ -515,6 +772,9 @@ Each: the question, the options, the recommendation, who rules.
   are likely Kubernetes names (**inferred**: no resolver backend is
   chosen); opaque, never parsed, unique by the column. **Lead** (the
   interim and the character-set rule are lead decisions of 2026-11-24).
+  **Ruled (lead, 2026-12-19): (b)**, a DNS-1123 label: a lowercase
+  prefix, `-`, and 26 Crockford characters. S10a-6 adds the generator
+  and serves `POST /admin/v1/tenants`; the prefix is named there.
 - **OQ-WR-3. OQ-API-15: does the second approver use the tenant approve
   endpoint?** OQ-API-15 asks it of API-148 and API-155 (M1b provider plan
   commits and links) only; it does not cover the workload kinds. Options:
@@ -523,7 +783,8 @@ Each: the question, the options, the recommendation, who rules.
   an instance `security_admin` approver (IR-054), as the trust source and
   keyset kinds do; (b) a route of their own. **Recommendation: (a)**, and
   OQ-API-15 stays open for T13.9, not blocking this chain. **Lead**
-  (OQ-API-15 itself stays with its owners before M1b).
+  (OQ-API-15 itself stays with its owners before M1b). **Ruled (lead,
+  2026-12-19): (a)**; this question is closed.
 - **OQ-WR-4. Is the audited binding writer built in slice 1?**
   Options: (a) yes, S3c-1 first; (b) after the open-group routes; (c)
   with the binding kinds in one PR. **Recommendation: (a)**: a grant
@@ -531,12 +792,15 @@ Each: the question, the options, the recommendation, who rules.
   journeys and A37 use the bare writer today
   ([demo walk-throughs](demo-walkthroughs.md), M1a-1 row), and it
   depends on nothing; the instance routes S10a-1 to S10a-5 proceed in
-  parallel. **Lead.**
+  parallel. **Lead.** **Ruled (lead, 2026-12-19): (a)**, yes.
 - **OQ-WR-5. Slice names.** The tasks name S3c, S10a and S10b and
   define none. Options: (a) keep every merged slice's name and define the
   three as above; (b) renumber the whole workload chain. **Recommendation:
   (a)**: S3a, S3b, S4, S5, S7, S8 and S9 name merged work in PR titles and
-  documents. **Lead.**
+  documents. **Lead.** **Ruled (lead, 2026-12-19): (a)**: the merged
+  names stay, and S3c, S10a and S10b are defined as in
+  [Slice names](#slice-names); the tasks call them proposed until this
+  proposal merges.
 - **OQ-WR-6. The tenant read class.** `GET /admin/v1/tenants/{tenant}`
   is for "every tenant role that can read the tenant, and instance
   `security_admin`" (public-api); no such class exists (the tenant-scope
@@ -545,32 +809,47 @@ Each: the question, the options, the recommendation, who rules.
   `security_admin`, a binding on a disabled tenant not counting (the
   instance-identity rule, tasks:1037); (b) the same, a disabled tenant's
   roles counting. **Recommendation: (a)**, in S10a-5, reused for the
-  tenant egress read. **Lead.**
+  tenant egress read. **Lead.** **Ruled (lead, 2026-12-19): (b)**: every
+  tenant role of `{tenant}`, whatever the tenant's status (as the trust
+  source and keyset version reads count it), and instance
+  `security_admin`. The tenant egress read keeps its own class, the
+  tenant's `trust_admin` or `auditor` (public-api §7.1); the two share
+  one lookup helper, each route passing its roles
+  ([Reads and paging](#reads-and-paging)).
 - **OQ-WR-7. List sets as sub-resources.** Options: (a) `POST` and
   `DELETE` of one member under the parent (the tables above), each one
   library call and one revision; (b) the members in the parent's full
   `PATCH`, the server applying the difference (several revisions, or a
   new writer). **Recommendation: (a)**, as the library writes one member
-  per call. **Lead** (a contract edit, S10-0).
+  per call. **Lead** (a contract edit, S10-0). **Ruled (lead,
+  2026-12-19): (a).**
 - **OQ-WR-8. A `DELETE` with a body.** The contract lists `DELETE` for
   bindings and grants, and API-160 puts `expected_revision` in the body.
   Options: (a) `DELETE` with a JSON body through `AdminWrite`; (b) `POST
   .../{id}/delete`. **Recommendation: (a)**, as the rows name the method.
-  **Lead.**
+  **Lead.** **Ruled (lead, 2026-12-19): (a)**, a `DELETE` with a JSON
+  body (the client's `Method::Delete`, S10b-4).
 - **OQ-WR-9. The `next` rule of the workload lists.** Options: (a) a row
   follows, 1 MiB budget, for all; (b) full page for all; (c) by table.
   **Recommendation: (a)**, one rule the client already handles. **Lead.**
+  **Ruled (lead, 2026-12-19): (a).**
 - **OQ-WR-10. The open group's residual.** While the toggle is on, a
   service identity, assignment, checker or action write and a principal,
   tenant or resource server enable take effect without a second approver
   (D3, "revisit before M1b"). Serving them makes the residual reachable
   over the wire. Options: (a) serve them as ruled; (b) gate them first.
   **Recommendation: (a)**, recorded in the S10a PRs. **User** (D3 is the
-  user's).
+  user's). **Put to the user** (through the lead, 2026-12-19): the
+  lead's position is (a), which confirms D3 as the user already decided
+  it (2026-11-27; tasks:1092); the S10a PRs record the residual.
 - **OQ-WR-11. The exit code of a pending write.** Still the lead's
   interim, 0 with `result: pending, not applied` (remote client, open
   question 4); the grant and binding families add pending writes.
-  **Recommendation:** keep it. **User.**
+  **Recommendation:** keep it. **User.** **Put to the user** (through
+  the lead, 2026-12-19): the interim exit 0 stays for these families,
+  tied to S9b's own question of the pending exit code
+  ([remote client](operator-cli-remote.md#open-questions), open question
+  4): one answer for every family.
 - **OQ-WR-12. A short disable for the workload objects.** API-157 allows
   one short `PATCH`, the trust source's
   `{"status":"disabled","expected_revision":n}` (incident response, lead
@@ -579,7 +858,12 @@ Each: the question, the options, the recommendation, who rules.
   exception to each; (b) full replace only. **Recommendation: (a)** for
   grants, bindings, services, principals and checkers (the narrowings an
   incident needs), never gated and not tenant-checked, as the writers
-  already are. **Lead.**
+  already are. **Lead.** **Ruled (lead, 2026-12-19): (a)**, with a wider
+  scope: grants, bindings, services, principals, resource servers and
+  assignments; tenants and checkers optional (their slice decides). Each
+  short form is the trust source's body, `status` `disabled` and
+  `expected_revision` only, through the object's `disable_*` writer;
+  S10-0 adds them to API-157's exception.
 
 ## Not verified
 
@@ -587,7 +871,11 @@ Each: the question, the options, the recommendation, who rules.
   lists, whose non-test count includes inline unit tests and doc
   comments.
 - That no migration is needed is inferred from the schema and the egress
-  precedent; the lock order reconciliation of S3c-3a may show otherwise.
+  precedent; the lock order reconciliation of S3c-0 may show otherwise.
+- That the tenant-first order of S3c-0 is free of deadlock is inferred
+  from the orders the writers take today; S3c-0's two-connection test is
+  the check, and a `40P01` it finds is the retryable 503, not a wrong
+  answer.
 - That every refusal maps to one of the eleven existing codes is inferred
   from the library's error variants; a new `ApprovalError` arm per family
   is expected and maps by the classes of `admin_http/mod.rs`:1022-1040.
