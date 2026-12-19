@@ -1599,9 +1599,13 @@ The database does not enforce these rules; the service must:
   slices add) takes its locks in this order, at its request, applied at
   once or pending, and at its approve; the narrowing writes of the same
   objects (a disable, a list removal) take the same order. A step a write
-  does not need is skipped, and no row is locked again later in a
-  stronger mode. A cancel or a reject takes items 1 and 2 and then the
-  audit head; an instance kind (the toggle, the egress and the instance
+  does not need is skipped, and the tenant row is never locked again in a
+  stronger mode (another row may be, as a trust source's, from
+  `FOR NO KEY UPDATE` to `FOR UPDATE` at its compare-and-set, item 5). A
+  cancel or a reject takes items 1 and 2 and then the audit part of item 7
+  (the event's tenant row `FOR KEY SHARE`, which the append takes because
+  they pass the operation's tenant ID, and then the audit head), and no
+  other tenant row; an instance kind (the toggle, the egress and the instance
   operator kinds) takes no tenant row.
 
   1. the operator rows `FOR SHARE`, in the `0005` order (`admin_identity`,
@@ -1650,8 +1654,12 @@ The database does not enforce these rules; the service must:
      - `principal_binding` `FOR SHARE`: the bindings a pending grant create
        or binding add names, at its request and at its approve, so that a
        binding delete waits for it or it for the delete; `FOR UPDATE`: a
-       binding delete's target, by its `DELETE`; an update's target, by its
-       compare-and-set;
+       binding delete's target, in a statement of its own at the expected
+       revision and before the references are counted, for a delete applied
+       at once and for an approve alike (so that a pending grant cannot add
+       a reference between the count and the `DELETE`; `lock_unreferenced_binding`,
+       "The binding delete" in the proposal), then the `DELETE`; an update's
+       target, by its compare-and-set;
      - `service_grant`: the target of an update or a list-set write, by
        its compare-and-set; a delete's target `FOR UPDATE` at the expected
        revision, then its `service_grant_binding` and
