@@ -636,11 +636,12 @@ has settled (a minimum, not proof), list the instance's open operations
 (remote operations list without --tenant) with --json (decode the plan),
 then read the binding (enable, disable; a repeat of an applied disable is
 refused stale_revision) or look for a create among the bindings by its
-operator, role and scope: a create has no idempotency key, an applied
-create makes a repeat a conflict, a pending one does not, so a create is
-run again only with independent confirmation. A write with
---acknowledge-widening is run again only once the request is confirmed to
-have neither applied nor queued it.
+operator, role and scope: a create has no idempotency key, and a
+repeated create may be refused (conflict, when the gate applies it) or
+queue another open operation (202, when it is pending), even when the
+binding exists, so a create is run again only with independent
+confirmation. A write with --acknowledge-widening is run again only once
+the request is confirmed to have neither applied nor queued it.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

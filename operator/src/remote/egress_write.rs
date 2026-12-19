@@ -58,7 +58,7 @@ use super::{
     decide::Remote,
     http::{Request, Seen},
     json::{self, Value},
-    reads::{MAX_ID_BYTES, Object, is_destination},
+    reads::{MAX_ID_BYTES, Object, is_destination, is_stored_id},
     source_write::{Written, classified, is_integer, stored_successor, text},
 };
 use crate::recovery::canonical::push_string;
@@ -380,11 +380,12 @@ pub(super) struct EgressPlan {
 impl EgressPlan {
     /// The plan of the text `plan` when it is exactly the service's five
     /// members in their canonical order: `entry_id` (a string of 1 to
-    /// [`MAX_ID_BYTES`] bytes, as an entry's `id`),
+    /// [`MAX_ID_BYTES`] bytes with no NUL, [`is_stored_id`], as an entry's
+    /// `id`),
     /// `exact_destination` (a string the column can hold,
     /// [`is_destination`], as an entry's),
-    /// `purpose` (a stored name), `requester_credential_id` (a string of 1
-    /// to [`MAX_ID_BYTES`] bytes, the requester's admin credential ID,
+    /// `purpose` (a stored name), `requester_credential_id` (a stored ID,
+    /// the same, the requester's admin credential ID,
     /// compared with nothing) and `status`
     /// (`enabled` or `disabled`); else `None`.
     pub(super) fn parse(plan: &str) -> Option<Self> {
@@ -401,7 +402,7 @@ impl EgressPlan {
         else {
             return None;
         };
-        let is_id = |id: &str| (1..=MAX_ID_BYTES).contains(&id.len());
+        let is_id = |id: &str| is_stored_id(id, MAX_ID_BYTES);
         (entry == "entry_id"
             && is_id(&entry_id)
             && destination == "exact_destination"

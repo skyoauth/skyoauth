@@ -56,7 +56,7 @@ use super::{
     decide::Remote,
     http::{Request, Seen},
     json::{self, Value},
-    reads::Object,
+    reads::{MAX_ID_BYTES, Object, is_operator_id, is_scope, is_stored_id},
     source_write::{Written, classified, is_integer, stored_successor, text},
 };
 
@@ -363,12 +363,15 @@ pub(super) struct BindingPlan {
 
 impl BindingPlan {
     /// The plan of the text `plan` when it is exactly the service's five
-    /// members in their canonical order: `admin_id` (a non-empty string),
-    /// `binding_id` (a non-empty string), `requester_credential_id` (a
-    /// non-empty string, the requester's, compared with nothing), `role` (a
-    /// stored name) and `tenant_id` (`null` or a non-empty string); else
-    /// `None`. Whether the role takes the scope is not checked: the service
-    /// checks it before it writes the plan.
+    /// members in their canonical order, with the bounds of the service's
+    /// `BindingPlan::from_plan` (each ID 1 to [`MAX_ID_BYTES`] bytes) and
+    /// the columns' (no NUL, [`is_stored_id`]): `admin_id` (an operator's
+    /// ID, [`is_operator_id`], so no reserved actor ID), `binding_id` (a
+    /// stored ID), `requester_credential_id` (a stored ID, the requester's,
+    /// compared with nothing), `role` (a stored name) and `tenant_id`
+    /// (`null` or a stored ID), the role taking that scope ([`is_scope`]:
+    /// the service checks it before it queues a create, and an enable's
+    /// plan is a stored row's); else `None`.
     pub(super) fn parse(plan: &str) -> Option<Self> {
         let members = json::parse(plan.as_bytes())?;
         let Value::Object(fields) = &members else {
@@ -386,23 +389,24 @@ impl BindingPlan {
         };
         let tenant = match tenant_id {
             Value::Null => true,
-            Value::String(tenant_id) => !tenant_id.is_empty(),
+            Value::String(tenant_id) => is_stored_id(tenant_id, MAX_ID_BYTES),
             _ => false,
         };
         (admin == "admin_id"
-            && !admin_id.is_empty()
+            && is_operator_id(admin_id)
             && binding == "binding_id"
-            && !binding_id.is_empty()
+            && is_stored_id(binding_id, MAX_ID_BYTES)
             && requester == "requester_credential_id"
-            && !credential.is_empty()
+            && is_stored_id(credential, MAX_ID_BYTES)
             && named == "role"
             && OperatorRole::parse(role).is_some()
             && scope == "tenant_id"
-            && tenant)
-            .then(|| Self {
-                binding_id: binding_id.clone(),
-                members: members.clone(),
-            })
+            && tenant
+            && is_scope(fields))
+        .then(|| Self {
+            binding_id: binding_id.clone(),
+            members: members.clone(),
+        })
     }
 
     /// Whether the binding `object` (of the binding's shape) is the plan's:

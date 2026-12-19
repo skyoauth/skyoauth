@@ -2612,8 +2612,8 @@ silent, PR 4b decided **(pick)**:
 
   | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
   |---|---|---|---|---|
-  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes |
-  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes |
+  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes with no NUL |
+  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes with no NUL |
   | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
   A contradiction holds whole or cut after the status line, as for the
@@ -2674,7 +2674,8 @@ silent, PR 4b decided **(pick)**:
   `exact_destination` is held to the same rule, and its `entry_id` and
   `requester_credential_id` to 1 to 255 bytes (the entry's column, and
   `admin_credential_id_octet_length_check`,
-  `service/migrations/0005_operator.sql` l.112-114). Anything else, in a read,
+  `service/migrations/0005_operator.sql` l.112-114) with no NUL
+  (`is_stored_id`, since the review of #430). Anything else, in a read,
   a write's answer or an approve's object, is exit 6 or 5 as before.
 - **The shared bodies**: `operation_egress_create` (a pending create at
   0, its destination one the service's rule takes, as every applied or
@@ -2829,8 +2830,10 @@ PR 5b decided **(pick)**:
   `--expected-revision` from 1 (0: exit 2). `--tenant` is the binding's
   scope, a body member, not a route's tenant: the route is the
   instance's. The client does not check that the role takes the scope
-  (`security_admin` none, the tenant roles one, `auditor` either): the
-  service's 400 is exit 1.
+  (`security_admin` none, the tenant roles one, `auditor` either) before
+  it sends: the service's 400 is exit 1. It does check the scope of every
+  answer: an applied binding's (PR 5a's shape) and a pending plan's (the
+  check, once left open, is done since the review of #430).
 - **The order of the service's refusals** (`service/src/admin/operator.rs`,
   read for this PR): the request layer (400, unknown members), then
   authorization (403), then the gate (`widening_mode`): without
@@ -2857,13 +2860,20 @@ PR 5b decided **(pick)**:
 
   A contradiction holds whole or cut after the status line. A plan is
   exactly `admin_id`, `binding_id`, `requester_credential_id`, `role` and
-  `tenant_id` (the service's canonical order), the IDs non-empty strings,
-  `role` a stored name, `tenant_id` `null` or a non-empty string. Not
-  compared: an applied enable's or disable's `admin_id`, `role` and
-  `tenant_id` (the client read nothing before); a pending enable's plan's
-  other members (the stored binding's, so the approver sees which role
-  becomes live); a plan's scope fit (the approve's object is checked
-  against it); every plan's `requester_credential_id`.
+  `tenant_id` (the service's canonical order, its `BindingPlan::from_plan`
+  bounds): `binding_id` and `requester_credential_id` stored IDs of 1 to
+  255 bytes with no NUL (`is_stored_id`), `admin_id` an operator's ID
+  (`is_operator_id`: also not `deployment_operator` nor
+  `recovery_key:`-prefixed), `role` a stored name, `tenant_id` `null` or
+  a stored ID, and the role takes the scope (`is_scope`, the column's
+  `admin_role_binding_scope_check`; the service checks it before it
+  queues a create, and an enable's plan is a stored row's), so a pending
+  `security_admin` create with `--tenant` whose plan echoes it is exit 5.
+  The approve's check parses the plan the same way. Not compared: an
+  applied enable's or disable's `admin_id`, `role` and `tenant_id` (the
+  client read nothing before); a pending enable's plan's other members
+  (the stored binding's, so the approver sees which role becomes live);
+  every plan's `requester_credential_id`.
 - **Refusals** (exit 1): `widening_not_acknowledged` adds the widening
   hint only to a create or an enable sent without the flag; `conflict` to
   a create adds that the operator holds the role in that scope already
@@ -2880,17 +2890,25 @@ PR 5b decided **(pick)**:
   `--tenant`) and decode the plan, then read the binding (`remote
   operator-roles get`, an enable, a disable) or look for a create among
   the bindings by its operator, role and scope (`remote operator-roles
-  list --json`). The service has no idempotency key, but the triple is
-  unique: an applied create makes a repeat a `conflict`, a pending one
-  does not. A disable's repeat after it applied is `stale_revision`, so
-  its read settles it. An output that cannot be written after the answer
+  list --json`). The triple is unique, but the service has no idempotency
+  key and queues a pending create without reading the bindings (its scope
+  alone is checked): a repeated create may be refused (`conflict`, when
+  the gate applies it) or queue another open operation (202, the gate on
+  and not single-actor), even when the binding exists, whose approve is
+  then `not_approvable`; so the binding and the open operations are both
+  read before a create is run again. A repeated enable is checked against
+  the stored revision: after an applied one `stale_revision`, after a
+  pending one another open operation, so its reconcile lists the open
+  operations first. A disable's repeat after it applied is
+  `stale_revision`, so its read settles it. An output that cannot be written after the answer
   is exit 3 with the line to list the open operations and read the
   bindings.
 - **The approve's check** (`decide.rs`): for `operator_role_binding_create`
   and `_enable`, the approve's `object` must be of a binding's shape (PR
   5a's, its scope rule included), its `id` the plan's `binding_id`, its
   `admin_id`, `role` and `tenant_id` the plan's, the plan the exact five
-  members, its `status` `enabled` (else exit 5); a create's `revision` 1
+  members with the bounds and scope rule above, its `status` `enabled`
+  (else exit 5); a create's `revision` 1
   from `expected_revision` 0, an enable's the operation's
   `expected_revision` plus one (from 1, none at 2^63 - 1). An approve
   refused on the plan (409 `not_approvable`) is exit 1; a decision of

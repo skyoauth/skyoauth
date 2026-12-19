@@ -848,8 +848,9 @@ fn is_revocation(members: &[(String, Value)]) -> bool {
 /// (`service/migrations/0005_operator.sql` l.183-184, `role = 'auditor' OR
 /// (tenant_id IS NULL) = (role = 'security_admin')`): `security_admin`
 /// the instance's only, `trust_admin`, `client_admin` and `provider_admin`
-/// a tenant's only, `auditor` either.
-fn is_scope(members: &[(String, Value)]) -> bool {
+/// a tenant's only, `auditor` either. A role binding plan's too
+/// ([`super::role_write`]).
+pub(super) fn is_scope(members: &[(String, Value)]) -> bool {
     let role = json::member_in(members, "role").and_then(Value::as_str);
     let instance = json::member_in(members, TENANT_ID) == Some(&Value::Null);
     role == Some("auditor") || instance == (role == Some("security_admin"))
@@ -992,8 +993,9 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
 
 /// Whether `text` is an ID a column of `text` can hold: 1 to `most` bytes
 /// and no NUL (which PostgreSQL's `text` never holds, though JSON can
-/// escape one as `\u0000`).
-fn is_stored_id(text: &str, most: usize) -> bool {
+/// escape one as `\u0000`). A role binding plan's IDs too
+/// ([`super::role_write`]).
+pub(super) fn is_stored_id(text: &str, most: usize) -> bool {
     !text.is_empty() && text.len() <= most && !text.contains('\0')
 }
 
@@ -1006,8 +1008,9 @@ fn is_stored_id(text: &str, most: usize) -> bool {
 /// [`DEPLOYMENT_OPERATOR_ACTOR`] nor beginning with
 /// [`RECOVERY_KEY_ACTOR_PREFIX`], byte-wise, with no case folding (so
 /// `recovery_key` alone is an operator's ID). Every operator ID a read
-/// takes: an operator's `id`, a credential's and a binding's `admin_id`.
-fn is_operator_id(text: &str) -> bool {
+/// takes: an operator's `id`, a credential's and a binding's `admin_id`,
+/// and a role binding plan's ([`super::role_write`]).
+pub(super) fn is_operator_id(text: &str) -> bool {
     is_stored_id(text, MAX_ID_BYTES)
         && text != DEPLOYMENT_OPERATOR_ACTOR
         && !text.starts_with(RECOVERY_KEY_ACTOR_PREFIX)

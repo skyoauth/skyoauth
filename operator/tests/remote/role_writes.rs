@@ -382,6 +382,7 @@ fn each_answer_to_a_role_binding_write_has_its_exit() {
             error("409 Conflict", "conflict"),
             RemoteError::Refused("conflict"),
         ),
+        // Deliberately impossible: the service never answers a create stale_revision.
         (
             error("409 Conflict", "stale_revision"),
             RemoteError::Refused("stale_revision"),

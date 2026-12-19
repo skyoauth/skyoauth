@@ -396,6 +396,153 @@ fn a_binding_plan_is_exactly_its_five_members() {
     }
 }
 
+/// A plan's text of the members given as JSON values, in the service's
+/// order.
+fn plan_of(admin: &str, binding: &str, credential: &str, role: &str, tenant: &str) -> String {
+    format!(
+        r#"{{"admin_id":{admin},"binding_id":{binding},"requester_credential_id":{credential},"role":{role},"tenant_id":{tenant}}}"#
+    )
+}
+
+/// `plan` as the text of a JSON string.
+fn embedded(plan: &str) -> String {
+    plan.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+    format!("\"{text}\"")
+}
+
+// Mutants: a plan's ID taken past 255 bytes or with a NUL (a JSON
+// `\u0000`), or refused at 255 bytes; its `admin_id` taken when reserved
+// for an actor that is no operator, or `recovery_key` alone refused; a
+// role taken in a scope it never holds, or refused in one it does.
+#[test]
+fn a_binding_plan_holds_stored_ids_in_its_roles_scope() {
+    let at = quoted(&"i".repeat(MAX_ID_BYTES));
+    let over = quoted(&"i".repeat(MAX_ID_BYTES + 1));
+    let (a, b, c, t, auditor) = (r#""a""#, r#""b""#, r#""c""#, r#""t""#, r#""auditor""#);
+    for (id, taken) in [
+        (at.as_str(), true),
+        (over.as_str(), false),
+        (r#""i\u0000""#, false),
+    ] {
+        for plan in [
+            plan_of(id, b, c, auditor, t),
+            plan_of(a, id, c, auditor, t),
+            plan_of(a, b, id, auditor, t),
+            plan_of(a, b, c, auditor, id),
+        ] {
+            assert_eq!(BindingPlan::parse(&plan).is_some(), taken, "{plan}");
+        }
+    }
+    for (admin, taken) in [
+        ("deployment_operator", false),
+        ("recovery_key:k_1", false),
+        ("recovery_key:", false),
+        ("recovery_key", true),
+        ("Deployment_operator", true),
+    ] {
+        let plan = plan_of(&quoted(admin), b, c, auditor, t);
+        assert_eq!(BindingPlan::parse(&plan).is_some(), taken, "{plan}");
+    }
+    for (role, tenant, taken) in [
+        ("security_admin", "null", true),
+        ("security_admin", t, false),
+        ("trust_admin", t, true),
+        ("trust_admin", "null", false),
+        ("client_admin", "null", false),
+        ("provider_admin", "null", false),
+        ("auditor", "null", true),
+        ("auditor", t, true),
+    ] {
+        let plan = plan_of(a, b, c, &quoted(role), tenant);
+        assert_eq!(BindingPlan::parse(&plan).is_some(), taken, "{plan}");
+    }
+}
+
+// Mutants: as above, on a pending create's or enable's plan: an ID the
+// write compares with nothing (a create's `binding_id` and
+// `requester_credential_id`, an enable's but its `binding_id`) taken past
+// 255 bytes or with a NUL, or refused at 255; a reserved `admin_id` taken;
+// a create's `security_admin` of a tenant or `trust_admin` of the instance
+// reported as queued, though sent and echoed.
+#[test]
+fn a_pending_plan_holds_stored_ids_in_its_roles_scope() {
+    let at = quoted(&"i".repeat(MAX_ID_BYTES));
+    let over = quoted(&"i".repeat(MAX_ID_BYTES + 1));
+    let nul = r#""i\u0000""#;
+    let (adm, arb, crd, ten) = (r#""adm_2""#, r#""arb_1""#, r#""crd_1""#, r#""ten_a""#);
+    let auditor = r#""auditor""#;
+    let answer = |write: &RoleWrite, plan: &str| {
+        let (kind, expected) = if matches!(write.target, Target::Create { .. }) {
+            (ROLE_CREATE_KIND, "0")
+        } else {
+            (ROLE_ENABLE_KIND, "7")
+        };
+        write.answer(202, &pending(&operation(kind, expected, &embedded(plan))))
+    };
+    let check = |write: &RoleWrite, plan: &str, taken: bool| {
+        if taken {
+            assert!(is_pending(answer(write, plan)), "{plan}");
+        } else {
+            assert_eq!(answer(write, plan).err(), Some(SHAPE), "{plan}");
+        }
+    };
+    let create_tenant = create(OperatorRole::Auditor, Some("ten_a"), true);
+    let enable = enable(true);
+    for write in [&create_tenant, &enable] {
+        for id in [over.as_str(), nul] {
+            check(write, &plan_of(id, arb, crd, auditor, ten), false);
+            check(write, &plan_of(adm, id, crd, auditor, ten), false);
+            check(write, &plan_of(adm, arb, id, auditor, ten), false);
+            check(write, &plan_of(adm, arb, crd, auditor, id), false);
+        }
+        check(write, &plan_of(adm, arb, &at, auditor, ten), true);
+    }
+    check(&create_tenant, &plan_of(adm, &at, crd, auditor, ten), true);
+    check(&enable, &plan_of(&at, arb, crd, auditor, ten), true);
+    check(&enable, &plan_of(adm, arb, crd, auditor, &at), true);
+    // A reserved operator ID, sent (a create) or stored (an enable).
+    let reserved = RoleWrite::create(
+        value("deployment_operator"),
+        OperatorRole::Auditor,
+        None,
+        true,
+    );
+    let plan = |admin: &str, role: &str, tenant: &str| {
+        plan_of(&quoted(admin), arb, crd, &quoted(role), tenant)
+    };
+    check(
+        &reserved,
+        &plan("deployment_operator", "auditor", "null"),
+        false,
+    );
+    let unreserved = RoleWrite::create(value("recovery_key"), OperatorRole::Auditor, None, true);
+    check(&unreserved, &plan("recovery_key", "auditor", "null"), true);
+    for (admin, taken) in [
+        ("deployment_operator", false),
+        ("recovery_key:k_1", false),
+        ("recovery_key", true),
+    ] {
+        check(&enable, &plan(admin, "auditor", "null"), taken);
+    }
+    // A scope its role never holds, though sent and echoed (a create) or
+    // stored (an enable); both of an auditor's are queued.
+    for (role, tenant, taken) in [
+        (OperatorRole::SecurityAdmin, Some("ten_a"), false),
+        (OperatorRole::TrustAdmin, None, false),
+        (OperatorRole::SecurityAdmin, None, true),
+        (OperatorRole::Auditor, None, true),
+        (OperatorRole::Auditor, Some("ten_a"), true),
+    ] {
+        let echoed = plan("adm_2", role.as_str(), &scope(tenant));
+        check(&create(role, tenant, true), &echoed, taken);
+        check(&enable, &echoed, taken);
+    }
+}
+
 // Mutants: a 2xx to an unacknowledged create or enable not taken for the
 // contradiction (whole, or failed after its status line); a 202 to a
 // disable not taken for its own; any acknowledged write contradicted.
