@@ -1521,7 +1521,7 @@ named by its title there, with the row "S9b closing" as their index):
 
 | Owner | Rows |
 | --- | --- |
-| coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: a body the service refuses"; "Operator remote egress allowlist writes: a predictable refusal's message, and one argument builder for the CLI tests"; "Operator remote write tests: impossible rows of the keyset, policy and trust source families, and guards now unreachable"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
+| coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: a body the service refuses"; "Operator remote CLI tests: the argument builders left to move"; "Operator remote write tests: impossible rows of the keyset, policy and trust source families, and guards now unreachable"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
 | TEST | "Operator remote trust-source approve check against the real service"; "Operator remote trust-source writes: a real-router test"; "Operator remote keyset-version writes: a real-router test"; "Operator remote instance-security-policy: a real-router test for get and update"; "Operator remote egress allowlist: a drift check and a real-listener test"; "Operator remote operator, credential and role binding reads: a drift check and a real-listener test" (its (c) the role binding writes); "Operator remote decisions: what 1b-a left open" (b); "Operator remote keyset-version reads: open" (g); the real-listener test of the 5c and 5d writes, in no row but "S9b closing" |
 | lead or user | Open question 4, the exit code of a pending gated write (the user; the lead interim stands); open question 3, the S9c adapters (the user); open question 8, the identity the commands show (not ruled); keep-alive in the contract (open question 6); "Operator remote trust-source writes: what 1b-b left open" (questions for the lead) |
 
@@ -2858,14 +2858,31 @@ silent, PR 4b decided **(pick)**:
 
   | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
   |---|---|---|---|---|
-  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes with no NUL |
+  | create | 2xx: exit 5, contradiction (a complete answer to a destination the column cannot hold, either way: exit 5, the route's shape's message, the same reads) | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes with no NUL |
   | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes with no NUL |
   | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
   A contradiction holds whole or cut after the status line, as for the
   keyset version writes: a 2xx to a create or an enable without the flag
   is `ReadFailure::Unacknowledged`, a 202 to a disable, which takes no
-  flag, `ReadFailure::NeverPending` (its text names no flag). Not
+  flag, `ReadFailure::NeverPending` (its text names no flag). Before
+  both, a complete 2xx answer to a create whose `--exact-destination` the
+  column cannot hold (`is_destination`: empty, over 2048 bytes, or with an
+  ASCII whitespace or a control character), with the flag or without, is
+  exit 5 of the route's shape (`ReadFailure::Shape`, "its response is not
+  of the route's shape"), not the contradiction's message; its outcome is
+  unknown all the same, so the lines after it say to read before any
+  retry, never that nothing was created: without the flag the
+  contradiction's reads (`EGRESS_CONTRADICTED`: the allowlist and the
+  instance's open operations), with it the create's reconcile (settle,
+  then the open operations and the allowlist). The client knows the
+  service refuses such a
+  destination (400 `invalid_request` from its `is_valid_destination`; 422
+  `widening_not_acknowledged` first without the flag), so a 2xx is an
+  answer the service cannot give. A response cut after its 2xx status
+  line is not complete and is not checked so: it keeps its true cause,
+  as for any destination (with the flag, the cut, exit 5 with the
+  create's reconcile; without it, the contradiction). Not
   compared: an applied enable's or disable's
   `purpose` and `exact_destination` (the client read nothing before);
   a pending enable's plan's other members (the stored entry's, so the

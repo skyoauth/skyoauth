@@ -228,7 +228,6 @@ fn the_help_shows_the_decisions() {
 mod unix {
     use std::ffi::OsString;
 
-    use serde_json::Value;
     use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
     use super::{DECISIONS, DIGEST, INSTANCE, decision};
@@ -237,7 +236,7 @@ mod unix {
             Run,
             remote::{
                 UNCHANGED_NEXT, remote,
-                unix::{Files, tls_fixture},
+                unix::{Files, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -245,17 +244,6 @@ mod unix {
             response, server_config,
         },
     };
-
-    /// The shared body `name`, as the service writes it.
-    fn shared(name: &str) -> String {
-        let text = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
 
     /// The instance operation of the shared bodies, as the service writes
     /// it.

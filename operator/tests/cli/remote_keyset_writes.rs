@@ -328,7 +328,7 @@ mod unix {
             Run,
             remote::{
                 remote,
-                unix::{Files, failed, tls_fixture},
+                unix::{Files, failed, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -421,19 +421,9 @@ mod unix {
         )
     }
 
-    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`):
-    /// `keyset_version_open`, `tks_1`'s `tkv_2` at revision 1 (a create's
-    /// answer), and `keyset_version`, its `tkv_1` enabled at 2 (an enable's
-    /// at 1), the serializer's bytes.
-    fn shared(name: &str) -> String {
-        let text = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
+    // The shared bodies read here (`shared`): `keyset_version_open`,
+    // `tks_1`'s `tkv_2` at revision 1 (a create's answer), and
+    // `keyset_version`, its `tkv_1` enabled at 2 (an enable's at 1).
 
     /// A version of `ten_a`'s `tks_1` as the service writes it, where a
     /// case needs another revision or status than the shared ones: no key,
