@@ -382,7 +382,13 @@ and `prior` (the stored values of the members `changed` names); a
 delete's object ID and the stored object (**pick**, for the reason
 below); an add's parent ID and member ID, with the parent grant's stored
 object and, for `service_grant_binding_add`, the binding's stored object
-and its revision. The expected revision is the envelope's
+and its revision; and a create's referenced objects, which the approver
+cannot read either: `principal_binding_create` carries the stored trust
+source and the stored workload principal it names, and
+`service_grant_create` the stored bindings of `allowed_binding_ids`, the
+resource servers of `resource_server_ids` and the service principal it
+names, each with its revision (the lead, 2026-12-19: part of the same
+P1-1, not new scope). The expected revision is the envelope's
 (`expected_revision`: 0 for a create, the grant's for an add). The
 approver reads the plan as canonical text in the operation read.
 
@@ -491,7 +497,10 @@ operation insert's foreign-key check and the audit append take
 the `0005` order and mode. `FOR SHARE` rather than step 1's
 `FOR NO KEY UPDATE`: neither conflicts with a foreign-key check's
 `FOR KEY SHARE`, and with `FOR SHARE` two gated writes in one tenant do
-not wait for each other (**inferred**). S3c-0 amends the README (step 1
+not wait for each other (**inferred**). S3c-0 states the whole order in the README, every table the
+pending and the direct paths of the gated kinds touch, each with its row
+mode, in one numbered list (the lead, 2026-12-19: an amended, documented
+exception, not a silent one), and amends the README (step 1
 of "What 0005 adds" and the tenant step's note) and the module docs of
 `crate::admin`, text and no migration, and adds a two-connection test
 with the statements in the new order, as
@@ -605,7 +614,7 @@ calibration counts them), **(pick)**, likely within ±40%.
 | PR | Subject | Non-test | Depends on |
 | --- | --- | --- | --- |
 | S10-0 | contract and tasks edits: public-api rows for every path above, the list-set and single-object paths, the eight kinds in IR-052's and the approve rows, the tenant read class, the list-set bound; docs only | (docs) | this proposal ruled |
-| S3c-0 | the lock order of the gated tenant writes ([The pending path](#the-pending-path), "Locks"): the README and `crate::admin` text, the two-connection test | 150 | none |
+| S3c-0 | the lock order of the gated tenant writes ([The pending path](#the-pending-path), "Locks"): the README and `crate::admin` text, stating the whole order (every table of the pending and direct paths, with modes), the two-connection test | 150 | none |
 | S3c-1 | the audited principal binding writes: create, update, disable, delete with its reference check ([The binding delete](#the-binding-delete)), and the registry's `delete_principal_binding`; the gate's steps with `SecondApproverRequired` as the grants have today | 800 | none |
 | S3c-2 | the grant's list-set writes: binding and audience add (gated as S3c-1), removals (direct); the list-set bound of the four sets | 500 | none |
 | S3c-3a | the five grant kinds, their plans (the stored objects, `changed` and `prior`) and approval arms; the tenant re-read at the approve | 1,700 to 2,200 | S3c-0, S3c-2 |
