@@ -7,8 +7,11 @@
 //! `constraint_versions` of a resource server or an assignment, a service
 //! identity's `max_resource_constraints` or a grant's
 //! `resource_constraints` nested deeper than `serde_json` reads (its
-//! recursion limit of 128 levels), or a number beyond `f64` range. The
-//! strict readers still fail on it (the runtime selection fails closed);
+//! recursion limit of 128 levels; `rendered` false, see the `Rendered`
+//! contract in `persistence/registry/model.rs`), or a number beyond `f64`
+//! range (clamped to a finite value by the rendered readers: `rendered`
+//! true). The strict readers still fail on either (the runtime selection
+//! fails closed);
 //! the rendered readers
 //! (`registry::get_*_rendered`) read the member as text and render it as
 //! the trust sources render `proof_bounds`, so the read, the short
