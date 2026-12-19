@@ -65,19 +65,49 @@ const NO_BOUNDS: &str = r#""proof_bounds":null"#;
 const BOUNDS: &str = r#""proof_bounds":{"max_age_s":60}"#;
 
 /// A pending operation of `tenant` as a `get` reads it: `kind`,
-/// `expected_revision`, `outcome`, its own revision 1, its plan's
-/// `source_id` `tsrc_1`.
+/// `expected_revision`, `outcome`, its own revision 1; its plan's
+/// `source_id` `tsrc_1`, or for [`CREATE_KIND`] [`CREATE_PLAN`].
 fn operation(tenant: &str, kind: &str, expected_revision: &str, outcome: &str) -> String {
+    let plan = if kind == CREATE_KIND {
+        CREATE_PLAN
+    } else {
+        r#"{"name":"x","source_id":"tsrc_1"}"#
+    };
     format!(
         concat!(
             r#"{{"id":"op_1","tenant_id":"{}","actor_id":"adm_1","kind":"{}","#,
             r#""request_digest":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
             r#""expected_revision":{},"expires_at":1790086400123456,"#,
-            r#""plan":"{{\"name\":\"x\",\"source_id\":\"tsrc_1\"}}","outcome":"{}","revision":1}}"#
+            r#""plan":"{}","outcome":"{}","revision":1}}"#
         ),
-        tenant, kind, expected_revision, outcome
+        tenant,
+        kind,
+        expected_revision,
+        quoted(plan),
+        outcome
     )
 }
+
+/// `plan` as the content of a JSON string, as the service writes one (it
+/// holds no control character).
+fn quoted(plan: &str) -> String {
+    plan.replace('\\', r"\\").replace('"', r#"\""#)
+}
+
+/// The plan of a pending create as the service renders it
+/// (`CreateSourcePlan::to_plan`, `service/src/operation/source_plan.rs`,
+/// in its canonical text): every member of the new source, an
+/// `uploaded_jwks` one named `x`, `proof_bounds` JSON text.
+const CREATE_PLAN: &str = concat!(
+    r#"{"algorithms":null,"assertion_profile":"reusable_jwt","audiences":["aud_a"],"#,
+    r#""ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"#,
+    r#""exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","#,
+    r#""kind":"uploaded_jwks","name":"x","proof_bounds":"{\"max_age_s\":60}","#,
+    r#""replay_mode":"single_use","requester_credential_id":"crd_1","#,
+    r#""review_timeout_ms":null,"reviewer_credential_ref":null,"#,
+    r#""stale_revocation_acknowledged":null,"status":"enabled","tenant_id":"ten_a","#,
+    r#""token_review_endpoint":null}"#
+);
 
 fn applied(object: &str) -> Vec<u8> {
     format!(r#"{{"result":"applied","object":{object}}}"#).into_bytes()
@@ -586,8 +616,76 @@ fn a_pending_update_is_of_the_source_its_plan_names() {
     assert_eq!(other.answer(202, &pending(&updated)).unwrap_err(), SHAPE);
     // A create's plan names no source (its `id` is the new one's).
     let created = operation("ten_a", CREATE_KIND, "0", "pending");
-    let without = created.replace(plan, r#""plan":"{\"id\":\"tsrc_9\"}""#);
-    assert!(is_pending(create(true).answer(202, &pending(&without))));
+    assert!(!created.contains("source_id"));
+    assert!(is_pending(create(true).answer(202, &pending(&created))));
+}
+
+// Mutants: a pending create's plan not compared with the body's `name`,
+// `kind`, `exact_issuer` or `status`, or compared before the escapes of
+// either are decoded; a member the body holds as no string compared; a
+// create's plan taken although it is no JSON text, or JSON text of no
+// object (`null`, an array, a scalar); a plan member the body holds as a
+// string taken as a match when the plan lacks it or holds no string (H10).
+#[test]
+fn a_pending_create_plans_what_the_body_sent() {
+    // The body's strings escaped; the plan's as the service escapes them,
+    // in its text and again in the answer's string.
+    let full = br#"{"name":"jwks-\u00e9-\"q\"-\\","kind":"uploaded_jwks","exact_issuer":"https:\/\/issuer.example\/a","status":"en\u0061bled"}"#;
+    let write = SourceWrite::create(value("ten_a"), full, true).unwrap();
+    let name = r#""name":"x""#;
+    let plan = CREATE_PLAN.replace(name, r#""name":"jwks-é-\"q\"-\\""#);
+    assert_ne!(plan, CREATE_PLAN);
+    let created = |plan: &str| {
+        let created = operation("ten_a", CREATE_KIND, "0", "pending");
+        pending(&created.replace(&quoted(CREATE_PLAN), &quoted(plan)))
+    };
+    assert!(is_pending(write.answer(202, &created(&plan))));
+    for (from, to) in [
+        (r#"-\\""#, r#"-\\\\""#),
+        (r#""jwks-é"#, r#""jwks-e"#),
+        (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+        (r#"issuer.example/a""#, r#"issuer.example/b""#),
+        (r#""status":"enabled""#, r#""status":"disabled""#),
+        // H10: the plan lacks a member the body sends, or holds it as no
+        // string.
+        (r#","status":"enabled""#, ""),
+        (r#""status":"enabled""#, r#""status":null"#),
+        (r#""kind":"uploaded_jwks""#, r#""kind":["uploaded_jwks"]"#),
+    ] {
+        let other = plan.replace(from, to);
+        assert_ne!(other, plan);
+        assert_eq!(
+            write.answer(202, &created(&other)).unwrap_err(),
+            SHAPE,
+            "{to}"
+        );
+    }
+    // Only what the body holds as strings is compared, and the plan is
+    // a JSON object's text whatever the body holds.
+    let strings = br#"{"name":5,"kind":null,"exact_issuer":["x"],"status":{}}"#;
+    let other = CREATE_PLAN
+        .replace(name, r#""name":"y""#)
+        .replace(r#""status":"enabled""#, r#""status":"disabled""#);
+    for file in [&strings[..], b"{}"] {
+        let write = SourceWrite::create(value("ten_a"), file, true).unwrap();
+        assert!(is_pending(write.answer(202, &created(&other))));
+        let unparsed = format!("x{CREATE_PLAN}");
+        for plan in [
+            unparsed.as_str(),
+            "null",
+            "[]",
+            "[{}]",
+            "1",
+            r#""x""#,
+            "true",
+        ] {
+            assert_eq!(
+                write.answer(202, &created(plan)).unwrap_err(),
+                SHAPE,
+                "{plan}"
+            );
+        }
+    }
 }
 
 // Mutants: a 202 taken as applied; a pending answer of 200 or 201
@@ -783,7 +881,7 @@ fn a_failure_after_a_contradicting_status_is_that_contradiction() {
 // Mutants: the body's `name`, `kind` (a create's), `exact_issuer` or
 // `status` not compared with the applied source's, or compared before its
 // escapes are decoded; an update's `kind`, or a member the body holds as
-// no string, compared; a member compared in a pending answer.
+// no string, compared; a member compared in a pending update's plan.
 #[test]
 fn an_applied_source_holds_what_the_body_sent() {
     let full = br#"{"name":"\u0078","kind":"uploaded_jwks","exact_issuer":"https:\/\/issuer.example\/a","status":"enabled"}"#;
@@ -824,7 +922,7 @@ fn an_applied_source_holds_what_the_body_sent() {
     }
     let other_kind = stored.replace(r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#);
     assert!(is_applied(update(sent).answer(200, &applied(&other_kind))));
-    // A pending operation's plan is not compared.
+    // A pending update's plan is not compared with the body.
     let queued = pending(&operation("ten_a", UPDATE_KIND, "7", "pending"));
     assert!(is_pending(update(br#"{"name":"y"}"#).answer(202, &queued)));
 }
