@@ -576,9 +576,13 @@ mod unix {
                          policy and compare its revision and widening_second_approver before \
                          writing again (remote instance-security-policy get)";
 
-    // Mutants: a refusal printed without its hint, or with another's (the
-    // widening hint for the toggle on); a refusal taken as exit 5 or 6;
-    // another instance written to.
+    // Mutants: a refusal printed without its hint; a refusal taken as exit
+    // 5 or 6; another instance written to. Each answer is one the service
+    // can give to the toggle it answers (`submit_widening_toggle`,
+    // `service/src/operation/toggle.rs`): no `widening_not_acknowledged`
+    // to an acknowledged toggle or a toggle to `true` (it refuses only the
+    // toggle to `false` sent without the flag). So the widening hint's
+    // guard against those answers is not driven here.
     #[test]
     fn each_refusal_of_the_toggle_has_its_exit_and_hint() {
         let flag = &["--acknowledge-widening"][..];
@@ -589,21 +593,6 @@ mod unix {
                 "422 Unprocessable Entity",
                 "widening_not_acknowledged",
                 Some(WIDENING),
-            ),
-            // With the flag given, the hint to give it is not repeated.
-            (
-                "false",
-                flag,
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                None,
-            ),
-            (
-                "true",
-                &[],
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                None,
             ),
             ("true", &[], "409 Conflict", "stale_revision", Some(STALE)),
             ("false", flag, "409 Conflict", "stale_revision", Some(STALE)),

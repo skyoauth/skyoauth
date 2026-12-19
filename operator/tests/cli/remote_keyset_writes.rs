@@ -1141,10 +1141,20 @@ mod unix {
                             --tenant --keyset)";
 
     // Mutants: a refusal after the write printed without its hint, or with
-    // another's (the widening hint for a create and an enable, never a
-    // disable; the stale hint for an enable and a disable; the conflict
-    // hint for a create); a refusal taken as exit 5 or 6; another instance
-    // written to; a message naming a byte of the body.
+    // another's (the stale hint for an enable and a disable; the conflict
+    // hint for a create, not an enable); a refusal taken as exit 5 or 6;
+    // another instance written to; a message naming a byte of the body.
+    // Each answer is one the service can give to the write it answers
+    // (`service/src/trust/keyset.rs`, `service/src/admin_http/keysets.rs`):
+    // no `widening_not_acknowledged` to an acknowledged write or a disable
+    // (its gate refuses only an unacknowledged create or enable, after the
+    // authorization and the checks of the body, before the tenant and the
+    // stored versions are read), no `stale_revision` to a create (it has no
+    // revision), no `tenant_disabled` to a disable (it reads no tenant),
+    // and an enable's or a create's refusal past the gate (a moved
+    // revision, the bound, an overlap, a disabled tenant, a missing
+    // version) only with the flag. So the widening hint's and the stale
+    // hint's guards against those answers are not driven here.
     #[test]
     fn each_refusal_of_a_write_has_its_exit_and_hint() {
         let body = FILE.as_bytes();
@@ -1154,38 +1164,29 @@ mod unix {
             r#"{"error":"auth_unavailable"}"#
         )
         .into_bytes();
+        let flag = &["--acknowledge-widening"][..];
+        let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
+        let stale = ("409 Conflict", "stale_revision");
+        let conflict = ("409 Conflict", "conflict");
+        let tenant = ("409 Conflict", "tenant_disabled");
+        let missing = ("404 Not Found", "not_found");
         let cases = [
-            (
-                "create",
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                Some(WIDENING),
-            ),
-            (
-                "enable",
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                Some(WIDENING),
-            ),
-            (
-                "disable",
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                None,
-            ),
-            ("enable", "409 Conflict", "stale_revision", Some(STALE)),
-            ("disable", "409 Conflict", "stale_revision", Some(STALE)),
-            ("create", "409 Conflict", "stale_revision", None),
-            ("create", "409 Conflict", "conflict", Some(CONFLICT)),
-            ("enable", "409 Conflict", "conflict", None),
-            ("disable", "409 Conflict", "tenant_disabled", None),
-            ("create", "409 Conflict", "tenant_disabled", None),
-            ("enable", "404 Not Found", "not_found", None),
-            ("create", "400 Bad Request", "invalid_request", None),
-            ("disable", "403 Forbidden", "forbidden", None),
+            ("create", &[][..], widening, Some(WIDENING)),
+            ("enable", &[], widening, Some(WIDENING)),
+            ("enable", flag, stale, Some(STALE)),
+            ("disable", &[], stale, Some(STALE)),
+            ("create", flag, conflict, Some(CONFLICT)),
+            // Past the enabled-version bound or on an overlap.
+            ("enable", flag, conflict, None),
+            ("enable", flag, tenant, None),
+            ("create", flag, tenant, None),
+            ("enable", flag, missing, None),
+            ("disable", &[], missing, None),
+            ("create", &[], ("400 Bad Request", "invalid_request"), None),
+            ("disable", &[], ("403 Forbidden", "forbidden"), None),
         ];
-        for (command, status, code, hint) in cases {
-            let (printed, seen) = run(command, &[], body, error(status, code));
+        for (command, more, (status, code), hint) in cases {
+            let (printed, seen) = run(command, more, body, error(status, code));
             let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
             assert_eq!(
                 printed,
@@ -1195,27 +1196,9 @@ mod unix {
                         "remote keyset-versions {command}: refused by the server: {code}{line}"
                     )
                 ),
-                "{command} {code}"
+                "{command} {more:?} {code}"
             );
             assert_eq!(seen.requests.len(), 2);
-        }
-        // With the flag given, the hint to give it is not repeated.
-        for command in ["create", "enable"] {
-            let code = "widening_not_acknowledged";
-            let (printed, _) = run(
-                command,
-                &["--acknowledge-widening"],
-                body,
-                error("422 Unprocessable Entity", code),
-            );
-            assert_eq!(
-                printed,
-                failed(
-                    1,
-                    &format!("remote keyset-versions {command}: refused by the server: {code}")
-                ),
-                "{command}"
-            );
         }
         let (printed, _) = run("create", &[], body, unavailable_once);
         assert_eq!(

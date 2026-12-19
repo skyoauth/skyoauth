@@ -885,13 +885,22 @@ mod unix {
     // again) dropped, or given to a write without the flag; an
     // acknowledged update's unchanged revision said to allow a retry; a
     // create without the flag told to search for what the service never
-    // wrote.
+    // wrote. Each refusal is one the service can give to the write it
+    // answers, by its kind and flag (`service/src/trust/source.rs`): no
+    // `widening_not_acknowledged` to an acknowledged write or a disable
+    // (its gate refuses only an unacknowledged create or widening update;
+    // the short disable reads no acknowledgement), and a create's or a
+    // widening update's `conflict` only with the flag (the gate comes
+    // before the name and entry checks). So the widening hint's guards
+    // against those answers are not driven here.
     #[test]
     fn each_failure_of_a_write_has_its_exit_and_lines() {
         let body = FILE.as_bytes();
-        for (command, answer, hint) in [
+        let flag = &["--acknowledge-widening"][..];
+        for (command, more, answer, hint) in [
             (
                 "create",
+                &[][..],
                 response(
                     "422 Unprocessable Entity",
                     r#"{"error":"widening_not_acknowledged"}"#,
@@ -901,6 +910,7 @@ mod unix {
             ),
             (
                 "update",
+                &[],
                 response("409 Conflict", r#"{"error":"stale_revision"}"#),
                 "refused by the server: stale_revision\nif an earlier attempt of this write may \
                  have committed, read the object and compare its revision and values before \
@@ -908,25 +918,20 @@ mod unix {
             ),
             (
                 "create",
+                flag,
                 response("409 Conflict", r#"{"error":"conflict"}"#),
                 "refused by the server: conflict\nif an earlier create may have committed, find \
                  it by its natural key (its name, in remote trust-sources list --tenant)",
             ),
             (
                 "update",
+                flag,
                 response("409 Conflict", r#"{"error":"conflict"}"#),
                 "refused by the server: conflict",
             ),
             (
-                "disable",
-                response(
-                    "422 Unprocessable Entity",
-                    r#"{"error":"widening_not_acknowledged"}"#,
-                ),
-                "refused by the server: widening_not_acknowledged",
-            ),
-            (
                 "update",
+                &[],
                 response(
                     "422 Unprocessable Entity",
                     r#"{"error":"widening_not_acknowledged"}"#,
@@ -936,42 +941,20 @@ mod unix {
             ),
             (
                 "disable",
+                &[],
                 response("409 Conflict", r#"{"error":"stale_revision"}"#),
                 "refused by the server: stale_revision\nif an earlier attempt of this write may \
                  have committed, read the object and compare its revision and values before \
                  writing again (remote trust-sources get)",
             ),
         ] {
-            let (printed, seen) = run(command, &[], body, answer);
+            let (printed, seen) = run(command, more, body, answer);
             assert_eq!(
                 printed,
                 failed(1, &format!("remote trust-sources {command}: {hint}")),
-                "{command}"
+                "{command} {more:?}"
             );
             assert_eq!(seen.requests.len(), 2);
-        }
-        // With the flag given, the hint to give it is not repeated.
-        for command in ["create", "update"] {
-            let (printed, _) = run(
-                command,
-                &["--acknowledge-widening"],
-                body,
-                response(
-                    "422 Unprocessable Entity",
-                    r#"{"error":"widening_not_acknowledged"}"#,
-                ),
-            );
-            assert_eq!(
-                printed,
-                failed(
-                    1,
-                    &format!(
-                        "remote trust-sources {command}: refused by the server: \
-                         widening_not_acknowledged"
-                    )
-                ),
-                "{command}"
-            );
         }
 
         // Each unknown outcome's reconcile: first let the request settle
