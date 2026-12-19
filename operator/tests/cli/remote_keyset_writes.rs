@@ -856,14 +856,15 @@ mod unix {
     // Mutants: a 202 (pending) status to a disable (which the service
     // applies at once and never queues), whole or failed after its status,
     // printed as pending or given another hint (the disable's reconcile,
-    // which says nothing is pending from it and allows a retry); a status
-    // cut before its digits tell it is 202 given this hint.
+    // which says nothing is pending from it and allows a retry), or its
+    // failure named after --acknowledge-widening, which a disable does not
+    // take; a status cut before its digits tell it is 202 given this hint.
     #[test]
     fn a_202_to_a_disable_is_exit_5() {
         let pending_hint = format!(
             "skyoauth-operator: remote keyset-versions disable: the write was sent, but it was \
-             answered with a pending (202) status without --acknowledge-widening, which the \
-             service never does for this write\nReconcile first: the service answered this \
+             answered with a pending (202) status, which the service never answers for this \
+             write\nReconcile first: the service answered this \
              disable with a pending (202) status, which it never does (it applies every keyset \
              version disable at once){RECONCILED}\n"
         );

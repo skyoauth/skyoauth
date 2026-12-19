@@ -339,7 +339,9 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
 }
 
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
-const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const UNACKNOWLEDGED_PENDING: RemoteError =
+    RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 // Mutants: a 2xx to a create sent without the acknowledgement, whole or cut
 // off after its status, taken as applied, pending or of another shape; a
@@ -413,14 +415,19 @@ fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
         (
             update_at("7", false),
             response("202 Accepted", &queued),
-            NEVER_PENDING,
+            UNACKNOWLEDGED_PENDING,
         ),
-        (short, response("202 Accepted", &queued), NEVER_PENDING),
+        (
+            short,
+            response("202 Accepted", &queued),
+            UNACKNOWLEDGED_PENDING,
+        ),
+        // A disable takes no flag: its 202's failure names none.
         (disable(), response("202 Accepted", &queued), NEVER_PENDING),
         (
             update_at("7", false),
             cut("202 Accepted", &queued, 12),
-            NEVER_PENDING,
+            UNACKNOWLEDGED_PENDING,
         ),
         (disable(), cut("202 Accepted", &queued, 40), NEVER_PENDING),
         // A 200 is the service's own to an unacknowledged update; a status

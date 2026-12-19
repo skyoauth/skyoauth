@@ -168,8 +168,7 @@ fn steps(status: u16) -> Vec<Step> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
-const UNACKNOWLEDGED_PENDING: RemoteError =
-    RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 // Mutants: a create not a `POST` of the allowlist, its body not the
 // flags' (the destination not escaped, the acknowledgement dropped or
@@ -341,10 +340,10 @@ fn a_2xx_to_an_unacknowledged_widening_or_a_202_to_a_disable_contradicts_the_ser
     let disable = EgressWrite::disable(entry_id("egr_1"), revision("2"));
     let queued = pending(&shared_body("operation_egress_enable"));
     let wrote = write_answered(&disable, response("202 Accepted", &queued));
-    assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED_PENDING);
+    assert_eq!(wrote.result.unwrap_err(), NEVER_PENDING);
     for answer in failed_after("202 Accepted", &queued) {
         let wrote = write_answered(&disable, answer);
-        assert_eq!(wrote.result.unwrap_err(), UNACKNOWLEDGED_PENDING);
+        assert_eq!(wrote.result.unwrap_err(), NEVER_PENDING);
     }
     let cut_off = RemoteError::WriteFailed(ReadFailure::CutOff);
     let refused = response(

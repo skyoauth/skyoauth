@@ -45,7 +45,7 @@
 //! 5 of [`ReadFailure::Unacknowledged`]: the service refuses every such
 //! write before it reads or writes a row. The 202 (pending) status to a
 //! disable, whole or failed after it, is exit 5 of
-//! [`ReadFailure::UnacknowledgedPending`]. No error holds a byte of the
+//! [`ReadFailure::NeverPending`]. No error holds a byte of the
 //! body, of the answer or of the command line.
 
 use std::fmt;
@@ -213,7 +213,7 @@ impl RoleWrite {
     /// other status or shape: exit 5. Any 2xx to a create or an enable sent
     /// without `--acknowledge-widening` is exit 5 of
     /// [`ReadFailure::Unacknowledged`], a 202 to a disable of
-    /// [`ReadFailure::UnacknowledgedPending`].
+    /// [`ReadFailure::NeverPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
         if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
@@ -236,8 +236,8 @@ impl RoleWrite {
     /// ([`Self::is_unacknowledged`]: `service/src/admin/operator.rs`, the
     /// gate's `widening_mode` before any row is read),
     /// [`ReadFailure::Unacknowledged`]; the 202 (pending) to a disable,
-    /// which the service applies at once and never queues,
-    /// [`ReadFailure::UnacknowledgedPending`]; else none. A 201, 200 or 202
+    /// which the service applies at once and never queues (it takes no
+    /// flag), [`ReadFailure::NeverPending`]; else none. A 201, 200 or 202
     /// to a write sent with the flag is the service's.
     const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match (&self.target, seen) {
@@ -245,7 +245,7 @@ impl RoleWrite {
                 Some(ReadFailure::Unacknowledged)
             }
             (Target::Status { enabled: false, .. }, Seen::Pending) => {
-                Some(ReadFailure::UnacknowledgedPending)
+                Some(ReadFailure::NeverPending)
             }
             _ => None,
         }
