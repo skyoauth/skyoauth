@@ -390,13 +390,14 @@
 //!   [`crate::admin::egress`] call them (inferred, as above);
 //! - the service identity writers `create_service_identity`,
 //!   `update_service_identity`, `add_service_identity_resource_server` and
-//!   `remove_service_identity_resource_server`, and the grant writers
+//!   `remove_service_identity_resource_server`, the grant writers
 //!   `create_service_grant`, `update_service_grant` and
-//!   `delete_service_grant`, also `pub(crate)`: only the audited,
-//!   authorized writes of [`crate::admin::workload`] call them, the grant
-//!   writes through the D3 gate (inferred, as above);
-//! - the other writers of the principal binding, grant and trust keyset
-//!   tables: `create_principal_binding`, `update_principal_binding`,
+//!   `delete_service_grant`, and the principal binding writers
+//!   `create_principal_binding`, `update_principal_binding` and
+//!   `delete_principal_binding` (S3c-1), also `pub(crate)`: only the
+//!   audited, authorized writes of [`crate::admin::workload`] call them,
+//!   the grant and binding writes through the D3 gate (inferred, as above);
+//! - the other writers of the grant and trust keyset tables:
 //!   `add_service_grant_binding`, `remove_service_grant_binding`,
 //!   `add_service_grant_resource_server`,
 //!   `remove_service_grant_resource_server`, `create_trust_keyset` and
@@ -531,8 +532,9 @@ pub use grant::{
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
 pub(crate) use grant::{
-    add_service_identity_resource_server, create_service_grant, create_service_identity,
-    delete_service_grant, remove_service_identity_resource_server, update_service_grant,
+    add_service_identity_resource_server, create_principal_binding, create_service_grant,
+    create_service_identity, delete_principal_binding, delete_service_grant,
+    remove_service_identity_resource_server, update_principal_binding, update_service_grant,
     update_service_identity,
 };
 pub use instance::{
