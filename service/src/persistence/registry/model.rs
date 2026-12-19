@@ -278,7 +278,9 @@ pub(super) fn json<T: DeserializeOwned>(row: &PgRow, column: &str) -> Result<T, 
 /// runtime selection included) fail to decode: nesting that reaches
 /// `serde_json`'s recursion limit of 128 levels, or a number beyond `f64`
 /// range. They still fail on it, so nothing outside these readers ever
-/// takes a placeholder for the stored value. The `*_rendered` readers read
+/// takes a placeholder for the stored value (the runtime selection's
+/// [`select_grant`](super::select_grant) included: a store error, pinned by
+/// `service/tests/admin_jsonb_fallback.rs`). The `*_rendered` readers read
 /// the member as text and render it by the trust sources' rule
 /// (`crate::trust`'s `rendered_json`): a number beyond `f64` range clamped
 /// to the largest finite `f64` of its sign, and a value that still does not
@@ -289,7 +291,10 @@ pub struct Rendered<T> {
     /// The row as the strict reader reads it, but its free-form member: the
     /// rendered value, or, when [`Self::rendered`] is false, empty (`[]` or
     /// `{}`), a placeholder that stands for nothing stored and that no
-    /// answer may show as the member (it answers `null`).
+    /// answer may show as the member (it answers `null`). Check
+    /// [`Self::rendered`] before using the member, and never build what is
+    /// written from this row (a plan's prior or stored object, a full
+    /// replace's base): those read the strict readers.
     pub row: T,
     /// False when the stored free-form member cannot be rendered.
     pub rendered: bool,

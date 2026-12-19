@@ -8,7 +8,8 @@
 //! identity's `max_resource_constraints` or a grant's
 //! `resource_constraints` nested deeper than `serde_json` reads (its
 //! recursion limit of 128 levels), or a number beyond `f64` range. The
-//! strict readers still fail on it; the rendered readers
+//! strict readers still fail on it (the runtime selection fails closed);
+//! the rendered readers
 //! (`registry::get_*_rendered`) read the member as text and render it as
 //! the trust sources render `proof_bounds`, so the read, the short
 //! disables, the service identity's audience removal and a grant's binding
@@ -44,7 +45,7 @@ use skyoauth_service::{
             NewAdminIdentity, NewAdminRoleBinding, NewAudienceTenantAssignment, NewPrincipal,
             NewPrincipalBinding, NewResourceServer, NewServiceGrant, NewServiceIdentity, NewTenant,
             NewTrustSource, PrincipalKind, Profile, RegistryError, Rendered, ReplayMode,
-            ResourceServer, ServiceGrant, ServiceIdentity, Status, TrustSourceKind,
+            ResourceServer, SelectionError, ServiceGrant, ServiceIdentity, Status, TrustSourceKind,
             bootstrap_instance,
         },
     },
@@ -664,6 +665,8 @@ async fn the_list_removals_and_their_re_read_apply_over_a_member_too_deep() {
     for target in MEMBERS {
         store(&pool, target, &too_deep(target.2)).await;
     }
+    let identity_member = MEMBERS[2];
+    let identity_text = stored_text(&pool, identity_member).await;
     let ids = SequentialIds::new();
     let trust = request(KEY_TRUST, &ids);
 
@@ -677,6 +680,7 @@ async fn the_list_removals_and_their_re_read_apply_over_a_member_too_deep() {
     assert_eq!(identity.row.row.revision, 3);
     assert_eq!(identity.event.action, "service_identity.update");
     assert_eq!(identity.event.new_revision, Some(3));
+    assert_eq!(stored_text(&pool, identity_member).await, identity_text);
 
     // The identity addition inserts the membership and advances the
     // revision before its strict read fails: the refusal must roll both
@@ -705,6 +709,7 @@ async fn the_list_removals_and_their_re_read_apply_over_a_member_too_deep() {
         .unwrap();
     assert_eq!(identity.row.revision, 3);
     assert_eq!(identity.row.resource_server_ids, strings(&["rs_1"]));
+    assert_eq!(stored_text(&pool, identity_member).await, identity_text);
 
     let mut transaction = pool.begin().await.unwrap();
     let revision = registry::test_support::remove_service_grant_binding(
@@ -756,7 +761,8 @@ async fn event_count(pool: &PgPool) -> i64 {
 /// `service_grant.update`, and leaves the stored member's bytes. The
 /// additions, widening writes and no incident path (lead ruling,
 /// 2026-12-19), still read the grant strictly: each is refused with the
-/// decode error before the gate and writes nothing.
+/// decode error before the gate (with or without the acknowledgement) and
+/// writes nothing.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_grant_list_removals_apply_and_the_additions_refuse_over_a_member_too_deep() {
@@ -790,15 +796,19 @@ async fn the_grant_list_removals_apply_and_the_additions_refuse_over_a_member_to
     assert_eq!(audience.row.row.resource_server_ids, strings(&["rs_1"]));
     assert_eq!(stored_text(&pool, target).await, text);
 
+    // Without the acknowledgement too: the strict stored read comes before
+    // the gate, so the answer is the decode error, never
+    // `WideningNotAcknowledged`.
     let events = event_count(&pool).await;
-    for add_binding in [true, false] {
+    let calls = [(true, true), (true, false), (false, true), (false, false)];
+    for (add_binding, acknowledge) in calls {
         let mut transaction = pool.begin().await.unwrap();
         let tx = &mut transaction;
         let grant = ("ten_a", "grt_1", 4);
         let refused = if add_binding {
-            admin::add_service_grant_binding(tx, &trust, grant, "bnd_2", true).await
+            admin::add_service_grant_binding(tx, &trust, grant, "bnd_2", acknowledge).await
         } else {
-            admin::add_service_grant_resource_server(tx, &trust, grant, "rs_2", true).await
+            admin::add_service_grant_resource_server(tx, &trust, grant, "rs_2", acknowledge).await
         };
         // The refusal rolled its savepoint back: the commit writes nothing.
         transaction.commit().await.unwrap();
@@ -806,7 +816,7 @@ async fn the_grant_list_removals_apply_and_the_additions_refuse_over_a_member_to
             Err(AdminWriteError::Registry(error)) => {
                 assert_undecodable::<()>(Err(error), "addition");
             }
-            other => panic!("{add_binding}: expected the decode error, got {other:?}"),
+            other => panic!("{add_binding} {acknowledge}: not the decode error: {other:?}"),
         }
     }
     assert_eq!(event_count(&pool).await, events);
@@ -951,6 +961,36 @@ async fn a_number_beyond_range_is_clamped_as_for_the_trust_sources() {
     assert!(disabled.row.rendered);
     assert_eq!(disabled.row.row.status, Status::Disabled);
     assert_eq!(stored_text(&pool, target).await, text);
+    db.drop([pool]).await;
+}
+
+/// The runtime selection reads `resource_constraints` strictly, never
+/// rendered: a normal grant is selected with its member as stored, and a
+/// grant whose member is too deep to decode, or holds a number beyond
+/// `f64` range (which the rendered readers clamp), fails closed with the
+/// store's decode error, so the token path never takes a placeholder or a
+/// clamped value for the stored one.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_runtime_selection_reads_the_member_strictly_and_fails_closed() {
+    let (db, pool) = seeded().await;
+    let selection = registry::select_grant(&pool, "ten_a", "grt_1", "src_a", GrantMode::Direct)
+        .await
+        .unwrap();
+    assert_eq!(selection.grant.resource_constraints, normal_constraints());
+
+    let target = MEMBERS[3];
+    let beyond = "'{\"big\": 1e400}'::jsonb".to_string();
+    for value in [too_deep(target.2), beyond] {
+        store(&pool, target, &value).await;
+        let selected =
+            registry::select_grant(&pool, "ten_a", "grt_1", "src_a", GrantMode::Direct).await;
+        match selected {
+            Err(SelectionError::Store(error)) => assert_undecodable::<()>(Err(error), &value),
+            Err(other) => panic!("{value}: expected the decode error, got {other:?}"),
+            Ok(selection) => panic!("{value}: selected {:?}", selection.grant),
+        }
+    }
     db.drop([pool]).await;
 }
 
