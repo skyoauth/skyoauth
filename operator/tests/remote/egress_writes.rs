@@ -37,12 +37,12 @@ use super::{
     reads::shared_body,
 };
 
-/// The destination of the fixture's pending create, with characters a
-/// JSON string escapes and a non-ASCII one.
-const DESTINATION: &str = "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d";
+/// The destination of the fixture's pending create, one the service's rule
+/// takes, as every applied or queued create's.
+const DESTINATION: &str = "https://jwks.example/.well-known/jwks.json";
 
 /// [`DESTINATION`] as the client's body writes it.
-const ESCAPED: &str = "\"https://jwks.example/k\u{e9}ys?a=\\\"b\\\"&c=\\\\d\"";
+const ESCAPED: &str = "\"https://jwks.example/.well-known/jwks.json\"";
 
 const WAITS: Waits = Waits {
     total: TEST_WAIT,
@@ -220,6 +220,36 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
         );
         assert!(wrote.seen.close_notify, "{body}");
     }
+    // A destination the service's rule refuses (400) is sent as a JSON
+    // string all the same: its quote and backslash escaped, its non-ASCII
+    // character as is.
+    let odd = EgressWrite::create(
+        EgressPurpose::Jwks,
+        "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
+        true,
+        true,
+    )
+    .unwrap();
+    let wrote = write_answered(
+        &odd,
+        response("400 Bad Request", r#"{"error":"invalid_request"}"#),
+    );
+    assert_eq!(
+        wrote.result.unwrap_err(),
+        RemoteError::Refused("invalid_request")
+    );
+    let host = wrote.host.as_str();
+    assert_eq!(
+        wrote.seen.requests[1],
+        sent(
+            host,
+            "POST",
+            "/admin/v1/egress-allowlist",
+            "{\"purpose\":\"jwks\",\"exact_destination\":\
+             \"https://jwks.example/k\u{e9}ys?a=\\\"b\\\"&c=\\\\d\",\"status\":\"enabled\",\
+             \"acknowledge_widening\":true}",
+        )
+    );
 }
 
 // Mutants: the service's own pending create or enable not taken (its plan

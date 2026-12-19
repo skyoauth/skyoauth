@@ -337,9 +337,37 @@ fn common_bad(good: &str) -> Vec<String> {
     ]
 }
 
+// Mutants: a pending plan's `entry_id` or `requester_credential_id` taken
+// on its length alone, with a NUL (a JSON `\u0000`) no column holds.
+#[test]
+fn a_pending_plan_id_with_a_nul_is_refused() {
+    for (write, kind, expected, entry, status) in [
+        (
+            create(true, true),
+            EGRESS_CREATE_KIND,
+            "0",
+            "egr_9",
+            "enabled",
+        ),
+        (enable(true), EGRESS_ENABLE_KIND, "7", "egr_1", "disabled"),
+    ] {
+        let good = operation(kind, expected, &plan(entry, status));
+        assert!(is_pending(write.answer(202, &pending(&good))), "{good}");
+        for id in [entry, "crd_1"] {
+            let nul = good.replace(id, &format!(r"{id}\\u0000"));
+            assert_eq!(
+                write.answer(202, &pending(&nul)).err(),
+                Some(SHAPE),
+                "{nul}"
+            );
+        }
+    }
+}
+
 // Mutants: the plan accepted with a member missing, more, in another
-// order, of another type, empty where it must not be, a purpose or status
-// the store never holds, or a destination past its bound.
+// order, of another type, empty where it must not be, an ID past 255
+// bytes, a purpose or status the store never holds, or a destination past
+// its bound.
 #[test]
 fn an_egress_plan_is_exactly_its_five_members() {
     let good = |entry: &str, destination: &str, purpose: &str, credential: &str, status: &str| {
@@ -368,10 +396,17 @@ fn an_egress_plan_is_exactly_its_five_members() {
         ))
         .is_some()
     );
+    // Both IDs from 1 to 255 bytes, the columns' bound.
+    let id_at = format!("\"{}\"", "i".repeat(255));
+    let id_over = format!("\"{}\"", "i".repeat(256));
+    let id_at_plan = good(&id_at, r#""d""#, r#""jwks""#, &id_at, r#""enabled""#);
+    assert!(EgressPlan::parse(&id_at_plan).is_some());
     let longer = format!("\"{}\"", "d".repeat(MAX_DESTINATION_BYTES + 1));
     for plan in [
         good(r#""""#, r#""d""#, r#""jwks""#, r#""c""#, r#""enabled""#),
         good(r#""e""#, r#""d""#, r#""jwks""#, r#""""#, r#""enabled""#),
+        good(&id_over, r#""d""#, r#""jwks""#, r#""c""#, r#""enabled""#),
+        good(r#""e""#, r#""d""#, r#""jwks""#, &id_over, r#""enabled""#),
         good(r#""e""#, &longer, r#""jwks""#, r#""c""#, r#""enabled""#),
         good(r#""e""#, r#""""#, r#""jwks""#, r#""c""#, r#""enabled""#),
         good(r#""e""#, r#""d e""#, r#""jwks""#, r#""c""#, r#""enabled""#),

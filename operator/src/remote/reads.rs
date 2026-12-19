@@ -12,8 +12,9 @@
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
 //!   `revision`.
 //! - A trust source: its 21 members, `tenant_id` the `--tenant`.
-//! - A keyset version (S9b PR 2a): `id` (a non-empty string, since S9b PR
-//!   4b, as an egress entry's), `tenant_id` (the `--tenant`),
+//! - A keyset version (S9b PR 2a): `id` (a string of 1 to
+//!   [`MAX_ID_BYTES`] bytes, since S9b PR 4b, as an egress entry's),
+//!   `tenant_id` (the `--tenant`),
 //!   `keyset_id` (the `--keyset`), `fingerprint`, `effective_at` (an
 //!   integer), `expires_at` (an integer or `null`), `status` (`enabled` or
 //!   `disabled`), `provenance` (an object, never `null`) and `revision`
@@ -27,8 +28,8 @@
 //!   (`null`, or a stored time when the digest is not `null`: only a
 //!   configured sink can have been validated) and `revision` (an integer
 //!   of at least 1).
-//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to 255
-//!   bytes, the column's bound; its prefix is not read), `purpose`
+//! - An egress allowlist entry (S9b PR 4a): `id` (a string of 1 to
+//!   [`MAX_ID_BYTES`] bytes, the column's bound; its prefix is not read), `purpose`
 //!   (`oidc_discovery`, `jwks` or `token_review`), `exact_destination` (a
 //!   string the column can hold, as received, since S9b PR 4b
 //!   ([`is_destination`]): 1 to [`MAX_DESTINATION_BYTES`] bytes, no ASCII
@@ -36,18 +37,23 @@
 //!   service's), `status` (`enabled` or `disabled`) and `revision` (an
 //!   integer of at least 1). It names no tenant: an entry is the
 //!   instance's.
-//! - An operator (S9b PR 5a): `id` (1 to [`MAX_ID_BYTES`] bytes), `status`
+//! - A stored ID (every [`Kind::NonEmptyUpTo`]) holds no NUL, which a
+//!   column of `text` cannot hold, though JSON can escape one (`\u0000`).
+//! - An operator (S9b PR 5a): `id` (1 to [`MAX_ID_BYTES`] bytes, not a
+//!   reserved actor ID, [`is_operator_id`]), `status`
 //!   (`enabled` or `disabled`) and `created_at` (a stored time). No
 //!   revision (OQ-IR-16).
 //! - A credential: `id`, `admin_id` (each 1 to [`MAX_ID_BYTES`] bytes, the
-//!   `admin_id` the `--operator`), `public_identity` (`spki-sha256:` and
+//!   `admin_id` an operator's ID, [`is_operator_id`], and the
+//!   `--operator`), `public_identity` (`spki-sha256:` and
 //!   64 lowercase hexadecimal digits, [`is_public_identity`]),
 //!   `trust_anchor_ref` (a string the column can hold, as received: the
 //!   rule of an egress destination, [`is_destination`]), `status` and
 //!   `revoked_at` (`null` or a stored time, set only on a disabled
 //!   credential, [`is_revocation`]). A list's summary is the same without
 //!   `public_identity` and `trust_anchor_ref`.
-//! - A role binding: `id`, `admin_id`, `role` (a stored role name,
+//! - A role binding: `id`, `admin_id` (an operator's ID,
+//!   [`is_operator_id`]), `role` (a stored role name,
 //!   [`ROLES`]), `tenant_id` (`null` or 1 to [`MAX_ID_BYTES`] bytes; `null`
 //!   exactly for `security_admin`, either for `auditor`, [`is_scope`]),
 //!   `status` and `revision` (an integer of at least 1).
@@ -74,6 +80,7 @@ use super::{
     config::{InstanceId, OperatorRole, PathValue},
     json::{self, Value},
 };
+use crate::{identity::PUBLIC_IDENTITY_PREFIX, recovery::DEPLOYMENT_OPERATOR_ACTOR};
 
 /// A member's type.
 #[derive(Clone, Copy)]
@@ -82,12 +89,12 @@ enum Kind {
     Text,
     /// A string or `null`.
     TextOrNull,
-    /// A string of at least one byte.
-    NonEmpty,
     /// A string of at least one byte and at most this many.
     NonEmptyUpTo(usize),
     /// A string as [`Kind::NonEmptyUpTo`], or `null`.
     NonEmptyUpToOrNull(usize),
+    /// An operator identity's ID ([`is_operator_id`]).
+    OperatorId,
     /// An egress destination as the column stores one ([`is_destination`]).
     Destination,
     /// A credential's trust anchor reference: its column's checks are a
@@ -175,7 +182,7 @@ const TRUST_SOURCE: [(&str, Kind); 21] = [
 /// The keyset version object's members (`service/src/admin_http/objects.rs`,
 /// `KeysetVersionObject`): never its key set.
 const KEYSET_VERSION: [(&str, Kind); 9] = [
-    ("id", Kind::NonEmpty),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     ("tenant_id", Kind::Text),
     ("keyset_id", Kind::Text),
     ("fingerprint", Kind::Text),
@@ -216,7 +223,7 @@ const EGRESS_ENTRY: [(&str, Kind); 5] = [
 /// `OperatorObject`; `service/migrations/0005_operator.sql` l.101-107, its
 /// time's range `service/migrations/0007_registry_shape.sql` l.99-102).
 const OPERATOR: [(&str, Kind); 3] = [
-    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("id", Kind::OperatorId),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("created_at", Kind::Time),
 ];
@@ -228,7 +235,7 @@ const OPERATOR: [(&str, Kind); 3] = [
 /// (`admin_credential_admin_id_fkey`), so non-empty too.
 const CREDENTIAL: [(&str, Kind); 6] = [
     ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
-    ("admin_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("admin_id", Kind::OperatorId),
     ("public_identity", Kind::PublicIdentity),
     ("trust_anchor_ref", Kind::Reference),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
@@ -239,7 +246,7 @@ const CREDENTIAL: [(&str, Kind); 6] = [
 /// credential without its public identity and trust anchor reference.
 const CREDENTIAL_SUMMARY: [(&str, Kind); 4] = [
     ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
-    ("admin_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("admin_id", Kind::OperatorId),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revoked_at", Kind::TimeOrNull),
 ];
@@ -250,7 +257,7 @@ const CREDENTIAL_SUMMARY: [(&str, Kind); 4] = [
 /// non-empty by `service/migrations/0002_foundation.sql` l.72) or `null`.
 const ROLE_BINDING: [(&str, Kind); 6] = [
     ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
-    ("admin_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("admin_id", Kind::OperatorId),
     ("role", Kind::OneOf(&ROLES)),
     ("tenant_id", Kind::NonEmptyUpToOrNull(MAX_ID_BYTES)),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
@@ -263,20 +270,29 @@ const ROLE_BINDING: [(&str, Kind); 6] = [
 /// [`OperatorRole`], the one list (S9b PR 5c).
 const ROLES: [&str; 5] = OperatorRole::NAMES;
 
-/// The longest ID, in bytes: the columns' bound
-/// (`service/migrations/0005_operator.sql` l.65-66,
-/// `egress_allowlist_entry_id_octet_length_check`, an egress entry's;
-/// l.103-104, l.113-117, l.168-172 and l.178-179, an operator's, a
-/// credential's, a role binding's, their `admin_id` and a binding's
-/// `tenant_id`: each `octet_length(...) <= 255`). An ID is non-empty
-/// (`service/migrations/0002_foundation.sql` l.310, an egress entry's
-/// `CHECK (id <> '')`; `service/migrations/0005_operator.sql` l.102, l.112
-/// and l.167).
-const MAX_ID_BYTES: usize = 255;
+/// The longest stored ID, in bytes, each non-empty too (`CHECK (id <> '')`):
+/// an egress entry's (`service/migrations/0002_foundation.sql` l.311, and
+/// `egress_allowlist_entry_id_octet_length_check`,
+/// `service/migrations/0005_operator.sql` l.65-66), a keyset version's
+/// (`trust_keyset_version_id_octet_length_check`,
+/// `service/migrations/0004_trust_binding_grant.sql` l.96-98), an admin
+/// credential's, an egress plan's `requester_credential_id`
+/// (`admin_credential_id_octet_length_check`, `0005_operator.sql`
+/// l.112-114), an operator's (`admin_identity_id_octet_length_check`,
+/// l.102-104) and so a credential's and a binding's `admin_id`
+/// (`admin_credential_admin_id_octet_length_check`, l.115-118;
+/// `admin_role_binding_admin_id_octet_length_check`, l.170-173), a role
+/// binding's (`admin_role_binding_id_octet_length_check`, l.167-169) and a
+/// binding's `tenant_id` (`admin_role_binding_tenant_id_octet_length_check`,
+/// l.177-180; a tenant's `CHECK (id <> '')`,
+/// `service/migrations/0002_foundation.sql` l.72): `octet_length(id) <=
+/// 255`.
+pub(super) const MAX_ID_BYTES: usize = 255;
 
-/// The prefix of a credential's public identity: a copy of the service's
-/// `PUBLIC_IDENTITY_PREFIX` (`service/src/identity.rs`).
-const PUBLIC_IDENTITY_PREFIX: &str = "spki-sha256:";
+/// The prefix of every actor ID reserved for an offline recovery key: a copy
+/// of the service's `RECOVERY_KEY_ACTOR_PREFIX`
+/// (`service/src/persistence/registry/operator.rs`).
+const RECOVERY_KEY_ACTOR_PREFIX: &str = "recovery_key:";
 
 /// The longest `exact_destination`, in bytes: a copy of the service's
 /// `MAX_DESTINATION_BYTES` (`service/src/admin/egress.rs`), the column's
@@ -842,8 +858,9 @@ fn is_revocation(members: &[(String, Value)]) -> bool {
 /// (`service/migrations/0005_operator.sql` l.183-184, `role = 'auditor' OR
 /// (tenant_id IS NULL) = (role = 'security_admin')`): `security_admin`
 /// the instance's only, `trust_admin`, `client_admin` and `provider_admin`
-/// a tenant's only, `auditor` either.
-fn is_scope(members: &[(String, Value)]) -> bool {
+/// a tenant's only, `auditor` either. A role binding plan's too
+/// ([`super::role_write`]).
+pub(super) fn is_scope(members: &[(String, Value)]) -> bool {
     let role = json::member_in(members, "role").and_then(Value::as_str);
     let instance = json::member_in(members, TENANT_ID) == Some(&Value::Null);
     role == Some("auditor") || instance == (role == Some("security_admin"))
@@ -853,8 +870,13 @@ fn is_scope(members: &[(String, Value)]) -> bool {
 /// one (`canonical_public_identity`, `service/src/identity.rs`):
 /// [`PUBLIC_IDENTITY_PREFIX`] and the 64 lowercase hexadecimal digits of a
 /// SHA-256 digest. The column takes any string of 1 to 2048 bytes
-/// (`service/migrations/0005_operator.sql` l.127-129), but no write of the
-/// service stores another: only its `test-support` bootstrap input does.
+/// (`service/migrations/0005_operator.sql` l.127-129), but no production
+/// write of the service stores another: only its test sources do, the
+/// `test-support` bootstrap input, the `test-support`
+/// `create_admin_credential` (`service/src/persistence/registry/
+/// test_support.rs`, an identity string as given) and the test-only
+/// recovery `IssueChallenge` (`service/src/persistence/registry/
+/// recovery.rs`, whose plan's identity a restore enrolls as given).
 fn is_public_identity(text: &str) -> bool {
     text.strip_prefix(PUBLIC_IDENTITY_PREFIX)
         .is_some_and(|digest| {
@@ -979,13 +1001,38 @@ fn fits(members: &[(String, Value)], shape: &[(&str, Kind)], pinned: &[(&str, &V
         })
 }
 
+/// Whether `text` is an ID a column of `text` can hold: 1 to `most` bytes
+/// and no NUL (which PostgreSQL's `text` never holds, though JSON can
+/// escape one as `\u0000`). A role binding plan's IDs too
+/// ([`super::role_write`]).
+pub(super) fn is_stored_id(text: &str, most: usize) -> bool {
+    !text.is_empty() && text.len() <= most && !text.contains('\0')
+}
+
+/// Whether `text` is an operator identity's ID: a stored ID of at most
+/// [`MAX_ID_BYTES`] bytes ([`is_stored_id`]) that is not reserved for an
+/// actor that is not an operator identity, the store's
+/// `admin_identity_id_not_reserved_check`
+/// (`service/migrations/0009_reserved_ids_and_dormant_grants.sql` l.14-31,
+/// the service's `is_reserved_actor_id`): neither exactly
+/// [`DEPLOYMENT_OPERATOR_ACTOR`] nor beginning with
+/// [`RECOVERY_KEY_ACTOR_PREFIX`], byte-wise, with no case folding (so
+/// `recovery_key` alone is an operator's ID). Every operator ID a read
+/// takes: an operator's `id`, a credential's and a binding's `admin_id`,
+/// and a role binding plan's ([`super::role_write`]).
+pub(super) fn is_operator_id(text: &str) -> bool {
+    is_stored_id(text, MAX_ID_BYTES)
+        && text != DEPLOYMENT_OPERATOR_ACTOR
+        && !text.starts_with(RECOVERY_KEY_ACTOR_PREFIX)
+}
+
 /// Whether `value` is of `kind`.
 fn is(value: &Value, kind: Kind) -> bool {
     match (kind, value) {
-        (Kind::NonEmpty, Value::String(text)) => !text.is_empty(),
         (Kind::NonEmptyUpTo(most) | Kind::NonEmptyUpToOrNull(most), Value::String(text)) => {
-            !text.is_empty() && text.len() <= most
+            is_stored_id(text, most)
         }
+        (Kind::OperatorId, Value::String(text)) => is_operator_id(text),
         (Kind::Destination | Kind::Reference, Value::String(text)) => is_destination(text),
         (Kind::PublicIdentity, Value::String(text)) => is_public_identity(text),
         (Kind::Time | Kind::TimeOrNull, Value::Number(text)) => {

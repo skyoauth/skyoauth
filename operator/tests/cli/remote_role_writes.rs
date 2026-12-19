@@ -250,7 +250,9 @@ fn the_help_shows_the_role_binding_writes() {
          --expected-revision N                                        (Unix only)",
         "remote operator-roles create, enable and disable write the role bindings",
         "T --tenant, the binding's scope (not a route's tenant), or\nnull without it",
-        "a create has no idempotency key, an applied\ncreate makes a repeat a conflict",
+        "a create has no idempotency key, and a\nrepeated create may be refused (conflict, when \
+         the gate applies it) or\nqueue another open operation (202, when it is pending), even \
+         when the\nbinding exists",
         "for a role binding create or enable, the binding of the\noperation's plan",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
@@ -583,6 +585,7 @@ mod unix {
         let missing = ("404 Not Found", "not_found");
         let invalid = ("400 Bad Request", "invalid_request");
         let tenant = ("409 Conflict", "tenant_disabled");
+        // Deliberately impossible: ACK'd or disable widening, enable conflict, create stale.
         for (command, more, (status, code), hint) in [
             ("create", &[][..], widening, Some(WIDENING)),
             ("create", ACK, widening, None),
@@ -639,7 +642,9 @@ mod unix {
     // did nothing); the list's `--json`, its `--tenant` (the instance's
     // operations have none), the conflict clause or the round-5 clause
     // dropped; the disable's stale clause dropped; an answer of another
-    // binding, operator, role, scope, status or revision taken.
+    // binding, operator, role, scope, status or revision taken; a pending
+    // plan's ID past 255 bytes, with a NUL or reserved, or a role of a scope
+    // it never holds, taken.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
         let server_error = || error("500 Internal Server Error", "server_error");
@@ -672,8 +677,10 @@ mod unix {
              --role (as role) and --tenant (as tenant_id, null without --tenant) ",
             "Then find the binding by its operator, role and scope in remote operator-roles \
              list --json, every page",
-            "A create has no idempotency key, but an applied create makes a repeat a conflict; \
-             a pending one does not.",
+            "A create has no idempotency key: a repeated create may be refused (conflict) or \
+             queue another open operation (202), even when the binding exists, so find the \
+             binding and the open operations first and do not run it again until the first \
+             create's outcome is established.",
             "(a pending create leaves no binding)",
         ]) {
             assert!(printed.stderr.contains(text), "{text}: {printed:?}");
@@ -704,6 +711,16 @@ mod unix {
             "{printed:?}"
         );
         let tenant = r#""ten_a""#;
+        // A shared pending operation whose plan has `from` replaced.
+        let queued = |name: &str, from: &str, to: &str| {
+            let operation = shared(name).replace(from, to);
+            response(
+                "202 Accepted",
+                &format!(r#"{{"result":"pending","operation":{operation}}}"#),
+            )
+        };
+        let over = "i".repeat(256);
+        let nul = r"id\\u0000";
         for (command, answer) in [
             (
                 "create",
@@ -748,6 +765,18 @@ mod unix {
                 "enable",
                 response("202 Accepted", &pending("operation_binding_create").0),
             ),
+            ("create", queued("operation_binding_create", "arb_1", &over)),
+            ("create", queued("operation_binding_create", "crd_3", nul)),
+            ("enable", queued("operation_binding_enable", "crd_3", &over)),
+            ("enable", queued("operation_binding_enable", "ten_a", nul)),
+            (
+                "enable",
+                queued("operation_binding_enable", "adm_1", "deployment_operator"),
+            ),
+            (
+                "enable",
+                queued("operation_binding_enable", "trust_admin", "security_admin"),
+            ),
             (
                 "disable",
                 response(
@@ -767,6 +796,24 @@ mod unix {
                 "{printed:?}"
             );
         }
+        // A tenant's security_admin, sent and echoed, is no plan the service
+        // queues.
+        let (printed, _) = run(
+            "create",
+            &["--acknowledge-widening", "--tenant", "ten_a"],
+            queued(
+                "operation_binding_create",
+                r#"\"tenant_id\":null"#,
+                r#"\"tenant_id\":\"ten_a\""#,
+            ),
+        );
+        assert_eq!(printed.code, 5, "{printed:?}");
+        assert!(
+            printed
+                .stderr
+                .contains("but its response is not of the route's shape\nReconcile first: "),
+            "{printed:?}"
+        );
     }
 
     // Mutant: an ID that is not UTF-8 taken, or refused after a file was

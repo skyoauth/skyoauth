@@ -576,6 +576,24 @@ fn a_keyset_versions_page_is_of_its_keyset_and_ends_at_next() {
     assert!(!Object::is_keyset_version(&empty, Some(&id("ten_a"))));
     let named = crate::remote::json::parse(version("kver_1").as_bytes()).unwrap();
     assert!(Object::is_keyset_version(&named, Some(&id("ten_a"))));
+    // An ID of 255 bytes, the column's bound, and none of 256: in a page,
+    // and in a get's shape (a get's `--version` is at most 128 bytes, so
+    // the shape is checked as a write's answer checks it).
+    let longest = format!("kver_{}", "a".repeat(250));
+    let longer = format!("{longest}a");
+    assert_eq!((longest.len(), longer.len()), (255, 256));
+    let two_long = format!("{},{}", version("kver_1"), version(&longest));
+    assert_eq!(read(&page(&two_long, "null")).unwrap().objects().len(), 2);
+    let two_longer = format!("{},{}", version("kver_1"), version(&longer));
+    assert_eq!(read(&page(&two_longer, "null")).unwrap_err(), SHAPE);
+    for (name, fits) in [(&longest, true), (&longer, false)] {
+        let object = crate::remote::json::parse(version(name).as_bytes()).unwrap();
+        assert_eq!(
+            Object::is_keyset_version_in(&object, &id("ten_a"), &id("kset_1")),
+            fits
+        );
+        assert_eq!(Object::is_keyset_version(&object, Some(&id("ten_a"))), fits);
+    }
     // The tenant and the keyset are the request's.
     let good = page(&two, "null");
     assert_eq!(
@@ -1236,6 +1254,114 @@ fn a_role_binding_is_exactly_its_shape_and_scope() {
     for asked in ["arb_2", "arb_", "arb_10"] {
         assert_eq!(read(&good, asked).unwrap_err(), SHAPE, "{asked}");
     }
+}
+
+/// An operator's ID, wherever a read takes one (an operator's `id`, a
+/// credential's and a binding's `admin_id`), is never an actor ID the
+/// store reserves (`service/migrations/0009_reserved_ids_and_dormant_grants.sql`
+/// l.14-31): exactly `deployment_operator`, or one that begins with
+/// `recovery_key:`, byte-wise; a near match (`recovery_key`, another case,
+/// a trailing space) is an operator's ID.
+// Mutants: the reserved check dropped from `is_operator_id`, or either of
+// its two forms; the prefix's colon dropped (`recovery_key` refused) or
+// compared with case folding; an `admin_id` or an operator `id` read as a
+// plain stored ID.
+#[test]
+fn an_operator_id_is_never_a_reserved_actor_id() {
+    let reserved = ["deployment_operator", "recovery_key:", "recovery_key:1"];
+    let near = [
+        "recovery_key",
+        "recovery_key_1",
+        "Recovery_Key:1",
+        "deployment_operator ",
+        "deployment_operators",
+        "a_deployment_operator",
+    ];
+    let operators = |id: &str| {
+        let body = format!(r#"{{"operators":[{}],"next":null}}"#, operator(id));
+        Page::operators(body.as_bytes(), None).map(|page| page.objects().len())
+    };
+    let roles = |admin: &str| {
+        let element = with(&binding("auditor", "null"), "adm_1", admin);
+        let body = format!(r#"{{"operator_roles":[{element}],"next":null}}"#);
+        let page = Page::operator_roles(body.as_bytes(), None).map(|page| page.objects().len());
+        (
+            Object::operator_role(element.as_bytes(), &id("arb_1")),
+            page,
+        )
+    };
+    for admin in reserved {
+        assert_eq!(operators(admin), Err(SHAPE), "{admin}");
+        let (object, page) = roles(admin);
+        assert_eq!(object.unwrap_err(), SHAPE, "{admin}");
+        assert_eq!(page, Err(SHAPE), "{admin}");
+    }
+    for admin in near {
+        assert_eq!(operators(admin), Ok(1), "{admin}");
+        let (object, page) = roles(admin);
+        assert!(object.is_ok(), "{admin}");
+        assert_eq!(page, Ok(1), "{admin}");
+    }
+    // The get of an operator, and an operator's credentials: the reserved
+    // ID that is a path value is refused, the near one taken.
+    for (admin, taken) in [("deployment_operator", false), ("recovery_key", true)] {
+        let asked = id(admin);
+        let operator_got = Object::operator(operator(admin).as_bytes(), &asked);
+        assert_eq!(operator_got.is_ok(), taken, "{admin}");
+        let whole = with(&credential("enabled", "null"), "adm_1", admin);
+        let credential_got = Object::credential(whole.as_bytes(), &asked, &id("crd_1"));
+        assert_eq!(credential_got.is_ok(), taken, "{admin}");
+        let element = with(&summary("crd_1", "enabled", "null"), "adm_1", admin);
+        let body = format!(r#"{{"credentials":[{element}],"next":null}}"#);
+        let page = Page::credentials(body.as_bytes(), &asked, None);
+        assert_eq!(page.is_ok(), taken, "{admin}");
+    }
+}
+
+/// A stored ID holds no NUL: a column of `text` cannot hold one, though
+/// JSON can escape one (`\u0000`). An operator's `id`, a binding's
+/// `tenant_id` and `admin_id` and a credential summary's `id` with one are
+/// each refused; another escaped control character is not this rule's.
+// Mutants: the NUL check dropped from `is_stored_id`, or from the
+// operator ID's check.
+#[test]
+fn a_stored_id_holds_no_nul() {
+    let nul = r"\u0000";
+    let tenant = binding("trust_admin", &format!(r#""ten{nul}a""#));
+    assert_eq!(
+        Object::operator_role(tenant.as_bytes(), &id("arb_1")).unwrap_err(),
+        SHAPE
+    );
+    let admin = with(&binding("auditor", "null"), "adm_1", &format!("adm{nul}1"));
+    assert_eq!(
+        Object::operator_role(admin.as_bytes(), &id("arb_1")).unwrap_err(),
+        SHAPE
+    );
+    let operators = format!(
+        r#"{{"operators":[{}],"next":null}}"#,
+        operator(&format!("adm{nul}1"))
+    );
+    assert_eq!(
+        Page::operators(operators.as_bytes(), None).unwrap_err(),
+        SHAPE
+    );
+    let credentials = format!(
+        r#"{{"credentials":[{}],"next":null}}"#,
+        summary(&format!("crd{nul}1"), "enabled", "null")
+    );
+    assert_eq!(
+        Page::credentials(credentials.as_bytes(), &id("adm_1"), None).unwrap_err(),
+        SHAPE
+    );
+    // The same bodies with another escaped character are taken.
+    let other = r"\u0001";
+    let tenant = binding("trust_admin", &format!(r#""ten{other}a""#));
+    assert!(Object::operator_role(tenant.as_bytes(), &id("arb_1")).is_ok());
+    let operators = format!(
+        r#"{{"operators":[{}],"next":null}}"#,
+        operator(&format!("adm{other}1"))
+    );
+    assert!(Page::operators(operators.as_bytes(), None).is_ok());
 }
 
 /// A page's read of a body after its cursor: the page's length.

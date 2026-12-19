@@ -600,9 +600,10 @@ proof), list the instance's open operations (remote operations list
 without --tenant) with --json (decode the plan), then read the entry
 (enable, disable) or look for a create among the allowlist's entries by
 its purpose and exact_destination: the service has no idempotency key,
-but an applied create makes a repeat a conflict, a pending one does not.
-A write with --acknowledge-widening is run again only once the request is
-confirmed to have neither applied nor queued it.
+and a repeated create may be refused (conflict, when the gate applies it)
+or queue another open operation (202, when it is pending), even when the
+entry exists. A write with --acknowledge-widening is run again only once
+the request is confirmed to have neither applied nor queued it.
 
 remote operator-roles create, enable and disable write the role bindings
 (the instance's rows, whatever their scope) over one connection, as the
@@ -641,11 +642,12 @@ has settled (a minimum, not proof), list the instance's open operations
 (remote operations list without --tenant) with --json (decode the plan),
 then read the binding (enable, disable; a repeat of an applied disable is
 refused stale_revision) or look for a create among the bindings by its
-operator, role and scope: a create has no idempotency key, an applied
-create makes a repeat a conflict, a pending one does not, so a create is
-run again only with independent confirmation. A write with
---acknowledge-widening is run again only once the request is confirmed to
-have neither applied nor queued it.
+operator, role and scope: a create has no idempotency key, and a
+repeated create may be refused (conflict, when the gate applies it) or
+queue another open operation (202, when it is pending), even when the
+binding exists, so a create is run again only with independent
+confirmation. A write with --acknowledge-widening is run again only once
+the request is confirmed to have neither applied nor queued it.
 
 remote operators disable and remote credentials revoke narrow: each sends
 exactly {\"status\":\"disabled\"} (PATCH) over one connection, as the role

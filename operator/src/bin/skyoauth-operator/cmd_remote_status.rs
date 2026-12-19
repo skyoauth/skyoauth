@@ -1243,10 +1243,13 @@ macro_rules! entry_read {
 /// (`service/src/admin/egress.rs`, its `widening_mode`), so such a write
 /// did nothing when no 2xx status was received for it (one that was is
 /// [`EGRESS_CONTRADICTED`]'s). An entry's `purpose` and
-/// `exact_destination` are unique together: a repeat of an applied create
-/// is refused (`conflict`), a repeat of a pending one is not; the service
-/// has no idempotency key. No text names the destination: the flags are
-/// named, never their values.
+/// `exact_destination` are unique together, but the service has no
+/// idempotency key and queues a pending create before it reads the pair:
+/// a repeat applied at once is refused (`conflict`), and a repeat with the
+/// gate on (a second approver, not single-actor) queues another open
+/// operation (202), even when the entry exists, whose approve is then
+/// refused (`not_approvable`). No text names the destination: the flags
+/// are named, never their values.
 const fn egress_reconcile(write: &EgressWriteFlags) -> &'static str {
     match write {
         EgressWriteFlags::Create {
@@ -1270,8 +1273,10 @@ const fn egress_reconcile(write: &EgressWriteFlags) -> &'static str {
              exact_destination in remote egress-allowlist list --json, every page (compare the \
              decoded strings, not the text output): the pair is unique, so such an entry means a \
              create committed (this one or another write's; its status may have changed since): \
-             do not run it again. The service has no idempotency key, but an applied create makes \
-             a repeat a conflict; a pending one does not.",
+             do not run it again. The service has no idempotency key: a repeated create may be \
+             refused (conflict) or queue another open operation (202), even when the entry \
+             exists, so find the entry and the open operations first and do not run it again \
+             until the first create's outcome is established.",
             unqueued!("a pending create leaves no entry")
         ),
         EgressWriteFlags::Enable {
@@ -1458,9 +1463,17 @@ macro_rules! binding_read {
 /// it reads or writes a row (`service/src/admin/operator.rs`, its
 /// `widening_mode`), so such a write did nothing when no 2xx status was
 /// received for it (one that was is [`ROLE_CONTRADICTED`]'s). A binding's
-/// operator, role and scope are unique together: a repeat of an applied
-/// create is refused (`conflict`), a repeat of a pending one is not, and
-/// the service has no idempotency key. A disable is never gated, and a
+/// operator, role and scope are unique together, but the service has no
+/// idempotency key and queues a pending create without reading the
+/// bindings (`create_role_binding`: the scope alone is checked): a repeat
+/// applied at once is refused (`conflict`), and a repeat with the gate on
+/// (a second approver, not single-actor) queues another open operation
+/// (202), even when the binding exists, whose approve is then refused
+/// (`not_approvable`). A repeated enable is checked against the stored
+/// revision: after an applied one it is refused (`stale_revision`), after
+/// a pending one (the revision unchanged) it queues another operation, so
+/// its reconcile lists the open operations before it reads the binding. A
+/// disable is never gated, and a
 /// repeat of an applied one is refused (`stale_revision`): the binding's
 /// read settles it.
 const fn role_reconcile(write: &RoleWriteFlags) -> &'static str {
@@ -1486,8 +1499,10 @@ const fn role_reconcile(write: &RoleWriteFlags) -> &'static str {
              and scope in remote operator-roles list --json, every page (admin_id, role and \
              tenant_id, null for the instance's scope): the three are unique together, so such a \
              binding means a create committed (this one or another write's; its status may have \
-             changed since): do not run it again. A create has no idempotency key, but an applied \
-             create makes a repeat a conflict; a pending one does not. With neither, get \
+             changed since): do not run it again. A create has no idempotency key: a repeated \
+             create may be refused (conflict) or queue another open operation (202), even when \
+             the binding exists, so find the binding and the open operations first and do not run \
+             it again until the first create's outcome is established. With neither, get \
              independent confirmation outside this command (from the instance's other operators \
              and approvers) that no such binding was created.",
             unqueued!("a pending create leaves no binding")

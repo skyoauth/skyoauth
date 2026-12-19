@@ -820,12 +820,15 @@ mod tests {
             ],
             Some("egr_2".into()),
         );
-        // A pending egress allowlist create (its destination with
-        // characters the writer escapes twice, as the plan's text in a JSON
-        // string, and a non-ASCII one) and a pending enable of the page's
-        // disabled `egr_1` at its revision 1, each plan the service's own
-        // five members.
+        // A pending egress allowlist create (a destination the service's
+        // rule takes, as every queued create's) and a pending enable of the
+        // page's disabled `egr_1` at its revision 1, each plan the
+        // service's own five members.
         let egress_plan = |entry_id: &str, purpose, destination: &str, status, credential: &str| {
+            assert!(
+                crate::admin::is_valid_destination(destination),
+                "{destination}"
+            );
             serde_json::Value::Object(
                 crate::operation::egress_plan::EgressEntryPlan {
                     requester_credential_id: credential.into(),
@@ -847,7 +850,7 @@ mod tests {
             &egress_plan(
                 "egr_3",
                 EgressPurpose::Jwks,
-                "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
+                "https://jwks.example/.well-known/jwks.json",
                 Status::Enabled,
                 "crd_3",
             ),
@@ -866,11 +869,12 @@ mod tests {
             ),
         );
         // The operator reads (S9b PR 5a): an operator and a page of two
-        // with `next` set, as the list writes a full page; a revoked
-        // credential, whole, its trust anchor reference with characters the
-        // writer escapes and a non-ASCII one, and a last page of two
-        // summaries of the same operator; an instance and a tenant role
-        // binding, and a full page of two.
+        // with `next` set, as the list writes a full page at limit 2; a
+        // revoked credential, whole, its trust anchor reference with
+        // characters the writer escapes and a non-ASCII one, and a last
+        // page of two summaries of the same operator (`next` null); an
+        // instance and a tenant role binding, and a full page of two at
+        // limit 2.
         let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
         let operator = |id: &str, status| {
             OperatorObject::try_from(AdminIdentity {
