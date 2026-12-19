@@ -184,9 +184,11 @@ A `remote` command family in the existing binary, built on a library
    5a, their reads (`remote operators`, `remote credentials` and `remote
    operator-roles`, `list` and `get`; built,
    [as built](#s9b-pr-5a-the-operator-credential-and-role-binding-reads-as-built)),
-   then the role binding writes (5b), an operator's disable and a
-   credential's revoke (5c), and an operator's enrolment and a
-   credential's add (5d), none built.
+   then the role binding writes (5b: `remote operator-roles create`,
+   `enable` and `disable`, and the approve's check of a binding; built,
+   [as built](#s9b-pr-5b-the-role-binding-writes-as-built)), an
+   operator's disable and a credential's revoke (5c), and an operator's
+   enrolment and a credential's add (5d), neither built.
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -263,6 +265,12 @@ skyoauth-operator remote credentials list CONN --operator ID [--after ID]
 skyoauth-operator remote credentials get CONN --operator ID --credential ID
 skyoauth-operator remote operator-roles list CONN [--after ID]
 skyoauth-operator remote operator-roles get CONN --binding ID
+skyoauth-operator remote operator-roles create CONN --operator ID
+    --role ROLE [--tenant ID] [--acknowledge-widening]
+skyoauth-operator remote operator-roles enable CONN --binding ID
+    --expected-revision N [--acknowledge-widening]
+skyoauth-operator remote operator-roles disable CONN --binding ID
+    --expected-revision N
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -335,7 +343,12 @@ read by `remote operators`, `remote credentials` and `remote
 operator-roles`, `list` and `get`, since S9b PR 5a ([S9b PR 5a, the
 operator, credential and role binding reads, as
 built](#s9b-pr-5a-the-operator-credential-and-role-binding-reads-as-built));
-their writes have no command yet. The keyset versions' writes (create, enable,
+the role bindings are written by `remote operator-roles create`
+(`--operator`, `--role`, `--tenant` the binding's scope), `enable` and
+`disable` (`--binding`, `--expected-revision`) since S9b PR 5b ([S9b PR
+5b, the role binding writes, as
+built](#s9b-pr-5b-the-role-binding-writes-as-built)); the operators' and
+credentials' writes have no command yet. The keyset versions' writes (create, enable,
 disable) are `remote keyset-versions create`, `enable` and `disable`
 since S9b PR 2b ([S9b PR 2b, the keyset-version writes, as
 built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance
@@ -420,8 +433,10 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   `GET /admin/v1/operator-roles/{binding}`, each the object the row's
   writes answer. Every one is an instance `security_admin`'s. The six
   `GET`s are `remote operators`, `remote credentials` and `remote
-  operator-roles`, `list` and `get`, since S9b PR 5a; the writes have no
-  command yet.
+  operator-roles`, `list` and `get`, since S9b PR 5a; the role bindings'
+  `POST` and `PATCH` are `remote operator-roles create`, `enable` and
+  `disable` since S9b PR 5b; the operators' and credentials' writes have
+  no command yet.
 - **The egress allowlist** (the instance's, `EGRESS_READ_ROUTES` and the
   writes of `service/src/admin_http/egress.rs`): `GET` and `POST
   /admin/v1/egress-allowlist` (the page of entries; a create) and `GET`
@@ -2597,8 +2612,8 @@ silent, PR 4b decided **(pick)**:
 
   | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
   |---|---|---|---|---|
-  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes |
-  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes |
+  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes with no NUL |
+  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes with no NUL |
   | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
   A contradiction holds whole or cut after the status line, as for the
@@ -2659,7 +2674,8 @@ silent, PR 4b decided **(pick)**:
   `exact_destination` is held to the same rule, and its `entry_id` and
   `requester_credential_id` to 1 to 255 bytes (the entry's column, and
   `admin_credential_id_octet_length_check`,
-  `service/migrations/0005_operator.sql` l.112-114). Anything else, in a read,
+  `service/migrations/0005_operator.sql` l.112-114) with no NUL
+  (`is_stored_id`, since the review of #430). Anything else, in a read,
   a write's answer or an approve's object, is exit 6 or 5 as before.
 - **The shared bodies**: `operation_egress_create` (a pending create at
   0, its destination one the service's rule takes, as every applied or
@@ -2690,7 +2706,9 @@ get CONN --binding ID`, PR 2a's reads over the six `GET`s of
 writes (an operator's enrolment and disable, a credential's add and
 revoke, a binding's create, enable and disable) are later PRs (5b to 5d)
 and have no command: `create`, `enroll`, `add`, `disable`, `enable`,
-`revoke` and every other command of the three families are exit 2. Where
+`revoke` and every other command of the three families are exit 2 (since
+PR 5b, but for `remote operator-roles create`, `enable` and
+`disable`). Where
 the note was silent, PR 5a decided **(pick)**:
 
 - **The families and their flags**: `operators`, `credentials` and
@@ -2785,7 +2803,128 @@ recovery `IssueChallenge` (`service/src/persistence/registry/
 recovery.rs`, whose plan's identity a restore enrolls as given), so a
 test that seeds one is exit 6 here), and a `disabled` credential with no
 `revoked_at` (every disable of the service sets both; the client takes
-it, as the column's check does).
+it, as the column's check does). (Since PR 5b, the role binding writes
+and the approve's check of the two binding kinds are built.)
+
+### S9b PR 5b, the role binding writes, as built
+
+Built: `remote operator-roles create CONN --operator ID --role ROLE
+[--tenant ID] [--acknowledge-widening]`, `remote operator-roles enable
+CONN --binding ID --expected-revision N [--acknowledge-widening]` and
+`remote operator-roles disable CONN --binding ID --expected-revision N`,
+over the bindings' `POST` and the binding's `PATCH`
+(`service/src/admin_http/operators.rs`, `service/src/admin/operator.rs`),
+one connection each as PR 4b's: the instance read, then the write with
+`Connection: close`, the write class's waits. Where the note was silent,
+PR 5b decided **(pick)**:
+
+- **The bodies are the client's own**, built from the flags: a create
+  sends exactly `{"admin_id":O,"role":R,"tenant_id":T}`, `T` the
+  `--tenant` as a string or `null` without it (the member is required by
+  the route, `null` for the instance's scope), with
+  `,"acknowledge_widening":true` for the flag; an enable exactly
+  `{"status":"enabled","expected_revision":N}` (and the flag's member), a
+  disable exactly `{"status":"disabled","expected_revision":N}` (no flag).
+  `--operator`, `--tenant` and `--binding` are path values (UTF-8, else
+  exit 2); `--role` is one of the five stored names, else exit 2;
+  `--expected-revision` from 1 (0: exit 2). `--tenant` is the binding's
+  scope, a body member, not a route's tenant: the route is the
+  instance's. The client does not check that the role takes the scope
+  (`security_admin` none, the tenant roles one, `auditor` either) before
+  it sends: the service's 400 is exit 1. It does check the scope of every
+  answer: an applied binding's (PR 5a's shape) and a pending plan's (the
+  check, once left open, is done since the review of #430).
+- **The order of the service's refusals** (`service/src/admin/operator.rs`,
+  read for this PR): the request layer (400, unknown members), then
+  authorization (403), then the gate (`widening_mode`): without
+  `acknowledge_widening` every create and every enable is refused 422
+  before any row is read. A create then checks the operator (404) and a
+  tenant scope's tenant (404, a disabled one 409 `tenant_disabled`);
+  pending, the scope (400) and the operation (`expected_revision` 0);
+  applied, the row (an operator, role and scope bound already: 409
+  `conflict`; the scope: 400). An enable reads the binding (404) and its
+  tenant (409 `tenant_disabled`); pending, a stale revision is 409
+  `stale_revision` at the request and the plan is the stored row's;
+  applied, the compare-and-set (409 `stale_revision`). A disable is never
+  gated and never acknowledged: the compare-and-set (404, 409
+  `stale_revision`), then a write that leaves no active instance
+  `security_admin` is 409 `conflict`; 200 applied only.
+- **The answer matrix** (anything else of a 2xx is exit 5 of the route's
+  shape):
+
+  | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
+  |---|---|---|---|---|
+  | create | 2xx: exit 5, contradiction | 201 or 202 | 201, a binding of PR 5a's shape: `admin_id`, `role`, `tenant_id` those sent, `enabled`, `revision` 1 | 202, `operator_role_binding_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `admin_id`, `role`, `tenant_id` those sent, `binding_id` and `requester_credential_id` non-empty |
+  | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--binding`, `enabled`, `revision` `--expected-revision` plus one | 202, `operator_role_binding_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `binding_id` the `--binding` |
+  | disable | (no flag) | (no flag) | 200, `id` the `--binding`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
+
+  A contradiction holds whole or cut after the status line. A plan is
+  exactly `admin_id`, `binding_id`, `requester_credential_id`, `role` and
+  `tenant_id` (the service's canonical order, its `BindingPlan::from_plan`
+  bounds): `binding_id` and `requester_credential_id` stored IDs of 1 to
+  255 bytes with no NUL (`is_stored_id`), `admin_id` an operator's ID
+  (`is_operator_id`: also not `deployment_operator` nor
+  `recovery_key:`-prefixed), `role` a stored name, `tenant_id` `null` or
+  a stored ID, and the role takes the scope (`is_scope`, the column's
+  `admin_role_binding_scope_check`; the service checks it before it
+  queues a create, and an enable's plan is a stored row's), so a pending
+  `security_admin` create with `--tenant` whose plan echoes it is exit 5.
+  The approve's check parses the plan the same way. Not compared: an
+  applied enable's or disable's `admin_id`, `role` and `tenant_id` (the
+  client read nothing before); a pending enable's plan's other members
+  (the stored binding's, so the approver sees which role becomes live);
+  every plan's `requester_credential_id`.
+- **Refusals** (exit 1): `widening_not_acknowledged` adds the widening
+  hint only to a create or an enable sent without the flag; `conflict` to
+  a create adds that the operator holds the role in that scope already
+  (a disabled binding is enabled, not created again) and to find it by
+  its operator, role and scope (`remote operator-roles list`); `conflict`
+  to a disable adds that it would leave no active instance
+  `security_admin`; `stale_revision` to an enable or a disable adds the
+  hint to read the binding (`remote operator-roles get`); 404, 400,
+  `tenant_disabled` and an enable's `conflict` add nothing. No hint
+  repeats an ID.
+- **Reconcile (exit 5)**, as PR 4b's: a create or an enable without the
+  flag whose answer was lost before a 2xx did nothing; with the flag,
+  settle, list the instance's open operations with `--json` (no
+  `--tenant`) and decode the plan, then read the binding (`remote
+  operator-roles get`, an enable, a disable) or look for a create among
+  the bindings by its operator, role and scope (`remote operator-roles
+  list --json`). The triple is unique, but the service has no idempotency
+  key and queues a pending create without reading the bindings (its scope
+  alone is checked): a repeated create may be refused (`conflict`, when
+  the gate applies it) or queue another open operation (202, the gate on
+  and not single-actor), even when the binding exists, whose approve is
+  then `not_approvable`; so the binding and the open operations are both
+  read before a create is run again. A repeated enable is checked against
+  the stored revision: after an applied one `stale_revision`, after a
+  pending one another open operation, so its reconcile lists the open
+  operations first. A disable's repeat after it applied is
+  `stale_revision`, so its read settles it. An output that cannot be written after the answer
+  is exit 3 with the line to list the open operations and read the
+  bindings.
+- **The approve's check** (`decide.rs`): for `operator_role_binding_create`
+  and `_enable`, the approve's `object` must be of a binding's shape (PR
+  5a's, its scope rule included), its `id` the plan's `binding_id`, its
+  `admin_id`, `role` and `tenant_id` the plan's, the plan the exact five
+  members with the bounds and scope rule above, its `status` `enabled`
+  (else exit 5); a create's `revision` 1
+  from `expected_revision` 0, an enable's the operation's
+  `expected_revision` plus one (from 1, none at 2^63 - 1). An approve
+  refused on the plan (409 `not_approvable`) is exit 1; a decision of
+  either kind with `--tenant` is never sent (`Mismatch::Scope`, as
+  before).
+- **The shared bodies**: `operation_binding_create` (a pending create of
+  `adm_1` as the instance's `security_admin`, `arb_1`, at 0) and
+  `operation_binding_enable` (a pending enable of the tenant binding
+  `arb_2`, `trust_admin` of `ten_a`, at 4), each plan the service's
+  `BindingPlan::to_plan` and its real digest, compared byte for byte in
+  `the_shared_bodies_are_the_serializers_output`.
+- **Where the code is**: `remote/role_write.rs` (`RoleWrite`,
+  `BindingPlan`, `write_role`), the routes in `remote/route.rs`
+  (`operator_role_create`, `operator_role_patch`), the role in
+  `remote/config.rs` (`OperatorRole`), the approve's check in
+  `remote/decide.rs`; the commands share `remote status`'s binary file.
 
 ## S9c, the signer seam
 

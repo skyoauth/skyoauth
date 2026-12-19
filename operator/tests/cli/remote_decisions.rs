@@ -907,4 +907,138 @@ mod unix {
             }
         }
     }
+
+    /// The shared pending role binding create's digest
+    /// (`operation_binding_create`, at 0) and enable's
+    /// (`operation_binding_enable`, at 4).
+    const BINDING_CREATE_DIGEST: &str = "xDnIh-Z8KVy0WhLIeYUygY7Bt75VRBeZb7NrFiUo1Lg";
+    const BINDING_ENABLE_DIGEST: &str = "aAXMvsxnYUC94sQQuyOIcHWTger683gn3Y-Y0FRBLqg";
+
+    /// A binding of `adm_1`, `tenant` a JSON value.
+    fn binding(id: &str, role: &str, tenant: &str, status: &str, revision: i64) -> String {
+        format!(
+            r#"{{"id":"{id}","admin_id":"adm_1","role":"{role}","tenant_id":{tenant},"status":"{status}","revision":{revision}}}"#
+        )
+    }
+
+    // Mutants: an approve of a role binding create or enable taking any
+    // object (the plan not compared: another binding, operator, role or
+    // scope, another status or revision; an egress entry taken for a
+    // binding); a refusal of the plan (`not_approvable`, 409) not exit 1; a
+    // decision of a role binding operation with `--tenant` sent.
+    #[test]
+    fn a_role_binding_approve_answers_the_binding_of_its_plan() {
+        let create = shared("operation_binding_create");
+        let enable = shared("operation_binding_enable");
+        let create_flags = [
+            "--operation",
+            "op_binding_1",
+            "--request-digest",
+            BINDING_CREATE_DIGEST,
+            "--expected-revision",
+            "0",
+        ];
+        let enable_flags = [
+            "--operation",
+            "op_binding_2",
+            "--request-digest",
+            BINDING_ENABLE_DIGEST,
+            "--expected-revision",
+            "4",
+        ];
+        let tenant = r#""ten_a""#;
+        for (flags, read, good, bad) in [
+            (
+                &create_flags,
+                &create,
+                shared("role_binding_instance"),
+                vec![
+                    binding("arb_2", "security_admin", "null", "enabled", 1),
+                    binding("arb_1", "security_admin", "null", "disabled", 1),
+                    binding("arb_1", "security_admin", "null", "enabled", 2),
+                    binding("arb_1", "auditor", "null", "enabled", 1),
+                    binding("arb_1", "security_admin", tenant, "enabled", 1),
+                    binding("arb_1", "security_admin", "null", "enabled", 1)
+                        .replace("adm_1", "adm_2"),
+                    shared("egress_entry"),
+                ],
+            ),
+            (
+                &enable_flags,
+                &enable,
+                binding("arb_2", "trust_admin", tenant, "enabled", 5),
+                vec![
+                    binding("arb_2", "trust_admin", tenant, "disabled", 5),
+                    binding("arb_2", "trust_admin", tenant, "enabled", 4),
+                    binding("arb_2", "trust_admin", tenant, "enabled", 6),
+                    binding("arb_1", "trust_admin", tenant, "enabled", 5),
+                    binding("arb_2", "client_admin", tenant, "enabled", 5),
+                    binding("arb_2", "trust_admin", "null", "enabled", 5),
+                    binding("arb_2", "trust_admin", r#""ten_b""#, "enabled", 5),
+                ],
+            ),
+        ] {
+            let id = flags[1];
+            let (printed, seen) = run("approve", flags, read, approved_entry(id, &good), false);
+            assert_eq!(printed.code, 0, "{id}: {printed:?}");
+            assert!(
+                printed.stdout.ends_with("\nresult: applied\n"),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            for object in bad {
+                let (printed, _) = run("approve", flags, read, approved_entry(id, &object), false);
+                assert_eq!(printed.code, 5, "{object}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{printed:?}");
+            }
+            // The plan refused at the approve (the operator, the binding or
+            // its tenant changed since).
+            let (printed, _) = run(
+                "approve",
+                flags,
+                read,
+                response("409 Conflict", r#"{"error":"not_approvable"}"#),
+                false,
+            );
+            assert_eq!(printed.code, 1, "{id}: {printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("refused by the server: not_approvable\n"),
+                "{printed:?}"
+            );
+            // The same operation as a tenant's read would answer it, its
+            // digest its envelope's: never sent.
+            let placeholder = read.replace(
+                r#""tenant_id":null,"actor"#,
+                r#""tenant_id":"ten_a","actor"#,
+            );
+            let tenant = PathValue::parse("ten_a").unwrap();
+            let operation = PathValue::parse(id).unwrap();
+            let object =
+                Object::operation(placeholder.as_bytes(), Some(&tenant), &operation).unwrap();
+            let digest = recomputed_digest(&object).unwrap();
+            let scoped = placeholder.replace(flags[3], &digest);
+            let mut more = flags.to_vec();
+            more[3] = &digest;
+            more.extend(["--tenant", "ten_a"]);
+            for command in ["approve", "cancel", "reject"] {
+                let more: &[&str] = if command == "approve" {
+                    &more
+                } else {
+                    &["--operation", id, "--tenant", "ten_a"]
+                };
+                let (printed, seen) = run(command, more, &scoped, approved_entry(id, &good), false);
+                assert_eq!(printed.code, 1, "{command} {id}: {printed:?}");
+                assert!(
+                    printed.stderr.ends_with(
+                        "the operation's kind is the instance's alone, and the decision has \
+                         --tenant\n"
+                    ),
+                    "{printed:?}"
+                );
+                assert!(!seen.handshake, "{command} {id}");
+            }
+        }
+    }
 }

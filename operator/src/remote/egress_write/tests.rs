@@ -337,6 +337,33 @@ fn common_bad(good: &str) -> Vec<String> {
     ]
 }
 
+// Mutants: a pending plan's `entry_id` or `requester_credential_id` taken
+// on its length alone, with a NUL (a JSON `\u0000`) no column holds.
+#[test]
+fn a_pending_plan_id_with_a_nul_is_refused() {
+    for (write, kind, expected, entry, status) in [
+        (
+            create(true, true),
+            EGRESS_CREATE_KIND,
+            "0",
+            "egr_9",
+            "enabled",
+        ),
+        (enable(true), EGRESS_ENABLE_KIND, "7", "egr_1", "disabled"),
+    ] {
+        let good = operation(kind, expected, &plan(entry, status));
+        assert!(is_pending(write.answer(202, &pending(&good))), "{good}");
+        for id in [entry, "crd_1"] {
+            let nul = good.replace(id, &format!(r"{id}\\u0000"));
+            assert_eq!(
+                write.answer(202, &pending(&nul)).err(),
+                Some(SHAPE),
+                "{nul}"
+            );
+        }
+    }
+}
+
 // Mutants: the plan accepted with a member missing, more, in another
 // order, of another type, empty where it must not be, an ID past 255
 // bytes, a purpose or status the store never holds, or a destination past

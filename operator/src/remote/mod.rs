@@ -112,8 +112,15 @@
 //!   [`Object::operator_role`], [`Page::operators`], [`Page::credentials`],
 //!   [`Page::operator_roles`]: a credential revoked only if disabled, a
 //!   binding's scope one its role takes, each page as an egress allowlist
-//!   page), read by [`read_route`] as the others. Their writes have no
-//!   command yet.
+//!   page), read by [`read_route`] as the others.
+//! - S9b PR 5b, the role binding writes: [`write_role`] (`remote
+//!   operator-roles create`, `enable` and `disable`, a [`RoleWrite`]), one
+//!   connection as [`write_egress`]'s, each body the client's own (a
+//!   create's from `--operator`, `--role` ([`OperatorRole`]) and
+//!   `--tenant`, its scope). The answer is [`Written`]: the applied binding
+//!   or the pending operation of [`ROLE_CREATE_KIND`] or
+//!   [`ROLE_ENABLE_KIND`], whose approve answers the binding of its plan.
+//!   The operator and credential writes have no command yet.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -145,6 +152,8 @@ mod policy_write;
 #[cfg(unix)]
 mod reads;
 #[cfg(unix)]
+mod role_write;
+#[cfg(unix)]
 mod route;
 #[cfg(unix)]
 mod source_write;
@@ -164,8 +173,8 @@ pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
     ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
     MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
-    MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
-    ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
+    MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest,
+    ServerName, ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
@@ -198,6 +207,8 @@ pub use keyset_write::{
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]
 pub use reads::{Object, Page};
+#[cfg(unix)]
+pub use role_write::{ROLE_CREATE_KIND, ROLE_ENABLE_KIND, RoleWrite, write_role};
 #[cfg(unix)]
 pub use source_write::{CREATE_KIND, SourceVerb, SourceWrite, UPDATE_KIND, Written, write_source};
 #[cfg(unix)]

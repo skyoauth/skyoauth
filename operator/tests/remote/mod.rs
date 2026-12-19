@@ -10,7 +10,8 @@
 //! read, then the write, on one connection, and (`keyset_writes`, S9b PR
 //! 2b) the keyset version writes, the same way, and (`policy_writes`, S9b
 //! PR 3) the instance security policy's toggle, the same way, and
-//! (`egress_writes`, S9b PR 4b) the egress allowlist writes, the same way.
+//! (`egress_writes`, S9b PR 4b) the egress allowlist writes, the same way,
+//! and (`role_writes`, S9b PR 5b) the role binding writes, the same way.
 
 #[cfg(unix)]
 mod decisions;
@@ -24,6 +25,8 @@ mod keyset_writes;
 mod policy_writes;
 #[cfg(unix)]
 mod reads;
+#[cfg(unix)]
+mod role_writes;
 #[cfg(unix)]
 mod source_writes;
 

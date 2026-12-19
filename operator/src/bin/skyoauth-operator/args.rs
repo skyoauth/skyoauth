@@ -48,7 +48,13 @@
 //! name), `--exact-destination` (UTF-8, else a usage error) and `--status`
 //! (`enabled` or `disabled`), an enable and a disable `--entry` and
 //! `--expected-revision`, and the switch `--acknowledge-widening` (but a
-//! disable), with the write class's waits.
+//! disable), with the write class's waits. The role binding writes
+//! (`remote operator-roles create`, `enable` and `disable`) take CONN, a
+//! create `--operator`, `--role` (a stored name) and, optionally,
+//! `--tenant` (the binding's scope, a body member, not a path segment),
+//! an enable and a disable `--binding` and `--expected-revision`, and the
+//! switch `--acknowledge-widening` (but a disable), with the write class's
+//! waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -62,8 +68,8 @@ use skyoauth_operator::{
     remote::{
         APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision,
         InstanceId, KEYSET_CREATE_IDLE_WAIT, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
-        MIN_READ_WAIT, MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, RequestDigest, ServerName,
-        WRITE_IDLE_WAIT,
+        MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT, RequestDigest,
+        ServerName, WRITE_IDLE_WAIT,
     },
 };
 
@@ -150,6 +156,12 @@ Usage:
       --credential ID                                              (Unix only)
   skyoauth-operator remote operator-roles list CONN [--after ID]   (Unix only)
   skyoauth-operator remote operator-roles get CONN --binding ID    (Unix only)
+  skyoauth-operator remote operator-roles create CONN --operator ID
+      --role ROLE [--tenant ID] [--acknowledge-widening]           (Unix only)
+  skyoauth-operator remote operator-roles enable CONN --binding ID
+      --expected-revision N [--acknowledge-widening]               (Unix only)
+  skyoauth-operator remote operator-roles disable CONN --binding ID
+      --expected-revision N                                        (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -399,7 +411,8 @@ create or enable, a keyset version of the tenant; a create's at revision
 1 from --expected-revision 0, an update's or an enable's at one past
 --expected-revision from 1, an enable's enabled; for an egress allowlist
 create or enable, the entry of the operation's plan, at the same
-revisions; else exit 5),
+revisions; for a role binding create or enable, the binding of the
+operation's plan, enabled, at the same revisions; else exit 5),
 printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
@@ -586,14 +599,58 @@ or queue another open operation (202, when it is pending), even when the
 entry exists. A write with --acknowledge-widening is run again only once
 the request is confirmed to have neither applied nor queued it.
 
+remote operator-roles create, enable and disable write the role bindings
+(the instance's rows, whatever their scope) over one connection, as the
+egress allowlist writes do. create sends exactly {\"admin_id\":O,
+\"role\":R,\"tenant_id\":T} (POST): O is --operator, R --role
+(security_admin, trust_admin, client_admin, provider_admin or auditor,
+else exit 2), T --tenant, the binding's scope (not a route's tenant), or
+null without it, the instance's scope; whether the role takes that scope
+is the server's to check (its 400 is exit 1). With --acknowledge-widening
+it adds \"acknowledge_widening\":true. enable sends exactly
+{\"status\":\"enabled\",\"expected_revision\":N}, with
+\"acknowledge_widening\":true for --acknowledge-widening, disable exactly
+{\"status\":\"disabled\",\"expected_revision\":N}, to --binding (PATCH);
+their --expected-revision is from 1 (0: exit 2, before any connection).
+Every create and every enable is refused without --acknowledge-widening
+(widening_not_acknowledged, exit 1, nothing applied). The answer must be
+the route's: applied (201 for create, 200 for enable and disable), the
+binding printed as get prints it, then result: applied; or pending (202,
+not for disable), printed as a trust source write's pending. A created
+binding, or a pending create's plan, must have the admin_id, role and
+tenant_id sent (a created one enabled at revision 1), an enabled or
+disabled one the --binding, else exit 5; an enable's admin_id, role and
+tenant_id are not compared. A 2xx (success) status, whole or failed after
+its status line, to a create or an enable sent without
+--acknowledge-widening, or a 202 to a disable, contradicts the service:
+exit 5. The waits are those of cancel and reject, the exit codes those of
+the egress allowlist writes (not_found: no such operator, tenant or
+binding; tenant_disabled: the binding's tenant is disabled;
+stale_revision: read the binding again; conflict: a create's operator,
+role and scope are bound already, find it with remote operator-roles
+list, or a disable would leave no active instance security_admin).
+Exit 5: reconcile as the message says before running the command again.
+A create or an enable without --acknowledge-widening whose answer was
+lost before any 2xx status did nothing. Otherwise wait until the request
+has settled (a minimum, not proof), list the instance's open operations
+(remote operations list without --tenant) with --json (decode the plan),
+then read the binding (enable, disable; a repeat of an applied disable is
+refused stale_revision) or look for a create among the bindings by its
+operator, role and scope: a create has no idempotency key, and a
+repeated create may be refused (conflict, when the gate applies it) or
+queue another open operation (202, when it is pending), even when the
+binding exists, so a create is run again only with independent
+confirmation. A write with --acknowledge-widening is run again only once
+the request is confirmed to have neither applied nor queued it.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
-keyset version, policy or egress allowlist write: the same), or the help
-was printed; 1 refused
+keyset version, policy, egress allowlist or role binding write: the
+same), or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
@@ -605,13 +662,14 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 5, and such a write whose standard error cannot be written either is 5);
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
-a remote decision, a remote trust source, keyset version, policy or egress
-allowlist write) is unknown: do not repeat
+a remote decision, a remote trust source, keyset version, policy, egress
+allowlist or role binding write) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
-decision was not sent; a remote trust source, keyset version, policy or
-egress allowlist write: the write was not sent), or the reply of
+decision was not sent; a remote trust source, keyset version, policy,
+egress allowlist or role binding write: the write was not sent), or the
+reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
 ";
@@ -669,6 +727,10 @@ pub enum Command {
     /// are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteEgressWrite(RemoteEgressWrite),
+    /// `remote operator-roles create`, `enable` or `disable` (their flags
+    /// are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteRoleWrite(RemoteRoleWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1132,6 +1194,51 @@ impl EgressWriteFlags {
     }
 }
 
+/// The flags of `remote operator-roles create`, `enable` or `disable`: a
+/// write of a role binding, a row of the instance's whatever its scope.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteRoleWrite {
+    pub conn: Conn,
+    pub write: RoleWriteFlags,
+}
+
+/// Which role binding write, with its flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum RoleWriteFlags {
+    /// `create`: `--operator`, `--role`, `--tenant` (the binding's scope,
+    /// `None` for the instance's), `--acknowledge-widening`.
+    Create {
+        operator: PathValue,
+        role: OperatorRole,
+        tenant: Option<PathValue>,
+        acknowledge_widening: bool,
+    },
+    /// `enable`: `--binding`, `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Enable {
+        binding: PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `disable`: `--binding`, `--expected-revision`.
+    Disable {
+        binding: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl RoleWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote operator-roles create",
+            Self::Enable { .. } => "remote operator-roles enable",
+            Self::Disable { .. } => "remote operator-roles disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -1152,7 +1259,8 @@ impl Command {
             | Self::RemoteSourceWrite(_)
             | Self::RemoteKeysetWrite(_)
             | Self::RemotePolicyWrite(_)
-            | Self::RemoteEgressWrite(_) => None,
+            | Self::RemoteEgressWrite(_)
+            | Self::RemoteRoleWrite(_) => None,
         }
     }
 }
@@ -1229,6 +1337,7 @@ const WIDENING_SECOND_APPROVER: &str = "--widening-second-approver";
 const PURPOSE: &str = "--purpose";
 const EXACT_DESTINATION: &str = "--exact-destination";
 const STATUS_FLAG: &str = "--status";
+const ROLE: &str = "--role";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -1563,6 +1672,10 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     {
         return remote_egress_write(write, flags);
     }
+    if let (OPERATOR_ROLES, Some(write @ (CREATE | ENABLE | DISABLE))) = (family, command.to_str())
+    {
+        return remote_role_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -1895,6 +2008,68 @@ fn remote_egress_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         conn,
         write,
     }))
+}
+
+/// A role binding write (`create`, `enable` or `disable`, `write`), from
+/// its flags: CONN; for a create `--operator`, `--role` (a stored name) and
+/// optionally `--tenant` (the binding's scope, a body member); for an
+/// enable and a disable `--binding` and `--expected-revision` (from 1:
+/// [`Given::stored_revision`]); the switch `--acknowledge-widening` for a
+/// create and an enable, never a disable. Each ID is a path value. Its
+/// waits are the write class's. Nothing here reads a file.
+fn remote_role_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => ("remote operator-roles create", &[OPERATOR, ROLE, TENANT]),
+        ENABLE => (
+            "remote operator-roles enable",
+            &[BINDING, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote operator-roles disable",
+            &[BINDING, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let widening: &[&'static str] = if write == DISABLE {
+        &[]
+    } else {
+        &[ACKNOWLEDGE_WIDENING]
+    };
+    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let write = match write {
+        CREATE => RoleWriteFlags::Create {
+            operator: given.required_path_value(OPERATOR)?,
+            role: OperatorRole::parse(&given.required_text(ROLE)?).ok_or_else(|| {
+                usage(format!(
+                    "{ROLE} must be security_admin, trust_admin, client_admin, provider_admin \
+                     or auditor"
+                ))
+            })?,
+            tenant: given.path_value(TENANT)?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        ENABLE => RoleWriteFlags::Enable {
+            binding: given.required_path_value(BINDING)?,
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        _ => RoleWriteFlags::Disable {
+            binding: given.required_path_value(BINDING)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteRoleWrite(RemoteRoleWrite { conn, write }))
 }
 
 /// A keyset version write (`create`, `enable` or `disable`, `write`), from

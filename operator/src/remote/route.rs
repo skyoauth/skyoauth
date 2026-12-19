@@ -20,7 +20,10 @@
 //!   (S9b PR 5a), with no tenant: `GET /admin/v1/operators` and
 //!   `.../operators/{admin}`, `.../operators/{admin}/credentials` and
 //!   `.../credentials/{credential}`, `GET /admin/v1/operator-roles` and
-//!   `.../operator-roles/{binding}`.
+//!   `.../operator-roles/{binding}`; and the role binding writes (S9b PR
+//!   5b), crate-internal, each body the client's own: `POST
+//!   /admin/v1/operator-roles` (a create) and `PATCH
+//!   .../operator-roles/{binding}` (an enable or a disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -329,6 +332,34 @@ impl Request {
     ) -> Self {
         Self::patch(
             &[Segment::Fixed(EGRESS_ALLOWLIST), Segment::Value(entry)],
+            status_body(enabled, expected_revision, acknowledge_widening),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The create of a role binding: `POST /admin/v1/operator-roles` with
+    /// `body`, the client's own
+    /// ([`RoleWrite::create`](super::RoleWrite::create)).
+    pub(crate) fn operator_role_create(body: Vec<u8>) -> Self {
+        Self::post(
+            &[Segment::Fixed(OPERATOR_ROLES)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The enable (`enabled`) or the disable of the role binding `binding`:
+    /// `PATCH /admin/v1/operator-roles/{binding}` with exactly the keyset
+    /// version enable's or disable's body ([`Self::keyset_version_patch`]),
+    /// `acknowledge_widening` never given to a disable by the caller.
+    pub(crate) fn operator_role_patch(
+        binding: &PathValue,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        Self::patch(
+            &[Segment::Fixed(OPERATOR_ROLES), Segment::Value(binding)],
             status_body(enabled, expected_revision, acknowledge_widening),
             MAX_WRITE_BODY_BYTES,
         )
@@ -852,13 +883,15 @@ mod tests {
         }
     }
 
-    // Mutants: an egress write under a tenant, or the entry dropped from
-    // the `PATCH`'s path; the create not a `POST` of its body as given;
+    // Mutants: an egress or a role binding write under a tenant, or the
+    // entry or the binding dropped from the `PATCH`'s path, or one family's
+    // path given to the other; the create not a `POST` of its body as given;
     // the status, the revision or the acknowledgement of the `PATCH`
     // wrong; the cap not the write's.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
+        let binding = value("arb_1");
         let max = ExpectedRevision::parse("9223372036854775807").unwrap();
         for (request, target, body) in [
             (
@@ -879,6 +912,21 @@ mod tests {
             (
                 Request::egress_allowlist_patch(&entry, false, max, false),
                 "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::operator_role_create(br#"{"b":null}"#.to_vec()),
+                "POST /admin/v1/operator-roles",
+                r#"{"b":null}"#,
+            ),
+            (
+                Request::operator_role_patch(&binding, true, max, true),
+                "PATCH /admin/v1/operator-roles/arb_1",
+                r#"{"status":"enabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::operator_role_patch(&binding, false, max, false),
+                "PATCH /admin/v1/operator-roles/arb_1",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
             ),
         ] {

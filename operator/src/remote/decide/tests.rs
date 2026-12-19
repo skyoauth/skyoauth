@@ -1045,3 +1045,172 @@ fn an_egress_approves_object_is_the_entry_of_its_plan() {
         shape
     );
 }
+
+/// A role binding of `adm_2`, as a `get` reads it, `tenant` its JSON.
+fn binding_at(id: &str, role: &str, tenant: &str, status: &str, revision: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","admin_id":"adm_2","role":"{role}","tenant_id":{tenant},"status":"{status}","revision":{revision}}}"#
+    )
+}
+
+/// A role binding operation's plan of `adm_2`, as the service writes it.
+fn binding_plan(binding_id: &str, role: &str, tenant: &str) -> String {
+    format!(
+        r#"{{"admin_id":"adm_2","binding_id":"{binding_id}","requester_credential_id":"crd_1","role":"{role}","tenant_id":{tenant}}}"#
+    )
+}
+
+// Mutants: a role binding kind's `object` taken as any object (the check
+// dropped, or the kind misspelt); its shape not checked; its `id`,
+// `admin_id`, `role` or `tenant_id` not compared with the plan's (`null`
+// taken for a tenant, or a tenant for `null`); a create's or an enable's
+// status not `enabled`; its revision not 1 from 0 (a create) or not the
+// successor of a stored revision (an enable); the plan taken in another
+// form; the answer without a plan taking a binding.
+#[test]
+fn a_role_binding_approves_object_is_the_binding_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let answer = |kind, expected: &str, plan: &str, object: &str| {
+        approve(FIRST, expected)
+            .answer_planned(kind, plan, 200, &approved(object))
+            .map(|_| ())
+    };
+    for (kind, expected, revision) in [(ROLE_CREATE_KIND, "0", "1"), (ROLE_ENABLE_KIND, "3", "4")] {
+        for (role, tenant, other) in [
+            ("security_admin", "null", None),
+            ("trust_admin", r#""ten_a""#, Some(r#""ten_b""#)),
+            ("auditor", "null", Some(r#""ten_a""#)),
+            ("auditor", r#""ten_a""#, Some("null")),
+        ] {
+            let plan = binding_plan("arb_1", role, tenant);
+            let good = binding_at("arb_1", role, tenant, "enabled", revision);
+            assert_eq!(
+                answer(kind, expected, &plan, &good),
+                Ok(()),
+                "{kind} {good}"
+            );
+            let mut bad = vec![
+                "{}".to_owned(),
+                binding_at("arb_2", role, tenant, "enabled", revision),
+                binding_at("arb_1", role, tenant, "disabled", revision),
+                binding_at("arb_1", role, tenant, "enabled", "2"),
+                binding_at("arb_1", role, tenant, "enabled", "5"),
+                binding_at("arb_1", "client_admin", r#""ten_a""#, "enabled", revision),
+                good.replace("adm_2", "adm_3"),
+                good.replace(r#","revision":"#, r#","x":"#),
+            ];
+            bad.extend(other.map(|other| binding_at("arb_1", role, other, "enabled", revision)));
+            for object in bad {
+                assert_eq!(
+                    answer(kind, expected, &plan, &object),
+                    shape,
+                    "{kind} {object}"
+                );
+            }
+            assert_eq!(
+                approve(FIRST, expected)
+                    .answer(kind, 200, &approved(&good))
+                    .map(|_| ()),
+                shape
+            );
+        }
+    }
+    let plan = binding_plan("arb_1", "auditor", "null");
+    let at = |revision| binding_at("arb_1", "auditor", "null", "enabled", revision);
+    assert_eq!(answer(ROLE_CREATE_KIND, "3", &plan, &at("1")), shape);
+    assert_eq!(answer(ROLE_ENABLE_KIND, "1", &plan, &at("2")), Ok(()));
+    assert_eq!(answer(ROLE_ENABLE_KIND, "0", &plan, &at("1")), shape);
+    let max = "9223372036854775807";
+    assert_eq!(answer(ROLE_ENABLE_KIND, max, &plan, &at(max)), shape);
+    // The plan in another form.
+    let good = at("4");
+    for plan in [
+        String::new(),
+        binding_plan("arb_1", "owner", "null"),
+        binding_plan("", "auditor", "null"),
+        binding_plan("arb_1", "auditor", r#""""#),
+        binding_plan("arb_1", "auditor", "null")
+            .replace(r#""requester_credential_id":"crd_1","#, ""),
+        binding_plan("arb_1", "auditor", "null").replace(r#""crd_1""#, r#""""#),
+        format!(
+            "{},\"x\":1}}",
+            binding_plan("arb_1", "auditor", "null").trim_end_matches('}')
+        ),
+        egress_plan("arb_1", "enabled"),
+    ] {
+        assert_eq!(answer(ROLE_ENABLE_KIND, "3", &plan, &good), shape, "{plan}");
+    }
+    // Another kind's object is never taken for a binding.
+    assert_eq!(
+        answer(
+            ROLE_ENABLE_KIND,
+            "3",
+            &plan,
+            &entry_at("arb_1", "enabled", "4")
+        ),
+        shape
+    );
+}
+
+// Mutants: an approve's plan taken with an ID past 255 bytes or with a
+// NUL (a JSON `\u0000`), or refused at 255; its `admin_id` taken when
+// reserved for an actor that is no operator; its role taken in a scope it
+// never holds. The object holds the same members but the plan's
+// `requester_credential_id`, which only the plan's bounds check.
+#[test]
+fn a_role_binding_approves_plan_holds_stored_ids_in_its_roles_scope() {
+    let quoted = |text: &str| format!("\"{text}\"");
+    let at = quoted(&"i".repeat(255));
+    let over = quoted(&"i".repeat(256));
+    let nul = r#""i\u0000""#;
+    let (adm, arb, crd, ten) = (r#""adm_2""#, r#""arb_1""#, r#""crd_1""#, r#""ten_a""#);
+    let auditor = r#""auditor""#;
+    for (kind, expected, revision) in [(ROLE_CREATE_KIND, "0", "1"), (ROLE_ENABLE_KIND, "3", "4")] {
+        // The plan of these members (JSON values) answered with its binding.
+        let answer = |admin: &str, binding: &str, credential: &str, role: &str, tenant: &str| {
+            let plan = format!(
+                r#"{{"admin_id":{admin},"binding_id":{binding},"requester_credential_id":{credential},"role":{role},"tenant_id":{tenant}}}"#
+            );
+            let object = format!(
+                r#"{{"id":{binding},"admin_id":{admin},"role":{role},"tenant_id":{tenant},"status":"enabled","revision":{revision}}}"#
+            );
+            approve(FIRST, expected)
+                .answer_planned(kind, &plan, 200, &approved(&object))
+                .is_ok()
+        };
+        assert!(answer(&at, &at, &at, auditor, &at), "{kind}");
+        for id in [over.as_str(), nul] {
+            assert!(!answer(id, arb, crd, auditor, ten), "{kind} {id}");
+            assert!(!answer(adm, id, crd, auditor, ten), "{kind} {id}");
+            assert!(!answer(adm, arb, id, auditor, ten), "{kind} {id}");
+            assert!(!answer(adm, arb, crd, auditor, id), "{kind} {id}");
+        }
+        for (admin, taken) in [
+            ("deployment_operator", false),
+            ("recovery_key:k_1", false),
+            ("recovery_key", true),
+        ] {
+            let taken_here = answer(&quoted(admin), arb, crd, auditor, ten);
+            assert_eq!(taken_here, taken, "{kind} {admin}");
+        }
+        for (role, tenant, taken) in [
+            ("security_admin", ten, false),
+            ("trust_admin", "null", false),
+            ("security_admin", "null", true),
+            ("auditor", "null", true),
+            ("auditor", ten, true),
+        ] {
+            let taken_here = answer(adm, arb, crd, &quoted(role), tenant);
+            assert_eq!(taken_here, taken, "{kind} {role} {tenant}");
+        }
+    }
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let plan = binding_plan("arb_1", "auditor", "null").replace("crd_1", "crd\\u0000");
+    let object = binding_at("arb_1", "auditor", "null", "enabled", "4");
+    assert_eq!(
+        approve(FIRST, "3")
+            .answer_planned(ROLE_ENABLE_KIND, &plan, 200, &approved(&object))
+            .map(|_| ()),
+        shape
+    );
+}

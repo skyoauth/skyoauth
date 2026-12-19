@@ -205,11 +205,15 @@ fn each_operator_read_takes_its_own_flags_each_once() {
             );
         }
     }
-    // No other command: the writes are later PRs'.
+    // No other command: the operator and credential writes are later PRs'
+    // (the role binding writes are `remote_role_writes`'s).
     for family in ["operators", "credentials", "operator-roles"] {
         for command in [
             "create", "enroll", "add", "disable", "enable", "revoke", "update", "delete", "List",
         ] {
+            if family == "operator-roles" && ["create", "enable", "disable"].contains(&command) {
+                continue;
+            }
             assert_eq!(
                 remote(&["remote", family, command], &[]),
                 usage(&format!("unknown remote {family} command (argument 3)")),
