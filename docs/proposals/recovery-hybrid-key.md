@@ -621,17 +621,23 @@ schema **proposed (pick)** (revised 2026-12-19):
   `BEFORE UPDATE OR DELETE ... FOR EACH ROW EXECUTE FUNCTION
   skyoauth_reject_mutation()`, the append-only function of `0001`
   (`0001_baseline.sql`:11, SQLSTATE `SK001`, as `schema_info` uses it
-  at :28-31), `ENABLE ALWAYS`. A **truncate guard** too,
+  at :28-31), `ENABLE ALWAYS`; in `0005`. A **truncate guard** too,
   `recovery_key_history_no_truncate`, `BEFORE TRUNCATE ... FOR EACH
   STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate()`, `ENABLE
-  ALWAYS`, as `0006` gives every table
-  (`0006_registry_guards.sql`:334-337 for `recovery_state`):
-  `service/tests/schema_registry_guards.rs` requires one on every table
-  of the schema and lists, per guarded table, a table whose `TRUNCATE
-  ... CASCADE` reaches it; with the foreign key below, a `TRUNCATE
-  recovery_key_history CASCADE` reaches `recovery_state`, whose own
-  `recovery_state_no_truncate` stops it, and the history's guard stops
-  the plain `TRUNCATE`; the test's list gains the history. A
+  ALWAYS`, **in `0006`** (revised 2026-12-19): `skyoauth_reject_truncate()`
+  is first defined there (`0006_registry_guards.sql`:47-53), so the
+  trigger goes beside `recovery_state_no_truncate` (:334-337), not in
+  `0005`. `service/tests/schema_registry_guards.rs` requires one on
+  every table of the schema, and its
+  `truncate_is_rejected_directly_and_through_a_cascade` (:475-481) is
+  reused, not a new test: a plain `TRUNCATE recovery_key_history` fails
+  earlier on the foreign key (`0A000`, the state references it) before
+  any trigger fires, so the test names the history directly **with
+  `CASCADE`**, and, with every other truncate guard disabled in the
+  transaction, the history's own guard rejects it; a `TRUNCATE
+  recovery_key_history CASCADE` also reaches `recovery_state`, whose
+  `recovery_state_no_truncate` stops it. The test's list gains the
+  history. A
   `BEFORE INSERT` trigger requires the new row's `epoch` to be the
   highest epoch plus one (1 for the first; under Appendix B, B1, the
   history is first seeded with the state's actual epoch and the trigger
@@ -699,12 +705,34 @@ schema **proposed (pick)** (revised 2026-12-19):
   migration are unknown and are not refused.
 - `administrative_operation.immutable_plan` is `jsonb` with no size
   check: the eleven members need no schema change.
+- **Which migration holds what** (revised 2026-12-19), in fresh-install
+  order under the recommended plan (both files amended in place, as
+  neither is tagged):
+  - `0001` (unchanged): `skyoauth_reject_mutation()`.
+  - `0005`, amended: `recovery_key_history` with its columns, generated
+    identity, unique constraints and per-half indexes;
+    `recovery_key_history_append_only` (on `0001`'s function); the
+    insert-order `BEFORE INSERT` trigger and its new function; the
+    deferred constraint trigger on the history and on `recovery_state`
+    and its new function; `recovery_state`'s new columns and deferred
+    foreign key; and the rotation function
+    `skyoauth_check_recovery_key_rotation()` (`0005`:228) amended for
+    the algorithm.
+  - `0006`, amended: `recovery_key_history_no_truncate`, on
+    `skyoauth_reject_truncate()` (defined at :47-53), beside
+    `recovery_state_no_truncate`.
+  - `runtime_privileges.sql`: the history's grants.
+  - Under Appendix B, B1, one forward migration after the last applied
+    one holds all of the above (every function it uses exists by then),
+    and the tightened `CHECK` is the first new migration of its own
+    release.
 - **How it lands.** The ruling: "untagged alpha DB amendable in place;
   restoration-based migration only between TAGGED releases" (the
   owner's standing rule as quoted in the brief and in T13.11). No tag
   exists at `d6a2213` (`git tag` is empty). Under the recommended plan
-  PR 2 merges before the first tag, so `0005` is amended in place and
-  existing databases are recreated (the answer to question 9). The
+  PR 2 merges before the first tag, so `0005` and `0006` are amended in
+  place (above, "Which migration holds what") and existing databases
+  are recreated (the answer to question 9). The
   forward-migration form, needed only if a tag comes first, is in
   Appendix B.
 
@@ -820,9 +848,27 @@ What each build accepts:
   across one build: while any package of a `cargo test` build turns
   `ed25519-recovery` on (a dev-dependency entry, or the default), every
   test of that build sees it on. The switch-off tests therefore run in a
-  **separate build**, for example `cargo test -p skyoauth-service
-  --no-default-features --features test-support` with its own selection
-  (and the same for the operator), as a CI step of its own. After the
+  **separate build**, as a CI step of its own. `cargo test -p
+  skyoauth-service --no-default-features` is **not** enough (revised
+  2026-12-19): the service's dev-dependency on itself
+  (`service/Cargo.toml`:119-128, `skyoauth-service = { path = ".",
+  features = ["test-support"] }`) does not disable default features, so
+  it turns the defaults, and the switch, back on in every test build of
+  the service; `tests/Cargo.toml`'s entry does the same for its crate.
+  **Proposed (pick)**: an isolated harness, a test-only crate of its
+  own whose only dependencies on `skyoauth-service` and
+  `skyoauth-operator` are `default-features = false, features =
+  ["test-support"]`, with no dev-dependency that enables their
+  defaults, run alone (`cargo test -p` that crate; dev-dependencies
+  apply only to the package under test, so the service's self entry is
+  not in that build). It **asserts the resolved configuration** before
+  anything else: each crate exports a constant equal to
+  `cfg!(feature = "ed25519-recovery")` (test-support only), and the
+  harness's first test asserts both are false, so a stray entry that
+  turns the switch back on fails the step instead of passing it
+  vacuously; the CI step also checks `cargo tree -e features` of the
+  harness for the feature. TEST owns the harness; where it lives is a
+  pick. After the
   default flips off (below), the tests that still need Ed25519 turn it
   on through dev-dependency feature entries, as `test-support` is turned
   on today, and the release guard keeps it out of release resolutions.
@@ -998,9 +1044,12 @@ Writing these tests is the test session's job; this is the list.
   grants; an insert out of epoch order refused; the state's foreign key
   refuses a key with no history row; the deferred constraint trigger
   refuses, at commit, a history row ahead of the state and a state
-  epoch with no history row; `TRUNCATE recovery_key_history` and its
-  `CASCADE` form refused (the history added to
-  `service/tests/schema_registry_guards.rs`'s list); the generated
+  epoch with no history row; `TRUNCATE recovery_key_history CASCADE`
+  refused by the history's own guard (in `0006`), through the existing
+  `truncate_is_rejected_directly_and_through_a_cascade` with the history
+  added to its list (a plain `TRUNCATE` fails on the foreign key,
+  `0A000`, before the trigger, so it proves nothing about the guard);
+  the generated
   identity equals the Rust value; all with separate migrate and runtime
   roles.
 - **Concurrent bootstrap** (revised 2026-12-19): two bootstraps racing
@@ -1025,9 +1074,13 @@ Writing these tests is the test session's job; this is the list.
   refused.
 - **The Ed25519 switch off**: Ed25519 bootstrap and challenges refused,
   the Ed25519 workstation flags unknown, an Ed25519 mTLS credential still
-  enrolled. These run in a **separate build** with the feature off
-  (section 6, feature unification), a CI step of its own; in the
-  ordinary test build another package's entry would turn it on.
+  enrolled. These run in the **isolated harness** of section 6
+  (feature unification), a CI step of its own, whose first test asserts
+  the resolved configuration has the switch off in both crates; in the
+  ordinary test build the service's self dev-dependency would turn it
+  on. The unknown-flag checks run an operator binary built in the same
+  step with `cargo build -p skyoauth-operator --no-default-features`,
+  its features checked the same way.
 - **Version skew**: the v1 fixtures, kept, refused by the hybrid-aware
   workstation and service.
 - **Key file parser.** Exactly 200 bytes accepted; each of: a missing or
@@ -1088,7 +1141,7 @@ move together.
 | --- | --- | --- |
 | 1a | Pair primitives, nothing switched over: `aws-lc-rs` as a direct dependency of `skyoauth-service` and `skyoauth-operator` (approved by the lead, 2026-12-19: `=1.19.0`, `default-features = false`, `features = ["aws-lc-sys"]`, the migration plan's PR 3 line, no version bump; `Cargo.lock` gains dependency edges only, no package, shown in the PR's lock diff); the public encoding with the weak-key guard and the service's `check_ec`, the signature encoding, the pair verifier, the identity, in both crates; the operator's pair signer from seeds; the key file and public key file parsers in the library crate (`skyoauth_operator::recovery`); the vendored Wycheproof files and `weak_key.v1.json`, `pair_key.v1.json`, `p384_point.v1.json`, `recovery_identity.v1.json`, `key_file.v1.json` with their readers | about 800 to 1100 |
 | 1b | The v2 codec, unused by the binaries: the v2 `C` and `M` encoder and parser in both crates (the eleven-member plan, the `kind` member), and Ed25519 signing and verification over v2 `M`, beside v1; `challenge.v2.json` and `signature.v2.json` | about 500 to 700 |
-| 2 | The cutover, service and workstation together: the schema (`0005` amended in place: algorithm, generated identity, `recovery_key_history`, triggers, deferred foreign key and constraint trigger; the runtime grants); bootstrap, v2-only issue, preview and restore, rotation and history, no-downgrade, the new error variants, the transport's required members and `status`, `local_transport.v2.json`; the operator's strict reply parser (`operator/src/local/wire.rs`, which takes each reply's members exactly and in order) for the new request members and the new `status` members, in step with the service's encoder; the `ed25519-recovery` switch, on by default, and the separate switch-off test build (section 6); the workstation's v2 `verify-challenge` and `sign` (`--key-file`, the replacement-key options), `--recovery-key-file` and `--new-recovery-key-file` on `bootstrap`, `status --reconcile bootstrap` (the same flags as `bootstrap`, one shared parser), `issue-challenge` and `verify-response`, and the per-algorithm signature length of `preview` and `restore`; `tests/demo/m1a_5.rs` and the operator tests moved to v2 in the same PR, and the whole flow (bootstrap, issue, verify, sign, preview, restore, a second rotation) run for Ed25519 and for the pair; the protected tests below, in lockstep | about 1000 |
+| 2 | The cutover, service and workstation together: the schema (`0005` amended in place: algorithm, generated identity, `recovery_key_history`, its append-only, insert-order and deferred constraint triggers, deferred foreign key; `0006` amended in place: the history's truncate guard; the runtime grants; section 5, "Which migration holds what"); bootstrap, v2-only issue, preview and restore, rotation and history, no-downgrade, the new error variants, the transport's required members and `status`, `local_transport.v2.json`; the operator's strict reply parser (`operator/src/local/wire.rs`, which takes each reply's members exactly and in order) for the new request members and the new `status` members, in step with the service's encoder; the `ed25519-recovery` switch, on by default, and the separate switch-off test build (section 6); the workstation's v2 `verify-challenge` and `sign` (`--key-file`, the replacement-key options), `--recovery-key-file` and `--new-recovery-key-file` on `bootstrap`, `status --reconcile bootstrap` (the same flags as `bootstrap`, one shared parser), `issue-challenge` and `verify-response`, and the per-algorithm signature length of `preview` and `restore`; `tests/demo/m1a_5.rs` and the operator tests moved to v2 in the same PR, and the whole flow (bootstrap, issue, verify, sign, preview, restore, a second rotation) run for Ed25519 and for the pair; the protected tests below, in lockstep | about 1000 |
 | 3 | `keygen`; exit codes and help text (the reconcile file flag moved to PR 2, revised 2026-12-19); the contracts and proposals of section 5; the demo's `keygen` step | about 500, of which about 200 docs |
 
 Then the **release-time change** (section 6), a T13.11 sub-item before
@@ -1140,7 +1193,8 @@ are TEST's. PR 2 cannot be green without changes there, so:
   a49_wire, a54, a65, egress_fixture under tests/security;
   local_client_round_trip, recovery_challenge_fixture,
   recovery_key_fixture, recovery_signature_fixture under tests/harness)
-  compile unchanged.
+  compile unchanged as far as `BootstrapRequest` goes; other changes in
+  some of them are listed next.
 - **Change in PR 2**, exactly these protected files:
   - `tests/harness/local_transport_wire.rs`: the v1 golden `bootstrap`
     and `issue_challenge` lines now expect `invalid_request` (section 5,
@@ -1165,6 +1219,16 @@ are TEST's. PR 2 cannot be green without changes there, so:
     `invalid_request` still comes from the P-256 policy refusal and not
     from the missing member; `restoration_plan` (:2222-2235) gains
     `new_recovery_key_algorithm`.
+  - `tests/security/a32_local.rs` (revised 2026-12-19; the first list
+    had it unchanged, which was wrong): its response constructors
+    (:720-740, `signed` and `raw_signed`) assign fixed-size arrays,
+    `*response.signature()` and `.sign(..).to_bytes()`, to
+    `ResponseRequest.signature`, today `[u8; 64]`
+    (`operator/src/local/mod.rs`:556); with the per-algorithm length
+    (section 5, `preview` and `restore`) the field is variable-length,
+    so both need a conversion (`.to_vec()` or the field's new
+    constructor). The same holds for `local_client_round_trip.rs`:359,
+    already listed above.
   - `tests/conformance/fixtures/_wire/local_transport.v2.json` (new).
     The `_recovery` fixtures of section 5 land in PR 1a and 1b, also
     TEST's.
@@ -1172,9 +1236,10 @@ are TEST's. PR 2 cannot be green without changes there, so:
     and A64 rows of section 8, and the "v0.1 ships version 1 only"
     sentence (section 5).
 - **Expected unchanged**, confirmed by running them in PR 2: the other
-  protected files above, `tests/security/a32_local.rs` (its lines come
-  from the operator library's encoder, which adds the member) and
-  `tests/harness/recovery_key_fixture.rs` (`key.v1.json` stays valid).
+  protected files above and `tests/harness/recovery_key_fixture.rs`
+  (`key.v1.json` stays valid). In `a32_local.rs` only the response
+  constructors change: its request lines come from the operator
+  library's encoder, which adds the algorithm member.
   Any that fails joins the list above under the same rule, not a code
   workaround.
 - **How**: TEST makes these edits in lockstep with PR 2, on its branch,
@@ -1236,8 +1301,9 @@ lead):
   moved by restoration on a hybrid-aware alpha) or B2 (the format note's
   verify-only Ed25519 path in the release).
 - **Question 9, the timing of PR 2 against the first tag**: if PR 2
-  merges before the first tag, as the recommended plan has it, `0005` is
-  amended in place (untagged alpha databases are recreated); if a tag
+  merges before the first tag, as the recommended plan has it, `0005`
+  and `0006` are amended in place (untagged alpha databases are
+  recreated); if a tag
   comes first (B1 or B2), the schema arrives by a forward migration
   (Appendix B).
 
@@ -1389,8 +1455,21 @@ accepts", the brief). Differences from section 6:
   `b1_seeds_the_current_epoch_and_the_next_rotation_inserts_the_next`:
   a database at the alpha's schema rotated twice (state at epoch 3) is
   migrated; the history holds one row, epoch 3, the state's key; a
-  restore then inserts epoch 4 and moves the state to 4; and an insert
-  at epoch 1, at 3 and at 5 is refused by the trigger;
+  restore then inserts epoch 4 and moves the state to 4. Then, each in
+  its own transaction, with the failure point named (revised
+  2026-12-19):
+  - **the insert-order trigger, at the `INSERT`**: an insert at epoch
+    1, at 3, at 4 and at **6** (the gap) is refused by the statement
+    itself (`SK001`);
+  - **the deferred constraint trigger, at `COMMIT`**: an insert at
+    epoch 5 alone passes the insert-order trigger (5 is 4 plus one),
+    but with the state left at 4 the commit fails and nothing is
+    written;
+  - **the foreign key, at `COMMIT`**: the state moved to epoch 5 with
+    one key and a history row of epoch 5 inserted with another; the
+    insert-order and constraint triggers pass (the history's highest
+    epoch is the state's), and the commit fails on the deferred foreign
+    key (`23503`), the `(epoch, identity)` pair not matching;
 - the release's tightened `CHECK` is a forward migration too, the
   **first new migration of that release**, so that its refusal of an
   Ed25519 row stops the run before any other new migration applies
