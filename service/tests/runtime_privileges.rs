@@ -12,8 +12,9 @@
 //! `audit_event` gets no `UPDATE` or `DELETE`, `audit_chain_head` no
 //! `INSERT` or `DELETE` and `UPDATE` of `sequence` and `head_hash` only,
 //! `consumed_assertion` `INSERT` only, `schema_info` nothing and
-//! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly five
-//! tables, the four list tables and `service_grant`; that every other table
+//! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly six
+//! tables, the four list tables, `service_grant` and `principal_binding`;
+//! that every other table
 //! gets `SELECT` and `INSERT`; and that `service_grant_binding`'s `UPDATE`
 //! is `grant_id` only. The `UPDATE` lists of the other tables are checked
 //! only for naming existing columns and for listing `revision` where the

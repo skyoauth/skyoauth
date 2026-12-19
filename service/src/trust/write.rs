@@ -140,8 +140,8 @@ pub(crate) async fn authorize_gated_requester<E: WriteError>(
 }
 
 /// [`authorize_gated_requester`] for the credential of `public_identity`,
-/// shared with the gated grant writes of [`crate::admin::workload`], whose
-/// request is no [`Submission`].
+/// shared with the gated grant and binding writes of
+/// [`crate::admin::workload`], whose request is no [`Submission`].
 pub(crate) async fn authorize_gated_identity<E: WriteError>(
     transaction: &mut Transaction<'_, Postgres>,
     public_identity: &str,
@@ -263,8 +263,8 @@ impl GatedRequester {
 /// [`widening_mode`] for a requester who holds instance `security_admin`
 /// (`security_admin`) or not: the mode table on its own, shared with the
 /// egress allowlist writes of [`crate::admin::egress`], whose requester is
-/// always an instance `security_admin`, and the gated grant writes of
-/// [`crate::admin::workload`].
+/// always an instance `security_admin`, and the gated grant and binding
+/// writes of [`crate::admin::workload`].
 pub(crate) fn policy_mode<E: GatedWriteError>(
     security_admin: bool,
     policy: Option<&InstanceSecurityPolicy>,

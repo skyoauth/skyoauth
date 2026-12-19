@@ -1604,7 +1604,9 @@ The database does not enforce these rules; the service must:
   `FOR NO KEY UPDATE` to `FOR UPDATE` at its compare-and-set, item 5). A
   cancel or a reject takes items 1 and 2 and then the audit part of item 7
   (the event's tenant row `FOR KEY SHARE`, which the append takes because
-  they pass the operation's tenant ID, and then the audit head), and no
+  they pass the operation's tenant ID, when it has one: the operator role
+  bindings that target a tenant carry none, `tenant_id` `None`, and take
+  no event tenant row; then the audit head), and no
   other tenant row; an instance kind (the toggle, the egress and the instance
   operator kinds) takes no tenant row.
 
@@ -1708,7 +1710,9 @@ The database does not enforce these rules; the service must:
      active instance `security_admin` (`lock_active_security_admin`, from
      `require_security_admin_left`), after the rows above, as an identity
      disable and a credential revoke do;
-  7. the event's tenant row `FOR KEY SHARE` and then the audit head
+  7. the event's tenant row `FOR KEY SHARE`, only when the event carries a
+     `tenant_id` (an operator role binding's event, targeting a tenant or
+     not, has `tenant_id` `None` and takes none), and then the audit head
      (`audit_chain_head` `FOR UPDATE`), the events, and, for a pending
      request or an approve, the operation insert and an approve's update
      of the consumed operation (step 3). An approve samples the clock

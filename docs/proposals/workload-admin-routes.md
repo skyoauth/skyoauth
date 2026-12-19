@@ -548,8 +548,8 @@ README:962-967, :1717-1719). The references, checked at the request
   is it, read in `immutable_plan` by tenant and kind. An expired one
   counts too: the approve reads no clock before its write (D28), and a
   `trust_admin` may still cancel it;
-- not a reference: the delete's own operation (excluded by its ID at the
-  approve; at the request it does not exist yet), a pending update or
+- not a reference: the delete's own operation (its kind names no binding
+  in a referencing member), a pending update or
   delete of the same binding (it adds no reference; its approve then
   finds no binding, `not_approvable`), and the binding's audit events,
   which name it as their object (its own history; **inferred**: counting
