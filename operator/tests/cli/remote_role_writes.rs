@@ -14,71 +14,16 @@
 //! each unknown outcome's reconcile; exit 3 when the output cannot be
 //! written. Every run is checked as `super::remote::remote` checks one.
 
-use std::ffi::OsString;
+use super::remote::{parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "operator-roles";
 
 /// A create's flags that make it parse.
 const CREATE: [&str; 4] = ["--operator", "adm_1", "--role", "security_admin"];
 
 /// An enable's or a disable's flags that make it parse.
 const STATUS: [&str; 4] = ["--binding", "arb_2", "--expected-revision", "4"];
-
-/// `remote operator-roles COMMAND` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn roles<S: AsRef<std::ffi::OsStr>>(
-    command: &str,
-    endpoint: &str,
-    files: [&OsString; 3],
-    more: &[S],
-) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> =
-        ["remote", "operator-roles", command, "--endpoint", endpoint]
-            .iter()
-            .map(OsString::from)
-            .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(|value| value.as_ref().to_owned()));
-    arguments
-}
-
-/// [`roles`] at [`ENDPOINT`] with files that do not exist.
-fn unread<S: AsRef<std::ffi::OsStr>>(command: &str, more: &[S]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    roles(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote operator-roles {command} needs a Unix system: the \
-                 first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
 
 /// `flags` without the flag `flag` and its value.
 fn without<'a>(flags: &[&'a str], flag: &str) -> Vec<&'a str> {
@@ -101,12 +46,21 @@ const REFUSED_ID: &str = "is refused: not 1 to 128 bytes of 0-9, a-z, _ and -";
 // `--expected-revision 0` taken, or 1 refused; the waits of another class.
 #[test]
 fn each_role_binding_write_takes_its_own_flags() {
-    assert_eq!(remote(&unread("create", &CREATE), &[]), parsed("create"));
+    assert_eq!(
+        remote(&unread(FAMILY, "create", &CREATE), &[]),
+        parsed(FAMILY, "create")
+    );
     let mut scoped = CREATE.to_vec();
     scoped.extend(["--tenant", "ten_a"]);
-    assert_eq!(remote(&unread("create", &scoped), &[]), parsed("create"));
+    assert_eq!(
+        remote(&unread(FAMILY, "create", &scoped), &[]),
+        parsed(FAMILY, "create")
+    );
     for command in ["enable", "disable"] {
-        assert_eq!(remote(&unread(command, &STATUS), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(FAMILY, command, &STATUS), &[]),
+            parsed(FAMILY, command)
+        );
     }
     let ack = "--acknowledge-widening";
     for command in ["create", "enable"] {
@@ -116,22 +70,25 @@ fn each_role_binding_write_takes_its_own_flags() {
             STATUS.to_vec()
         };
         more.push(ack);
-        assert_eq!(remote(&unread(command, &more), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            parsed(FAMILY, command)
+        );
         more.push(ack);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage("--acknowledge-widening is given more than once")
         );
     }
     let mut more = STATUS.to_vec();
     more.push(ack);
     assert_eq!(
-        remote(&unread("disable", &more), &[]),
+        remote(&unread(FAMILY, "disable", &more), &[]),
         usage("remote operator-roles disable has no flag --acknowledge-widening")
     );
     for flag in ["--operator", "--role"] {
         assert_eq!(
-            remote(&unread("create", &without(&CREATE, flag)), &[]),
+            remote(&unread(FAMILY, "create", &without(&CREATE, flag)), &[]),
             usage(&format!("{flag} is required")),
             "{flag}"
         );
@@ -141,7 +98,7 @@ fn each_role_binding_write_takes_its_own_flags() {
             let mut more = scoped.clone();
             more[index] = value;
             assert_eq!(
-                remote(&unread("create", &more), &[]),
+                remote(&unread(FAMILY, "create", &more), &[]),
                 usage(&format!("{flag} {REFUSED_ID}")),
                 "{flag} {value:?}"
             );
@@ -150,7 +107,7 @@ fn each_role_binding_write_takes_its_own_flags() {
     for command in ["enable", "disable"] {
         for flag in ["--binding", "--expected-revision"] {
             assert_eq!(
-                remote(&unread(command, &without(&STATUS, flag)), &[]),
+                remote(&unread(FAMILY, command, &without(&STATUS, flag)), &[]),
                 usage(&format!("{flag} is required")),
                 "{command} {flag}"
             );
@@ -158,17 +115,20 @@ fn each_role_binding_write_takes_its_own_flags() {
         let mut more = STATUS.to_vec();
         more[3] = "0";
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(
                 "--expected-revision must be at least 1 for an update, enable or disable: a \
                  stored object starts at revision 1"
             )
         );
         more[3] = "1";
-        assert_eq!(remote(&unread(command, &more), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            parsed(FAMILY, command)
+        );
         more[1] = "Arb_2";
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(&format!("--binding {REFUSED_ID}"))
         );
     }
@@ -180,7 +140,10 @@ fn each_role_binding_write_takes_its_own_flags() {
         "auditor",
     ] {
         let flags = ["--operator=adm_1", &format!("--role={role}"), "--tenant=t"];
-        assert_eq!(remote(&unread("create", &flags), &[]), parsed("create"));
+        assert_eq!(
+            remote(&unread(FAMILY, "create", &flags), &[]),
+            parsed(FAMILY, "create")
+        );
     }
     for role in [
         "Auditor",
@@ -193,7 +156,7 @@ fn each_role_binding_write_takes_its_own_flags() {
         let mut more = CREATE.to_vec();
         more[3] = role;
         assert_eq!(
-            remote(&unread("create", &more), &[]),
+            remote(&unread(FAMILY, "create", &more), &[]),
             usage(
                 "--role must be security_admin, trust_admin, client_admin, provider_admin or \
                  auditor"
@@ -214,7 +177,7 @@ fn each_role_binding_write_takes_its_own_flags() {
         let mut more = own.to_vec();
         more.extend([flag, "x"]);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(&format!(
                 "remote operator-roles {command} has no flag {flag}"
             )),
@@ -225,14 +188,17 @@ fn each_role_binding_write_takes_its_own_flags() {
         let mut more = STATUS.to_vec();
         more.extend([flag, "50"]);
         assert_eq!(
-            remote(&unread("enable", &more), &[]),
+            remote(&unread(FAMILY, "enable", &more), &[]),
             usage(&format!(
                 "{flag} is out of range: 51 to 1000000000 seconds for this command"
             )),
             "{flag}"
         );
         more[5] = "51";
-        assert_eq!(remote(&unread("enable", &more), &[]), parsed("enable"));
+        assert_eq!(
+            remote(&unread(FAMILY, "enable", &more), &[]),
+            parsed(FAMILY, "enable")
+        );
     }
 }
 
@@ -279,12 +245,12 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::{CREATE, INSTANCE, NONE, STATUS, roles};
+    use super::{CREATE, FAMILY, STATUS};
     use crate::{
         cli::{
             Run,
             remote::{
-                remote,
+                ENDPOINT, INSTANCE, NONE, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
                 usage,
             },
@@ -356,7 +322,13 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = roles(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let arguments = remote_command(
+            FAMILY,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
         let mut hidden = files.hidden.clone();
         hidden.push(host);
         if instance == INSTANCE {
@@ -858,7 +830,8 @@ mod unix {
             let mut more: Vec<OsString> = CREATE.iter().map(OsString::from).collect();
             more.extend(["--tenant", "ten_a"].map(OsString::from));
             more[index] = OsString::from_vec(b"adm_\xff".to_vec());
-            let arguments = roles("create", super::ENDPOINT, [&none, &none, &none], &more[..]);
+            let arguments =
+                remote_command(FAMILY, "create", ENDPOINT, [&none, &none, &none], &more);
             assert_eq!(
                 remote(&arguments, &[]),
                 usage(&format!("{flag} is not UTF-8"))
@@ -898,7 +871,8 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = roles(
+        let arguments = remote_command(
+            FAMILY,
             "disable",
             &host,
             [&paths[0], &paths[1], &paths[2]],

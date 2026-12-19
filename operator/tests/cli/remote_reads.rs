@@ -283,21 +283,18 @@ fn a_family_takes_list_or_get_and_the_help() {
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::OsString;
-
     use serde_json::Value;
 
     use crate::{
         cli::{
             Run,
             remote::{
-                INSTANCE, UNCHANGED_NEXT, remote, remote_command,
-                unix::{Files, failed, json_ok, ok, request, tls_fixture},
+                INSTANCE, UNCHANGED_NEXT,
+                unix::{Files, ask, failed, json_ok, ok, request, tls_fixture},
             },
         },
         remote::exchange::{
-            OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, identity, kept_identity,
-            response,
+            OTHER_INSTANCE, Reply, Script, Server, good_server, identity, kept_identity, response,
         },
     };
 
@@ -344,30 +341,6 @@ mod unix {
             good_server(&fixture),
             Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
         ))
-    }
-
-    /// Runs `remote FAMILY COMMAND` with `files` against `server`, `more`
-    /// after CONN; the run and what the server saw.
-    fn ask(
-        files: &Files,
-        server: Server,
-        family: &str,
-        command: &str,
-        more: &[&str],
-    ) -> (Run, Seen, String) {
-        let host = server.endpoint();
-        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = remote_command(
-            family,
-            command,
-            &host,
-            [&paths[0], &paths[1], &paths[2]],
-            more,
-        );
-        let mut hidden = files.hidden.clone();
-        hidden.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
-        let run = remote(&arguments, &hidden);
-        (run, server.seen(), host)
     }
 
     /// A `--json` list's output, parsed: one line, a JSON object of
