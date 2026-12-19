@@ -200,6 +200,28 @@ pub async fn get_principal_binding<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// The bindings of `tenant_id` among `ids`, locked `FOR SHARE` in one
+/// statement, by ID byte-wise (the `0005` order of rows): the bindings a
+/// pending grant create names, at its request and at its approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path", step 7).
+/// An ID of no binding of the tenant has no row; a repeated ID one.
+pub(crate) async fn lock_principal_bindings_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    ids: &[String],
+) -> Result<Vec<PrincipalBinding>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        binding_columns!(),
+        " FROM principal_binding WHERE tenant_id = $1 AND id = ANY($2) \
+         ORDER BY id COLLATE \"C\" FOR SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(ids)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// Lists the bindings of `tenant_id` by ID.
 pub async fn list_principal_bindings<'e>(
     executor: impl PgExecutor<'e>,

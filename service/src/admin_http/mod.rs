@@ -976,7 +976,7 @@
 //! | | `InvalidStoredDestination` (an enable's stored destination) | 409 | `conflict` |
 //! | | `LastSecurityAdmin` (a narrowing operator write that would leave no active instance `security_admin`) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
-//! | | `SecondApproverRequired` (a grant or binding write with the gate on: no grant or binding operation kind yet; an egress create or enable goes pending instead) | 409 | `conflict` |
+//! | | `SecondApproverRequired` (a widening binding write or a grant's binding or audience addition with the gate on: no operation kind for them yet; an egress create or enable and a grant create, update or delete go pending instead) | 409 | `conflict` |
 //! | | `ListSetTooLarge` (a create's submitted list set over the list-set bound of 1,024 members) | 400 | `invalid_request` |
 //! | | `ListSetFull` (an addition to a list set that already holds 1,024 members) | 409 | `conflict` |
 //! | | `PolicyUnavailable` (a missing row is effectively unreachable; an unreadable signature algorithm policy: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
@@ -996,8 +996,10 @@
 //! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved since the request, or a key or binding already taken, at the request or since: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
 //! | | `Keyset(Registry(StaleRevision))`, `Source(Registry(StaleRevision))`, `Keyset(Registry(AlreadyExists))`, `Source(Registry(AlreadyExists))`, `Keyset(Overlap(_))`, `Keyset(TooManyEnabledVersions)` (a version or source moved since the request; a name, cluster or ID already taken; a version that would now overlap an enabled one or pass the cap: the approver cannot fix it; lead ruling, 2026-12-12; the direct writes keep `stale_revision` and `conflict`) | 409 | `not_approvable` |
 //! | | `Egress(Registry(StaleRevision))`, `Egress(Registry(AlreadyExists))`, `Egress(Registry(NotFound))`, `Egress(InvalidDestination)`, `Egress(InvalidStoredDestination)` (an egress kind's entry moved since the request, a pair or ID already taken, at the request or since, an entry gone, a destination the rule refuses: the approver cannot fix it; `docs/proposals/egress-gated-operation-kinds.md`) | 409 | `not_approvable` |
-//! | | `Operator(Registry(Retry))`, `Egress(Registry(Retry))`, `Keyset(Registry(Retry))`, `Source(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
-//! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Egress(_)`, `Registry(_)` | as their family | |
+//! | | `Grant(Registry(StaleRevision))`, `Grant(Registry(NotFound))`, `Grant(Registry(AlreadyExists))`, `Grant(Registry(Guard))`, `Grant(Registry(Invariant ForeignKey, AssignmentActive, Check, NotNull))` (a grant kind's grant or a create plan's stored object moved since the request or gone, a name or ID already taken, a delete's grant enabled since, a reference or a value the stored state now refuses: the approver cannot fix it; `docs/proposals/workload-admin-routes.md`, "The pending path") | 409 | `not_approvable` |
+//! | | `Grant(TenantDisabled)` (a grant kind's tenant disabled since the request; the operation stays pending) | 409 | `tenant_disabled` |
+//! | | `Operator(Registry(Retry))`, `Egress(Registry(Retry))`, `Grant(Registry(Retry))`, `Keyset(Registry(Retry))`, `Source(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Egress(_)`, `Grant(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` (at the approve, 409 `not_approvable`) | 409 | `conflict` |

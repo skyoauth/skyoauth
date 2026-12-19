@@ -164,6 +164,26 @@ pub async fn get_principal<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// [`get_principal`], the row locked `FOR SHARE`: the service principal a
+/// pending grant create names, at its approve, which compares it with its
+/// plan.
+pub(crate) async fn lock_principal_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Principal, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        principal_columns!(),
+        " FROM principal WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Changes the columns set in `patch` of the principal `id` of `tenant_id`
 /// at `expected_revision` and advances its revision by one. `id`,
 /// `tenant_id`, `kind` and `created_at` keep their values. A principal of

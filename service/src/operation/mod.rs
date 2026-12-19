@@ -52,7 +52,11 @@
 //! `operator_role_binding_create`, `operator_role_binding_enable`) and the
 //! two egress kinds (`egress_allowlist_entry_create`,
 //! `egress_allowlist_entry_enable`;
-//! `docs/proposals/egress-gated-operation-kinds.md`); any
+//! `docs/proposals/egress-gated-operation-kinds.md`) and the three service
+//! grant kinds (`service_grant_create`, `service_grant_update`,
+//! `service_grant_delete`; S3c-3a of
+//! `docs/proposals/workload-admin-routes.md`, tenant operations of a
+//! tenant `trust_admin`); any
 //! other stored kind is [`NotApprovableReason::WrongKind`] (inferred).
 //! `0005` stores the kind as an open, bounded name, so a kind needs no
 //! migration (`service/migrations/README.md`).
@@ -216,7 +220,29 @@
 //!    destination passes the rule again
 //!    ([`AdminWriteError::InvalidStoredDestination`]), and the
 //!    compare-and-set to `enabled`. Its refusal is the direct write's error
-//!    in [`ApprovalError::Egress`], and the operation stays pending. Each
+//!    in [`ApprovalError::Egress`], and the operation stays pending. A
+//!    grant kind reads no policy row: the operation's tenant row
+//!    `FOR SHARE` first, a disabled tenant being
+//!    [`AdminWriteError::TenantDisabled`] (the ruling of 2026-12-11 as for
+//!    a keyset create); then, in the `0005` order of the tables, the
+//!    stored objects the plan carries. A create: the request's reads again
+//!    (the assignments, the service principal, the bindings and the
+//!    resource servers, each `FOR SHARE`), a reference the stored state
+//!    now refuses being the direct write's error; then each object
+//!    against the plan's: another revision, or one missing, is
+//!    `StaleRevision`, an object unequal at the same revision
+//!    [`ApprovalError::PlanIntegrity`]; then the insert. An update: the
+//!    grant `FOR NO KEY UPDATE` at `expected_revision` (`NotFound`,
+//!    `StaleRevision`), an impersonation grant being `Guard`, and the
+//!    members the changes change on it, and their stored values, must be
+//!    the plan's `changed` and `prior` ([`ApprovalError::PlanIntegrity`]
+//!    otherwise); then the compare-and-set. A delete: the grant
+//!    `FOR UPDATE` at `expected_revision`, read strictly, which must be the
+//!    plan's ([`ApprovalError::PlanIntegrity`] otherwise), then the
+//!    delete's guards on it (a grant enabled since is `Guard`; its enable
+//!    moved the revision, so `StaleRevision` comes first), then the
+//!    delete. Its refusal is the direct write's error in
+//!    [`ApprovalError::Grant`], and the operation stays pending. Each
 //!    returns the row and its domain event, unstamped (an enrollment two
 //!    rows and two events);
 //! 6. **the clock** (D28): the injected [`Clock`] is sampled once, after
@@ -357,6 +383,7 @@
 mod approval;
 mod digest;
 pub(crate) mod egress_plan;
+pub(crate) mod grant_plan;
 pub(crate) mod keyset_plan;
 pub(crate) mod operator_plan;
 mod read;
@@ -385,8 +412,8 @@ pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
 use crate::admin::AdminWriteError;
 use crate::persistence::registry::{
     AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AuditActor, EgressAllowlistEntry,
-    InstanceSecurityPolicy, NewAuditEvent, OperatorScope, RegistryError, TrustKeysetVersion,
-    TrustSource,
+    InstanceSecurityPolicy, NewAuditEvent, OperatorScope, RegistryError, ServiceGrant,
+    TrustKeysetVersion, TrustSource,
 };
 use crate::trust::{
     KeysetWriteError, SourceWriteError,
@@ -457,6 +484,15 @@ pub enum OperationKind {
     /// An egress allowlist entry enable, a re-enable and an enable of an
     /// enabled entry included ([`crate::admin::enable_egress_entry`]).
     EgressAllowlistEntryEnable,
+    /// A service grant create, enabled or disabled, but a dormant
+    /// impersonation grant's, which applies directly
+    /// ([`crate::admin::create_service_grant`]).
+    ServiceGrantCreate,
+    /// A service grant update that is not disable-only, an enable of an
+    /// enabled grant included ([`crate::admin::update_service_grant`]).
+    ServiceGrantUpdate,
+    /// A service grant delete ([`crate::admin::delete_service_grant`]).
+    ServiceGrantDelete,
 }
 
 impl OperationKind {
@@ -473,6 +509,9 @@ impl OperationKind {
         Self::OperatorRoleBindingEnable,
         Self::EgressAllowlistEntryCreate,
         Self::EgressAllowlistEntryEnable,
+        Self::ServiceGrantCreate,
+        Self::ServiceGrantUpdate,
+        Self::ServiceGrantDelete,
     ];
 
     /// The `kind` column's value.
@@ -489,6 +528,9 @@ impl OperationKind {
             Self::OperatorRoleBindingEnable => "operator_role_binding_enable",
             Self::EgressAllowlistEntryCreate => "egress_allowlist_entry_create",
             Self::EgressAllowlistEntryEnable => "egress_allowlist_entry_enable",
+            Self::ServiceGrantCreate => "service_grant_create",
+            Self::ServiceGrantUpdate => "service_grant_update",
+            Self::ServiceGrantDelete => "service_grant_delete",
         }
     }
 
@@ -504,7 +546,8 @@ impl OperationKind {
     /// instance operation of instance `security_admin`, a tenant role
     /// binding's included (R9: the operator tables are instance authority;
     /// the binding's tenant is in its plan), and so is an egress write (the
-    /// allowlist is instance-global, IR-152).
+    /// allowlist is instance-global, IR-152). A grant write is a tenant
+    /// operation of the tenant's `trust_admin`, as a trust write.
     fn requester_role(self, tenant_id: Option<&str>) -> Option<(OperatorScope<'_>, AdminRole)> {
         match (self, tenant_id) {
             (
@@ -521,7 +564,10 @@ impl OperationKind {
                 Self::TrustKeysetVersionCreate
                 | Self::TrustKeysetVersionEnable
                 | Self::TrustSourceCreate
-                | Self::TrustSourceUpdate,
+                | Self::TrustSourceUpdate
+                | Self::ServiceGrantCreate
+                | Self::ServiceGrantUpdate
+                | Self::ServiceGrantDelete,
                 Some(tenant_id),
             ) => Some((OperatorScope::Tenant(tenant_id), AdminRole::TrustAdmin)),
             (
@@ -538,7 +584,10 @@ impl OperationKind {
                 Self::TrustKeysetVersionCreate
                 | Self::TrustKeysetVersionEnable
                 | Self::TrustSourceCreate
-                | Self::TrustSourceUpdate,
+                | Self::TrustSourceUpdate
+                | Self::ServiceGrantCreate
+                | Self::ServiceGrantUpdate
+                | Self::ServiceGrantDelete,
                 None,
             ) => None,
         }
@@ -712,6 +761,9 @@ pub enum Applied {
     OperatorRoleBinding(AdminRoleBinding),
     /// An egress allowlist entry created or enabled.
     EgressAllowlistEntry(EgressAllowlistEntry),
+    /// A service grant created or updated, or, for a delete, the grant as
+    /// it was before it was deleted.
+    ServiceGrant(ServiceGrant),
 }
 
 /// Why an operation cannot be approved, cancelled or rejected.
@@ -807,6 +859,20 @@ pub enum ApprovalError {
     /// (`docs/proposals/egress-gated-operation-kinds.md`, E6). The operation
     /// stays pending (D14).
     Egress(AdminWriteError),
+    /// The grant write of an approved grant kind refused it, as it refuses
+    /// the direct write ([`crate::admin`], "D3 and the grant and binding
+    /// writes"), or a stored object of its plan moved since the request: a
+    /// grant, a binding, a resource server or a service principal at another
+    /// revision ([`RegistryError::StaleRevision`] inside), a missing grant
+    /// ([`RegistryError::NotFound`]), a name or an ID already taken
+    /// ([`RegistryError::AlreadyExists`]), a binding gone or now another
+    /// actor's, a target or an actor gone, an audience whose assignment is
+    /// missing or disabled ([`RegistryError::Invariant`]), a grant enabled
+    /// since a delete's request ([`RegistryError::Guard`]), a tenant
+    /// disabled since the request ([`AdminWriteError::TenantDisabled`]).
+    /// Its own variant, as [`Self::Egress`] is. The operation stays pending
+    /// (D14).
+    Grant(AdminWriteError),
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or a database refusal.
     Registry(RegistryError),
@@ -869,6 +935,12 @@ impl fmt::Display for ApprovalError {
             Self::Egress(err) => {
                 write!(f, "the approved egress allowlist write was refused: {err}")
             }
+            // As for an egress refusal: never "operator write".
+            Self::Grant(AdminWriteError::Registry(err)) => write!(
+                f,
+                "the approved service grant write was refused: service grant write failed: {err}"
+            ),
+            Self::Grant(err) => write!(f, "the approved service grant write was refused: {err}"),
             Self::Registry(err) => write!(f, "operation write failed: {err}"),
         }
     }
@@ -892,6 +964,7 @@ impl fmt::Debug for ApprovalError {
             Self::Source(err) => f.debug_tuple("Source").field(err).finish(),
             Self::Operator(err) => f.debug_tuple("Operator").field(err).finish(),
             Self::Egress(err) => f.debug_tuple("Egress").field(err).finish(),
+            Self::Grant(err) => f.debug_tuple("Grant").field(err).finish(),
             Self::Registry(err) => f.debug_tuple("Registry").field(err).finish(),
         }
     }
@@ -906,7 +979,8 @@ impl std::error::Error for ApprovalError {
             // The registry error only, as the doc says, not an
             // `IdentityError`.
             Self::Operator(AdminWriteError::Registry(err))
-            | Self::Egress(AdminWriteError::Registry(err)) => Some(err),
+            | Self::Egress(AdminWriteError::Registry(err))
+            | Self::Grant(AdminWriteError::Registry(err)) => Some(err),
             _ => None,
         }
     }
@@ -995,8 +1069,14 @@ mod tests {
             ),
             (OperationKind::TrustSourceCreate, "trust_source_create"),
             (OperationKind::TrustSourceUpdate, "trust_source_update"),
+            // The grant kinds: tenant operations of the tenant's
+            // `trust_admin` (`docs/proposals/workload-admin-routes.md`).
+            (OperationKind::ServiceGrantCreate, "service_grant_create"),
+            (OperationKind::ServiceGrantUpdate, "service_grant_update"),
+            (OperationKind::ServiceGrantDelete, "service_grant_delete"),
         ] {
             assert_eq!(kind.as_str(), name);
+            assert_eq!(OperationKind::from_name(name), Some(kind));
             assert_eq!(
                 kind.requester_role(Some("ten_a")),
                 Some((OperatorScope::Tenant("ten_a"), AdminRole::TrustAdmin))
@@ -1036,8 +1116,13 @@ mod tests {
             );
             assert_eq!(kind.requester_role(Some("ten_a")), None);
         }
-        assert_eq!(OperationKind::ALL.len(), 11);
+        assert_eq!(OperationKind::ALL.len(), 14);
         for name in [
+            // S3c-3a's next kinds, not built yet.
+            "service_grant_binding_add",
+            "service_grant_audience_add",
+            "service_grant_enable",
+            "Service_grant_create",
             "trust_keyset_version_disable",
             "trust_keyset_version_update",
             "trust_source_disable",
@@ -1248,6 +1333,31 @@ mod tests {
             "{err}"
         );
         assert!(!err.to_string().contains("operator"), "{err}");
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// A refused grant write prints its own prefix with the admin error's
+    /// fixed text, and its source is the registry error inside it only.
+    #[test]
+    fn a_refused_grant_write_prints_the_grant_error() {
+        let err = ApprovalError::Grant(AdminWriteError::TenantDisabled);
+        assert_eq!(format!("{err:?}"), "Grant(TenantDisabled)");
+        assert!(
+            err.to_string()
+                .starts_with("the approved service grant write was refused: "),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_none());
+        let err = ApprovalError::Grant(AdminWriteError::Registry(RegistryError::StaleRevision));
+        assert_eq!(format!("{err:?}"), "Grant(Registry(StaleRevision))");
+        assert!(
+            err.to_string().starts_with(
+                "the approved service grant write was refused: service grant write failed: "
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("operator"), "{err}");
+        assert!(!err.to_string().contains("egress"), "{err}");
         assert!(std::error::Error::source(&err).is_some());
     }
 

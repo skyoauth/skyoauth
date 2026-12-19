@@ -1,7 +1,8 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
-//! a role binding, and an egress allowlist entry, as an approval returns them ([`AppliedObject`]) and as a
+//! a role binding, an egress allowlist entry and, since S3c-3a, a service
+//! grant, as an approval returns them ([`AppliedObject`]) and as a
 //! direct write does; a keyset's versions read lists each version as the
 //! same [`KeysetVersionObject`], and each single-object read answers its
 //! row as the same type its writes answer. The registry models derive no `Serialize`, so each
@@ -27,7 +28,7 @@ use serde::Serialize;
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding, EgressAllowlistEntry,
-    InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion,
+    InstanceSecurityPolicy, JsonObject, RegistryError, ServiceGrant, TrustKeysetVersion,
     TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
@@ -417,6 +418,64 @@ pub(super) enum AppliedObject {
     OperatorRoleBinding(RoleBindingObject),
     /// An `egress_allowlist_entry_create`'s or `_enable`'s entry.
     EgressAllowlistEntry(EgressEntryObject),
+    /// A `service_grant_create`'s or `_update`'s grant, or a
+    /// `service_grant_delete`'s as it was.
+    ServiceGrant(Box<ServiceGrantObject>),
+}
+
+/// A service grant: every column of its row and its two lists, as the
+/// approve of a grant kind answers it (the grant routes, S10a-9, answer
+/// their rows as the same type). The approve's row was read strictly, so
+/// every member renders; `resource_constraints` is the stored object.
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceGrantObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    actor_principal_id: String,
+    target_service_id: Option<String>,
+    mode: &'static str,
+    scopes: Vec<String>,
+    default_scopes: Option<Vec<String>>,
+    resource_constraints: JsonObject,
+    /// Seconds.
+    max_ttl: i32,
+    /// Whole microseconds since the Unix epoch, `null` for no end.
+    valid_until: Option<i64>,
+    status: &'static str,
+    activation_state: &'static str,
+    allowed_binding_ids: Vec<String>,
+    resource_server_ids: Vec<String>,
+    revision: i64,
+}
+
+impl TryFrom<ServiceGrant> for ServiceGrantObject {
+    type Error = RegistryError;
+
+    fn try_from(grant: ServiceGrant) -> Result<Self, RegistryError> {
+        let valid_until = grant
+            .valid_until
+            .map(|at| microseconds(at, "service_grant", "valid_until", &grant.id))
+            .transpose()?;
+        Ok(Self {
+            id: grant.id,
+            tenant_id: grant.tenant_id,
+            name: grant.name,
+            actor_principal_id: grant.actor_principal_id,
+            target_service_id: grant.target_service_id,
+            mode: grant.mode.as_str(),
+            scopes: grant.scopes,
+            default_scopes: grant.default_scopes,
+            resource_constraints: grant.resource_constraints,
+            max_ttl: grant.max_ttl,
+            valid_until,
+            status: grant.status.as_str(),
+            activation_state: grant.activation_state.as_str(),
+            allowed_binding_ids: grant.allowed_binding_ids,
+            resource_server_ids: grant.resource_server_ids,
+            revision: grant.revision,
+        })
+    }
 }
 
 impl TryFrom<Applied> for AppliedObject {
@@ -438,6 +497,7 @@ impl TryFrom<Applied> for AppliedObject {
             }
             Applied::OperatorRoleBinding(binding) => Self::OperatorRoleBinding(binding.into()),
             Applied::EgressAllowlistEntry(entry) => Self::EgressAllowlistEntry(entry.into()),
+            Applied::ServiceGrant(grant) => Self::ServiceGrant(Box::new(grant.try_into()?)),
         })
     }
 }

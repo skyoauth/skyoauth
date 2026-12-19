@@ -467,7 +467,14 @@
 //! an addition, the foreign-key checks' `FOR KEY SHARE` on the binding or
 //! the assignment and, for an audience, the `0010` guard's assignment
 //! `FOR SHARE`, in one statement, as the service identity audience
-//! addition does. The tenant row stays the first domain row each takes, as
+//! addition does. A pending grant create takes, after the tenant row, its
+//! audiences' assignments `FOR SHARE`, then its bindings `FOR SHARE`, and
+//! reads its actor, its target's service principal and its resource
+//! servers without a lock; a pending update or delete takes no domain row
+//! after the tenant; each then appends the operation's event (the tenant
+//! `FOR KEY SHARE`, the audit head) and inserts the operation. The approve
+//! of each takes its locks in the same order ("Pending grant writes"). The
+//! tenant row stays the first domain row each takes, as
 //! the lock order of the gated tenant writes asks
 //! (`docs/proposals/workload-admin-routes.md`, "Locks (S3c-0)").
 //! An operator write's order is in [`operator`], "Order and locks".
@@ -528,11 +535,14 @@
 //!   the mode table: the toggle off applies the write with outcome
 //!   `success_widening` (D23); on, under `single_actor_mode` and for a
 //!   `trust_admin` that also holds instance `security_admin` (Q4), with
-//!   `success_single_actor`; otherwise the write would be a pending
-//!   operation, and a grant or binding write has no operation kind yet
-//!   (S3c-3a and S3c-3b add them), so it is
-//!   [`AdminWriteError::SecondApproverRequired`]: nothing written, no ID
-//!   taken.
+//!   `success_single_actor`; otherwise the write is a pending operation.
+//!   A grant create, update or delete goes pending, as
+//!   `service_grant_create`, `service_grant_update` or
+//!   `service_grant_delete` (S3c-3a; see "Pending grant writes"). The
+//!   addition of a binding or an audience to a grant and a binding write
+//!   have no operation kind yet (the next part of S3c-3a and S3c-3b add
+//!   them), so each is [`AdminWriteError::SecondApproverRequired`]:
+//!   nothing written, no ID taken.
 //! - **Applied directly**, with outcome `success` and no gate step: a
 //!   disable-only grant or binding update, [`workload::disable_service_grant`]
 //!   and [`workload::disable_principal_binding`] (a soft disable is
@@ -592,8 +602,32 @@
 //! name it as their object and are no reference (inferred: its create
 //! event would otherwise forbid every delete).
 //!
-//! A pending grant or binding write would create an
-//! `administrative_operation`. It
+//! **Pending grant writes** (S3c-3a of
+//! `docs/proposals/workload-admin-routes.md`, "The pending path"). A
+//! pending grant create, update or delete runs the direct write's steps up
+//! to the gate (the authorization, the stored row and its guards, the
+//! list-set bound, the acknowledgement, the policy row and the mode), then
+//! the tenant row `FOR SHARE`, enabled; a create then checks as reads what
+//! its insert would leave to the database (each audience's assignment and
+//! each named binding `FOR SHARE`, the actor and the target without a
+//! lock). It writes no grant row: its `administrative_operation` of the
+//! tenant, requested by the `trust_admin`, holds a plan that shows the
+//! approver what it approves (the crate-private `grant_plan` module of
+//! [`crate::operation`]), and its one event is
+//! `administrative_operation.create` (the requester as actor, the
+//! operation as `object_id`, revisions none and 1, outcome `success`, in
+//! the tenant). Another instance `security_admin` approves it on the
+//! tenant path ([`crate::operation::approve_operation`]), which reads the
+//! tenant and every stored object of the plan again under its lock and
+//! applies the plan with the direct write's registry write and event (the
+//! crate-private `apply_grant_create`, `apply_grant_update` and
+//! `apply_grant_delete`, shared by both paths). A dormant impersonation
+//! create and a disable-only update stay direct. The delete reads the
+//! stored grant strictly, applied or pending (see
+//! [`workload::delete_service_grant`]).
+//!
+//! A pending grant or binding write creates an
+//! `administrative_operation` (a binding write from S3c-3b). It
 //! keeps the tenant step of this module (see "Order and locks") in its
 //! place and mode: the tenant row `FOR SHARE`, once, after the operator
 //! rows, the policy row and, at an approve, the operation row, and before
@@ -710,10 +744,14 @@
 //!   `single_actor_mode` and sink columns; no egress mirror has landed,
 //!   and none would be these writers. Nothing here bumps a revision for
 //!   one.
-//! - A pending binding write and its approve
-//!   (`docs/proposals/workload-admin-routes.md`, S3c-3a and S3c-3b): with
-//!   the gate on and no single actor, a widening binding write is
-//!   [`AdminWriteError::SecondApproverRequired`], as a grant write is.
+//! - A pending binding write, a pending addition of a binding or an
+//!   audience to a grant, and their approves
+//!   (`docs/proposals/workload-admin-routes.md`, S3c-3a's
+//!   `service_grant_binding_add` and `service_grant_audience_add`, and
+//!   S3c-3b): with the gate on and no single actor, each is
+//!   [`AdminWriteError::SecondApproverRequired`]. The binding delete's
+//!   reference check already reads a `service_grant_binding_add`
+//!   operation's `binding_id`.
 //!
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`AUDIT_ACTIONS`]: crate::persistence::registry::AUDIT_ACTIONS
@@ -883,13 +921,15 @@ pub enum AdminWriteError {
     /// `instance_security_policy` row (before bootstrap; D18), as a gated
     /// trust write's `PolicyUnavailable`.
     PolicyUnavailable,
-    /// A widening grant or binding write while `widening_second_approver`
-    /// is on and the write is not single-actor: IR-052 and D3 say it must
-    /// not take effect until an approval applies it, and a grant or binding
-    /// write has no pending operation yet, so it is refused, writing nothing
-    /// (fails closed; see the module docs, "D3 and the grant and binding
-    /// writes"). Grant and binding writes only: an egress create or enable
-    /// goes pending instead (its operation kinds, "Egress allowlist").
+    /// A widening binding write, or the addition of a binding or an
+    /// audience to a grant, while `widening_second_approver` is on and the
+    /// write is not single-actor: IR-052 and D3 say it must not take effect
+    /// until an approval applies it, and such a write has no pending
+    /// operation yet, so it is refused, writing nothing (fails closed; see
+    /// the module docs, "D3 and the grant and binding writes"). An egress
+    /// create or enable and a grant create, update or delete go pending
+    /// instead (their operation kinds, "Egress allowlist" and "Pending
+    /// grant writes").
     SecondApproverRequired,
     /// A create's input list set (a grant's bindings or audiences, a
     /// service identity's audiences) has more members than the list-set

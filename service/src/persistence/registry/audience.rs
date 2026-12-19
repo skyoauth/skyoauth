@@ -81,6 +81,31 @@ pub async fn get_resource_server<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// The resource servers among `ids`, by ID byte-wise, in one statement:
+/// `FOR SHARE` when `for_share` (the approve of a pending grant create,
+/// which compares them with its plan), else without a lock (its request).
+/// An ID of no resource server has no row; a repeated ID one.
+pub(crate) async fn read_resource_servers<'e>(
+    executor: impl PgExecutor<'e>,
+    ids: &[String],
+    for_share: bool,
+) -> Result<Vec<ResourceServer>, RegistryError> {
+    const READ: &str = concat!(
+        "SELECT ",
+        resource_server_columns!(),
+        " FROM resource_server WHERE id = ANY($1) ORDER BY id COLLATE \"C\""
+    );
+    const LOCK: &str = concat!(
+        "SELECT ",
+        resource_server_columns!(),
+        " FROM resource_server WHERE id = ANY($1) ORDER BY id COLLATE \"C\" FOR SHARE"
+    );
+    Ok(sqlx::query_as(if for_share { LOCK } else { READ })
+        .bind(ids)
+        .fetch_all(executor)
+        .await?)
+}
+
 /// Lists resource servers by ID.
 pub async fn list_resource_servers<'e>(
     executor: impl PgExecutor<'e>,
