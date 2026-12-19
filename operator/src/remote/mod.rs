@@ -126,6 +126,14 @@
 //!   exactly `{"status":"disabled"}`. Never gated: the answer is the
 //!   applied operator or credential ([`Written::Applied`]) only, a 202 a
 //!   contradiction (exit 5).
+//! - S9b PR 5d, the enrollment and the credential add: [`write_enroll`]
+//!   (`remote operators enroll` and `remote credentials add`, an
+//!   [`EnrollWrite`]), one connection as [`write_role`]'s, each body the
+//!   client's own, of a `--public-key` file ([`read_public_key`], a
+//!   [`PublicKey`]) and a `--trust-anchor-ref` ([`TrustAnchorRef`]). The
+//!   answer is [`Written`]: the applied operator and credential, or
+//!   credential, or the pending operation of [`ENROLL_KIND`] or
+//!   [`CREDENTIAL_ADD_KIND`], whose approve answers the object of its plan.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -143,6 +151,8 @@ mod decide;
 mod der;
 #[cfg(unix)]
 mod egress_write;
+#[cfg(unix)]
+mod enroll_write;
 #[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
@@ -179,14 +189,16 @@ pub use client::{
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
     ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
-    MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
-    MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest,
-    ServerName, ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
+    MAX_PATH_VALUE_BYTES, MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT, MIN_APPROVE_WAIT,
+    MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT,
+    READ_REQUEST_DEADLINE, RequestDigest, ServerName, TrustAnchorRef, ValueError, WRITE_IDLE_WAIT,
+    WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
     CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag, FileProblem,
-    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, read_body, read_keyset_body,
+    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, MAX_PUBLIC_KEY_FILE_BYTES,
+    PublicKey, PublicKeyProblem, read_body, read_keyset_body, read_public_key,
 };
 #[cfg(unix)]
 pub use decide::{
@@ -199,6 +211,8 @@ pub use der::KeyKind;
 pub use egress_write::{
     EGRESS_CREATE_KIND, EGRESS_ENABLE_KIND, EgressBodyTooLarge, EgressWrite, write_egress,
 };
+#[cfg(unix)]
+pub use enroll_write::{CREDENTIAL_ADD_KIND, ENROLL_KIND, EnrollWrite, write_enroll};
 #[cfg(unix)]
 pub use http::{
     MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,

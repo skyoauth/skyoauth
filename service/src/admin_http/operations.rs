@@ -978,7 +978,94 @@ mod tests {
             4,
             &binding_plan("arb_2", AdminRole::TrustAdmin, Some("ten_a")),
         );
+        // A pending enrollment of `adm_4` and a pending credential add to
+        // `adm_1` (S9b PR 5d), each plan the service's own members, with
+        // RFC 8032's first Ed25519 test key (its base64url text has a `_`
+        // where the standard alphabet's has `/`) and a trust anchor reference with
+        // characters the writer escapes and a non-ASCII one; then what
+        // each applied write answers: the new operator with its first
+        // credential, and the new credential.
+        let key = crate::admin::OperatorKey {
+            public_key_der: [
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+                ][..],
+                &[
+                    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9,
+                    0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02,
+                    0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+                ][..],
+            ]
+            .concat(),
+            trust_anchor_ref: "deployment/operator-c\u{e9}a?a=\"b\"&c=\\d".into(),
+        };
+        let identity_of_key =
+            "spki-sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9";
+        assert_eq!(
+            crate::identity::canonical_public_identity(&key.public_key_der)
+                .unwrap()
+                .as_str(),
+            identity_of_key
+        );
+        let enroll = shared_operation_at(
+            "op_enroll_1",
+            None,
+            OperationKind::OperatorEnroll,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::operator_plan::EnrollPlan {
+                    requester_credential_id: "crd_3".into(),
+                    admin_id: "adm_4".into(),
+                    credential_id: "crd_4".into(),
+                    credential_event_id: "evt_4".into(),
+                    key: key.clone(),
+                    created_at_us: 1_790_000_000_123_456,
+                }
+                .to_plan(),
+            ),
+        );
+        let credential_add = shared_operation_at(
+            "op_credential_1",
+            None,
+            OperationKind::OperatorCredentialAdd,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::operator_plan::CredentialAddPlan {
+                    requester_credential_id: "crd_3".into(),
+                    admin_id: "adm_1".into(),
+                    credential_id: "crd_5".into(),
+                    key: key.clone(),
+                }
+                .to_plan(),
+            ),
+        );
+        let new_credential = |id: &str, admin_id: &str| AdminCredential {
+            id: id.into(),
+            admin_id: admin_id.into(),
+            public_identity: identity_of_key.into(),
+            trust_anchor_ref: key.trust_anchor_ref.clone(),
+            status: Status::Enabled,
+            revoked_at: None,
+        };
+        let enrolled = crate::admin_http::objects::EnrolledObject::new(
+            AdminIdentity {
+                id: "adm_4".into(),
+                status: Status::Enabled,
+                created_at: at(1_790_000_000_123_456),
+            },
+            new_credential("crd_4", "adm_4"),
+        )
+        .unwrap();
+        let credential_added =
+            CredentialObject::try_from(new_credential("crd_5", "adm_1")).unwrap();
         for (name, written) in [
+            ("operation_enroll", serde_json::to_string(&enroll)),
+            (
+                "operation_credential_add",
+                serde_json::to_string(&credential_add),
+            ),
+            ("enrolled", serde_json::to_string(&enrolled)),
+            ("credential_added", serde_json::to_string(&credential_added)),
             ("operator", serde_json::to_string(&operator_one)),
             (
                 "operator_disabled",

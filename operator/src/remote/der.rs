@@ -175,6 +175,18 @@ pub(crate) fn is_one_sequence(der: &[u8]) -> bool {
     only(der, SEQUENCE).is_some()
 }
 
+/// Whether `der` has the outline of a `SubjectPublicKeyInfo` (RFC 5280
+/// 4.1.2.7) and nothing after it: one `SEQUENCE` of a `SEQUENCE` (the
+/// algorithm) and a `BIT STRING` (the key), nothing else, the outline of
+/// a `--public-key` (S9b PR 5d). The algorithm and the key are the
+/// service's to check (its 400). Every private key form (PKCS#8, PKCS#1,
+/// SEC 1) starts with an `INTEGER`, so none passes.
+pub(crate) fn is_spki(der: &[u8]) -> bool {
+    only(der, SEQUENCE)
+        .and_then(|contents| take(contents, SEQUENCE))
+        .is_some_and(|(_, key)| only(key, BIT_STRING).is_some())
+}
+
 /// The contents of `input`'s one element if it has `tag` and nothing
 /// follows it.
 fn only(input: &[u8], tag: u8) -> Option<&[u8]> {

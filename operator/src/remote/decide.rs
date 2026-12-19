@@ -37,8 +37,10 @@
 //! [`POLICY_UPDATE_KIND`], of its plan's `widening_second_approver`, one
 //! revision past the operation's; the egress allowlist entry of the plan
 //! for [`EGRESS_CREATE_KIND`] and [`EGRESS_ENABLE_KIND`]; the role binding
-//! of the plan for [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`]; any
-//! object for the kinds whose read the client lacks), a cancel's
+//! of the plan for [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`]; the
+//! operator and credential, or the credential, of the plan for
+//! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; any object for the kinds
+//! whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
@@ -61,6 +63,7 @@ use super::{
         ServerName,
     },
     egress_write::{EGRESS_CREATE_KIND, EGRESS_ENABLE_KIND, EgressPlan},
+    enroll_write::{CREDENTIAL_ADD_KIND, ENROLL_KIND, KeyPlan},
     http::Request,
     json::{self, Value, member_in},
     policy_write::{POLICY_UPDATE_KIND, toggle_plan},
@@ -119,10 +122,11 @@ impl fmt::Display for Mismatch {
 /// security policy, of the plan's `widening_second_approver`, one revision
 /// past `--expected-revision`) and [`EGRESS_CREATE_KIND`] and
 /// [`EGRESS_ENABLE_KIND`] (S9b PR 4b: the egress allowlist entry of the
-/// plan) and [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`] (S9b PR 5b: the
-/// role binding of the plan); the other kinds' `object` is checked to be an
-/// object only, and shown as received: `operator_enroll`,
-/// `operator_credential_add`, and any kind the client does not know.
+/// plan), [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`] (S9b PR 5b: the
+/// role binding of the plan) and [`ENROLL_KIND`] and
+/// [`CREDENTIAL_ADD_KIND`] (S9b PR 5d: the operator and credential, or the
+/// credential, of the plan); the other kinds' `object` is checked to be an
+/// object only, and shown as received: any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
 
 /// The operation kinds of the instance alone, which the service never makes
@@ -133,8 +137,8 @@ pub const INSTANCE_KINDS: [&str; 7] = [
     POLICY_UPDATE_KIND,
     EGRESS_CREATE_KIND,
     EGRESS_ENABLE_KIND,
-    "operator_enroll",
-    "operator_credential_add",
+    ENROLL_KIND,
+    CREDENTIAL_ADD_KIND,
     ROLE_CREATE_KIND,
     ROLE_ENABLE_KIND,
 ];
@@ -438,7 +442,14 @@ pub fn decide(
 /// exact five members, [`BindingPlan::parse`]): its `id` the plan's
 /// `binding_id`, its `admin_id`, `role` and `tenant_id` the plan's,
 /// `enabled`, at the revision its write leaves ([`is_applied`]); the
-/// plan's `requester_credential_id` is compared with nothing.
+/// plan's `requester_credential_id` is compared with nothing. For
+/// [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`] (S9b PR 5d), at
+/// `--expected-revision` 0, the object of the operation's `plan` (the
+/// service's exact members, [`KeyPlan::parse`], [`KeyPlan::is_object`]):
+/// an enrollment's operator of the plan's `admin_id` and `created_at_us`,
+/// `enabled`, and its credential; a credential add's credential; the
+/// credential of the plan's `credential_id`, `admin_id`, key (its public
+/// identity) and trust anchor reference, `enabled` and unrevoked.
 fn is_of_kind(
     kind: &str,
     plan: &str,
@@ -467,6 +478,11 @@ fn is_of_kind(
         Object::is_role_binding(object)
             && BindingPlan::parse(plan).is_some_and(|plan| plan.is_binding(object))
             && is_applied(kind, object, expected_revision)
+    } else if kind == ENROLL_KIND || kind == CREDENTIAL_ADD_KIND {
+        // The service queues both at `expected_revision` 0 (their rows have
+        // no revision): any other is not one of theirs.
+        expected_revision.get() == 0
+            && KeyPlan::parse(plan, kind).is_some_and(|plan| plan.is_object(object))
     } else {
         true
     }
@@ -587,8 +603,9 @@ fn text<'a>(object: &'a Object, name: &str) -> Option<&'a str> {
 /// The base64url alphabet (RFC 4648 section 5).
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// `bytes` as unpadded base64url.
-fn base64url(bytes: &[u8]) -> String {
+/// `bytes` as unpadded base64url. A `--public-key`'s DER too, as an
+/// enrollment's body sends it ([`super::enroll_write`]).
+pub(super) fn base64url(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let group = chunk.iter().enumerate().fold(0_u32, |group, (at, byte)| {

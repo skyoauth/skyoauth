@@ -57,6 +57,11 @@
 //! waits. The two narrowings (`remote operators disable` and `remote
 //! credentials revoke`) take CONN, `--operator` and, a revocation,
 //! `--credential`, and no switch of their own, with the write class's
+//! waits. The enrollment and the credential add (`remote operators enroll`
+//! and `remote credentials add`) take CONN, `--operator` (an add only),
+//! `--public-key` (a file, read by the command, not here),
+//! `--trust-anchor-ref` (checked here as the service checks it, never
+//! echoed) and the switch `--acknowledge-widening`, with the write class's
 //! waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
@@ -72,7 +77,7 @@ use skyoauth_operator::{
         APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision,
         InstanceId, KEYSET_CREATE_IDLE_WAIT, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
         MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT, RequestDigest,
-        ServerName, WRITE_IDLE_WAIT,
+        ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
     },
 };
 
@@ -154,12 +159,17 @@ Usage:
   skyoauth-operator remote operators list CONN [--after ID]        (Unix only)
   skyoauth-operator remote operators get CONN --operator ID        (Unix only)
   skyoauth-operator remote operators disable CONN --operator ID    (Unix only)
+  skyoauth-operator remote operators enroll CONN --public-key FILE
+      --trust-anchor-ref REF [--acknowledge-widening]              (Unix only)
   skyoauth-operator remote credentials list CONN --operator ID
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote credentials get CONN --operator ID
       --credential ID                                              (Unix only)
   skyoauth-operator remote credentials revoke CONN --operator ID
       --credential ID                                              (Unix only)
+  skyoauth-operator remote credentials add CONN --operator ID
+      --public-key FILE --trust-anchor-ref REF
+      [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator remote operator-roles list CONN [--after ID]   (Unix only)
   skyoauth-operator remote operator-roles get CONN --binding ID    (Unix only)
   skyoauth-operator remote operator-roles create CONN --operator ID
@@ -667,15 +677,57 @@ wait until the request has settled (a minimum, not proof), then read the
 operator or the credential (remote operators get, remote credentials
 get): a repeat is refused stale_revision, so that read is enough.
 
+remote operators enroll and remote credentials add widen: an enroll
+creates an operator and its first credential, an add another credential
+of --operator, over one connection as the role binding writes do. Each
+sends exactly {\"public_key_der\":K,\"trust_anchor_ref\":T} (POST): K is
+the --public-key file's DER as unpadded base64url, T --trust-anchor-ref;
+with --acknowledge-widening it adds \"acknowledge_widening\":true. The
+file is DER or one PUBLIC KEY PEM section and nothing else, at most 64
+KiB, else exit 3 and nothing is sent (a private key, a second section,
+text around the section, an empty file, one that is not a regular file);
+a key whose DER is over 4096 bytes, or a --trust-anchor-ref that is not
+1 to 2048 bytes with no space and no control character, is exit 2.
+Whether the server takes the key is its check: a key it cannot read or
+whose algorithm its signature algorithm policy refuses is 400 (exit 1);
+an approve after the policy came to refuse it is 409 not_approvable
+(exit 1), the operation staying pending. No message
+shows the key, the file, its path or the reference. Every write is
+refused without --acknowledge-widening (widening_not_acknowledged, exit
+1, nothing applied). The answer must be the route's: applied (201), the
+operator and its credential, or the credential, printed as get prints
+it, then result: applied; or pending (202), printed as a trust source
+write's pending. The credential must be of the key and the reference
+sent (its public_identity spki-sha256: and the key DER's SHA-256 in
+hex), enabled and unrevoked, an enroll's operator enabled and the
+credential's, an add's credential of --operator; a pending operation's
+plan must hold the key as sent, the reference and (an add) --operator;
+else exit 5. A 2xx (success) status, whole or failed after its status
+line, to a write sent without --acknowledge-widening contradicts the
+service: exit 5. The waits are those of cancel and reject, the exit
+codes those of the role binding writes (not_found: no such operator;
+conflict: a credential of this key exists already, revoked or not, a
+key's public_identity being unique). Exit 5: a retry sends the same key,
+so it never registers a second credential of it, but neither write has
+an idempotency key: a repeat applied at once is refused (conflict), and
+a repeat with the gate on queues another operation, even when the key is
+registered, whose approve is refused (not_approvable). Wait until the
+request has settled (a minimum, not proof), list the instance's open
+operations (remote operations list without --tenant) with --json (decode
+the plan), and the operators (remote operators list) or the credentials
+(remote credentials list, then get for each one not known before, to
+compare its public_identity), and run the command again only once the
+request is confirmed to have neither applied nor queued it.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
-keyset version, policy, egress allowlist or role binding write: the
-same; an operator disable or a credential revocation: applied), or the
-help was printed; 1 refused
+keyset version, policy, egress allowlist or role binding write, an
+enrollment or a credential add: the same; an operator disable or a
+credential revocation: applied), or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
@@ -689,13 +741,14 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
 allowlist or role binding write, an operator disable or a credential
-revocation) is unknown: do not repeat
+revocation, an enrollment or a credential add) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
 egress allowlist or role binding write, an operator disable or a
-credential revocation: the write was not sent), or the reply of
+credential revocation, an enrollment or a credential add: the write
+was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
 ";
@@ -761,6 +814,10 @@ pub enum Command {
     /// flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteOperatorWrite(RemoteOperatorWrite),
+    /// `remote operators enroll` or `remote credentials add` (their flags
+    /// are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteEnrollWrite(RemoteEnrollWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1300,6 +1357,31 @@ impl OperatorWriteFlags {
     }
 }
 
+/// The flags of `remote operators enroll` or `remote credentials add`: a
+/// widening write of an operator's key, the instance's.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteEnrollWrite {
+    pub conn: Conn,
+    /// `--operator` of an add, `None` for an enrollment.
+    pub operator: Option<PathValue>,
+    /// `--public-key`, read by the command.
+    pub public_key: PathBuf,
+    pub trust_anchor_ref: TrustAnchorRef,
+    pub acknowledge_widening: bool,
+}
+
+impl RemoteEnrollWrite {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        if self.operator.is_some() {
+            "remote credentials add"
+        } else {
+            "remote operators enroll"
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -1322,7 +1404,8 @@ impl Command {
             | Self::RemotePolicyWrite(_)
             | Self::RemoteEgressWrite(_)
             | Self::RemoteRoleWrite(_)
-            | Self::RemoteOperatorWrite(_) => None,
+            | Self::RemoteOperatorWrite(_)
+            | Self::RemoteEnrollWrite(_) => None,
         }
     }
 }
@@ -1356,6 +1439,8 @@ const UPDATE: &str = "update";
 const ENABLE: &str = "enable";
 const DISABLE: &str = "disable";
 const REVOKE: &str = "revoke";
+const ENROLL: &str = "enroll";
+const ADD: &str = "add";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -1401,6 +1486,8 @@ const PURPOSE: &str = "--purpose";
 const EXACT_DESTINATION: &str = "--exact-destination";
 const STATUS_FLAG: &str = "--status";
 const ROLE: &str = "--role";
+const PUBLIC_KEY: &str = "--public-key";
+const TRUST_ANCHOR_REF: &str = "--trust-anchor-ref";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -1741,6 +1828,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     }
     if let (OPERATORS, Some(DISABLE)) | (CREDENTIALS, Some(REVOKE)) = (family, command.to_str()) {
         return remote_operator_write(family, flags);
+    }
+    if let (OPERATORS, Some(ENROLL)) | (CREDENTIALS, Some(ADD)) = (family, command.to_str()) {
+        return remote_enroll_write(family, flags);
     }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
@@ -2173,6 +2263,56 @@ fn remote_operator_write(family: &str, arguments: &[OsString]) -> Result<Command
     Ok(Command::RemoteOperatorWrite(RemoteOperatorWrite {
         conn,
         write,
+    }))
+}
+
+/// An enrollment (`operators`: its `enroll`) or a credential add
+/// (`credentials`: its `add`) of `family`, from its flags: CONN,
+/// `--operator` (an add only, a path value), `--public-key` (a path: the
+/// file is read by the command, after the credential files) and
+/// `--trust-anchor-ref` ([`TrustAnchorRef`]: a value the service refuses is
+/// exit 2 here, the value never echoed), and the switch
+/// `--acknowledge-widening`. Its waits are the write class's.
+fn remote_enroll_write(family: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = if family == OPERATORS {
+        ("remote operators enroll", &[PUBLIC_KEY, TRUST_ANCHOR_REF])
+    } else {
+        (
+            "remote credentials add",
+            &[OPERATOR, PUBLIC_KEY, TRUST_ANCHOR_REF],
+        )
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let switches: Vec<&'static str> = CONN_SWITCHES
+        .iter()
+        .chain(&[ACKNOWLEDGE_WIDENING])
+        .copied()
+        .collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let operator = if family == OPERATORS {
+        None
+    } else {
+        Some(given.required_path_value(OPERATOR)?)
+    };
+    let public_key = given.required_text(PUBLIC_KEY)?.into();
+    let trust_anchor_ref = TrustAnchorRef::parse(&given.required_text(TRUST_ANCHOR_REF)?)
+        .map_err(|err| usage(format!("{TRUST_ANCHOR_REF} is refused: {err}")))?;
+    Ok(Command::RemoteEnrollWrite(RemoteEnrollWrite {
+        conn,
+        operator,
+        public_key,
+        trust_anchor_ref,
+        acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
     }))
 }
 

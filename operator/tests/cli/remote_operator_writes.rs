@@ -202,7 +202,7 @@ fn the_help_shows_the_narrowings() {
         "remote operators disable and remote credentials revoke narrow: each sends\nexactly \
          {\"status\":\"disabled\"} (PATCH)",
         "A 202, whole or\nfailed after its status line, contradicts the service: exit 5.",
-        "an operator disable or a credential revocation: applied)",
+        "an operator disable or a\ncredential revocation: applied)",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }

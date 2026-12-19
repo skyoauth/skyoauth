@@ -28,7 +28,11 @@
 //! is read here too, as a certificate file is, at most
 //! [`MAX_BODY_BYTES`]; its syntax is `super::body`'s to check. So is the
 //! `--body` file of a keyset version's create ([`read_keyset_body`], S9b
-//! PR 2b), at most [`MAX_KEYSET_BODY_BYTES`].
+//! PR 2b), at most [`MAX_KEYSET_BODY_BYTES`]. So is the `--public-key` file
+//! of an enrollment or a credential add ([`read_public_key`], S9b PR 5d),
+//! at most [`MAX_PUBLIC_KEY_FILE_BYTES`]: an operator's public key, DER or
+//! one `PUBLIC KEY` PEM section, refused with a fixed text (exit 3) when
+//! it is anything else ([`PublicKeyProblem`]), a private key included.
 //! No access control list is read (the standard library cannot); Linux
 //! shows a POSIX ACL's grants in the group bits, so a key file an ACL lets
 //! others read is not of mode 0600.
@@ -99,6 +103,7 @@ use super::{
     der::{self, KeyKind, KeyRefusal},
     pem::{self, PemError},
 };
+use crate::identity::{IdentityError, public_identity_of_spki};
 
 /// The largest key file, in bytes (a pick of the proposal: an Ed25519
 /// key's PEM is about 120 bytes, a P-256 key's about 240).
@@ -109,6 +114,10 @@ pub const MAX_CERTIFICATE_FILE_BYTES: usize = 64 * 1024;
 
 /// The most certificates a certificate file holds.
 pub const MAX_CERTIFICATES: usize = 8;
+
+/// The largest `--public-key` file, in bytes (S9b PR 5d): far above the
+/// PEM of the largest key the service takes (4096 bytes of DER).
+pub const MAX_PUBLIC_KEY_FILE_BYTES: usize = 64 * 1024;
 
 /// The largest DER a key file can decode to: three bytes per four symbols.
 const MAX_KEY_DER_BYTES: usize = MAX_KEY_FILE_BYTES / 4 * 3;
@@ -163,6 +172,10 @@ pub enum CredentialFlag {
     /// `--body` of `remote keyset-versions create`, read as [`Self::Body`]
     /// is, to its own cap ([`read_keyset_body`]).
     KeysetBody,
+    /// `--public-key` of `remote operators enroll` and `remote credentials
+    /// add`: no credential of the client's, read as [`Self::Body`] is
+    /// ([`read_public_key`]).
+    PublicKey,
 }
 
 impl CredentialFlag {
@@ -174,6 +187,7 @@ impl CredentialFlag {
             Self::Cert => "--cert",
             Self::Key => "--key",
             Self::Body | Self::KeysetBody => "--body",
+            Self::PublicKey => "--public-key",
         }
     }
 
@@ -184,6 +198,7 @@ impl CredentialFlag {
             Self::Key => MAX_KEY_FILE_BYTES,
             Self::Body => MAX_BODY_BYTES,
             Self::KeysetBody => MAX_KEYSET_BODY_BYTES,
+            Self::PublicKey => MAX_PUBLIC_KEY_FILE_BYTES,
         }
     }
 }
@@ -221,6 +236,159 @@ fn read_body_of(path: &Path, flag: CredentialFlag) -> Result<Vec<u8>, Credential
     Ok(buffer)
 }
 
+/// The operator public key of the `--public-key` file at `path` (S9b PR
+/// 5d), read as [`read_body`] reads (its owner and mode unchecked: it holds
+/// no secret), at most [`MAX_PUBLIC_KEY_FILE_BYTES`]; then its contents:
+/// DER, or exactly one `PUBLIC KEY` PEM section and no other text, decoded;
+/// either way one parse of the DER (`der::is_spki`), and the public
+/// identity the service derives from it ([`public_identity_of_spki`]).
+///
+/// # Errors
+///
+/// [`CredentialError::Io`] (exit 3) as [`read_body`]'s, its cap
+/// [`MAX_PUBLIC_KEY_FILE_BYTES`], and with [`FileProblem::NotPublicKey`]
+/// when the contents are not such a key ([`PublicKeyProblem`]).
+pub fn read_public_key(path: &Path) -> Result<PublicKey, CredentialError> {
+    let flag = CredentialFlag::PublicKey;
+    let text = read_body_of(path, flag)?;
+    let failure = |problem| CredentialError::Io {
+        flag,
+        problem: FileProblem::NotPublicKey(problem),
+    };
+    let der = decode_public_key(&text).map_err(failure)?;
+    let public_identity = public_identity_of_spki(&der).map_err(|error| {
+        failure(match error {
+            IdentityError::TooLarge => PublicKeyProblem::TooLarge,
+            _ => PublicKeyProblem::Empty,
+        })
+    })?;
+    Ok(PublicKey {
+        der,
+        public_identity,
+    })
+}
+
+/// The DER of a `--public-key` file's `text`: the text itself without a
+/// `-----BEGIN ` line, else its one PEM section's, which must be `PUBLIC
+/// KEY`; then the outline of a `SubjectPublicKeyInfo`.
+fn decode_public_key(text: &[u8]) -> Result<Vec<u8>, PublicKeyProblem> {
+    if text.is_empty() {
+        return Err(PublicKeyProblem::Empty);
+    }
+    let der = match pem::begin_lines(text) {
+        0 => text.to_vec(),
+        1 => {
+            let sections = pem::sections(text).map_err(|_| PublicKeyProblem::Framing)?;
+            let [section] = sections.as_slice() else {
+                return Err(PublicKeyProblem::Framing);
+            };
+            match section.label {
+                b"PUBLIC KEY" => {}
+                label if label.ends_with(b"PRIVATE KEY") => {
+                    return Err(PublicKeyProblem::PrivateKey);
+                }
+                _ => return Err(PublicKeyProblem::OtherSection),
+            }
+            let mut der = vec![0_u8; text.len()];
+            let length =
+                pem::decode(section.body, &mut der).map_err(|_| PublicKeyProblem::Base64)?;
+            der.truncate(length);
+            der
+        }
+        _ => return Err(PublicKeyProblem::SecondSection),
+    };
+    if der::is_spki(&der) {
+        Ok(der)
+    } else {
+        Err(PublicKeyProblem::NotSpki)
+    }
+}
+
+/// An operator's public key, from a `--public-key` file: its DER
+/// `SubjectPublicKeyInfo`, 1 to 4096 bytes, and the public identity the
+/// service derives from it. Public material, but `Debug` prints the type's
+/// name only.
+pub struct PublicKey {
+    der: Vec<u8>,
+    public_identity: String,
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PublicKey(..)")
+    }
+}
+
+impl PublicKey {
+    /// The key's DER.
+    #[must_use]
+    pub fn der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The key's canonical public identity, `spki-sha256:` and 64
+    /// lowercase hexadecimal digits.
+    #[must_use]
+    pub fn public_identity(&self) -> &str {
+        &self.public_identity
+    }
+
+    /// The key of `der`, 1 to 4096 bytes, its outline unchecked: the unit
+    /// tests' own.
+    #[cfg(test)]
+    pub(crate) fn of_der(der: &[u8]) -> Self {
+        Self {
+            der: der.to_vec(),
+            public_identity: public_identity_of_spki(der).unwrap(),
+        }
+    }
+}
+
+/// Why a `--public-key` file's contents are not an operator's public key
+/// (exit 3, but [`Self::TooLarge`]'s exit 2). Every text is fixed: no byte
+/// of the file is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublicKeyProblem {
+    /// The file is empty.
+    Empty,
+    /// A PEM section of a private key (`PRIVATE KEY`, `RSA PRIVATE KEY`,
+    /// `EC PRIVATE KEY`, `ENCRYPTED PRIVATE KEY`, ...): never sent.
+    PrivateKey,
+    /// More than one `-----BEGIN ` line.
+    SecondSection,
+    /// Text outside the PEM section (before or after it), an empty line,
+    /// or a section not closed by its own `END` line.
+    Framing,
+    /// A section of another label than `PUBLIC KEY`.
+    OtherSection,
+    /// The section's body is not canonical padded base64.
+    Base64,
+    /// The DER is not one `SubjectPublicKeyInfo` outline and nothing else
+    /// (`der::is_spki`): a private key's DER among others.
+    NotSpki,
+    /// The DER is longer than the service takes (4096 bytes: its
+    /// `MAX_SPKI_DER_BYTES`, `service/src/identity.rs`, refused with 400
+    /// `invalid_request`): exit 2, as a value the service refuses.
+    TooLarge,
+}
+
+impl PublicKeyProblem {
+    /// The problem's fixed text.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "the file is empty",
+            Self::PrivateKey => "a private key's PEM section: only a public key is ever sent",
+            Self::SecondSection => "more than one PEM section: the file holds one PUBLIC KEY",
+            Self::Framing => "text outside the PEM section, or a section that is not well formed",
+            Self::OtherSection => "a section other than PUBLIC KEY",
+            Self::Base64 => "the PEM section's body is not valid base64",
+            Self::NotSpki => "not a DER SubjectPublicKeyInfo (nor one PUBLIC KEY PEM section)",
+            Self::TooLarge => "the public key's DER is larger than 4096 bytes",
+        }
+    }
+}
+
 /// Why a file could not be read as the flag requires (exit 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -241,6 +409,8 @@ pub enum FileProblem {
     Changed,
     /// Larger than the flag's cap.
     TooLarge,
+    /// Not an operator's public key (`--public-key`).
+    NotPublicKey(PublicKeyProblem),
 }
 
 /// Why a file's contents are refused (exit 1).
@@ -334,6 +504,7 @@ impl fmt::Display for CredentialError {
                     FileProblem::TooLarge => {
                         write!(f, "the file is larger than {} bytes", flag.cap())
                     }
+                    FileProblem::NotPublicKey(problem) => f.write_str(problem.as_str()),
                 }
             }
             Self::Refused { flag, problem } => {
@@ -364,7 +535,8 @@ impl fmt::Display for CredentialError {
                         CredentialFlag::Ca
                         | CredentialFlag::Cert
                         | CredentialFlag::Body
-                        | CredentialFlag::KeysetBody => "a section other than CERTIFICATE",
+                        | CredentialFlag::KeysetBody
+                        | CredentialFlag::PublicKey => "a section other than CERTIFICATE",
                     },
                     ContentProblem::TooManyCertificates => "more than 8 certificates in the file",
                     ContentProblem::Base64 => "a PEM section's body is not valid base64",
@@ -521,7 +693,10 @@ impl CertificateChain {
     pub fn load(path: &Path, flag: CredentialFlag) -> Result<Self, CredentialError> {
         if matches!(
             flag,
-            CredentialFlag::Key | CredentialFlag::Body | CredentialFlag::KeysetBody
+            CredentialFlag::Key
+                | CredentialFlag::Body
+                | CredentialFlag::KeysetBody
+                | CredentialFlag::PublicKey
         ) {
             return Err(CredentialError::Refused {
                 flag,

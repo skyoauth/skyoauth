@@ -13,12 +13,16 @@
 //! (`egress_writes`, S9b PR 4b) the egress allowlist writes, the same way,
 //! and (`role_writes`, S9b PR 5b) the role binding writes, the same way,
 //! and (`operator_writes`, S9b PR 5c) the operator disable and the
-//! credential revocation, the same way.
+//! credential revocation, the same way, and (`enroll_writes`, S9b PR 5d)
+//! the enrollment and the credential add, the same way, and their
+//! `--public-key` file.
 
 #[cfg(unix)]
 mod decisions;
 #[cfg(unix)]
 mod egress_writes;
+#[cfg(unix)]
+mod enroll_writes;
 #[cfg(unix)]
 pub(crate) mod exchange;
 #[cfg(unix)]

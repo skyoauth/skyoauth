@@ -258,7 +258,7 @@ fn a_decisions_answer_is_its_exact_200() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     let applied = r#"{"result":"applied","operation_id":"op_1","object":{"a":[1]}}"#;
     // A kind whose read the client lacks: any object.
-    let policy = "operator_enroll";
+    let policy = "a_kind_not_known";
     let shown = approve(FIRST, "3")
         .answer(policy, 200, applied.as_bytes())
         .unwrap();
@@ -406,11 +406,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
     let tenant_approve = tenant_approve("3");
     let source = trust_source_at("disabled", "4");
     // A kind whose read the client lacks: any object, as received.
-    for kind in [
-        "operator_enroll",
-        "operator_credential_add",
-        "a_kind_not_known",
-    ] {
+    for kind in ["trust_keyset_version_disable", "a_kind_not_known"] {
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
         assert!(!KEYSET_VERSION_KINDS.contains(&kind), "{kind}");
         assert_ne!(kind, POLICY_UPDATE_KIND);
@@ -543,7 +539,7 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
             "{kind}"
         );
     }
-    for kind in ["operator_enroll", "trust_keyset_version_disable"] {
+    for kind in ["a_kind_not_known", "trust_keyset_version_disable"] {
         assert!(tenant_approve.answer(kind, 200, &answer("{}")).is_ok());
         assert!(tenant_approve.answer(kind, 200, &answer(&good)).is_ok());
     }

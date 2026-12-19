@@ -431,8 +431,8 @@ fn the_help_names_the_online_commands() {
         "On a\nplatform without Unix sockets, the online commands exit 2.",
         "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision, \
          a remote trust source, keyset version, policy, egress\nallowlist or role binding \
-         write, an operator disable or a credential\nrevocation) is unknown: \
-         do not repeat\na bootstrap, a restore or a \
+         write, an operator disable or a credential\nrevocation, an enrollment or a credential \
+         add) is unknown: do not repeat\na bootstrap, a restore or a \
          remote write, reconcile first as the message\nsays; an issue-challenge cannot be \
          reconciled: issue again;",
         "after a write that succeeded, the message says what was\ncommitted, as does an issue \
