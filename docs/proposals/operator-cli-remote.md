@@ -1268,9 +1268,12 @@ it itself; one write per invocation, never repeated:
   exact destination). A family without a unique natural key (a tenant,
   whose name is a non-unique label) cannot be reconciled exactly: list,
   compare and decide; a repeat may create a duplicate. A keyset version
-  has no natural key: a lost create is reconciled by the version's
-  `fingerprint` (with its `effective_at` and `expires_at`) in the keyset's
-  versions read, and there is no `Idempotency-Key` in M1a (lead,
+  has no natural key the client can match (it does not compute the
+  fingerprint, and two versions can share a window): its reads only help
+  a review, and a lost create is sent again only with independent
+  confirmation that the first request settled without applying or
+  queuing (see "Neither applied nor queued" below). There is no
+  `Idempotency-Key` in M1a (lead,
   2026-12-11; tasks §13, "S4 write router: open tasks", (e); public-api
   API-162).
 - **Gated writes**: list the open operations (`remote operations list`,
@@ -1302,9 +1305,10 @@ it itself; one write per invocation, never repeated:
   single-object `GET`: it follows the **Creates** rule above before it
   sends the create again: a trust source is found by its natural key (its
   tenant and `name`) in the family's list; a keyset version, which has no
-  natural key, is reconciled by comparing its `fingerprint` together with
-  its `effective_at` and `expires_at` in the keyset's versions read, and
-  more than one match is left to the operator to reconcile.
+  natural key the client can match, is not reconciled from the versions
+  read (a window can be shared, and the read can precede a delayed
+  commit): it is sent again only with independent confirmation that the
+  first request settled without applying or queuing.
 - **Neither applied nor queued** (round 5 of the exit-5 text, S9b PR 2b,
   the review of #424): the list of open operations and the object's read
   can each precede a delayed `COMMIT` (each is its own snapshot, and the
@@ -1468,26 +1472,46 @@ the toggle to `false`, an enrolment and a credential add) sent without
 it contradicts the service (exit 5); a 202 to a write that is never
 gated (a disable, a short or disable-only update, an operator disable, a
 credential revoke) or that the service refuses unacknowledged
-contradicts it too; a 202 to an acknowledged write is never a
-contradiction. Pending is printed as pending, never as applied.
+contradicts it too; a 202 to an acknowledged write is otherwise not a
+contradiction, but a family's own refusals still hold: an acknowledged
+keyset version create whose body or window the service refuses (400
+before the gate) is a contradiction when answered with any 2xx, a 202
+whose plan echoes the window included (exit 5, `Unaccepted`, not a
+pending success; [S9b PR 2b, the keyset-version writes, as
+built](#s9b-pr-2b-the-keyset-version-writes-as-built), "A body the
+service refuses"). Pending is printed as pending, never as applied.
 
 **Reconcile, never replay.** After exit 5 the command prints on standard
 error what to read, and never reads or writes again itself: let the
 request settle (a minimum, not proof), list the open operations with
 `--json` and decode each plan, read the object (an update) or search by
-its natural key (a create; a keyset version by its fingerprint and
-window; a credential by its key's public identity), repeat the reads,
-and run the write again only if both rounds agree that it neither
-applied nor queued ([Reconcile first](#reconcile-first)). The operator
-disable and the credential revoke are state-idempotent: a
-`stale_revision` is followed by one read of the row, never a second
-`PATCH`.
+its natural key (a create; a credential by its key's public identity).
+These reads cannot prove a negative: each can precede a delayed
+`COMMIT`, and a pending proposal appears in the list only after its
+commit. A keyset version create in particular has no natural key the
+operator can match (the client does not compute the fingerprint, and
+two versions can share a window), so its reads only help a review. The
+write is run again only with independent confirmation, outside the
+command, that the first request settled without applying or queuing it
+([Reconcile first](#reconcile-first), "Neither applied nor queued").
+The operator disable and the credential revoke are state-idempotent: a
+`stale_revision` is followed by one read of the row, on a second
+connection with its own instance read; the `PATCH` is still sent
+exactly once, never a second time ([S9b PR 5c, the operator and
+credential narrowings, as
+built](#s9b-pr-5c-the-operator-and-credential-narrowings-as-built)).
 
-**No leak.** No message, `Debug` or `Display` shows a key, a
-certificate, the endpoint, a path, a command-line value, a `--body` or
-`--public-key` file's bytes, or a response body; a server error is
-printed only as its `error` code, and `--verbose` prints step names and
-the HTTP status only ([Output and redaction](#output-and-redaction)).
+**No leak in the diagnostics.** No error message, `--verbose` line,
+`Debug` or `Display` shows a key, a certificate, the endpoint, a path, a
+command-line value, a `--body` or `--public-key` file's bytes, or a
+response body; a server error is printed only as its `error` code, and
+`--verbose` prints step names and the HTTP status only ([Output and
+redaction](#output-and-redaction)). The results are not redacted: a read
+and a write print the object's members on standard output, and a
+decision prints every member of the operation on standard error for
+review before it is sent, the plan included (for an enrolment or a
+credential add, the encoded public key and the trust anchor reference),
+so captured review or result output can hold them.
 
 **Open rows by owner** (tasks §13, [M1a lead
 decisions](../skyoauth-tasks.md#13-m1a-lead-decisions-2026-11-24); each
