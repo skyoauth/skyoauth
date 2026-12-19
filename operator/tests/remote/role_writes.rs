@@ -372,45 +372,57 @@ fn a_2xx_to_an_unacknowledged_widening_or_a_202_to_a_disable_contradicts_the_ser
 }
 
 // Mutants: the 1-vs-5 mapping of a write's answers inverted or merged; the
-// write sent after an instance read of another instance.
+// write sent after an instance read of another instance. Each answer is one
+// the service can give to the write it answers: a `stale_revision` and a
+// `tenant_disabled` to the enable of a tenant binding (a create has no
+// revision, and the instance `security_admin` create reads no tenant), an
+// `invalid_request` to the create of a role in a scope it does not take.
 #[test]
 fn each_answer_to_a_role_binding_write_has_its_exit() {
     let error = |status: &str, code: &str| response(status, &format!("{{\"error\":\"{code}\"}}"));
-    for (answer, outcome) in [
+    let create = create(true);
+    let enable = RoleWrite::enable(id("arb_2"), revision("4"), true);
+    let unscoped = RoleWrite::create(id("adm_1"), OperatorRole::TrustAdmin, None, true);
+    for (write, answer, outcome) in [
         (
+            &create,
             error("409 Conflict", "conflict"),
             RemoteError::Refused("conflict"),
         ),
-        // Deliberately impossible: the service never answers a create stale_revision.
         (
+            &enable,
             error("409 Conflict", "stale_revision"),
             RemoteError::Refused("stale_revision"),
         ),
         (
+            &enable,
             error("409 Conflict", "tenant_disabled"),
             RemoteError::Refused("tenant_disabled"),
         ),
         (
+            &create,
             error("404 Not Found", "not_found"),
             RemoteError::Refused("not_found"),
         ),
         (
+            &unscoped,
             error("400 Bad Request", "invalid_request"),
             RemoteError::Refused("invalid_request"),
         ),
         (
+            &create,
             error("500 Internal Server Error", "server_error"),
             RemoteError::WriteAnswered("server_error"),
         ),
     ] {
-        let wrote = write_answered(&create(true), answer);
+        let wrote = write_answered(write, answer);
         let error = wrote.result.unwrap_err();
         assert_eq!(error, outcome);
         assert_eq!(error.is_unknown(), !error.is_refusal(), "{outcome:?}");
         assert_eq!(wrote.seen.requests.len(), 2);
     }
     let wrote = write_to(
-        &create(true),
+        &create,
         OTHER_INSTANCE,
         response(
             "201 Created",

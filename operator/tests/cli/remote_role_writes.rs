@@ -583,10 +583,19 @@ mod unix {
                               service refuses: give that role to another operator first";
 
     // Mutants: a refusal printed without its hint, or with another's (the
-    // widening hint with the flag given, or to a disable; the create's
-    // conflict hint to an enable or a disable, the disable's to a create;
-    // the stale hint to a create); a refusal taken as exit 5 or 6; another
-    // instance written to.
+    // create's conflict hint to a disable, the disable's to a create); a
+    // refusal taken as exit 5 or 6; another instance written to. Each
+    // answer is one the service can give to the write it answers
+    // (`service/src/admin/operator.rs`): no `widening_not_acknowledged` to
+    // an acknowledged write or a disable (its gate refuses only an
+    // unacknowledged create or enable), no `conflict` to an enable (its
+    // checks refuse `not_found`, `tenant_disabled` or `stale_revision`), no
+    // `stale_revision` to a create (it has no revision); and a create's
+    // `invalid_request` and `tenant_disabled` answer the create of a role
+    // in a scope it does not take and the create in a tenant, not the
+    // instance `security_admin` of `CREATE`. So the widening hint's guards
+    // and the conflict and stale hints' guards against those answers are
+    // not driven here.
     #[test]
     fn each_refusal_of_a_role_binding_write_has_its_exit_and_hint() {
         let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
@@ -595,24 +604,16 @@ mod unix {
         let missing = ("404 Not Found", "not_found");
         let invalid = ("400 Bad Request", "invalid_request");
         let tenant = ("409 Conflict", "tenant_disabled");
-        // Deliberately impossible: ACK'd or disable widening, enable conflict, create stale.
         for (command, more, (status, code), hint) in [
             ("create", &[][..], widening, Some(WIDENING)),
-            ("create", ACK, widening, None),
             ("enable", &[], widening, Some(WIDENING)),
-            ("enable", ACK, widening, None),
-            ("disable", &[], widening, None),
             ("create", ACK, conflict, Some(CONFLICT)),
-            ("enable", ACK, conflict, None),
             ("disable", &[], conflict, Some(LAST_ADMIN)),
             ("enable", ACK, stale, Some(STALE)),
             ("disable", &[], stale, Some(STALE)),
-            ("create", ACK, stale, None),
             ("create", ACK, missing, None),
             ("enable", ACK, missing, None),
             ("disable", &[], missing, None),
-            ("create", ACK, invalid, None),
-            ("create", ACK, tenant, None),
             ("enable", ACK, tenant, None),
         ] {
             let (printed, seen) = run(command, more, error(status, code));
@@ -626,6 +627,28 @@ mod unix {
                     )
                 ),
                 "{command} {more:?} {code}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+        // `trust_admin` without `--tenant`, a scope the role does not take
+        // (the service's scope check, 400); `trust_admin` of `ten_a`, a
+        // tenant the service may find disabled (409).
+        let unscoped = ["--operator", "adm_1", "--role", "trust_admin"];
+        let scoped = [&unscoped[..], &["--tenant", "ten_a"]].concat();
+        for (flags, (status, code)) in [(&unscoped[..], invalid), (&scoped[..], tenant)] {
+            let (printed, seen) = run_at(
+                "create",
+                &[flags, ACK].concat()[..],
+                INSTANCE,
+                error(status, code),
+            );
+            assert_eq!(
+                printed,
+                failed(
+                    1,
+                    &format!("remote operator-roles create: refused by the server: {code}")
+                ),
+                "{flags:?} {code}"
             );
             assert_eq!(seen.requests.len(), 2);
         }
