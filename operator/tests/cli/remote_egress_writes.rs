@@ -608,28 +608,49 @@ mod unix {
         assert_eq!(printed.code, 0, "{printed:?}");
     }
 
-    // Mutants: a 2xx to a create of a destination the column cannot hold
-    // (a space, a tab, a control character; an empty value is a usage
-    // error), which the service refuses, given the
-    // contradiction's text (without the flag) or taken as applied, pending
-    // or cut off (with it), or given another exit or reconcile.
+    // Mutants: a complete 2xx answer to a create of a destination the
+    // column cannot hold (a space, a tab, a control character; an empty
+    // value is a usage error), which the service refuses, given the
+    // contradiction's text (without the flag) or taken as applied or
+    // pending (with it), or given another exit or reconcile; one cut after
+    // its 2xx status line taken for the route's shape, not its own failure
+    // (with the flag) or the contradiction (without).
     #[test]
     fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
         let created = response("201 Created", &applied(&entry("egr_3", "enabled", 1)));
         let mut cut = created.clone();
         cut.truncate(cut.len() - 5);
         let queued = response("202 Accepted", &pending("operation_egress_create").0);
+        let shape = "the write was sent, but its response is not of the route's shape\n";
+        let ended = "the write was sent, but the connection ended before its response was \
+                     complete\n";
+        let contradicted = "the write was sent, but it was answered with a 2xx (success) status \
+                            without --acknowledge-widening, which the service never does\n";
+        let without = "\nWithout --acknowledge-widening the service refuses every egress \
+                       allowlist create before it writes anything";
+        let settle = "\nReconcile first: wait until the request has settled";
         for destination in [
             "https://jwks.example/a b",
             "https://jwks.example/a\tb",
             "https://jwks.example/a\u{7f}b",
         ] {
-            for (more, answer) in [
-                (&[][..], created.clone()),
-                (&[][..], queued.clone()),
-                (&["--acknowledge-widening"][..], created.clone()),
-                (&["--acknowledge-widening"][..], cut.clone()),
-                (&["--acknowledge-widening"][..], queued.clone()),
+            for (more, answer, first, reconcile) in [
+                (&[][..], created.clone(), shape, without),
+                (&[][..], queued.clone(), shape, without),
+                (&[][..], cut.clone(), contradicted, CONTRADICTED),
+                (
+                    &["--acknowledge-widening"][..],
+                    created.clone(),
+                    shape,
+                    settle,
+                ),
+                (
+                    &["--acknowledge-widening"][..],
+                    queued.clone(),
+                    shape,
+                    settle,
+                ),
+                (&["--acknowledge-widening"][..], cut.clone(), ended, settle),
             ] {
                 let mut flags = create_flags("enabled");
                 flags[3] = destination.to_owned();
@@ -638,19 +659,11 @@ mod unix {
                 assert_eq!(printed.code, 5, "{destination:?} {more:?}: {printed:?}");
                 assert!(printed.stdout.is_empty());
                 assert!(
-                    printed.stderr.starts_with(
-                        "skyoauth-operator: remote egress-allowlist create: the write was sent, \
-                         but its response is not of the route's shape\n"
-                    ),
+                    printed.stderr.starts_with(&format!(
+                        "skyoauth-operator: remote egress-allowlist create: {first}"
+                    )),
                     "{printed:?}"
                 );
-                assert!(!printed.stderr.contains("2xx"), "{printed:?}");
-                let reconcile = if more.is_empty() {
-                    "\nWithout --acknowledge-widening the service refuses every egress allowlist \
-                     create before it writes anything"
-                } else {
-                    "\nReconcile first: wait until the request has settled"
-                };
                 assert!(printed.stderr.contains(reconcile), "{printed:?}");
                 assert_eq!(seen.requests.len(), 2);
             }

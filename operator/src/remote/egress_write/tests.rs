@@ -491,12 +491,12 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
     }
 }
 
-// Mutants: a 2xx to a create of a destination the column cannot hold
-// (empty, over 2048 bytes, a space, a tab, a control character), which
-// the service refuses, taken for an unacknowledged write's contradiction
-// or, failed after its status line, for that failure; a destination the
-// column holds (at the bound) taken for one it cannot; another status
-// taken for a 2xx.
+// Mutants: a complete 2xx answer to a create of a destination the column
+// cannot hold (empty, over 2048 bytes, a space, a tab, a control
+// character), which the service refuses, taken for an unacknowledged
+// write's contradiction; one cut after its status line taken for the
+// route's shape (not its own failure); a destination the column holds (at
+// the bound) taken for one it cannot.
 #[test]
 fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
     let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
@@ -537,8 +537,16 @@ fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
                     "{status} {acknowledge_widening}"
                 );
             }
+            // Cut after its status line, the answer is not complete: an
+            // acknowledged create keeps the failure, an unacknowledged one
+            // the contradiction, as for a destination the column holds.
+            let after = if acknowledge_widening {
+                cut
+            } else {
+                UNACKNOWLEDGED
+            };
             for seen in [Seen::Success, Seen::Pending] {
-                assert_eq!(write.failed(cut, seen), SHAPE, "{seen:?}");
+                assert_eq!(write.failed(cut, seen), after, "{seen:?}");
             }
             assert_eq!(write.failed(cut, Seen::Other), cut);
         }
