@@ -381,7 +381,8 @@ mod unix {
     // Mutants: a refusal after the write printed without its hint; an
     // unknown outcome without the read that reconciles it, or as exit 6;
     // a review mismatch sent, or not exit 1; another certificate on the
-    // second connection written to, or not exit 6.
+    // second connection written to, or not exit 6; an operation read with
+    // a malformed `request_digest` reviewed, or not exit 6.
     #[test]
     fn each_failure_of_a_decision_has_its_exit_and_lines() {
         let approve = DECISIONS[0].1;
@@ -478,6 +479,32 @@ mod unix {
         assert_eq!(run_6.code, 6, "{run_6:?}");
         assert!(seen.handshake && seen.request.is_empty());
         assert!(run_6.stderr.ends_with(UNCHANGED_NEXT), "{run_6:?}");
+
+        // An operation read whose `request_digest` is not one the service
+        // writes (a character short, empty, a noncanonical last character)
+        // is of another shape for every decision: exit 6, no review, no
+        // second connection.
+        let noncanonical = format!("{}1", &DIGEST[..42]);
+        for off in [&DIGEST[..42], "", &noncanonical] {
+            let read = operation().replace(DIGEST, off);
+            for (command, flags) in DECISIONS {
+                let (printed, seen) = run(command, flags, &read, response("200 OK", "{}"), false);
+                assert_eq!(printed.code, 6, "{command} {off}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{command} {off}: {printed:?}");
+                assert!(!printed.stderr.contains("review:"), "{command} {off}");
+                assert!(
+                    printed
+                        .stderr
+                        .starts_with(&format!("skyoauth-operator: remote operations {command}: ")),
+                    "{command} {off}: {printed:?}"
+                );
+                assert!(
+                    printed.stderr.ends_with(UNCHANGED_NEXT),
+                    "{command} {off}: {printed:?}"
+                );
+                assert!(!seen.handshake, "{command} {off}");
+            }
+        }
     }
 
     // Mutants: a tenant's decision of the instance's toggle sent (the scope
