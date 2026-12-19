@@ -341,7 +341,9 @@
 //! tenant status write (an `UPDATE` of the tenant row, whose row lock
 //! conflicts with `FOR SHARE`) waits for a gated request that holds the
 //! row, or the request waits for it. That this order is free of deadlock
-//! is not shown (no test exercises the tenant row lock); a deadlock would
+//! is not shown with the keyset row (the migrations README's two-connection
+//! test of "The order of the gated tenant writes" shows the tenant row
+//! against a tenant status write with binding rows); a deadlock would
 //! abort one side with the retryable `40P01`, as in "One keyset per
 //! transaction". Applied at once, it goes on
 //! as above. Pending, it runs steps 2 to 5, writes no version, appends its

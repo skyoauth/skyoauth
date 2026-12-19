@@ -493,8 +493,12 @@ domain row instead. S3c-0 reconciles them before any kind lands
 rows, the operation row (an approve) and the policy row and before every
 `0002` to `0004` domain row, and never again in a stronger mode (the
 operation insert's foreign-key check and the audit append take
-`FOR KEY SHARE` on it, which `FOR SHARE` covers); every other row keeps
-the `0005` order and mode. `FOR SHARE` rather than step 1's
+`FOR KEY SHARE` on it, which `FOR SHARE` covers); every other domain row
+keeps the `0005` order (tables by name, rows by key), in the modes of
+step 7 and of the direct write, but for two exceptions that predate this
+slice, which the README's list names (as built: a trust source's egress
+entries after its source row; an operator kind's own `recovery_state` and
+target binding rows after the tenant row). `FOR SHARE` rather than step 1's
 `FOR NO KEY UPDATE`: neither conflicts with a foreign-key check's
 `FOR KEY SHARE`, and with `FOR SHARE` two gated writes in one tenant do
 not wait for each other (**inferred**). S3c-0 states the whole order in the README, every table the

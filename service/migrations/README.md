@@ -382,9 +382,12 @@ The database does not enforce these rules; the service must:
   transaction that waits for the head deadlocks, and one of them fails with
   `40P01`. The insert's foreign-key check would be such a wait if the
   tenant row were not locked before the head. Never lock the event's
-  tenant row `FOR UPDATE`; lock it `FOR NO KEY UPDATE`, as step 1 of "What
-  0005 adds" locks every row an operation references, since the
-  foreign-key checks after the head lock take `FOR KEY SHARE`. A writer
+  tenant row `FOR UPDATE`; lock it `FOR SHARE`, as the tenant step below
+  and the gated tenant writes do ("The order of the gated tenant writes",
+  under "What 0005 adds"), or `FOR NO KEY UPDATE`, as step 1 of "What
+  0005 adds" locks every other row an operation references, since the
+  foreign-key checks after the head lock take `FOR KEY SHARE`, which
+  conflicts with neither. A writer
   that did lock it `FOR UPDATE` before appending still keeps the
   tenant-then-head order, but one that locks the head first and then a
   tenant row does not. Since `0010` an insert of a service identity's or a
@@ -404,10 +407,14 @@ The database does not enforce these rules; the service must:
   the write succeeds, and released with the write's savepoint when it
   fails; a tenant status write (`FOR NO KEY UPDATE` with its `UPDATE`)
   waits for it, and it for the status write, and neither holds the head
-  while it waits. A gated version of such a write would follow steps 1 to
-  3 of "What 0005 adds" instead, which put `tenant` after the domain
-  tables; `crate::admin` ("Not gated: the D3 seams") notes the
-  reconciliation it then needs. A write
+  while it waits. A gated version of such a write (a grant write, the
+  binding writes and their pending operations) keeps this step in this
+  place and mode, the tenant row `FOR SHARE` once, after the operator rows
+  (and the operation row and the policy row) and before every `0002` to
+  `0004` domain row, and never later in a stronger mode: the amended
+  exception to step 1 of "What 0005 adds", whose whole order is "The
+  order of the gated tenant writes" there (S3c-0 of
+  `docs/proposals/workload-admin-routes.md`). A write
   that creates an `administrative_operation` is the exception to "domain rows first": it
   follows steps 1 to 3 of "What 0005 adds", and its event precedes the
   operation, since `audit_id` is an immediate (not deferrable) foreign key.
@@ -1521,7 +1528,11 @@ The database does not enforce these rules; the service must:
      statement,
      `SELECT … FROM <table> WHERE … ORDER BY <primary key> COLLATE "C" FOR NO KEY UPDATE`
      (a `bytea` key column takes no `COLLATE`; it already compares
-     bytewise);
+     bytewise). The gated tenant writes are an amended, documented
+     exception: they lock the `tenant` row `FOR SHARE`, once, after the
+     policy row and before every `0002` to `0004` domain row, not in its
+     place by name and not `FOR NO KEY UPDATE` ("The order of the gated
+     tenant writes", below);
   2. then lock the audit head, insert the audit event and insert the
      operation. The insert's guards read the event it names and any
      operation it approves without a lock (see "Approval, audit and
@@ -1573,6 +1584,113 @@ The database does not enforce these rules; the service must:
   is applied at once creates no operation either, and a pending gated
   request writes no source row; both orders are in "Trust source writes"
   under "Rust registry surface".
+
+  **The order of the gated tenant writes** (S3c-0 of
+  `docs/proposals/workload-admin-routes.md`; the lead, 2026-12-19: an
+  amended, documented exception to step 1, not a silent one). A gated
+  write in a tenant (the kinds `trust_source_create`,
+  `trust_source_update`, `trust_keyset_version_create`,
+  `trust_keyset_version_enable`, and `operator_role_binding_create` and
+  `operator_role_binding_enable` of a tenant binding; the grant writes of
+  `crate::admin`, and the binding writes and the operation kinds the S3c
+  slices add) takes its locks in this order, at its request, applied at
+  once or pending, and at its approve; the narrowing writes of the same
+  objects (a disable, a list removal) take the same order. A step a write
+  does not need is skipped, and no row is locked again later in a
+  stronger mode. A cancel or a reject takes items 1 and 2 and then the
+  audit head; an instance kind (the toggle, the egress and the instance
+  operator kinds) takes no tenant row.
+
+  1. the operator rows `FOR SHARE`, in the `0005` order (`admin_identity`,
+     `admin_credential`, `admin_role_binding`, each by ID): the
+     requester's, with its instance `security_admin` binding, if any, in
+     the same statement; at an approve, both operators' rows, then, for a
+     role binding enable, its target `admin_role_binding` row
+     `FOR NO KEY UPDATE`;
+  2. at an approve, the operation row (`administrative_operation`)
+     `FOR NO KEY UPDATE`;
+  3. the `instance_security_policy` row `FOR SHARE`: at a request that
+     takes the gate's policy step (a widening write, and every trust source
+     update, a disable-only one included), and at an approve that reads the
+     signature algorithm policy (a keyset or source kind). Read again later
+     in the same mode, it adds no lock;
+  4. the `tenant` row `FOR SHARE`, once, which also refuses a missing
+     tenant: at every request of these writes, a disable-only one included
+     (which a disabled tenant never refuses), and at every approve but that
+     of a disable-only trust source update plan; a cancel or a reject reads
+     none (tasks, "Tenant status at the approve"), nor do the keyset
+     version disable and a role binding disable. Never again in a stronger
+     mode: the foreign-key checks of the inserts (a domain row's, the
+     event's, the operation's) and the audit append take `FOR KEY SHARE`,
+     which `FOR SHARE` covers.
+     `FOR SHARE` rather than step 1's `FOR NO KEY UPDATE`: neither
+     conflicts with `FOR KEY SHARE`, and two gated writes in one tenant
+     hold it together, also while a tenant status write waits for one of
+     them (PostgreSQL grants a lock compatible with the holders' without
+     queueing it behind a waiting `UPDATE`). A tenant status write (its
+     `UPDATE`, `FOR NO KEY UPDATE`) waits for them, or they for it, before
+     they hold any domain row; a write that then reads the tenant disabled
+     is refused (409 `tenant_disabled`), unless it narrows;
+  5. the `0002` to `0004` domain rows in step 1's order (tables by name,
+     ascending bytewise; rows by primary key, one statement per table where
+     possible), each in its mode:
+     - `audience_tenant_assignment` `FOR SHARE` (the mode of the `0010`
+       guard): the assignments a pending grant create with audiences or an
+       audience add checks, at its request and at its approve;
+     - `principal_binding` `FOR SHARE`: the bindings a pending grant create
+       or binding add names, at its request and at its approve, so that a
+       binding delete waits for it or it for the delete; `FOR UPDATE`: a
+       binding delete's target, by its `DELETE`; an update's target, by its
+       compare-and-set;
+     - `service_grant`: the target of an update or a list-set write, by
+       its compare-and-set; a delete's target `FOR UPDATE` at the expected
+       revision, then its `service_grant_binding` and
+       `service_grant_resource_server` rows, in the same statement;
+     - `trust_keyset` `FOR NO KEY UPDATE` (a keyset kind), then the
+       `trust_keyset_version` row by an enable's compare-and-set;
+     - `trust_source` `FOR NO KEY UPDATE` (a source update; `FOR UPDATE`
+       from its compare-and-set on, but for the short disable), then the
+       `egress_allowlist_entry` rows `FOR SHARE`, discovery before
+       TokenReview: the one exception to the order by name, since an update
+       reads the stored row before it knows which entry to lock ("Trust
+       source writes" under "Rust registry surface").
+
+     Another row of these tables that a later slice locks (the stored
+     objects an approve compares with its plan: tasks, "Workload routes:
+     per-PR checklist", item 2) takes its place in this order by its
+     table's name. A row the write only references is locked by its
+     insert's foreign-key check, `FOR KEY SHARE`, in statement order (a
+     grant's actor, target, bindings and resource servers; a binding's
+     source and principal; a source's keyset), which conflicts only with
+     `FOR UPDATE`; the `0010` guard's `FOR SHARE` on an audience's
+     assignment comes at the end of its list row's statement ("What 0010
+     adds", "Lock order"). A read without a lock (an update's stored row
+     at its request, the references a binding delete counts) takes no
+     place here;
+  6. for an operator kind of a tenant binding, the registry write's own
+     `0005` rows, after the tenant row: `recovery_state` `FOR SHARE` (a
+     create or an enable) and, applied at once, an enable's target
+     `admin_role_binding` row by its `UPDATE`. A second exception, to the
+     `0005` tables first (inferred free of deadlock: the only write that
+     locks the tenant row in a mode that conflicts with `FOR SHARE`, a
+     tenant status write, holds nothing but its own instance operator rows,
+     `FOR SHARE`, while it waits, and a restoration, which updates `recovery_state`,
+     takes no tenant row);
+  7. the event's tenant row `FOR KEY SHARE` and then the audit head
+     (`audit_chain_head` `FOR UPDATE`), the events, and, for a pending
+     request or an approve, the operation insert and an approve's update
+     of the consumed operation (step 3). An approve samples the clock
+     before the head (D28).
+
+  `gated_tenant_writes_lock_the_tenant_first_and_wait_instead_of_deadlocking`
+  (in `service/tests/schema_operator.rs`, with the tests above) runs items
+  4 and 5 on two connections: a writer that holds the tenant and then two
+  bindings `FOR SHARE`, against a binding delete that holds the tenant
+  `FOR SHARE` and then its binding `FOR UPDATE`, and against a tenant
+  status `UPDATE`, each in both orders. The later one waits, then
+  proceeds, or is refused (the writer finds the deleted binding gone, or
+  reads the tenant disabled), and no `40P01` occurs; two writers hold
+  both locks together, also while a tenant status write waits.
 
 - `0005` makes two `0002` tables foreign-key targets, so a bare `TRUNCATE`
   of them now fails with `0A000` (a table referenced in a foreign key) before
@@ -4113,7 +4231,9 @@ A gated request (`submit_create_version`, `submit_enable_version`) takes
 its operator rows through `authorize_roles_locked`, `FOR SHARE`, with the
 instance `security_admin` binding in the same ordered statement as the
 tenant `trust_admin` one, then the `instance_security_policy` row
-`FOR SHARE`, between the operator rows and the `trust_keyset` row. Applied
+`FOR SHARE` and the `tenant` row `FOR SHARE`, between the operator rows
+and the `trust_keyset` row ("The order of the gated tenant writes" under
+"What 0005 adds"). Applied
 at once, it goes on as a direct write. Pending, it takes the same
 `trust_keyset` lock and reads for its checks, writes no version, appends
 its `administrative_operation.create` event (the audit head) and then
@@ -4224,7 +4344,9 @@ Lock order, extending the orders above for this write: the operator rows
 (`FOR SHARE`; a gated request also locks the instance `security_admin`
 binding, if any, in the same `authorize_roles_locked` statement), then, for
 a gated request, the `instance_security_policy` row `FOR SHARE` (every
-gated update, a disable-only one included; inferred), then, for an update,
+gated update, a disable-only one included; inferred), then the `tenant`
+row `FOR SHARE` (a create and every update; "The order of the gated
+tenant writes" under "What 0005 adds"), then, for an update,
 the `trust_source` row (`FOR NO KEY UPDATE`, raised to `FOR UPDATE` by the
 compare-and-set, see below), then the egress entry rows `FOR SHARE`
 (discovery before TokenReview; a valid source has at most one), then the
@@ -4237,7 +4359,9 @@ head. Since slice 2 of `docs/proposals/signature-algorithm-policy.md`, an
 approval also reads the `instance_security_policy` row `FOR SHARE`, after
 the operation row and before the source row, and checks the plan's names
 against the signature algorithm policy it reads then, not the request's;
-an ungated create or update without a policy row reads none. The order puts `instance_security_policy` and
+an ungated create or update without a policy row reads none. Between the
+policy row and the source row an approval reads the `tenant` row
+`FOR SHARE`, but for a disable-only update plan. The order puts `instance_security_policy` and
 `trust_source` before `egress_allowlist_entry`, against the by-name table
 order of step 1 of "What 0005 adds", which is for writes that create an
 operation: an update reads the stored row before it knows which entry to

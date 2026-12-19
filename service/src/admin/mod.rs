@@ -510,17 +510,26 @@
 //! audience addition is a "grant update" that D3 gates, ruled 2026-12-04:
 //! it is gated as a grant update, IR-052).
 //!
-//! A pending grant write would create an `administrative_operation`, so it
-//! must take its locks as steps 1 to 3 of "What 0005 adds" in the
-//! migrations README prescribe: every row the operation references or the
-//! write updates `FOR NO KEY UPDATE`, the tables in that section's fixed
-//! order, before the audit head. The tenant step of this module is not in
-//! that order: it locks the tenant row `FOR SHARE`, before the domain rows.
-//! The pending path must reconcile the two (inferred: take the tenant row
-//! once, in its place in the `0005` order and in the mode that order asks
-//! for, not `FOR SHARE` first and stronger later, since two writes that
-//! each hold it `FOR SHARE` and then ask for more deadlock, `40P01`), and
-//! the migrations README's lock order with it. An egress entry write that
+//! A pending grant write would create an `administrative_operation`. It
+//! keeps the tenant step of this module (see "Order and locks") in its
+//! place and mode: the tenant row `FOR SHARE`, once, after the operator
+//! rows, the policy row and, at an approve, the operation row, and before
+//! every `0002` to `0004` domain row, never later in a stronger mode
+//! (S3c-0 of `docs/proposals/workload-admin-routes.md`). That is the
+//! amended, documented exception to step 1 of "What 0005 adds" in the
+//! migrations README, which orders the `0002` to `0004` tables by name
+//! (`tenant` after `principal_binding` and `service_grant`) and locks
+//! `FOR NO KEY UPDATE`; the README states the whole order of the gated
+//! tenant writes there ("The order of the gated tenant writes"), every
+//! table with its row mode, and its two-connection test. `FOR SHARE`, not
+//! `FOR NO KEY UPDATE`: neither conflicts with the `FOR KEY SHARE` of a
+//! foreign-key check or of the audit append, and two gated writes in one
+//! tenant hold it together; a tenant status write waits for them, or they
+//! for it, before they hold a domain row. The domain rows then keep that
+//! section's order and modes: the assignments and the bindings the write
+//! checks `FOR SHARE`, by table name and key, then its target row as the
+//! direct write takes it (a delete `FOR UPDATE`), then the audit head and
+//! the operation. An egress entry write that
 //! creates an operation must also lock no `trust_source` row (the `0011`
 //! README notes and [`crate::trust::source`], "Order and locks": a source
 //! update holds its row and then takes the entry `FOR SHARE`); it may list
