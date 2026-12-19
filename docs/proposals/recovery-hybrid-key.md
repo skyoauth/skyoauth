@@ -1237,9 +1237,14 @@ are TEST's. PR 2 cannot be green without changes there, so:
     sentence (section 5).
 - **Expected unchanged**, confirmed by running them in PR 2: the other
   protected files above and `tests/harness/recovery_key_fixture.rs`
-  (`key.v1.json` stays valid). In `a32_local.rs` only the response
-  constructors change: its request lines come from the operator
-  library's encoder, which adds the algorithm member.
+  (`key.v1.json` stays valid). `a32_local.rs` is not unchanged: its
+  response constructors change (see its entry above), and PR 2's
+  checklist in the T13.11 design row of the tasks document adds the
+  `recovery_key_history` assertions to its bootstrap checks; its request
+  lines come from the operator library's encoder, which adds the
+  algorithm member. `local_client_round_trip.rs` likewise changes more
+  than its verify text: the same checklist moves its positive database
+  fixtures to the pair on the release schema.
   Any that fails joins the list above under the same rule, not a code
   workaround.
 - **How**: TEST makes these edits in lockstep with PR 2, on its branch,

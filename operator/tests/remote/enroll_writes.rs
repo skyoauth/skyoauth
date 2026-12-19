@@ -18,6 +18,8 @@
 //!   pending instance operation, its plan the service's members of what
 //!   was sent (the key byte for byte, the trust anchor reference, an add's
 //!   operator);
+//! - a trust anchor reference bounded at 2048 bytes, not characters: the
+//!   longest of multibyte characters sent as is, one byte more refused;
 //! - a 2xx to a write without the acknowledgement, whole or failed after
 //!   its status line, exit 5 of that contradiction;
 //! - another instance sends no write; after the write was sent, an error of
@@ -40,7 +42,7 @@ use skyoauth_operator::remote::{
     CREDENTIAL_ADD_KIND, CredentialError, CredentialFlag, Decision, DecisionKind, ENROLL_KIND,
     Endpoint, EnrollWrite, ExpectedRevision, FileProblem, InstanceId, PathValue, PublicKey,
     PublicKeyProblem, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
-    TrustAnchorRef, Waits, Written, read_public_key, write_enroll,
+    TrustAnchorRef, ValueError, Waits, Written, read_public_key, write_enroll,
 };
 
 use super::{
@@ -860,5 +862,50 @@ fn a_key_over_the_services_bound_is_sent_and_left_to_the_service() {
         ] {
             assert_eq!(write_answered(&write, answer).result.unwrap_err(), SHAPE);
         }
+    }
+}
+
+// Mutants: `--trust-anchor-ref`'s bound of 2048 bytes counted in characters
+// (M13): a reference of 2049 bytes and fewer than 2048 characters taken, or
+// the longest one, of multibyte characters, refused, not sent as is or its
+// applied answer not taken; its refusal showing the value.
+#[test]
+fn a_trust_anchor_ref_is_bounded_in_bytes_not_characters() {
+    let longest = format!("zq{}", "\u{20ac}".repeat(682));
+    let over = format!("{longest}a");
+    assert_eq!((longest.len(), longest.chars().count()), (2048, 684));
+    assert_eq!((over.len(), over.chars().count()), (2049, 685));
+    let error = TrustAnchorRef::parse(&over).unwrap_err();
+    assert_eq!(error, ValueError::TrustAnchorRef);
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("zq"), "{shown}");
+    assert!(!shown.contains('\u{20ac}'), "{shown}");
+    let fixtures_anchor = r#""trust_anchor_ref":"deployment/operator-céa?a=\"b\"&c=\\d""#;
+    let sent_anchor = format!(r#""trust_anchor_ref":"{longest}""#);
+    let body =
+        format!(r#"{{"public_key_der":"{DER_TEXT}",{sent_anchor},"acknowledge_widening":true}}"#);
+    for (write, target, object) in [
+        (
+            EnrollWrite::enroll(&key_of(&DER), anchor(&longest), true),
+            "/admin/v1/operators",
+            "enrolled",
+        ),
+        (
+            EnrollWrite::add(id("adm_1"), &key_of(&DER), anchor(&longest), true),
+            "/admin/v1/operators/adm_1/credentials",
+            "credential_added",
+        ),
+    ] {
+        let fixture = shared_body(object);
+        assert!(fixture.contains(fixtures_anchor), "{object}");
+        let answer = applied(&fixture.replace(fixtures_anchor, &sent_anchor));
+        let wrote = write_answered(&write, response("201 Created", &answer));
+        let host = wrote.host.as_str();
+        assert!(matches!(wrote.result, Ok(Written::Applied(_))), "{target}");
+        assert_eq!(
+            wrote.seen.requests,
+            [instance_read(host), sent(host, target, &body)],
+            "{target}"
+        );
     }
 }
