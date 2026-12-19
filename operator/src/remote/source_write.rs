@@ -37,7 +37,8 @@
 //! of the operation read's exact shape, its `tenant_id` the `--tenant`, of
 //! the write's kind, its `outcome` `pending`, its own `revision` 1 (a new
 //! operation), its `expected_revision` 0 for a create and
-//! `--expected-revision` (from 1) for an update, its `plan` JSON text: an
+//! `--expected-revision` (from 1) for an update, its `plan` a JSON
+//! object's text: an
 //! update's of `source_id` `--source`, a create's of the `name`, `kind`,
 //! `exact_issuer` and `status` the body holds as strings ([`Sent`], as the
 //! service copies them into the plan; an update's plan is not compared
@@ -384,8 +385,9 @@ impl SourceWrite {
     /// service inserts it: of the write's kind, `outcome` `pending`, its
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
     /// revision) and `--expected-revision` for an update (a stored
-    /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` (a
-    /// JSON object's text) has, for a create, the `name`, `kind`,
+    /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` is
+    /// a JSON object's text (no other JSON value: the service renders an
+    /// object, `canonical_plan`) and has, for a create, the `name`, `kind`,
     /// `exact_issuer` and `status` the body sends as strings ([`Sent`]:
     /// `CreateSourcePlan::new`, `service/src/operation/source_plan.rs`,
     /// copies each as the body holds it, escapes decoded) and, for an
@@ -417,6 +419,7 @@ impl SourceWrite {
             && is_integer(value, "expected_revision", expected_revision)
             && text(value, "plan")
                 .and_then(|plan| json::parse(plan.as_bytes()))
+                .filter(|plan| matches!(plan, Value::Object(_)))
                 .is_some_and(|plan| {
                     source.is_none_or(|source| text(&plan, "source_id") == Some(source.as_str()))
                         && sent

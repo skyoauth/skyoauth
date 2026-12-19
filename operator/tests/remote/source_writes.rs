@@ -579,6 +579,7 @@ fn a_202_is_pending_never_applied() {
         (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
         (r#"issuer.example/a""#, r#"issuer.example/b""#),
         (r#""status":"enabled""#, r#""status":"disabled""#),
+        (CREATE_PLAN, "null"),
     ] {
         let plan = CREATE_PLAN.replace(from, to);
         assert_ne!(plan, CREATE_PLAN);

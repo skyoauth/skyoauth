@@ -623,7 +623,9 @@ fn a_pending_update_is_of_the_source_its_plan_names() {
 // Mutants: a pending create's plan not compared with the body's `name`,
 // `kind`, `exact_issuer` or `status`, or compared before the escapes of
 // either are decoded; a member the body holds as no string compared; a
-// create's plan taken although it is no JSON text.
+// create's plan taken although it is no JSON text, or JSON text of no
+// object (`null`, an array, a scalar); a plan member the body holds as a
+// string taken as a match when the plan lacks it or holds no string (H10).
 #[test]
 fn a_pending_create_plans_what_the_body_sent() {
     // The body's strings escaped; the plan's as the service escapes them,
@@ -644,6 +646,11 @@ fn a_pending_create_plans_what_the_body_sent() {
         (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
         (r#"issuer.example/a""#, r#"issuer.example/b""#),
         (r#""status":"enabled""#, r#""status":"disabled""#),
+        // H10: the plan lacks a member the body sends, or holds it as no
+        // string.
+        (r#","status":"enabled""#, ""),
+        (r#""status":"enabled""#, r#""status":null"#),
+        (r#""kind":"uploaded_jwks""#, r#""kind":["uploaded_jwks"]"#),
     ] {
         let other = plan.replace(from, to);
         assert_ne!(other, plan);
@@ -654,7 +661,7 @@ fn a_pending_create_plans_what_the_body_sent() {
         );
     }
     // Only what the body holds as strings is compared, and the plan is
-    // JSON text whatever the body holds.
+    // a JSON object's text whatever the body holds.
     let strings = br#"{"name":5,"kind":null,"exact_issuer":["x"],"status":{}}"#;
     let other = CREATE_PLAN
         .replace(name, r#""name":"y""#)
@@ -662,12 +669,22 @@ fn a_pending_create_plans_what_the_body_sent() {
     for file in [&strings[..], b"{}"] {
         let write = SourceWrite::create(value("ten_a"), file, true).unwrap();
         assert!(is_pending(write.answer(202, &created(&other))));
-        assert_eq!(
-            write
-                .answer(202, &created(&format!("x{CREATE_PLAN}")))
-                .unwrap_err(),
-            SHAPE
-        );
+        let unparsed = format!("x{CREATE_PLAN}");
+        for plan in [
+            unparsed.as_str(),
+            "null",
+            "[]",
+            "[{}]",
+            "1",
+            r#""x""#,
+            "true",
+        ] {
+            assert_eq!(
+                write.answer(202, &created(plan)).unwrap_err(),
+                SHAPE,
+                "{plan}"
+            );
+        }
     }
 }
 
