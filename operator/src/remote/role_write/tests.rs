@@ -269,15 +269,17 @@ fn common_bad(good: &str) -> Vec<String> {
         ),
         good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
+        good.replace(r#""id":"op_1""#, r#""id":"""#),
         good.replace(r#"\"requester_credential_id\":\"crd_1\","#, ""),
         good.replace(r#"\"crd_1\""#, r#"\"\""#),
     ]
 }
 
 // Mutants: the pending operation's kind, tenant, outcome, own revision or
-// `expected_revision` not checked; the plan's `admin_id`, `role` or
-// `tenant_id` not compared with those sent (a create), its `binding_id`
-// with `--binding` (an enable); the plan taken in another form.
+// `expected_revision` not checked, an empty `id` taken; the plan's
+// `admin_id`, `role` or `tenant_id` not compared with those sent (a
+// create), its `binding_id` with `--binding` (an enable); the plan taken
+// in another form.
 #[test]
 fn a_pending_write_is_its_instance_operation() {
     assert_eq!(ROLE_CREATE_KIND, "operator_role_binding_create");

@@ -6,7 +6,9 @@
 //! (public-api §7.1, the operation and the trust source rows), each of its
 //! type, and each value of a closed set one of the set.
 //!
-//! - An operation: `id`, `tenant_id` (`null` on the instance routes, the
+//! - An operation: `id` (1 to [`MAX_ID_BYTES`] bytes, the column's bound,
+//!   so a write's pending answer never names an empty one), `tenant_id`
+//!   (`null` on the instance routes, the
 //!   `--tenant` on the tenant's), `actor_id`, `kind`, `request_digest`,
 //!   `expected_revision`, `expires_at`, `plan` (a string),
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
@@ -133,7 +135,7 @@ enum Kind {
 
 /// The operation object's members.
 const OPERATION: [(&str, Kind); 10] = [
-    ("id", Kind::Text),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     ("tenant_id", Kind::TextOrNull),
     ("actor_id", Kind::Text),
     ("kind", Kind::Text),
@@ -282,8 +284,9 @@ const ROLES: [&str; 5] = OperatorRole::NAMES;
 /// l.102-104) and so a credential's and a binding's `admin_id`
 /// (`admin_credential_admin_id_octet_length_check`, l.115-118;
 /// `admin_role_binding_admin_id_octet_length_check`, l.170-173), a role
-/// binding's (`admin_role_binding_id_octet_length_check`, l.167-169) and a
-/// binding's `tenant_id` (`admin_role_binding_tenant_id_octet_length_check`,
+/// binding's (`admin_role_binding_id_octet_length_check`, l.167-169), an
+/// operation's (`administrative_operation_id_octet_length_check`,
+/// l.252-254) and a binding's `tenant_id` (`admin_role_binding_tenant_id_octet_length_check`,
 /// l.177-180; a tenant's `CHECK (id <> '')`,
 /// `service/migrations/0002_foundation.sql` l.72): `octet_length(id) <=
 /// 255`.

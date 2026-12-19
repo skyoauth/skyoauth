@@ -255,9 +255,9 @@ fn an_applied_status_write_is_its_entry_at_the_successor() {
 }
 
 // Mutants: the pending operation's kind, tenant, outcome, own revision or
-// `expected_revision` not checked; the plan's members not compared with
-// those sent (a create) or its entry with `--entry` (an enable); the plan
-// taken in another form.
+// `expected_revision` not checked, an empty `id` taken; the plan's members
+// not compared with those sent (a create) or its entry with `--entry` (an
+// enable); the plan taken in another form.
 #[test]
 fn a_pending_write_is_its_instance_operation() {
     assert_eq!(EGRESS_CREATE_KIND, "egress_allowlist_entry_create");
@@ -332,6 +332,7 @@ fn common_bad(good: &str) -> Vec<String> {
         good.replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#),
         good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
+        good.replace(r#""id":"op_1""#, r#""id":"""#),
         good.replace(r#"\"requester_credential_id\":\"crd_1\","#, ""),
         good.replace(r#"\"crd_1\""#, r#"\"\""#),
     ]
