@@ -638,8 +638,8 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
 /// write sent without `--acknowledge-widening`, which contradicts it, with
 /// [`SOURCE_CONTRADICTED`] for any 2xx to a create,
 /// [`SOURCE_ENABLE_CONTRADICTED`] for any 2xx to an update to `enabled`
-/// and [`SOURCE_PENDING`] for the 202 to another update or a disable);
-/// else 6.
+/// and [`SOURCE_PENDING`] for the 202 to another update; and the 202 to a
+/// disable, which takes no flag, with [`SOURCE_DISABLE_PENDING`]); else 6.
 fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
@@ -654,6 +654,9 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
         }
         RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
             return Failure::Unknown(message).with_line(SOURCE_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(SOURCE_DISABLE_PENDING);
         }
         _ => {}
     }
@@ -861,7 +864,7 @@ const CONTRADICTED: &str = contradicted!(
 
 /// [`contradicted!`] for the 202 (pending) status to a keyset version
 /// disable, which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every keyset \
      version disable at once)"
@@ -887,12 +890,21 @@ const SOURCE_ENABLE_CONTRADICTED: &str = contradicted!(
 );
 
 /// [`contradicted!`] for the 202 (pending) status to a trust source update
-/// sent without `--acknowledge-widening`, or to a disable
+/// sent without `--acknowledge-widening`
 /// ([`ReadFailure::UnacknowledgedPending`]).
 const SOURCE_PENDING: &str = contradicted!(
     "this write, sent without --acknowledge-widening, with a pending (202) status, which it \
      never does (it applies a disable and a disable-only update at once and refuses any other \
      unacknowledged update)",
+    "the source with remote trust-sources get (the same --tenant and --source)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a trust source
+/// disable, which takes no flag and which the service applies at once and
+/// never queues ([`ReadFailure::NeverPending`]).
+const SOURCE_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every trust \
+     source disable at once)",
     "the source with remote trust-sources get (the same --tenant and --source)"
 );
 
@@ -993,7 +1005,7 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
         RemoteError::WriteFailed(ReadFailure::Unaccepted) => {
             return Failure::Unknown(message).with_line(UNACCEPTED);
         }
-        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
             return Failure::Unknown(message).with_line(DISABLE_PENDING);
         }
         _ => {}
@@ -1217,7 +1229,7 @@ const EGRESS_CONTRADICTED: &str = contradicted!(
 
 /// [`contradicted!`] for the 202 (pending) status to an egress allowlist
 /// disable, which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const EGRESS_DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every egress \
      allowlist disable at once)",
@@ -1351,7 +1363,7 @@ fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
             return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
         }
-        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
             return Failure::Unknown(message).with_line(EGRESS_DISABLE_PENDING);
         }
         _ => {}
@@ -1453,7 +1465,7 @@ const ROLE_CONTRADICTED: &str = contradicted!(
 
 /// [`contradicted!`] for the 202 (pending) status to a role binding
 /// disable, which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const ROLE_DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every role \
      binding disable at once)",
@@ -1582,7 +1594,7 @@ fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
             return Failure::Unknown(message).with_line(ROLE_CONTRADICTED);
         }
-        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
             return Failure::Unknown(message).with_line(ROLE_DISABLE_PENDING);
         }
         _ => {}

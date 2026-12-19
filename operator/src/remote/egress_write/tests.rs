@@ -70,8 +70,7 @@ fn pending(operation: &str) -> Vec<u8> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
-const UNACKNOWLEDGED_PENDING: RemoteError =
-    RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 fn is_applied(answer: Result<Written, RemoteError>) -> bool {
     matches!(answer, Ok(Written::Applied(_)))
@@ -474,9 +473,9 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
     let operation = operation(EGRESS_ENABLE_KIND, "7", &plan("egr_1", "disabled"));
     assert_eq!(
         write.answer(202, &pending(&operation)).err(),
-        Some(UNACKNOWLEDGED_PENDING)
+        Some(NEVER_PENDING)
     );
-    assert_eq!(write.failed(cut, Seen::Pending), UNACKNOWLEDGED_PENDING);
+    assert_eq!(write.failed(cut, Seen::Pending), NEVER_PENDING);
     assert_eq!(write.failed(cut, Seen::Success), cut);
     assert_eq!(write.failed(cut, Seen::Other), cut);
     assert_eq!(write.answer(201, b"{}").err(), Some(SHAPE));

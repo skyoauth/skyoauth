@@ -666,7 +666,7 @@ fn a_failure_after_a_2xx_status_contradicts_a_refused_write() {
     }
 }
 
-const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 // Mutants: the applied version's revision not the one the service writes
 // (a create's 1, an enable's or a disable's `--expected-revision`'s

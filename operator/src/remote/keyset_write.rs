@@ -45,7 +45,7 @@
 //! service refuses (the body is sent all the same: the service's 400 is
 //! the answer). The 202 (pending) status to a disable, which the service
 //! applies at once and never queues, whole or failed after its status, is
-//! exit 5 of [`ReadFailure::UnacknowledgedPending`]; a status cut off
+//! exit 5 of [`ReadFailure::NeverPending`]; a status cut off
 //! before its digits tell it is 202 (`HTTP/1.1 20`) is not one.
 //! No error holds a byte of the body, of the answer or of the command
 //! line.
@@ -232,7 +232,7 @@ impl KeysetWrite {
     /// [`ReadFailure::Unaccepted`] for a create whose body lacks its
     /// `status`, `effective_at` or `expires_at` in the form the service
     /// takes; and a 202 to a disable (never gated) is exit 5 of
-    /// [`ReadFailure::UnacknowledgedPending`].
+    /// [`ReadFailure::NeverPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
         if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
@@ -277,15 +277,15 @@ impl KeysetWrite {
     /// was received of it) shows: for a write the service refuses
     /// ([`Self::refused`]), any 2xx (success) status, that refusal's; for
     /// a disable, which the service applies at once and never queues
-    /// (`service/src/admin_http/keysets.rs`, `update`), the 202 (pending),
-    /// [`ReadFailure::UnacknowledgedPending`]; else none.
+    /// (`service/src/admin_http/keysets.rs`, `update`) and which takes no
+    /// flag, the 202 (pending), [`ReadFailure::NeverPending`]; else none.
     const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match (self.refused(), seen) {
             (Some(failure), Seen::Success | Seen::Pending) => Some(failure),
             (None, Seen::Pending)
                 if matches!(self.target, Target::Status { enabled: false, .. }) =>
             {
-                Some(ReadFailure::UnacknowledgedPending)
+                Some(ReadFailure::NeverPending)
             }
             _ => None,
         }

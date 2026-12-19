@@ -514,8 +514,9 @@ mod unix {
     // Mutants: a 2xx to a create (of either scope) or an enable sent
     // without `--acknowledge-widening`, whole or failed after its status
     // line, printed as applied or pending, or given another reconcile; a
-    // 202 to a disable taken as pending; an acknowledged write taken as
-    // contradicted.
+    // 202 to a disable taken as pending, or its failure named after
+    // --acknowledge-widening, which a disable does not take; an
+    // acknowledged write taken as contradicted.
     #[test]
     fn a_contradicting_status_is_exit_5() {
         let created = response("201 Created", &applied(&shared("role_binding_instance")));
@@ -555,7 +556,16 @@ mod unix {
             response("202 Accepted", &pending("operation_binding_enable").0),
         );
         assert_eq!(printed.code, 5, "{printed:?}");
-        assert!(printed.stderr.ends_with(DISABLE_PENDING), "{printed:?}");
+        assert!(printed.stdout.is_empty());
+        // A disable takes no flag: its failure names none.
+        assert_eq!(
+            printed.stderr,
+            format!(
+                "skyoauth-operator: remote operator-roles disable: the write was sent, but it was \
+                 answered with a pending (202) status, which the service never answers for this \
+                 write\n{DISABLE_PENDING}"
+            ),
+        );
         let (printed, _) = run("create", ACK, created);
         assert_eq!(printed.code, 0, "{printed:?}");
     }
