@@ -649,7 +649,7 @@ calibration counts them), **(pick)**, likely within ±40%.
 | S3c-0 | the lock order of the gated tenant writes ([The pending path](#the-pending-path), "Locks"): the README and `crate::admin` text, stating the whole order (every table of the pending and direct paths, with modes), the two-connection test | 150 | none |
 | S3c-1 | the audited principal binding writes: create, update, disable, delete with its reference check ([The binding delete](#the-binding-delete)), and the registry's `delete_principal_binding`; the gate's steps with `SecondApproverRequired` as the grants have today | 800 | none |
 | S3c-2 | the grant's list-set writes: binding and audience add (gated as S3c-1), removals (direct); the list-set bound of the four sets | 500 | none |
-| S3c-2b | the `null` fallback for a stored too-deep `jsonb` member on the incident paths (the four short disables, the identity audience removal, the list writers' re-read): `Rendered<T>` readers, the trust sources' rule | 300 | S3c-2 |
+| S3c-2b | the `null` fallback for a stored too-deep `jsonb` member on the incident paths (the four short disables, the list removals' reads; the list additions stay strict): `Rendered<T>` readers, the trust sources' rule | 300 | S3c-2 |
 | S3c-3a | the five grant kinds, their plans (the stored objects, `changed` and `prior`) and approval arms; the tenant re-read at the approve | 1,700 to 2,200 | S3c-0, S3c-2, S3c-2b |
 | S3c-3b | the three binding kinds | 800 | S3c-1, S3c-3a |
 | S10a-1 | resource servers: routes, objects, budgeted list | 450 | S10-0 |

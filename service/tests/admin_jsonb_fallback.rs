@@ -11,9 +11,10 @@
 //! strict readers still fail on it; the rendered readers
 //! (`registry::get_*_rendered`) read the member as text and render it as
 //! the trust sources render `proof_bounds`, so the read, the short
-//! disables, the service identity's audience removal and the re-read after
-//! a grant's list-set change all apply, with `rendered` false, and the
-//! stored value is never written. A normal value round-trips unchanged.
+//! disables, the service identity's audience removal and a grant's binding
+//! and audience removals all apply, with `rendered` false, and the stored
+//! value is never written. The list additions stay strict and refuse such a
+//! row. A normal value round-trips unchanged.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are
@@ -651,8 +652,10 @@ fn assert_disabled<T>(done: &Audited<Rendered<T>>, action: &str, id: &str) {
 /// A list removal applies over a member too deep to decode: the service
 /// identity's audience removal answers the identity re-read with the
 /// member not rendered, and a grant's binding and audience removals (the
-/// registry writers S3c-2's writes call) are followed by a re-read that
-/// works the same way. The strict grant read still fails: nothing else
+/// registry writers S3c-2's writes call; the audited writers in
+/// `the_grant_list_removals_apply_and_the_additions_refuse_over_a_member_too_deep`)
+/// are followed by a re-read that works the same way. The strict grant
+/// read still fails: nothing else
 /// reads a placeholder.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
@@ -709,6 +712,83 @@ async fn the_list_removals_and_their_re_read_apply_over_a_member_too_deep() {
         registry::get_service_grant(&pool, "ten_a", "grt_1").await,
         "grant",
     );
+    db.drop([pool]).await;
+}
+
+async fn event_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_event")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A grant's list removals (S3c-2's audited writers) apply over a
+/// `resource_constraints` too deep to decode: each reads the stored grant
+/// and answers the re-read with the member not rendered, appends
+/// `service_grant.update`, and leaves the stored member's bytes. The
+/// additions, widening writes and no incident path (lead ruling,
+/// 2026-12-19), still read the grant strictly: each is refused with the
+/// decode error before the gate and writes nothing.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_grant_list_removals_apply_and_the_additions_refuse_over_a_member_too_deep() {
+    let (db, pool) = seeded().await;
+    let target = MEMBERS[3];
+    store(&pool, target, &too_deep(target.2)).await;
+    let text = stored_text(&pool, target).await;
+    let ids = SequentialIds::new();
+    let trust = request(KEY_TRUST, &ids);
+
+    let binding = committed(&pool, async |tx| {
+        admin::remove_service_grant_binding(tx, &trust, ("ten_a", "grt_1", 2), "bnd_2").await
+    })
+    .await;
+    let audience = committed(&pool, async |tx| {
+        admin::remove_service_grant_resource_server(tx, &trust, ("ten_a", "grt_1", 3), "rs_2").await
+    })
+    .await;
+    for (done, previous) in [(&binding, 2), (&audience, 3)] {
+        assert!(!done.row.rendered, "{done:?}");
+        assert_eq!(done.row.row.resource_constraints, JsonObject::new());
+        assert_eq!(done.row.row.revision, previous + 1);
+        assert_eq!(done.event.action, "service_grant.update");
+        assert_eq!(done.event.object_id, "grt_1");
+        assert_eq!(done.event.previous_revision, Some(previous));
+        assert_eq!(done.event.new_revision, Some(previous + 1));
+        assert_eq!(done.event.outcome, "success");
+    }
+    assert_eq!(binding.row.row.allowed_binding_ids, strings(&["bnd_1"]));
+    assert_eq!(audience.row.row.allowed_binding_ids, strings(&["bnd_1"]));
+    assert_eq!(audience.row.row.resource_server_ids, strings(&["rs_1"]));
+    assert_eq!(stored_text(&pool, target).await, text);
+
+    let events = event_count(&pool).await;
+    for add_binding in [true, false] {
+        let mut transaction = pool.begin().await.unwrap();
+        let tx = &mut transaction;
+        let grant = ("ten_a", "grt_1", 4);
+        let refused = if add_binding {
+            admin::add_service_grant_binding(tx, &trust, grant, "bnd_2", true).await
+        } else {
+            admin::add_service_grant_resource_server(tx, &trust, grant, "rs_2", true).await
+        };
+        // The refusal rolled its savepoint back: the commit writes nothing.
+        transaction.commit().await.unwrap();
+        match refused {
+            Err(AdminWriteError::Registry(error)) => {
+                assert_undecodable::<()>(Err(error), "addition");
+            }
+            other => panic!("{add_binding}: expected the decode error, got {other:?}"),
+        }
+    }
+    assert_eq!(event_count(&pool).await, events);
+    let grant = registry::get_service_grant_rendered(&pool, "ten_a", "grt_1")
+        .await
+        .unwrap();
+    assert_eq!(grant.row.revision, 4);
+    assert_eq!(grant.row.allowed_binding_ids, strings(&["bnd_1"]));
+    assert_eq!(grant.row.resource_server_ids, strings(&["rs_1"]));
+    assert_eq!(stored_text(&pool, target).await, text);
     db.drop([pool]).await;
 }
 

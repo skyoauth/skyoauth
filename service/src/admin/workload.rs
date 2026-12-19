@@ -1672,6 +1672,13 @@ pub async fn disable_service_identity(
 /// [`RegistryError::NotFound`] or [`RegistryError::StaleRevision`] after
 /// the tenant check, from the read that counts the set, never applied at a
 /// revision that read did not count.
+///
+/// The answer is read strictly ([`registry::get_service_identity`]), not
+/// rendered as for [`remove_service_identity_resource_server`]: an addition
+/// widens and is no incident path (lead ruling on S3c-2b, 2026-12-19), so a
+/// stored `max_resource_constraints` that does not decode (written outside
+/// the service only) rolls the addition back with a decode error, as for
+/// the grant list additions ([`add_service_grant_binding`]).
 pub async fn add_service_identity_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1982,16 +1989,40 @@ pub async fn delete_service_grant(
 /// list rows never change (`0009`): the registry's [`RegistryError::Guard`],
 /// on the stored row and before the gate, so it writes nothing whatever the
 /// mode.
+///
+/// An addition reads the grant strictly ([`registry::get_service_grant`]):
+/// a gated widening write, not an incident path, so a stored
+/// `resource_constraints` that does not decode refuses it (a
+/// [`RegistryError::Other`] decode error, written outside the service
+/// only). A removal reads it through [`stored_removal_grant`].
 async fn stored_list_grant(
     transaction: &mut Transaction<'_, Postgres>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
 ) -> Result<ServiceGrant, AdminWriteError> {
     let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+    check_list_grant(&before, expected_revision)?;
+    Ok(before)
+}
+
+/// [`stored_list_grant`] for a removal, an incident path: the grant is read
+/// with `resource_constraints` rendered ([`Rendered`],
+/// [`registry::get_service_grant_rendered`]), so a stored value that cannot
+/// be rendered does not stop the removal; the checks are the same.
+async fn stored_removal_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+) -> Result<(), AdminWriteError> {
+    let before = registry::get_service_grant_rendered(&mut **transaction, tenant_id, id).await?;
+    check_list_grant(&before.row, expected_revision)
+}
+
+/// The checks of [`stored_list_grant`] on the stored grant `before`.
+fn check_list_grant(before: &ServiceGrant, expected_revision: i64) -> Result<(), AdminWriteError> {
     check_revision(before.revision, expected_revision)?;
     if before.mode == GrantMode::Impersonation {
         return Err(RegistryError::Guard.into());
     }
-    Ok(before)
+    Ok(())
 }
 
 /// Adds the binding `binding_id` to the allowed bindings of the grant
@@ -2018,6 +2049,9 @@ async fn stored_list_grant(
 /// actor's or none is [`RegistryError::Invariant`]), not listed yet
 /// (`service_grant_binding_pkey`, [`RegistryError::AlreadyExists`]). The
 /// binding's status is not checked (a disabled binding authorizes nothing).
+/// The stored grant and the answer are read strictly
+/// ([`registry::get_service_grant`]): a stored `resource_constraints` that
+/// does not decode refuses the addition, unlike the removals.
 pub async fn add_service_grant_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2071,16 +2105,22 @@ pub async fn add_service_grant_binding(
 /// refuses the caller's commit with `SK001`, which
 /// [`RegistryError::from`] maps to [`RegistryError::Guard`] (409 `conflict`
 /// at commit), unless a binding is added in the same transaction first.
+///
+/// An incident path: the stored grant and the answer are read with
+/// `resource_constraints` rendered ([`Rendered`]), as for
+/// [`disable_service_grant`], so a stored value that cannot be rendered
+/// does not stop the removal (the answer's `rendered` is false); the
+/// additions read it strictly.
 pub async fn remove_service_grant_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, grant_id, expected_revision): (&str, &str, i64),
     binding_id: &str,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Audited<Rendered<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
         let target = (tenant_id, grant_id, expected_revision);
-        stored_list_grant(transaction, target).await?;
+        stored_removal_grant(transaction, target).await?;
         check_tenant(transaction, tenant_id, true).await?;
         let revision = registry::remove_service_grant_binding(
             &mut **transaction,
@@ -2090,11 +2130,12 @@ pub async fn remove_service_grant_binding(
             binding_id,
         )
         .await?;
-        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
+        let row =
+            registry::get_service_grant_rendered(&mut **transaction, tenant_id, grant_id).await?;
         let change = changed(
             GRANT.update,
             Some(tenant_id),
-            &row.id,
+            &row.row.id,
             expected_revision,
             revision,
         );
@@ -2113,7 +2154,8 @@ pub async fn remove_service_grant_binding(
 /// order and the outcomes of [`add_service_grant_binding`]: the stored
 /// grant's checks and the list-set bound (a grant that already has
 /// [`MAX_LIST_SET_MEMBERS`] audiences is [`AdminWriteError::ListSetFull`])
-/// before the gate, then the gate, then an enabled tenant. The registry
+/// before the gate, then the gate, then an enabled tenant, the grant read
+/// strictly as there. The registry
 /// writer and the database check the rest: an audience assigned to the
 /// tenant (`service_grant_resource_server_assignment_fkey`,
 /// [`RegistryError::Invariant`]) by an enabled assignment (the `0010`
@@ -2165,17 +2207,19 @@ pub async fn add_service_grant_resource_server(
 /// its new revision. Applied directly, as [`remove_service_grant_binding`]
 /// is (no gate step, a disabled tenant too, no bound), after the same
 /// stored grant's checks; an audience not listed is
-/// [`RegistryError::NotFound`]. A grant may have no audience left.
+/// [`RegistryError::NotFound`]. A grant may have no audience left. The
+/// stored grant and the answer are read with `resource_constraints`
+/// rendered ([`Rendered`]), as for [`remove_service_grant_binding`].
 pub async fn remove_service_grant_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, grant_id, expected_revision): (&str, &str, i64),
     resource_server_id: &str,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Audited<Rendered<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
         let target = (tenant_id, grant_id, expected_revision);
-        stored_list_grant(transaction, target).await?;
+        stored_removal_grant(transaction, target).await?;
         check_tenant(transaction, tenant_id, true).await?;
         let revision = registry::remove_service_grant_resource_server(
             &mut **transaction,
@@ -2185,11 +2229,12 @@ pub async fn remove_service_grant_resource_server(
             resource_server_id,
         )
         .await?;
-        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
+        let row =
+            registry::get_service_grant_rendered(&mut **transaction, tenant_id, grant_id).await?;
         let change = changed(
             GRANT.update,
             Some(tenant_id),
-            &row.id,
+            &row.row.id,
             expected_revision,
             revision,
         );
