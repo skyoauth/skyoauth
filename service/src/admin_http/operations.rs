@@ -462,6 +462,7 @@ pub(super) async fn list_tenant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operation::RenderedOperation;
 
     /// The operation `n` of a page: an ID with a character JSON escapes
     /// that grows with `n`, and a plan whose text holds a pad of `pad`
@@ -482,6 +483,36 @@ mod tests {
             outcome: "pending".into(),
             revision: 1,
         }
+    }
+
+    /// The size bound of a pending operation measures the operation as this
+    /// read writes it: the same members, so the same bytes, the escaping of
+    /// the plan's canonical text included.
+    #[test]
+    fn the_size_bound_measures_the_operation_as_written() {
+        let operation = page_operation(3, 40);
+        let plan = "{\"a\":\"\\\"\\\\\\u0001\u{e9}\",\"pad\":\"x\"}".to_owned();
+        let operation = OperationBody { plan, ..operation };
+        let rendered = RenderedOperation {
+            id: &operation.id,
+            tenant_id: operation.tenant_id.as_deref(),
+            actor_id: &operation.actor_id,
+            kind: operation.kind,
+            request_digest: operation.request_digest.clone(),
+            expected_revision: operation.expected_revision,
+            expires_at: operation.expires_at,
+            plan: &operation.plan,
+            outcome: &operation.outcome,
+            revision: operation.revision,
+        };
+        assert_eq!(
+            rendered.encoded_len(),
+            serde_json::to_vec(&operation).unwrap().len()
+        );
+        assert_eq!(
+            serde_json::to_value(&rendered).unwrap(),
+            serde_json::to_value(&operation).unwrap()
+        );
     }
 
     /// The written length of the page body of `operations` with `next`.

@@ -35,13 +35,13 @@ use url::Url;
 
 use super::operator::request_pending;
 use super::workload::security_admin;
-use super::{AdminRequest, AdminWriteError, Audited, widening_mode};
+use super::{AdminRequest, AdminWriteError, Audited, append_applied_event, widening_mode};
 use crate::ids::IdKind;
 use crate::operation::egress_plan::EgressEntryPlan;
 use crate::operation::{Gated, OUTCOME_SUCCESS, OperationKind, Requester, UnstampedEvent};
 use crate::persistence::registry::{
-    self, AuditActor, AuditEvent, EgressAllowlistEntry, EgressPurpose, NewEgressAllowlistEntry,
-    RegistryError, Status, append_audit_event,
+    self, AuditActor, EgressAllowlistEntry, EgressPurpose, NewEgressAllowlistEntry, RegistryError,
+    Status,
 };
 use crate::trust::source::is_canonical_destination;
 use crate::trust::write::{Mode, in_savepoint};
@@ -100,18 +100,6 @@ fn host_has_star(destination: &str) -> bool {
         .ok()
         .and_then(|url| url.host_str().map(|host| host.contains('*')))
         .unwrap_or(true)
-}
-
-/// The write's event, last, with a generated ID, at the request's `now`,
-/// with `outcome` (`success`, or for a widening write the gate's outcome).
-async fn append_egress_event(
-    transaction: &mut Transaction<'_, Postgres>,
-    request: &AdminRequest<'_>,
-    event: UnstampedEvent,
-    outcome: &str,
-) -> Result<AuditEvent, AdminWriteError> {
-    let id = request.ids.new_id(IdKind::AuditEvent)?;
-    Ok(append_audit_event(transaction, &event.stamp(&id, request.now, outcome)).await?)
 }
 
 /// The event of a write of `row`, without its ID, time and outcome: an
@@ -252,7 +240,7 @@ pub async fn create_egress_entry(
             status: new.status,
         };
         let (row, event) = apply_entry_create(transaction, &requester, &new).await?;
-        let event = append_egress_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -269,7 +257,7 @@ async fn write_egress_status(
     outcome: &'static str,
 ) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
     let (row, event) = apply_entry_status(transaction, requester, target, status).await?;
-    let event = append_egress_event(transaction, request, event, outcome).await?;
+    let event = append_applied_event(transaction, request, event, outcome).await?;
     Ok(Audited { row, event })
 }
 

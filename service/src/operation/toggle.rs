@@ -3,6 +3,9 @@
 //! gated request shares (section 3, request step 8). See the module docs of
 //! [`crate::operation`].
 
+use std::io;
+
+use serde::Serialize;
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
@@ -10,13 +13,14 @@ use super::{
     ApprovalError, DigestEnvelope, Gated, OUTCOME_PENDING, OUTCOME_SUCCESS,
     OUTCOME_SUCCESS_SINGLE_ACTOR, OperationKind, PENDING_OPERATION_TTL,
     PLAN_REQUESTER_CREDENTIAL_ID, PLAN_WIDENING_SECOND_APPROVER, PendingOperation, Requester,
-    Submission, UnstampedEvent, digest::microseconds_since_epoch,
+    Submission, UnstampedEvent, canonical_plan, digest::microseconds_since_epoch,
 };
+use crate::jwk::base64url;
 use crate::persistence::registry::{
-    AdminRole, AuditActor, InstanceSecurityPolicy, JsonObject, NewAdministrativeOperation,
-    NewAuditEvent, OperatorRequest, OperatorScope, RegistryError, append_audit_event,
-    authorize_operator_locked, floor_to_microsecond, insert_administrative_operation,
-    lock_instance_security_policy, set_widening_second_approver,
+    AdminRole, AuditActor, InstanceSecurityPolicy, InvariantKind, JsonObject,
+    NewAdministrativeOperation, NewAuditEvent, OperatorRequest, OperatorScope, RegistryError,
+    append_audit_event, authorize_operator_locked, floor_to_microsecond,
+    insert_administrative_operation, lock_instance_security_policy, set_widening_second_approver,
 };
 use crate::trust::write::{in_savepoint, require_acknowledged, require_read_committed};
 
@@ -113,6 +117,93 @@ pub(crate) async fn apply_policy_toggle(
     Ok((row, event))
 }
 
+/// The most bytes of an operation as its reader receives it: the operator
+/// client's caps on an object, a page and a write answer
+/// (`operator/src/remote/http.rs`, 1 MiB each).
+pub const MAX_OPERATION_BYTES: usize = 1_048_576;
+
+/// What an answer may add to an operation as the size bound measures it
+/// at the request, at most: the 202's
+/// `{"result":"pending","operation":` and `}` (33 bytes); a page of that
+/// one operation, which the page budget lists alone whatever its size,
+/// `{"operations":[`, `],"next":` and `}` (25) with `next` its ID (at most
+/// the `0005` bound of 255 bytes, each escaped to at most 6, and its
+/// quotes: 1,532); an outcome that grows from `pending` to `cancelled`
+/// (2); and a revision that grows from 1 to any `i64` (18). That is at
+/// most 1,577 bytes (a page's 1,557 and the growth's 20; the 202's 33 and
+/// a page's 1,557 never add up: they are two answers), so 2,048 covers it
+/// with room (inferred). An approve's 200 is not the operation but the
+/// object it applied, which its plan holds.
+pub const OPERATION_ANSWER_MARGIN: usize = 2_048;
+
+/// An operation as the operation reads render it (`admin_http`'s operation
+/// body: the digest envelope with the stored digest as unpadded base64url,
+/// the plan's canonical text as a JSON string, the outcome and the
+/// revision), measured by [`check_operation_size`]: the members, their
+/// names and types are the read's, so its encoded length is the read's
+/// (an `admin_http` test compares the two).
+#[derive(Debug, Serialize)]
+pub(crate) struct RenderedOperation<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) tenant_id: Option<&'a str>,
+    pub(crate) actor_id: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) request_digest: String,
+    pub(crate) expected_revision: i64,
+    pub(crate) expires_at: i64,
+    pub(crate) plan: &'a str,
+    pub(crate) outcome: &'a str,
+    pub(crate) revision: i64,
+}
+
+impl RenderedOperation<'_> {
+    /// The bytes of the operation's compact JSON, as `serde_json` writes
+    /// it, counted without building it.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let mut counter = ByteCounter(0);
+        match serde_json::to_writer(&mut counter, self) {
+            Ok(()) => counter.0,
+            // The counter never fails and every member serializes, so this
+            // is unreachable; refused as too large, never let through.
+            Err(_) => usize::MAX,
+        }
+    }
+}
+
+/// A writer that only counts the bytes written to it.
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The size bound of every pending operation (`docs/proposals/workload-admin-routes.md`,
+/// "Plans"; tasks, "Workload routes: per-PR checklist", item (1)): the
+/// operation as the reads render it, the escaping of its plan's canonical
+/// text inside a JSON string included, must leave
+/// [`OPERATION_ANSWER_MARGIN`] of [`MAX_OPERATION_BYTES`], so that its 202,
+/// its reads and a page that lists it reach the client under its caps.
+/// Over it, the registry's check refusal (`Invariant { kind: Check,
+/// constraint: None }`, 400 `invalid_request`, as a plan the approve could
+/// not read back): [`insert_pending`] checks it before it writes anything.
+pub(crate) fn check_operation_size(operation: &RenderedOperation<'_>) -> Result<(), RegistryError> {
+    if operation.encoded_len() <= MAX_OPERATION_BYTES - OPERATION_ANSWER_MARGIN {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: None,
+        })
+    }
+}
+
 /// What [`insert_pending`] stores besides the submission.
 pub(crate) struct PendingRequest<'a> {
     pub(crate) kind: OperationKind,
@@ -126,6 +217,9 @@ pub(crate) struct PendingRequest<'a> {
 /// then the operation, with its digest and an expiry of the submission's
 /// `now` plus [`PENDING_OPERATION_TTL`], floored to a whole microsecond
 /// (D5). Shared by every gated kind, so generic over the kind's error.
+/// Before it writes anything, the size bound of [`check_operation_size`]:
+/// an operation over it is the registry's check refusal and nothing is
+/// written, no event and no operation.
 pub(crate) async fn insert_pending<E: From<RegistryError>>(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
@@ -151,6 +245,20 @@ pub(crate) async fn insert_pending<E: From<RegistryError>>(
     }
     .digest()
     .map_err(|_| encode_error("the plan has no canonical form"))?;
+    let plan_text = canonical_plan(&request.plan)
+        .map_err(|_| encode_error("the plan has no canonical form"))?;
+    check_operation_size(&RenderedOperation {
+        id: submission.operation_id,
+        tenant_id: request.tenant_id,
+        actor_id: &requester.admin_id,
+        kind,
+        request_digest: base64url::encode(request_digest.as_bytes()),
+        expected_revision: request.expected_revision,
+        expires_at: expires_at_us,
+        plan: &plan_text,
+        outcome: OUTCOME_PENDING,
+        revision: 1,
+    })?;
     append_audit_event(
         transaction,
         &NewAuditEvent {
@@ -309,5 +417,129 @@ mod tests {
             };
             assert_eq!(TogglePlan::from_plan(&bad), None, "{bad:?}");
         }
+    }
+
+    /// The largest bound an operation may reach at the request.
+    const LIMIT: usize = MAX_OPERATION_BYTES - OPERATION_ANSWER_MARGIN;
+
+    /// A pending operation of `plan`'s canonical text, with the longest
+    /// members a request writes but the plan: 255-byte IDs, a tenant and a
+    /// kind.
+    fn rendered(plan: &str) -> RenderedOperation<'_> {
+        const ID: &str = concat!(
+            "oper_0123456789012345678901234567890123456789012345678901234567890123456789",
+            "0123456789012345678901234567890123456789012345678901234567890123456789",
+            "0123456789012345678901234567890123456789012345678901234567890123456789",
+            "0123456789012345678901234567890123456789",
+        );
+        RenderedOperation {
+            id: ID,
+            tenant_id: Some(ID),
+            actor_id: ID,
+            kind: OperationKind::PrincipalBindingCreate.as_str(),
+            request_digest: base64url::encode(&[0xff; 32]),
+            expected_revision: i64::MAX,
+            expires_at: i64::MAX,
+            plan,
+            outcome: OUTCOME_PENDING,
+            revision: 1,
+        }
+    }
+
+    /// The encoded length is `serde_json`'s compact text's, byte for byte.
+    #[test]
+    fn the_encoded_length_is_the_compact_texts() {
+        let plan = "{\"a\":\"\\\"\\\\\\u0001\u{e9}\"}";
+        let operation = rendered(plan);
+        assert_eq!(operation.id.len(), 255);
+        let text = serde_json::to_string(&operation).unwrap();
+        assert_eq!(operation.encoded_len(), text.len());
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["plan"], plan);
+    }
+
+    /// The bound: an operation of exactly [`LIMIT`] bytes passes, one byte
+    /// more is the registry's check refusal (400 `invalid_request`).
+    #[test]
+    fn an_operation_over_the_bound_is_a_check_refusal() {
+        let base = rendered("").encoded_len();
+        let fits = "x".repeat(LIMIT - base);
+        assert_eq!(rendered(&fits).encoded_len(), LIMIT);
+        assert!(check_operation_size(&rendered(&fits)).is_ok());
+        let over = "x".repeat(LIMIT - base + 1);
+        assert!(matches!(
+            check_operation_size(&rendered(&over)),
+            Err(RegistryError::Invariant {
+                kind: InvariantKind::Check,
+                constraint: None
+            })
+        ));
+    }
+
+    /// The bound counts the plan's escaping inside its JSON string: a plan
+    /// whose canonical text is well under the bound, but whose quotes and
+    /// backslashes each take two bytes in the rendered operation, is
+    /// refused.
+    #[test]
+    fn the_bound_counts_the_escaping() {
+        let plan = JsonObject::from_iter([("a".to_owned(), Value::String("\"".repeat(300_000)))]);
+        let text = canonical_plan(&plan).unwrap();
+        // Each `"` of the value is `\"` in the canonical text.
+        assert!(text.len() < 700_000);
+        let operation = rendered(&text);
+        assert!(operation.encoded_len() > 1_200_000);
+        assert!(check_operation_size(&operation).is_err());
+    }
+
+    /// The margin, pinned: 2,048 bytes, at least what an answer adds to the
+    /// operation as measured at the request (see [`OPERATION_ANSWER_MARGIN`]),
+    /// each part measured as `serde_json` writes it.
+    #[test]
+    fn the_margin_covers_every_answer_of_the_operation() {
+        assert_eq!(MAX_OPERATION_BYTES, 1_048_576);
+        assert_eq!(OPERATION_ANSWER_MARGIN, 2_048);
+        let at_request = rendered("{}");
+        let operation = serde_json::to_value(&at_request).unwrap();
+        let measured = at_request.encoded_len();
+        // The 202.
+        let accepted = json!({"result": "pending", "operation": operation});
+        let accepted = serde_json::to_string(&accepted).unwrap().len() - measured;
+        assert_eq!(accepted, 33);
+        // A page of the one operation, `next` an ID of 255 control
+        // characters, each escaped to six bytes.
+        let next = "\u{1}".repeat(255);
+        let page = json!({"operations": [operation], "next": next});
+        let page = serde_json::to_string(&page).unwrap().len() - measured;
+        assert_eq!(page, 25 + 1_532);
+        // The outcome and the revision at their longest.
+        let later = RenderedOperation {
+            outcome: crate::operation::OUTCOME_CANCELLED,
+            revision: i64::MAX,
+            ..rendered("{}")
+        };
+        let growth = later.encoded_len() - measured;
+        assert_eq!(growth, 20);
+        assert!(accepted.max(page) + growth <= OPERATION_ANSWER_MARGIN);
+    }
+
+    /// The bound of the kinds whose plans their request bodies bound
+    /// (every kind before the workload kinds; tasks, "Workload routes:
+    /// per-PR checklist", item (1)): a byte of a body becomes at most 4 in
+    /// the rendered operation (a `"` is `\"` in a text member's compact
+    /// JSON, `\\\"` in the canonical text and `\\\\\\\"` rendered, against
+    /// its own `\"` in the body), so a plan of the largest body (the
+    /// keyset version create's 128 KiB, or two 64 KiB trust source bodies,
+    /// an update's new members and its `prior`) stays under the bound with
+    /// room: no plan such a body accepted before the bound is refused now.
+    #[test]
+    fn a_plan_of_the_largest_body_stays_under_the_bound() {
+        // 128 KiB of quotes, as a JSON text member holds them.
+        let member = serde_json::to_string(&"\"".repeat(64 * 1024)).unwrap();
+        assert_eq!(member.len(), 128 * 1024 + 2);
+        let plan = JsonObject::from_iter([("public_jwks".to_owned(), Value::String(member))]);
+        let text = canonical_plan(&plan).unwrap();
+        let operation = rendered(&text);
+        assert!(operation.encoded_len() < 4 * 128 * 1024 + OPERATION_ANSWER_MARGIN);
+        assert!(check_operation_size(&operation).is_ok());
     }
 }

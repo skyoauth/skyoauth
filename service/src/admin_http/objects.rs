@@ -21,15 +21,15 @@
 //! given by its public identity (`spki-sha256:`, the digest of the public
 //! key) and its trust anchor reference, never by the key's bytes.
 
-use std::time::SystemTime;
+use std::{collections::BTreeMap, time::SystemTime};
 
 use serde::Serialize;
 
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding, EgressAllowlistEntry,
-    InstanceSecurityPolicy, JsonObject, RegistryError, ServiceGrant, TrustKeysetVersion,
-    TrustKeysetVersionSummary, TrustSource,
+    InstanceSecurityPolicy, JsonObject, PrincipalBinding, RegistryError, ServiceGrant,
+    TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -421,6 +421,42 @@ pub(super) enum AppliedObject {
     /// A `service_grant_create`'s or `_update`'s grant, or a
     /// `service_grant_delete`'s as it was.
     ServiceGrant(Box<ServiceGrantObject>),
+    /// A `principal_binding_create`'s or `_update`'s binding, or a
+    /// `principal_binding_delete`'s as it was.
+    PrincipalBinding(PrincipalBindingObject),
+}
+
+/// A principal binding: every column of its row, as the approve of a
+/// binding kind answers it (the binding routes, S10a, answer their rows as
+/// the same type). `profile` and `status` by their stored names, and
+/// `claim_match_policy` the stored object of strings.
+#[derive(Debug, Serialize)]
+pub(super) struct PrincipalBindingObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    trust_source_id: String,
+    profile: &'static str,
+    claim_match_policy: BTreeMap<String, String>,
+    workload_principal_id: String,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<PrincipalBinding> for PrincipalBindingObject {
+    fn from(binding: PrincipalBinding) -> Self {
+        Self {
+            id: binding.id,
+            tenant_id: binding.tenant_id,
+            name: binding.name,
+            trust_source_id: binding.trust_source_id,
+            profile: binding.profile.as_str(),
+            claim_match_policy: binding.claim_match_policy,
+            workload_principal_id: binding.workload_principal_id,
+            status: binding.status.as_str(),
+            revision: binding.revision,
+        }
+    }
 }
 
 /// A service grant: every column of its row and its two lists, as the
@@ -498,6 +534,7 @@ impl TryFrom<Applied> for AppliedObject {
             Applied::OperatorRoleBinding(binding) => Self::OperatorRoleBinding(binding.into()),
             Applied::EgressAllowlistEntry(entry) => Self::EgressAllowlistEntry(entry.into()),
             Applied::ServiceGrant(grant) => Self::ServiceGrant(Box::new(grant.try_into()?)),
+            Applied::PrincipalBinding(binding) => Self::PrincipalBinding(binding.into()),
         })
     }
 }
@@ -920,6 +957,36 @@ mod tests {
             panic!("{err:?}");
         };
         assert_eq!((*table, *column), ("service_grant", "valid_until"));
+    }
+
+    /// A binding approved: exactly its columns, `profile` and `status` by
+    /// their stored names, `claim_match_policy` an object of strings.
+    #[test]
+    fn a_principal_binding_body() {
+        use crate::persistence::registry::BindingProfile;
+        let binding = PrincipalBinding {
+            id: "bnd_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "deploy-main".into(),
+            trust_source_id: "tsrc_1".into(),
+            profile: BindingProfile::GithubProduction,
+            claim_match_policy: BTreeMap::from([
+                ("repository".into(), "org/repo".into()),
+                ("ref".into(), "refs/heads/main".into()),
+            ]),
+            workload_principal_id: "wld_1".into(),
+            status: Status::Disabled,
+            revision: 2,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::PrincipalBinding(binding)).unwrap()),
+            json!({
+                "id": "bnd_1", "tenant_id": "ten_a", "name": "deploy-main",
+                "trust_source_id": "tsrc_1", "profile": "github_production",
+                "claim_match_policy": {"ref": "refs/heads/main", "repository": "org/repo"},
+                "workload_principal_id": "wld_1", "status": "disabled", "revision": 2,
+            })
+        );
     }
 
     /// An operator object's time an `i64` cannot hold is an unreadable

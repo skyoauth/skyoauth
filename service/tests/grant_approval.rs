@@ -22,7 +22,13 @@
 //! hold on the bindings it names; and the lock order through the real request and approve: the tenant
 //! row `FOR SHARE` once, before the domain rows, so that a request, an
 //! approve, a binding delete and a tenant status write wait for each other
-//! and never deadlock.
+//! and never deadlock. Last, the size bound of an operation (S3c-3b, the
+//! check of every kind's pending request, tested here on the grant kinds,
+//! whose plans are the largest): a create, an update and a delete queued at
+//! exactly the limit and refused one byte over, a plan refused for its
+//! escaping alone, the applied path unbounded, and a grant at every bound
+//! its members have, read and answered through the admin router within the
+//! client's 1 MiB caps.
 //!
 //! Every helper here commits the outer transaction even when the call
 //! returned an error, so each refusal also shows that the call's savepoint
@@ -40,21 +46,31 @@ mod common;
 use std::{
     collections::BTreeMap,
     fmt::Debug,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+};
 use common::TestDb;
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin::{self, AdminRequest, AdminWriteError, Audited, GrantCreate},
-    admin_http::{AdminHttpError, from_admin_write, from_approval},
+    admin_http::{
+        AdminHttpError, AdminState, admin_router, from_admin_write, from_approval,
+        test_support::with_admin_peer,
+    },
     ids::{IdGenerator, test_support::SequentialIds},
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{
         Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, DigestEnvelope,
-        Gated, OperationKind, PendingOperation, PreparedApproval, RevokeIds, approve_operation,
-        cancel_operation, prepare_approval, reject_operation,
+        Gated, MAX_OPERATION_BYTES, OPERATION_ANSWER_MARGIN, OperationKind, PendingOperation,
+        PreparedApproval, RevokeIds, approve_operation, cancel_operation, prepare_approval,
+        reject_operation,
     },
     persistence::{
         self, PgPool,
@@ -71,6 +87,7 @@ use skyoauth_service::{
 };
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction, types::Json};
 use tokio::task::JoinHandle;
+use tower::ServiceExt;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const T0: u64 = 1_790_000_000_123_456;
@@ -1532,13 +1549,6 @@ async fn a_fraction_in_resource_constraints_round_trips_as_text() {
     db.drop([pool]).await;
 }
 
-/// The mode follows the policy row and the requester's roles, for each
-/// kind: unacknowledged, `WideningNotAcknowledged` and nothing written;
-/// the gate off applies at once with outcome `success_widening`; on, with
-/// `single_actor_mode` and a requester who also holds instance
-/// `security_admin`, `success_single_actor`; otherwise pending, a
-/// single-actor request of a `trust_admin` alone included, which another
-/// `security_admin` then approves.
 /// An object nested `levels` objects deep, itself the first:
 /// `{"a": {"a": ... {}}}`, as `admin_jsonb_fallback.rs` counts the depth
 /// limit (127 levels read, 128 do not).
@@ -1667,6 +1677,13 @@ async fn a_delegation_needs_only_its_targets_existence() {
     db.drop([pool]).await;
 }
 
+/// The mode follows the policy row and the requester's roles, for each
+/// kind: unacknowledged, `WideningNotAcknowledged` and nothing written;
+/// the gate off applies at once with outcome `success_widening`; on, with
+/// `single_actor_mode` and a requester who also holds instance
+/// `security_admin`, `success_single_actor`; otherwise pending, a
+/// single-actor request of a `trust_admin` alone included, which another
+/// `security_admin` then approves.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_mode_follows_the_policy_and_the_requesters_roles() {
@@ -1779,7 +1796,7 @@ async fn a_pending_create_holds_the_bindings_it_names() {
         }),
     )
     .await;
-    // The binding delete is not gated by this slice: the gate off.
+    // The binding delete applied at once: the gate off.
     set_policy(&pool, false, false).await;
     let before = snapshot(&pool).await;
     let result = delete_binding(&pool, &ids, "bnd_off").await;
@@ -2298,5 +2315,381 @@ async fn a_direct_grant_write_takes_the_tenant_row_before_its_domain_rows() {
     }
     holder.close().await.unwrap();
     assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The size bound of an operation (tasks, "Workload routes: per-PR
+// checklist", item 1): the operation as the operation read renders it, its
+// plan a JSON string, is at most `MAX_OPERATION_BYTES` less
+// `OPERATION_ANSWER_MARGIN` when it is queued.
+
+/// The largest operation, as the operation read renders it, that a request
+/// queues.
+const LIMIT: usize = MAX_OPERATION_BYTES - OPERATION_ANSWER_MARGIN;
+
+/// The client's cap on the 2xx body of a single object read, of a list
+/// page and of a write (`MAX_OBJECT_BODY_BYTES`, `MAX_PAGE_BODY_BYTES` and
+/// `MAX_WRITE_BODY_BYTES` of `operator/src/remote/http.rs`, each 1 MiB;
+/// the operator crate does not depend on this one, so the value is
+/// repeated here).
+const CLIENT_CAP: usize = 1024 * 1024;
+
+/// The 202 answer's members around the operation
+/// (`{"result":"pending","operation":...}`).
+const ACCEPTED_ENVELOPE: &str = r#"{"result":"pending","operation":}"#;
+
+/// The admin router's clock: after every request here, before any expiry.
+struct RouterClock;
+
+impl Clock for RouterClock {
+    fn now(&self) -> SystemTime {
+        at(10)
+    }
+}
+
+fn router(pool: &PgPool) -> Router {
+    let state = AdminState::new(pool.clone(), Arc::new(RouterClock))
+        .with_ids(Arc::new(SequentialIds::with_seed(99)));
+    admin_router(state)
+}
+
+/// `method uri` with `body` by the peer `key` through the admin router: the
+/// status and the body's bytes, unbounded.
+async fn http(
+    router: &Router,
+    key: &str,
+    method: Method,
+    uri: &str,
+    body: String,
+) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(with_admin_peer(request, key))
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, bytes.to_vec())
+}
+
+/// The operation `op` as the tenant operation read serves it to the
+/// approver: the body's bytes of its 200.
+async fn served(router: &Router, op: &str) -> Vec<u8> {
+    let uri = format!("/admin/v1/tenants/ten_a/operations/{op}");
+    let (status, body) = http(router, KEY_SEC2, Method::GET, &uri, String::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    body
+}
+
+/// The approve of the served operation `body` by [`KEY_SEC2`] through the
+/// admin router, echoing its digest and revision: the status and the
+/// answer's bytes.
+async fn approved_over_http(router: &Router, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    let operation: Value = serde_json::from_slice(body).unwrap();
+    let uri = format!(
+        "/admin/v1/tenants/ten_a/operations/{}/approve",
+        operation["id"].as_str().unwrap()
+    );
+    let echo = json!({
+        "request_digest": operation["request_digest"],
+        "expected_revision": operation["expected_revision"],
+    });
+    http(router, KEY_SEC2, Method::POST, &uri, echo.to_string()).await
+}
+
+/// A direct grant create of `name` whose `resource_constraints` holds a
+/// string of `pad` `x` characters, each one byte of the rendered operation.
+fn padded(name: &str, pad: usize) -> Write {
+    Write::Create(GrantCreate {
+        resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+        ..direct(name)
+    })
+}
+
+/// A refusal of the size check: the registry's check refusal, 400
+/// `invalid_request`, nothing written.
+async fn refused_by_the_bound(
+    pool: &PgPool,
+    result: Result<Gated<Audited<ServiceGrant>>, AdminWriteError>,
+    before: &[String],
+) {
+    assert_eq!(
+        wire(&from_admin_write(result.as_ref().unwrap_err())),
+        (400, "invalid_request")
+    );
+    refused(
+        result,
+        "Registry(Invariant { kind: Check, constraint: None })",
+    );
+    assert_eq!(snapshot(pool).await, before);
+}
+
+/// The bound of a grant create (whose plan carries whole bindings and
+/// resource servers): a create whose operation renders exactly at the
+/// limit is queued and served at that length, within the client's cap with
+/// the 202's envelope and on the page of open operations, and its approve
+/// answers within the cap; one byte more is refused before anything is
+/// written (no operation, no event), with the registry's check
+/// refusal, 400 `invalid_request`. A plan whose own text is under the
+/// limit but whose rendered operation is over it (each `"` of a string
+/// costs eight bytes once escaped in the plan's member, the plan's text and
+/// the operation's string) is refused too. The bound is checked only when
+/// an operation is queued: the same create one byte over applies at once
+/// when no operation is built (the gate off, or `single_actor_mode` with a
+/// requester who also holds instance `security_admin`).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_grant_create_at_the_operation_bound_is_queued_and_one_byte_more_is_refused() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(50);
+    let router = router(&pool);
+    // Every create here has a name of the same length, and every generated
+    // ID has one length, so the rendered length moves with the pad alone.
+    let probe = pending(&pool, &ids, &padded("grant-s1", 1_000)).await;
+    let length = served(&router, &probe.id).await.len();
+    revoke(&pool, true, KEY_TRUST_A, &probe.id).await.unwrap();
+    let largest = 1_000 + LIMIT - length;
+
+    let at_bound = pending(&pool, &ids, &padded("grant-s2", largest)).await;
+    let body = served(&router, &at_bound.id).await;
+    assert_eq!(body.len(), LIMIT);
+    assert!(ACCEPTED_ENVELOPE.len() + body.len() <= CLIENT_CAP);
+    let (status, page) = http(
+        &router,
+        KEY_SEC2,
+        Method::GET,
+        "/admin/v1/tenants/ten_a/operations",
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.len() <= CLIENT_CAP, "{}", page.len());
+    assert!(String::from_utf8_lossy(&page).contains(&at_bound.id));
+
+    let before = snapshot(&pool).await;
+    let result = submit(
+        &pool,
+        KEY_TRUST_A,
+        &ids,
+        &padded("grant-s3", largest + 1),
+        true,
+    )
+    .await;
+    refused_by_the_bound(&pool, result, &before).await;
+    // The escaping counts: the plan's text is well under the limit.
+    let constraints = object(json!({"pad": "\"".repeat(150_000)}));
+    let member = serde_json::to_string(&constraints).unwrap();
+    let plan_text = serde_json::to_string(&Value::String(member)).unwrap();
+    assert!(plan_text.len() < LIMIT * 3 / 5, "{}", plan_text.len());
+    let quoted = Write::Create(GrantCreate {
+        resource_constraints: constraints,
+        ..direct("grant-s4")
+    });
+    let result = submit(&pool, KEY_TRUST_A, &ids, &quoted, true).await;
+    refused_by_the_bound(&pool, result, &before).await;
+
+    // The approve of the largest create answers within the cap.
+    let (status, answer) = approved_over_http(&router, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(answer.len() <= CLIENT_CAP, "{}", answer.len());
+
+    // No operation, no bound: applied at once.
+    for (widening, single_actor, key, name) in [
+        (true, true, KEY_BOTH_A, "grant-s5"),
+        (false, false, KEY_TRUST_A, "grant-s6"),
+    ] {
+        set_policy(&pool, widening, single_actor).await;
+        let result = submit(&pool, key, &ids, &padded(name, largest + 1), true).await;
+        assert!(matches!(result, Ok(Gated::Applied(_))), "{name}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Sets the stored `resource_constraints` of the grant `id` to a string of
+/// `pad` `x` characters, as a write would (the revision advancing).
+async fn set_constraints(pool: &PgPool, id: &str, pad: usize) {
+    let constraints = json!({"pad": "x".repeat(pad)});
+    sqlx::query(
+        "UPDATE service_grant SET resource_constraints = $2, revision = revision + 1 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(Json(constraints))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The bound of a grant update (whose plan carries the new members and
+/// `prior`) and of a grant delete (whose plan carries the stored grant):
+/// each at the limit is queued and served at that length; one byte more is
+/// refused before anything is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_grant_update_and_delete_at_the_operation_bound() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(51);
+    let router = router(&pool);
+    let stored_grant = grant(&pool, "grt_1").await.unwrap();
+    let update = |pad: usize| {
+        Write::Update(
+            "grt_1",
+            ServiceGrantChanges {
+                resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+                ..changes(&stored_grant)
+            },
+        )
+    };
+    let probe = pending(&pool, &ids, &update(1_000)).await;
+    let length = served(&router, &probe.id).await.len();
+    revoke(&pool, true, KEY_TRUST_A, &probe.id).await.unwrap();
+    let largest = 1_000 + LIMIT - length;
+    let at_bound = pending(&pool, &ids, &update(largest)).await;
+    assert_eq!(served(&router, &at_bound.id).await.len(), LIMIT);
+    revoke(&pool, true, KEY_TRUST_A, &at_bound.id)
+        .await
+        .unwrap();
+    let before = snapshot(&pool).await;
+    let result = submit(&pool, KEY_TRUST_A, &ids, &update(largest + 1), true).await;
+    refused_by_the_bound(&pool, result, &before).await;
+
+    set_constraints(&pool, "grt_off", 1_000).await;
+    let probe = pending(&pool, &ids, &Write::Delete("grt_off")).await;
+    let length = served(&router, &probe.id).await.len();
+    revoke(&pool, true, KEY_TRUST_A, &probe.id).await.unwrap();
+    let largest = 1_000 + LIMIT - length;
+    set_constraints(&pool, "grt_off", largest).await;
+    let at_bound = pending(&pool, &ids, &Write::Delete("grt_off")).await;
+    assert_eq!(served(&router, &at_bound.id).await.len(), LIMIT);
+    revoke(&pool, true, KEY_TRUST_A, &at_bound.id)
+        .await
+        .unwrap();
+    set_constraints(&pool, "grt_off", largest + 1).await;
+    let before = snapshot(&pool).await;
+    let result = submit(&pool, KEY_TRUST_A, &ids, &Write::Delete("grt_off"), true).await;
+    refused_by_the_bound(&pool, result, &before).await;
+    db.drop([pool]).await;
+}
+
+/// An ID of `prefix` and `n`, 255 bytes long: the column bound.
+fn long_id(prefix: &str, n: usize) -> String {
+    let width = 255 - prefix.len();
+    format!("{prefix}{n:0>width$}")
+}
+
+/// A grant at every bound its members have (tasks, "Workload routes:
+/// per-PR checklist", item 1): 1,024 bindings and 1,024 resource servers
+/// (the library's list bound), every ID at 255 bytes, a name of 2,048
+/// bytes, each a `"` (escaped once in an answer, three times in an
+/// operation), and `resource_constraints` holding 30,000 `"`, about what a
+/// 64 KiB write body can carry. Its delete, whose plan carries the whole
+/// stored grant, is queued and served within the limit; an update's
+/// approve and the delete's approve answer the whole grant within the
+/// client's cap, through the admin router.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_maximal_grant_is_queued_and_answered_under_the_client_caps() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(52);
+    let router = router(&pool);
+    let mut bindings = Vec::new();
+    let mut servers = Vec::new();
+    for n in 0..1024 {
+        let binding = long_id("bnd_", n);
+        registry::test_support::create_principal_binding(
+            &pool,
+            &NewPrincipalBinding {
+                id: binding.clone(),
+                tenant_id: "ten_a".into(),
+                name: binding.clone(),
+                trust_source_id: "src_a".into(),
+                profile: BindingProfile::GithubProduction,
+                claim_match_policy: github_claims("production"),
+                workload_principal_id: "wld_1".into(),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        let server = long_id("rs_", n);
+        registry::test_support::create_resource_server(
+            &pool,
+            &NewResourceServer {
+                id: server.clone(),
+                audience: format!("aud-{n}"),
+                name: server.clone(),
+                allowed_profiles: vec![Profile::Wif],
+                scopes: strings(&["read"]),
+                constraint_versions: vec![],
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        registry::test_support::create_audience_tenant_assignment(
+            &pool,
+            &NewAudienceTenantAssignment {
+                id: long_id("ata_", n),
+                resource_server_id: server.clone(),
+                tenant_id: "ten_a".into(),
+                allowed_profiles: vec![Profile::Wif],
+                allowed_scopes: strings(&["read"]),
+                constraint_versions: vec![],
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        bindings.push(binding);
+        servers.push(server);
+    }
+    let id: &'static str = Box::leak(long_id("grt_", 0).into_boxed_str());
+    create_grant(
+        &pool,
+        &NewServiceGrant {
+            id: id.into(),
+            name: "\"".repeat(2048),
+            resource_constraints: object(json!({"pad": "\"".repeat(30_000)})),
+            status: Status::Disabled,
+            allowed_binding_ids: bindings,
+            resource_server_ids: servers,
+            ..seed_grant(id, Status::Disabled)
+        },
+    )
+    .await;
+
+    let delete = pending(&pool, &ids, &Write::Delete(id)).await;
+    let body = served(&router, &delete.id).await;
+    assert!(body.len() <= LIMIT, "{}", body.len());
+    revoke(&pool, true, KEY_TRUST_A, &delete.id).await.unwrap();
+
+    let update = pending(&pool, &ids, &ttl_update(&pool, id, 120).await).await;
+    let (status, answer) = approved_over_http(&router, &served(&router, &update.id).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(answer.len() <= CLIENT_CAP, "{}", answer.len());
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        answer["object"]["allowed_binding_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1024
+    );
+
+    let delete = pending(&pool, &ids, &Write::Delete(id)).await;
+    let body = served(&router, &delete.id).await;
+    assert!(body.len() <= LIMIT, "{}", body.len());
+    let (status, answer) = approved_over_http(&router, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(answer.len() <= CLIENT_CAP, "{}", answer.len());
+    assert_eq!(grant(&pool, id).await, None);
     db.drop([pool]).await;
 }

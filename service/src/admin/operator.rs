@@ -292,7 +292,10 @@ use std::{fmt, time::SystemTime};
 use sqlx::{Postgres, Transaction};
 
 use super::workload::{check_tenant, security_admin};
-use super::{AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_mode};
+use super::{
+    AdminRequest, AdminWriteError, Audited, append_applied_event, check_identity_algorithm,
+    widening_mode,
+};
 use crate::algorithm_enforcement::{ADMIN_CREDENTIAL_FLAGGED, warn_flagged};
 use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
@@ -303,9 +306,8 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     self, AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AdminRoleBindingChanges,
-    AuditActor, AuditEvent, InvariantKind, JsonObject, KeyAlgorithm, NewAdminCredentialKey,
-    NewAdminIdentity, NewAdminRoleBinding, RegistryError, Status, append_audit_event,
-    is_valid_trust_anchor_ref,
+    AuditActor, InvariantKind, JsonObject, KeyAlgorithm, NewAdminCredentialKey, NewAdminIdentity,
+    NewAdminRoleBinding, RegistryError, Status, is_valid_trust_anchor_ref,
 };
 use crate::trust::write::{Mode, in_savepoint};
 
@@ -386,19 +388,6 @@ fn operator_event(
         previous_revision,
         new_revision,
     }
-}
-
-/// The last step of a write applied at once: its event with a generated
-/// ID, at the request's `now`, with `outcome` (`success`, or for a gated
-/// write the gate's outcome).
-async fn append_operator_event(
-    transaction: &mut Transaction<'_, Postgres>,
-    request: &AdminRequest<'_>,
-    event: UnstampedEvent,
-    outcome: &str,
-) -> Result<AuditEvent, AdminWriteError> {
-    let id = request.ids.new_id(IdKind::AuditEvent)?;
-    Ok(append_audit_event(transaction, &event.stamp(&id, request.now, outcome)).await?)
 }
 
 /// The pending branch of a gated write (S5c; the proposal's request step
@@ -515,7 +504,7 @@ async fn append_flagged_use(
     flagged: Option<UnstampedEvent>,
 ) -> Result<(), AdminWriteError> {
     if let Some(event) = flagged {
-        append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
     }
     Ok(())
 }
@@ -773,9 +762,9 @@ pub async fn enroll_operator(
         let (identity, credential, [identity_event, credential_event], flagged) =
             apply_enroll(transaction, &requester, ids, (key, key_policy), request.now).await?;
         let identity_event =
-            append_operator_event(transaction, request, identity_event, outcome).await?;
+            append_applied_event(transaction, request, identity_event, outcome).await?;
         let credential_event =
-            append_operator_event(transaction, request, credential_event, outcome).await?;
+            append_applied_event(transaction, request, credential_event, outcome).await?;
         append_flagged_use(transaction, request, flagged).await?;
         Ok(Gated::Applied(Enrolled {
             identity: Audited {
@@ -835,7 +824,7 @@ pub async fn add_operator_credential(
         let ids = (admin_id, credential_id.as_str());
         let (row, event, flagged) =
             apply_credential_add(transaction, &requester, ids, (key, key_policy)).await?;
-        let event = append_operator_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         append_flagged_use(transaction, request, flagged).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
@@ -860,7 +849,7 @@ pub async fn disable_operator(
         let row = registry::disable_enabled_admin_identity(&mut **transaction, admin_id).await?;
         require_security_admin_left(transaction, &requester).await?;
         let event = operator_event(&requester, IDENTITY_DISABLE, &row.id, None, None);
-        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
@@ -889,7 +878,7 @@ pub async fn revoke_operator_credential(
         .await?;
         require_security_admin_left(transaction, &requester).await?;
         let event = operator_event(&requester, CREDENTIAL_DISABLE, &row.id, None, None);
-        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
@@ -937,7 +926,7 @@ pub async fn create_role_binding(
         };
         let id = request.ids.new_id(IdKind::AdminRoleBinding)?;
         let (row, event) = apply_binding_create(transaction, &requester, &id, new).await?;
-        let event = append_operator_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -1001,7 +990,7 @@ pub async fn enable_role_binding(
         };
         let (row, event) =
             apply_binding_enable(transaction, &requester, id, expected_revision).await?;
-        let event = append_operator_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -1043,7 +1032,7 @@ pub async fn disable_role_binding(
             Some(expected_revision),
             Some(row.revision),
         );
-        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
