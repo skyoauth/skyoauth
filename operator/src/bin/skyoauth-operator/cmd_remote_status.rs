@@ -1631,10 +1631,13 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
             output: shown(&row, conn.json, "applied"),
             result: Ok(()),
         },
-        Ok(Written::Pending(operation)) => Outcome {
-            output: pending(&operation, conn.json),
-            result: Ok(()),
-        },
+        // Never returned for a narrowing (its 202 is an error,
+        // `OperatorWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => operator_written(
+            &flags.write,
+            RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending),
+        )
+        .into(),
         Err(error) => operator_written(&flags.write, error).into(),
     }
 }
@@ -1665,7 +1668,11 @@ const CREDENTIAL_REVOKE_PENDING: &str = contradicted!(
 /// ("Reconcile first"), as a role binding disable's: neither write is ever
 /// gated, so none is queued, and the service refuses a repeat of an
 /// applied one (`stale_revision`: the row has no revision, its status is
-/// what moved), so the row's read settles it.
+/// what moved), so the row's read settles it. A narrowing of the caller's
+/// own `--cert` credential (its operator disabled, or that credential
+/// revoked) leaves it unusable: the service answers its next
+/// instance-identity read `unauthenticated` (401), so that read is made
+/// with another instance `security_admin`'s credential.
 const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
     match write {
         OperatorWriteFlags::Disable { .. } => concat!(
@@ -1674,7 +1681,11 @@ const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
              its status disabled means the operator is disabled (by this write or by another): \
              do not run it again; enabled means the write was not applied and may be run again. \
              A disable is never gated: it is never queued, so no operations list is needed, and \
-             a repeat of an applied disable is refused (stale_revision), so this read is enough."
+             a repeat of an applied disable is refused (stale_revision), so this read is enough. \
+             If --operator is the operator of the --cert credential, this CONN is refused \
+             (unauthenticated) once the disable applied, a repeat too (not stale_revision): read \
+             with another instance security_admin's CONN; that refusal itself shows the \
+             credential is no longer usable, as an applied disable leaves it."
         ),
         OperatorWriteFlags::Revoke { .. } => concat!(
             settled!(),
@@ -1683,7 +1694,11 @@ const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
              credential is revoked (by this write or by another): do not run it again; revoked_at \
              null means the write was not applied and may be run again. A revocation is never \
              gated: it is never queued, so no operations list is needed, and a repeat of an \
-             applied revocation is refused (stale_revision), so this read is enough."
+             applied revocation is refused (stale_revision), so this read is enough. If \
+             --credential is the --cert credential, this CONN is refused (unauthenticated) once \
+             the revocation applied, a repeat too (not stale_revision): read with another \
+             instance security_admin's CONN; that refusal itself shows the credential is no \
+             longer usable, as an applied revocation leaves it."
         ),
     }
 }

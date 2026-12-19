@@ -665,7 +665,12 @@ another operator; stale_revision: already disabled or revoked;
 conflict: it would leave no active instance security_admin). Exit 5:
 wait until the request has settled (a minimum, not proof), then read the
 operator or the credential (remote operators get, remote credentials
-get): a repeat is refused stale_revision, so that read is enough.
+get): a repeat is refused stale_revision, so that read is enough. If
+--operator is the operator of the --cert credential, or --credential is
+that credential, this CONN is refused (unauthenticated) once the write
+applied, a repeat too (not stale_revision): read with another instance
+security_admin's CONN; that refusal itself shows the credential is no
+longer usable, as an applied write leaves it.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

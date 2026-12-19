@@ -2998,8 +2998,14 @@ tables have none, OQ-IR-16). Where the note was silent, PR 5c decided
   `remote credentials get --operator=ID --credential=ID`, its
   `revoked_at`): a narrowing is never queued, so no operations list is
   needed, and a repeat of an applied one is refused `stale_revision`, so
-  the read is enough. A 202 is the contradiction's text (PR 5b's disable
-  style: read the row and the instance's open operations, and get
+  the read is enough. When `--operator` is the operator of the `--cert`
+  credential, or `--credential` is that credential, the same CONN is
+  refused `unauthenticated` once the write applied (the service finds no
+  usable credential at the instance-identity read), a repeat too, not
+  `stale_revision`: the read is made with another instance
+  `security_admin`'s credential, and that refusal itself shows the write
+  applied (or another one did). A 202 is the contradiction's text (PR
+  5b's disable style: read the row and the instance's open operations, and get
   independent confirmation before any retry). An output that cannot be
   written after the answer is exit 3 with the line to read the operator
   or the credential.

@@ -97,7 +97,8 @@ const REFUSED_ID: &str = "is refused: not 1 to 128 bytes of 0-9, a-z, _ and -";
 // Mutants: a required flag made optional; an ID not checked as a path
 // value; the `--flag=VALUE` form refused; `--acknowledge-widening` or
 // another write's flag taken (`--binding`, `--expected-revision`,
-// `--status`; `--credential` on a disable); the waits of another class.
+// `--status`; `--credential` on a disable; `--tenant` on either); the
+// waits of another class.
 #[test]
 fn each_narrowing_takes_its_own_flags() {
     assert_eq!(remote(&unread("disable", &DISABLE), &[]), parsed("disable"));
@@ -156,6 +157,8 @@ fn each_narrowing_takes_its_own_flags() {
         ("disable", &DISABLE, "--expected-revision"),
         ("disable", &DISABLE, "--status"),
         ("disable", &DISABLE, "--after"),
+        ("disable", &DISABLE, "--binding"),
+        ("disable", &DISABLE, "--tenant"),
         ("revoke", &REVOKE, "--binding"),
         ("revoke", &REVOKE, "--expected-revision"),
         ("revoke", &REVOKE, "--tenant"),
@@ -203,6 +206,11 @@ fn the_help_shows_the_narrowings() {
          {\"status\":\"disabled\"} (PATCH)",
         "A 202, whole or\nfailed after its status line, contradicts the service: exit 5.",
         "an operator disable or a credential revocation: applied)",
+        "If\n--operator is the operator of the --cert credential, or --credential is\nthat \
+         credential, this CONN is refused (unauthenticated) once the write\napplied, a repeat \
+         too (not stale_revision): read with another instance\nsecurity_admin's CONN; that \
+         refusal itself shows the credential is no\nlonger usable, as an applied write leaves \
+         it.\n",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -420,15 +428,15 @@ mod unix {
 
     // Mutants: a refusal printed without its hint, or with the other
     // command's; a hint on a refusal that has none (`not_found`,
-    // `invalid_request`, `widening_not_acknowledged`); a refusal taken as
-    // exit 5 or 6; another instance written to.
+    // `forbidden`, `unauthenticated`); a refusal taken as exit 5 or 6;
+    // another instance written to.
     #[test]
     fn each_refusal_of_a_narrowing_has_its_exit_and_hint() {
         let stale = ("409 Conflict", "stale_revision");
         let conflict = ("409 Conflict", "conflict");
         let missing = ("404 Not Found", "not_found");
-        let invalid = ("400 Bad Request", "invalid_request");
-        let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
+        let forbidden = ("403 Forbidden", "forbidden");
+        let unauthenticated = ("401 Unauthorized", "unauthenticated");
         for (command, (status, code), hint) in [
             ("disable", stale, Some(DISABLED_ALREADY)),
             ("revoke", stale, Some(REVOKED_ALREADY)),
@@ -436,8 +444,10 @@ mod unix {
             ("revoke", conflict, Some(LAST_CREDENTIAL)),
             ("disable", missing, None),
             ("revoke", missing, None),
-            ("disable", invalid, None),
-            ("revoke", widening, None),
+            ("disable", forbidden, None),
+            ("revoke", forbidden, None),
+            ("disable", unauthenticated, None),
+            ("revoke", unauthenticated, None),
         ] {
             let (printed, seen) = run(command, &[], error(status, code));
             let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
@@ -487,7 +497,11 @@ mod unix {
                  or by another): do not run it again; enabled means the write was not applied \
                  and may be run again. A disable is never gated: it is never queued, so no \
                  operations list is needed, and a repeat of an applied disable is refused \
-                 (stale_revision), so this read is enough.\n"
+                 (stale_revision), so this read is enough. If --operator is the operator of the \
+                 --cert credential, this CONN is refused (unauthenticated) once the disable \
+                 applied, a repeat too (not stale_revision): read with another instance \
+                 security_admin's CONN; that refusal itself shows the credential is no longer \
+                 usable, as an applied disable leaves it.\n"
             ),
             "{disabled:?}"
         );
@@ -502,7 +516,11 @@ mod unix {
                  another): do not run it again; revoked_at null means the write was not applied \
                  and may be run again. A revocation is never gated: it is never queued, so no \
                  operations list is needed, and a repeat of an applied revocation is refused \
-                 (stale_revision), so this read is enough.\n"
+                 (stale_revision), so this read is enough. If --credential is the --cert \
+                 credential, this CONN is refused (unauthenticated) once the revocation applied, \
+                 a repeat too (not stale_revision): read with another instance security_admin's \
+                 CONN; that refusal itself shows the credential is no longer usable, as an \
+                 applied revocation leaves it.\n"
             ),
             "{printed:?}"
         );

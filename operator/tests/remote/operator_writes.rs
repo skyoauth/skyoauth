@@ -280,8 +280,12 @@ fn each_answer_to_a_narrowing_has_its_exit() {
                 RemoteError::Refused("not_found"),
             ),
             (
-                error("400 Bad Request", "invalid_request"),
-                RemoteError::Refused("invalid_request"),
+                error("403 Forbidden", "forbidden"),
+                RemoteError::Refused("forbidden"),
+            ),
+            (
+                error("401 Unauthorized", "unauthenticated"),
+                RemoteError::Refused("unauthenticated"),
             ),
             (
                 error("500 Internal Server Error", "server_error"),
