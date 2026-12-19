@@ -1,4 +1,5 @@
 use super::*;
+use crate::remote::reads::MAX_ID_BYTES;
 
 fn value(text: &str) -> PathValue {
     PathValue::parse(text).unwrap()
@@ -362,7 +363,8 @@ fn source_plan(kind: &str, id: &str) -> String {
 // Mutants: the trust source's `id` not compared with the plan's (the
 // check dropped, or the comparison inverted); a create's plan read by an
 // update's member or the other way round; a plan that is not a JSON
-// object, or names no source, taken.
+// object, or names no source, taken; a source ID the store cannot hold
+// (empty, over 255 bytes, with a NUL) taken, or one of 255 bytes refused.
 #[test]
 fn a_trust_source_approves_object_is_the_source_of_its_plan() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
@@ -403,6 +405,23 @@ fn a_trust_source_approves_object_is_the_source_of_its_plan() {
             shape,
             "{kind}"
         );
+        // A source the plan and the answer both name, but whose ID the
+        // store cannot hold (the read's shape takes any text): empty, over
+        // the column's 255 bytes, or with a NUL.
+        let named = |id: &str| {
+            let answered = source.replace(r#""id":"tsrc_1""#, &format!(r#""id":"{id}""#));
+            tenant_approve(expected)
+                .answer_planned(kind, &source_plan(kind, id), 200, &approved(&answered))
+                .map(|_| ())
+        };
+        assert_eq!(named(&"i".repeat(MAX_ID_BYTES)), Ok(()), "{kind}");
+        for id in [
+            String::new(),
+            "i".repeat(MAX_ID_BYTES + 1),
+            r"tsrc\u0000".to_owned(),
+        ] {
+            assert_eq!(named(&id), shape, "{kind} {id}");
+        }
     }
 }
 
@@ -549,8 +568,9 @@ fn keyset_plan(kind: &str, version: &str, keyset: &str) -> String {
 
 // Mutants: the version's `id` or `keyset_id` not compared with the plan's
 // (each check dropped, or the two swapped); the plan taken in another form
-// (not JSON, not an object, a member missing, added, of another name or
-// out of order, of another type, an empty or NUL ID, an unknown status,
+// (not JSON, not an object, a member missing, added, before the first or
+// after the last, of another name or out of order, of another type, an
+// empty or NUL ID, an ID over the column's 255 bytes, an unknown status,
 // an empty or non-string algorithm list), or a plan of the other kind
 // taken.
 #[test]
@@ -618,6 +638,8 @@ fn a_keyset_version_approves_object_is_the_version_of_its_plan() {
             swapped(r#""crd_1""#, r#""crd\u0000""#),
             swapped(r#""fingerprint":"Kdhl"#, r#""fingerprint":["Kdhl"#)
                 .replacen(r#"PZI""#, r#"PZI"]"#, 1),
+            // The service's members, then one more after the last.
+            format!(r#"{},"zz":1}}"#, plan.strip_suffix('}').unwrap()),
         ];
         if kind == KEYSET_VERSION_KINDS[0] {
             plans.extend([
@@ -666,6 +688,27 @@ fn a_keyset_version_approves_object_is_the_version_of_its_plan() {
             swapped("KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI", "f")
         };
         assert_eq!(check(&taken, &good), Ok(()), "{kind} {taken}");
+        // Each ID of the plan at most the column's bytes, the version's
+        // `id` and `keyset_id` the plan's.
+        for (bytes, outcome) in [(MAX_ID_BYTES, Ok(())), (MAX_ID_BYTES + 1, shape)] {
+            let long = "i".repeat(bytes);
+            for (other, object) in [
+                (
+                    keyset_plan(kind, &long, "kset_1"),
+                    good.replace(r#""id":"kver_1""#, &format!(r#""id":"{long}""#)),
+                ),
+                (
+                    keyset_plan(kind, "kver_1", &long),
+                    good.replace(
+                        r#""keyset_id":"kset_1""#,
+                        &format!(r#""keyset_id":"{long}""#),
+                    ),
+                ),
+                (swapped(r#""crd_1""#, &format!(r#""{long}""#)), good.clone()),
+            ] {
+                assert_eq!(check(&other, &object), outcome, "{kind} {bytes} {other}");
+            }
+        }
     }
 }
 

@@ -1733,8 +1733,9 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   for stored bounds it cannot render, so the read's shape keeps `null`.
   Since the approve's plan check that followed S9b, its `id` must also be
   the one its plan names: a create's plan's `id`, an update's
-  `source_id` (`service/src/operation/source_plan.rs`; nothing else of
-  the plan is read, nor its shape checked). Since S9b PR 2a, for
+  `source_id` (`service/src/operation/source_plan.rs`), an ID the store
+  can hold (1 to 255 bytes, no NUL; the read's shape takes any text);
+  nothing else of the plan is read, nor its shape checked. Since S9b PR 2a, for
   `trust_keyset_version_create` and `trust_keyset_version_enable` the
   `object` must be of the keyset version read's exact shape (`remote
   keyset-versions get`'s), its `tenant_id` the `--tenant`; since the
@@ -1757,13 +1758,18 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   Since S9b PR 4b, for `egress_allowlist_entry_create` and
   `egress_allowlist_entry_enable` the `object` must be the entry of the
   plan ([S9b PR 4b, the egress allowlist writes, as
-  built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)). The
-  client has no read of the other kinds' objects, so for them the
-  `object` need only be a JSON object, shown as received:
-  `operator_enroll`, `operator_credential_add`,
-  `operator_role_binding_create`, `operator_role_binding_enable`
-  (and any kind the client does not know). Checking their shapes is left
-  to a later task. A malformed answer is exit 5.
+  built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)). Since S9b PR
+  5b, for `operator_role_binding_create` and
+  `operator_role_binding_enable` the `object` must be the binding of the
+  plan ([S9b PR 5b, the role binding writes, as
+  built](#s9b-pr-5b-the-role-binding-writes-as-built)); since S9b PR 5d,
+  for `operator_enroll` and `operator_credential_add`, at
+  `--expected-revision` 0, the operator and its credential, or the
+  credential, of the plan ([S9b PR 5d, enrollment and credential add, as
+  built](#s9b-pr-5d-enrollment-and-credential-add-as-built)). The client
+  has no read of any other kind's object (a kind it does not know
+  included), so for it the `object` need only be a JSON object, shown as
+  received. A malformed answer is exit 5.
 - **The waits**: cancel and reject are of the write class, approve of the
   approve class ([Timeouts](#timeouts)): `--idle-wait` defaults 60 and
   140, both waits from 51 and from 131 to 1,000,000,000. "No write the

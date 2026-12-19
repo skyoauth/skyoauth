@@ -70,7 +70,7 @@ use super::{
     json::{self, Value, member_in},
     keyset_write::KeysetPlan,
     policy_write::{POLICY_UPDATE_KIND, toggle_plan},
-    reads::Object,
+    reads::{MAX_ID_BYTES, Object, is_stored_id},
     role_write::{BindingPlan, ROLE_CREATE_KIND, ROLE_ENABLE_KIND},
     tls::ClientTls,
 };
@@ -544,8 +544,11 @@ pub(super) fn has_bounds(object: &Value) -> bool {
 /// Whether the trust source `object` is the source its operation's `plan`
 /// (a JSON object's text) names: its `id` the plan's `id` for a create,
 /// the plan's `source_id` for an update
-/// (`service/src/operation/source_plan.rs`). Nothing else of the plan is
-/// read, nor its shape checked.
+/// (`service/src/operation/source_plan.rs`), that ID one the store can
+/// hold ([`is_stored_id`], at most [`MAX_ID_BYTES`]:
+/// `service/migrations/0004_trust_binding_grant.sql` l.143-146), though
+/// the read's shape takes any text.
+/// Nothing else of the plan is read, nor its shape checked.
 fn is_planned_source(kind: &str, plan: &str, object: &Value) -> bool {
     let named = if kind == "trust_source_create" {
         "id"
@@ -555,6 +558,7 @@ fn is_planned_source(kind: &str, plan: &str, object: &Value) -> bool {
     json::parse(plan.as_bytes()).is_some_and(|plan| {
         plan.member(named)
             .and_then(Value::as_str)
+            .filter(|id| is_stored_id(id, MAX_ID_BYTES))
             .is_some_and(|id| object.member("id").and_then(Value::as_str) == Some(id))
     })
 }

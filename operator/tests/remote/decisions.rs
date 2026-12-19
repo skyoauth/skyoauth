@@ -867,6 +867,47 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
     }
 }
 
+// Mutants: a trust source approve's plan naming a source ID the store
+// cannot hold (empty, or over the column's 255 bytes) taken when the
+// answer names that ID too (the read's shape takes any text); one of 255
+// bytes refused.
+#[test]
+fn a_trust_source_approves_plan_names_a_stored_source() {
+    let [create, update] = TRUST_SOURCE_KINDS;
+    let shared = shared_body("trust_source");
+    assert!(shared.contains(r#""id":"tsrc_1""#));
+    for (kind, member, expected_revision, revision) in
+        [(create, "id", "0", "1"), (update, "source_id", "7", "8")]
+    {
+        let source = shared.replace(r#","revision":4}"#, &format!(r#","revision":{revision}}}"#));
+        let decision = Decision {
+            tenant: Some(value("ten_a")),
+            operation: value("op_tenant_1"),
+            kind: DecisionKind::Approve {
+                request_digest: RequestDigest::parse("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54")
+                    .unwrap(),
+                expected_revision: ExpectedRevision::parse(expected_revision).unwrap(),
+            },
+        };
+        let check = |id: &str| {
+            let plan =
+                format!(r#"{{"name":"n","{member}":"{id}","requester_credential_id":"crd_1"}}"#);
+            let object = source.replace(r#""id":"tsrc_1""#, &format!(r#""id":"{id}""#));
+            decision
+                .answer_planned(kind, &plan, 200, applied("op_tenant_1", &object).as_bytes())
+                .map(|_| ())
+        };
+        assert_eq!(check(&"i".repeat(255)), Ok(()), "{kind}");
+        for id in [String::new(), "i".repeat(256)] {
+            assert_eq!(
+                check(&id),
+                Err(RemoteError::WriteFailed(ReadFailure::Shape)),
+                "{kind} {id}"
+            );
+        }
+    }
+}
+
 // Mutants: the first connection's instance mismatch or malformed
 // operation read not ending the command (the second connection made, the
 // review shown); a malformed read taken for a refusal; an operation's
