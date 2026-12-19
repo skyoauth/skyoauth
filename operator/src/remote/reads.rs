@@ -9,7 +9,9 @@
 //! - An operation: `id` (1 to [`MAX_ID_BYTES`] bytes, the column's bound,
 //!   so a write's pending answer never names an empty one), `tenant_id`
 //!   (`null` on the instance routes, the
-//!   `--tenant` on the tenant's), `actor_id`, `kind`, `request_digest`,
+//!   `--tenant` on the tenant's), `actor_id`, `kind`, `request_digest`
+//!   (the digest's text as the service writes it, [`Kind::Digest`], so a
+//!   write's pending answer never names an empty or malformed one),
 //!   `expected_revision`, `expires_at`, `plan` (a string),
 //!   `outcome` (`pending`, `applied`, `cancelled` or `rejected`) and
 //!   `revision`.
@@ -79,7 +81,7 @@
 
 use super::{
     client::{ReadFailure, RemoteError},
-    config::{InstanceId, OperatorRole, PathValue},
+    config::{InstanceId, OperatorRole, PathValue, RequestDigest},
     json::{self, Value},
 };
 use crate::{identity::PUBLIC_IDENTITY_PREFIX, recovery::DEPLOYMENT_OPERATOR_ACTOR};
@@ -123,6 +125,16 @@ enum Kind {
     BoolOrNull,
     /// The lowercase hexadecimal text of at least one byte, or `null`.
     HexOrNull,
+    /// An operation's `request_digest`: canonical unpadded base64url of 32
+    /// bytes, 43 characters ([`RequestDigest::parse`], `--request-digest`'s
+    /// rule), the only text the service writes there: the stored 32 bytes
+    /// (`RequestDigest`, `service/src/operation/digest.rs`) through its
+    /// `base64url::encode` (`service/src/jwk/base64url.rs`), in an
+    /// operation read's body and a write's 202 alike
+    /// (`service/src/admin_http/operations.rs`, `OperationBody`). Not
+    /// recomputed here: an approve's check does that
+    /// ([`super::decide::recomputed_digest`]).
+    Digest,
     /// An array of strings.
     Texts,
     /// An array of strings, or `null`.
@@ -139,7 +151,7 @@ const OPERATION: [(&str, Kind); 10] = [
     ("tenant_id", Kind::TextOrNull),
     ("actor_id", Kind::Text),
     ("kind", Kind::Text),
-    ("request_digest", Kind::Text),
+    ("request_digest", Kind::Digest),
     ("expected_revision", Kind::Integer),
     ("expires_at", Kind::Integer),
     ("plan", Kind::Text),
@@ -1038,6 +1050,7 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::OperatorId, Value::String(text)) => is_operator_id(text),
         (Kind::Destination | Kind::Reference, Value::String(text)) => is_destination(text),
         (Kind::PublicIdentity, Value::String(text)) => is_public_identity(text),
+        (Kind::Digest, Value::String(text)) => RequestDigest::parse(text).is_ok(),
         (Kind::Time | Kind::TimeOrNull, Value::Number(text)) => {
             is_integer(text) && time(value).is_some()
         }
@@ -1085,6 +1098,37 @@ pub(super) fn is_integer(text: &str) -> bool {
         _ => false,
     };
     shortest && text.parse::<i64>().is_ok()
+}
+
+/// `operation`, an operation's JSON text, once with each `request_digest`
+/// the service never writes ([`Kind::Digest`]) in place of its own: empty,
+/// a character short, a character over, padded, with a character outside
+/// the alphabet (`+`, `/`, a space, a two-byte one in 43 bytes) and with a
+/// noncanonical last character. The write families' pending-answer tests
+/// and the reads' own.
+#[cfg(test)]
+pub(super) fn off_digests(operation: &str) -> Vec<String> {
+    const MEMBER: &str = "\"request_digest\":\"";
+    let start = operation.find(MEMBER).map(|at| at + MEMBER.len());
+    let end = start.and_then(|start| operation[start..].find('"').map(|length| start + length));
+    let (Some(start), Some(end)) = (start, end) else {
+        panic!("no request_digest in the operation");
+    };
+    let a = |count: usize| "A".repeat(count);
+    [
+        String::new(),
+        a(42),
+        a(44),
+        format!("{}=", a(43)),
+        format!("{}B", a(42)),
+        format!("+{}", a(42)),
+        format!("/{}", a(42)),
+        format!("{} ", a(42)),
+        format!("\u{e9}{}", a(41)),
+    ]
+    .iter()
+    .map(|digest| format!("{}{digest}{}", &operation[..start], &operation[end..]))
+    .collect()
 }
 
 #[cfg(test)]

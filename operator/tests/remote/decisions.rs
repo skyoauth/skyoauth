@@ -737,7 +737,9 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
 
 // Mutants: the first connection's instance mismatch or malformed
 // operation read not ending the command (the second connection made, the
-// review shown); a malformed read taken for a refusal.
+// review shown); a malformed read taken for a refusal; an operation's
+// empty or malformed `request_digest` taken by an approve, a cancel or a
+// reject.
 #[test]
 fn a_first_connection_that_fails_never_makes_the_second() {
     let fixture = fixture();
@@ -789,6 +791,52 @@ fn a_first_connection_that_fails_never_makes_the_second() {
         assert!(!error.is_unknown());
         assert!(decided.reviewed.is_empty(), "{outcome:?}");
         assert!(!decided.seen[1].handshake, "{outcome:?}");
+    }
+    // An operation whose `request_digest` is empty or malformed (a
+    // character short, a noncanonical last character) is of another shape
+    // for every decision: nothing reviewed, no second connection.
+    let digest = "ADLXFPdej2fUMHet8yKrWYW7ghkwLoSe-DV2TB3L8x0";
+    let operation = instance_operation();
+    assert!(operation.contains(digest));
+    let noncanonical = format!("{}1", &digest[..42]);
+    let decision = |kind| Decision {
+        tenant: None,
+        operation: value("op_instance_1"),
+        kind,
+    };
+    for decision in [
+        good_approve(),
+        decision(DecisionKind::Cancel),
+        decision(DecisionKind::Reject),
+    ] {
+        for off in ["", &digest[..42], &noncanonical] {
+            let decided = decide_with(
+                &decision,
+                WAITS,
+                vec![
+                    Script::Tls(
+                        good_server(&fixture),
+                        Reply::Exchanges(vec![
+                            kept_identity(INSTANCE),
+                            response("200 OK", &operation.replace(digest, off)),
+                        ]),
+                    ),
+                    Script::Tls(
+                        good_server(&fixture),
+                        Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", "{}")]),
+                    ),
+                ],
+            );
+            let error = decided.result.unwrap_err();
+            assert_eq!(
+                error,
+                RemoteError::RequestFailed(ReadFailure::Shape),
+                "{off}"
+            );
+            assert!(!error.is_refusal() && !error.is_unknown(), "{off}");
+            assert!(decided.reviewed.is_empty(), "{off}");
+            assert!(!decided.seen[1].handshake, "{off}");
+        }
     }
 }
 

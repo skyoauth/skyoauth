@@ -166,13 +166,15 @@ pub(crate) fn source_body(
 /// The string members of a trust source write's `--body` file that the
 /// service copies into the source it writes (`CreateBody::into_new` and
 /// `UpdateBody::into_changes`, `service/src/admin_http/sources.rs`), so an
-/// applied answer holds them as sent: each name with the file's string,
-/// escapes decoded, from the one scan ([`sent_strings`]). A member the
-/// file leaves out, or holds as no string, is not among them (the service
-/// refuses such a body, 400: its own answer), and none other is compared:
-/// `proof_bounds` (stored JSON rendered again: member order and number
-/// forms may differ), `audiences` and `algorithms` (stored order and
-/// duplicates not verified), nor a pending operation's plan.
+/// applied answer holds them as sent, as does a pending create's plan
+/// (`CreateSourcePlan::new`, `service/src/operation/source_plan.rs`): each
+/// name with the file's string, escapes decoded, from the one scan
+/// ([`sent_strings`]). A member the file leaves out, or holds as no
+/// string, is not among them (the service refuses such a body, 400: its
+/// own answer), and none other is compared: `proof_bounds` (stored JSON
+/// rendered again: member order and number forms may differ), `audiences`
+/// and `algorithms` (stored order and duplicates not verified), nor a
+/// pending update's plan.
 pub(crate) type Sent = Vec<(&'static str, String)>;
 
 /// The body sent for the `--body` file `file` of a trust source create:

@@ -37,8 +37,12 @@
 //! of the operation read's exact shape, its `tenant_id` the `--tenant`, of
 //! the write's kind, its `outcome` `pending`, its own `revision` 1 (a new
 //! operation), its `expected_revision` 0 for a create and
-//! `--expected-revision` (from 1) for an update, an update's `plan` of
-//! `source_id` `--source`. Each revision is
+//! `--expected-revision` (from 1) for an update, its `plan` a JSON
+//! object's text: an
+//! update's of `source_id` `--source`, a create's of the `name`, `kind`,
+//! `exact_issuer` and `status` the body holds as strings ([`Sent`], as the
+//! service copies them into the plan; an update's plan is not compared
+//! with the body). Each revision is
 //! compared as the exact integer, so a negative one never fits. Applied
 //! versus pending is decided by the answer's shape and status alone (D3), never
 //! by the write. Any other 2xx, or one of another shape, is
@@ -381,8 +385,13 @@ impl SourceWrite {
     /// service inserts it: of the write's kind, `outcome` `pending`, its
     /// own `revision` 1, its `expected_revision` 0 for a create (no target
     /// revision) and `--expected-revision` for an update (a stored
-    /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` (a
-    /// JSON object's text) has the `source_id` `--source`, sent with
+    /// source's, from 1: [`ExpectedRevision::is_stored`]), whose `plan` is
+    /// a JSON object's text (no other JSON value: the service renders an
+    /// object, `canonical_plan`) and has, for a create, the `name`, `kind`,
+    /// `exact_issuer` and `status` the body sends as strings ([`Sent`]:
+    /// `CreateSourcePlan::new`, `service/src/operation/source_plan.rs`,
+    /// copies each as the body holds it, escapes decoded) and, for an
+    /// update, the `source_id` `--source`, sent with
     /// `--acknowledge-widening` (without it, the service queues no update:
     /// [`Self::contradicted`]). A disable is never gated (the service
     /// applies it at once, `submit_disable_source`), nor is an update of
@@ -394,25 +403,29 @@ impl SourceWrite {
         {
             return false;
         }
-        let (kind, expected_revision, source) = match &self.target {
-            Target::Create { .. } => (CREATE_KIND, 0, None),
+        let (kind, expected_revision, source, sent) = match &self.target {
+            Target::Create { sent, .. } => (CREATE_KIND, 0, None, &sent[..]),
             Target::Update {
                 source,
                 expected_revision,
                 acknowledge_widening: true,
                 ..
             } if expected_revision.is_stored() => {
-                (UPDATE_KIND, expected_revision.get(), Some(source))
+                (UPDATE_KIND, expected_revision.get(), Some(source), &[][..])
             }
             Target::Update { .. } | Target::Disable { .. } => return false,
         };
         text(value, "kind") == Some(kind)
             && is_integer(value, "expected_revision", expected_revision)
-            && source.is_none_or(|source| {
-                text(value, "plan")
-                    .and_then(|plan| json::parse(plan.as_bytes()))
-                    .is_some_and(|plan| text(&plan, "source_id") == Some(source.as_str()))
-            })
+            && text(value, "plan")
+                .and_then(|plan| json::parse(plan.as_bytes()))
+                .filter(|plan| matches!(plan, Value::Object(_)))
+                .is_some_and(|plan| {
+                    source.is_none_or(|source| text(&plan, "source_id") == Some(source.as_str()))
+                        && sent
+                            .iter()
+                            .all(|(name, sent)| text(&plan, name) == Some(sent.as_str()))
+                })
     }
 }
 

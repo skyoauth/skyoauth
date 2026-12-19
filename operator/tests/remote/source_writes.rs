@@ -20,7 +20,9 @@
 //!   to `enabled` and the 202 to another update or a disable, whole or cut
 //!   off after it, contradict the service: exit 5 of their own failure;
 //!   the service's complete update body to `disabled` is applied;
-//! - an applied source holds the `name` sent, escapes decoded;
+//! - an applied source holds the `name` sent, escapes decoded, and a
+//!   pending create's plan the `name`, `kind`, `exact_issuer` and `status`
+//!   sent (the service's plan of a complete body);
 //! - an update whose `proof_bounds` nests 100 objects deep is sent as its
 //!   file holds it.
 //!
@@ -117,15 +119,37 @@ fn created() -> String {
     source.replace(r#","revision":4}"#, r#","revision":1}"#)
 }
 
+/// A complete create body (as `create_value`,
+/// `service/src/admin_http/sources.rs`), of an `uploaded_jwks` source: its
+/// `name` [`FILE`]'s, its strings escaped otherwise than the service
+/// writes them.
+const CREATE_FILE: &str = r#"{"name":"jwks-\u00e9-\"q\"-\\","kind":"uploaded_jwks","exact_issuer":"https:\/\/issuer.example\/a","discovery_url":null,"jwks_keyset_id":"tks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"proof_bounds":{"max_age_s":60},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"en\u0061bled"}"#;
+
+/// The plan of a pending create of [`CREATE_FILE`] as the service renders
+/// it (`CreateSourcePlan::to_plan`, `service/src/operation/source_plan.rs`,
+/// in its canonical text): every member of the new source `tsrc_1`, its
+/// `name` [`FILE`]'s, decoded.
+const CREATE_PLAN: &str = r#"{"algorithms":null,"assertion_profile":"reusable_jwt","audiences":["aud_a"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks-é-\"q\"-\\","proof_bounds":"{\"max_age_s\":60}","replay_mode":"single_use","requester_credential_id":"crd_1","review_timeout_ms":null,"reviewer_credential_ref":null,"stale_revocation_acknowledged":null,"status":"enabled","tenant_id":"ten_a","token_review_endpoint":null}"#;
+
 /// The service's pending `trust_source_update` of `ten_a` (expected
 /// revision 7: [`update_at`] 7's), or, for `trust_source_create`, as the
-/// service inserts a create's: expected revision 0, its digest recomputed.
+/// service inserts a create's: expected revision 0, its plan
+/// [`CREATE_PLAN`], its digest recomputed.
 fn operation(kind: &str) -> String {
-    let update = shared_body("operation_tenant");
     if kind == "trust_source_update" {
-        return update;
+        return shared_body("operation_tenant");
     }
-    let other = update
+    planned(kind, CREATE_PLAN)
+}
+
+/// The operation of [`operation`] of `kind` at expected revision 0, its
+/// plan `plan`, its digest recomputed.
+fn planned(kind: &str, plan: &str) -> String {
+    let update = shared_body("operation_tenant");
+    let start = update.find(r#""plan":""#).unwrap() + r#""plan":""#.len();
+    let end = update.find(r#"","outcome":"#).unwrap();
+    let quoted = plan.replace('\\', r"\\").replace('"', r#"\""#);
+    let other = format!("{}{quoted}{}", &update[..start], &update[end..])
         .replace("trust_source_update", kind)
         .replace(r#""expected_revision":7,"#, r#""expected_revision":0,"#);
     let read = Object::operation(
@@ -545,7 +569,9 @@ fn an_update_with_deep_bounds_is_sent() {
 // taken as pending; the pending operation's kind not checked against the
 // write's (a create's, an update's); the
 // revisions of the service's answers not checked (an applied source's,
-// a pending operation's expected revision).
+// a pending operation's expected revision); a pending create's plan not
+// compared with the body's `name`, `kind`, `exact_issuer` or `status`, or
+// compared before their escapes are decoded.
 #[test]
 fn a_202_is_pending_never_applied() {
     for (write, answer) in [
@@ -581,6 +607,32 @@ fn a_202_is_pending_never_applied() {
         let wrote = write_answered(&write, response(status, &pending(&answer)));
         let error = wrote.result.unwrap_err();
         assert_eq!(error, shape, "{status}");
+        assert!(error.is_unknown());
+        assert_eq!(wrote.seen.requests.len(), 2);
+    }
+    // A pending create's plan holds what the body sends as strings: the
+    // service's plan of the complete body, escapes decoded, is pending; a
+    // plan of another `name`, `kind`, `exact_issuer` or `status` was sent
+    // and contradicts the body: unknown (exit 5).
+    let complete = SourceWrite::create(value("ten_a"), CREATE_FILE.as_bytes(), true).unwrap();
+    let answer = |plan: &str| {
+        let created = planned("trust_source_create", plan);
+        response("202 Accepted", &pending(&created))
+    };
+    let wrote = write_answered(&complete, answer(CREATE_PLAN));
+    assert!(matches!(wrote.result, Ok(Written::Pending(_))));
+    for (from, to) in [
+        (r#"-\\""#, r#"-""#),
+        (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+        (r#"issuer.example/a""#, r#"issuer.example/b""#),
+        (r#""status":"enabled""#, r#""status":"disabled""#),
+        (CREATE_PLAN, "null"),
+    ] {
+        let plan = CREATE_PLAN.replace(from, to);
+        assert_ne!(plan, CREATE_PLAN);
+        let wrote = write_answered(&complete, answer(&plan));
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, shape, "{to}");
         assert!(error.is_unknown());
         assert_eq!(wrote.seen.requests.len(), 2);
     }

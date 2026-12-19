@@ -3,6 +3,7 @@ use crate::remote::{
     body::{FlagMember, MAX_BODY_BYTES, MAX_KEYSET_BODY_BYTES},
     client::ReadFailure,
     http::{MAX_WRITE_BODY_BYTES, Method},
+    reads::off_digests,
 };
 
 fn value(text: &str) -> PathValue {
@@ -510,7 +511,8 @@ fn an_applied_version_is_at_the_revision_the_service_writes() {
     refused(&disable(), 200, &applied(&quoted));
 }
 
-// Mutants: an empty operation `id` taken; the pending operation's kind,
+// Mutants: an empty operation `id`, or an empty or malformed
+// `request_digest`, taken; the pending operation's kind,
 // its expected revision (0 for a create, `--expected-revision` for an
 // enable, off by one) or its own revision (1) not checked; a disable's 202
 // taken as pending; an enable's 202 and 200 accepted for each other; a
@@ -606,6 +608,12 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
         ),
     ] {
         refused(&write, status, &body);
+    }
+    // An empty or malformed `request_digest`, none the service writes.
+    for (write, good) in [(create(true), &created), (enable(true), &enabled)] {
+        for operation in off_digests(good) {
+            refused(&write, 202, &pending(&operation));
+        }
     }
     // A disable is never gated: the service applies it at once, so a 202,
     // whatever its body, contradicts it, of the failure that names no flag

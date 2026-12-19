@@ -390,8 +390,9 @@ pub fn decide(
     // The review must be shown before the decision can be sent.
     review(&operation)?;
     decision.check(&operation)?;
-    let kind = text(&operation, "kind").unwrap_or_default().to_owned();
-    let plan = text(&operation, "plan").unwrap_or_default().to_owned();
+    // Borrowed from the reviewed operation, which outlives the decision.
+    let kind = text(&operation, "kind").unwrap_or_default();
+    let plan = text(&operation, "plan").unwrap_or_default();
     let certificate = first.end_entity().map(<[u8]>::to_vec);
     // The first connection ends (its `close_notify` was sent after the
     // operation read) before the second is made.
@@ -415,7 +416,7 @@ pub fn decide(
     // sent.
     second.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = second.write(&decision.request(), progress)?;
-    decision.answer_planned(&kind, &plan, status, answer.as_bytes())
+    decision.answer_planned(kind, plan, status, answer.as_bytes())
 }
 
 /// Whether an approve's `object` is the object of an operation of `kind`
