@@ -26,21 +26,20 @@
 //!    grant and binding writes");
 //! 3. for an update, reads the stored row and checks the caller's expected
 //!    revision (IR-022), and the compare-and-set of the write checks it
-//!    again; [`workload::disable_tenant`] and the checker tenant set
-//!    changes ([`workload::add_resource_server_checker_tenant`],
-//!    [`workload::remove_resource_server_checker_tenant`]) and the service
-//!    identity audience changes
-//!    ([`workload::add_service_identity_resource_server`],
-//!    [`workload::remove_service_identity_resource_server`]) read no stored
-//!    row and rely on that compare-and-set alone (an addition counts the
-//!    stored set's members at the expected revision for the list-set
-//!    bound, see "List sets", and a missing or stale row is left to the
-//!    compare-and-set), and so do
+//!    again; [`workload::disable_tenant`] and the removals from a checker's
+//!    tenants ([`workload::remove_resource_server_checker_tenant`]) and
+//!    from a service identity's audiences
+//!    ([`workload::remove_service_identity_resource_server`]) read no
+//!    stored row and rely on that compare-and-set alone, and so do
 //!    [`egress::enable_egress_entry`] and [`egress::disable_egress_entry`],
 //!    which change only `status` and need no stored column before it (an
 //!    enable applied at once checks the destination of the row it returns;
 //!    a pending one reads the stored row for its plan, see "Egress
-//!    allowlist");
+//!    allowlist"); the additions to those two sets
+//!    ([`workload::add_resource_server_checker_tenant`],
+//!    [`workload::add_service_identity_resource_server`]) read the owner's
+//!    revision with the set's count and return a missing or stale owner
+//!    after the tenant check (see "List sets");
 //! 4. for a create, takes the new object's ID from the [`IdGenerator`]
 //!    the request carries (IR-020, IR-022; T10.2), never from the caller,
 //!    after every check of the request's input (a checker's key is derived
@@ -52,7 +51,22 @@
 //!    [`workload::disable_service_grant`], one statement
 //!    of its own that sets only `status` and `revision`, so the other
 //!    columns are not read into Rust and written back (a `jsonb` number an
-//!    `f64` cannot hold is kept as stored); the egress entry writers'
+//!    `f64` cannot hold is kept as stored); these four and the list
+//!    removals ([`workload::remove_service_identity_resource_server`],
+//!    [`workload::remove_service_grant_binding`],
+//!    [`workload::remove_service_grant_resource_server`]) read the stored
+//!    row (step 3, if they read one) and their answer with the object's
+//!    free-form `jsonb` member rendered from its text
+//!    ([`Rendered`](crate::persistence::registry::Rendered), the trust
+//!    sources' rule), so a stored member that does not decode (nesting of
+//!    128 levels or more: only a row written
+//!    outside the service holds one) stops none of these incident writes
+//!    (a number beyond `f64` range is clamped and still renders; `rendered`
+//!    is false only for a member that still fails to parse after clamping,
+//!    which is then replaced by its default), and their answer's
+//!    `rendered` is false for such a member (the list additions, widening
+//!    and no incident path, read it strictly, so such a member refuses
+//!    them); the egress entry writers'
 //!    registry status update sets only those two columns too;
 //!    [`workload::disable_principal_binding`] writes the stored columns
 //!    back through the registry writer, since a binding's `jsonb` holds
@@ -562,7 +576,9 @@
 //! an addition and a removal alike.
 //!
 //! A grant list-set change reads the stored grant and checks its revision
-//! and mode as an update does; an addition then checks the list-set bound
+//! and mode as an update does (a removal reads it, and its answer, with
+//! `resource_constraints` rendered, an addition strictly: see step 5 of
+//! the overview); an addition then checks the list-set bound
 //! (see "List sets") and passes the gate; then the tenant row
 //! `FOR SHARE`, the registry's list statement and a read of the written
 //! grant for the event. The removal of a grant's last binding is refused
