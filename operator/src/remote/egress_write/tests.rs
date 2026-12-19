@@ -490,3 +490,74 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
         assert_eq!(write.answer(204, b"").err(), Some(SHAPE));
     }
 }
+
+// Mutants: a 2xx to a create of a destination the column cannot hold
+// (empty, over 2048 bytes, a space, a tab, a control character), which
+// the service refuses, taken for an unacknowledged write's contradiction
+// or, failed after its status line, for that failure; a destination the
+// column holds (at the bound) taken for one it cannot; another status
+// taken for a 2xx.
+#[test]
+fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
+    let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
+    let over = "a".repeat(MAX_DESTINATION_BYTES + 1);
+    let answers = |destination: &str| {
+        let entry = format!(
+            r#"{{"id":"egr_9","purpose":"jwks","exact_destination":"{destination}","status":"enabled","revision":1}}"#
+        );
+        [
+            (201, applied(&entry)),
+            (200, applied(&entry)),
+            (
+                202,
+                pending(&operation(
+                    EGRESS_CREATE_KIND,
+                    "0",
+                    &plan("egr_9", "enabled"),
+                )),
+            ),
+            (204, Vec::new()),
+        ]
+    };
+    for destination in [
+        "",
+        over.as_str(),
+        "https://jwks.example/a b",
+        "https://jwks.example/a\tb",
+        "https://jwks.example/a\u{85}b",
+    ] {
+        for acknowledge_widening in [false, true] {
+            let write =
+                EgressWrite::create(EgressPurpose::Jwks, destination, true, acknowledge_widening)
+                    .unwrap();
+            for (status, body) in answers(destination) {
+                assert_eq!(
+                    write.answer(status, &body).err(),
+                    Some(SHAPE),
+                    "{status} {acknowledge_widening}"
+                );
+            }
+            for seen in [Seen::Success, Seen::Pending] {
+                assert_eq!(write.failed(cut, seen), SHAPE, "{seen:?}");
+            }
+            assert_eq!(write.failed(cut, Seen::Other), cut);
+        }
+    }
+    // At the bound the column holds the destination: an unacknowledged
+    // create's 2xx is the contradiction, an acknowledged one's failure
+    // after its status line that failure.
+    let at = "a".repeat(MAX_DESTINATION_BYTES);
+    let write = EgressWrite::create(EgressPurpose::Jwks, &at, true, false).unwrap();
+    for (status, body) in answers(&at) {
+        assert_eq!(
+            write.answer(status, &body).err(),
+            Some(UNACKNOWLEDGED),
+            "{status}"
+        );
+    }
+    let write = EgressWrite::create(EgressPurpose::Jwks, &at, true, true).unwrap();
+    assert!(is_applied(write.answer(201, &answers(&at)[0].1)));
+    for seen in [Seen::Success, Seen::Pending] {
+        assert_eq!(write.failed(cut, seen), cut, "{seen:?}");
+    }
+}

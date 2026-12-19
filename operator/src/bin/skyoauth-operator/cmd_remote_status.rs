@@ -1218,7 +1218,9 @@ pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
 
 /// [`contradicted!`] for an egress allowlist create or enable sent without
 /// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
-/// instance's allowlist and operations, listed without `--tenant`.
+/// instance's allowlist and operations, listed without `--tenant`. A 2xx
+/// to a create whose destination the column cannot hold is not this one
+/// but an answer not of the route's shape ([`ReadFailure::Shape`]).
 const EGRESS_CONTRADICTED: &str = contradicted!(
     "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
      never does (it refuses every unacknowledged egress allowlist create and enable)",

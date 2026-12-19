@@ -16,49 +16,7 @@
 //! run is checked as `super::remote::remote` checks one, and a failure
 //! prints no byte of the answer.
 
-use std::ffi::OsString;
-
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, read_command, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
-
-/// `remote FAMILY COMMAND` at [`ENDPOINT`] with files that do not exist,
-/// then `more`.
-fn unread(family: &str, command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    read_command(
-        &["remote", family, command],
-        ENDPOINT,
-        [&none, &none, &none],
-        more,
-    )
-}
-
-/// The run of a read whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(name: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: {name} needs a Unix system: the first release is Linux \
-                 only\n{HINT}"
-            ),
-        }
-    }
-}
+use super::remote::{parsed, remote, unread, usage};
 
 /// `arguments` with `value` at `at`.
 fn with<'a>(arguments: &[&'a str], at: usize, value: &'a str) -> Vec<&'a str> {
@@ -140,8 +98,14 @@ fn each_operator_read_takes_its_own_flags_each_once() {
             .flat_map(|(flag, value)| [*flag, *value])
             .collect();
         let needed = &all[..2 * required];
-        assert_eq!(remote(&unread(family, command, needed), &[]), parsed(&name));
-        assert_eq!(remote(&unread(family, command, &all), &[]), parsed(&name));
+        assert_eq!(
+            remote(&unread(family, command, needed), &[]),
+            parsed(family, command)
+        );
+        assert_eq!(
+            remote(&unread(family, command, &all), &[]),
+            parsed(family, command)
+        );
         // Each required ID left out.
         for (index, (flag, _)) in own[..required].iter().enumerate() {
             let mut more = needed.to_vec();
@@ -157,7 +121,7 @@ fn each_operator_read_takes_its_own_flags_each_once() {
             for value in [long.as_str(), "x", "-x", "a--"] {
                 assert_eq!(
                     remote(&unread(family, command, &given(value)), &[]),
-                    parsed(&name),
+                    parsed(family, command),
                     "{name} {flag} {value}"
                 );
             }
@@ -166,7 +130,7 @@ fn each_operator_read_takes_its_own_flags_each_once() {
             joined.splice(2 * index..2 * index + 2, [equals.as_str()]);
             assert_eq!(
                 remote(&unread(family, command, &joined), &[]),
-                parsed(&name),
+                parsed(family, command),
                 "{name} {equals}"
             );
             for value in [
@@ -294,7 +258,7 @@ mod unix {
         cli::{
             Run,
             remote::{
-                INSTANCE, UNCHANGED_NEXT, read_command,
+                INSTANCE, UNCHANGED_NEXT, remote_command,
                 unix::{Files, ask_read, failed, json_ok, ok, request, shared, tls_fixture},
             },
         },
@@ -307,11 +271,6 @@ mod unix {
     // character; `credentials_page`, short, its `next` null;
     // `role_binding_instance`, `role_binding_tenant`; and
     // `operator_roles_page`, full, two instance bindings.
-
-    /// The words of `remote FAMILY COMMAND`.
-    fn words<'a>(family: &'a str, command: &'a str) -> [&'a str; 3] {
-        ["remote", family, command]
-    }
 
     /// The exit 6 of `name`'s shape failure.
     fn unchanged(name: &str) -> Run {
@@ -435,24 +394,15 @@ mod unix {
     #[test]
     fn each_operator_read_sends_its_request_and_prints_its_answer() {
         for (family, command, more, body, path, text) in printed() {
-            let (run, seen, host) = ask_read(
-                &words(family, command),
-                &more,
-                response("200 OK", &body),
-                &[],
-            );
+            let (run, seen, host) =
+                ask_read(family, command, &more, response("200 OK", &body), &[]);
             assert_eq!(run, ok(text.clone()), "{family} {command}");
             assert_eq!(seen.requests[1], request(&host, path), "{family} {command}");
             assert!(!seen.requests.concat().windows(5).any(|w| w == b"limit"));
 
             let mut json = more.clone();
             json.push("--json");
-            let (run, _, _) = ask_read(
-                &words(family, command),
-                &json,
-                response("200 OK", &body),
-                &[],
-            );
+            let (run, _, _) = ask_read(family, command, &json, response("200 OK", &body), &[]);
             assert_eq!(run, json_ok(&body), "{family} {command}");
 
             if command == "list" {
@@ -460,12 +410,8 @@ mod unix {
                 for after in [["--after", "a"], ["--after=a", "--json"]] {
                     let mut flags = more.clone();
                     flags.extend(after);
-                    let (run, seen, host) = ask_read(
-                        &words(family, command),
-                        &flags,
-                        response("200 OK", &body),
-                        &[],
-                    );
+                    let (run, seen, host) =
+                        ask_read(family, command, &flags, response("200 OK", &body), &[]);
                     assert_eq!(run.code, 0, "{family} {run:?}");
                     assert_eq!(
                         seen.requests[1],
@@ -477,7 +423,8 @@ mod unix {
         }
         let shown: Value = serde_json::from_str(
             &ask_read(
-                &words("credentials", "get"),
+                "credentials",
+                "get",
                 &["--operator", "adm_1", "--credential", "crd_1", "--json"],
                 response("200 OK", &shared("credential")),
                 &[],
@@ -498,12 +445,7 @@ mod unix {
             ("operator-roles", &[], "operator_roles"),
         ] {
             let empty = format!(r#"{{"{name}":[],"next":null}}"#);
-            let (run, _, _) = ask_read(
-                &words(family, "list"),
-                more,
-                response("200 OK", &empty),
-                &[],
-            );
+            let (run, _, _) = ask_read(family, "list", more, response("200 OK", &empty), &[]);
             assert_eq!(run, ok(format!("{name}: 0\nnext: null\nresult: ok\n")));
         }
     }
@@ -793,12 +735,7 @@ mod unix {
             ),
         ]);
         for (family, command, more, body) in &cases {
-            let (run, _, _) = ask_read(
-                &words(family, command),
-                more,
-                response("200 OK", body),
-                &hidden,
-            );
+            let (run, _, _) = ask_read(family, command, more, response("200 OK", body), &hidden);
             assert_eq!(
                 run,
                 unchanged(&format!("remote {family} {command}")),
@@ -834,12 +771,7 @@ mod unix {
                 binding("arb_1", "client_admin", r#""ten_a""#),
             ),
         ] {
-            let (run, _, _) = ask_read(
-                &words(family, command),
-                more,
-                response("200 OK", &body),
-                &[],
-            );
+            let (run, _, _) = ask_read(family, command, more, response("200 OK", &body), &[]);
             assert_eq!(run.code, 0, "{body} {run:?}");
         }
     }
@@ -876,7 +808,7 @@ mod unix {
         ] {
             for (status, code) in refusals {
                 let error = response(status, &format!("{{\"error\":\"{code}\"}}"));
-                let (run, seen, _) = ask_read(&words(family, command), more, error, &["adm_1"]);
+                let (run, seen, _) = ask_read(family, command, more, error, &["adm_1"]);
                 assert_eq!(
                     run,
                     failed(
@@ -919,8 +851,9 @@ mod unix {
             ));
             let host = server.endpoint();
             let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-            let arguments = read_command(
-                &words(family, command),
+            let arguments = remote_command(
+                family,
+                command,
                 &host,
                 [&paths[0], &paths[1], &paths[2]],
                 more,

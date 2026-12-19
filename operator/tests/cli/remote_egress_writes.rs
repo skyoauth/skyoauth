@@ -16,15 +16,10 @@
 //! checked as `super::remote::remote` checks one, and no run prints the
 //! destination.
 
-use std::ffi::OsString;
+use super::remote::{parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "egress-allowlist";
 
 /// A create's flags that make it parse.
 const CREATE: [&str; 6] = [
@@ -38,61 +33,6 @@ const CREATE: [&str; 6] = [
 
 /// An enable's or a disable's flags that make it parse.
 const STATUS: [&str; 4] = ["--entry", "egr_1", "--expected-revision", "7"];
-
-/// `remote egress-allowlist COMMAND` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn egress<S: AsRef<std::ffi::OsStr>>(
-    command: &str,
-    endpoint: &str,
-    files: [&OsString; 3],
-    more: &[S],
-) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = [
-        "remote",
-        "egress-allowlist",
-        command,
-        "--endpoint",
-        endpoint,
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(|value| value.as_ref().to_owned()));
-    arguments
-}
-
-/// [`egress`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    egress(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote egress-allowlist {command} needs a Unix system: the \
-                 first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
 
 /// `flags` without the flag `flag` and its value.
 fn without<'a>(flags: &[&'a str], flag: &str) -> Vec<&'a str> {
@@ -114,9 +54,15 @@ fn without<'a>(flags: &[&'a str], flag: &str) -> Vec<&'a str> {
 #[test]
 fn each_egress_write_takes_its_own_flags() {
     hidden_destination_parse();
-    assert_eq!(remote(&unread("create", &CREATE), &[]), parsed("create"));
+    assert_eq!(
+        remote(&unread(FAMILY, "create", &CREATE), &[]),
+        parsed(FAMILY, "create")
+    );
     for command in ["enable", "disable"] {
-        assert_eq!(remote(&unread(command, &STATUS), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(FAMILY, command, &STATUS), &[]),
+            parsed(FAMILY, command)
+        );
     }
     let ack = "--acknowledge-widening";
     for command in ["create", "enable"] {
@@ -126,22 +72,25 @@ fn each_egress_write_takes_its_own_flags() {
             STATUS.to_vec()
         };
         more.push(ack);
-        assert_eq!(remote(&unread(command, &more), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            parsed(FAMILY, command)
+        );
         more.push(ack);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage("--acknowledge-widening is given more than once")
         );
     }
     let mut more = STATUS.to_vec();
     more.push(ack);
     assert_eq!(
-        remote(&unread("disable", &more), &[]),
+        remote(&unread(FAMILY, "disable", &more), &[]),
         usage("remote egress-allowlist disable has no flag --acknowledge-widening")
     );
     for flag in ["--purpose", "--exact-destination", "--status"] {
         assert_eq!(
-            remote(&unread("create", &without(&CREATE, flag)), &[]),
+            remote(&unread(FAMILY, "create", &without(&CREATE, flag)), &[]),
             usage(&format!("{flag} is required")),
             "{flag}"
         );
@@ -149,7 +98,7 @@ fn each_egress_write_takes_its_own_flags() {
     for command in ["enable", "disable"] {
         for flag in ["--entry", "--expected-revision"] {
             assert_eq!(
-                remote(&unread(command, &without(&STATUS, flag)), &[]),
+                remote(&unread(FAMILY, command, &without(&STATUS, flag)), &[]),
                 usage(&format!("{flag} is required")),
                 "{command} {flag}"
             );
@@ -157,30 +106,36 @@ fn each_egress_write_takes_its_own_flags() {
         let mut more = STATUS.to_vec();
         more[3] = "0";
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(
                 "--expected-revision must be at least 1 for an update, enable or disable: a \
                  stored object starts at revision 1"
             )
         );
         more[3] = "1";
-        assert_eq!(remote(&unread(command, &more), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            parsed(FAMILY, command)
+        );
         more[1] = "Egr_1";
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage("--entry is refused: not 1 to 128 bytes of 0-9, a-z, _ and -")
         );
     }
     for purpose in ["oidc_discovery", "jwks", "token_review"] {
         let mut more = CREATE.to_vec();
         more[1] = purpose;
-        assert_eq!(remote(&unread("create", &more), &[]), parsed("create"));
+        assert_eq!(
+            remote(&unread(FAMILY, "create", &more), &[]),
+            parsed(FAMILY, "create")
+        );
     }
     for purpose in ["JWKS", "oidc-discovery", "jwks ", "x"] {
         let mut more = CREATE.to_vec();
         more[1] = purpose;
         assert_eq!(
-            remote(&unread("create", &more), &[]),
+            remote(&unread(FAMILY, "create", &more), &[]),
             usage("--purpose must be oidc_discovery, jwks or token_review"),
             "{purpose:?}"
         );
@@ -191,13 +146,16 @@ fn each_egress_write_takes_its_own_flags() {
             "--exact-destination=https://k8s.example/a=b",
             &format!("--status={status}"),
         ];
-        assert_eq!(remote(&unread("create", &flags), &[]), parsed("create"));
+        assert_eq!(
+            remote(&unread(FAMILY, "create", &flags), &[]),
+            parsed(FAMILY, "create")
+        );
     }
     for status in ["Enabled", "on", "enable", " disabled"] {
         let mut more = CREATE.to_vec();
         more[5] = status;
         assert_eq!(
-            remote(&unread("create", &more), &[]),
+            remote(&unread(FAMILY, "create", &more), &[]),
             usage("--status must be enabled or disabled"),
             "{status:?}"
         );
@@ -215,7 +173,7 @@ fn each_egress_write_takes_its_own_flags() {
         let mut more = own.to_vec();
         more.extend([flag, "x"]);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(&format!(
                 "remote egress-allowlist {command} has no flag {flag}"
             )),
@@ -226,14 +184,17 @@ fn each_egress_write_takes_its_own_flags() {
         let mut more = STATUS.to_vec();
         more.extend([flag, "50"]);
         assert_eq!(
-            remote(&unread("enable", &more), &[]),
+            remote(&unread(FAMILY, "enable", &more), &[]),
             usage(&format!(
                 "{flag} is out of range: 51 to 1000000000 seconds for this command"
             )),
             "{flag}"
         );
         more[5] = "51";
-        assert_eq!(remote(&unread("enable", &more), &[]), parsed("enable"));
+        assert_eq!(
+            remote(&unread(FAMILY, "enable", &more), &[]),
+            parsed(FAMILY, "enable")
+        );
     }
 }
 
@@ -243,7 +204,7 @@ fn hidden_destination_parse() {
     more[3] = "https://sentinel.example/";
     more[5] = "on";
     assert_eq!(
-        remote(&unread("create", &more), &[]),
+        remote(&unread(FAMILY, "create", &more), &[]),
         usage("--status must be enabled or disabled")
     );
 }
@@ -293,12 +254,12 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::{CREATE, INSTANCE, STATUS, egress};
+    use super::{CREATE, FAMILY, STATUS};
     use crate::{
         cli::{
             Run,
             remote::{
-                remote,
+                ENDPOINT, INSTANCE, NONE, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
                 usage,
             },
@@ -391,7 +352,13 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = egress(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let arguments = remote_command(
+            FAMILY,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
         let mut hidden = files.hidden.clone();
         hidden.push(host);
         if instance == INSTANCE {
@@ -641,6 +608,55 @@ mod unix {
         assert_eq!(printed.code, 0, "{printed:?}");
     }
 
+    // Mutants: a 2xx to a create of a destination the column cannot hold
+    // (a space, a tab, a control character; an empty value is a usage
+    // error), which the service refuses, given the
+    // contradiction's text (without the flag) or taken as applied, pending
+    // or cut off (with it), or given another exit or reconcile.
+    #[test]
+    fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
+        let created = response("201 Created", &applied(&entry("egr_3", "enabled", 1)));
+        let mut cut = created.clone();
+        cut.truncate(cut.len() - 5);
+        let queued = response("202 Accepted", &pending("operation_egress_create").0);
+        for destination in [
+            "https://jwks.example/a b",
+            "https://jwks.example/a\tb",
+            "https://jwks.example/a\u{7f}b",
+        ] {
+            for (more, answer) in [
+                (&[][..], created.clone()),
+                (&[][..], queued.clone()),
+                (&["--acknowledge-widening"][..], created.clone()),
+                (&["--acknowledge-widening"][..], cut.clone()),
+                (&["--acknowledge-widening"][..], queued.clone()),
+            ] {
+                let mut flags = create_flags("enabled");
+                flags[3] = destination.to_owned();
+                flags.extend(more.iter().map(|flag| (*flag).to_owned()));
+                let (printed, seen) = run_at("create", &flags[..], INSTANCE, answer);
+                assert_eq!(printed.code, 5, "{destination:?} {more:?}: {printed:?}");
+                assert!(printed.stdout.is_empty());
+                assert!(
+                    printed.stderr.starts_with(
+                        "skyoauth-operator: remote egress-allowlist create: the write was sent, \
+                         but its response is not of the route's shape\n"
+                    ),
+                    "{printed:?}"
+                );
+                assert!(!printed.stderr.contains("2xx"), "{printed:?}");
+                let reconcile = if more.is_empty() {
+                    "\nWithout --acknowledge-widening the service refuses every egress allowlist \
+                     create before it writes anything"
+                } else {
+                    "\nReconcile first: wait until the request has settled"
+                };
+                assert!(printed.stderr.contains(reconcile), "{printed:?}");
+                assert_eq!(seen.requests.len(), 2);
+            }
+        }
+    }
+
     const WIDENING: &str = "this write widens access: review it, then repeat with \
                             --acknowledge-widening";
     const STALE: &str = "if an earlier attempt of this write may have committed, read the entry \
@@ -824,8 +840,8 @@ mod unix {
     fn a_destination_is_refused_before_any_file_is_read() {
         let mut more: Vec<OsString> = CREATE.iter().map(OsString::from).collect();
         more[3] = OsString::from_vec(b"https://jwks.example/\xff".to_vec());
-        let none = OsString::from("no-such-file");
-        let arguments = egress("create", super::ENDPOINT, [&none, &none, &none], &more[..]);
+        let none = OsString::from(NONE);
+        let arguments = remote_command(FAMILY, "create", ENDPOINT, [&none, &none, &none], &more);
         assert_eq!(
             remote(&arguments, &[]),
             usage("--exact-destination is not UTF-8")
@@ -839,7 +855,8 @@ mod unix {
             let mut more: Vec<&str> = CREATE.to_vec();
             more[3] = destination;
             more.push("--acknowledge-widening");
-            let arguments = egress("create", super::ENDPOINT, [&none, &none, &none], &more[..]);
+            let arguments =
+                remote_command(FAMILY, "create", ENDPOINT, [&none, &none, &none], &more);
             let printed = remote(&arguments, &["aaaaaaaaaa".to_owned()]);
             assert_eq!(printed.code, code);
             let expected = if destination.len() == over.len() {
@@ -875,7 +892,8 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = egress(
+        let arguments = remote_command(
+            FAMILY,
             "disable",
             &host,
             [&paths[0], &paths[1], &paths[2]],

@@ -40,7 +40,13 @@
 //! and `status` those sent, an enable's `entry_id` the `--entry` (its
 //! other members are the stored entry's, compared with nothing). Any other
 //! 2xx, or one of another shape, is [`RemoteError::WriteFailed`] with
-//! [`ReadFailure::Shape`]: exit 5. A response with a 2xx (success) status
+//! [`ReadFailure::Shape`]: exit 5. So is a response with a 2xx (success)
+//! status, whole or failed after its status line, to a create whose
+//! destination the column cannot hold ([`is_destination`]: empty, over
+//! 2048 bytes, or with an ASCII whitespace or a control character), with
+//! the flag or without: the service refuses it (400 `invalid_request`,
+//! 422 `widening_not_acknowledged` first without the flag), so no 2xx is
+//! its answer. Else a response with a 2xx status
 //! to a create or an enable sent without `--acknowledge-widening`, whole
 //! or failed after its status line, is exit 5 of
 //! [`ReadFailure::Unacknowledged`]: the service refuses every such write
@@ -237,7 +243,10 @@ impl EgressWrite {
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5. Any 2xx to a create or an enable sent
+    /// other status or shape, and for any 2xx to a create whose destination
+    /// the column cannot hold (`is_destination`, `remote/reads.rs`): exit
+    /// 5. Else any 2xx to
+    /// a create or an enable sent
     /// without `--acknowledge-widening` is exit 5 of
     /// [`ReadFailure::Unacknowledged`], a 202 to a disable of
     /// [`ReadFailure::NeverPending`].
@@ -258,16 +267,26 @@ impl EgressWrite {
     }
 
     /// The failure that a response of the status `seen` (whole, or what
-    /// was received of it) shows: any 2xx (success) status to a create or
-    /// an enable sent without `--acknowledge-widening`
+    /// was received of it) shows: any 2xx (success) status to a create
+    /// whose destination the column cannot hold ([`is_destination`]: the
+    /// service refuses it, 400 `invalid_request` with the flag, 422
+    /// `widening_not_acknowledged` without, so no 2xx is its answer),
+    /// [`ReadFailure::Shape`], with the flag or without; any 2xx to a
+    /// create or an enable sent without `--acknowledge-widening`
     /// ([`Self::is_unacknowledged`]: `service/src/admin/egress.rs`, the
     /// gate's `widening_mode` before any entry is read),
     /// [`ReadFailure::Unacknowledged`]; the 202 (pending) to a disable,
     /// which the service applies at once and never queues (it takes no
     /// flag), [`ReadFailure::NeverPending`]; else none. A 201, 200 or 202
     /// to a write sent with the flag is the service's.
-    const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
+    fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match (&self.target, seen) {
+            (
+                Target::Create {
+                    exact_destination, ..
+                },
+                Seen::Success | Seen::Pending,
+            ) if !is_destination(exact_destination) => Some(ReadFailure::Shape),
             (_, Seen::Success | Seen::Pending) if self.is_unacknowledged() => {
                 Some(ReadFailure::Unacknowledged)
             }

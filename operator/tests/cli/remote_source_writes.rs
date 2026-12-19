@@ -338,24 +338,13 @@ mod unix {
             Run,
             remote::{
                 remote,
-                unix::{Files, failed, tls_fixture},
+                unix::{Files, failed, shared, tls_fixture},
             },
         },
         remote::exchange::{
             OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, kept_identity, response,
         },
     };
-
-    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`).
-    fn shared(name: &str) -> String {
-        let text = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
 
     /// The `--body` file's text, a synthetic one (the service refuses a body
     /// of only a `name`, 400: its own answer), for the escapes it holds:
