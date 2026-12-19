@@ -634,7 +634,10 @@ fn a_2xx_to_an_unacknowledged_write_contradicts_the_service() {
         let wrote = write_answered(&enroll(false), refused[..at].to_vec());
         assert_eq!(wrote.result.unwrap_err(), cut_off, "{at}");
     }
-    for write in [enroll(false), add(false), enroll(true)] {
+    // The unacknowledged writes only: the service's gate refuses no
+    // acknowledged write `widening_not_acknowledged` (`widening_mode`,
+    // `service/src/admin/mod.rs`).
+    for write in [enroll(false), add(false)] {
         let wrote = write_answered(&write, refused.clone());
         assert_eq!(
             wrote.result.unwrap_err(),
