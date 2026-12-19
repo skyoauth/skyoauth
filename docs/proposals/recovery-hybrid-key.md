@@ -47,7 +47,8 @@ from one of its picks it says so (section 10).
     short in [Appendix B](#appendix-b-alternatives-for-the-alpha-tagging-decision).
   - PR 1's direct dependency is approved by the lead: `aws-lc-rs` direct
     in the operator and the service, no version bump, the lock gaining
-    dependency edges only, shown in PR 1's lock diff (section 9).
+    dependency edges only, shown in PR 1's lock diff (section 9; PR 1
+    is PR 1a since the split of the second revision).
 - **The owner, 2026-12-11** (relayed by the lead; T13.11 in
   [the tasks](../skyoauth-tasks.md)): the scheme is a "hybrid ML-DSA-87 +
   ECDSA P-384 (CNSA 2.0 aligned)", a **release gate**, not a milestone
@@ -165,10 +166,12 @@ total   200
   above is a content refusal (exit 1).
 - **What an error prints.** Fixed text, never a key byte, an offset, a
   length or a hex digit. **proposed (pick)**, three texts:
-  `--key-file: unknown key file version` (the first line is not the
-  header, so a future version is told apart from a damaged file),
+  `--key-file: unknown key file version` (only when the file starts
+  with `skyoauth-recovery-key-v` but its first line is not this
+  version's header, so a future version is told apart from a damaged
+  file; revised 2026-12-19),
   `--key-file: the file is not a recovery key file` (any other layout
-  error), `--key-file: the key is not valid` (a seed or scalar the
+  error, a file without that prefix included), `--key-file: the key is not valid` (a seed or scalar the
   provider refuses). The seed file's rule of one message for every
   content error is kept within each class.
 - **File checks**, unchanged from the seed file (the artifacts proposal,
@@ -177,6 +180,13 @@ total   200
   mode `0600` exactly; Linux only (the first release's platform rule,
   tasks §8 "Platforms of the first release"). The code is shared with the
   seed file's reader **proposed (pick)**.
+- **Where the code lives** (revised 2026-12-19). The parsers of the key
+  file and the public key file (bytes to keys) are in the **library**
+  crate, `skyoauth_operator::recovery`, where its tests and the
+  binary's commands use them; only the file-system checks and the
+  bounded read stay in the binary, beside today's `seed_file.rs`. A
+  parser in the binary that only some commands call would be dead code
+  in the others' build paths and fail `clippy -D warnings`.
 - **In memory.** The read buffer, the decoded seed and the decoded
   scalar are `Zeroizing` arrays of fixed size, decoded in place (no
   growable buffer that reallocates and leaves copies), and dropped as
@@ -265,22 +275,34 @@ total   2695   (5390 lowercase hex digits)
   the last 2560 bytes of the ML-DSA-87 key: 8 polynomials of 256
   coefficients, 2048 coefficients of 10 bits each, packed
   little-endian, 4 coefficients in 5 bytes (FIPS 204 `pkEncode`,
-  `SimpleBitPack`). The Wycheproof zero-`t1` forgery (its zero public
-  key test; test 66, a valid signature under such a key, verified by the
-  spike) verifies under **any** key whose `t1` coefficients are all 0 or
-  1023, so all-`0xff` `t1` bytes as well as all-zero ones (the lead's
-  review; this revision ran no build to re-check it). The rule: a key is
-  refused unless at least 1024 of its 2048 `t1` coefficients lie outside
-  {0, 1, 1022, 1023}. An honestly generated key has about 2040 such
-  coefficients (4 of 1024 values are excluded); the lowest count the
-  lead measured over 300 generated keys is 2035, so the threshold never
-  refuses a generated key in practice. It applies at every enrollment
-  point and at verify (the user's 2026-11-24 weak-key rule, applied to
-  the pair). It is an **accident guard**, against a damaged, truncated,
-  zero-filled or hand-made key, not a FIPS 204 validation: FIPS 204
-  defines no public-key validation beyond the length, and no count of
-  coefficients makes an arbitrary key safe. A P-384 point is fully
-  validated by step 4.
+  `SimpleBitPack`). **Why** (revised again 2026-12-19, correcting the
+  first revision's wording): a signature is bound to its own key, since
+  `mu` hashes `tr = H(pk)`, so the Wycheproof zero-`t1` test's signature
+  (test 66, verified by the spike) verifies under that key only, not
+  under other weak keys. What holds is that **each** key whose `t1`
+  coefficients all lie in {0, 1023} has its **own** trivial forgery:
+  `z = 0`, `h = 0` and `c~ = H(mu || w1Encode(0))`, since `t1 * 2^d` is
+  then 0 or `-1` modulo `q` in every coefficient and `w1` comes out zero.
+  The lead verified such forgeries for all-zero `t1`, all-`0xff` `t1`
+  bytes (every coefficient 1023) and mixes of 0 and 1023; this revision
+  ran no build. The rule: a key is refused unless at least 1024 of its
+  2048 `t1` coefficients lie outside {0, 1, 1022, 1023}. In an honestly
+  generated key, 0 and 1023 occur at half the weight of the other values
+  (the rounding of `Power2Round` at the ends of the range), so about 3
+  of every 1024 coefficient values, about 6 of the 2048 coefficients,
+  fall in the excluded set, and about 2042 lie outside; the lowest count
+  the lead measured over 300 generated keys, 2035, agrees, so the
+  threshold never refuses a generated key in practice. It applies at
+  every enrollment point and at verify (the user's 2026-11-24 weak-key
+  rule, applied to the pair). It is an **accident guard** for byte
+  fills, `0x00` and `0xff` (and mixes of coefficients 0 and 1023), as a
+  zeroed, erased or truncated-and-padded key would show, and nothing
+  more: it is not a FIPS 204 validation (FIPS 204 defines no public-key
+  validation beyond the length), and a `t1` whose coefficients are all
+  one other constant, 2 or 512 say, passes the guard and may still be
+  forgeable. A distinct-values floor would catch constant fills but not
+  every structured key, so none is added; keys come from `keygen`
+  (section 5). A P-384 point is fully validated by step 4.
 - **Bounds.** 2695 bytes fit `recovery_state.recovery_public_key`
   (1 to 8192 bytes, `service/migrations/0005_operator.sql`:211-213); 5390
   hex digits fit the request line (64 KiB) and `M` (64 KiB,
@@ -321,8 +343,11 @@ algorithm  "ed25519"       encoding = the raw 32-byte key
   `recovery_key_history` (section 5), computed by PostgreSQL from the
   stored algorithm and key, never written by a caller; compared byte for
   byte. The service computes the same value in Rust from the key it has
-  checked, for its replies and audit details, and a test holds the two
-  equal. The operator library reimplements it (as
+  checked, for its `status` reply, and a test holds the two equal. The
+  audit events carry no identity: `NewAuditEvent`
+  (`service/src/persistence/registry/events.rs`:297) has no details
+  member, and the event keeps its actor `recovery_key:<epoch>`, which
+  the history maps to an identity (section 5; revised 2026-12-19). The operator library reimplements it (as
   `operator/src/identity.rs` reimplements `spki-sha256:`), pinned by the
   same fixture.
 - **The unique constraint.** The key history's identity is `UNIQUE`, so
@@ -340,8 +365,8 @@ algorithm  "ed25519"       encoding = the raw 32-byte key
   hand-assembled key file that does. Each half's fingerprint is internal
   to the database and is not shown.
 - **Where it is shown.** `keygen`, `verify-challenge` (the current and
-  the new key), `status` and the audit events of bootstrap and restore
-  name keys by identity, never by their hex.
+  the new key) and `status` name keys by identity, never by their hex;
+  an audit event names the key by its epoch, through its actor.
 
 ## 4. The signature
 
@@ -480,10 +505,10 @@ never by the signature's length or bytes:
 
 | Path | Today | Change |
 | --- | --- | --- |
-| Bootstrap (`bootstrap.rs`:274-277, :314-316, :725) | 32-byte Ed25519, refused when weak | takes `recovery_key_algorithm`, a **required** wire member with no default (a request without it is `invalid_request`), and the key; parses by section 2, or by today's Ed25519 checks where the Ed25519 switch is on (section 6); inserts the history row of epoch 1, then the state row |
-| Issue (`issue_recovery_challenge`, `recovery.rs`:1766) | v1 `C`, eight members; a new key equal to the current one is `NotIssuable` (`recovery.rs`:100-107) | issues v2 only, eleven members copied from the stored row; checks the new key by its algorithm (`new_recovery_key_algorithm`, required, no default); refuses a downgrade and a key whose identity or either half is in the history (new `ChallengeError` variants, section 7) |
+| Bootstrap (`bootstrap.rs`:274-277, :314-316, :725) | 32-byte Ed25519, refused when weak | takes `recovery_key_algorithm`, a **required** wire member with no default (a request without it is `invalid_request`), and the key; parses by section 2, or by today's Ed25519 checks where the Ed25519 switch is on (section 6); inserts the state row first, as today, then the history row of epoch 1, the foreign key between them deferred to the commit (revised 2026-12-19: so a concurrent bootstrap's loser still meets `recovery_state_pkey` or `recovery_state_single_row`, `CLOSING_KEYS` in `bootstrap.rs`:299, and gets `AlreadyClosed`, which `service/tests/registry_bootstrap.rs` keeps asserting); the test-support `BootstrapRequest` (`bootstrap.rs`:359) keeps its fields, the algorithm inferred from the key's length in test-support builds only (32 bytes `ed25519`, 2695 `mldsa87+p384`; ruled, 2026-12-19), and the production `InstanceBootstrap` takes the algorithm explicitly |
+| Issue (`issue_recovery_challenge`, `recovery.rs`:1766) | v1 `C`, eight members; a new key equal to the current one is `NotIssuable` (`recovery.rs`:100-107) | issues v2 only, eleven members copied from the stored row; checks the new key by its algorithm (`new_recovery_key_algorithm`, required, no default); refuses a downgrade and a key whose identity or either half is in the history (new `ChallengeError` variants, section 7); the test-support `IssueChallenge` keeps its fields, the new key's algorithm inferred from its length as for `BootstrapRequest` (ruled, 2026-12-19) |
 | Preview and restore (`recovery.rs`:2277, :2370) | Ed25519 over v1 `M` | rebuilds v2 `M` from the row; checks the plan's key and algorithm against the state (section 4, step 0); verifies by the stored algorithm; re-checks the replacement (new `RestoreError` variant, section 7); a v1 row issued before the cutover is refused and re-issued (the format note's pick) |
-| Rotation inside the restore (step 8) | key and epoch | inserts the new key's history row at the next epoch, then updates the state's key, algorithm and epoch; the used key is retired by that epoch change (section 5, "Database") |
+| Rotation inside the restore (step 8) | key and epoch | updates the state's key, algorithm and epoch, then inserts the new key's history row at that epoch (the same order as bootstrap; the foreign key is checked at commit); the used key is retired by that epoch change (section 5, "Database") |
 | Audit | actor `recovery_key:<epoch>` (step 10) | unchanged: the epoch maps to the key's identity through the history table, so the event envelope does not change (revised 2026-12-19) |
 | `status` | `recovery_public_key` | adds `recovery_key_algorithm` and `recovery_key_identity` |
 | Policy | recovery key exempt | unchanged (the owner, 2026-12-12) |
@@ -504,10 +529,10 @@ enrolled with the switch off guards it.
 | Command | Change **proposed (pick)** |
 | --- | --- |
 | `keygen` (new; ruled, 2026-12-19) | `keygen --out FILE --public-out FILE`, offline, Linux only; detail below |
-| `verify-challenge` | parses v2 `M`; prints both algorithms and both identities; the replacement key is given by exactly one of `--new-recovery-key HEX` (Ed25519, where the switch is on) and `--new-recovery-key-file FILE` (a public key file) |
+| `verify-challenge` | parses v2 `M`; prints both algorithms and both identities; the replacement key is given by **at most one** of `--new-recovery-key HEX` (Ed25519, where the switch is on) and `--new-recovery-key-file FILE` (a public key file): neither is exit 4, "not confirmed", as today; both is exit 2 (revised 2026-12-19, matching section 7) |
 | `sign` | the signing key by exactly one of `--seed-file FILE` (Ed25519) and `--key-file FILE` (the pair); the replacement key by the same two options as `verify-challenge` (revised 2026-12-19: `sign` checks the plan's `new_recovery_public_key` against it, as it does today against `--new-recovery-key HEX`, so a pair replacement needs the file option); the signing key's algorithm must be `M`'s `recovery_key_algorithm` and its public encoding `M`'s `recovery_public_key` (the format note's pick); signs randomized; verifies its own signature before writing |
 | `verify-response` | `--recovery-key-file FILE` (a public key file; revised 2026-12-19, renamed from `--key-file` so that `--key-file` always names a secret) beside `--key HEX`; one `BadSignature` |
-| `preview`, `restore` | today they refuse a signature that is not 64 bytes (`cmd_preview.rs`:8, `cmd_restore.rs`:8; `operator/src/local/mod.rs`:556 holds `[u8; 64]`); they take the length of the response's algorithm instead, in the cutover change (section 9) |
+| `preview`, `restore` | today they refuse a signature that is not 64 bytes (`cmd_preview.rs`:8, `cmd_restore.rs`:8; `operator/src/local/mod.rs`:556 holds `[u8; 64]`); the response artifact names no algorithm, so they accept the signature lengths this build supports instead (64 bytes where the Ed25519 switch is on, and 4729), and leave the check of the length against the stored algorithm to the service; in the cutover change (section 9; revised 2026-12-19) |
 | `bootstrap`, `issue-challenge`, `status --reconcile bootstrap` | `--recovery-key-file FILE` and `--new-recovery-key-file FILE` beside the HEX flags |
 
 - **`keygen`** **proposed (pick)** in its detail:
@@ -521,16 +546,20 @@ enrolled with the switch off guards it.
      `"skyoauth.recovery_keygen_self_test.v1\n"` (a label that is never a
      prefix of `M`, so the self-test signature is worthless to anyone),
      verifies it with the derived public encoding, and discards it;
-  3. creates the public key file first (`O_CREAT | O_EXCL | O_NOFOLLOW`),
-     then the key file the same way, and sets each mode with an explicit
-     `fchmod` (`0600` for the key file, `0644` for the public file), since
-     the mode at `open` is reduced by the umask and the key file's reader
-     requires `0600` exactly; writes, `fsync`s each file and then the
-     directory;
-  4. if anything fails after a file is created, removes the files it
-     created (the key file first), so a failed run leaves no key file and
-     no public file without its key; an existing output is refused before
-     anything is drawn;
+  3. creates, writes and `fsync`s the **key file first**, then the
+     public key file (revised again 2026-12-19, reversing the first
+     revision's order: a crash between the two must never leave an
+     enrollable public key whose secret was not written; a key file
+     without its public file is harmless, since nothing can enroll it).
+     Each is opened with `O_CREAT | O_EXCL | O_NOFOLLOW` and given its
+     mode by an explicit `fchmod` (`0600` for the key file, `0644` for
+     the public file), since the mode at `open` is reduced by the umask
+     and the key file's reader requires `0600` exactly; the directory is
+     `fsync`ed after each file;
+  4. if writing the public file fails, removes it and then the key
+     file, so a failed run leaves neither; if the key file fails, removes
+     it and creates no public file; an existing output (either path) is
+     refused before anything is drawn;
   5. prints the identity (section 3), never the key.
 - **Why `keygen` draws the ML-DSA seed itself** (revised 2026-12-19;
   this document first said no API exports the seed, which was wrong:
@@ -588,28 +617,61 @@ schema **proposed (pick)** (revised 2026-12-19):
     reuse").
 - **Insert-only, retirement derived** (revised 2026-12-19, resolving
   "insert-only" against the first revision's `retired_at`). No row is
-  ever updated or deleted: a trigger refuses `UPDATE` and `DELETE` for
-  every role, as `0005`'s immutability triggers do (`0005`:451-477), and
-  a row's insert must have `epoch` equal to the highest epoch plus one
-  (1 for the first). A key is **current** when its epoch is
+  ever updated or deleted: `recovery_key_history_append_only`,
+  `BEFORE UPDATE OR DELETE ... FOR EACH ROW EXECUTE FUNCTION
+  skyoauth_reject_mutation()`, the append-only function of `0001`
+  (`0001_baseline.sql`:11, SQLSTATE `SK001`, as `schema_info` uses it
+  at :28-31), `ENABLE ALWAYS`. A **truncate guard** too,
+  `recovery_key_history_no_truncate`, `BEFORE TRUNCATE ... FOR EACH
+  STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate()`, `ENABLE
+  ALWAYS`, as `0006` gives every table
+  (`0006_registry_guards.sql`:334-337 for `recovery_state`):
+  `service/tests/schema_registry_guards.rs` requires one on every table
+  of the schema and lists, per guarded table, a table whose `TRUNCATE
+  ... CASCADE` reaches it; with the foreign key below, a `TRUNCATE
+  recovery_key_history CASCADE` reaches `recovery_state`, whose own
+  `recovery_state_no_truncate` stops it, and the history's guard stops
+  the plain `TRUNCATE`; the test's list gains the history. A
+  `BEFORE INSERT` trigger requires the new row's `epoch` to be the
+  highest epoch plus one (1 for the first; under Appendix B, B1, the
+  trigger is created after the backfilled first row, which takes the
+  state's current epoch). A key is **current** when its epoch is
   `recovery_state.recovery_key_epoch` and **retired** when its epoch is
   lower; there is no `retired_at`, so "at most one unretired row" holds
   by construction. The time of a retirement is in the restore's audit
   event.
+- **No history row ahead of the state** (revised 2026-12-19). The
+  runtime role may insert history rows, so it could insert epoch `N+1`
+  without rotating, and the next real rotation, which needs `N+1`, would
+  then fail. A deferred constraint trigger,
+  `CREATE CONSTRAINT TRIGGER ... AFTER INSERT ON recovery_key_history`
+  and `AFTER INSERT OR UPDATE ON recovery_state`, `DEFERRABLE INITIALLY
+  DEFERRED`, checks at commit that the highest history epoch equals
+  `recovery_state.recovery_key_epoch` (and that the history is empty
+  when there is no state row); a transaction that breaks it fails at
+  commit and writes nothing.
 - **`recovery_state`** gains `recovery_key_algorithm` (the same `CHECK`
   and length `CHECK` as the history) and the same generated
   `recovery_key_identity`, and the foreign key
   `(recovery_key_epoch, recovery_key_identity) REFERENCES
-  recovery_key_history (epoch, recovery_key_identity)`: the current key
-  is always the history row of its epoch, so the state and the history
-  cannot disagree on the key, its algorithm or its identity. A bootstrap
-  inserts the history row first; a rotation inserts the next history
-  row, then updates the state. A replacement whose identity or either
-  half is already in the history fails the insert's unique constraint
-  and the transaction writes nothing; the service checks first, to
-  answer with its own error (section 7), and the constraint is the
-  enforcement. The rotation trigger (`0005`:228-245) also requires that
-  the algorithm change only with the key.
+  recovery_key_history (epoch, recovery_key_identity) DEFERRABLE
+  INITIALLY DEFERRED`: at every commit the current key is the history
+  row of its epoch, so the state and the history cannot disagree on the
+  key, its algorithm or its identity. **Order** (revised 2026-12-19):
+  bootstrap inserts the state row first, exactly as today, and then the
+  history row of epoch 1; a rotation updates the state, then inserts
+  the history row of the new epoch. Inserting the history first would
+  break T13.6's concurrent bootstrap: the loser would fail on
+  `recovery_key_history_pkey` or the epoch trigger's `SK001`, not on the
+  `CLOSING_KEYS` constraints (`bootstrap.rs`:299), and get a store
+  error instead of `AlreadyClosed`; with the state first, the loser
+  still meets `recovery_state_pkey` or `recovery_state_single_row`. A
+  replacement whose identity or either half is already in the history
+  fails the insert's unique constraint and the transaction writes
+  nothing; the service checks first, to answer with its own error
+  (section 7), and the constraint is the enforcement. The rotation
+  trigger (`0005`:228-245) also requires that the algorithm change only
+  with the key.
 - **The release's `CHECK`** (section 6): the release-time change
   tightens `recovery_state`'s algorithm `CHECK` to `mldsa87+p384` only,
   never the history's, whose rows keep the algorithms of retired keys.
@@ -621,7 +683,7 @@ schema **proposed (pick)** (revised 2026-12-19):
   `update` columns (retirement needs no write); `recovery_state`'s
   `update` list gains `recovery_key_algorithm` (the generated identity
   is never updated directly). The migrate role owns the table, its
-  trigger and its indexes. Tests run with separate migrate and runtime
+  triggers and its indexes. Tests run with separate migrate and runtime
   roles (`tests/src/pg.rs`, `service/tests/runtime_privileges.rs`): the
   runtime role inserts and reads history rows, and its `UPDATE` and
   `DELETE` are refused by the grants (`42501`), and by the trigger for
@@ -669,13 +731,34 @@ schema **proposed (pick)** (revised 2026-12-19):
   [the conformance layout](../testing/conformance-layout.md), section
   1.3) `tests/conformance/fixtures/_wire/local_transport.v1.json` stays
   and a sibling `local_transport.v2.json` is added (revised
-  2026-12-19).
-- Recovery fixtures (`tests/conformance/fixtures/_recovery/`): v2 files
-  for the challenge, the key, the identity, the signature, the key file
-  and the weak-key and point refusals, beside the v1 files. The v1 files
-  stay, as **negative** fixtures after the cutover: a hybrid-aware
-  workstation and service must refuse each v1 challenge and response
-  (revised 2026-12-19).
+  2026-12-19). After the cutover, the kept v1 file's consumer,
+  `tests/harness/local_transport_wire.rs`, asserts that the service
+  **refuses** its golden `bootstrap` and `issue_challenge` request lines
+  (`invalid_request`: the algorithm members are missing) and that its
+  framing and error constants are still the service's; the golden
+  exchange moves to the v2 file.
+- Recovery fixtures (`tests/conformance/fixtures/_recovery/`), named by
+  whether they break a v1 file (revised 2026-12-19). **Breaking**, so
+  `*.v2.json` beside the kept v1: `challenge.v2.json` (the v2 `C` and
+  `M`) and `signature.v2.json` (signatures over v2 `M`, an Ed25519 one
+  and a pair one). **New, nothing replaced**, so their own version 1:
+  `pair_key.v1.json` (pair public encodings, accepted and refused),
+  `recovery_identity.v1.json`, `key_file.v1.json`,
+  `weak_key.v1.json` (the guard's keys with their per-key forged
+  signatures, section 8) and `p384_point.v1.json` (the points both
+  crates refuse). `key.v1.json` (the Ed25519 key text cases) stays
+  valid as it is. The v1 challenge and signature files stay, as
+  **negative** fixtures after the cutover: a hybrid-aware workstation
+  and service must refuse each v1 challenge and response.
+- **"v0.1 ships version 1 only"** (the fixture rule's own sentence,
+  conformance layout section 1.3 and Q10) then no longer holds for the
+  local transport and the recovery challenge and signature: v0.1 would
+  ship their v2. Justified because the v1 files never shipped in a
+  tagged release, and the rule's "adds `*.v2.json` and keeps v1" is
+  what keeps the negative v1 checks; the sentence is TEST's to amend
+  (a protected path), with the lead's sign-off. The alternative,
+  amending the v1 files in place before the first tag, loses the
+  negatives and is not picked.
 - **Version skew** (revised 2026-12-19). A workstation and a service on
   either side of the cutover do not interoperate, and fail closed: an
   older workstation refuses a v2 challenge (it accepts only the v1
@@ -732,6 +815,16 @@ What each build accepts:
   that mTLS credentials use is outside it (section 5). The cutover
   (section 9) adds the feature, on by default, so untagged `main` keeps
   today's behaviour and the demo keeps running.
+- **Feature unification** (revised 2026-12-19). Cargo unifies features
+  across one build: while any package of a `cargo test` build turns
+  `ed25519-recovery` on (a dev-dependency entry, or the default), every
+  test of that build sees it on. The switch-off tests therefore run in a
+  **separate build**, for example `cargo test -p skyoauth-service
+  --no-default-features --features test-support` with its own selection
+  (and the same for the operator), as a CI step of its own. After the
+  default flips off (below), the tests that still need Ed25519 turn it
+  on through dev-dependency feature entries, as `test-support` is turned
+  on today, and the release guard keeps it out of release resolutions.
 - **The release-time change**, a T13.11 sub-item, scheduled before the
   first tag (the tasks row records it), with its acceptance test:
   1. the feature is off by default, and `check-release-features.mjs`
@@ -743,11 +836,15 @@ What each build accepts:
      tag (a forward migration after it, Appendix B); the history's
      `CHECK` is not tightened;
   3. the eligibility check below is added to `migrate`;
-  4. acceptance: the release build resolves without the feature; with it
-     off, an Ed25519 bootstrap is refused at the transport, a direct
-     insert of an Ed25519 state row is refused by the `CHECK`, an
-     Ed25519 credential is still enrolled, and the eligibility check
-     refuses an Ed25519 database with its applied migrations unchanged.
+  4. acceptance: the release build resolves without the feature; in
+     the switch-off build, an Ed25519 bootstrap is refused at the
+     transport, a direct insert of an Ed25519 state row is refused by
+     the `CHECK`, an Ed25519 credential is still enrolled, and `migrate`
+     on an Ed25519 database fails with the **eligibility error itself**
+     (its own error variant, asserted by the test; sqlx's checksum
+     refusal of an amended `0005` would also leave `_sqlx_migrations`
+     unchanged, so an unchanged table alone proves nothing), with its
+     applied migrations unchanged.
 - **Upgrade eligibility, before any migration** (revised 2026-12-19).
   Each migration runs in its own transaction, so a refusal inside a
   migration would leave the earlier ones of the run applied. `migrate`
@@ -764,8 +861,20 @@ What each build accepts:
   applied an earlier text of `0005`; the eligibility check runs first
   so the refusal says why. Test: a database at today's schema with an
   Ed25519 row, and one at the cutover's schema with an `ed25519` row;
-  `migrate` of the release refuses both, and `_sqlx_migrations` is
-  unchanged.
+  `migrate` of the release fails on each with the eligibility error (the
+  test matches that variant, not any refusal), and `_sqlx_migrations`
+  is unchanged.
+- **The check and sqlx's lock** (revised 2026-12-19). The eligibility
+  check runs before `run_direct` takes sqlx's advisory lock, so another
+  writer could change `recovery_state` between the check and the
+  migrations. The check is therefore the **message**, not the
+  enforcement: the enforcement is the tightened `CHECK`, which is the
+  **first new migration of its release** wherever it is a forward
+  migration (Appendix B), so that when it fails on an Ed25519 row the
+  run has applied nothing before it and stops there; under the
+  recommended plan it is part of the amended `0005`, and sqlx refuses
+  an older database before applying anything. Taking sqlx's lock first
+  would need its key, which sqlx derives internally; not picked.
 - **Untagged databases** are recreated (the ruling above): a recreated
   instance bootstraps with a pair.
 - **Until a key moves**, the Ed25519 key is trusted; on any deployment
@@ -786,15 +895,15 @@ and 6). The new cases **proposed (pick)**:
 | Case | Exit | Text (fixed) |
 | --- | --- | --- |
 | `--key-file` above 256 bytes, a symbolic link, not a regular file, changed between check and open, wrong owner, mode not `0600` | 3 | as the seed file's |
-| key file of at most 256 bytes, wrong header | 1 | `--key-file: unknown key file version` |
-| key file, any other layout error | 1 | `--key-file: the file is not a recovery key file` |
+| key file of at most 256 bytes that starts with `skyoauth-recovery-key-v` but not with a version this build reads | 1 | `--key-file: unknown key file version` |
+| key file, any other layout error (a file without that prefix included) | 1 | `--key-file: the file is not a recovery key file` |
 | seed or scalar refused by the provider | 1 | `--key-file: the key is not valid` |
 | both or neither of `--seed-file` and `--key-file`; both or neither of `--new-recovery-key` and `--new-recovery-key-file` (`sign`; `verify-challenge` allows neither, exit 4 as today) | 2 | usage |
 | key type not `M`'s `recovery_key_algorithm` | 1 | `refused (KeyAlgorithm)` |
 | key's public encoding not `M`'s `recovery_public_key` | 1 | `refused (KeyMismatch)` |
 | the replacement key given is not `M`'s `new_recovery_public_key` | 1 | as today's expectation refusal |
 | the self-check of a fresh signature fails | 1 | `refused (BadSignature)` |
-| `keygen` output exists, or cannot be created, written, set to its mode or synchronized (files it created are removed) | 3 | as `--out` today |
+| `keygen` output exists (refused before any draw), or cannot be created, written, set to its mode or synchronized (the key file is written first; files it created are removed, the public file before the key file) | 3 | as `--out` today |
 | public key file (`--recovery-key-file`, `--new-recovery-key-file`) not of section 1, or its key not of section 2 | 1 | `refused (PublicKey)` |
 | `verify-response`: any malformed or failing pair signature | 1 | `refused (BadSignature)` |
 | `verify-challenge`, `sign`: a v1 challenge on a hybrid-aware build | 1 | `refused (Version)` |
@@ -837,7 +946,11 @@ Writing these tests is the test session's job; this is the list.
   sets against the pinned provider: every applicable test agrees
   (Appendix A). A test with a context string is out of scope (empty
   context only, ruled). These sets run in CI for **both** halves, the
-  evidence against a common-mode defect (section 4).
+  evidence against a common-mode defect (section 4). They are
+  **vendored as JSON files** under the test fixtures, with their source
+  revision and licence noted beside them (revised 2026-12-19); no
+  crate is added (the `wycheproof` crate is not a dependency), and a
+  small reader in the test code walks them.
 - **Key generation from a seed.** A fixed seed gives the vector's public
   key; a fixed scalar gives its point; both pinned in the v2 key fixture.
 - **Tampering.** One bit flipped in each half of the signature, in each
@@ -859,9 +972,15 @@ Writing these tests is the test session's job; this is the list.
   and that verification does not depend on it).
 - **Weak and non-canonical keys.** The weak-key guard (revised
   2026-12-19): `t1` all zero; `t1` all `0xff` bytes (every coefficient
-  1023); a `t1` mixing only coefficients 0 and 1023; for each, the
-  Wycheproof-style forged signature verifies under the provider alone
-  and the guard refuses the key; a key at exactly 1024 coefficients
+  1023); a `t1` mixing only coefficients 0 and 1023; for each, **its
+  own** forged signature (`z = 0`, `h = 0`, `c~ = H(mu || w1Encode(0))`
+  with `mu` over that key's `tr`; section 2) verifies under the provider
+  alone and the guard refuses the key. A signature is bound to its key
+  through `tr = H(pk)`, so one forged vector does not serve another key:
+  each key's vector is **generated offline** (by a script outside the
+  build, recorded with the fixture) and committed in `weak_key.v1.json`;
+  no test forges live, since SHAKE256 is in no crate of the dependency
+  set, and none is added. A key at exactly 1024 coefficients
   outside {0, 1, 1022, 1023} accepted and one at 1023 refused; generated
   keys never refused. A compressed, hybrid (`0x06`, `0x07`), infinity,
   off-curve and `x >= p` P-384 half, refused by the service's
@@ -874,11 +993,22 @@ Writing these tests is the test session's job; this is the list.
   unique constraints even with the service's check bypassed; `UPDATE`
   and `DELETE` refused by the trigger and, for the runtime role, by the
   grants; an insert out of epoch order refused; the state's foreign key
-  refuses a key with no history row; the generated identity equals the
-  Rust value; all with separate migrate and runtime roles.
-- **Upgrade eligibility** (section 6): `migrate` refuses a database at
-  today's schema holding an Ed25519 row and one with an `ed25519` row,
-  and `_sqlx_migrations` is unchanged after each.
+  refuses a key with no history row; the deferred constraint trigger
+  refuses, at commit, a history row ahead of the state and a state
+  epoch with no history row; `TRUNCATE recovery_key_history` and its
+  `CASCADE` form refused (the history added to
+  `service/tests/schema_registry_guards.rs`'s list); the generated
+  identity equals the Rust value; all with separate migrate and runtime
+  roles.
+- **Concurrent bootstrap** (revised 2026-12-19): two bootstraps racing
+  on an empty registry, once with no policy row and once **with a
+  policy row present**; exactly one commits, the other gets
+  `AlreadyClosed` (the contract `service/tests/registry_bootstrap.rs`
+  keeps), and the winner's state and history epoch 1 agree.
+- **Upgrade eligibility** (section 6): `migrate` on a database at
+  today's schema holding an Ed25519 row, and on one with an `ed25519`
+  row, fails with the **eligibility error** (the test matches that
+  variant), and `_sqlx_migrations` is unchanged after each.
 - **The replacement key at `sign`**: the move from Ed25519 to a pair
   (`--seed-file` with `--new-recovery-key-file`) and a later rotation
   from a pair to a pair (`--key-file` with `--new-recovery-key-file`),
@@ -886,20 +1016,26 @@ Writing these tests is the test session's job; this is the list.
   refused.
 - **The Ed25519 switch off**: Ed25519 bootstrap and challenges refused,
   the Ed25519 workstation flags unknown, an Ed25519 mTLS credential still
-  enrolled.
+  enrolled. These run in a **separate build** with the feature off
+  (section 6, feature unification), a CI step of its own; in the
+  ordinary test build another package's entry would turn it on.
 - **Version skew**: the v1 fixtures, kept, refused by the hybrid-aware
   workstation and service.
 - **Key file parser.** Exactly 200 bytes accepted; each of: a missing or
   extra newline, `\r\n`, uppercase hex, a non-hex byte, a short or long
-  field, an unknown header, 256 and 257 bytes, a zero scalar, `n`, a
+  field, a header `skyoauth-recovery-key-v2` (unknown key file version),
+  a header without that prefix (not a recovery key file), 256 and 257
+  bytes, a zero scalar, `n`, a
   scalar above `n`; the file checks of the seed file (owner, mode,
   symbolic link, a changed inode); no output contains a key byte (a
   capture test).
 - **`keygen`**: under umask `0277` the key file is still `0600` and the
   public file `0644`, and `sign` accepts the key file; an existing
-  output refused before any draw; a failure after the first file is
-  created leaves neither file; the printed identity equals the public
-  file's.
+  output on either path refused before any draw; the key file is
+  complete and synchronized before the public file is created; a
+  failure writing the key file leaves no file, and a failure writing
+  the public file leaves neither file (the public file removed, then the
+  key file); the printed identity equals the public file's.
 - **Identity.** The fixture value for an Ed25519 key and for a pair, in
   the service and in the operator; uniqueness in the key history.
 - **Demo.** `tests/demo/m1a_5.rs` and its golden file
@@ -924,9 +1060,16 @@ Writing these tests is the test session's job; this is the list.
 
 ## 9. Pull requests
 
-Three PRs, line counts of non-test code, estimated from today's sizes
+Four PRs, line counts of non-test code, estimated from today's sizes
 (`recovery.rs` 2606 non-test lines, `bootstrap.rs` 883, `sign.rs` 402,
-`key.rs` 112, `seed_file.rs` 260):
+`key.rs` 112, `seed_file.rs` 260; the operator's Ed25519 recovery
+library, about 1583 non-test lines by the review's count, plus
+`seed_file.rs`):
+
+Revised 2026-12-19: the first revision's "about 900" for the library
+PR was low against those sizes. The library work is re-estimated at
+**1300 to 1800** lines and **split in two** (1a and 1b below), each
+reviewable alone and each leaving the binaries unchanged.
 
 Revised 2026-12-19 so that no PR leaves `main` between formats: the v2
 cutover is one PR, in which the service, the workstation and the demo
@@ -934,14 +1077,80 @@ move together.
 
 | PR | Scope | Estimate |
 | --- | --- | --- |
-| 1 | Library, nothing switched over: `aws-lc-rs` as a direct dependency of `skyoauth-service` and `skyoauth-operator` (approved by the lead, 2026-12-19: `=1.19.0`, `default-features = false`, `features = ["aws-lc-sys"]`, the migration plan's PR 3 line, no version bump; `Cargo.lock` gains dependency edges only, no package, shown in the PR's lock diff); the public encoding with the weak-key guard and the service's `check_ec`, the signature encoding, the pair verifier, the identity, in both crates; the operator's pair signer from seeds; the key file and public key file parsers; the v2 `C` and `M` encoder and parser in both crates, and Ed25519 signing and verification over v2 `M`, beside v1 and unused by the binaries | about 900 |
-| 2 | The cutover, service and workstation together: the schema (`0005` amended in place: algorithm, generated identity, `recovery_key_history`, triggers, foreign key; the runtime grants); bootstrap, v2-only issue, preview and restore, rotation and history, no-downgrade, the new error variants, the transport's required members and `status`, `local_transport.v2.json`; the `ed25519-recovery` switch, on by default; the workstation's v2 `verify-challenge` and `sign` (`--key-file`, the replacement-key options), `--recovery-key-file` and `--new-recovery-key-file` on `bootstrap`, `issue-challenge` and `verify-response`, and the per-algorithm signature length of `preview` and `restore`; `tests/demo/m1a_5.rs` and the operator tests moved to v2 in the same PR, and the whole flow (bootstrap, issue, verify, sign, preview, restore, a second rotation) run for Ed25519 and for the pair | about 1000 |
+| 1a | Pair primitives, nothing switched over: `aws-lc-rs` as a direct dependency of `skyoauth-service` and `skyoauth-operator` (approved by the lead, 2026-12-19: `=1.19.0`, `default-features = false`, `features = ["aws-lc-sys"]`, the migration plan's PR 3 line, no version bump; `Cargo.lock` gains dependency edges only, no package, shown in the PR's lock diff); the public encoding with the weak-key guard and the service's `check_ec`, the signature encoding, the pair verifier, the identity, in both crates; the operator's pair signer from seeds; the key file and public key file parsers in the library crate (`skyoauth_operator::recovery`); the vendored Wycheproof files and `weak_key.v1.json`, `pair_key.v1.json`, `p384_point.v1.json`, `recovery_identity.v1.json`, `key_file.v1.json` with their readers | about 800 to 1100 |
+| 1b | The v2 codec, unused by the binaries: the v2 `C` and `M` encoder and parser in both crates (the eleven-member plan, the `kind` member), and Ed25519 signing and verification over v2 `M`, beside v1; `challenge.v2.json` and `signature.v2.json` | about 500 to 700 |
+| 2 | The cutover, service and workstation together: the schema (`0005` amended in place: algorithm, generated identity, `recovery_key_history`, triggers, deferred foreign key and constraint trigger; the runtime grants); bootstrap, v2-only issue, preview and restore, rotation and history, no-downgrade, the new error variants, the transport's required members and `status`, `local_transport.v2.json`; the operator's strict reply parser (`operator/src/local/wire.rs`, which takes each reply's members exactly and in order) for the new request members and the new `status` members, in step with the service's encoder; the `ed25519-recovery` switch, on by default, and the separate switch-off test build (section 6); the workstation's v2 `verify-challenge` and `sign` (`--key-file`, the replacement-key options), `--recovery-key-file` and `--new-recovery-key-file` on `bootstrap`, `issue-challenge` and `verify-response`, and the per-algorithm signature length of `preview` and `restore`; `tests/demo/m1a_5.rs` and the operator tests moved to v2 in the same PR, and the whole flow (bootstrap, issue, verify, sign, preview, restore, a second rotation) run for Ed25519 and for the pair; the protected tests below, in lockstep | about 1000 |
 | 3 | `keygen`; `status --reconcile bootstrap`'s file flag; exit codes and help text; the contracts and proposals of section 5; the demo's `keygen` step | about 500, of which about 200 docs |
 
 Then the **release-time change** (section 6), a T13.11 sub-item before
 the first tag: the switch off by default and refused by the release
 feature guard, the tightened `recovery_state` `CHECK`, the eligibility
 check in `migrate`, and its acceptance test; about 150 lines.
+
+### Protected tests in PR 2
+
+Revised 2026-12-19 (the lead's finding that PR 2 as first written left
+protected tests failing). The protected paths (tests/security,
+tests/conformance, tests/src, tests/harness, docs/testing, .github;
+[the S7 admin listener proposal](s7-admin-listener.md), :1508-1510)
+are TEST's. PR 2 cannot be green without changes there, so:
+
+- **Kept source-compatible** (ruled, 2026-12-19): the service's
+  test-support `BootstrapRequest` (`bootstrap.rs`:359) and
+  `IssueChallenge` keep their fields, the algorithm inferred from the
+  key's length in test-support builds only (section 5). The operator
+  library's `local::BootstrapRequest`, `IssueChallengeRequest` and
+  `RecoveryPublicKey` likewise keep their constructors and fields, the
+  wire's algorithm member derived from the key (**proposed (pick)**; it
+  extends the ruling to the operator library, which the ruling does not
+  name). With these, the struct literals in the 20 protected files that
+  build a `BootstrapRequest` (a04, a05, a22_tls, a22_tls_write_refusals,
+  a22_tls_writes, a22_wire, a32, a32_local, a48, a48_tls, a49, a49_tls,
+  a49_wire, a54, a65, egress_fixture under tests/security;
+  local_client_round_trip, recovery_challenge_fixture,
+  recovery_key_fixture, recovery_signature_fixture under tests/harness)
+  compile unchanged.
+- **Change in PR 2**, exactly these protected files:
+  - `tests/harness/local_transport_wire.rs`: the v1 golden `bootstrap`
+    and `issue_challenge` lines now expect `invalid_request` (section 5,
+    "Contracts and wire"); the golden exchange reads
+    `local_transport.v2.json`.
+  - `tests/harness/recovery_challenge_fixture.rs`: checks
+    `challenge.v2.json`, and that the service refuses the v1 challenge.
+  - `tests/harness/recovery_signature_fixture.rs`: signs and verifies
+    over `signature.v2.json`; the v1 signatures refused at preview and
+    restore.
+  - `tests/harness/local_client_round_trip.rs`: the exact text it
+    expects from `verify-challenge` gains the algorithms and identities
+    (section 5); its `CHALLENGE_PREFIX` assertion holds if the operator's
+    constant names the prefix the build issues (v2; **proposed
+    (pick)**, the v1 prefix kept under its own name for the negative
+    checks).
+  - `tests/security/a32.rs`: its own v1 `CHALLENGE_PREFIX` (:1537) and
+    eight-member `plan()` (:1645-1665) move to the v2 prefix and the
+    eleven-member plan.
+  - `tests/security/a65.rs`: the raw `bootstrap` line (:4120-4126)
+    gains `"recovery_key_algorithm":"ed25519"`, so that its
+    `invalid_request` still comes from the P-256 policy refusal and not
+    from the missing member; `restoration_plan` (:2222-2235) gains
+    `new_recovery_key_algorithm`.
+  - `tests/conformance/fixtures/_wire/local_transport.v2.json` (new).
+    The `_recovery` fixtures of section 5 land in PR 1a and 1b, also
+    TEST's.
+  - `docs/testing/conformance-layout.md`: the new fixture rows, the A32
+    and A64 rows of section 8, and the "v0.1 ships version 1 only"
+    sentence (section 5).
+- **Expected unchanged**, confirmed by running them in PR 2: the other
+  protected files above, `tests/security/a32_local.rs` (its lines come
+  from the operator library's encoder, which adds the member) and
+  `tests/harness/recovery_key_fixture.rs` (`key.v1.json` stays valid).
+  Any that fails joins the list above under the same rule, not a code
+  workaround.
+- **How**: TEST makes these edits in lockstep with PR 2, on its branch,
+  and shows them as **diffs for a scoped sign-off by the lead before
+  the push**; the coding side does not edit a protected path.
+  `tests/pg.rs` (outside the protected paths) needs only its module
+  comments on the fixture names updated.
 
 ## 10. Departures from the format note
 
@@ -1002,7 +1211,13 @@ lead):
 For the lead, smaller picks this revision makes: the feature name
 `ed25519-recovery`; the service's `check_ec` beside the provider's
 parse; per-half uniqueness in the history; the new error variants'
-names; the `keygen` file order and modes.
+names; the `keygen` file order (the key file first, second revision)
+and modes. The second revision adds: the operator library's request
+types kept source-compatible (section 9); the operator's
+`CHALLENGE_PREFIX` naming the v2 prefix; the split of the library PR
+into 1a and 1b; the fixture names of section 5; the deferred constraint
+trigger on the history and the state; and no distinct-values floor in
+the weak-key guard (section 2).
 
 ## Appendix A. The aws-lc-rs spike
 
@@ -1101,9 +1316,11 @@ run (not in the release, ruled 2026-12-19).
 ## Appendix B. Alternatives for the alpha tagging decision
 
 Added 2026-12-19. The user's decision on alpha tagging chooses between
-the recommended plan (section 6) and these two; each is written so the
-document flips to it by replacing section 6's table and the "How it
-lands" paragraph of section 5.
+the recommended plan (section 6) and these two. A flip is more than
+section 6's table and the "How it lands" paragraph of section 5
+(revised 2026-12-19): each option below lists what else changes, in
+the schema, the switch, the release-time change (section 6, items 1 to
+4), the tracking of retired keys and the eligibility check.
 
 **B1. A tagged alpha with an Ed25519 key, moved by restoration.** An
 alpha is tagged before the hybrid-aware build. Then a tagged database
@@ -1120,22 +1337,50 @@ accepts", the brief). Differences from section 6:
   `E'\n'` in the preimage), adds the foreign key, then drops the
   default; tracking of retired keys starts at that migration (section
   5);
-- the release's tightened `CHECK` is a forward migration too, and the
-  eligibility check before it (section 6) is what stops an Ed25519
-  database: its refusal tells the operator to rotate on the alpha
-  first; the alpha binary keeps running meanwhile;
+- the backfilled row takes the state's **current** epoch, which may be
+  above 1; so the migration creates the history's BEFORE INSERT
+  epoch trigger (each row's epoch one above the last) **after** the
+  backfill, and the deferred constraint trigger (section 5, "No history
+  row ahead of the state") holds at its commit because the backfill
+  sets the history's maximum to the state's epoch (revised 2026-12-19);
+- the release's tightened `CHECK` is a forward migration too, the
+  **first new migration of that release**, so that its refusal of an
+  Ed25519 row stops the run before any other new migration applies
+  (section 6, "The check and sqlx's lock"); the eligibility check
+  before it gives the message, telling the operator to rotate on the
+  alpha first; the alpha binary keeps running meanwhile;
 - the release-time change ships with the first non-alpha release, not
-  before the first tag.
+  before the first tag; its items 1 to 4 are otherwise as in section 6,
+  and its acceptance test adds a database migrated through the alpha.
 
 **B2. The format note's verify-only Ed25519 path in the release.** The
 release keeps verifying an enrolled Ed25519 key (enrolling none), so an
 operator may move a tagged alpha's key by a restoration on the release
 itself. This conflicts with the brief's "the first non-alpha release
 refuses them"; it would need the owner to change that rule, and the
-format note's decision 10 (when the path ends) to be answered. The
-eligibility check would then refuse nothing at the release; the switch
-would stay on in the release for verification only.
+format note's decision 10 (when the path ends) to be answered. What
+changes beyond the table (revised 2026-12-19):
 
-**Test vectors** came from the `wycheproof` 0.7.0 crate on crates.io,
-which bundles the C2SP Wycheproof JSON files; they were used as data
-only.
+- **the switch splits** in two: a verify-only feature (verify an
+  enrolled Ed25519 key's signature at preview and restore, `--seed-file`
+  at `sign`) stays on in the release, and the enrolling part (an
+  Ed25519 bootstrap, an Ed25519 replacement at the issue) is off;
+- **the release feature guard** (`check-release-features.mjs`) needs an
+  exception for the verify-only feature, the only feature of its kind
+  it would let through;
+- **no tightened `CHECK`** on `recovery_state`: the state may still
+  hold `ed25519` in the release, so item 2 of the release-time change
+  does not apply, and the refusal of an Ed25519 enrolment rests on the
+  transport and the library alone;
+- items 1 and 4 change to match (the guard's exception; the acceptance
+  test asserts an Ed25519 state restores to a pair on the release and
+  that no Ed25519 key can be enrolled);
+- **the eligibility check** (item 3) refuses nothing at the release,
+  so it is dropped or kept only for a future end of the path;
+- **tracking** of retired keys is as in the recommended plan (the
+  history from its first migration), with Ed25519 rows in it.
+
+**Test vectors** for the spike (Appendix A) came from the `wycheproof`
+0.7.0 crate on crates.io, which bundles the C2SP Wycheproof JSON files;
+they were used as data only, outside the repository. The repository
+does not add that crate: it vendors the JSON files (section 8).
