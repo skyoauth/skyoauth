@@ -357,13 +357,26 @@ mod unix {
         fixture["bodies"][name].as_str().unwrap().to_owned()
     }
 
-    /// The `--body` file's text: whitespace after it, which the appended
-    /// members replace. Its `name`, escaped, is the shared source's: an
-    /// applied answer holds the name sent.
-    const FILE: &str = "{\"name\":\"jwks \\u00e9\\t\\\"q\\\"\"}\n";
+    /// The `--body` file's text, a synthetic one (the service refuses a body
+    /// of only a `name`, 400: its own answer), for the escapes it holds:
+    /// whitespace after it, which the appended members replace. Its
+    /// `name`, escaped, has no whitespace or control character (as the
+    /// service's table requires); an applied answer ([`source`]) holds it
+    /// decoded.
+    const FILE: &str = "{\"name\":\"jwks-\\u00e9-\\\"q\\\"-\\\\\"}\n";
 
     /// [`FILE`]'s member, as sent.
-    const NAMED: &str = r#"{"name":"jwks \u00e9\t\"q\"""#;
+    const NAMED: &str = r#"{"name":"jwks-\u00e9-\"q\"-\\""#;
+
+    /// The service's complete update body (`update_value`,
+    /// `service/src/admin_http/sources.rs`), its `expected_revision` left
+    /// to the command: a disable-only update of [`DISABLED`].
+    const UPDATE_FILE: &str = r#"{"name":"issuer","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["https://identity.example.com"],"algorithms":["RS256"],"proof_bounds":{"skew":1.5},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"disabled"}"#;
+
+    /// The source [`UPDATE_FILE`] applied at revision 3 writes: its
+    /// members, `tsrc_1` of `ten_a`, an `oidc_discovery` source at
+    /// revision 4.
+    const DISABLED: &str = r#"{"id":"tsrc_1","tenant_id":"ten_a","name":"issuer","kind":"oidc_discovery","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","jwks_keyset_id":null,"cluster_id":null,"token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["https://identity.example.com"],"algorithms":["RS256"],"proof_bounds":{"skew":1.5},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"disabled","revision":4}"#;
 
     /// The credential files and a `--body` file of `body` beside them.
     fn files(body: &[u8]) -> (Files, PathBuf) {
@@ -469,18 +482,23 @@ mod unix {
         )
     }
 
-    /// The shared trust source as an applied answer: revision 4, an update's
-    /// or a disable's at 3.
-    fn applied() -> String {
-        format!(
-            r#"{{"result":"applied","object":{}}}"#,
-            shared("trust_source")
-        )
+    /// The shared trust source, revision 4 (an update's or a disable's at
+    /// 3), its `name` [`FILE`]'s, decoded.
+    fn source() -> String {
+        let source = shared("trust_source");
+        let name = r#""name":"jwks é\t\"q\"""#;
+        assert!(source.contains(name));
+        source.replace(name, r#""name":"jwks-é-\"q\"-\\""#)
     }
 
-    /// The shared trust source as a create writes it (revision 1).
+    /// [`source`] as an applied answer.
+    fn applied() -> String {
+        format!(r#"{{"result":"applied","object":{}}}"#, source())
+    }
+
+    /// [`source`] as a create writes it (revision 1).
     fn created() -> String {
-        let source = shared("trust_source");
+        let source = source();
         assert!(source.ends_with(r#","revision":4}"#));
         source.replace(r#","revision":4}"#, r#","revision":1}"#)
     }
@@ -1266,8 +1284,8 @@ mod unix {
     // Mutants: any 2xx to an update sent without `--acknowledge-widening`
     // whose body sends the status `enabled` (every such update widens),
     // whole or failed after its status line, printed as applied or given
-    // the 202's or a create's hint; one sent with the flag, or a
-    // disable-only full replacement's 200, taken as the contradiction.
+    // the 202's or a create's hint; one sent with the flag taken as the
+    // contradiction.
     #[test]
     fn a_2xx_to_an_unacknowledged_update_to_enabled_is_exit_5() {
         let stderr = format!(
@@ -1304,19 +1322,47 @@ mod unix {
             whole,
         );
         assert_eq!(printed.code, 0, "{printed:?}");
-        // A disable-only full replacement: the disabled source, applied.
-        let (printed, _) = run(
+    }
+
+    // Mutants: the service's complete update body to `disabled`, sent
+    // without `--acknowledge-widening` (a disable-only update, applied at
+    // once), given the contradiction of an update to `enabled`, or its 200
+    // not printed as applied; its revision not appended.
+    #[test]
+    fn a_disable_only_full_update_is_applied_unacknowledged() {
+        let (printed, seen) = run(
             "update",
             &[],
-            with_status("disabled").as_bytes(),
-            response("200 OK", &applied()),
+            format!("{UPDATE_FILE}\n").as_bytes(),
+            response(
+                "200 OK",
+                &format!(r#"{{"result":"applied","object":{DISABLED}}}"#),
+            ),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(printed.stderr.is_empty(), "{printed:?}");
+        assert!(
+            printed.stdout.starts_with(
+                "id: \"tsrc_1\"\ntenant_id: \"ten_a\"\nname: \"issuer\"\nkind: \
+                 \"oidc_discovery\"\n"
+            ),
+            "{printed:?}"
+        );
         assert!(
             printed
                 .stdout
                 .ends_with("status: \"disabled\"\nrevision: 4\nresult: applied\n"),
             "{printed:?}"
+        );
+        let sent = format!(
+            "\r\n\r\n{},\"expected_revision\":3}}",
+            UPDATE_FILE.strip_suffix('}').unwrap()
+        );
+        assert_eq!(seen.requests.len(), 2);
+        assert!(
+            seen.requests[1].ends_with(sent.as_bytes()),
+            "{}",
+            String::from_utf8_lossy(&seen.requests[1])
         );
     }
 

@@ -1755,7 +1755,11 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   flag. A 200 to an unacknowledged update is the service's, and a
   response cut inside its status before its digits tell it is 202
   (`HTTP/1.1 20`) may be one: neither is a contradiction, and the lost
-  answer's rules apply. Their texts come from PR 2b's macro
+  answer's rules apply, except for an update whose body sends the status
+  `enabled`: every such update widens, and since hardening batch 1 any
+  2xx to it without the flag, whole or after, is
+  `ReadFailure::Unacknowledged` (the answer matrix below, its full
+  replacement row). Their texts come from PR 2b's macro
   (`contradicted!`), with the source's reads: "Reconcile first: the
   service answered this create, sent without --acknowledge-widening, with
   a 2xx (success) status, which it never does (it refuses every
