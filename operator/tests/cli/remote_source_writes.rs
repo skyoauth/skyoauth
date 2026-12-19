@@ -1164,9 +1164,10 @@ mod unix {
     // or to a disable (which the service applies at once or refuses, never
     // queues), whole or failed after its status, printed as applied or
     // pending, or given another hint (the lost answer's, which says nothing
-    // was created or that nothing is pending from it); a 200 to such an
-    // update, or a status cut before its digits tell it is 202, given this
-    // hint; the write not sent without the flag.
+    // was created or that nothing is pending from it), or a disable's
+    // failure or hint named after --acknowledge-widening, which it does not
+    // take; a 200 to such an update, or a status cut before its digits tell
+    // it is 202, given this hint; the write not sent without the flag.
     #[test]
     fn a_status_the_service_never_answers_unacknowledged_is_exit_5() {
         let body = FILE.as_bytes();
@@ -1179,18 +1180,25 @@ mod unix {
              Do not run this command again now: read the tenant's sources with remote \
              trust-sources list --tenant (every page, for this body's name){RECONCILED}"
         );
-        let queued = |command: &str| {
-            format!(
-                "skyoauth-operator: remote trust-sources {command}: the write was sent, but it \
-                 was answered with a pending (202) status without --acknowledge-widening, which \
-                 the service never does for this write\nReconcile first: the service answered \
-                 this write, sent without --acknowledge-widening, with a pending (202) status, \
-                 which it never does (it applies a disable and a disable-only update at once and \
-                 refuses any other unacknowledged update), so its outcome is unknown. Do not run \
-                 this command again now: read the source with remote trust-sources get (the same \
-                 --tenant and --source){RECONCILED}"
-            )
-        };
+        let queued = format!(
+            "skyoauth-operator: remote trust-sources update: the write was sent, but it was \
+             answered with a pending (202) status without --acknowledge-widening, which the \
+             service never does for this write\nReconcile first: the service answered this \
+             write, sent without --acknowledge-widening, with a pending (202) status, which it \
+             never does (it applies a disable and a disable-only update at once and refuses any \
+             other unacknowledged update), so its outcome is unknown. Do not run this command \
+             again now: read the source with remote trust-sources get (the same --tenant and \
+             --source){RECONCILED}"
+        );
+        // A disable takes no flag: neither its failure nor its hint names one.
+        let disabled = format!(
+            "skyoauth-operator: remote trust-sources disable: the write was sent, but it was \
+             answered with a pending (202) status, which the service never answers for this \
+             write\nReconcile first: the service answered this disable with a pending (202) \
+             status, which it never does (it applies every trust source disable at once), so \
+             its outcome is unknown. Do not run this command again now: read the source with \
+             remote trust-sources get (the same --tenant and --source){RECONCILED}"
+        );
         let cut = |answer: Vec<u8>, at: usize| answer[..at].to_vec();
         let update_pending = || response("202 Accepted", &pending("trust_source_update"));
         for (command, more, answer, sent, stderr) in [
@@ -1220,21 +1228,28 @@ mod unix {
                 &["--expected-revision", "7"][..],
                 update_pending(),
                 format!(r#"{NAMED},"expected_revision":7}}"#),
-                queued("update"),
+                queued.clone(),
             ),
             (
                 "update",
                 &[][..],
                 cut(update_pending(), 12),
                 format!(r#"{NAMED},"expected_revision":3}}"#),
-                queued("update"),
+                queued.clone(),
             ),
             (
                 "disable",
                 &[][..],
                 update_pending(),
                 r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
-                queued("disable"),
+                disabled.clone(),
+            ),
+            (
+                "disable",
+                &[][..],
+                cut(update_pending(), 12),
+                r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
+                disabled,
             ),
         ] {
             let (printed, seen) = run(command, more, body, answer);

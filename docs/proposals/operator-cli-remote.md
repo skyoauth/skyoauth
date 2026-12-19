@@ -1890,11 +1890,15 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   `KeysetWrite::failed`), contradicts it: exit 5. Any 2xx to a create
   (the service refuses every unacknowledged create before writing,
   `authorize_widening_write`, `service/src/trust/write.rs`) is
-  `ReadFailure::Unacknowledged`; the 202 to an update without the flag or
-  to a disable (the service applies a disable and a disable-only update
-  at once and refuses any other unacknowledged update: it queues none) is
-  `ReadFailure::UnacknowledgedPending`. An update is pending only with the
-  flag. A 200 to an unacknowledged update is the service's, and a
+  `ReadFailure::Unacknowledged`; the 202 to an update without the flag
+  (the service applies a disable-only update at once and refuses any
+  other unacknowledged update: it queues none) is
+  `ReadFailure::UnacknowledgedPending`, and the 202 to a disable, which
+  takes no flag and which the service applies at once, is
+  `ReadFailure::NeverPending` ("it was answered with a pending (202)
+  status, which the service never answers for this write": its text
+  names no flag, as an operator disable's). An update is pending only
+  with the flag. A 200 to an unacknowledged update is the service's, and a
   response cut inside its status before its digits tell it is 202
   (`HTTP/1.1 20`) may be one: neither is a contradiction, and the lost
   answer's rules apply, except for an update whose body sends the status
@@ -1911,12 +1915,14 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   tenant's open operations with remote operations list --tenant --json
   (every page), and get independent confirmation outside this command
   (from the tenant's other operators and approvers) of what was applied
-  or queued before any retry."; for an update and a disable, "the service
-  answered this write, sent without --acknowledge-widening, with a
-  pending (202) status, which it never does (it applies a disable and a
-  disable-only update at once and refuses any other unacknowledged
-  update)", the source read with "remote trust-sources get (the same
-  --tenant and --source)", and the same rest. The matrix of every write
+  or queued before any retry."; for an update, "the service answered
+  this write, sent without --acknowledge-widening, with a pending (202)
+  status, which it never does (it applies a disable and a disable-only
+  update at once and refuses any other unacknowledged update)", and for
+  a disable, "the service answered this disable with a pending (202)
+  status, which it never does (it applies every trust source disable at
+  once)", each with the source read with "remote trust-sources get (the
+  same --tenant and --source)", and the same rest. The matrix of every write
   is PR 2b's (below, "The answer matrix").
 - **Output**: applied, the source's members as `remote trust-sources get`
   prints them, then `result: applied` (`--json`: the members and
@@ -2232,12 +2238,14 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   gated: its 200 is checked as any, and a 202 to it, whole or failed
   after `HTTP/1.1 202`, contradicts the service (it applies every
   disable at once, `service/src/admin_http/keysets.rs`, `update`): exit 5
-  (`ReadFailure::UnacknowledgedPending`, "it was answered with a pending
-  (202) status without --acknowledge-widening, which the service never
-  does for this write"), with "Reconcile first: the service answered this
-  disable with a pending (202) status, which it never does (it applies
-  every keyset version disable at once), so its outcome is unknown." and
-  the same reads, confirmation and no retry (round 8).
+  (`ReadFailure::NeverPending`, "it was answered with a pending (202)
+  status, which the service never answers for this write": a disable
+  takes no flag, so its text names none, as an operator disable's; it
+  was `ReadFailure::UnacknowledgedPending` until after hardening batch
+  1), with "Reconcile first: the service answered this disable with a
+  pending (202) status, which it never does (it applies every keyset
+  version disable at once), so its outcome is unknown." and the same
+  reads, confirmation and no retry (round 8).
 - **A body the service refuses**: a create's body must hold `status`
   (`"enabled"` or `"disabled"`), `effective_at` (an integer in the form
   the service takes as an `i64`) and `expires_at` (the same, or `null`);
@@ -2328,12 +2336,12 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   | source update, full replacement | without | disable-only: applied at once, `trust/source.rs` l.2084-2085; widening: 422, l.2087 | 200 | never | 202, whole or after: `UnacknowledgedPending`; to the status `enabled` (always widening, `update_class`), any 2xx, whole or after: `Unacknowledged` (hardening batch 1) |
   | source update, full replacement | with | disable-only: applied at once; widening: the mode table, l.2088 | 200 | 202 `trust_source_update` | none |
   | source update, the short disable's form (never with the flag) | without | `submit_disable_source`, `admin_http/sources.rs` l.375-381, `trust/source.rs` l.1967-1983 | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
-  | source disable | refused, exit 2 | as the short disable | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
+  | source disable | refused, exit 2 | as the short disable | 200, disabled | never | 202, whole or after: `NeverPending` (it takes no flag) |
   | keyset version create | without | 400 for a body or window it refuses (`admin_http/keysets.rs`), else 422: `trust/keyset.rs` l.1494 | never | never | any 2xx, whole or after: `Unacknowledged` |
   | keyset version create | with | 400 as above, else the mode table | 201, the body's status and window | 202 `trust_keyset_version_create` | any 2xx to a body or window it refuses: `Unaccepted` |
   | keyset version enable | without | 422: `trust/keyset.rs` l.1850 | never | never | any 2xx, whole or after: `Unacknowledged` |
   | keyset version enable | with | the mode table | 200, enabled | 202 `trust_keyset_version_enable` | none |
-  | keyset version disable | refused, exit 2 | `disable_version`, 200 only: `admin_http/keysets.rs` l.396-420 | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
+  | keyset version disable | refused, exit 2 | `disable_version`, 200 only: `admin_http/keysets.rs` l.396-420 | 200, disabled | never | 202, whole or after: `NeverPending` (it takes no flag) |
 
   Every other 2xx, or a 2xx of another shape, is `ReadFailure::Shape`
   (exit 5). The client also compares the answer with the request where
@@ -2785,7 +2793,10 @@ silent, PR 4b decided **(pick)**:
   | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
   A contradiction holds whole or cut after the status line, as for the
-  keyset version writes. Not compared: an applied enable's or disable's
+  keyset version writes: a 2xx to a create or an enable without the flag
+  is `ReadFailure::Unacknowledged`, a 202 to a disable, which takes no
+  flag, `ReadFailure::NeverPending` (its text names no flag). Not
+  compared: an applied enable's or disable's
   `purpose` and `exact_destination` (the client read nothing before);
   a pending enable's plan's other members (the stored entry's, so the
   approver sees which destination becomes reachable); every plan's
@@ -3027,7 +3038,10 @@ PR 5b decided **(pick)**:
   | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--binding`, `enabled`, `revision` `--expected-revision` plus one | 202, `operator_role_binding_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `binding_id` the `--binding` |
   | disable | (no flag) | (no flag) | 200, `id` the `--binding`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
-  A contradiction holds whole or cut after the status line. A plan is
+  A contradiction holds whole or cut after the status line: a 2xx to a
+  create or an enable without the flag is `ReadFailure::Unacknowledged`,
+  a 202 to a disable, which takes no flag, `ReadFailure::NeverPending`
+  (its text names no flag). A plan is
   exactly `admin_id`, `binding_id`, `requester_credential_id`, `role` and
   `tenant_id` (the service's canonical order, its `BindingPlan::from_plan`
   bounds): `binding_id` and `requester_credential_id` stored IDs of 1 to
@@ -3189,7 +3203,9 @@ have none, OQ-IR-16). Where the note was silent, PR 5c decided
   since neither write takes `--acknowledge-widening`
   (`ReadFailure::NeverPending`, since hardening batch 1: "it was answered
   with a pending (202) status, which the service never answers for this
-  write"); the gated writes keep `ReadFailure::UnacknowledgedPending`'s.
+  write"), as the other flagless disables' (trust source, keyset version,
+  egress allowlist entry, role binding) since; only a trust source update
+  sent without the flag keeps `ReadFailure::UnacknowledgedPending`'s.
   An output that cannot be written after the answer is exit 3 with the
   line to read the operator or the credential.
 - **No leak**: no error holds a byte of the answer, of the body or of the

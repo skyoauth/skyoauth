@@ -89,7 +89,20 @@ fn pending(operation: &str) -> Vec<u8> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
-const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const UNACKNOWLEDGED_PENDING: RemoteError =
+    RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
+
+/// The failure of the 202 to `write`, sent without the flag: a disable
+/// takes none and is never gated ([`NEVER_PENDING`]); an update takes it
+/// ([`UNACKNOWLEDGED_PENDING`]).
+fn unqueued(write: &SourceWrite) -> RemoteError {
+    if write.verb() == SourceVerb::Disable {
+        NEVER_PENDING
+    } else {
+        UNACKNOWLEDGED_PENDING
+    }
+}
 
 fn is_applied(answer: Result<Written, RemoteError>) -> bool {
     matches!(answer, Ok(Written::Applied(_)))
@@ -351,7 +364,7 @@ fn a_source_has_its_bounds_but_from_the_short_disable() {
         for object in [&enabled, &enabled.replace(NO_BOUNDS, BOUNDS)] {
             assert_eq!(write.answer(200, &applied(object)).unwrap_err(), SHAPE);
         }
-        assert_eq!(write.answer(202, &queued).unwrap_err(), NEVER_PENDING);
+        assert_eq!(write.answer(202, &queued).unwrap_err(), unqueued(write));
     }
     // A full replacement, whatever status it writes (the status sent, when
     // the body holds it as a string): the bounds stored.
@@ -686,10 +699,11 @@ fn any_2xx_to_an_unacknowledged_create_contradicts_the_service() {
 
 // Mutants: a 202 to an update sent without the acknowledgement, or to a
 // disable (the service applies those at once or refuses them, never
-// queues them), taken as pending or of another shape; a 200 to such an
-// update, the service's, or another 2xx (of another shape), taken as the
-// contradiction; the operation of an unacknowledged update taken as
-// pending.
+// queues them), taken as pending or of another shape, or a disable's
+// (which takes no flag) given the unacknowledged update's failure, or an
+// update's the disable's; a 200 to such an update, the service's, or
+// another 2xx (of another shape), taken as the contradiction; the
+// operation of an unacknowledged update taken as pending.
 #[test]
 fn a_202_to_an_unacknowledged_update_or_a_disable_contradicts_the_service() {
     let updated = operation("ten_a", UPDATE_KIND, "7", "pending");
@@ -707,7 +721,7 @@ fn a_202_to_an_unacknowledged_update_or_a_disable_contradicts_the_service() {
         for body in [&queued, &bounded, &disabled, &b"{}".to_vec()] {
             assert_eq!(
                 write.answer(202, body).unwrap_err(),
-                NEVER_PENDING,
+                unqueued(&write),
                 "{:?} {}",
                 write.verb(),
                 String::from_utf8_lossy(body)
@@ -743,10 +757,10 @@ fn a_failure_after_a_contradicting_status_is_that_contradiction() {
         (create(false), success, UNACKNOWLEDGED),
         (create(false), pending, UNACKNOWLEDGED),
         (create(false), other, cut),
-        (update(false), pending, NEVER_PENDING),
+        (update(false), pending, UNACKNOWLEDGED_PENDING),
         (update(false), success, cut),
         (update(false), other, cut),
-        (short, pending, NEVER_PENDING),
+        (short, pending, UNACKNOWLEDGED_PENDING),
         (disable(), pending, NEVER_PENDING),
         (disable(), success, cut),
         (create(true), success, cut),
@@ -859,5 +873,8 @@ fn any_2xx_to_an_unacknowledged_update_to_enabled_contradicts_the_service() {
     let write = update(br#"{"name":"x","status":"disabled"}"#, false);
     assert!(is_applied(write.answer(200, &disabled)));
     assert_eq!(write.failed(cut, Seen::Success), cut);
-    assert_eq!(write.answer(202, &queued).unwrap_err(), NEVER_PENDING);
+    assert_eq!(
+        write.answer(202, &queued).unwrap_err(),
+        UNACKNOWLEDGED_PENDING
+    );
 }

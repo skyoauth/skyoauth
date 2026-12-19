@@ -50,8 +50,10 @@
 //! `widening_not_acknowledged`) or to an update whose body sends the
 //! status `enabled` (every such update widens), of
 //! [`ReadFailure::UnacknowledgedPending`] for the 202 to any other update
-//! or a disable (it applies a disable and a disable-only update at once
-//! and refuses any other unacknowledged update). A 200 to such an
+//! (it applies a disable-only update at once and refuses any other
+//! unacknowledged update). The 202 to a disable, which takes no flag and
+//! which the service applies at once, whole or failed after it, is exit 5
+//! of [`ReadFailure::NeverPending`]. A 200 to such an
 //! update is the service's, and a status cut off before its digits tell it
 //! is 202 (`HTTP/1.1 20`) may be a 200: neither contradicts it. No error
 //! holds a byte of the body, of the answer or of the command line.
@@ -248,7 +250,8 @@ impl SourceWrite {
     /// other status or shape: exit 5. Exit 5 too, without
     /// `--acknowledge-widening`: any 2xx to a create, or to an update to
     /// the status `enabled`, is [`ReadFailure::Unacknowledged`], a 202 to
-    /// another update or a disable [`ReadFailure::UnacknowledgedPending`].
+    /// another update [`ReadFailure::UnacknowledgedPending`]; a 202 to a
+    /// disable is exit 5 of [`ReadFailure::NeverPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
         if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
@@ -278,8 +281,10 @@ impl SourceWrite {
     /// every update to `enabled` as widening, `update_class`,
     /// `service/src/trust/source.rs`, and refuses it unacknowledged),
     /// [`ReadFailure::UnacknowledgedPending`] for the 202 to any other
-    /// update or a disable. A 200, or a status cut off before its digits
-    /// tell it is 202, may be the service's to such an update, and is none.
+    /// update, [`ReadFailure::NeverPending`] for the 202 to a disable
+    /// (never gated, it takes no flag). A 200, or a status cut off before
+    /// its digits tell it is 202, may be the service's to such an update,
+    /// and is none.
     fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match (&self.target, seen) {
             (
@@ -303,10 +308,10 @@ impl SourceWrite {
                 Target::Update {
                     acknowledge_widening: false,
                     ..
-                }
-                | Target::Disable { .. },
+                },
                 Seen::Pending,
             ) => Some(ReadFailure::UnacknowledgedPending),
+            (Target::Disable { .. }, Seen::Pending) => Some(ReadFailure::NeverPending),
             _ => None,
         }
     }
