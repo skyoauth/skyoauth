@@ -1068,4 +1068,99 @@ mod unix {
             }
         }
     }
+
+    /// The plan text of a keyset version operation of `kind` of the
+    /// version `version` of the keyset `keyset`, as the service writes it
+    /// (`service/src/operation/keyset_plan.rs`, its members in their
+    /// canonical order).
+    fn keyset_plan(kind: &str, version: &str, keyset: &str) -> String {
+        let requester = r#""requester_credential_id":"crd_1""#;
+        if kind == "trust_keyset_version_enable" {
+            return format!(
+                r#"{{"fingerprint":"fp_1","keyset_id":"{keyset}",{requester},"version_id":"{version}"}}"#
+            );
+        }
+        let window = r#""effective_at_us":-5,"expires_at_us":null,"fingerprint":"fp_1""#;
+        let texts = r#""provenance":"{}","public_jwks":"{\"keys\":[]}""#;
+        format!(
+            r#"{{"allowed_algorithms":["EdDSA"],{window},"keyset_id":"{keyset}",{texts},{requester},"status":"disabled","version_id":"{version}"}}"#
+        )
+    }
+
+    /// The tenant's pending operation `op_keyset_1` of `kind` at
+    /// `expected_revision` with `plan`, as the service writes it, its
+    /// `request_digest` its envelope's: the operation and the digest.
+    fn keyset_operation(kind: &str, expected_revision: &str, plan: &str) -> (String, String) {
+        let placeholder = DIGEST;
+        let operation = format!(
+            "{{\"id\":\"op_keyset_1\",\"tenant_id\":\"ten_a\",\"actor_id\":\"adm_requester\",\
+             \"kind\":\"{kind}\",\"request_digest\":\"{placeholder}\",\
+             \"expected_revision\":{expected_revision},\"expires_at\":1790086400123456,\
+             \"plan\":{},\"outcome\":\"pending\",\"revision\":1}}",
+            serde_json::to_string(plan).unwrap()
+        );
+        let tenant = PathValue::parse("ten_a").unwrap();
+        let id = PathValue::parse("op_keyset_1").unwrap();
+        let read = Object::operation(operation.as_bytes(), Some(&tenant), &id).unwrap();
+        let digest = recomputed_digest(&read).unwrap();
+        (operation.replace(placeholder, &digest), digest)
+    }
+
+    // Mutants: an approve of a keyset version create or enable taking a
+    // version that is not its plan's (another `id`, another `keyset_id`),
+    // or an answer to a plan of another shape (a member added or missing),
+    // or not exit 5 for either; the reviewed plan not carried into the
+    // answer's check (the good answer refused).
+    #[test]
+    fn a_keyset_version_approve_answers_the_version_of_its_plan() {
+        let open = shared("keyset_version_open");
+        let expiring = shared("keyset_version");
+        for (kind, expected, version, good) in [
+            ("trust_keyset_version_create", "0", "tkv_2", &open),
+            ("trust_keyset_version_enable", "1", "tkv_1", &expiring),
+        ] {
+            let approve = |plan: &str, object: &str| {
+                let (read, digest) = keyset_operation(kind, expected, plan);
+                let flags = [
+                    "--operation",
+                    "op_keyset_1",
+                    "--request-digest",
+                    &digest,
+                    "--expected-revision",
+                    expected,
+                    "--tenant",
+                    "ten_a",
+                ];
+                run(
+                    "approve",
+                    &flags,
+                    &read,
+                    approved_entry("op_keyset_1", object),
+                    false,
+                )
+            };
+            let plan = keyset_plan(kind, version, "tks_1");
+            let (printed, seen) = approve(&plan, good);
+            assert_eq!(printed.code, 0, "{kind}: {printed:?}");
+            assert!(
+                printed.stdout.ends_with("\nresult: applied\n"),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2, "{kind}");
+            let other = if version == "tkv_1" { "tkv_2" } else { "tkv_1" };
+            for (plan, object) in [
+                (plan.clone(), good.replace(version, other)),
+                (plan.clone(), good.replace("\"tks_1\"", "\"tks_2\"")),
+                (keyset_plan(kind, other, "tks_1"), good.clone()),
+                (keyset_plan(kind, version, "tks_2"), good.clone()),
+                (plan.replace("\"crd_1\"", "\"crd_1\",\"x\":1"), good.clone()),
+                (plan.replace("\"fingerprint\":\"fp_1\",", ""), good.clone()),
+            ] {
+                let (printed, seen) = approve(&plan, &object);
+                assert_eq!(printed.code, 5, "{kind} {plan} {object}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{printed:?}");
+                assert_eq!(seen.requests.len(), 2, "{kind} {plan}");
+            }
+        }
+    }
 }

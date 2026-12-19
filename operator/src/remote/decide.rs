@@ -30,12 +30,14 @@
 //! The answer must be the decision's exact 200: an approve's
 //! `{"result":"applied","operation_id":"<--operation>","object":{...}}`,
 //! its `object` of the operation's kind ([`Decision::answer`]: a trust
-//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], a keyset version of
-//! the `--tenant` for [`KEYSET_VERSION_KINDS`], each at the revision its
-//! write leaves from the operation's `expected_revision`, which must be one
-//! the service gives such an operation; the instance security policy for
-//! [`POLICY_UPDATE_KIND`], of its plan's `widening_second_approver`, one
-//! revision past the operation's; the egress allowlist entry of the plan
+//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], the plan's source,
+//! a keyset version of the `--tenant` for [`KEYSET_VERSION_KINDS`], the
+//! plan's version of the plan's keyset, each at the revision its write
+//! leaves from the operation's `expected_revision`, which must be one the
+//! service gives such an operation; the instance security policy for
+//! [`POLICY_UPDATE_KIND`], of the `--instance-id` and of its plan's
+//! `widening_second_approver`, one revision past the operation's; the
+//! egress allowlist entry of the plan
 //! for [`EGRESS_CREATE_KIND`] and [`EGRESS_ENABLE_KIND`]; the role binding
 //! of the plan for [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`]; the
 //! operator and credential, or the credential, of the plan for
@@ -66,6 +68,7 @@ use super::{
     enroll_write::{CREDENTIAL_ADD_KIND, ENROLL_KIND, KeyPlan},
     http::Request,
     json::{self, Value, member_in},
+    keyset_write::KeysetPlan,
     policy_write::{POLICY_UPDATE_KIND, toggle_plan},
     reads::Object,
     role_write::{BindingPlan, ROLE_CREATE_KIND, ROLE_ENABLE_KIND},
@@ -114,7 +117,8 @@ impl fmt::Display for Mismatch {
 
 /// The operation kinds whose approve answers a trust source as its
 /// `object`, checked against the trust source read's shape, its
-/// `tenant_id` the `--tenant`, and at the revision its write leaves: a
+/// `tenant_id` the `--tenant`, its `id` the plan's (a create's `id`, an
+/// update's `source_id`), and at the revision its write leaves: a
 /// create's 1 from `--expected-revision` 0, an update's one past
 /// `--expected-revision`, itself from 1; its `proof_bounds` an object, not
 /// the read's `null`. With [`KEYSET_VERSION_KINDS`], the kinds the client
@@ -145,10 +149,11 @@ pub const INSTANCE_KINDS: [&str; 7] = [
 
 /// The operation kinds whose approve answers a keyset version as its
 /// `object` (S9b PR 2a), checked against the keyset version read's shape
-/// (its nine members and its window), its `tenant_id` the `--tenant`, and
-/// at the revision its write leaves: a create's 1 from
-/// `--expected-revision` 0, an enable's one past `--expected-revision`,
-/// itself from 1, `enabled`.
+/// (its nine members and its window), its `tenant_id` the `--tenant`, its
+/// `id` and `keyset_id` the plan's `version_id` and `keyset_id` (the plan
+/// exactly the service's members of its kind), and at the revision its
+/// write leaves: a create's 1 from `--expected-revision` 0, an enable's one
+/// past `--expected-revision`, itself from 1, `enabled`.
 pub const KEYSET_VERSION_KINDS: [&str; 2] =
     ["trust_keyset_version_create", "trust_keyset_version_enable"];
 
@@ -267,10 +272,10 @@ impl Decision {
     /// write of that kind answers (public-api, the approve row), checked
     /// against its read's shape where the client has one
     /// ([`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`]), else only an
-    /// object. The operation's plan is not given: an approve of
-    /// [`POLICY_UPDATE_KIND`], of an egress or of a role binding kind,
-    /// whose `object` is checked against its plan, is answered by
-    /// [`Self::answer_planned`] only.
+    /// object. The operation's plan is not given: an approve of a trust
+    /// source or a keyset version kind, of [`POLICY_UPDATE_KIND`], of an
+    /// egress or of a role binding kind, whose `object` is checked against
+    /// its plan, is answered by [`Self::answer_planned`] only.
     ///
     /// # Errors
     ///
@@ -281,8 +286,11 @@ impl Decision {
     }
 
     /// [`Self::answer`], `plan` the reviewed operation's `plan` (its text):
-    /// an approve of [`POLICY_UPDATE_KIND`] answers the instance security
-    /// policy of the plan's `widening_second_approver`, one of
+    /// an approve of [`TRUST_SOURCE_KINDS`] answers the plan's source, one
+    /// of [`KEYSET_VERSION_KINDS`] the plan's version, one of
+    /// [`POLICY_UPDATE_KIND`] the instance security policy of the plan's
+    /// `widening_second_approver` (its `instance_id` not compared: only
+    /// [`decide`] compares it, with `--instance-id`), one of
     /// [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`] the plan's entry,
     /// one of [`ROLE_CREATE_KIND`] or [`ROLE_ENABLE_KIND`] the plan's
     /// binding.
@@ -294,6 +302,20 @@ impl Decision {
         &self,
         kind: &str,
         plan: &str,
+        status: u16,
+        body: &[u8],
+    ) -> Result<Object, RemoteError> {
+        self.answer_in(kind, plan, None, status, body)
+    }
+
+    /// [`Self::answer_planned`], the policy an approve of
+    /// [`POLICY_UPDATE_KIND`] answers also of the instance `instance` when
+    /// given ([`decide`]'s `--instance-id`).
+    fn answer_in(
+        &self,
+        kind: &str,
+        plan: &str,
+        instance: Option<&InstanceId>,
         status: u16,
         body: &[u8],
     ) -> Result<Object, RemoteError> {
@@ -323,6 +345,7 @@ impl Decision {
                         plan,
                         applied_object,
                         self.tenant.as_ref(),
+                        instance,
                         *expected_revision,
                     )
             }
@@ -357,7 +380,9 @@ impl Decision {
 /// read, before any check; its error (the caller's
 /// [`RemoteError::NotReviewed`] when the review cannot be shown) ends the
 /// decision before the second connection. `progress` is told each step
-/// as it starts. The checked answer's members ([`Decision::answer`]).
+/// as it starts. The checked answer's members
+/// ([`Decision::answer_planned`], the reviewed operation's plan, a
+/// policy's `instance_id` also the `--instance-id`).
 ///
 /// # Errors
 ///
@@ -416,7 +441,13 @@ pub fn decide(
     // sent.
     second.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = second.write(&decision.request(), progress)?;
-    decision.answer_planned(kind, plan, status, answer.as_bytes())
+    decision.answer_in(
+        kind,
+        plan,
+        Some(remote.instance_id),
+        status,
+        answer.as_bytes(),
+    )
 }
 
 /// Whether an approve's `object` is the object of an operation of `kind`
@@ -425,13 +456,19 @@ pub fn decide(
 /// object for another kind (the caller matched an object). A trust source
 /// and a keyset version are also at the revision the approved write
 /// leaves ([`is_applied`]), and a trust source's `proof_bounds` is an
-/// object ([`has_bounds`]). For [`POLICY_UPDATE_KIND`] (S9b PR 3), the
-/// instance security policy of its read's shape, its
+/// object ([`has_bounds`]). A trust source is the one the operation's
+/// `plan` names ([`is_planned_source`]); a keyset version the plan's
+/// (which must be the service's exact members of its kind,
+/// [`KeysetPlan::parse`]): its `id` the plan's `version_id`, its
+/// `keyset_id` the plan's ([`KeysetPlan::is_version`]); the plan's other
+/// members are compared with nothing. For [`POLICY_UPDATE_KIND`] (S9b PR
+/// 3), the instance security policy of its read's shape, of the instance
+/// `instance` when given ([`decide`]'s `--instance-id`), its
 /// `widening_second_approver` the one of the operation's `plan` (which
 /// must be the toggle's exact two members, [`toggle_plan`]), at the
 /// revision its write leaves (a decision of it with `--tenant` is never
-/// sent: [`Mismatch::Scope`]); its `instance_id` and `single_actor_mode`
-/// are not compared. For [`EGRESS_CREATE_KIND`] and [`EGRESS_ENABLE_KIND`]
+/// sent: [`Mismatch::Scope`]); its `single_actor_mode` is not compared.
+/// For [`EGRESS_CREATE_KIND`] and [`EGRESS_ENABLE_KIND`]
 /// (S9b PR 4b), the egress allowlist entry of its read's shape of the
 /// operation's `plan` (which must be the service's exact five members,
 /// [`EgressPlan::parse`]): its `id` the plan's `entry_id`, its `purpose`
@@ -456,16 +493,20 @@ fn is_of_kind(
     plan: &str,
     object: &Value,
     tenant: Option<&PathValue>,
+    instance: Option<&InstanceId>,
     expected_revision: ExpectedRevision,
 ) -> bool {
     if TRUST_SOURCE_KINDS.contains(&kind) {
         Object::is_trust_source(object, tenant)
             && has_bounds(object)
+            && is_planned_source(kind, plan, object)
             && is_applied(kind, object, expected_revision)
     } else if KEYSET_VERSION_KINDS.contains(&kind) {
-        Object::is_keyset_version(object, tenant) && is_applied(kind, object, expected_revision)
+        Object::is_keyset_version(object, tenant)
+            && KeysetPlan::parse(plan, kind).is_some_and(|plan| plan.is_version(object))
+            && is_applied(kind, object, expected_revision)
     } else if kind == POLICY_UPDATE_KIND {
-        Object::is_policy(object, None)
+        Object::is_policy(object, instance)
             && toggle_plan(plan).is_some_and(|widening| {
                 object.member("widening_second_approver") == Some(&Value::Bool(widening))
             })
@@ -500,6 +541,24 @@ pub(super) fn has_bounds(object: &Value) -> bool {
     matches!(object.member("proof_bounds"), Some(Value::Object(_)))
 }
 
+/// Whether the trust source `object` is the source its operation's `plan`
+/// (a JSON object's text) names: its `id` the plan's `id` for a create,
+/// the plan's `source_id` for an update
+/// (`service/src/operation/source_plan.rs`). Nothing else of the plan is
+/// read, nor its shape checked.
+fn is_planned_source(kind: &str, plan: &str, object: &Value) -> bool {
+    let named = if kind == "trust_source_create" {
+        "id"
+    } else {
+        "source_id"
+    };
+    json::parse(plan.as_bytes()).is_some_and(|plan| {
+        plan.member(named)
+            .and_then(Value::as_str)
+            .is_some_and(|id| object.member("id").and_then(Value::as_str) == Some(id))
+    })
+}
+
 /// Whether `object` is what the approved operation of `kind` (of
 /// [`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`],
 /// [`POLICY_UPDATE_KIND`], whose policy row is from revision 1 too, the
@@ -517,9 +576,8 @@ pub(super) fn has_bounds(object: &Value) -> bool {
 /// 2^63 - 1); an enabled keyset version, entry or binding, and a created
 /// binding, is `enabled`. Any other
 /// `expected_revision` is not one of such an operation: no answer matches.
-/// A trust source's or a keyset version's `id` (and a version's
-/// `keyset_id`) is not compared with the operation's plan (a later task);
-/// an entry's and a binding's are ([`is_of_kind`]).
+/// The object's `id` (and a version's `keyset_id`) is compared with the
+/// operation's plan by the caller ([`is_of_kind`]), not here.
 fn is_applied(kind: &str, object: &Value, expected_revision: ExpectedRevision) -> bool {
     let revision = match kind {
         "trust_source_create"

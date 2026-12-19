@@ -347,6 +347,65 @@ fn trust_source_at(status: &str, revision: &str) -> String {
     )
 }
 
+/// The members of a trust source operation's plan that name its source
+/// (`service/src/operation/source_plan.rs`): a create's `id`, an update's
+/// `source_id`, of `id`, with another member the client does not read.
+fn source_plan(kind: &str, id: &str) -> String {
+    let named = if kind == "trust_source_create" {
+        "id"
+    } else {
+        "source_id"
+    };
+    format!(r#"{{"name":"tsrc_9","{named}":"{id}","requester_credential_id":"crd_1"}}"#)
+}
+
+// Mutants: the trust source's `id` not compared with the plan's (the
+// check dropped, or the comparison inverted); a create's plan read by an
+// update's member or the other way round; a plan that is not a JSON
+// object, or names no source, taken.
+#[test]
+fn a_trust_source_approves_object_is_the_source_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    for (kind, expected, other_kind, revision) in [
+        ("trust_source_create", "0", "trust_source_update", "1"),
+        ("trust_source_update", "3", "trust_source_create", "4"),
+    ] {
+        let source = trust_source_at("enabled", revision);
+        let check = |plan: &str| {
+            tenant_approve(expected)
+                .answer_planned(kind, plan, 200, &approved(&source))
+                .map(|_| ())
+        };
+        assert_eq!(check(&source_plan(kind, "tsrc_1")), Ok(()), "{kind}");
+        for plan in [
+            source_plan(kind, "tsrc_2"),
+            source_plan(kind, "tsrc_"),
+            source_plan(other_kind, "tsrc_1"),
+            source_plan(kind, "tsrc_1").replace(r#""tsrc_1""#, "1"),
+            r#"{"name":"tsrc_1"}"#.to_owned(),
+            r#"["tsrc_1"]"#.to_owned(),
+            r#""tsrc_1""#.to_owned(),
+            source_plan(kind, "tsrc_1").replace('}', ""),
+            String::new(),
+        ] {
+            assert_eq!(check(&plan), shape, "{kind} {plan}");
+        }
+        // Another source's answer to the plan of `tsrc_1`.
+        assert_eq!(
+            tenant_approve(expected)
+                .answer_planned(
+                    kind,
+                    &source_plan(kind, "tsrc_1"),
+                    200,
+                    &approved(&source.replace(r#""id":"tsrc_1""#, r#""id":"tsrc_2""#)),
+                )
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+    }
+}
+
 // Mutants: the operation's kind not carried into the answer's check (an
 // approve's `object` checked as an object whatever its kind); the trust
 // source kinds' `object` not checked against the trust source read's
@@ -376,7 +435,10 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         let at = format!(r#""revision":{revision}"#);
         let source = trust_source_at("enabled", revision);
         let tenant_approve = tenant_approve(expected);
-        let shown = tenant_approve.answer(kind, 200, &answer(&source)).unwrap();
+        let plan = source_plan(kind, "tsrc_1");
+        let shown = tenant_approve
+            .answer_planned(kind, &plan, 200, &answer(&source))
+            .unwrap();
         assert_eq!(shown.members()[0].0, "operation_id", "{kind}");
         for object in [
             "{}".to_owned(),
@@ -388,7 +450,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         ] {
             assert_eq!(
                 tenant_approve
-                    .answer(kind, 200, &answer(&object))
+                    .answer_planned(kind, &plan, 200, &answer(&object))
                     .map(|_| ()),
                 shape,
                 "{kind} {object}"
@@ -397,7 +459,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         // No trust source is the instance's.
         assert_eq!(
             approve(FIRST, expected)
-                .answer(kind, 200, &answer(&source))
+                .answer_planned(kind, &plan, 200, &answer(&source))
                 .map(|_| ()),
             shape,
             "{kind}"
@@ -459,6 +521,154 @@ fn tenant_approve(expected_revision: &str) -> Decision {
     }
 }
 
+/// The plan text of a keyset version operation of `kind` (create or
+/// enable) of the version `version` of the keyset `keyset`, as the service
+/// writes it (`service/src/operation/keyset_plan.rs`): its members in
+/// their canonical order.
+fn keyset_plan(kind: &str, version: &str, keyset: &str) -> String {
+    let fingerprint = "KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI";
+    if kind == "trust_keyset_version_enable" {
+        return format!(
+            concat!(
+                r#"{{"fingerprint":"{}","keyset_id":"{}","#,
+                r#""requester_credential_id":"crd_1","version_id":"{}"}}"#
+            ),
+            fingerprint, keyset, version
+        );
+    }
+    format!(
+        concat!(
+            r#"{{"allowed_algorithms":["ES256","EdDSA"],"effective_at_us":1767225600000000,"#,
+            r#""expires_at_us":null,"fingerprint":"{}","keyset_id":"{}","#,
+            r#""provenance":"{{\"by\":\"ci\"}}","public_jwks":"{{\"keys\":[]}}","#,
+            r#""requester_credential_id":"crd_1","status":"enabled","version_id":"{}"}}"#
+        ),
+        fingerprint, keyset, version
+    )
+}
+
+// Mutants: the version's `id` or `keyset_id` not compared with the plan's
+// (each check dropped, or the two swapped); the plan taken in another form
+// (not JSON, not an object, a member missing, added, of another name or
+// out of order, of another type, an empty or NUL ID, an unknown status,
+// an empty or non-string algorithm list), or a plan of the other kind
+// taken.
+#[test]
+fn a_keyset_version_approves_object_is_the_version_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    for (kind, other_kind, expected, revision) in [
+        (KEYSET_VERSION_KINDS[0], KEYSET_VERSION_KINDS[1], "0", "1"),
+        (KEYSET_VERSION_KINDS[1], KEYSET_VERSION_KINDS[0], "3", "4"),
+    ] {
+        let good = keyset_version_at("ten_a", "enabled", revision);
+        let check = |plan: &str, object: &str| {
+            tenant_approve(expected)
+                .answer_planned(kind, plan, 200, &approved(object))
+                .map(|_| ())
+        };
+        let plan = keyset_plan(kind, "kver_1", "kset_1");
+        assert_eq!(check(&plan, &good), Ok(()), "{kind}");
+        // Another version, or the same ID in another keyset: of the plan's
+        // `version_id` and `keyset_id` both, not either.
+        for object in [
+            good.replace(r#""id":"kver_1""#, r#""id":"kver_2""#),
+            good.replace(r#""keyset_id":"kset_1""#, r#""keyset_id":"kset_2""#),
+            good.replace(r#""id":"kver_1""#, r#""id":"kset_1""#)
+                .replace(r#""keyset_id":"kset_1""#, r#""keyset_id":"kver_1""#),
+        ] {
+            assert_eq!(check(&plan, &object), shape, "{kind} {object}");
+        }
+        for other in [
+            keyset_plan(kind, "kver_2", "kset_1"),
+            keyset_plan(kind, "kver_1", "kset_2"),
+            keyset_plan(kind, "kset_1", "kver_1"),
+        ] {
+            assert_eq!(check(&other, &good), shape, "{kind} {other}");
+        }
+        let swapped = |from: &str, to: &str| {
+            assert!(plan.contains(from), "{kind} {from}");
+            plan.replacen(from, to, 1)
+        };
+        // The member `member` moved from its place to the plan's end.
+        let last = |member: &str| {
+            let without =
+                plan.replacen(&format!(",{member}"), "", 1)
+                    .replacen(&format!("{member},"), "", 1);
+            assert_ne!(without, plan, "{kind} {member}");
+            format!("{},{member}}}", without.strip_suffix('}').unwrap())
+        };
+        let mut plans = vec![
+            String::new(),
+            "{}".to_owned(),
+            "[]".to_owned(),
+            format!("[{plan}]"),
+            format!("{plan} "),
+            plan.replace('}', ""),
+            // The other kind's plan, of the same version.
+            keyset_plan(other_kind, "kver_1", "kset_1"),
+            swapped(r#"{"#, r#"{"x":1,"#),
+            swapped(r#""crd_1""#, r#""crd_1","x":1"#),
+            swapped(r#""requester_credential_id":"crd_1","#, ""),
+            swapped(r#""fingerprint""#, r#""fingerprints""#),
+            swapped(r#""version_id":"kver_1""#, r#""version_id":1"#),
+            swapped(r#""keyset_id":"kset_1""#, r#""keyset_id":null"#),
+            swapped(r#""version_id":"kver_1""#, r#""version_id":"""#),
+            swapped(r#""keyset_id":"kset_1""#, r#""keyset_id":"""#),
+            swapped(r#""crd_1""#, r#""""#),
+            swapped(r#""crd_1""#, r#""crd\u0000""#),
+            swapped(r#""fingerprint":"Kdhl"#, r#""fingerprint":["Kdhl"#)
+                .replacen(r#"PZI""#, r#"PZI"]"#, 1),
+        ];
+        if kind == KEYSET_VERSION_KINDS[0] {
+            plans.extend([
+                swapped(r#""status":"enabled""#, r#""status":"on""#),
+                swapped(r#""status":"enabled""#, r#""status":true"#),
+                swapped(r#"["ES256","EdDSA"]"#, "[]"),
+                swapped(r#"["ES256","EdDSA"]"#, r#"["ES256",1]"#),
+                swapped(r#"["ES256","EdDSA"]"#, r#""ES256""#),
+                swapped(
+                    r#""effective_at_us":1767225600000000"#,
+                    r#""effective_at_us":1.5"#,
+                ),
+                swapped(
+                    r#""effective_at_us":1767225600000000"#,
+                    r#""effective_at_us":null"#,
+                ),
+                swapped(r#""expires_at_us":null"#, r#""expires_at_us":"1""#),
+                swapped(
+                    r#""provenance":"{\"by\":\"ci\"}""#,
+                    r#""provenance":{"by":"ci"}"#,
+                ),
+                swapped(
+                    r#""public_jwks":"{\"keys\":[]}""#,
+                    r#""public_jwks":{"keys":[]}"#,
+                ),
+                // Out of the canonical order: `status` after `version_id`.
+                last(r#""status":"enabled""#),
+            ]);
+        } else {
+            plans.push(last(
+                r#""fingerprint":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI""#,
+            ));
+        }
+        for other in &plans {
+            assert_eq!(check(other, &good), shape, "{kind} {other}");
+        }
+        // The service's own bounds of a create: an expiry, a time before
+        // the epoch; an enable's plan names a stored fingerprint, any text.
+        let taken = if kind == KEYSET_VERSION_KINDS[0] {
+            swapped(
+                r#""expires_at_us":null"#,
+                r#""expires_at_us":1798761600123456"#,
+            )
+            .replacen("1767225600000000", "-5", 1)
+        } else {
+            swapped("KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI", "f")
+        };
+        assert_eq!(check(&taken, &good), Ok(()), "{kind} {taken}");
+    }
+}
+
 // Mutants: the keyset version kinds' `object` taken as any object (the
 // stricter check dropped, or a kind misspelt or left out of the list);
 // its shape (a member missing, renamed, of another type, a `revision` of
@@ -490,7 +700,10 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
     ] {
         let tenant_approve = tenant_approve(expected);
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
-        let shown = tenant_approve.answer(kind, 200, &answer(&good)).unwrap();
+        let plan = keyset_plan(kind, "kver_1", "kset_1");
+        let shown = tenant_approve
+            .answer_planned(kind, &plan, 200, &answer(&good))
+            .unwrap();
         assert_eq!(
             shown.members()[1].1,
             json::parse(good.as_bytes()).unwrap(),
@@ -513,7 +726,7 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
         ] {
             assert_eq!(
                 tenant_approve
-                    .answer(kind, 200, &answer(&object))
+                    .answer_planned(kind, &plan, 200, &answer(&object))
                     .map(|_| ()),
                 shape,
                 "{kind} {object}"
@@ -522,8 +735,14 @@ fn a_keyset_version_approves_object_is_a_keyset_version() {
         // No keyset version is the instance's.
         assert_eq!(
             approve(FIRST, expected)
-                .answer(kind, 200, &answer(&good))
+                .answer_planned(kind, &plan, 200, &answer(&good))
                 .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+        // No plan given: never a keyset version.
+        assert_eq!(
+            tenant_approve.answer(kind, 200, &answer(&good)).map(|_| ()),
             shape,
             "{kind}"
         );
@@ -557,8 +776,9 @@ fn a_keyset_version_approve_answers_the_revision_its_write_leaves() {
     let [create, enable] = KEYSET_VERSION_KINDS;
     let check = |expected: &str, kind: &str, status: &str, revision: &str| {
         tenant_approve(expected)
-            .answer(
+            .answer_planned(
                 kind,
+                &keyset_plan(kind, "kver_1", "kset_1"),
                 200,
                 &approved(&keyset_version_at("ten_a", status, revision)),
             )
@@ -616,7 +836,7 @@ fn a_trust_source_approve_answers_the_revision_its_write_leaves() {
     let check = |expected: &str, kind: &str, status: &str, revision: &str| {
         let source = trust_source_at(status, revision);
         tenant_approve(expected)
-            .answer(kind, 200, &approved(&source))
+            .answer_planned(kind, &source_plan(kind, "tsrc_1"), 200, &approved(&source))
             .map(|_| ())
     };
     // A create from the expected revision 0 leaves its source at 1.
@@ -757,7 +977,9 @@ fn toggle(widening: bool) -> String {
 // an empty credential, a string for the bool); its `revision` not the
 // successor of the expected revision, or taken from 0 or at 2^63 - 1;
 // `single_actor_mode` required to be either value; the answer without a
-// plan (`answer`) taking a policy.
+// plan (`answer`) taking a policy; a policy of another `instance_id` than
+// the instance given taken (`tests/remote/decisions.rs` kills `decide`
+// not passing `--instance-id` down).
 #[test]
 fn a_policy_approves_object_is_the_policy_of_its_plan() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
@@ -879,6 +1101,27 @@ fn a_policy_approves_object_is_the_policy_of_its_plan() {
     assert_eq!(at("1", "2"), Ok(()));
     assert_eq!(at("0", "1"), shape);
     assert_eq!(at("9223372036854775807", "9223372036854775807"), shape);
+    // A decision sent compares the policy's `instance_id` with
+    // `--instance-id` ([`decide`]); an answer checked alone, with none.
+    let instance = InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-0000000c1001").unwrap();
+    let other = InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-0000000c1002").unwrap();
+    let ours = policy_at(true, "4").replace("inst_1", instance.as_str());
+    let in_instance = |instance: Option<&InstanceId>, object: &str| {
+        approve(FIRST, "3")
+            .answer_in(POLICY_UPDATE_KIND, &plan, instance, 200, &approved(object))
+            .map(|_| ())
+    };
+    assert_eq!(in_instance(Some(&instance), &ours), Ok(()));
+    assert_eq!(in_instance(None, &ours), Ok(()));
+    assert_eq!(in_instance(Some(&other), &ours), shape);
+    assert_eq!(in_instance(Some(&instance), &policy_at(true, "4")), shape);
+    assert_eq!(
+        in_instance(
+            Some(&instance),
+            &ours.replace(instance.as_str(), &instance.as_str().to_uppercase())
+        ),
+        shape
+    );
     // Another kind's object is never taken for the policy's.
     assert_eq!(
         approve(FIRST, "3")

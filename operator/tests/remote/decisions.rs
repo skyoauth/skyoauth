@@ -118,9 +118,14 @@ fn unbounded(source: &str) -> String {
 
 /// The policy the instance operation's approve leaves (S9b PR 3): the
 /// service's own body, `widening_second_approver` `true` as the
-/// operation's plan, at revision 8, one past its `expected_revision` 7.
+/// operation's plan, at revision 8, one past its `expected_revision` 7,
+/// of the instance the servers here answer (`INSTANCE`), not the shared
+/// body's own.
 fn toggled_policy() -> String {
-    shared_body("policy")
+    let policy = shared_body("policy");
+    let shared = r#""instance_id":"019a9f3c-5b2e-7c41-9d8e-0000000c1001""#;
+    assert!(policy.contains(shared));
+    policy.replace(shared, &format!(r#""instance_id":"{INSTANCE}""#))
 }
 
 /// An approve's answer of `operation` with `object`.
@@ -602,9 +607,21 @@ fn an_approves_keyset_version_is_the_services_own() {
             expected_revision: ExpectedRevision::parse(revision).unwrap(),
         },
     };
+    // Each kind's plan of the version answered (`tkv_1` enabled, `tkv_2`
+    // created), as the service writes it.
     let check = |revision: &str, kind: &str, object: &str| {
+        let version = if object.contains(r#""id":"tkv_1""#) {
+            "tkv_1"
+        } else {
+            "tkv_2"
+        };
         approve_at(revision)
-            .answer(kind, 200, applied("op_tenant_1", object).as_bytes())
+            .answer_planned(
+                kind,
+                &keyset_plan(kind, version, "tks_1"),
+                200,
+                applied("op_tenant_1", object).as_bytes(),
+            )
             .map(|_| ())
     };
     assert_eq!(check("1", enable, &expiring), Ok(()));
@@ -619,8 +636,105 @@ fn an_approves_keyset_version_is_the_services_own() {
     );
 }
 
+/// The plan text of a keyset version operation of `kind` of the version
+/// `version` of the keyset `keyset`, as the service writes it
+/// (`service/src/operation/keyset_plan.rs`, its members in their canonical
+/// order).
+fn keyset_plan(kind: &str, version: &str, keyset: &str) -> String {
+    let requester = r#""requester_credential_id":"crd_1""#;
+    if kind == KEYSET_VERSION_KINDS[1] {
+        return format!(
+            r#"{{"fingerprint":"fp_1","keyset_id":"{keyset}",{requester},"version_id":"{version}"}}"#
+        );
+    }
+    let window = r#""effective_at_us":-5,"expires_at_us":null,"fingerprint":"fp_1""#;
+    let texts = r#""provenance":"{}","public_jwks":"{\"keys\":[]}""#;
+    format!(
+        r#"{{"allowed_algorithms":["EdDSA"],{window},"keyset_id":"{keyset}",{texts},{requester},"status":"disabled","version_id":"{version}"}}"#
+    )
+}
+
+/// The tenant's pending operation `op_tenant_1` of `kind` at
+/// `expected_revision` with `plan`, its `request_digest` its envelope's,
+/// as the service writes it: the operation and the digest.
+fn keyset_operation(kind: &str, expected_revision: &str, plan: &str) -> (String, String) {
+    let placeholder = "d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54";
+    let operation = format!(
+        "{{\"id\":\"op_tenant_1\",\"tenant_id\":\"ten_a\",\"actor_id\":\"adm_requester\",\
+         \"kind\":\"{kind}\",\"request_digest\":\"{placeholder}\",\
+         \"expected_revision\":{expected_revision},\"expires_at\":1790086400123456,\
+         \"plan\":{},\"outcome\":\"pending\",\"revision\":1}}",
+        serde_json::to_string(plan).unwrap()
+    );
+    let read = Object::operation(
+        operation.as_bytes(),
+        Some(&value("ten_a")),
+        &value("op_tenant_1"),
+    )
+    .unwrap();
+    let digest = recomputed_digest(&read).unwrap();
+    (operation.replace(placeholder, &digest), digest)
+}
+
+// Mutants: a keyset version approve's plan not carried from the reviewed
+// operation into the answer's check (every answer refused), or not
+// compared (another version or keyset taken); a plan of another shape
+// taken; the decision not sent after a plan the answer refuses.
+#[test]
+fn a_keyset_version_approve_answers_the_version_of_its_plan() {
+    let [create, enable] = KEYSET_VERSION_KINDS;
+    let expiring = shared_body("keyset_version");
+    let open = shared_body("keyset_version_open");
+    for (kind, expected_revision, version, good) in [
+        (create, "0", "tkv_2", &open),
+        (enable, "1", "tkv_1", &expiring),
+    ] {
+        let plan = keyset_plan(kind, version, "tks_1");
+        let decide_planned = |plan: &str, object: &str| {
+            let (operation, digest) = keyset_operation(kind, expected_revision, plan);
+            let decision = Decision {
+                tenant: Some(value("ten_a")),
+                operation: value("op_tenant_1"),
+                kind: DecisionKind::Approve {
+                    request_digest: RequestDigest::parse(&digest).unwrap(),
+                    expected_revision: ExpectedRevision::parse(expected_revision).unwrap(),
+                },
+            };
+            let answer = applied("op_tenant_1", object);
+            let decided = decide_on(&decision, &operation, vec![response("200 OK", &answer)]);
+            // The decision was sent whatever its answer.
+            assert_eq!(decided.seen[1].requests.len(), 2, "{kind} {plan} {object}");
+            decided.result.map(|_| ())
+        };
+        assert_eq!(decide_planned(&plan, good), Ok(()), "{kind}");
+        let other_version = if version == "tkv_1" { "tkv_2" } else { "tkv_1" };
+        for (plan, object) in [
+            (plan.clone(), good.replace(version, other_version)),
+            (plan.clone(), good.replace("\"tks_1\"", "\"tks_2\"")),
+            (keyset_plan(kind, other_version, "tks_1"), good.clone()),
+            (keyset_plan(kind, version, "tks_2"), good.clone()),
+            (plan.replace("\"crd_1\"", "\"crd_1\",\"x\":1"), good.clone()),
+            (
+                plan.replace(",\"requester_credential_id\":\"crd_1\"", ""),
+                good.clone(),
+            ),
+            ("{}".to_owned(), good.clone()),
+        ] {
+            let result = decide_planned(&plan, &object);
+            assert_eq!(
+                result,
+                Err(RemoteError::WriteFailed(ReadFailure::Shape)),
+                "{kind} {plan} {object}"
+            );
+            assert!(result.unwrap_err().is_unknown(), "{kind} {plan}");
+        }
+    }
+}
+
 // Mutants: the operation's kind not carried into the answer's check (the
-// direct write's object of a trust source kind taken as any object); an
+// direct write's object of a trust source kind taken as any object); a
+// policy of another instance than `--instance-id` taken; a trust source
+// other than its plan's taken; an
 // approve's answer of another shape taken; an approved source's
 // `proof_bounds` `null` taken.
 #[test]
@@ -645,7 +759,7 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             Err(shape),
         ),
         // A policy change (S9b PR 3): the policy of the plan's value, one
-        // revision past the operation's 7, whatever its instance.
+        // revision past the operation's 7, of the `--instance-id`.
         (
             good_approve(),
             instance_operation(),
@@ -657,6 +771,14 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             instance_operation(),
             applied("op_instance_1", &toggled_policy()),
             Ok(()),
+        ),
+        // The service's own body, of another instance than the one both
+        // connections' instance reads answered.
+        (
+            good_approve(),
+            instance_operation(),
+            applied("op_instance_1", &shared_body("policy")),
+            Err(shape),
         ),
         (
             good_approve(),
@@ -707,6 +829,16 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             tenant_operation(),
             applied("op_tenant_1", &source),
             Ok(()),
+        ),
+        // Another source than the plan's `source_id`.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied(
+                "op_tenant_1",
+                &source.replace(r#""id":"tsrc_1""#, r#""id":"tsrc_2""#),
+            ),
+            Err(shape),
         ),
         // The service's body as it is, at revision 4: not what an update
         // at 7 leaves.

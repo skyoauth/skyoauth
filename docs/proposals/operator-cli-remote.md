@@ -1729,17 +1729,27 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   (`service/src/admin_http/objects.rs`, `SourceObject`), while the read's
   shape also takes `null`, which only a read or the short disable answers
   for stored bounds it cannot render, so the read's shape keeps `null`.
-  Since S9b PR 2a, for
+  Since the approve's plan check that followed S9b, its `id` must also be
+  the one its plan names: a create's plan's `id`, an update's
+  `source_id` (`service/src/operation/source_plan.rs`; nothing else of
+  the plan is read, nor its shape checked). Since S9b PR 2a, for
   `trust_keyset_version_create` and `trust_keyset_version_enable` the
   `object` must be of the keyset version read's exact shape (`remote
-  keyset-versions get`'s), its `tenant_id` the `--tenant`. Since S9b PR 3,
+  keyset-versions get`'s), its `tenant_id` the `--tenant`; since the
+  plan check, its `id` and `keyset_id` the plan's `version_id` and
+  `keyset_id`, the plan exactly the service's members of its kind in
+  their canonical order, each of its JSON type (`KeysetPlan` in
+  `operator/src/remote/keyset_write.rs`; a create's ten, an enable's
+  four, `service/src/operation/keyset_plan.rs`), its other members
+  compared with nothing. Since S9b PR 3,
   for `instance_security_policy_update` the `object` must be of the policy
   read's exact shape (`remote instance-security-policy get`'s), its
   `widening_second_approver` the plan's (the plan exactly its two members,
   `requester_credential_id` and `widening_second_approver`) and its
-  `revision` the operation's `expected_revision` plus one (from 1); its
-  `instance_id` is not compared (the same connection's instance read
-  checked the server), nor its `single_actor_mode` beyond its type ([S9b
+  `revision` the operation's `expected_revision` plus one (from 1); since
+  the plan check, its `instance_id` the `--instance-id` (before, it was
+  not compared: the same connection's instance read checked the server),
+  but not its `single_actor_mode` beyond its type ([S9b
   PR 3, the instance security policy commands, as
   built](#s9b-pr-3-the-instance-security-policy-commands-as-built)).
   Since S9b PR 4b, for `egress_allowlist_entry_create` and
@@ -2132,8 +2142,11 @@ Where the note was silent, PR 2a decided **(pick)**:
 - **The approve's answer**: for `trust_keyset_version_create` and
   `trust_keyset_version_enable`, the `object` is checked as the get
   checks one, but only for its tenant: the approve names no keyset and
-  no version, so its `keyset_id` and `id` are not compared with the
-  operation's plan (a later task, still open after PR 2b). It must also be at
+  no version, so its `keyset_id` and `id` were not compared with the
+  operation's plan in PR 2a or PR 2b; since the approve's plan check that
+  followed S9b they are, with the plan's `keyset_id` and `version_id`
+  (the plan exactly the service's members, "The approve's object, by
+  kind" in PR 1b-a's section above). It must also be at
   the revision its write leaves (review of PR 2a): a create's new row at
   revision 1, `enabled` or `disabled` as its body asked; an enable's row
   `enabled` at one past the operation's `expected_revision` (which is
@@ -2184,9 +2197,11 @@ Where the note was silent, PR 2a decided **(pick)**:
   kinds); the commands
   share `remote status`'s binary file.
 
-Left open (tasks §13, "Operator remote keyset-version reads: open"): the
-approve's `keyset_id` and `id` against the plan; a drift check of the
-copied time range; whether the other lists take the stricter `next` and
+Left open (tasks §13, "Operator remote keyset-version reads: open"): a
+drift check of the copied time range (the approve's `keyset_id` and `id`
+against the plan, also left open here, is done since the approve's plan
+check that followed S9b, with the plan's parse in
+`remote/keyset_write.rs`, `KeysetPlan`); whether the other lists take the stricter `next` and
 advance rules; and the service's
 re-disable of a disabled version (tasks §13, "Keyset version
 re-disable"), which the client does not block.
@@ -2521,9 +2536,11 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
 
 Left open (tasks §13, "Operator remote keyset-version writes: what 2b
 left open"): the approve's `keyset_id` and `id` against the plan (the
-approve's answer is checked for its shape, tenant, window and revision
-since PR 2a's review, but not against the plan: not trivial, the answer
-check takes no plan) and a real-router test of the two routes.
+approve's answer was checked for its shape, tenant, window and revision
+since PR 2a's review, but not against the plan, as the answer check took
+no plan; done since the approve's plan check that followed S9b, which
+carries the reviewed plan into that check) and a real-router test of the
+two routes.
 
 ### S9b PR 3, the instance security policy commands, as built
 
@@ -2634,9 +2651,12 @@ Where the note was silent, PR 3 decided **(pick)**:
   kind"): its `object` must be of the policy read's exact shape, its
   `widening_second_approver` the plan's (the plan in its exact two-member
   form, else exit 5) and its `revision` the operation's
-  `expected_revision` plus one (from 1). Its `instance_id` is not
-  compared: the approve's answer check takes no `--instance-id`, and the
-  same connection's instance read compared the server's with it. The
+  `expected_revision` plus one (from 1). Its `instance_id` was not
+  compared in PR 3 (the approve's answer check took no `--instance-id`,
+  and the same connection's instance read compared the server's with
+  it); since the approve's plan check that followed S9b, `decide` passes
+  `--instance-id` down and the policy's `instance_id` must be it (an
+  answer checked alone, `Decision::answer_planned`, compares none). The
   toggle's operation is the instance's alone (the service refuses its
   kind under a tenant, `service/src/operation/mod.rs`, `requester_role`;
   since S9b PR 4b the check covers every such kind, `INSTANCE_KINDS`),
