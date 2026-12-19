@@ -758,7 +758,15 @@ mod unix {
                 "remote egress-allowlist create: refused by the server: invalid_request"
             )
         );
-        assert_eq!(seen.requests.len(), 2);
+        // The refused destination as the flag's JSON string, and the
+        // acknowledgement that took the write past the gate to the rule.
+        sent(
+            &seen,
+            "POST /admin/v1/egress-allowlist HTTP/1.1\r\n",
+            "{\"purpose\":\"jwks\",\"exact_destination\":\
+             \"https://jwks.example/k\u{e9}ys?a=\\\"b\\\"&c=\\\\d\",\"status\":\"enabled\",\
+             \"acknowledge_widening\":true}",
+        );
         let (printed, seen) = run_at(
             "create",
             &[&CREATE[..], &["--acknowledge-widening"]].concat()[..],

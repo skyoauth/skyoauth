@@ -676,6 +676,10 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `!disable && !acknowledged` and `!create` guards are kept as
+    // defence, though no answer the service gives reaches them (so no test
+    // drives them): it answers no `widening_not_acknowledged` to a disable
+    // or to a write with the flag, and no `stale_revision` to a create.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
             Failure::Refused(message).with_line(
@@ -1026,6 +1030,10 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `!disable && !acknowledged` and `!create` guards are kept as
+    // defence, though no answer the service gives reaches them (so no test
+    // drives them): it answers no `widening_not_acknowledged` to a disable
+    // or to a write with the flag, and no `stale_revision` to a create.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
             Failure::Refused(message).with_line(
@@ -1146,6 +1154,10 @@ fn policy_written(write: &PolicyWrite, error: RemoteError) -> Failure {
     if error.is_unknown() {
         return Failure::Unknown(message).with_line(policy_reconcile(write));
     }
+    // The `is_unacknowledged` guard is kept as defence, though no answer
+    // the service gives reaches it (so no test drives it): it answers no
+    // `widening_not_acknowledged` to the toggle to `true` or to one with
+    // the flag.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if write.is_unacknowledged() => {
             Failure::Refused(message).with_line(
@@ -1403,6 +1415,10 @@ fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `unacknowledged` and `!create` guards are kept as defence, though
+    // no answer the service gives reaches them (so no test drives them): it
+    // answers no `widening_not_acknowledged` to a disable or to a write
+    // with the flag, and no `stale_revision` to a create.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if unacknowledged => Failure::Refused(
             message,
@@ -1633,6 +1649,13 @@ fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `unacknowledged` guard and the restrictions of the conflict and
+    // stale arms by kind are kept as defence, though no answer the service
+    // gives tells some of them apart (so no test drives those): it answers
+    // no `widening_not_acknowledged` to a disable or to a write with the
+    // flag, no `conflict` to an enable and no `stale_revision` to a create.
+    // The create restriction of the first conflict arm also keeps a
+    // disable's `conflict` (no active admin left) from the duplicate hint.
     let hint = match (write, &error) {
         (_, RemoteError::Refused("widening_not_acknowledged")) if unacknowledged => {
             "this write widens access: review it, then repeat with --acknowledge-widening"
@@ -2005,6 +2028,9 @@ fn enroll_written(flags: &RemoteEnrollWrite, error: RemoteError) -> Failure {
     }
     let hint = match &error {
         // The widening hint repeats with the flag: never once it was given.
+        // The guard is kept as defence, though no answer the service gives
+        // reaches it (so no test drives it): it answers no
+        // `widening_not_acknowledged` to a write with the flag.
         RemoteError::Refused("widening_not_acknowledged") if !flags.acknowledge_widening => {
             "this write widens access: review it, then repeat with --acknowledge-widening"
         }
