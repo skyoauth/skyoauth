@@ -211,7 +211,7 @@ pub use keyset_write::{
     KEYSET_CREATE_KIND, KEYSET_ENABLE_KIND, KeysetVerb, KeysetWrite, write_keyset,
 };
 #[cfg(unix)]
-pub use operator_write::{OperatorWrite, write_operator};
+pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator};
 #[cfg(unix)]
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]

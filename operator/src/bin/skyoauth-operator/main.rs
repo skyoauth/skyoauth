@@ -427,7 +427,8 @@ const fn committed(command: &Command) -> Option<&'static str> {
              the instance's open operations (remote operations list) and read the role bindings \
              (remote operator-roles list or get) before writing again",
         ),
-        // Never pending: the server applied the narrowing.
+        // Never pending: the server applied the narrowing, or its re-read
+        // after a `stale_revision` found it applied already.
         Command::RemoteOperatorWrite(_) => Some(
             "the server answered the operator or credential write, but its output cannot be \
              written: read the operator (remote operators get) or the credential (remote \

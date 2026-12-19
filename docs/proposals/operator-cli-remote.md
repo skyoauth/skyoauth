@@ -263,8 +263,11 @@ skyoauth-operator remote egress-allowlist disable CONN --entry ID
     --expected-revision N
 skyoauth-operator remote operators list CONN [--after ID]
 skyoauth-operator remote operators get CONN --operator ID
+skyoauth-operator remote operators disable CONN --operator ID
 skyoauth-operator remote credentials list CONN --operator ID [--after ID]
 skyoauth-operator remote credentials get CONN --operator ID --credential ID
+skyoauth-operator remote credentials revoke CONN --operator ID
+    --credential ID
 skyoauth-operator remote operator-roles list CONN [--after ID]
 skyoauth-operator remote operator-roles get CONN --binding ID
 skyoauth-operator remote operator-roles create CONN --operator ID
@@ -2945,8 +2948,9 @@ operator's and the credential's `PATCH`
 `service/src/admin/operator.rs`, `disable_operator` and
 `revoke_operator_credential`), one connection each as PR 5b's: the
 instance read, then the write with `Connection: close`, the write class's
-waits. Both narrow: never gated, no acknowledgement, no revision (the two
-tables have none, OQ-IR-16). Where the note was silent, PR 5c decided
+waits (a second one, a `GET`, after a `stale_revision` only). Both
+narrow: never gated, no acknowledgement, no revision (the two tables
+have none, OQ-IR-16). Where the note was silent, PR 5c decided
 **(pick)**:
 
 - **The body is the client's own and fixed**: exactly
@@ -2984,21 +2988,40 @@ tables have none, OQ-IR-16). Where the note was silent, PR 5c decided
   each still held to its shape. The answer is printed as `get` prints the
   row, then `result: applied` (`--json`: the row's members and
   `"result":"applied"`).
-- **Refusals** (exit 1, the service's code): `stale_revision` adds that
-  the operator is already disabled, or the credential already revoked
-  (the service refuses a repeat), and to read it (`remote operators get`,
-  `remote credentials get`); `conflict` adds that the write would leave
-  no active instance `security_admin` (to a revocation: give the role to
-  another operator, or another credential to this one, first); 404, 400
-  and any other code add nothing. No hint repeats an ID, and none is of a
-  widening.
+- **Refusals** (exit 1, the service's code): `conflict` adds that the
+  write would leave no active instance `security_admin` (to a
+  revocation: give the role to another operator, or another credential
+  to this one, first); 404, 403, 401, 400 and any other code add
+  nothing. No hint repeats an ID, and none is of a widening.
+- **`stale_revision` re-reads the row** (the lead's ruling of
+  2026-12-11, "Reconcile", above: both writes are state-idempotent, not
+  revision-guarded): the command reads the row once more through its
+  single-object `GET` (`remote operators get`'s, `remote credentials
+  get`'s, on a second connection with its own instance read; the `PATCH`
+  is sent exactly once and never repeated), of PR 5a's exact shape, its
+  `id` the `--operator` (the `--credential`, its `admin_id` the
+  `--operator`). Already disabled (a credential's `revoked_at` a stored
+  time): the row as `get` prints it, then `result: already_disabled`
+  (`already_revoked`), exit 0, never `applied`. Still enabled: the row,
+  `result: unexpected_state`, and exit 1 with the line `unexpected
+  state: still enabled after stale_revision` (for a credential disabled
+  with `revoked_at` `null`, which the service's `stale_revision`
+  excludes too: `not revoked`), no retry. A re-read that fails keeps a
+  read's exit (a refusal or another instance 1, any other failure 6),
+  its message the `stale_revision` and then the re-read's failure; it is
+  never exit 0. A caller whose own `--cert` credential the row disables
+  (its operator disabled, that credential revoked) is refused
+  `unauthenticated` at the instance read before any `PATCH` once the
+  write applied (Reconcile, below); a re-read refused `unauthenticated`
+  (the credential made unusable in between) is exit 1.
 - **Reconcile (exit 5)**, as the role binding disable's: settle (the
   write's request deadline plus `--idle-wait`; a minimum, not proof),
   then read the row (`remote operators get --operator=ID`, its `status`;
   `remote credentials get --operator=ID --credential=ID`, its
   `revoked_at`): a narrowing is never queued, so no operations list is
-  needed, and a repeat of an applied one is refused `stale_revision`, so
-  the read is enough. When `--operator` is the operator of the `--cert`
+  needed, and a repeat of an applied one is refused `stale_revision` and
+  then reported `already_disabled` (`already_revoked`, exit 0), so the
+  read is enough. When `--operator` is the operator of the `--cert`
   credential, or `--credential` is that credential, the same CONN is
   refused `unauthenticated` once the write applied (the service finds no
   usable credential at the instance-identity read), a repeat too, not
@@ -3021,10 +3044,11 @@ tables have none, OQ-IR-16). Where the note was silent, PR 5c decided
   (`remote/reads.rs`, `ROLES`) is `OperatorRole::NAMES`
   (`remote/config.rs`), the names of `OperatorRole::ALL`, not a copy.
 - **Where the code is**: `remote/operator_write.rs` (`OperatorWrite`,
-  `write_operator`), the routes in `remote/route.rs` (`operator_disable`,
-  `credential_revoke`), the shapes in `remote/reads.rs`
-  (`Object::is_operator`, `Object::is_credential`); the commands share
-  `remote status`'s binary file.
+  `write_operator`, the re-read `reread_operator` and `Reread`), the
+  routes in `remote/route.rs` (`operator_disable`, `credential_revoke`),
+  the shapes in `remote/reads.rs` (`Object::is_operator`,
+  `Object::is_credential`); the commands share `remote status`'s binary
+  file.
 
 ## S9c, the signer seam
 

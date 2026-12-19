@@ -182,3 +182,70 @@ fn a_pending_answer_to_a_narrowing_is_a_contradiction() {
     assert_eq!(failed(cut, Seen::Other), cut);
     assert_eq!(contradicted(Seen::Success), None);
 }
+
+// Mutants: the re-read not a `GET` of the write's own row (the operator's
+// for a revocation, another ID); its body not of the read's exact shape
+// (another ID, another operator's credential); an operator enabled, or a
+// credential not revoked, taken for narrowed; a disabled but unrevoked
+// credential taken for enabled.
+#[test]
+fn a_reread_reads_the_row_and_shows_its_state() {
+    let start = |write: &OperatorWrite| {
+        let text = String::from_utf8(write.reread_request().bytes("h:1", true)).unwrap();
+        text.split("\r\n").next().unwrap().to_owned()
+    };
+    assert_eq!(start(&disable()), "GET /admin/v1/operators/adm_2 HTTP/1.1");
+    assert_eq!(
+        start(&revoke()),
+        "GET /admin/v1/operators/adm_2/credentials/crd_5 HTTP/1.1"
+    );
+    let state = |write: &OperatorWrite, body: &str| write.reread(body.as_bytes()).map(|(_, s)| s);
+    assert_eq!(
+        state(&disable(), &operator("adm_2", "disabled")),
+        Ok(Reread::Narrowed)
+    );
+    assert_eq!(
+        state(&disable(), &operator("adm_2", "enabled")),
+        Ok(Reread::Enabled)
+    );
+    let revoked_at = "1790000000654321";
+    for (body, read) in [
+        (
+            credential("crd_5", "adm_2", "disabled", revoked_at),
+            Reread::Narrowed,
+        ),
+        (
+            credential("crd_5", "adm_2", "enabled", "null"),
+            Reread::Enabled,
+        ),
+        (
+            credential("crd_5", "adm_2", "disabled", "null"),
+            Reread::Unrevoked,
+        ),
+    ] {
+        assert_eq!(state(&revoke(), &body), Ok(read), "{body}");
+    }
+    let shape = Err(RemoteError::RequestFailed(ReadFailure::Shape));
+    for (write, body) in [
+        (disable(), operator("adm_3", "disabled")),
+        (
+            disable(),
+            credential("crd_5", "adm_2", "disabled", revoked_at),
+        ),
+        (
+            revoke(),
+            credential("crd_6", "adm_2", "disabled", revoked_at),
+        ),
+        (
+            revoke(),
+            credential("crd_5", "adm_3", "disabled", revoked_at),
+        ),
+        (
+            revoke(),
+            credential("crd_5", "adm_2", "enabled", revoked_at),
+        ),
+        (revoke(), operator("adm_2", "disabled")),
+    ] {
+        assert_eq!(state(&write, &body), shape, "{body}");
+    }
+}

@@ -712,9 +712,11 @@ reported (exit 1), and a disable is never gated. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
-is ever gated nor acknowledged, a repeat is refused (`stale_revision`),
-and one that would leave no active instance `security_admin` is refused
-(`conflict`). A flag's value may also be given as `--flag=VALUE`, the one
+is ever gated nor acknowledged; a repeat the service refuses
+(`stale_revision`) is followed by one read of the row (never a second
+`PATCH`), reported already disabled or revoked (exit 0) or, if still
+enabled, an unexpected state (exit 1); and one that would leave no
+active instance `security_admin` is refused (`conflict`). A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 

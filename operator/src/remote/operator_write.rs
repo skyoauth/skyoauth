@@ -29,18 +29,41 @@
 //! failed after it, is exit 5 of [`ReadFailure::UnacknowledgedPending`]:
 //! the service applies both at once and never queues either. No error
 //! holds a byte of the body, of the answer or of the command line.
+//!
+//! A 409 `stale_revision` is a refusal (exit 1) here; the command then
+//! re-reads the row ([`reread_operator`], lead, 2026-12-11): both writes
+//! are state-idempotent, not revision-guarded, so that refusal means the
+//! row is in that state already (or changed). The re-read is the family's
+//! single-object `GET` on a second connection, as a read command's: never
+//! a second `PATCH`.
 
 use std::fmt;
 
 use super::{
-    client::{Deadline, ReadFailure, RemoteError, Session, Step},
+    client::{Deadline, ReadFailure, RemoteError, Session, Step, read_route},
     config::PathValue,
     decide::Remote,
     http::{Request, Seen},
-    json::Value,
+    json::{Value, member_in},
     reads::Object,
     source_write::{Written, classified, text},
 };
+
+/// What the re-read of a narrowing's row shows after its `stale_revision`
+/// ([`reread_operator`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reread {
+    /// The operator disabled, or the credential revoked (its `revoked_at` a
+    /// time): the state the write asks for, which an earlier write set.
+    Narrowed,
+    /// The row's `status` `enabled`, which the service's `stale_revision`
+    /// excludes: an unexpected state.
+    Enabled,
+    /// A credential disabled whose `revoked_at` is `null`: the service
+    /// refuses a revocation `stale_revision` only once `revoked_at` is set,
+    /// so this is an unexpected state too.
+    Unrevoked,
+}
 
 /// One operator or credential narrowing. `Debug` prints the type's name
 /// only.
@@ -82,6 +105,44 @@ impl OperatorWrite {
             None => Request::operator_disable(&self.operator),
             Some(credential) => Request::credential_revoke(&self.operator, credential),
         }
+    }
+
+    /// The re-read's request: the single-object `GET` of the operator or
+    /// of the credential.
+    fn reread_request(&self) -> Request {
+        match &self.credential {
+            None => Request::operator(&self.operator),
+            Some(credential) => Request::credential(&self.operator, credential),
+        }
+    }
+
+    /// The re-read's `body`, of the read's exact shape: the operator's
+    /// ([`Object::operator`], its `id` the `--operator`) or the
+    /// credential's ([`Object::credential`], its `id` the `--credential`,
+    /// its `admin_id` the `--operator`), and what it shows.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: exit 6.
+    pub fn reread(&self, body: &[u8]) -> Result<(Object, Reread), RemoteError> {
+        let row = match &self.credential {
+            None => Object::operator(body, &self.operator)?,
+            Some(credential) => Object::credential(body, &self.operator, credential)?,
+        };
+        let members = row.members();
+        let disabled = member_in(members, "status").and_then(Value::as_str) == Some("disabled");
+        let narrowed = match &self.credential {
+            None => disabled,
+            Some(_) => matches!(member_in(members, "revoked_at"), Some(Value::Number(_))),
+        };
+        let state = if narrowed {
+            Reread::Narrowed
+        } else if disabled {
+            Reread::Unrevoked
+        } else {
+            Reread::Enabled
+        };
+        Ok((row, state))
     }
 
     /// The write's answer of `status` with `body`, checked (the module
@@ -169,6 +230,33 @@ pub fn write_operator(
         .write_seen(&write.request(), progress)
         .map_err(|(error, seen)| failed(error, seen))?;
     write.answer(status, answer.as_bytes())
+}
+
+/// Re-reads the row `write` names at `remote`, after [`write_operator`]
+/// was refused `stale_revision`: a second connection, as a read command's
+/// ([`read_route`]: the instance read, then the operator's or the
+/// credential's `GET`), never a second `PATCH`. The row, of the read's
+/// exact shape, and what it shows ([`OperatorWrite::reread`]).
+///
+/// # Errors
+///
+/// [`RemoteError`], as a read's: a refusal or another instance is exit 1,
+/// any other failure exit 6.
+pub fn reread_operator(
+    remote: &Remote<'_>,
+    write: &OperatorWrite,
+    progress: &mut dyn FnMut(Step),
+) -> Result<(Object, Reread), RemoteError> {
+    let body = read_route(
+        remote.tls,
+        remote.endpoint,
+        remote.server_name,
+        remote.instance_id,
+        &write.reread_request(),
+        remote.waits,
+        progress,
+    )?;
+    write.reread(body.as_bytes())
 }
 
 #[cfg(test)]

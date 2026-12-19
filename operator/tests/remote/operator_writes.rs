@@ -1,6 +1,7 @@
 //! The operator and credential narrowings
 //! (`skyoauth_operator::remote::write_operator`, S9b PR 5c) against
-//! `exchange`'s in-process TLS servers, one connection each:
+//! `exchange`'s in-process TLS servers, one connection each (two with the
+//! re-read):
 //!
 //! - the instance read, then `PATCH /admin/v1/operators/{admin}` (an
 //!   operator disable) or `PATCH .../operators/{admin}/credentials/
@@ -10,7 +11,9 @@
 //! - a 202, whole or failed after its status line, exit 5 of that
 //!   contradiction: neither write is ever gated;
 //! - another instance sends no write; after the write was sent, an error
-//!   of the catalogue is exit 1, `server_error` or a cut-off exit 5.
+//!   of the catalogue is exit 1, `server_error` or a cut-off exit 5;
+//! - after a `stale_revision`, the re-read (`reread_operator`): a `GET` of
+//!   the row on a second connection, never a second `PATCH`.
 //!
 //! The service's own disabled operator and revoked credential
 //! (`tests/fixtures/admin_bodies.v1.json`, `operator_disabled`,
@@ -20,8 +23,8 @@
 use std::time::{Duration, Instant};
 
 use skyoauth_operator::remote::{
-    Endpoint, InstanceId, OperatorWrite, PathValue, ReadFailure, Remote, RemoteError, ServerName,
-    Step, Waits, Written, write_operator,
+    Endpoint, InstanceId, OperatorWrite, PathValue, ReadFailure, Remote, RemoteError, Reread,
+    ServerName, Step, Waits, Written, reread_operator, write_operator,
 };
 
 use super::{
@@ -301,5 +304,76 @@ fn each_answer_to_a_narrowing_has_its_exit() {
         let wrote = write_to(&write, OTHER_INSTANCE, disabled());
         assert!(!wrote.result.unwrap_err().is_unknown());
         assert_eq!(wrote.seen.requests.len(), 1);
+    }
+}
+
+// Mutants: the re-read after a `stale_revision` sent on the write's
+// connection, or as a second `PATCH`; not a `GET` of the write's own row;
+// its instance read skipped; a refusal of the re-read taken for a row.
+#[test]
+fn a_reread_is_a_get_of_the_row_on_a_second_connection() {
+    let stale = response("409 Conflict", r#"{"error":"stale_revision"}"#);
+    let unauthenticated = response("401 Unauthorized", r#"{"error":"unauthenticated"}"#);
+    for (write, row, path) in [
+        (
+            disable(),
+            shared_body("operator_disabled"),
+            "/admin/v1/operators/adm_1",
+        ),
+        (
+            revoke(),
+            shared_body("credential"),
+            "/admin/v1/operators/adm_1/credentials/crd_1",
+        ),
+    ] {
+        for (answer, read) in [
+            (response("200 OK", &row), Ok(Reread::Narrowed)),
+            (
+                unauthenticated.clone(),
+                Err(RemoteError::Refused("unauthenticated")),
+            ),
+        ] {
+            let fixture = fixture();
+            let tls = client(&fixture, "client_ed25519");
+            let server = Server::start_each(vec![
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![kept_identity(INSTANCE), stale.clone()]),
+                ),
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+                ),
+            ]);
+            let endpoint = Endpoint::parse(&server.endpoint()).unwrap();
+            let server_name = ServerName::of_host(endpoint.host());
+            let instance_id = InstanceId::parse(INSTANCE).unwrap();
+            let remote = Remote {
+                tls: &tls,
+                endpoint: &endpoint,
+                server_name: &server_name,
+                instance_id: &instance_id,
+                waits: WAITS,
+            };
+            let wrote = write_operator(&remote, &write, &mut |_| {});
+            assert_eq!(wrote.unwrap_err(), RemoteError::Refused("stale_revision"));
+            let reread = reread_operator(&remote, &write, &mut |_| {});
+            assert_eq!(reread.map(|(_, state)| state), read);
+            let seen = server.seen_each();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].requests.len(), 2);
+            assert_eq!(seen[1].requests.len(), 2);
+            let get = String::from_utf8(seen[1].requests[1].clone()).unwrap();
+            assert!(
+                get.starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+                "{get}"
+            );
+            let patches = seen
+                .iter()
+                .flat_map(|seen| &seen.requests)
+                .filter(|request| request.starts_with(b"PATCH "))
+                .count();
+            assert_eq!(patches, 1);
+        }
     }
 }
