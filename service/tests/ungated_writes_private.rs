@@ -38,11 +38,12 @@
 //! audited, authorized writes of `crate::admin` call them, and nothing else
 //! in the crate does, and so are its service identity writers (with the
 //! identity's audience changes) and its grant create, update and delete
-//! and, since S3c-2, the grant's binding and audience set changes, which
+//! and, since S3c-2, the grant's binding and audience set changes, and its
+//! principal binding create, update and delete (since S3c-1), which
 //! `crate::admin::workload` calls, and its egress allowlist writers
 //! `create_egress_allowlist_entry` and `update_egress_allowlist_entry`,
 //! which only `crate::admin::egress` calls. Its other writers of those
-//! tables (the principal binding writers and the trust keyset writers)
+//! tables (the trust keyset writers)
 //! and its operator writers that
 //! only narrow, `disable_admin_identity` and `revoke_admin_credential`
 //! (which the audited writes of `crate::admin::operator` replace), have no
@@ -591,8 +592,8 @@ const MIRROR_PUBLIC: [&str; 1] = ["mirror::sync_with_algorithms"];
 /// server's startup write of its own deployment configuration, calls
 /// `sync_in`, and so does `sync`, compiled for tests only). The resource
 /// server, assignment, checker, action, tenant and principal writers, the
-/// service identity writers and the grant create, update, delete and
-/// list-set writers are
+/// service identity writers, the principal binding create, update and delete
+/// writers and the grant create, update, delete and list-set writers are
 /// defined and re-exported `pub(crate)`, named by their wrapper, and called
 /// only by `crate::admin`: by its private `write_checker` and `write_action`
 /// and by its public writes, which authorize first and then append their event
