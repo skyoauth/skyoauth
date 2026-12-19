@@ -325,6 +325,12 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // since their kinds), so a grant or binding write cannot proceed in
         // this state (a conflict with the instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
+        // The list-set bound (`docs/proposals/workload-admin-routes.md`,
+        // "Conventions every new route keeps"): a create's input over it is
+        // a refusal of the request's value; an addition to a full set a
+        // refusal by the stored state, which a removal must change first.
+        AdminWriteError::ListSetTooLarge => code(ErrorCode::InvalidRequest),
+        AdminWriteError::ListSetFull => code(ErrorCode::Conflict),
         // A missing row is effectively unreachable after the
         // authorization: bootstrap writes the policy row in the transaction
         // that enrolls the first operator, so no request before it is
@@ -552,6 +558,8 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::WideningNotAcknowledged
             | AdminWriteError::PolicyUnavailable
             | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::ListSetTooLarge
+            | AdminWriteError::ListSetFull
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
@@ -566,6 +574,8 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::WideningNotAcknowledged
             | AdminWriteError::PolicyUnavailable
             | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::ListSetTooLarge
+            | AdminWriteError::ListSetFull
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
@@ -956,7 +966,7 @@ mod tests {
                 .into_iter()
                 .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
         );
-        check(from_admin_write, rows, 15);
+        check(from_admin_write, rows, 17);
     }
 
     /// Every [`AdminWriteError`] but a registry error, with its response.
@@ -975,6 +985,8 @@ mod tests {
             (AdminWriteError::PolicyUnavailable, RETRY),
             (AdminWriteError::PublicKey(IdentityError::NotDer), INVALID),
             (AdminWriteError::AlgorithmRefused, INVALID),
+            (AdminWriteError::ListSetTooLarge, INVALID),
+            (AdminWriteError::ListSetFull, CONFLICT),
             (AdminWriteError::Id(IdError::SourceFailed), SERVER),
             (AdminWriteError::Id(IdError::Exhausted), SERVER),
         ]

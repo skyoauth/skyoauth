@@ -37,12 +37,14 @@
 //! writers and its tenant and principal writers are `pub(crate)` too: the
 //! audited, authorized writes of `crate::admin` call them, and nothing else
 //! in the crate does, and so are its service identity writers (with the
-//! identity's audience changes) and its grant create, update and delete,
-//! which `crate::admin::workload` calls, and its egress allowlist writers
+//! identity's audience changes) and its grant create, update and delete
+//! and, since S3c-2, the grant's binding and audience set changes, and its
+//! principal binding create, update and delete (since S3c-1), which
+//! `crate::admin::workload` calls, and its egress allowlist writers
 //! `create_egress_allowlist_entry` and `update_egress_allowlist_entry`,
 //! which only `crate::admin::egress` calls. Its other writers of those
-//! tables (the principal binding writers, the grant's binding and audience
-//! set changes, and the trust keyset writers) and its operator writers that
+//! tables (the trust keyset writers)
+//! and its operator writers that
 //! only narrow, `disable_admin_identity` and `revoke_admin_credential`
 //! (which the audited writes of `crate::admin::operator` replace), have no
 //! caller in the crate, so they take the form `update_admin_role_binding`
@@ -177,12 +179,12 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// (`pub(crate)`: `crate::operation`, `crate::trust` and `crate::admin` call
 /// the append, the first the operation-row writers), the resource server,
 /// assignment, checker, action, tenant and principal writers and the service
-/// identity writers and grant create, update and delete (`pub(crate)`: the
-/// audited, authorized writes of `crate::admin` call them), the egress
-/// allowlist writers (`pub(crate)`: `crate::admin::egress` calls them), and
-/// the principal binding create, update and delete writers (`pub(crate)`:
-/// the audited, authorized writes of `crate::admin` call them), and the
-/// grant list-set and trust keyset writers that nothing in the crate calls
+/// identity writers and grant create, update, delete and list-set writers
+/// (`pub(crate)`: the audited, authorized writes of `crate::admin` call
+/// them), the egress allowlist writers (`pub(crate)`: `crate::admin::egress`
+/// calls them), and the principal binding create, update and delete writers
+/// (`pub(crate)`: the audited, authorized writes of `crate::admin` call
+/// them), and the trust keyset writers that nothing in the crate calls
 /// (`pub(super)`, each with the update's `expect(dead_code)`).
 const REGISTRY_PRIVATE: [(&str, &str); 45] = [
     ("operator", "create_admin_identity"),
@@ -237,23 +239,12 @@ const REGISTRY_PRIVATE: [(&str, &str); 45] = [
 /// file under `src`. The resource server, assignment, checker, action,
 /// tenant, principal, service identity, principal binding and grant create,
 /// update and delete writers are not here: `crate::admin` calls them; nor, since S5b, is
-/// `update_admin_role_binding`, which `crate::admin::operator` calls. The
+/// `update_admin_role_binding`, which `crate::admin::operator` calls; nor,
+/// since S3c-2, are the grant's binding and audience set writers, which
+/// `crate::admin::workload` calls. The
 /// unconditional `disable_admin_identity` and `revoke_admin_credential` are
 /// here: `crate::admin::operator` calls the status compare-and-sets instead.
-const REGISTRY_DEAD: [(&str, &str); 8] = [
-    ("persistence/registry/grant.rs", "add_service_grant_binding"),
-    (
-        "persistence/registry/grant.rs",
-        "remove_service_grant_binding",
-    ),
-    (
-        "persistence/registry/grant.rs",
-        "add_service_grant_resource_server",
-    ),
-    (
-        "persistence/registry/grant.rs",
-        "remove_service_grant_resource_server",
-    ),
+const REGISTRY_DEAD: [(&str, &str); 4] = [
     ("persistence/registry/trust.rs", "create_trust_keyset"),
     ("persistence/registry/trust.rs", "update_trust_keyset"),
     ("persistence/registry/operator.rs", "disable_admin_identity"),
@@ -601,7 +592,8 @@ const MIRROR_PUBLIC: [&str; 1] = ["mirror::sync_with_algorithms"];
 /// server's startup write of its own deployment configuration, calls
 /// `sync_in`, and so does `sync`, compiled for tests only). The resource
 /// server, assignment, checker, action, tenant and principal writers, the
-/// service identity writers and the grant create, update and delete are
+/// service identity writers, the principal binding create, update and delete
+/// writers and the grant create, update, delete and list-set writers are
 /// defined and re-exported `pub(crate)`, named by their wrapper, and called
 /// only by `crate::admin`: by its private `write_checker` and `write_action`
 /// and by its public writes, which authorize first and then append their event
@@ -802,6 +794,10 @@ persistence/registry/mod.rs | pub(crate) use grant::{ | remove_service_identity_
 persistence/registry/mod.rs | pub(crate) use grant::{ | update_principal_binding | 1
 persistence/registry/mod.rs | pub(crate) use grant::{ | update_service_grant | 1
 persistence/registry/mod.rs | pub(crate) use grant::{ | update_service_identity | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | add_service_grant_binding | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | remove_service_grant_binding | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | add_service_grant_resource_server | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | remove_service_grant_resource_server | 1
 admin/mod.rs | pub use workload::{ | add_resource_server_checker_tenant | 1
 admin/mod.rs | pub use workload::{ | create_audience_tenant_assignment | 1
 admin/mod.rs | pub use workload::{ | create_resource_action | 1
@@ -824,6 +820,10 @@ admin/mod.rs | pub use workload::{ | remove_service_identity_resource_server | 1
 admin/mod.rs | pub use workload::{ | update_principal_binding | 1
 admin/mod.rs | pub use workload::{ | update_service_grant | 1
 admin/mod.rs | pub use workload::{ | update_service_identity | 1
+admin/mod.rs | pub use workload::{ | add_service_grant_binding | 1
+admin/mod.rs | pub use workload::{ | remove_service_grant_binding | 1
+admin/mod.rs | pub use workload::{ | add_service_grant_resource_server | 1
+admin/mod.rs | pub use workload::{ | remove_service_grant_resource_server | 1
 admin/workload.rs | async fn append_event( | append_audit_event | 1
 admin/workload.rs | async fn append_event( | append_event | 1
 admin/workload.rs | async fn disable_status( | disable_status | 1
@@ -905,6 +905,14 @@ admin/workload.rs | pub async fn update_service_grant( | append_event | 1
 admin/workload.rs | pub async fn update_service_grant( | update_service_grant | 2
 admin/workload.rs | pub async fn update_service_identity( | append_event | 1
 admin/workload.rs | pub async fn update_service_identity( | update_service_identity | 2
+admin/workload.rs | pub async fn add_service_grant_binding( | add_service_grant_binding | 2
+admin/workload.rs | pub async fn add_service_grant_binding( | append_event | 1
+admin/workload.rs | pub async fn remove_service_grant_binding( | append_event | 1
+admin/workload.rs | pub async fn remove_service_grant_binding( | remove_service_grant_binding | 2
+admin/workload.rs | pub async fn add_service_grant_resource_server( | add_service_grant_resource_server | 2
+admin/workload.rs | pub async fn add_service_grant_resource_server( | append_event | 1
+admin/workload.rs | pub async fn remove_service_grant_resource_server( | append_event | 1
+admin/workload.rs | pub async fn remove_service_grant_resource_server( | remove_service_grant_resource_server | 2
 admin/workload.rs | use crate::persistence::registry::{ | append_audit_event | 1
 admin/egress.rs | async fn append_egress_event( | append_audit_event | 1
 admin/egress.rs | async fn append_egress_event( | append_egress_event | 1
@@ -964,10 +972,10 @@ persistence/registry/grant.rs | pub(crate) async fn delete_service_grant<'e>( | 
 persistence/registry/grant.rs | pub(crate) async fn remove_service_identity_resource_server<'e>( | remove_service_identity_resource_server | 1
 persistence/registry/grant.rs | pub(crate) async fn update_service_grant<'e>( | update_service_grant | 1
 persistence/registry/grant.rs | pub(crate) async fn update_service_identity<'e>( | update_service_identity | 1
-persistence/registry/grant.rs | pub(super) async fn add_service_grant_binding<'e>( | add_service_grant_binding | 1
-persistence/registry/grant.rs | pub(super) async fn remove_service_grant_binding<'e>( | remove_service_grant_binding | 1
-persistence/registry/grant.rs | pub(super) async fn add_service_grant_resource_server<'e>( | add_service_grant_resource_server | 1
-persistence/registry/grant.rs | pub(super) async fn remove_service_grant_resource_server<'e>( | remove_service_grant_resource_server | 1
+persistence/registry/grant.rs | pub(crate) async fn add_service_grant_binding<'e>( | add_service_grant_binding | 1
+persistence/registry/grant.rs | pub(crate) async fn remove_service_grant_binding<'e>( | remove_service_grant_binding | 1
+persistence/registry/grant.rs | pub(crate) async fn add_service_grant_resource_server<'e>( | add_service_grant_resource_server | 1
+persistence/registry/grant.rs | pub(crate) async fn remove_service_grant_resource_server<'e>( | remove_service_grant_resource_server | 1
 persistence/registry/tenant.rs | pub(crate) async fn create_tenant<'e>( | create_tenant | 1
 persistence/registry/tenant.rs | pub(crate) async fn create_principal<'e>( | create_principal | 1
 persistence/registry/trust.rs | pub(super) async fn create_trust_keyset<'e>( | create_trust_keyset | 1
