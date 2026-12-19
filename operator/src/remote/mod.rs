@@ -51,8 +51,95 @@
 //!   to the same server certificate, after its instance read. A write sent
 //!   and then failed, or answered outside its route's 200 (an approve's
 //!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
-//!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
+//!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]);
+//!   since S9b PR 2a also [`KEYSET_VERSION_KINDS`], whose `object` is
+//!   checked against the keyset version read's shape; each kind's
+//!   `object` at the revision its write leaves from an expected revision
+//!   the service gives such an operation (a create's 1 from 0, an
+//!   update's or an enable's one past the expected one, itself from 1).
+//! - S9b, PR 1b-b, the trust source writes: [`write_source`] (`remote
+//!   trust-sources create`, `update` and `disable`, a [`SourceWrite`]),
+//!   the instance read then the write on one connection. The `--body`
+//!   file ([`read_body`], at most [`MAX_BODY_BYTES`], read as `--cert` is)
+//!   is checked for JSON syntax only ([`Syntax`], exit 1), a member its
+//!   flag gives refused in it ([`FlagMember`], exit 2), and sent as given
+//!   with the flags' members appended. The answer is [`Written`]: the
+//!   applied source (201 for a create, 200 for an update or a disable) or
+//!   the pending operation (202), each checked against its read's shape;
+//!   any other 2xx is exit 5.
+//! - S9b PR 2a, the keyset version reads: the routes of a keyset's
+//!   versions ([`Request::keyset_versions_list`],
+//!   [`Request::keyset_version`]) and their shapes
+//!   ([`Object::keyset_version`], [`Page::keyset_versions`]: the version's
+//!   nine members, no key, of the `--tenant` and the `--keyset`, in a
+//!   window the service takes, a page's IDs increasing past `--after` and
+//!   its `next` its last element's ID), read by [`read_route`] as the
+//!   others.
+//! - S9b PR 2b, the keyset version writes: [`write_keyset`] (`remote
+//!   keyset-versions create`, `enable` and `disable`, a [`KeysetWrite`]),
+//!   one connection as [`write_source`]'s. The create's `--body` file
+//!   ([`read_keyset_body`], at most [`MAX_KEYSET_BODY_BYTES`], the route's
+//!   own cap) is checked as a trust source's; the enable's and the
+//!   disable's body is the client's own. The answer is [`Written`], the
+//!   applied version checked against the keyset version read's shape of
+//!   the `--tenant` and the `--keyset`, or the pending operation.
+//! - S9b PR 3, the instance security policy: its read
+//!   ([`Request::instance_security_policy`], [`Object::policy`], of the
+//!   `--instance-id`) by [`read_route`] as the others, and its toggle,
+//!   [`write_policy`] (`remote instance-security-policy update`, a
+//!   [`PolicyWrite`]), one connection as [`write_keyset`]'s, its body the
+//!   client's own. The answer is [`Written`]: the applied policy or the
+//!   pending operation of [`POLICY_UPDATE_KIND`].
+//! - S9b PR 4a, the egress allowlist reads: the instance's routes
+//!   ([`Request::egress_allowlist_list`], [`Request::egress_allowlist_entry`])
+//!   and their shapes ([`Object::egress_entry`], [`Page::egress_allowlist`]:
+//!   the entry's five members, a page's IDs increasing past `--after` and
+//!   its `next` its last element's ID), read by [`read_route`] as the
+//!   others.
+//! - S9b PR 4b, the egress allowlist writes: [`write_egress`] (`remote
+//!   egress-allowlist create`, `enable` and `disable`, an [`EgressWrite`]),
+//!   one connection as [`write_policy`]'s, each body the client's own (a
+//!   create's from `--purpose` ([`EgressPurpose`]), `--exact-destination`
+//!   and `--status`, at most [`MAX_BODY_BYTES`]). The answer is
+//!   [`Written`]: the applied entry or the pending operation of
+//!   [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`]. A decision of an
+//!   operation of [`INSTANCE_KINDS`] with `--tenant` is never sent.
+//! - S9b PR 5a, the operator, credential and role binding reads: the
+//!   instance's routes ([`Request::operators_list`], [`Request::operator`],
+//!   [`Request::credentials_list`], [`Request::credential`],
+//!   [`Request::operator_roles_list`], [`Request::operator_role`]) and
+//!   their shapes ([`Object::operator`], [`Object::credential`],
+//!   [`Object::operator_role`], [`Page::operators`], [`Page::credentials`],
+//!   [`Page::operator_roles`]: a credential revoked only if disabled, a
+//!   binding's scope one its role takes, each page as an egress allowlist
+//!   page), read by [`read_route`] as the others.
+//! - S9b PR 5b, the role binding writes: [`write_role`] (`remote
+//!   operator-roles create`, `enable` and `disable`, a [`RoleWrite`]), one
+//!   connection as [`write_egress`]'s, each body the client's own (a
+//!   create's from `--operator`, `--role` ([`OperatorRole`]) and
+//!   `--tenant`, its scope). The answer is [`Written`]: the applied binding
+//!   or the pending operation of [`ROLE_CREATE_KIND`] or
+//!   [`ROLE_ENABLE_KIND`], whose approve answers the binding of its plan.
+//! - S9b PR 5c, the operator and credential narrowings: [`write_operator`]
+//!   (`remote operators disable` and `remote credentials revoke`, an
+//!   [`OperatorWrite`]), one connection as [`write_role`]'s, each body
+//!   exactly `{"status":"disabled"}`. Never gated: the answer is the
+//!   applied operator or credential ([`Written::Applied`]) only, a 202 a
+//!   contradiction (exit 5).
+//! - S9b PR 5d, the enrollment and the credential add: [`write_enroll`]
+//!   (`remote operators enroll` and `remote credentials add`, an
+//!   [`EnrollWrite`]), one connection as [`write_role`]'s, each body the
+//!   client's own, of a `--public-key` file ([`read_public_key`], a
+//!   [`PublicKey`]) and a `--trust-anchor-ref` ([`TrustAnchorRef`]). The
+//!   answer is [`Written`]: the applied operator and credential, or
+//!   credential, or the pending operation of [`ENROLL_KIND`] or
+//!   [`CREDENTIAL_ADD_KIND`], whose approve answers the object of its plan.
+//! - The rule of the binary's result writer ([`output`]): an empty output
+//!   is not written, an output that cannot be written is exit 3 but never
+//!   lowers a 5, and a committed write that no channel could report is 5.
 
+#[cfg(unix)]
+mod body;
 #[cfg(unix)]
 mod client;
 pub mod config;
@@ -63,40 +150,69 @@ mod decide;
 #[cfg(unix)]
 mod der;
 #[cfg(unix)]
+mod egress_write;
+#[cfg(unix)]
+mod enroll_write;
+#[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
 mod json;
 #[cfg(unix)]
+mod keyset_write;
+#[cfg(unix)]
+mod operator_write;
+pub mod output;
+#[cfg(unix)]
 mod pem;
+#[cfg(unix)]
+mod policy_write;
 #[cfg(unix)]
 mod reads;
 #[cfg(unix)]
+mod role_write;
+#[cfg(unix)]
 mod route;
+#[cfg(unix)]
+mod source_write;
 #[cfg(unix)]
 mod tls;
 
+#[cfg(unix)]
+pub use body::{
+    BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, MAX_KEYSET_BODY_BYTES, Syntax,
+};
 #[cfg(unix)]
 pub use client::{
     Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
     read_instance_identity, read_route,
 };
 pub use config::{
-    APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision,
-    Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_READ_WAIT,
-    MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
-    ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
+    APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
+    ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
+    MAX_PATH_VALUE_BYTES, MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT, MIN_APPROVE_WAIT,
+    MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT,
+    READ_REQUEST_DEADLINE, RequestDigest, ServerName, TrustAnchorRef, ValueError, WRITE_IDLE_WAIT,
+    WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
     CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag, FileProblem,
-    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES,
+    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, MAX_PUBLIC_KEY_FILE_BYTES,
+    PublicKey, PublicKeyProblem, read_body, read_keyset_body, read_public_key,
 };
 #[cfg(unix)]
 pub use decide::{
-    Decision, DecisionKind, Mismatch, Remote, TRUST_SOURCE_KINDS, decide, recomputed_digest,
+    Decision, DecisionKind, INSTANCE_KINDS, KEYSET_VERSION_KINDS, Mismatch, Remote,
+    TRUST_SOURCE_KINDS, decide, recomputed_digest,
 };
 #[cfg(unix)]
 pub use der::KeyKind;
+#[cfg(unix)]
+pub use egress_write::{
+    EGRESS_CREATE_KIND, EGRESS_ENABLE_KIND, EgressBodyTooLarge, EgressWrite, write_egress,
+};
+#[cfg(unix)]
+pub use enroll_write::{CREDENTIAL_ADD_KIND, ENROLL_KIND, EnrollWrite, write_enroll};
 #[cfg(unix)]
 pub use http::{
     MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,
@@ -105,6 +221,18 @@ pub use http::{
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};
 #[cfg(unix)]
+pub use keyset_write::{
+    KEYSET_CREATE_KIND, KEYSET_ENABLE_KIND, KeysetVerb, KeysetWrite, write_keyset,
+};
+#[cfg(unix)]
+pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator};
+#[cfg(unix)]
+pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
+#[cfg(unix)]
 pub use reads::{Object, Page};
+#[cfg(unix)]
+pub use role_write::{ROLE_CREATE_KIND, ROLE_ENABLE_KIND, RoleWrite, write_role};
+#[cfg(unix)]
+pub use source_write::{CREATE_KIND, SourceVerb, SourceWrite, UPDATE_KIND, Written, write_source};
 #[cfg(unix)]
 pub use tls::{ALPN_HTTP_1_1, ClientTls, KX_GROUPS};

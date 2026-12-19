@@ -63,6 +63,25 @@ fn status(ca: &OsStr, cert: &OsStr, key: &OsStr, more: &[&str]) -> Vec<OsString>
     arguments
 }
 
+/// The read `words` (`remote`, its family and its command) with CONN at
+/// `endpoint` and the files `ca`, `cert` and `key`, then `more`.
+pub(super) fn read_command(
+    words: &[&str],
+    endpoint: &str,
+    files: [&OsString; 3],
+    more: &[&str],
+) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = words.iter().map(OsString::from).collect();
+    arguments.extend(["--endpoint", endpoint].iter().map(OsString::from));
+    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
+        arguments.push(flag.into());
+        arguments.push(path.clone());
+    }
+    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
+    arguments.extend(more.iter().map(OsString::from));
+    arguments
+}
+
 /// A usage error: exit 2, `message` and the usage hint, nothing on
 /// standard output.
 pub(super) fn usage(message: &str) -> Run {
@@ -284,7 +303,8 @@ fn remote_status_refuses_a_wait_out_of_range_before_any_file_is_read() {
 
 // Mutants: the remote command's help or usage arms dropped; `remote`
 // alone taken; the help's wipe claim widened past the buffers the client
-// owns, or its revocation residual dropped.
+// owns, or its revocation residual dropped; the `--flag=VALUE` lines
+// dropped from after CONN.
 #[test]
 fn remote_takes_a_command_and_the_help_where_one_is_expected() {
     let help = remote(&["--help"], &[]);
@@ -293,7 +313,9 @@ fn remote_takes_a_command_and_the_help_where_one_is_expected() {
         "skyoauth-operator remote status CONN",
         "CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE\n      --instance-id \
          UUID [--server-name NAME]\n      [--total-wait SECONDS] [--idle-wait SECONDS] [--json] \
-         [--verbose]",
+         [--verbose]\n  A flag's value may also be given in the flag's argument, --flag=VALUE,\n  \
+         split at the first =. That is the one way to give a value that begins\n  with --, such \
+         as a request digest that does: --request-digest=--...\n",
         "nothing was changed. It never exits 5.",
         "The key is\nnever taken from the command line or the environment and never printed.\nThe \
          buffers this client owns, the key file's bytes and the key's DER, are\nwiped before any \
@@ -408,8 +430,8 @@ pub(super) mod unix {
     use crate::{
         cli::TempDir,
         remote::exchange::{
-            ClientAuth, OTHER_INSTANCE, Reply, Script, Server, good_server, identity, response,
-            server_config,
+            ClientAuth, OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, identity,
+            kept_identity, response, server_config,
         },
         support::{fixtures_dir, list, text},
     };
@@ -514,6 +536,70 @@ pub(super) mod unix {
             stdout: String::new(),
             stderr: format!("skyoauth-operator: {message}\n"),
         }
+    }
+
+    /// The exit 0 of `stdout`, nothing on standard error.
+    pub(in crate::cli) fn ok(stdout: String) -> Run {
+        Run {
+            code: 0,
+            stdout,
+            stderr: String::new(),
+        }
+    }
+
+    /// `body` with `--json`'s `"result":"ok"`, its `é` escaped.
+    pub(in crate::cli) fn json_ok(body: &str) -> Run {
+        let escaped = body[..body.len() - 1].replace('\u{e9}', "\\u00e9");
+        ok(format!("{escaped},\"result\":\"ok\"}}\n"))
+    }
+
+    /// The request line and headers of a read of `target`, the
+    /// connection's last.
+    pub(in crate::cli) fn request(host: &str, target: &str) -> Vec<u8> {
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: \
+             close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// The body `name` of the shared bodies
+    /// (`tests/fixtures/admin_bodies.v1.json`), the service's serializer's
+    /// bytes (compared in its `the_shared_bodies_are_the_serializers_output`).
+    pub(in crate::cli) fn shared(name: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("admin_bodies.v1.json");
+        let text = fs::read_to_string(path).unwrap();
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
+    /// Runs the read `words` with `more` after CONN against a server
+    /// answering the instance read, then `answer`; none of `hidden`
+    /// printed, nor the client's files, the endpoint or another instance.
+    /// The run, what the server saw and its endpoint.
+    pub(in crate::cli) fn ask_read(
+        words: &[&str],
+        more: &[&str],
+        answer: Vec<u8>,
+        hidden: &[&str],
+    ) -> (Run, Seen, String) {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ));
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = read_command(words, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let mut needles = files.hidden.clone();
+        needles.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
+        needles.extend(hidden.iter().map(|needle| (*needle).to_owned()));
+        let run = remote(&arguments, &needles);
+        (run, server.seen(), host)
     }
 
     /// The exit 6 of `message`, with its next line.

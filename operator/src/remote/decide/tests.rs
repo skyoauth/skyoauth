@@ -14,17 +14,23 @@ const SECOND: &str = "rfGDGadjVVEfVtwqIUIrGoCiFjGqAMBb5yAQi_-Z3aM";
 /// The operation read of OQ-API-14's first vector, with `digest`,
 /// `revision` as its `expected_revision` and `outcome`.
 fn first(digest: &str, revision: &str, outcome: &str) -> Object {
+    first_of(None, digest, revision, outcome)
+}
+
+/// [`first`], of `tenant` (the instance's for `None`).
+fn first_of(tenant: Option<&str>, digest: &str, revision: &str, outcome: &str) -> Object {
+    let tenant_id = tenant.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
     let body = format!(
         concat!(
-            r#"{{"id":"op_1","tenant_id":null,"actor_id":"adm_1","#,
+            r#"{{"id":"op_1","tenant_id":{},"actor_id":"adm_1","#,
             r#""kind":"instance_security_policy_update","request_digest":"{}","#,
             r#""expected_revision":{},"expires_at":1790086400123456,"#,
             r#""plan":"{{\"requester_credential_id\":\"crd_1\",\"widening_second_approver\":true}}","#,
             r#""outcome":"{}","revision":1}}"#
         ),
-        digest, revision, outcome
+        tenant_id, digest, revision, outcome
     );
-    Object::operation(body.as_bytes(), None, &value("op_1")).unwrap()
+    Object::operation(body.as_bytes(), tenant.map(value).as_ref(), &value("op_1")).unwrap()
 }
 
 /// The operation read of OQ-API-14's second vector: a tenant's, its plan's
@@ -139,6 +145,111 @@ fn an_approve_is_checked_against_its_review() {
     }
 }
 
+// Mutants: the scope check dropped, made an approve's only, put after the
+// approve's other checks, or applied to a tenant's operation of another
+// kind or to the instance's toggle without `--tenant`.
+#[test]
+fn a_decision_of_the_instances_toggle_with_tenant_is_never_sent() {
+    // A tenant's toggle, as a tenant's read would answer it: its digest its
+    // envelope's, every other check passing.
+    let digest = recomputed_digest(&first_of(Some("ten_a"), FIRST, "3", "pending")).unwrap();
+    let scoped = first_of(Some("ten_a"), &digest, "3", "pending");
+    let with_tenant = |kind| Decision {
+        tenant: Some(value("ten_a")),
+        ..revoke(kind)
+    };
+    let approve_kind = approve(&digest, "3").kind;
+    for kind in [approve_kind, DecisionKind::Cancel, DecisionKind::Reject] {
+        assert_eq!(
+            with_tenant(kind).check(&scoped),
+            Err(RemoteError::Mismatch(Mismatch::Scope))
+        );
+    }
+    // Before the approve's own checks: of another digest too.
+    assert_eq!(
+        with_tenant(approve(SECOND, "4").kind).check(&scoped),
+        Err(RemoteError::Mismatch(Mismatch::Scope))
+    );
+    // The instance's toggle without `--tenant`, and a tenant's trust source
+    // update with it: checked as before.
+    assert_eq!(
+        approve(FIRST, "3").check(&first(FIRST, "3", "pending")),
+        Ok(())
+    );
+    assert_eq!(
+        with_tenant(approve(SECOND, "0").kind).check(&second()),
+        Ok(())
+    );
+}
+
+// Mutants: the scope check made the toggle's only, or a kind of the list
+// misspelt or left out; a tenant's kind taken for the instance's.
+#[test]
+fn a_decision_of_any_instance_kind_with_tenant_is_never_sent() {
+    // The service's instance-only kinds as it spells them
+    // (`service/src/operation/mod.rs`, `requester_role`).
+    assert_eq!(
+        INSTANCE_KINDS,
+        [
+            "instance_security_policy_update",
+            "egress_allowlist_entry_create",
+            "egress_allowlist_entry_enable",
+            "operator_enroll",
+            "operator_credential_add",
+            "operator_role_binding_create",
+            "operator_role_binding_enable",
+        ]
+    );
+    let of_kind = |tenant: Option<&str>, kind: &str| {
+        let tenant_id = tenant.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
+        let body = format!(
+            concat!(
+                r#"{{"id":"op_1","tenant_id":{},"actor_id":"adm_1","kind":"{}","#,
+                r#""request_digest":"{}","expected_revision":3,"#,
+                r#""expires_at":1790086400123456,"plan":"{{}}","outcome":"pending","revision":1}}"#
+            ),
+            tenant_id, kind, FIRST
+        );
+        Object::operation(body.as_bytes(), tenant.map(value).as_ref(), &value("op_1")).unwrap()
+    };
+    let with_tenant = |kind| Decision {
+        tenant: Some(value("ten_a")),
+        ..revoke(kind)
+    };
+    let decisions = || {
+        [
+            approve(FIRST, "3").kind,
+            DecisionKind::Cancel,
+            DecisionKind::Reject,
+        ]
+    };
+    for kind in INSTANCE_KINDS {
+        for decision in decisions() {
+            assert_eq!(
+                with_tenant(decision).check(&of_kind(Some("ten_a"), kind)),
+                Err(RemoteError::Mismatch(Mismatch::Scope)),
+                "{kind}"
+            );
+        }
+        for decision in [DecisionKind::Cancel, DecisionKind::Reject] {
+            assert_eq!(revoke(decision).check(&of_kind(None, kind)), Ok(()));
+        }
+    }
+    for kind in TRUST_SOURCE_KINDS
+        .into_iter()
+        .chain(KEYSET_VERSION_KINDS)
+        .chain(["a_kind_not_known"])
+    {
+        for decision in [DecisionKind::Cancel, DecisionKind::Reject] {
+            assert_eq!(
+                with_tenant(decision).check(&of_kind(Some("ten_a"), kind)),
+                Ok(()),
+                "{kind}"
+            );
+        }
+    }
+}
+
 // Mutants: the answer's status, member names, order or count not checked;
 // `result` other than `applied`, another `operation_id` or `id`, a
 // non-object `object`, the other outcome taken; `result` shown.
@@ -146,7 +257,8 @@ fn an_approve_is_checked_against_its_review() {
 fn a_decisions_answer_is_its_exact_200() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     let applied = r#"{"result":"applied","operation_id":"op_1","object":{"a":[1]}}"#;
-    let policy = "instance_security_policy_update";
+    // A kind whose read the client lacks: any object.
+    let policy = "a_kind_not_known";
     let shown = approve(FIRST, "3")
         .answer(policy, 200, applied.as_bytes())
         .unwrap();
@@ -207,53 +319,72 @@ fn a_decisions_answer_is_its_exact_200() {
     }
 }
 
-/// A trust source of `tenant` as a `get` reads it, its `name` `name`.
-fn trust_source(tenant: &str, name: &str) -> String {
+/// The shared fixture's `proof_bounds` (its trust source's).
+const BOUNDS: &str = r#""proof_bounds":{"max_age_s":60,"n":[true],"ratio":1.5}"#;
+
+/// A real approve's trust source: the shared fixture's
+/// (`tests/fixtures/admin_bodies.v1.json`, `trust_source`, the service's
+/// own body, of `ten_a`), copied here as this file reads no file (the
+/// redaction check), at `status` and `revision` (the fixture's are
+/// `disabled` and 4). `tests/remote/decisions.rs` approves the fixture's
+/// body as read.
+fn trust_source_at(status: &str, revision: &str) -> String {
+    let head = concat!(
+        r#"{"id":"tsrc_1","tenant_id":"ten_a","name":"jwks é\t\"q\"","kind":"uploaded_jwks","#,
+        r#""exact_issuer":"https://issuer.example/a","discovery_url":null,"#,
+        r#""jwks_keyset_id":"tks_1","cluster_id":null,"token_review_endpoint":null,"#,
+        r#""ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"#,
+        r#""review_timeout_ms":null,"audiences":["aud_a","aud\u001fb"],"#,
+        r#""algorithms":["EdDSA","ES256"],"#,
+    );
     format!(
         concat!(
-            r#"{{"id":"tsrc_1","tenant_id":"{}","name":"{}","kind":"uploaded_jwks","#,
-            r#""exact_issuer":"https://issuer.example/a","discovery_url":null,"#,
-            r#""jwks_keyset_id":"tks_1","cluster_id":null,"token_review_endpoint":null,"#,
-            r#""ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"#,
-            r#""review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"#,
-            r#""proof_bounds":null,"assertion_profile":"reusable_jwt","#,
-            r#""stale_revocation_acknowledged":null,"replay_mode":"single_use","#,
-            r#""status":"enabled","revision":4}}"#
+            r#"{}{},"assertion_profile":"reusable_jwt","#,
+            r#""stale_revocation_acknowledged":false,"replay_mode":"single_use","#,
+            r#""status":"{}","revision":{}}}"#
         ),
-        tenant, name
+        head, BOUNDS, status, revision
     )
 }
 
 // Mutants: the operation's kind not carried into the answer's check (an
 // approve's `object` checked as an object whatever its kind); the trust
 // source kinds' `object` not checked against the trust source read's
-// shape, or its `tenant_id` not against `--tenant`; a kind whose read the
-// client lacks held to another shape.
+// shape, or its `tenant_id` not against `--tenant` (each kind's source at
+// the revision its write leaves); a trust source's `proof_bounds` `null`
+// taken (a read's, for bounds it cannot render: never an approved
+// create's or update's); a kind whose read the client lacks held to
+// another shape.
 #[test]
 fn an_approves_object_is_checked_by_the_operations_kind() {
-    let tenant_approve = Decision {
-        tenant: Some(value("ten_a")),
-        ..approve(FIRST, "3")
-    };
     let answer = |object: &str| {
         format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
     };
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
-    let source = trust_source("ten_a", "a");
     // The code's list, and the service's kinds as it spells them: a kind
     // misspelt in the list fails here.
-    for kind in TRUST_SOURCE_KINDS
-        .into_iter()
-        .chain(["trust_source_create", "trust_source_update"])
-    {
+    assert_eq!(
+        TRUST_SOURCE_KINDS,
+        ["trust_source_create", "trust_source_update"]
+    );
+    // Each kind's applied source: a create's at 1 from the expected
+    // revision 0, an update's at 4 from 3.
+    for (kind, expected, revision) in [
+        (TRUST_SOURCE_KINDS[0], "0", "1"),
+        (TRUST_SOURCE_KINDS[1], "3", "4"),
+    ] {
+        let at = format!(r#""revision":{revision}"#);
+        let source = trust_source_at("enabled", revision);
+        let tenant_approve = tenant_approve(expected);
         let shown = tenant_approve.answer(kind, 200, &answer(&source)).unwrap();
         assert_eq!(shown.members()[0].0, "operation_id", "{kind}");
         for object in [
             "{}".to_owned(),
             r#"{"a":1}"#.to_owned(),
-            trust_source("ten_b", "a"),
-            source.replace(r#""revision":4"#, r#""revision":"4""#),
-            source.replace(r#","revision":4"#, ""),
+            source.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            source.replace(&at, &format!(r#""revision":"{revision}""#)),
+            source.replace(&format!(",{at}"), ""),
+            source.replace(BOUNDS, r#""proof_bounds":null"#),
         ] {
             assert_eq!(
                 tenant_approve
@@ -265,22 +396,22 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         }
         // No trust source is the instance's.
         assert_eq!(
-            approve(FIRST, "3")
+            approve(FIRST, expected)
                 .answer(kind, 200, &answer(&source))
                 .map(|_| ()),
             shape,
             "{kind}"
         );
     }
+    let tenant_approve = tenant_approve("3");
+    let source = trust_source_at("disabled", "4");
     // A kind whose read the client lacks: any object, as received.
-    for kind in [
-        "instance_security_policy_update",
-        "trust_keyset_version_create",
-        "operator_enroll",
-        "egress_allowlist_entry_create",
-        "a_kind_not_known",
-    ] {
+    for kind in ["trust_keyset_version_disable", "a_kind_not_known"] {
         assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
+        assert!(!KEYSET_VERSION_KINDS.contains(&kind), "{kind}");
+        assert_ne!(kind, POLICY_UPDATE_KIND);
+        assert_ne!(kind, EGRESS_CREATE_KIND);
+        assert_ne!(kind, EGRESS_ENABLE_KIND);
         for object in ["{}", r#"{"a":1}"#, source.as_str()] {
             let shown = tenant_approve.answer(kind, 200, &answer(object)).unwrap();
             assert_eq!(
@@ -298,6 +429,224 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
                 "{kind} {object}"
             );
         }
+    }
+}
+
+/// A keyset version of `tenant`, as a `get` reads it, of `status` at
+/// `revision`.
+fn keyset_version_at(tenant: &str, status: &str, revision: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"id":"kver_1","tenant_id":"{}","keyset_id":"kset_1","#,
+            r#""fingerprint":"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI","#,
+            r#""effective_at":1767225600000000,"expires_at":null,"status":"{}","#,
+            r#""provenance":{{"by":"ci"}},"revision":{}}}"#
+        ),
+        tenant, status, revision
+    )
+}
+
+/// An approve's answer of `object`.
+fn approved(object: &str) -> Vec<u8> {
+    format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
+}
+
+/// An approve of `ten_a`'s operation `op_1` at `expected_revision`.
+fn tenant_approve(expected_revision: &str) -> Decision {
+    Decision {
+        tenant: Some(value("ten_a")),
+        ..approve(FIRST, expected_revision)
+    }
+}
+
+// Mutants: the keyset version kinds' `object` taken as any object (the
+// stricter check dropped, or a kind misspelt or left out of the list);
+// its shape (a member missing, renamed, of another type, a `revision` of
+// 0) or its `tenant_id` not checked; a trust source taken for a keyset
+// version or the other way round; another kind held to the version's
+// shape.
+#[test]
+fn a_keyset_version_approves_object_is_a_keyset_version() {
+    let answer = |object: &str| approved(object);
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    // The code's list, and the service's kinds as it spells them.
+    assert_eq!(
+        KEYSET_VERSION_KINDS,
+        ["trust_keyset_version_create", "trust_keyset_version_enable"]
+    );
+    // Each kind's applied version: a create's at 1 from the expected
+    // revision 0, an enable's at one more than the expected revision 3.
+    for (kind, expected, good) in [
+        (
+            KEYSET_VERSION_KINDS[0],
+            "0",
+            keyset_version_at("ten_a", "enabled", "1"),
+        ),
+        (
+            KEYSET_VERSION_KINDS[1],
+            "3",
+            keyset_version_at("ten_a", "enabled", "4"),
+        ),
+    ] {
+        let tenant_approve = tenant_approve(expected);
+        assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
+        let shown = tenant_approve.answer(kind, 200, &answer(&good)).unwrap();
+        assert_eq!(
+            shown.members()[1].1,
+            json::parse(good.as_bytes()).unwrap(),
+            "{kind}"
+        );
+        let without_revision = format!("{}}}", good.split(r#","revision""#).next().unwrap());
+        for object in [
+            "{}".to_owned(),
+            r#"{"a":1}"#.to_owned(),
+            good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            trust_source_at("enabled", "1"),
+            keyset_version_at("ten_a", "enabled", "0"),
+            good.replace(r#""enabled""#, r#""on""#),
+            good.replace(r#"{"by":"ci"}"#, "null"),
+            good.replace(r#""expires_at":null"#, r#""expires_at":"1""#),
+            // Out of its window: an expiry before the effective time.
+            good.replace(r#""expires_at":null"#, r#""expires_at":1"#),
+            without_revision,
+            good.replace(r#""keyset_id""#, r#""keyset""#),
+        ] {
+            assert_eq!(
+                tenant_approve
+                    .answer(kind, 200, &answer(&object))
+                    .map(|_| ()),
+                shape,
+                "{kind} {object}"
+            );
+        }
+        // No keyset version is the instance's.
+        assert_eq!(
+            approve(FIRST, expected)
+                .answer(kind, 200, &answer(&good))
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+    }
+    // A trust source kind still takes a trust source only, and another
+    // kind any object, a keyset version included.
+    let tenant_approve = tenant_approve("0");
+    let good = keyset_version_at("ten_a", "enabled", "1");
+    for kind in TRUST_SOURCE_KINDS {
+        assert_eq!(
+            tenant_approve.answer(kind, 200, &answer(&good)).map(|_| ()),
+            shape,
+            "{kind}"
+        );
+    }
+    for kind in ["a_kind_not_known", "trust_keyset_version_disable"] {
+        assert!(tenant_approve.answer(kind, 200, &answer("{}")).is_ok());
+        assert!(tenant_approve.answer(kind, 200, &answer(&good)).is_ok());
+    }
+}
+
+// Mutants: an enable's revision not compared, compared with the expected
+// revision itself or with 1, its successor wrapped or saturated at 2^63 -
+// 1; its status not compared; a create's revision not compared, or
+// compared with the successor; the two kinds' rules swapped; a create's
+// expected revision taken other than 0; an enable's expected revision of
+// 0 taken (the precondition `>= 1` dropped), or 1 refused (`> 1`).
+#[test]
+fn a_keyset_version_approve_answers_the_revision_its_write_leaves() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, enable] = KEYSET_VERSION_KINDS;
+    let check = |expected: &str, kind: &str, status: &str, revision: &str| {
+        tenant_approve(expected)
+            .answer(
+                kind,
+                200,
+                &approved(&keyset_version_at("ten_a", status, revision)),
+            )
+            .map(|_| ())
+    };
+    // An enable at expected revision 3 leaves the version enabled at 4.
+    assert_eq!(check("3", enable, "enabled", "4"), Ok(()));
+    for revision in ["1", "3", "5", "9223372036854775807"] {
+        assert_eq!(check("3", enable, "enabled", revision), shape, "{revision}");
+    }
+    assert_eq!(check("3", enable, "disabled", "4"), shape);
+    assert_eq!(check("1", enable, "enabled", "2"), Ok(()));
+    assert_eq!(check("1", enable, "enabled", "1"), shape);
+    // An enable targets a stored version, whose revision is from 1: an
+    // operation at 0 is not one the service makes.
+    for revision in ["0", "1", "2"] {
+        assert_eq!(check("0", enable, "enabled", revision), shape, "{revision}");
+    }
+    // An expected revision with no successor cannot have been applied.
+    for revision in ["1", "9223372036854775807"] {
+        assert_eq!(
+            check("9223372036854775807", enable, "enabled", revision),
+            shape,
+            "{revision}"
+        );
+    }
+    // A create writes a new row at revision 1, enabled or disabled as its
+    // body asked, from the operation's expected revision 0 (a create has
+    // no target revision): at any other, no answer matches.
+    for status in ["enabled", "disabled"] {
+        assert_eq!(check("0", create, status, "1"), Ok(()), "{status}");
+        assert_eq!(check("0", create, status, "2"), shape, "{status}");
+    }
+    for expected in ["1", "3", "9223372036854775807"] {
+        for revision in ["1", "2", "4"] {
+            assert_eq!(
+                check(expected, create, "enabled", revision),
+                shape,
+                "{expected} {revision}"
+            );
+        }
+    }
+}
+
+// Mutants: a trust source's revision not compared (the rule applied to
+// keyset versions only); a create's expected revision taken other than 0,
+// or its revision other than 1; an update's expected revision of 0 taken
+// (the precondition `>= 1` dropped), its revision not the successor, or
+// the successor saturated at 2^63 - 1; the two kinds' rules swapped; an
+// update's status required `enabled` (an update may disable).
+#[test]
+fn a_trust_source_approve_answers_the_revision_its_write_leaves() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, update] = TRUST_SOURCE_KINDS;
+    let check = |expected: &str, kind: &str, status: &str, revision: &str| {
+        let source = trust_source_at(status, revision);
+        tenant_approve(expected)
+            .answer(kind, 200, &approved(&source))
+            .map(|_| ())
+    };
+    // A create from the expected revision 0 leaves its source at 1.
+    for status in ["enabled", "disabled"] {
+        assert_eq!(check("0", create, status, "1"), Ok(()), "{status}");
+    }
+    for revision in ["0", "2", "4"] {
+        assert_eq!(check("0", create, "enabled", revision), shape, "{revision}");
+    }
+    for expected in ["1", "3", "9223372036854775807"] {
+        assert_eq!(check(expected, create, "enabled", "1"), shape, "{expected}");
+    }
+    // An update from the expected revision N >= 1 leaves it at N + 1,
+    // enabled or disabled.
+    for status in ["enabled", "disabled"] {
+        assert_eq!(check("1", update, status, "2"), Ok(()), "{status}");
+        assert_eq!(check("3", update, status, "4"), Ok(()), "{status}");
+    }
+    for revision in ["1", "3", "5", "9223372036854775807"] {
+        assert_eq!(check("3", update, "enabled", revision), shape, "{revision}");
+    }
+    for revision in ["0", "1", "2"] {
+        assert_eq!(check("0", update, "enabled", revision), shape, "{revision}");
+    }
+    for revision in ["1", "9223372036854775807"] {
+        assert_eq!(
+            check("9223372036854775807", update, "enabled", revision),
+            shape,
+            "{revision}"
+        );
     }
 }
 
@@ -342,6 +691,10 @@ fn a_mismatch_says_the_decision_was_not_sent() {
             "the operation's expected_revision is not --expected-revision",
         ),
         (Mismatch::Outcome, "the operation is not pending"),
+        (
+            Mismatch::Scope,
+            "the operation's kind is the instance's alone, and the decision has --tenant",
+        ),
     ] {
         assert_eq!(
             RemoteError::Mismatch(mismatch).to_string(),
@@ -376,4 +729,484 @@ fn the_flags_of_an_approve_are_canonical() {
     for text in refused.into_iter().chain(["9223372036854775808"]) {
         assert!(ExpectedRevision::parse(text).is_err(), "{text}");
     }
+}
+
+/// An instance security policy, as a `get` reads it, of `widening` at
+/// `revision`.
+fn policy_at(widening: bool, revision: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"instance_id":"inst_1","widening_second_approver":{},"#,
+            r#""single_actor_mode":false,"audit_sink_config_digest":"00ff","#,
+            r#""audit_sink_validated_at":-1,"revision":{}}}"#
+        ),
+        widening, revision
+    )
+}
+
+/// The toggle's plan text of `widening`, as the service writes it.
+fn toggle(widening: bool) -> String {
+    format!(r#"{{"requester_credential_id":"crd_1","widening_second_approver":{widening}}}"#)
+}
+
+// Mutants: the policy kind's `object` taken as any object (the check
+// dropped, or the kind misspelt); its shape not checked (a member
+// missing, of another type, a digest of upper case or odd length); its
+// `widening_second_approver` not compared with the plan's, or the plan
+// taken in another form (a third member, a member missing, out of order,
+// an empty credential, a string for the bool); its `revision` not the
+// successor of the expected revision, or taken from 0 or at 2^63 - 1;
+// `single_actor_mode` required to be either value; the answer without a
+// plan (`answer`) taking a policy.
+#[test]
+fn a_policy_approves_object_is_the_policy_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(POLICY_UPDATE_KIND, "instance_security_policy_update");
+    for widening in [true, false] {
+        let plan = toggle(widening);
+        let good = policy_at(widening, "4");
+        let decision = approve(FIRST, "3");
+        let shown = decision
+            .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(&good))
+            .unwrap();
+        assert_eq!(shown.members()[1].1, json::parse(good.as_bytes()).unwrap());
+        // Either single actor mode, any audit sink the store holds (none,
+        // configured and not validated, validated): not compared.
+        for other in [
+            good.replace(
+                r#""single_actor_mode":false"#,
+                r#""single_actor_mode":true"#,
+            ),
+            good.replace(
+                r#""audit_sink_config_digest":"00ff","audit_sink_validated_at":-1"#,
+                r#""audit_sink_config_digest":null,"audit_sink_validated_at":null"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":null"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":-210866803200000000"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":9223372036854775806"#,
+            ),
+        ] {
+            assert!(
+                decision
+                    .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(&other))
+                    .is_ok(),
+                "{other}"
+            );
+        }
+        // No plan given: never a policy.
+        assert_eq!(
+            decision
+                .answer(POLICY_UPDATE_KIND, 200, &approved(&good))
+                .map(|_| ()),
+            shape
+        );
+        let objects = [
+            "{}".to_owned(),
+            policy_at(!widening, "4"),
+            policy_at(widening, "3"),
+            policy_at(widening, "5"),
+            good.replace(
+                r#""single_actor_mode":false"#,
+                r#""single_actor_mode":null"#,
+            ),
+            good.replace(r#""00ff""#, r#""00FF""#),
+            good.replace(r#""00ff""#, r#""0ff""#),
+            good.replace(r#""00ff""#, r#""""#),
+            good.replace(r#","revision":4"#, ""),
+            good.replace(r#""instance_id":"inst_1""#, r#""instance_id":null"#),
+            // Validated without a digest, or at a time the store refuses.
+            good.replace(r#""00ff""#, "null"),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":-210866803200000001"#,
+            ),
+            good.replace(
+                r#""audit_sink_validated_at":-1"#,
+                r#""audit_sink_validated_at":9223372036854775807"#,
+            ),
+        ];
+        for object in &objects {
+            assert_eq!(
+                decision
+                    .answer_planned(POLICY_UPDATE_KIND, &plan, 200, &approved(object))
+                    .map(|_| ()),
+                shape,
+                "{object}"
+            );
+        }
+        let plans = [
+            String::new(),
+            toggle(!widening),
+            format!(r#"{{"widening_second_approver":{widening}}}"#),
+            format!(r#"{{"widening_second_approver":{widening},"requester_credential_id":"c"}}"#),
+            format!(r#"{{"requester_credential_id":"","widening_second_approver":{widening}}}"#),
+            format!(r#"{{"requester_credential_id":"c","widening_second_approver":"{widening}"}}"#),
+            format!(
+                r#"{{"requester_credential_id":"c","widening_second_approver":{widening},"x":1}}"#
+            ),
+        ];
+        for plan in &plans {
+            assert_eq!(
+                decision
+                    .answer_planned(POLICY_UPDATE_KIND, plan, 200, &approved(&good))
+                    .map(|_| ()),
+                shape,
+                "{plan}"
+            );
+        }
+    }
+    // The revision is the successor of a stored one: from 1, never past
+    // 2^63 - 1.
+    let plan = toggle(true);
+    let at = |expected: &str, revision: &str| {
+        approve(FIRST, expected)
+            .answer_planned(
+                POLICY_UPDATE_KIND,
+                &plan,
+                200,
+                &approved(&policy_at(true, revision)),
+            )
+            .map(|_| ())
+    };
+    assert_eq!(at("1", "2"), Ok(()));
+    assert_eq!(at("0", "1"), shape);
+    assert_eq!(at("9223372036854775807", "9223372036854775807"), shape);
+    // Another kind's object is never taken for the policy's.
+    assert_eq!(
+        approve(FIRST, "3")
+            .answer_planned(
+                POLICY_UPDATE_KIND,
+                &plan,
+                200,
+                &approved(&keyset_version_at("ten_a", "enabled", "4"))
+            )
+            .map(|_| ()),
+        shape
+    );
+}
+
+/// An egress allowlist entry, as a `get` reads it.
+fn entry_at(id: &str, status: &str, revision: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"id":"{}","purpose":"jwks","#,
+            r#""exact_destination":"https://jwks.example/keys","status":"{}","revision":{}}}"#
+        ),
+        id, status, revision
+    )
+}
+
+/// An egress operation's plan, as the service writes it.
+fn egress_plan(entry_id: &str, status: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"entry_id":"{}","exact_destination":"https://jwks.example/keys","#,
+            r#""purpose":"jwks","requester_credential_id":"crd_1","status":"{}"}}"#
+        ),
+        entry_id, status
+    )
+}
+
+// Mutants: an egress kind's `object` taken as any object (the check
+// dropped, or the kind misspelt); its shape not checked; its `id`,
+// `purpose` or `exact_destination` not compared with the plan's, a
+// create's `status` not compared, an enable's not `enabled`; its revision
+// not 1 from 0 (a create) or not the successor of a stored revision (an
+// enable); the plan taken in another form; the answer without a plan
+// taking an entry.
+#[test]
+fn an_egress_approves_object_is_the_entry_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(EGRESS_CREATE_KIND, "egress_allowlist_entry_create");
+    assert_eq!(EGRESS_ENABLE_KIND, "egress_allowlist_entry_enable");
+    let answer = |kind, expected: &str, plan: &str, object: &str| {
+        approve(FIRST, expected)
+            .answer_planned(kind, plan, 200, &approved(object))
+            .map(|_| ())
+    };
+    // A create of either status, at 1 from 0.
+    for (status, other) in [("enabled", "disabled"), ("disabled", "enabled")] {
+        let plan = egress_plan("egr_1", status);
+        let good = entry_at("egr_1", status, "1");
+        assert_eq!(answer(EGRESS_CREATE_KIND, "0", &plan, &good), Ok(()));
+        for object in [
+            "{}".to_owned(),
+            entry_at("egr_2", status, "1"),
+            entry_at("egr_1", other, "1"),
+            entry_at("egr_1", status, "2"),
+            good.replace("jwks\"", "oidc_discovery\""),
+            good.replace("/keys", "/other"),
+            good.replace(r#","revision":1"#, ""),
+            good.replace(r#""egr_1""#, r#""""#),
+        ] {
+            assert_eq!(
+                answer(EGRESS_CREATE_KIND, "0", &plan, &object),
+                shape,
+                "{object}"
+            );
+        }
+        assert_eq!(answer(EGRESS_CREATE_KIND, "3", &plan, &good), shape);
+        assert_eq!(
+            approve(FIRST, "0")
+                .answer(EGRESS_CREATE_KIND, 200, &approved(&good))
+                .map(|_| ()),
+            shape
+        );
+    }
+    // An enable: `enabled` at the successor, whatever the plan's status
+    // (the stored entry's).
+    for stored in ["enabled", "disabled"] {
+        let plan = egress_plan("egr_1", stored);
+        let good = entry_at("egr_1", "enabled", "4");
+        assert_eq!(answer(EGRESS_ENABLE_KIND, "3", &plan, &good), Ok(()));
+        for object in [
+            entry_at("egr_1", "disabled", "4"),
+            entry_at("egr_2", "enabled", "4"),
+            entry_at("egr_1", "enabled", "3"),
+            entry_at("egr_1", "enabled", "5"),
+            good.replace("jwks\"", "token_review\""),
+            good.replace("/keys", "/other"),
+        ] {
+            assert_eq!(
+                answer(EGRESS_ENABLE_KIND, "3", &plan, &object),
+                shape,
+                "{object}"
+            );
+        }
+    }
+    let plan = egress_plan("egr_1", "disabled");
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "1",
+            &plan,
+            &entry_at("egr_1", "enabled", "2")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "0",
+            &plan,
+            &entry_at("egr_1", "enabled", "1")
+        ),
+        shape
+    );
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "9223372036854775807",
+            &plan,
+            &entry_at("egr_1", "enabled", "9223372036854775807")
+        ),
+        shape
+    );
+    // The plan in another form.
+    let good = entry_at("egr_1", "enabled", "4");
+    for plan in [
+        String::new(),
+        egress_plan("egr_1", "on"),
+        egress_plan("", "enabled"),
+        egress_plan("egr_1", "enabled").replace(r#""requester_credential_id":"crd_1","#, ""),
+        egress_plan("egr_1", "enabled").replace(r#""crd_1""#, r#""""#),
+        format!(
+            "{},\"x\":1}}",
+            egress_plan("egr_1", "enabled").trim_end_matches('}')
+        ),
+        toggle(true),
+    ] {
+        assert_eq!(
+            answer(EGRESS_ENABLE_KIND, "3", &plan, &good),
+            shape,
+            "{plan}"
+        );
+    }
+    // Another kind's object is never taken for an entry.
+    assert_eq!(
+        answer(
+            EGRESS_ENABLE_KIND,
+            "3",
+            &egress_plan("egr_1", "disabled"),
+            &policy_at(true, "4")
+        ),
+        shape
+    );
+}
+
+/// A role binding of `adm_2`, as a `get` reads it, `tenant` its JSON.
+fn binding_at(id: &str, role: &str, tenant: &str, status: &str, revision: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","admin_id":"adm_2","role":"{role}","tenant_id":{tenant},"status":"{status}","revision":{revision}}}"#
+    )
+}
+
+/// A role binding operation's plan of `adm_2`, as the service writes it.
+fn binding_plan(binding_id: &str, role: &str, tenant: &str) -> String {
+    format!(
+        r#"{{"admin_id":"adm_2","binding_id":"{binding_id}","requester_credential_id":"crd_1","role":"{role}","tenant_id":{tenant}}}"#
+    )
+}
+
+// Mutants: a role binding kind's `object` taken as any object (the check
+// dropped, or the kind misspelt); its shape not checked; its `id`,
+// `admin_id`, `role` or `tenant_id` not compared with the plan's (`null`
+// taken for a tenant, or a tenant for `null`); a create's or an enable's
+// status not `enabled`; its revision not 1 from 0 (a create) or not the
+// successor of a stored revision (an enable); the plan taken in another
+// form; the answer without a plan taking a binding.
+#[test]
+fn a_role_binding_approves_object_is_the_binding_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let answer = |kind, expected: &str, plan: &str, object: &str| {
+        approve(FIRST, expected)
+            .answer_planned(kind, plan, 200, &approved(object))
+            .map(|_| ())
+    };
+    for (kind, expected, revision) in [(ROLE_CREATE_KIND, "0", "1"), (ROLE_ENABLE_KIND, "3", "4")] {
+        for (role, tenant, other) in [
+            ("security_admin", "null", None),
+            ("trust_admin", r#""ten_a""#, Some(r#""ten_b""#)),
+            ("auditor", "null", Some(r#""ten_a""#)),
+            ("auditor", r#""ten_a""#, Some("null")),
+        ] {
+            let plan = binding_plan("arb_1", role, tenant);
+            let good = binding_at("arb_1", role, tenant, "enabled", revision);
+            assert_eq!(
+                answer(kind, expected, &plan, &good),
+                Ok(()),
+                "{kind} {good}"
+            );
+            let mut bad = vec![
+                "{}".to_owned(),
+                binding_at("arb_2", role, tenant, "enabled", revision),
+                binding_at("arb_1", role, tenant, "disabled", revision),
+                binding_at("arb_1", role, tenant, "enabled", "2"),
+                binding_at("arb_1", role, tenant, "enabled", "5"),
+                binding_at("arb_1", "client_admin", r#""ten_a""#, "enabled", revision),
+                good.replace("adm_2", "adm_3"),
+                good.replace(r#","revision":"#, r#","x":"#),
+            ];
+            bad.extend(other.map(|other| binding_at("arb_1", role, other, "enabled", revision)));
+            for object in bad {
+                assert_eq!(
+                    answer(kind, expected, &plan, &object),
+                    shape,
+                    "{kind} {object}"
+                );
+            }
+            assert_eq!(
+                approve(FIRST, expected)
+                    .answer(kind, 200, &approved(&good))
+                    .map(|_| ()),
+                shape
+            );
+        }
+    }
+    let plan = binding_plan("arb_1", "auditor", "null");
+    let at = |revision| binding_at("arb_1", "auditor", "null", "enabled", revision);
+    assert_eq!(answer(ROLE_CREATE_KIND, "3", &plan, &at("1")), shape);
+    assert_eq!(answer(ROLE_ENABLE_KIND, "1", &plan, &at("2")), Ok(()));
+    assert_eq!(answer(ROLE_ENABLE_KIND, "0", &plan, &at("1")), shape);
+    let max = "9223372036854775807";
+    assert_eq!(answer(ROLE_ENABLE_KIND, max, &plan, &at(max)), shape);
+    // The plan in another form.
+    let good = at("4");
+    for plan in [
+        String::new(),
+        binding_plan("arb_1", "owner", "null"),
+        binding_plan("", "auditor", "null"),
+        binding_plan("arb_1", "auditor", r#""""#),
+        binding_plan("arb_1", "auditor", "null")
+            .replace(r#""requester_credential_id":"crd_1","#, ""),
+        binding_plan("arb_1", "auditor", "null").replace(r#""crd_1""#, r#""""#),
+        format!(
+            "{},\"x\":1}}",
+            binding_plan("arb_1", "auditor", "null").trim_end_matches('}')
+        ),
+        egress_plan("arb_1", "enabled"),
+    ] {
+        assert_eq!(answer(ROLE_ENABLE_KIND, "3", &plan, &good), shape, "{plan}");
+    }
+    // Another kind's object is never taken for a binding.
+    assert_eq!(
+        answer(
+            ROLE_ENABLE_KIND,
+            "3",
+            &plan,
+            &entry_at("arb_1", "enabled", "4")
+        ),
+        shape
+    );
+}
+
+// Mutants: an approve's plan taken with an ID past 255 bytes or with a
+// NUL (a JSON `\u0000`), or refused at 255; its `admin_id` taken when
+// reserved for an actor that is no operator; its role taken in a scope it
+// never holds. The object holds the same members but the plan's
+// `requester_credential_id`, which only the plan's bounds check.
+#[test]
+fn a_role_binding_approves_plan_holds_stored_ids_in_its_roles_scope() {
+    let quoted = |text: &str| format!("\"{text}\"");
+    let at = quoted(&"i".repeat(255));
+    let over = quoted(&"i".repeat(256));
+    let nul = r#""i\u0000""#;
+    let (adm, arb, crd, ten) = (r#""adm_2""#, r#""arb_1""#, r#""crd_1""#, r#""ten_a""#);
+    let auditor = r#""auditor""#;
+    for (kind, expected, revision) in [(ROLE_CREATE_KIND, "0", "1"), (ROLE_ENABLE_KIND, "3", "4")] {
+        // The plan of these members (JSON values) answered with its binding.
+        let answer = |admin: &str, binding: &str, credential: &str, role: &str, tenant: &str| {
+            let plan = format!(
+                r#"{{"admin_id":{admin},"binding_id":{binding},"requester_credential_id":{credential},"role":{role},"tenant_id":{tenant}}}"#
+            );
+            let object = format!(
+                r#"{{"id":{binding},"admin_id":{admin},"role":{role},"tenant_id":{tenant},"status":"enabled","revision":{revision}}}"#
+            );
+            approve(FIRST, expected)
+                .answer_planned(kind, &plan, 200, &approved(&object))
+                .is_ok()
+        };
+        assert!(answer(&at, &at, &at, auditor, &at), "{kind}");
+        for id in [over.as_str(), nul] {
+            assert!(!answer(id, arb, crd, auditor, ten), "{kind} {id}");
+            assert!(!answer(adm, id, crd, auditor, ten), "{kind} {id}");
+            assert!(!answer(adm, arb, id, auditor, ten), "{kind} {id}");
+            assert!(!answer(adm, arb, crd, auditor, id), "{kind} {id}");
+        }
+        for (admin, taken) in [
+            ("deployment_operator", false),
+            ("recovery_key:k_1", false),
+            ("recovery_key", true),
+        ] {
+            let taken_here = answer(&quoted(admin), arb, crd, auditor, ten);
+            assert_eq!(taken_here, taken, "{kind} {admin}");
+        }
+        for (role, tenant, taken) in [
+            ("security_admin", ten, false),
+            ("trust_admin", "null", false),
+            ("security_admin", "null", true),
+            ("auditor", "null", true),
+            ("auditor", ten, true),
+        ] {
+            let taken_here = answer(adm, arb, crd, &quoted(role), tenant);
+            assert_eq!(taken_here, taken, "{kind} {role} {tenant}");
+        }
+    }
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let plan = binding_plan("arb_1", "auditor", "null").replace("crd_1", "crd\\u0000");
+    let object = binding_at("arb_1", "auditor", "null", "enabled", "4");
+    assert_eq!(
+        approve(FIRST, "3")
+            .answer_planned(ROLE_ENABLE_KIND, &plan, 200, &approved(&object))
+            .map(|_| ()),
+        shape
+    );
 }

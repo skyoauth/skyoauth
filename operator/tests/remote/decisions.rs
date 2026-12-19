@@ -35,8 +35,8 @@ use std::{
 };
 
 use skyoauth_operator::remote::{
-    Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, Mismatch, NotSent, Object,
-    PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
+    Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, KEYSET_VERSION_KINDS, Mismatch,
+    NotSent, Object, PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
     TRUST_SOURCE_KINDS, Value, Waits, decide, recomputed_digest,
 };
 
@@ -97,6 +97,30 @@ fn tenant_approve() -> Decision {
             expected_revision: ExpectedRevision::parse("7").unwrap(),
         },
     }
+}
+
+/// The trust source the tenant operation's approve leaves: the service's
+/// own body, at the revision the update leaves from the operation's
+/// `expected_revision` 7.
+fn updated_source() -> String {
+    let source = shared_body("trust_source");
+    assert!(source.ends_with(r#","revision":4}"#));
+    source.replace(r#","revision":4}"#, r#","revision":8}"#)
+}
+
+/// `source` (the shared fixture's trust source) with its `proof_bounds`
+/// `null`, as a read answers bounds it cannot render.
+fn unbounded(source: &str) -> String {
+    let bounds = r#""proof_bounds":{"max_age_s":60,"n":[true],"ratio":1.5}"#;
+    assert!(source.contains(bounds));
+    source.replace(bounds, r#""proof_bounds":null"#)
+}
+
+/// The policy the instance operation's approve leaves (S9b PR 3): the
+/// service's own body, `widening_second_approver` `true` as the
+/// operation's plan, at revision 8, one past its `expected_revision` 7.
+fn toggled_policy() -> String {
+    shared_body("policy")
 }
 
 /// An approve's answer of `operation` with `object`.
@@ -275,9 +299,10 @@ fn each_decision_is_reviewed_then_sent_on_a_second_connection() {
     let instance = instance_operation();
     let tenant = tenant_operation();
     let identity_path = "/admin/v1/instance-identity";
-    let policy_applied = applied("op_instance_1", r#"{"a":1}"#);
+    // An `instance_security_policy_update`'s approve answers the policy.
+    let policy_applied = applied("op_instance_1", &toggled_policy());
     // A `trust_source_update`'s approve answers the trust source.
-    let source_applied = applied("op_tenant_1", &shared_body("trust_source"));
+    let source_applied = applied("op_tenant_1", &updated_source());
     let cases = [
         (
             good_approve(),
@@ -470,8 +495,8 @@ fn each_answer_to_a_write_has_its_exit() {
         r#"{"error":"auth_unavailable"}"#
     )
     .into_bytes();
-    let applied = r#"{"result":"applied","operation_id":"op_instance_1","object":{}}"#;
-    let mut cut = response("200 OK", applied);
+    let applied = applied("op_instance_1", &toggled_policy());
+    let mut cut = response("200 OK", &applied);
     cut.truncate(cut.len() - 5);
     let cases = [
         (unavailable_once, RemoteError::NotApplied),
@@ -500,7 +525,7 @@ fn each_answer_to_a_write_has_its_exit() {
             RemoteError::WriteFailed(ReadFailure::MismatchedPair),
         ),
         (
-            response("201 Created", applied),
+            response("201 Created", &applied),
             RemoteError::WriteFailed(ReadFailure::Shape),
         ),
         (cut, RemoteError::WriteFailed(ReadFailure::CutOff)),
@@ -534,7 +559,7 @@ fn each_answer_to_a_write_has_its_exit() {
             ),
             Script::Tls(
                 good_server(&fixture),
-                Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", applied)]),
+                Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", &applied)]),
             ),
         ],
     );
@@ -556,13 +581,52 @@ fn unchanged(error: &RemoteError) {
     assert!(!error.is_refusal() && !error.is_unknown(), "{error:?}");
 }
 
+// Mutants: the keyset version's members read in another order than the
+// service writes them; an enable's answer taken at another revision than
+// one past the expected one, or disabled; a create's at another revision
+// than 1.
+#[test]
+fn an_approves_keyset_version_is_the_services_own() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let [create, enable] = KEYSET_VERSION_KINDS;
+    // The shared versions: enabled at 2 (an enable approved at expected
+    // revision 1), and disabled at 1 (a create's new row).
+    let expiring = shared_body("keyset_version");
+    let open = shared_body("keyset_version_open");
+    let approve_at = |revision: &str| Decision {
+        tenant: Some(value("ten_a")),
+        operation: value("op_tenant_1"),
+        kind: DecisionKind::Approve {
+            request_digest: RequestDigest::parse("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54")
+                .unwrap(),
+            expected_revision: ExpectedRevision::parse(revision).unwrap(),
+        },
+    };
+    let check = |revision: &str, kind: &str, object: &str| {
+        approve_at(revision)
+            .answer(kind, 200, applied("op_tenant_1", object).as_bytes())
+            .map(|_| ())
+    };
+    assert_eq!(check("1", enable, &expiring), Ok(()));
+    assert_eq!(check("2", enable, &expiring), shape);
+    assert_eq!(check("0", enable, &open), shape);
+    assert_eq!(check("0", create, &open), Ok(()));
+    assert_eq!(check("0", create, &expiring), shape);
+    // Another tenant's.
+    assert_eq!(
+        check("0", create, &open.replace("\"ten_a\"", "\"ten_b\"")),
+        shape
+    );
+}
+
 // Mutants: the operation's kind not carried into the answer's check (the
 // direct write's object of a trust source kind taken as any object); an
-// approve's answer of another shape taken.
+// approve's answer of another shape taken; an approved source's
+// `proof_bounds` `null` taken.
 #[test]
 fn an_approves_answer_is_checked_by_the_operations_kind() {
     let shape = RemoteError::WriteFailed(ReadFailure::Shape);
-    let source = shared_body("trust_source");
+    let source = updated_source();
     // The cases follow the code's list of the kinds with a read: the
     // tenant operation's kind is one, the instance operation's is not.
     let of_kinds = |operation: String| {
@@ -580,12 +644,50 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             r#"{"a":1}"#.to_owned(),
             Err(shape),
         ),
-        // A policy change: any object, as received.
+        // A policy change (S9b PR 3): the policy of the plan's value, one
+        // revision past the operation's 7, whatever its instance.
         (
             good_approve(),
             instance_operation(),
             applied("op_instance_1", "{}"),
+            Err(shape),
+        ),
+        (
+            good_approve(),
+            instance_operation(),
+            applied("op_instance_1", &toggled_policy()),
             Ok(()),
+        ),
+        (
+            good_approve(),
+            instance_operation(),
+            applied(
+                "op_instance_1",
+                &toggled_policy().replace(
+                    r#""widening_second_approver":true"#,
+                    r#""widening_second_approver":false"#,
+                ),
+            ),
+            Err(shape),
+        ),
+        (
+            good_approve(),
+            instance_operation(),
+            applied(
+                "op_instance_1",
+                &toggled_policy().replace(r#""revision":8"#, r#""revision":7"#),
+            ),
+            Err(shape),
+        ),
+        // Validated without a digest: the store holds no such policy.
+        (
+            good_approve(),
+            instance_operation(),
+            applied(
+                "op_instance_1",
+                &toggled_policy().replace(r#""0a1bff""#, "null"),
+            ),
+            Err(shape),
         ),
         // A trust source update: its object a trust source of the tenant.
         (
@@ -605,6 +707,22 @@ fn an_approves_answer_is_checked_by_the_operations_kind() {
             tenant_operation(),
             applied("op_tenant_1", &source),
             Ok(()),
+        ),
+        // The service's body as it is, at revision 4: not what an update
+        // at 7 leaves.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &shared_body("trust_source")),
+            Err(shape),
+        ),
+        // Bounds the service could not render: a read's `null`, never an
+        // approved update's.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &unbounded(&source)),
+            Err(shape),
         ),
     ] {
         let decided = decide_on(&decision, &operation, vec![response("200 OK", &answer)]);
@@ -859,7 +977,7 @@ fn no_session_is_resumed_on_the_second_connection() {
                 config,
                 Reply::Exchanges(vec![
                     kept_identity(INSTANCE),
-                    response("200 OK", &applied("op_instance_1", "{}")),
+                    response("200 OK", &applied("op_instance_1", &toggled_policy())),
                 ]),
             ),
         ],

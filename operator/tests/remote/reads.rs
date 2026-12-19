@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use skyoauth_operator::remote::{
     Body, Endpoint, InstanceId, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed, Object,
-    PathValue, ReadFailure, RemoteError, Request, ServerName, Step, Value, read_route,
+    Page, PathValue, ReadFailure, RemoteError, Request, ServerName, Step, Value, read_route,
 };
 
 use super::exchange::{
@@ -154,6 +154,56 @@ fn each_read_sends_the_instance_read_then_its_request() {
         (
             Request::trust_source(&tenant, &id("src_1")),
             "/admin/v1/tenants/ten_a/trust-sources/src_1",
+        ),
+        (
+            Request::keyset_versions_list(&tenant, &id("kset_1"), None),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions",
+        ),
+        (
+            Request::keyset_versions_list(&tenant, &id("kset_1"), Some(&id("kver_9"))),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions?after=kver_9",
+        ),
+        (
+            Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
+            "/admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1",
+        ),
+        (
+            Request::instance_security_policy(),
+            "/admin/v1/instance-security-policy",
+        ),
+        (
+            Request::egress_allowlist_list(None),
+            "/admin/v1/egress-allowlist",
+        ),
+        (
+            Request::egress_allowlist_list(Some(&id("egr_9"))),
+            "/admin/v1/egress-allowlist?after=egr_9",
+        ),
+        (
+            Request::egress_allowlist_entry(&id("egr_1")),
+            "/admin/v1/egress-allowlist/egr_1",
+        ),
+        (Request::operators_list(None), "/admin/v1/operators"),
+        (
+            Request::operators_list(Some(&id("adm_9"))),
+            "/admin/v1/operators?after=adm_9",
+        ),
+        (Request::operator(&id("adm_1")), "/admin/v1/operators/adm_1"),
+        (
+            Request::credentials_list(&id("adm_1"), Some(&id("crd_9"))),
+            "/admin/v1/operators/adm_1/credentials?after=crd_9",
+        ),
+        (
+            Request::credential(&id("adm_1"), &id("crd_1")),
+            "/admin/v1/operators/adm_1/credentials/crd_1",
+        ),
+        (
+            Request::operator_roles_list(None),
+            "/admin/v1/operator-roles",
+        ),
+        (
+            Request::operator_role(&id("arb_1")),
+            "/admin/v1/operator-roles/arb_1",
         ),
     ];
     for (request, target) in &cases {
@@ -288,6 +338,16 @@ fn a_body_over_its_cap_is_refused() {
         Request::trust_sources_list(&tenant, None),
         Request::operation(None, &id("op_1")),
         Request::trust_source(&tenant, &id("src_1")),
+        Request::keyset_versions_list(&tenant, &id("kset_1"), None),
+        Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
+        Request::egress_allowlist_list(None),
+        Request::egress_allowlist_entry(&id("egr_1")),
+        Request::operators_list(None),
+        Request::operator(&id("adm_1")),
+        Request::credentials_list(&id("adm_1"), None),
+        Request::credential(&id("adm_1"), &id("crd_1")),
+        Request::operator_roles_list(None),
+        Request::operator_role(&id("arb_1")),
     ] {
         let at_cap = read(
             &request,
@@ -462,4 +522,302 @@ fn the_services_own_bodies_are_read() {
             ("ratio".to_owned(), Value::Number("1.5".to_owned())),
         ])
     );
+
+    // The keyset versions, each read as a get's object and as a page's
+    // element (members in the service's order, byte for byte).
+    let keyset = id("tks_1");
+    let expiring = shared_body("keyset_version");
+    let version =
+        Object::keyset_version(expiring.as_bytes(), &tenant, &keyset, &id("tkv_1")).unwrap();
+    assert_eq!(version.members().len(), 9);
+    assert_eq!(
+        *member(&version, "expires_at"),
+        Value::Number("1798761600123456".to_owned())
+    );
+    assert_eq!(
+        *member(&version, "provenance"),
+        Value::Object(vec![
+            ("by".to_owned(), text("operator \u{e9}")),
+            (
+                "n".to_owned(),
+                Value::Array(vec![
+                    Value::Number("1.5".to_owned()),
+                    Value::Null,
+                    Value::Object(Vec::new()),
+                ])
+            ),
+        ])
+    );
+    let open = shared_body("keyset_version_open");
+    let version = Object::keyset_version(open.as_bytes(), &tenant, &keyset, &id("tkv_2")).unwrap();
+    assert_eq!(*member(&version, "expires_at"), Value::Null);
+    assert_eq!(
+        *member(&version, "effective_at"),
+        Value::Number("-5".to_owned())
+    );
+    let page = format!(r#"{{"versions":[{expiring},{open}],"next":"tkv_2"}}"#);
+    let listed = Page::keyset_versions(page.as_bytes(), &tenant, &keyset, None).unwrap();
+    assert_eq!(listed.objects().len(), 2);
+    assert!(Page::keyset_versions(page.as_bytes(), &tenant, &keyset, Some(&id("tkv_1"))).is_err());
+    assert!(
+        Object::keyset_version(expiring.as_bytes(), &tenant, &id("tks_2"), &id("tkv_1")).is_err()
+    );
+
+    // The pending toggle to `false`: an instance operation.
+    let body = shared_body("policy_open");
+    let toggle = Object::operation(body.as_bytes(), None, &id("op_policy_1")).unwrap();
+    assert_eq!(
+        *member(&toggle, "plan"),
+        text(r#"{"requester_credential_id":"crd_2","widening_second_approver":false}"#)
+    );
+}
+
+/// The instance of the shared fixture's `policy`: the CLI tests'.
+const POLICY_INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
+
+// Mutants: the policy's shape drifting from the service's (a member
+// renamed, reordered, missing or one more; a bool taken for `null` or a
+// string; the digest of upper case, odd length or empty taken; a
+// `revision` of 0 taken); its `instance_id` not compared with
+// `--instance-id`.
+#[test]
+fn the_policy_is_read_of_its_exact_shape() {
+    let instance = InstanceId::parse(POLICY_INSTANCE).unwrap();
+    let body = shared_body("policy");
+    let run = read(
+        &Request::instance_security_policy(),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let policy = Object::policy(received.as_bytes(), &instance).unwrap();
+    assert_eq!(
+        policy
+            .members()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "instance_id",
+            "widening_second_approver",
+            "single_actor_mode",
+            "audit_sink_config_digest",
+            "audit_sink_validated_at",
+            "revision",
+        ]
+    );
+    assert_eq!(
+        *member(&policy, "widening_second_approver"),
+        Value::Bool(true)
+    );
+    assert_eq!(*member(&policy, "audit_sink_config_digest"), text("0a1bff"));
+    assert_eq!(*member(&policy, "revision"), Value::Number("8".to_owned()));
+    // Another instance's policy is not this one's.
+    let other = InstanceId::parse(INSTANCE).unwrap();
+    assert_eq!(
+        Object::policy(body.as_bytes(), &other).unwrap_err(),
+        RemoteError::RequestFailed(ReadFailure::Shape)
+    );
+    let unset = body.replace(
+        r#""audit_sink_config_digest":"0a1bff","audit_sink_validated_at":1790086400123456"#,
+        r#""audit_sink_config_digest":null,"audit_sink_validated_at":null"#,
+    );
+    assert_ne!(unset, body);
+    assert!(Object::policy(unset.as_bytes(), &instance).is_ok());
+    // A configured sink not validated yet; one validated at either bound
+    // of a stored time (`service/migrations/0007_registry_shape.sql`).
+    for good in [
+        body.replace("1790086400123456", "null"),
+        body.replace("1790086400123456", "-210866803200000000"),
+        body.replace("1790086400123456", "9223372036854775806"),
+    ] {
+        assert_ne!(good, body);
+        assert!(Object::policy(good.as_bytes(), &instance).is_ok(), "{good}");
+    }
+    for bad in [
+        // Validated without a digest (only a configured sink can have been
+        // validated), or at a time the store refuses.
+        body.replace(r#""0a1bff""#, "null"),
+        body.replace("1790086400123456", "-210866803200000001"),
+        body.replace("1790086400123456", "9223372036854775807"),
+        body.replace(r#""single_actor_mode":true"#, r#""single_actor_mode":null"#),
+        body.replace(
+            r#""widening_second_approver":true"#,
+            r#""widening_second_approver":"true""#,
+        ),
+        body.replace(r#""0a1bff""#, r#""0A1BFF""#),
+        body.replace(r#""0a1bff""#, r#""a1bff""#),
+        body.replace(r#""0a1bff""#, r#""""#),
+        body.replace(r#""0a1bff""#, r#""0g""#),
+        body.replace("1790086400123456", "1.5"),
+        body.replace(r#""revision":8"#, r#""revision":0"#),
+        body.replace(r#","revision":8"#, ""),
+        body.replace(r#""revision":8"#, r#""revision":8,"x":1"#),
+        body.replace("single_actor_mode", "single_actor"),
+        body.replace(
+            r#""widening_second_approver":true,"single_actor_mode":true"#,
+            r#""single_actor_mode":true,"widening_second_approver":true"#,
+        ),
+        "[]".to_owned(),
+    ] {
+        assert_ne!(bad, body);
+        assert!(Object::policy(bad.as_bytes(), &instance).is_err(), "{bad}");
+    }
+}
+
+// Mutants: the entry's shape drifting from the service's (a member given
+// another name, reordered, missing or one more; a purpose the service writes
+// refused); the destination not read as received (its escapes, its
+// non-ASCII character); the page's array named otherwise, or its `next`
+// (the last entry's ID, as the service writes a full page) refused.
+#[test]
+fn the_services_egress_bodies_are_read() {
+    let body = shared_body("egress_entry");
+    let run = read(
+        &Request::egress_allowlist_entry(&id("egr_1")),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let entry = Object::egress_entry(received.as_bytes(), &id("egr_1")).unwrap();
+    assert_eq!(
+        entry
+            .members()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "purpose", "exact_destination", "status", "revision"]
+    );
+    assert_eq!(*member(&entry, "purpose"), text("jwks"));
+    assert_eq!(
+        *member(&entry, "exact_destination"),
+        text("https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d")
+    );
+    assert_eq!(*member(&entry, "revision"), Value::Number("3".to_owned()));
+    assert!(Object::egress_entry(body.as_bytes(), &id("egr_2")).is_err());
+
+    let body = shared_body("egress_page");
+    let run = read(
+        &Request::egress_allowlist_list(None),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let page = Page::egress_allowlist(received.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "egress_allowlist");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(page.next().map(PathValue::as_str), Some("egr_2"));
+    assert_eq!(
+        *member(&page.objects()[0], "purpose"),
+        text("oidc_discovery")
+    );
+    assert_eq!(*member(&page.objects()[0], "status"), text("disabled"));
+    assert_eq!(*member(&page.objects()[1], "purpose"), text("token_review"));
+    // Past its first entry, the page repeats the cursor's.
+    assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_1"))).is_err());
+    assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_0"))).is_ok());
+}
+
+/// The shared body `name`, received as the answer to `request`.
+fn received(request: &Request, name: &str) -> String {
+    let body = shared_body(name);
+    let run = read(
+        request,
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    assert_eq!(received.as_bytes(), body.as_bytes(), "{name}");
+    body
+}
+
+/// The names of `object`'s members.
+fn names(object: &Object) -> Vec<&str> {
+    object
+        .members()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+// Mutants: an operator's, a credential's or a role binding's shape
+// drifting from the service's (a member given another name, reordered,
+// missing or one more; a status, a role or a scope the service writes
+// refused; a time the service writes refused); the credential's public
+// identity or trust anchor reference not read as received; a revoked
+// credential refused; a page's array named otherwise, or its `next` (the
+// last element's ID, as the service writes a full page) refused.
+#[test]
+fn the_services_operator_bodies_are_read() {
+    let (adm, crd, arb) = (id("adm_1"), id("crd_1"), id("arb_1"));
+    let body = received(&Request::operator(&adm), "operator");
+    let operator = Object::operator(body.as_bytes(), &adm).unwrap();
+    assert_eq!(names(&operator), ["id", "status", "created_at"]);
+    assert_eq!(
+        *member(&operator, "created_at"),
+        Value::Number("1790000000123456".to_owned())
+    );
+
+    let body = received(&Request::operators_list(None), "operators_page");
+    let page = Page::operators(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "operators");
+    assert_eq!(page.next().map(PathValue::as_str), Some("adm_2"));
+    assert_eq!(*member(&page.objects()[1], "status"), text("disabled"));
+    assert!(Page::operators(body.as_bytes(), Some(&adm)).is_err());
+
+    let body = received(&Request::credential(&adm, &crd), "credential");
+    let credential = Object::credential(body.as_bytes(), &adm, &crd).unwrap();
+    assert_eq!(
+        names(&credential),
+        [
+            "id",
+            "admin_id",
+            "public_identity",
+            "trust_anchor_ref",
+            "status",
+            "revoked_at"
+        ]
+    );
+    assert_eq!(
+        *member(&credential, "public_identity"),
+        text("spki-sha256:280292eab9838fde657039d990410c3525af3bcf2882b2cbee438d905d6e877f")
+    );
+    assert_eq!(
+        *member(&credential, "trust_anchor_ref"),
+        text("deployment/operator-c\u{e9}a?a=\"b\"&c=\\d")
+    );
+    assert_eq!(*member(&credential, "status"), text("disabled"));
+    assert!(Object::credential(body.as_bytes(), &id("adm_2"), &crd).is_err());
+
+    let body = received(&Request::credentials_list(&adm, None), "credentials_page");
+    let page = Page::credentials(body.as_bytes(), &adm, None).unwrap();
+    assert_eq!(page.name(), "credentials");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(page.next(), None);
+    assert_eq!(
+        names(&page.objects()[0]),
+        ["id", "admin_id", "status", "revoked_at"]
+    );
+    assert_eq!(*member(&page.objects()[1], "revoked_at"), Value::Null);
+
+    for (name, role, tenant) in [
+        ("role_binding_instance", "security_admin", Value::Null),
+        ("role_binding_tenant", "trust_admin", text("ten_a")),
+    ] {
+        let asked = if tenant == Value::Null {
+            &arb
+        } else {
+            &id("arb_2")
+        };
+        let body = received(&Request::operator_role(asked), name);
+        let binding = Object::operator_role(body.as_bytes(), asked).unwrap();
+        assert_eq!(
+            names(&binding),
+            ["id", "admin_id", "role", "tenant_id", "status", "revision"]
+        );
+        assert_eq!(*member(&binding, "role"), text(role));
+        assert_eq!(*member(&binding, "tenant_id"), tenant);
+    }
+
+    let body = received(&Request::operator_roles_list(None), "operator_roles_page");
+    let page = Page::operator_roles(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "operator_roles");
+    assert_eq!(page.next().map(PathValue::as_str), Some("arb_3"));
+    assert_eq!(*member(&page.objects()[1], "role"), text("auditor"));
 }

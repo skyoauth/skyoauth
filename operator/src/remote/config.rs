@@ -56,6 +56,21 @@ pub const WRITE_REQUEST_DEADLINE: Duration = Duration::from_secs(50);
 /// over the write class's request deadline.
 pub const MIN_WRITE_WAIT: Duration = Duration::from_secs(WRITE_REQUEST_DEADLINE.as_secs() + 1);
 
+/// The default of `--idle-wait` for `remote keyset-versions create`: the
+/// keyset version create class's request deadline
+/// ([`KEYSET_CREATE_REQUEST_DEADLINE`]) plus a 10 s margin ("Idle wait per
+/// command class").
+pub const KEYSET_CREATE_IDLE_WAIT: Duration = Duration::from_secs(100);
+
+/// The keyset version create class's request deadline at the listener's
+/// default bounds, 90 s (S7's numbers, "Idle wait per command class").
+pub const KEYSET_CREATE_REQUEST_DEADLINE: Duration = Duration::from_secs(90);
+
+/// The shortest waits of `remote keyset-versions create`, 91 s: over the
+/// keyset version create class's request deadline.
+pub const MIN_KEYSET_CREATE_WAIT: Duration =
+    Duration::from_secs(KEYSET_CREATE_REQUEST_DEADLINE.as_secs() + 1);
+
 /// The default of `--idle-wait` for `remote operations approve`: the
 /// approve class's request deadline ([`APPROVE_REQUEST_DEADLINE`]) plus a
 /// 10 s margin ("Idle wait per command class": the longest class a
@@ -113,6 +128,9 @@ pub enum ValueError {
     /// `--expected-revision` is not an integer from 0 to 2^63 - 1 in its
     /// shortest decimal form.
     ExpectedRevision,
+    /// `--trust-anchor-ref` is not 1 to 2048 bytes with no space and no
+    /// control character ([`TrustAnchorRef`]).
+    TrustAnchorRef,
 }
 
 impl fmt::Display for ValueError {
@@ -129,6 +147,7 @@ impl fmt::Display for ValueError {
             Self::ExpectedRevision => {
                 "not an integer from 0 to 9223372036854775807 in its shortest decimal form"
             }
+            Self::TrustAnchorRef => "not 1 to 2048 bytes with no space and no control character",
         })
     }
 }
@@ -360,6 +379,51 @@ impl PathValue {
     }
 }
 
+/// A `--trust-anchor-ref` (S9b PR 5d): a credential's trust anchor
+/// reference in the service's format, checked before any connection as the
+/// service checks it (`service/src/persistence/registry/operator.rs`,
+/// `is_valid_trust_anchor_ref`): 1 to [`MAX_TRUST_ANCHOR_REF_BYTES`] bytes,
+/// no ASCII space and no character for which [`char::is_control`] holds.
+/// Resolved nowhere (its format only). `Debug` prints the type's name only:
+/// no message echoes the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TrustAnchorRef(String);
+
+/// The longest trust anchor reference, in bytes: a copy of the service's
+/// `MAX_TRUST_ANCHOR_REF` (the `0005` column's bound).
+pub const MAX_TRUST_ANCHOR_REF_BYTES: usize = 2048;
+
+impl fmt::Debug for TrustAnchorRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrustAnchorRef(..)")
+    }
+}
+
+impl TrustAnchorRef {
+    /// The trust anchor reference of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::TrustAnchorRef`] when `text` is empty, longer than
+    /// [`MAX_TRUST_ANCHOR_REF_BYTES`], or holds a space or a control
+    /// character.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if (1..=MAX_TRUST_ANCHOR_REF_BYTES).contains(&text.len())
+            && !text.chars().any(|c| c == ' ' || c.is_control())
+        {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::TrustAnchorRef)
+        }
+    }
+
+    /// The reference's text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// `--request-digest`: a pending operation's `request_digest`, canonical
 /// unpadded base64url of 32 bytes (public-api OQ-API-14): 43 characters
 /// of `A-Z`, `a-z`, `0-9`, `-` and `_`, the last one's two low bits zero
@@ -445,6 +509,122 @@ impl ExpectedRevision {
     #[must_use]
     pub const fn get(self) -> i64 {
         self.0
+    }
+
+    /// The revision a write applied at this expected revision leaves: one
+    /// more (the service writes the row at it and advances it by one), or
+    /// `None` for 2^63 - 1, which has no successor and so cannot have been
+    /// applied.
+    #[must_use]
+    pub const fn successor(self) -> Option<i64> {
+        self.0.checked_add(1)
+    }
+
+    /// Whether this is the revision of a stored object: at least 1, as a
+    /// stored trust source or keyset version starts at revision 1. An
+    /// update, enable or disable targets a stored object; only a create's
+    /// operation records expected revision 0.
+    #[must_use]
+    pub const fn is_stored(self) -> bool {
+        self.0 >= 1
+    }
+}
+
+/// `--purpose` of `remote egress-allowlist create` (S9b PR 4b): one of the
+/// service's three stored names of an egress allowlist entry's purpose
+/// (`EgressPurpose`, `service/src/persistence/registry`), exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EgressPurpose {
+    /// `oidc_discovery`.
+    OidcDiscovery,
+    /// `jwks`.
+    Jwks,
+    /// `token_review`.
+    TokenReview,
+}
+
+impl EgressPurpose {
+    /// The three purposes, in the service's order.
+    pub const ALL: [Self; 3] = [Self::OidcDiscovery, Self::Jwks, Self::TokenReview];
+
+    /// The purpose named `text` exactly, else `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|purpose| purpose.as_str() == text)
+    }
+
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OidcDiscovery => "oidc_discovery",
+            Self::Jwks => "jwks",
+            Self::TokenReview => "token_review",
+        }
+    }
+}
+
+/// `--role` of `remote operator-roles create` (S9b PR 5b): one of the
+/// service's five stored role names (`AdminRole`,
+/// `service/src/persistence/registry/model.rs`), exactly. Which scope a
+/// role takes is the service's to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperatorRole {
+    /// `security_admin`.
+    SecurityAdmin,
+    /// `trust_admin`.
+    TrustAdmin,
+    /// `client_admin`.
+    ClientAdmin,
+    /// `provider_admin`.
+    ProviderAdmin,
+    /// `auditor`.
+    Auditor,
+}
+
+impl OperatorRole {
+    /// The five roles, in the service's order.
+    pub const ALL: [Self; 5] = [
+        Self::SecurityAdmin,
+        Self::TrustAdmin,
+        Self::ClientAdmin,
+        Self::ProviderAdmin,
+        Self::Auditor,
+    ];
+
+    /// The stored names of [`Self::ALL`], in its order: the one list of
+    /// them, which a role binding read's `role` is checked against too
+    /// (S9b PR 5c).
+    pub const NAMES: [&'static str; 5] = {
+        let mut names = [""; 5];
+        let mut at = 0;
+        while at < names.len() {
+            names[at] = Self::ALL[at].as_str();
+            at += 1;
+        }
+        names
+    };
+
+    /// The role named `text` exactly, else `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.as_str() == text)
+    }
+
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecurityAdmin => "security_admin",
+            Self::TrustAdmin => "trust_admin",
+            Self::ClientAdmin => "client_admin",
+            Self::ProviderAdmin => "provider_admin",
+            Self::Auditor => "auditor",
+        }
     }
 }
 

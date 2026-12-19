@@ -175,6 +175,18 @@ pub(crate) fn is_one_sequence(der: &[u8]) -> bool {
     only(der, SEQUENCE).is_some()
 }
 
+/// Whether `der` has the outline of a `SubjectPublicKeyInfo` (RFC 5280
+/// 4.1.2.7) and nothing after it: one `SEQUENCE` of a `SEQUENCE` (the
+/// algorithm) and a `BIT STRING` (the key), nothing else, the outline of
+/// a `--public-key` (S9b PR 5d). The algorithm and the key are the
+/// service's to check (its 400). Every private key form (PKCS#8, PKCS#1,
+/// SEC 1) starts with an `INTEGER`, so none passes.
+pub(crate) fn is_spki(der: &[u8]) -> bool {
+    only(der, SEQUENCE)
+        .and_then(|contents| take(contents, SEQUENCE))
+        .is_some_and(|(_, key)| only(key, BIT_STRING).is_some())
+}
+
 /// The contents of `input`'s one element if it has `tag` and nothing
 /// follows it.
 fn only(input: &[u8], tag: u8) -> Option<&[u8]> {
@@ -589,6 +601,41 @@ mod tests {
             &[0x30],
         ] {
             assert_eq!(element(bad), None, "{bad:02x?}");
+        }
+    }
+
+    // Mutants: `is_spki` taking an element after the key's BIT STRING (its
+    // `only` made a `take`), or any first element as the algorithm (its
+    // SEQUENCE tag unchecked).
+    #[test]
+    fn a_public_key_is_one_algorithm_and_one_bit_string() {
+        let algorithm = tlv(SEQUENCE, &tlv(OBJECT_IDENTIFIER, ID_ED25519));
+        let key = tlv(BIT_STRING, &[0; 33]);
+        let spki = |elements: &[&[u8]]| tlv(SEQUENCE, &elements.concat());
+        assert!(is_spki(&spki(&[&algorithm, &key])));
+        for (name, der) in [
+            (
+                "an element after the BIT STRING",
+                spki(&[&algorithm, &key, &tlv(NULL, &[])]),
+            ),
+            ("a second BIT STRING", spki(&[&algorithm, &key, &key])),
+            ("an INTEGER first", spki(&[&tlv(INTEGER, &[0]), &key])),
+            (
+                "an OCTET STRING first",
+                spki(&[&tlv(OCTET_STRING, &algorithm), &key]),
+            ),
+            ("no algorithm", spki(&[&key])),
+            (
+                "an OCTET STRING key",
+                spki(&[&algorithm, &tlv(OCTET_STRING, &[0; 33])]),
+            ),
+            (
+                "a byte after it",
+                [spki(&[&algorithm, &key]), vec![0]].concat(),
+            ),
+            ("a PKCS#8 key", ed25519(32)),
+        ] {
+            assert!(!is_spki(&der), "{name}");
         }
     }
 }

@@ -5,14 +5,38 @@
 //! against in-process TLS servers, and (`reads`, S9b PR 1a) the reads'
 //! session: the instance read, then the command's request on the same
 //! connection, and (`decisions`, S9b PR 1b-a) the decisions' two
-//! connections: the review on the first, the write on the second.
+//! connections: the review on the first, the write on the second, and
+//! (`source_writes`, S9b PR 1b-b) the trust source writes: the instance
+//! read, then the write, on one connection, and (`keyset_writes`, S9b PR
+//! 2b) the keyset version writes, the same way, and (`policy_writes`, S9b
+//! PR 3) the instance security policy's toggle, the same way, and
+//! (`egress_writes`, S9b PR 4b) the egress allowlist writes, the same way,
+//! and (`role_writes`, S9b PR 5b) the role binding writes, the same way,
+//! and (`operator_writes`, S9b PR 5c) the operator disable and the
+//! credential revocation, the same way, and (`enroll_writes`, S9b PR 5d)
+//! the enrollment and the credential add, the same way, and their
+//! `--public-key` file.
 
 #[cfg(unix)]
 mod decisions;
 #[cfg(unix)]
+mod egress_writes;
+#[cfg(unix)]
+mod enroll_writes;
+#[cfg(unix)]
 pub(crate) mod exchange;
 #[cfg(unix)]
+mod keyset_writes;
+#[cfg(unix)]
+mod operator_writes;
+#[cfg(unix)]
+mod policy_writes;
+#[cfg(unix)]
 mod reads;
+#[cfg(unix)]
+mod role_writes;
+#[cfg(unix)]
+mod source_writes;
 
 use std::{fs, path::Path};
 

@@ -1,0 +1,494 @@
+//! The `--body` check and the flags' members: each syntax fault refused
+//! with its kind, the members a flag gives refused at the top level only,
+//! the flags' members appended once and in order, the size bound after
+//! them. Each test names, in a comment, the mutants it kills.
+
+use super::*;
+
+fn revision(text: &str) -> Option<ExpectedRevision> {
+    Some(ExpectedRevision::parse(text).unwrap())
+}
+
+fn syntax(file: &[u8]) -> Result<Vec<u8>, BodyError> {
+    source_body(file, None, false)
+}
+
+/// The keyset create's body of `file`, without the members it copies.
+fn keyset(file: &[u8], acknowledge_widening: bool) -> Result<Vec<u8>, BodyError> {
+    keyset_body(file, acknowledge_widening).map(|(body, _)| body)
+}
+
+/// The members of `file` the service copies, as the scan took them.
+fn copied(file: &[u8]) -> Option<Copied> {
+    keyset_body(file, false).unwrap().1
+}
+
+// Mutants: whitespace refused around a token; an escape, a surrogate pair,
+// a number form or a literal refused; a member name inside a nested object
+// taken for a top-level one; the file re-encoded (its whitespace dropped).
+#[test]
+fn a_well_formed_object_is_sent_as_given() {
+    for file in [
+        "{}",
+        " \t\r\n{ } \n",
+        r#"{"a":1,"b":[true,false,null,-0,0.5,1e3,2E-2,-1.0e+10],"c":{"d":"x"}}"#,
+        "{\n  \"a\" : [ ] ,\n  \"b\" : { }\n}\n",
+        r#"{"s":"\" \\ \/ \b \f \n \r \t \u00e9 \uD83D\uDE00 é 😀"}"#,
+        // A nested `acknowledge_widening` or `expected_revision` is the
+        // schema's, not a flag's.
+        r#"{"p":{"acknowledge_widening":true,"expected_revision":1}}"#,
+        // The same name in two objects is no duplicate.
+        r#"{"a":{"x":1},"b":{"x":1}}"#,
+    ] {
+        assert_eq!(
+            syntax(file.as_bytes()),
+            Ok(file.as_bytes().to_vec()),
+            "{file}"
+        );
+    }
+}
+
+// Mutants: each syntax check dropped or mapped to another kind; the
+// duplicate compared before unescaping; `\u0000` taken; a lone surrogate
+// taken; a byte after the object taken; the depth bound off by one.
+#[test]
+fn each_syntax_fault_is_refused_with_its_kind() {
+    let nested = |depth: usize| {
+        let mut file = "{\"a\":".to_owned();
+        file.push_str(&"[".repeat(depth - 1));
+        file.push_str(&"]".repeat(depth - 1));
+        file.push('}');
+        file
+    };
+    assert_eq!(syntax(nested(MAX_BODY_DEPTH).as_bytes()).map(drop), Ok(()));
+    for (file, kind) in [
+        (b"\xff{}".to_vec(), Syntax::NotUtf8),
+        (b"{\"a\":\"\xc3\"}".to_vec(), Syntax::NotUtf8),
+        ("\u{feff}{}".into(), Syntax::ByteOrderMark),
+        (b"".to_vec(), Syntax::NotAnObject),
+        (b"  ".to_vec(), Syntax::NotAnObject),
+        (b"[]".to_vec(), Syntax::NotAnObject),
+        (b"\"a\"".to_vec(), Syntax::NotAnObject),
+        (b"{".to_vec(), Syntax::NotJson),
+        (b"{\"a\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":1,}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":[1,]}".to_vec(), Syntax::NotJson),
+        (b"{a:1}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":01}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":1.}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":1e}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":+1}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":tru}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":'x'}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":\"\\x\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":\"\\u12\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":\"\x01\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":\"\\ud83d\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":\"\\ud83d\\u0041\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":\"\\ude00\"}".to_vec(), Syntax::NotJson),
+        (b"{\"a\":1,\"a\":2}".to_vec(), Syntax::DuplicateMember),
+        (b"{\"a\":1,\"\\u0061\":2}".to_vec(), Syntax::DuplicateMember),
+        (
+            b"{\"p\":{\"x\":1,\"x\":1}}".to_vec(),
+            Syntax::DuplicateMember,
+        ),
+        (b"{\"a\":\"x\\u0000\"}".to_vec(), Syntax::Nul),
+        (b"{\"\\u0000\":1}".to_vec(), Syntax::Nul),
+        (b"{\"p\":[\"\\u0000\"]}".to_vec(), Syntax::Nul),
+        (b"{} {}".to_vec(), Syntax::AfterValue),
+        (b"{}x".to_vec(), Syntax::AfterValue),
+        (b"{}\0".to_vec(), Syntax::AfterValue),
+        (nested(MAX_BODY_DEPTH + 1).into_bytes(), Syntax::TooDeep),
+        (
+            format!("{{\"a\":{}1{}}}", "{\"b\":".repeat(40), "}".repeat(40)).into_bytes(),
+            Syntax::TooDeep,
+        ),
+    ] {
+        assert_eq!(
+            syntax(&file),
+            Err(BodyError::Syntax(kind)),
+            "{}",
+            String::from_utf8_lossy(&file)
+        );
+    }
+}
+
+// Mutants: the depth bound off by one for objects (the nesting counted
+// for arrays only, or an object's level not counted).
+#[test]
+fn at_most_32_objects_nest() {
+    let objects = |depth: usize| {
+        let mut file = "{\"b\":".repeat(depth - 1);
+        file.push_str("{}");
+        file.push_str(&"}".repeat(depth - 1));
+        file
+    };
+    let deepest = objects(MAX_BODY_DEPTH);
+    assert_eq!(deepest.matches('{').count(), 32);
+    assert_eq!(syntax(deepest.as_bytes()), Ok(deepest.into_bytes()));
+    let deeper = objects(MAX_BODY_DEPTH + 1);
+    assert_eq!(deeper.matches('{').count(), 33);
+    assert_eq!(
+        syntax(deeper.as_bytes()),
+        Err(BodyError::Syntax(Syntax::TooDeep))
+    );
+}
+
+// Mutants: a surrogate pair decoded to another character than its own (the
+// high or the low half dropped or misread), so that a member name written
+// with the pair and with the character itself are not one duplicate.
+#[test]
+fn a_surrogate_pair_is_decoded_to_its_character() {
+    for file in [
+        "{\"\\ud83d\\ude00\":1,\"\u{1f600}\":2}",
+        "{\"\u{1f600}\":1,\"\\uD83D\\uDE00\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\\uD83D\\uDE00\":2}",
+    ] {
+        assert_eq!(
+            syntax(file.as_bytes()),
+            Err(BodyError::Syntax(Syntax::DuplicateMember)),
+            "{file}"
+        );
+    }
+    // Another low half, another high half, the pair without its 0x10000
+    // offset: other names.
+    for file in [
+        "{\"\\ud83d\\ude00\":1,\"\\ud83d\\ude01\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\\ud83e\\ude00\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\u{1f601}\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\u{f600}\":2}",
+    ] {
+        assert_eq!(
+            syntax(file.as_bytes()),
+            Ok(file.as_bytes().to_vec()),
+            "{file}"
+        );
+    }
+}
+
+// Mutants: a top-level `acknowledge_widening` taken (with or without the
+// flag, whatever its value); a top-level `expected_revision` taken with
+// `--expected-revision`, or refused without it; the names compared before
+// unescaping.
+#[test]
+fn a_member_a_flag_gives_is_refused_in_the_file() {
+    let widening = BodyError::FlagMember(FlagMember::AcknowledgeWidening);
+    let revised = BodyError::FlagMember(FlagMember::ExpectedRevision);
+    for value in ["true", "false", "null", "1", "\"x\""] {
+        let file = format!(r#"{{"name":"x","acknowledge_widening":{value}}}"#);
+        for (expected_revision, flag) in [
+            (None, false),
+            (None, true),
+            (revision("3"), false),
+            (revision("3"), true),
+        ] {
+            assert_eq!(
+                source_body(file.as_bytes(), expected_revision, flag),
+                Err(widening),
+                "{file} {flag}"
+            );
+        }
+    }
+    let escaped = br#"{"acknowledge\u005fwidening":true}"#;
+    assert_eq!(source_body(escaped, None, false), Err(widening));
+    let file = br#"{"expected_revision":3,"name":"x"}"#;
+    for flag in [false, true] {
+        assert_eq!(source_body(file, revision("3"), flag), Err(revised));
+    }
+    assert_eq!(
+        source_body(br#"{"expected\u005frevision":3}"#, revision("3"), false),
+        Err(revised)
+    );
+    // Without `--expected-revision` (a create), the file's member is
+    // forwarded as given: the server's schema decides.
+    assert_eq!(source_body(file, None, false), Ok(file.to_vec()));
+    assert_eq!(
+        source_body(file, None, true),
+        Ok(br#"{"expected_revision":3,"name":"x","acknowledge_widening":true}"#.to_vec())
+    );
+}
+
+// Mutants: `acknowledge_widening` appended without the flag, or dropped
+// with it, or as `false`; `expected_revision` dropped, appended twice, or
+// of another value; the two in the other order; a comma after the `{` of
+// an empty object, or none after a member; the trailing whitespace kept
+// before the appended members.
+#[test]
+fn the_flags_members_are_appended_once_and_in_order() {
+    for (file, expected_revision, flag, body) in [
+        (r#"{"a":1}"#, None, false, r#"{"a":1}"#),
+        (
+            r#"{"a":1}"#,
+            None,
+            true,
+            r#"{"a":1,"acknowledge_widening":true}"#,
+        ),
+        (
+            r#"{"a":1}"#,
+            revision("7"),
+            false,
+            r#"{"a":1,"expected_revision":7}"#,
+        ),
+        (
+            "{\"a\":1} \n",
+            revision("9223372036854775807"),
+            true,
+            r#"{"a":1,"expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+        ),
+        ("{}", revision("0"), false, r#"{"expected_revision":0}"#),
+        ("{ }\n", None, true, r#"{ "acknowledge_widening":true}"#),
+        (
+            "{}",
+            revision("1"),
+            true,
+            r#"{"expected_revision":1,"acknowledge_widening":true}"#,
+        ),
+        (
+            "{\n \"a\": {}\n}\n",
+            revision("2"),
+            false,
+            "{\n \"a\": {}\n,\"expected_revision\":2}",
+        ),
+    ] {
+        let sent = source_body(file.as_bytes(), expected_revision, flag).unwrap();
+        assert_eq!(String::from_utf8(sent).unwrap(), body, "{file:?}");
+    }
+}
+
+// Mutants: the bound after the flags' members off by one, or not checked;
+// checked on the file alone.
+#[test]
+fn the_body_with_its_members_is_at_most_64_kib() {
+    let member = ",\"acknowledge_widening\":true";
+    // A file of `size` bytes: `{"a":"xx..x"}`.
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    let fits = file(MAX_BODY_BYTES - member.len());
+    assert_eq!(
+        source_body(&fits, None, true).unwrap().len(),
+        MAX_BODY_BYTES
+    );
+    let over = file(MAX_BODY_BYTES - member.len() + 1);
+    let too_large = Err(BodyError::TooLarge(MAX_BODY_BYTES));
+    assert_eq!(source_body(&over, None, true), too_large);
+    // Nothing appended: the file alone, at its cap.
+    let whole = file(MAX_BODY_BYTES);
+    assert_eq!(source_body(&whole, None, false), Ok(whole.clone()));
+    // At its cap, the members push it over.
+    assert_eq!(source_body(&whole, None, true), too_large);
+    assert_eq!(source_body(&whole, revision("7"), false), too_large);
+    assert_eq!(MAX_BODY_BYTES, 65_536);
+}
+
+// Mutants: the keyset create's cap off by one, or the trust source's cap
+// taken for it (or the other way round); `acknowledge_widening` appended
+// without the flag, dropped with it; an `expected_revision` refused or
+// added; the scan skipped for a keyset body.
+#[test]
+fn a_keyset_body_is_at_most_128_kib_with_its_member() {
+    let member = ",\"acknowledge_widening\":true";
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    let fits = file(MAX_KEYSET_BODY_BYTES - member.len());
+    let sent = keyset(&fits, true).unwrap();
+    assert_eq!(sent.len(), MAX_KEYSET_BODY_BYTES);
+    assert!(sent.ends_with(br#"x","acknowledge_widening":true}"#));
+    let over = file(MAX_KEYSET_BODY_BYTES - member.len() + 1);
+    let too_large = Err(BodyError::TooLarge(MAX_KEYSET_BODY_BYTES));
+    assert_eq!(keyset(&over, true), too_large);
+    let whole = file(MAX_KEYSET_BODY_BYTES);
+    assert_eq!(keyset(&whole, false), Ok(whole.clone()));
+    assert_eq!(keyset(&whole, true), too_large);
+    let mut padded = whole.clone();
+    padded.push(b' ');
+    for flag in [false, true] {
+        assert_eq!(
+            keyset(&padded, flag),
+            Err(BodyError::FileTooLarge(MAX_KEYSET_BODY_BYTES))
+        );
+    }
+    // Over the trust source's cap, under the keyset create's.
+    let between = file(MAX_BODY_BYTES + 1);
+    assert_eq!(keyset(&between, false), Ok(between.clone()));
+    assert_eq!(
+        source_body(&between, None, false),
+        Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
+    );
+    // The members: `expected_revision` is forwarded as any member, the
+    // acknowledgement only with the flag, never from the file.
+    let named = br#"{"expected_revision":1}"#;
+    assert_eq!(keyset(named, false), Ok(named.to_vec()));
+    assert_eq!(
+        keyset(br#"{"acknowledge_widening":true}"#, true),
+        Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening))
+    );
+    assert_eq!(
+        keyset(b"{}", true),
+        Ok(br#"{"acknowledge_widening":true}"#.to_vec())
+    );
+    assert_eq!(
+        keyset(br#"{"a":1,"a":2}"#, true),
+        Err(BodyError::Syntax(Syntax::DuplicateMember))
+    );
+    assert_eq!(MAX_KEYSET_BODY_BYTES, 131_072);
+}
+
+// Mutants: the file's own cap not checked before the scan, or off by one;
+// checked after the members are appended (whose trimming of trailing
+// whitespace could bring a larger file under the cap).
+#[test]
+fn a_file_over_64_kib_is_refused_before_its_scan() {
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    // One byte over, of whitespace the append would trim.
+    let mut padded = file(MAX_BODY_BYTES);
+    padded.push(b' ');
+    // One byte over, not JSON at all: the size is checked first.
+    let junk = vec![b'x'; MAX_BODY_BYTES + 1];
+    for over in [&padded, &junk] {
+        for (expected_revision, flag) in [(None, false), (None, true), (revision("7"), true)] {
+            assert_eq!(
+                source_body(over, expected_revision, flag),
+                Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
+            );
+        }
+    }
+    // At the cap, the junk is a syntax fault, not a size.
+    assert_eq!(
+        source_body(&junk[1..], None, false),
+        Err(BodyError::Syntax(Syntax::NotAnObject))
+    );
+    assert_eq!(
+        BodyError::FileTooLarge(MAX_BODY_BYTES).to_string(),
+        "--body: the file is larger than 65536 bytes"
+    );
+}
+
+// Mutant: a message naming a member, a value or an offset of the file.
+#[test]
+fn each_message_names_the_flag_and_the_kind() {
+    for (error, text) in [
+        (
+            BodyError::Syntax(Syntax::DuplicateMember),
+            "--body: the file names a member twice in one object",
+        ),
+        (
+            BodyError::FlagMember(FlagMember::AcknowledgeWidening),
+            "--body: the file names acknowledge_widening, which only --acknowledge-widening \
+             gives: take it out of the file",
+        ),
+        (
+            BodyError::FlagMember(FlagMember::ExpectedRevision),
+            "--body: the file names expected_revision, which --expected-revision gives: take it \
+             out of the file",
+        ),
+        (
+            BodyError::TooLarge(MAX_BODY_BYTES),
+            "--body: with the members its flags add, the body is larger than 65536 bytes",
+        ),
+        (
+            BodyError::TooLarge(MAX_KEYSET_BODY_BYTES),
+            "--body: with the members its flags add, the body is larger than 131072 bytes",
+        ),
+        (
+            BodyError::FileTooLarge(MAX_KEYSET_BODY_BYTES),
+            "--body: the file is larger than 131072 bytes",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+    let refused = syntax(br#"{"SENTINEL":1,"SENTINEL":2}"#).unwrap_err();
+    assert!(!format!("{refused} {refused:?}").contains("SENTINEL"));
+}
+
+// Mutants: a copied member not taken, or taken from a nested object; a
+// value's span off (its whitespace or the next member's text in it); the
+// status's escape not decoded; a `null` `expires_at` not taken, or a
+// `null` taken for another member; a number the service does not take as
+// an `i64` (a fraction, an exponent, a leading zero or `-0`, out of range)
+// taken; a body without one of the three, or with one in another form,
+// giving members (a partial or empty set compared); a window the service
+// refuses (an `expires_at` not after `effective_at`, a time out of its
+// range, either bound off by one) giving members; the file the scan
+// refuses giving a body.
+#[test]
+fn the_members_the_service_copies_are_taken_as_it_takes_them() {
+    let number = |text: &str| Value::Number(text.to_owned());
+    assert_eq!(
+        copied(
+            br#"{ "p":{"status":"x"}, "expires_at" : null , "status" : "en\u0061bled" ,
+            "effective_at" : -1767225600000000 }"#
+        ),
+        Some([
+            ("status", Value::String("enabled".to_owned())),
+            ("effective_at", number("-1767225600000000")),
+            ("expires_at", Value::Null),
+        ])
+    );
+    // The window's bounds: the service's earliest and latest times.
+    assert_eq!(
+        copied(br#"{"status":"dis\u0061bled","effective_at":0,"expires_at":9223372036854775806}"#),
+        Some([
+            ("status", Value::String("disabled".to_owned())),
+            ("effective_at", number("0")),
+            ("expires_at", number("9223372036854775806")),
+        ])
+    );
+    assert!(
+        copied(br#"{"status":"enabled","effective_at":-210866803200000000,"expires_at":null}"#)
+            .is_some()
+    );
+    assert!(
+        copied(br#"{"status":"enabled","effective_at":-210866803200000000,"expires_at":-210866803199999999}"#)
+            .is_some()
+    );
+    let whole = r#""status":"enabled","effective_at":1,"expires_at":null"#;
+    for members in [
+        r#""effective_at":1,"expires_at":null"#,
+        r#""status":"enabled","expires_at":null"#,
+        r#""status":"enabled","effective_at":1"#,
+        r#""status":1,"effective_at":1,"expires_at":null"#,
+        r#""status":"enabled","effective_at":"1","expires_at":null"#,
+        r#""status":"enabled","effective_at":1,"expires_at":"null""#,
+        r#""status":null,"effective_at":1,"expires_at":null"#,
+        r#""status":"x","effective_at":1,"expires_at":null"#,
+        r#""status":"Enabled","effective_at":1,"expires_at":null"#,
+        r#""status":"enabled ","effective_at":1,"expires_at":null"#,
+        r#""status":["enabled"],"effective_at":1,"expires_at":null"#,
+        r#""status":"enabled","effective_at":null,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1.0,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1e3,"expires_at":null"#,
+        r#""status":"enabled","effective_at":01,"expires_at":null"#,
+        r#""status":"enabled","effective_at":-0,"expires_at":null"#,
+        r#""status":"enabled","effective_at":9223372036854775808,"expires_at":null"#,
+        r#""status":"enabled","effective_at":-9223372036854775809,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1,"expires_at":true"#,
+        r#""status":"enabled","effective_at":1,"expires_at":{}"#,
+        r#""p":{"status":"enabled","effective_at":1,"expires_at":null}"#,
+        // A window the service refuses (`window`): an `expires_at` not
+        // after `effective_at`, a time out of its range.
+        r#""status":"enabled","effective_at":1,"expires_at":1"#,
+        r#""status":"enabled","effective_at":2,"expires_at":1"#,
+        r#""status":"enabled","effective_at":-210866803200000001,"expires_at":null"#,
+        r#""status":"enabled","effective_at":-9223372036854775808,"expires_at":null"#,
+        r#""status":"enabled","effective_at":1,"expires_at":9223372036854775807"#,
+        r#""status":"enabled","effective_at":9223372036854775807,"expires_at":null"#,
+        "",
+    ] {
+        assert_ne!(members, whole);
+        let file = format!("{{{members}}}");
+        let scanned = keyset_body(file.as_bytes(), false);
+        if members.contains(":01,") {
+            // A leading zero is no JSON number: the scan refuses it.
+            assert!(scanned.is_err(), "{file}");
+            continue;
+        }
+        assert_eq!(scanned, Ok((file.clone().into_bytes(), None)), "{file}");
+    }
+    assert!(copied(format!("{{{whole}}}").as_bytes()).is_some());
+    for file in [
+        r#"{"status":"enabled","effective_at":1,"expires_at":null"#,
+        r#"{"status":"enabled","status":"enabled"}"#,
+        "",
+    ] {
+        assert!(keyset_body(file.as_bytes(), false).is_err(), "{file}");
+    }
+}

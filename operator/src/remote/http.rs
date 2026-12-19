@@ -5,9 +5,10 @@
 //!
 //! # The request
 //!
-//! `GET <target> HTTP/1.1` (a read) or `POST <target> HTTP/1.1` (a write),
-//! then `Host` (the server name and the port), `Accept: application/json`,
-//! for a `POST` `Content-Type: application/json` and `Content-Length` (its
+//! `GET <target> HTTP/1.1` (a read), `POST` or `PATCH <target> HTTP/1.1` (a
+//! write), then `Host` (the server name and the port), `Accept:
+//! application/json`, for a write `Content-Type: application/json` and
+//! `Content-Length` (its
 //! body follows the head) and, on the connection's last request,
 //! `Connection: close`; no `Expect`, no `Transfer-Encoding`, no
 //! `Accept-Encoding`, no cookie, no proxy. The target ([`Request`]) is
@@ -83,16 +84,19 @@ pub const MAX_INSTANCE_IDENTITY_BODY_BYTES: usize = 1024;
 pub const MAX_OBJECT_BODY_BYTES: usize = 1024 * 1024;
 
 /// The largest 2xx body of a list page, of every list: 1 MiB, the server's
-/// page budget. The server holds a page to it except a page of one element,
-/// listed alone whatever its size: an envelope and cursor can push a
-/// one-element page over the cap. Any page over it, such a page included,
-/// is refused.
+/// page budget. Three lists trim a page to it: the operations, the trust
+/// sources and the keyset versions. Each holds a page to it except a page
+/// of one element, listed alone whatever its size: an envelope and cursor
+/// can push a one-element page over the cap. The other lists (the egress
+/// list among them) do not trim, so their pages are held to it only by
+/// this client's refusal. Any page over it, such a page included, is
+/// refused.
 pub const MAX_PAGE_BODY_BYTES: usize = 1024 * 1024;
 
-/// The largest 2xx body of a write (an approve's, a cancel's, a reject's):
-/// 1 MiB (the lead's ruling of 2026-12-17, "Caps per route": an approve
-/// answers the object it applied, which can read back longer than the
-/// 64 KiB body that wrote it).
+/// The largest 2xx body of a write (an approve's, a cancel's, a reject's, a
+/// trust source's create, update or disable): 1 MiB (the lead's ruling of
+/// 2026-12-17, "Caps per route": a write answers the object it applied,
+/// which can read back longer than the 64 KiB body that wrote it).
 pub const MAX_WRITE_BODY_BYTES: usize = 1024 * 1024;
 
 /// The prefix of every admin path.
@@ -106,6 +110,8 @@ pub enum Method {
     Get,
     /// `POST` with a JSON body: a write.
     Post,
+    /// `PATCH` with a JSON body: a write.
+    Patch,
 }
 
 /// A segment of a path under `/admin/v1`.
@@ -156,8 +162,18 @@ impl Request {
     /// A `POST` of `/admin/v1` and `segments` with the JSON `body`, whose
     /// 2xx body is at most `success_cap` bytes.
     pub(crate) fn post(segments: &[Segment<'_>], body: Vec<u8>, success_cap: usize) -> Self {
+        Self::write(Method::Post, segments, body, success_cap)
+    }
+
+    /// A `PATCH` of `/admin/v1` and `segments` with the JSON `body`, whose
+    /// 2xx body is at most `success_cap` bytes.
+    pub(crate) fn patch(segments: &[Segment<'_>], body: Vec<u8>, success_cap: usize) -> Self {
+        Self::write(Method::Patch, segments, body, success_cap)
+    }
+
+    fn write(method: Method, segments: &[Segment<'_>], body: Vec<u8>, success_cap: usize) -> Self {
         Self {
-            method: Method::Post,
+            method,
             target: target(segments, &[]),
             body,
             success_cap,
@@ -186,15 +202,20 @@ impl Request {
     }
 
     /// The request's bytes on `host` (the server name and the port, as
-    /// `Host` takes them), with `Connection: close` when `last`: a `POST`'s
+    /// `Host` takes them), with `Connection: close` when `last`: a write's
     /// head then its body.
     pub(crate) fn bytes(&self, host: &str, last: bool) -> Vec<u8> {
         match self.method {
             Method::Get => get_request(host, &self.target, last),
-            Method::Post => {
+            Method::Post | Method::Patch => {
+                let method = if self.method == Method::Post {
+                    "POST"
+                } else {
+                    "PATCH"
+                };
                 let mut request = format!(
-                    "POST {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nContent-Type: \
-                     application/json\r\nContent-Length: {}\r\n",
+                    "{method} {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n",
                     self.target,
                     self.body.len()
                 );
@@ -426,6 +447,69 @@ pub(crate) fn parse_response(
         close: fields.close,
         retry_after: fields.retry_after,
     }))
+}
+
+/// What a write's response showed of its status before it failed
+/// ([`seen_status`]), or a whole response's ([`Seen::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// No 2xx (success) status: another class, or nothing of the status.
+    Other,
+    /// A 2xx status other than 202, or one cut off before its digits tell
+    /// whether it is 202 (`HTTP/1.1 2`, `HTTP/1.1 20`).
+    Success,
+    /// The 202 (pending) status: its three digits received.
+    Pending,
+}
+
+impl Seen {
+    /// The status `status` of a whole response.
+    pub(crate) const fn of(status: u16) -> Self {
+        match status {
+            202 => Self::Pending,
+            200..=299 => Self::Success,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// [`Seen`] of `received`, a response read in part or whole: a 2xx status
+/// ([`success_status`]) is [`Seen::Pending`] once its digits `202` were
+/// received, else [`Seen::Success`].
+pub(crate) fn seen_status(received: &[u8]) -> Seen {
+    if !success_status(received) {
+        Seen::Other
+    } else if received.starts_with(b"HTTP/1.1 202") {
+        Seen::Pending
+    } else {
+        Seen::Success
+    }
+}
+
+/// Whether `received`, a response read in part or whole, begins with a 2xx
+/// (success) status: `HTTP/1.1 SP 2DD SP`, its status line complete or
+/// not, whatever follows it (a 204, which [`parse_response`] refuses,
+/// included), or cut off inside that status once its `2` was received
+/// (`HTTP/1.1 2`, `HTTP/1.1 20`, `HTTP/1.1 201`: no other class begins
+/// so). A cut-off before the status's first digit is not one. A write's
+/// response that fails after it was a success to the server
+/// ([`super::client::Session::write_seen`]).
+pub(crate) fn success_status(received: &[u8]) -> bool {
+    let Some(status) = received.strip_prefix(b"HTTP/1.1 ") else {
+        return false;
+    };
+    // `2`, two digits and a space, as far as they were received.
+    let expected = |at: usize, byte: &u8| match at {
+        0 => *byte == b'2',
+        1 | 2 => byte.is_ascii_digit(),
+        _ => *byte == b' ',
+    };
+    !status.is_empty()
+        && status
+            .iter()
+            .take(4)
+            .enumerate()
+            .all(|(at, byte)| expected(at, byte))
 }
 
 /// The status of a status line, without its CRLF.

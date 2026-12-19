@@ -32,7 +32,9 @@
 //! read's one `GET` after the instance read on the same connection
 //! ([`read_route`]), checks the 200's body against the route's shape
 //! ([`Object`], [`Page`]: anything else is exit 6) and prints its members,
-//! in the response's order, then `result: ok`.
+//! in the response's order, then `result: ok`. The keyset version reads
+//! (S9b PR 2a: `remote keyset-versions list` and `get`) are two more of
+//! them, printed the same way.
 
 //!
 //! The decisions on a pending operation (S9b, PR 1b-a: `remote operations
@@ -48,22 +50,73 @@
 //! reconciles it. A review that cannot be written (standard error, its
 //! write or its flush) is exit 3 before the second connection: the
 //! decision is not sent, and the message does not say it committed.
+//!
+//! The trust source writes (S9b, PR 1b-b: `remote trust-sources create`,
+//! `update` and `disable`) share them too: [`run_source_write`] reads the
+//! `--body` file after the credential files ([`read_body`]: exit 3 for the
+//! file; its syntax refused, exit 1; a member a flag gives in it, exit 2;
+//! over 64 KiB with the flags' members, exit 3), then sends the write after
+//! the instance read on one connection ([`write_source`]). Applied: the
+//! source's members, then `result: applied`. Pending (202): `result:
+//! pending, not applied: ...` first, then the operation's ID, digest,
+//! expected revision and expiry; exit 0. Exit 5 when the write was sent and
+//! its outcome is unknown, with the reads that reconcile it.
+//!
+//! The keyset version writes (S9b PR 2b: `remote keyset-versions create`,
+//! `enable` and `disable`) share them too: [`run_keyset_write`] reads a
+//! create's `--body` file as a trust source's ([`read_keyset_body`], to
+//! the route's 128 KiB), builds an enable's or a disable's body itself,
+//! then sends the write as [`run_source_write`] does ([`write_keyset`])
+//! and prints its answer the same way; its exit 5 names its own reads.
+//!
+//! The instance security policy (S9b PR 3): `remote
+//! instance-security-policy get` is one more read, and `update` one more
+//! write, [`run_policy_write`] ([`write_policy`], its body the client's
+//! own), printed as a keyset version write's; its exit 5 names the policy
+//! read and the instance's open operations.
+//!
+//! The egress allowlist reads (S9b PR 4a: `remote egress-allowlist list`
+//! and `get`) are two more reads, printed the same way. Its writes (S9b PR
+//! 4b: `create`, `enable` and `disable`) are [`run_egress_write`]
+//! ([`write_egress`], each body the client's own), printed as a keyset
+//! version write's; its exit 5 names the allowlist read and the instance's
+//! open operations, and no message holds the destination.
+//!
+//! The operator, credential and role binding reads (S9b PR 5a: `remote
+//! operators`, `remote credentials` and `remote operator-roles`, `list` and
+//! `get`) are six more reads, printed the same way. The role binding writes
+//! (S9b PR 5b: `remote operator-roles create`, `enable` and `disable`) are
+//! [`run_role_write`] ([`write_role`]), printed as an egress allowlist
+//! write's; its exit 5 names the bindings' read and the instance's open
+//! operations. The two narrowings (S9b PR 5c: `remote operators disable`
+//! and `remote credentials revoke`) are [`run_operator_write`]
+//! ([`write_operator`]), printed the same way; never gated, their exit 5
+//! names the row's read alone. The enrollment and the credential add (S9b
+//! PR 5d: `remote operators enroll` and `remote credentials add`) are
+//! [`run_enroll_write`] ([`write_enroll`]): the `--public-key` file is read
+//! after the credential files ([`read_public_key`]: exit 3; a key over the
+//! service's bound is sent, its 400 exit 1), printed as a role binding
+//! write's.
 
-use std::{
-    fs::File,
-    io::{self, Write as _},
-    os::fd::AsFd as _,
-};
+use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, Object, Page, Remote, RemoteError, Request, Step, Waits, decide,
-    read_instance_identity, read_route,
+    BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
+    DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite,
+    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, SourceWrite, Step, Value, Waits,
+    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
+    read_route, reread_operator, write_egress, write_enroll, write_keyset, write_operator,
+    write_policy, write_role, write_source,
 };
 
 use crate::{
     Failure, Outcome,
-    args::{Conn, Decide, Read, RemoteDecide, RemoteRead, RemoteStatus},
+    args::{
+        Conn, Decide, EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags, Read, RemoteDecide,
+        RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
+        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteSourceWrite, RemoteStatus,
+        RoleWriteFlags, SourceWriteFlags,
+    },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
 
@@ -116,6 +169,30 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Operation { tenant, operation } => Request::operation(tenant.as_ref(), operation),
         Read::TrustSources { tenant, after } => Request::trust_sources_list(tenant, after.as_ref()),
         Read::TrustSource { tenant, source } => Request::trust_source(tenant, source),
+        Read::KeysetVersions {
+            tenant,
+            keyset,
+            after,
+        } => Request::keyset_versions_list(tenant, keyset, after.as_ref()),
+        Read::KeysetVersion {
+            tenant,
+            keyset,
+            version,
+        } => Request::keyset_version(tenant, keyset, version),
+        Read::Policy => Request::instance_security_policy(),
+        Read::EgressEntries { after } => Request::egress_allowlist_list(after.as_ref()),
+        Read::EgressEntry { entry } => Request::egress_allowlist_entry(entry),
+        Read::Operators { after } => Request::operators_list(after.as_ref()),
+        Read::Operator { operator } => Request::operator(operator),
+        Read::Credentials { operator, after } => {
+            Request::credentials_list(operator, after.as_ref())
+        }
+        Read::Credential {
+            operator,
+            credential,
+        } => Request::credential(operator, credential),
+        Read::OperatorRoles { after } => Request::operator_roles_list(after.as_ref()),
+        Read::OperatorRole { binding } => Request::operator_role(binding),
     };
     let shown = read_route(
         &tls,
@@ -142,6 +219,51 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             }
             Read::TrustSource { tenant, source } => {
                 object(&Object::trust_source(body, tenant, source)?, conn.json)
+            }
+            Read::KeysetVersions {
+                tenant,
+                keyset,
+                after,
+            } => page(
+                &Page::keyset_versions(body, tenant, keyset, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::KeysetVersion {
+                tenant,
+                keyset,
+                version,
+            } => object(
+                &Object::keyset_version(body, tenant, keyset, version)?,
+                conn.json,
+            ),
+            Read::Policy => object(&Object::policy(body, &conn.instance_id)?, conn.json),
+            Read::EgressEntries { after } => page(
+                &Page::egress_allowlist(body, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::EgressEntry { entry } => object(&Object::egress_entry(body, entry)?, conn.json),
+            Read::Operators { after } => {
+                page(&Page::operators(body, after.as_ref())?, conn.json, size)
+            }
+            Read::Operator { operator } => object(&Object::operator(body, operator)?, conn.json),
+            Read::Credentials { operator, after } => page(
+                &Page::credentials(body, operator, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Credential {
+                operator,
+                credential,
+            } => object(&Object::credential(body, operator, credential)?, conn.json),
+            Read::OperatorRoles { after } => page(
+                &Page::operator_roles(body, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::OperatorRole { binding } => {
+                object(&Object::operator_role(body, binding)?, conn.json)
             }
         })
     });
@@ -195,18 +317,1673 @@ pub fn run_decide(flags: &RemoteDecide) -> Outcome {
     }
 }
 
+/// A trust source write: the credential files, then the `--body` file
+/// (read and checked, its flags' members appended), then the instance read
+/// and the write on one connection; its answer printed, applied or pending.
+pub fn run_source_write(flags: &RemoteSourceWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let tenant = flags.tenant.clone();
+    let built = match &flags.write {
+        SourceWriteFlags::Create {
+            body,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            SourceWrite::create(tenant, &file, *acknowledge_widening)
+                .map_err(|error| body_failure(name, error))
+        }),
+        SourceWriteFlags::Update {
+            source,
+            body,
+            expected_revision,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            SourceWrite::update(
+                tenant,
+                source.clone(),
+                &file,
+                *expected_revision,
+                *acknowledge_widening,
+            )
+            .map_err(|error| body_failure(name, error))
+        }),
+        SourceWriteFlags::Disable {
+            source,
+            expected_revision,
+        } => Ok(SourceWrite::disable(
+            tenant,
+            source.clone(),
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_source(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(source)) => Outcome {
+            output: shown(&source, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => source_written(&flags.write, error).into(),
+    }
+}
+
+/// The failure of a `--body` file whose contents the client refuses: exit
+/// 1 for its syntax, 2 for a member a flag gives, 3 when it is too large
+/// with the flags' members.
+fn body_failure(name: &str, error: BodyError) -> Failure {
+    let message = format!("{name}: {error}");
+    match error {
+        BodyError::Syntax(_) => Failure::Refused(message),
+        BodyError::FlagMember(_) => Failure::Usage(message),
+        // `BodyError::TooLarge`, and any kind the library adds: the file,
+        // as a file over its limit is.
+        _ => Failure::Io(message),
+    }
+}
+
+/// A pending write's output (D3): `result: pending, not applied: ...`
+/// first, then the operation's `operation_id`, `request_digest`,
+/// `expected_revision` and `expires_at`; with `json`, one object of those
+/// four and `"result":"pending"`. Never "applied" or "created".
+fn pending(operation: &Object, json: bool) -> String {
+    let members: Vec<(String, Value)> = operation
+        .members()
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = match name.as_str() {
+                "id" => "operation_id",
+                "request_digest" | "expected_revision" | "expires_at" => name,
+                _ => return None,
+            };
+            Some((name.to_owned(), value.clone()))
+        })
+        .collect();
+    let mut out = String::new();
+    if json {
+        out.push('{');
+        write_json_members(&mut out, &members);
+        out.push_str(",\"result\":\"pending\"}\n");
+    } else {
+        out.push_str("result: pending, not applied: needs a distinct security_admin's approval\n");
+        for (name, value) in &members {
+            out.push_str(&format!("{name}: {}\n", value_text(value)));
+        }
+    }
+    out
+}
+
+/// The first step of a reconcile that reads: a lost answer can leave the
+/// request in flight, and each read is its own snapshot, so the reads wait
+/// until it has settled. The write class's request deadline is the S7
+/// listener's (50 s at its default bounds; the remote client proposal,
+/// "Timeouts"), and `--idle-wait` the client's own wait for an answer.
+/// The wait is a minimum, not proof: past the deadline the listener drops
+/// the request, but a `COMMIT` the database already received is not
+/// bounded by it (`service/src/admin_http/serve.rs`, the deadlines), so the
+/// reads are repeated before a retry. A keyset version create's class has
+/// its own deadline, 90 s (`settled!("90 s")`).
+macro_rules! settled {
+    () => {
+        settled!("50 s")
+    };
+    ($deadline:literal) => {
+        concat!(
+            "Reconcile first: wait until the request has settled, at least the write's request \
+             deadline (",
+            $deadline,
+            " at the listener's default bounds, longer where they are raised) plus --idle-wait \
+             after this command ended. That wait is a minimum, not proof: a COMMIT the database \
+             already received can still complete after the deadline, so repeat the reads below \
+             after a further wait, and run this command again only if both rounds agree. Then "
+        )
+    };
+}
+
+/// How a pending operation's plan is compared with the body: `plan` is a
+/// JSON string holding the plan's JSON text, and its `proof_bounds` is
+/// JSON text again where the body has an object (`{}` against `"{}"`), so
+/// both are decoded and the body's members compared as JSON values. Each
+/// body member is the plan's member of the same name
+/// (`docs/proposals/second-approver-gated-writes.md`, "The plan"); the
+/// plan adds `$adds`. The list is read with `--json`: its text output
+/// escapes a character outside printable ASCII as `\u{fc}`, which is not
+/// JSON, so only `--json`'s `plan` (`\u00fc`) decodes.
+macro_rules! matched {
+    ($adds:literal) => {
+        concat!(
+            "To match a plan, list with --json (the text output escapes other characters than \
+             printable ASCII in a form that is not JSON), decode plan (a JSON string) into an \
+             object, then its proof_bounds (JSON text again, where the body has an object), and \
+             compare each member of this body with the plan's member of the same name as JSON \
+             values, not as text (the plan adds ",
+            $adds,
+            "). "
+        )
+    };
+}
+
+/// Why a create's search by name settles nothing alone: an applied create
+/// can be renamed before the reconcile (no proposal open, its name free
+/// again), and the list shows no history, so the source is also looked
+/// for by its values. An issuer is not unique (tenants and sources may
+/// share one), so a match is reviewed, not assumed. (The text says "given
+/// another name": the binary's sources may not name the file operation.)
+macro_rules! other_name {
+    () => {
+        " An empty search by name is inconclusive: an applied create can since have been given \
+         another name by an update (the list shows no history), so also look in that list for a \
+         source with this body's kind, exact_issuer and audiences under another name: it may be \
+         this create (an issuer is not unique): review it before writing."
+    };
+}
+
+/// Why no search settles a create: one update can change both its name
+/// and its audiences, so an applied create matches neither search, on every
+/// round. What is left is a confirmation the command cannot give (the
+/// client has no read of the history or the audit trail), then
+/// [`unqueued!`]'s.
+macro_rules! unconfirmed {
+    () => {
+        " Neither search is conclusive: an applied create that a later update changed in both \
+         its name and its audiences matches neither, so get independent confirmation outside \
+         this command (from the tenant's other operators and approvers) that no such source was \
+         created."
+    };
+}
+
+/// The last words of every acknowledged write's reconcile (a trust source
+/// create or update, a keyset version create or enable; round 5 of the
+/// exit-5 text): its reads cannot rule out a write still in flight. Each
+/// read is its own snapshot and the settle wait is a minimum, so the
+/// operations list and the object read can both precede a delayed
+/// `COMMIT`; a pending proposal is listed only once committed, and until
+/// approved it leaves no trace on the object (`$left`: a pending create
+/// leaves no row, a pending update or enable the revision unchanged).
+macro_rules! unqueued {
+    ($left:literal) => {
+        concat!(
+            " Before running this command again, confirm that the original request has settled \
+             and that it neither applied nor queued the write: these reads can each precede a \
+             delayed commit, and a pending proposal appears in the operations list only after \
+             its commit (",
+            $left,
+            "). If that cannot be established, do not run this command again."
+        )
+    };
+}
+
+/// What the open operations list prints of each operation, enough to
+/// compare it with the write without `remote operations get`.
+macro_rules! listed {
+    () => {
+        "list the tenant's open operations with remote operations list --tenant, every page \
+         (follow next), which prints each operation's actor_id, expected_revision, expires_at \
+         and plan: "
+    };
+}
+
+/// What an equivalent pending proposal means: perhaps an earlier
+/// acknowledged command's, so its origin is checked before it is relied on
+/// or cancelled.
+macro_rules! equivalent {
+    () => {
+        "is an equivalent proposal, perhaps of an earlier command: check its actor_id and \
+         expires_at before you rely on it or cancel it, and do not run this command again while \
+         it is pending. "
+    };
+}
+
+/// What a source found by a create's name means.
+macro_rules! found {
+    () => {
+        "A source of that name with the values of this body means a create committed: do not \
+         run it again; with other values, another write made it: review before writing."
+    };
+}
+
+/// What to run, after a trust source write's exit 5, before it is run
+/// again ("Reconcile first"): never run by the command itself. Without
+/// `--acknowledge-widening` the service refuses every create before it
+/// writes anything (`widening_not_acknowledged`) and leaves no update
+/// pending (it applies a disable-only one and refuses any other), so a
+/// create without the flag created nothing when no 2xx status was received
+/// for it (one that was is [`SOURCE_CONTRADICTED`]'s, and a 202 to an
+/// update without the flag or to a disable [`SOURCE_PENDING`]'s), and only
+/// a write with the flag can have left a pending operation, and even then
+/// an equivalent one may be an earlier command's.
+const fn reconcile(write: &SourceWriteFlags) -> &'static str {
+    match write {
+        SourceWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every trust source create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        SourceWriteFlags::Create { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_source_create whose plan holds the values of this body ",
+            equivalent!(),
+            matched!("id, tenant_id, cluster_id and requester_credential_id"),
+            "Then find the source by its name in remote trust-sources list --tenant, every \
+             page. ",
+            found!(),
+            other_name!(),
+            unconfirmed!(),
+            unqueued!("a pending create leaves no source")
+        ),
+        SourceWriteFlags::Update {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!(),
+            "read the source with remote trust-sources get (the same --tenant and --source). \
+             Without --acknowledge-widening the service applies only a disable-only update, \
+             refuses any other and leaves none pending, so no pending operation is from this \
+             command. Its revision still --expected-revision means the update was not applied \
+             and may be run again; past it with the values sent, it committed: do not run it \
+             again; past it with other values, another write intervened: review before writing."
+        ),
+        SourceWriteFlags::Update { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_source_update whose expected_revision is --expected-revision and \
+             whose plan holds --source (as source_id) and the values of this body ",
+            equivalent!(),
+            matched!("source_id, changed and requester_credential_id"),
+            "Then read the source with remote trust-sources get (the same --tenant and \
+             --source): its revision still --expected-revision with no equivalent proposal \
+             means the update had not applied when read; past it with the values sent, it \
+             committed: do not run it again; past it with other values, another write \
+             intervened: review before writing.",
+            unqueued!("a pending update leaves the revision unchanged")
+        ),
+        SourceWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the source with remote trust-sources get (the same --tenant and --source): \
+             its revision still --expected-revision means the disable was not applied and may \
+             be run again; past it and disabled, the source is disabled (by this disable or by \
+             another write): do not run it again; past it and not disabled, another write \
+             intervened: review before writing. A disable is never gated: no pending operation \
+             is from it."
+        ),
+    }
+}
+
+/// The failure of a trust source write: exit 1 for a refusal, with the
+/// hint of a `widening_not_acknowledged` (a create or an update sent
+/// without `--acknowledge-widening`), a `stale_revision` or (a create)
+/// a `conflict`; exit 5 when it was sent and its outcome is unknown, with
+/// the reads that reconcile it (a status the service never answers to a
+/// write sent without `--acknowledge-widening`, which contradicts it, with
+/// [`SOURCE_CONTRADICTED`] for any 2xx to a create and [`SOURCE_PENDING`]
+/// for the 202 to an update or a disable); else 6.
+fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(SOURCE_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(SOURCE_PENDING);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(reconcile(write));
+    }
+    let create = matches!(write, SourceWriteFlags::Create { .. });
+    let disable = matches!(write, SourceWriteFlags::Disable { .. });
+    // The widening hint repeats with the flag: never once it was given.
+    let acknowledged = matches!(
+        write,
+        SourceWriteFlags::Create {
+            acknowledge_widening: true,
+            ..
+        } | SourceWriteFlags::Update {
+            acknowledge_widening: true,
+            ..
+        }
+    );
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
+            Failure::Refused(message).with_line(
+                "this write widens access: review it, then repeat with --acknowledge-widening",
+            )
+        }
+        RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the object and compare \
+             its revision and values before writing again (remote trust-sources get)",
+        ),
+        RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
+            "if an earlier create may have committed, find it by its natural key (its name, in \
+             remote trust-sources list --tenant)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// A keyset version write: the credential files, then (a create) the
+/// `--body` file, read and checked, the acknowledgement appended for its
+/// flag; then the instance read and the write on one connection; its
+/// answer printed as a trust source write's.
+pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let (tenant, keyset) = (flags.tenant.clone(), flags.keyset.clone());
+    let write = match &flags.write {
+        KeysetWriteFlags::Create {
+            body,
+            acknowledge_widening,
+        } => match read_keyset_body(body).map_err(failure).and_then(|file| {
+            KeysetWrite::create(tenant, keyset, &file, *acknowledge_widening)
+                .map_err(|error| body_failure(name, error))
+        }) {
+            Ok(write) => write,
+            Err(failure) => return failure.into(),
+        },
+        KeysetWriteFlags::Enable {
+            version,
+            expected_revision,
+            acknowledge_widening,
+        } => KeysetWrite::enable(
+            tenant,
+            keyset,
+            version.clone(),
+            *expected_revision,
+            *acknowledge_widening,
+        ),
+        KeysetWriteFlags::Disable {
+            version,
+            expected_revision,
+        } => KeysetWrite::disable(tenant, keyset, version.clone(), *expected_revision),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_keyset(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(version)) => Outcome {
+            output: shown(&version, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => keyset_written(&flags.write, error).into(),
+    }
+}
+
+/// How an acknowledged keyset version create is looked for among its
+/// keyset's versions, and why no search settles it. A version has no
+/// natural key, and the client cannot compute its fingerprint (the
+/// server's, of the keys it projects), so a lost answer is matched by the
+/// body's window (`effective_at`, `expires_at`) only: its status may have
+/// changed since (a later enable or disable). Two creates can share a
+/// window, a create can still commit after the reads (the settle wait is a
+/// minimum), and the service has no idempotency key, so a repeated create
+/// makes another version: what is left is a confirmation the command
+/// cannot give (the client has no read of the history or the audit
+/// trail), then [`unqueued!`]'s.
+macro_rules! version_searched {
+    () => {
+        "find the version in remote keyset-versions list (the same --tenant and --keyset), \
+         every page: a version has no natural key and the client cannot compute its \
+         fingerprint, so a lost answer is matched on this body's window (effective_at and \
+         expires_at) only, not on its status, which a later enable or disable may have \
+         changed since. Neither search is conclusive: a version of this window may be another \
+         write's (two creates can share a window), and an empty search does not show that no \
+         create commits later, so get independent confirmation outside this command (from the \
+         tenant's other operators and approvers) that no such version was created. The \
+         service has no idempotency key: running this create again makes another version \
+         even if this one was created."
+    };
+}
+
+/// How a pending operation's plan is read before it is compared: the list
+/// is read with `--json` (its text output escapes a character outside
+/// printable ASCII as `\u{fc}`, which is not JSON), then `plan` decoded.
+macro_rules! decoded {
+    () => {
+        "To match a plan, list with --json (the text output escapes other characters than \
+         printable ASCII in a form that is not JSON), decode plan (a JSON string) into an \
+         object"
+    };
+}
+
+/// What `remote keyset-versions get` settles after an enable's or a
+/// disable's exit 5, `$status` the status written; `$still` what the
+/// revision unchanged means (by default, for a write that leaves nothing
+/// pending, that it may be run again).
+macro_rules! version_read {
+    ($status:literal) => {
+        version_read!(
+            $status,
+            "means the write was not applied and may be run again"
+        )
+    };
+    ($status:literal, $still:literal) => {
+        concat!(
+            "read the version with remote keyset-versions get (the same --tenant, --keyset and \
+             --version): its revision still --expected-revision ",
+            $still,
+            "; past it and ",
+            $status,
+            ", the version is ",
+            $status,
+            " (by this write or by another): do not run it again; past it and not ",
+            $status,
+            ", another write intervened: review before writing."
+        )
+    };
+}
+
+/// The hint of a write whose response had a status the service never
+/// answers to it (whole, or failed after its status line): `$why` says
+/// why, `$read` what to read of the written object (by default, the
+/// keyset's versions), `$scope` whose open operations are listed (by
+/// default the tenant's, with `--tenant`; the instance's without it). The
+/// answer contradicts the service, so the outcome is unknown; unlike
+/// [`keyset_reconcile`]'s and [`reconcile`]'s, this hint does not say the
+/// write did nothing, nor that it queued nothing, and it advises no retry
+/// before the reads.
+macro_rules! contradicted {
+    ($why:literal) => {
+        contradicted!(
+            $why,
+            "the keyset's versions with remote keyset-versions list (the same --tenant and \
+             --keyset, every page)"
+        )
+    };
+    ($why:literal, $read:literal) => {
+        contradicted!($why, $read, "tenant's", " --tenant")
+    };
+    ($why:literal, $read:literal, $scope:literal, $flag:literal) => {
+        concat!(
+            "Reconcile first: the service answered ",
+            $why,
+            ", so its outcome is unknown. Do not run this command again now: read ",
+            $read,
+            " and the ",
+            $scope,
+            " open operations with remote operations list",
+            $flag,
+            " --json (every page), and get independent confirmation outside this command (from \
+             the ",
+            $scope,
+            " other operators and approvers) of what was applied or queued before any retry."
+        )
+    };
+}
+
+/// [`contradicted!`] for a create or an enable sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged keyset version create and enable)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a keyset version
+/// disable, which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every keyset \
+     version disable at once)"
+);
+
+/// [`contradicted!`] for a trust source create sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const SOURCE_CONTRADICTED: &str = contradicted!(
+    "this create, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged trust source create)",
+    "the tenant's sources with remote trust-sources list --tenant (every page, for this \
+     body's name)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a trust source update
+/// sent without `--acknowledge-widening`, or to a disable
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const SOURCE_PENDING: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a pending (202) status, which it \
+     never does (it applies a disable and a disable-only update at once and refuses any other \
+     unacknowledged update)",
+    "the source with remote trust-sources get (the same --tenant and --source)"
+);
+
+/// [`contradicted!`] for a create whose body lacks a member the service
+/// requires, or holds one in a form it refuses, or a window it refuses
+/// ([`ReadFailure::Unaccepted`]).
+const UNACCEPTED: &str = contradicted!(
+    "this create with a 2xx (success) status, but its body lacks a status, effective_at or \
+     expires_at in the form the service takes, or a window it refuses (it answers such a body \
+     400 invalid_request)"
+);
+
+/// What to run, after a keyset version write's exit 5, before it is run
+/// again ("Reconcile first"), as [`reconcile`] for a trust source write.
+/// The service refuses every create and every enable without
+/// `--acknowledge-widening` (its gate, `service/src/trust/keyset.rs`)
+/// before it writes anything, so a create or an enable without the flag
+/// did nothing when no 2xx status was received for it (one that was is
+/// [`CONTRADICTED`]'s), and only a write with the flag can have left a
+/// pending operation.
+const fn keyset_reconcile(write: &KeysetWriteFlags) -> &'static str {
+    match write {
+        KeysetWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every keyset version create \
+             before it writes anything, so nothing was created by this command and no \
+             operation is pending from it. If the create is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
+        KeysetWriteFlags::Create { .. } => concat!(
+            settled!("90 s"),
+            listed!(),
+            "a pending trust_keyset_version_create whose plan holds --keyset (as keyset_id) and \
+             the values of this body ",
+            equivalent!(),
+            decoded!(),
+            ", then its public_jwks and provenance (JSON text again, where the body has \
+             objects), and compare as JSON values, not as text: this body's effective_at and \
+             expires_at with the plan's effective_at_us and expires_at_us, its status and \
+             provenance with the plan's members of the same name, its public_jwks with the \
+             plan's, which is the server's projection of it (its keys sorted by kid, each with \
+             only its alg, crv, e, n, x, y, kid and kty) (the plan adds version_id, keyset_id, \
+             fingerprint, allowed_algorithms and requester_credential_id). Then ",
+            version_searched!(),
+            unqueued!("a pending create leaves no version")
+        ),
+        KeysetWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every keyset version enable \
+             before it writes anything, so nothing was enabled by this command and no \
+             operation is pending from it. If the enable is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
+        KeysetWriteFlags::Enable { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_keyset_version_enable whose expected_revision is \
+             --expected-revision and whose plan holds --version (as version_id) and --keyset \
+             (as keyset_id) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its version_id and keyset_id with --version and --keyset (the plan \
+             adds fingerprint and requester_credential_id). Then ",
+            version_read!(
+                "enabled",
+                "with no equivalent proposal means the enable had not applied when read"
+            ),
+            unqueued!("a pending enable leaves the revision unchanged")
+        ),
+        KeysetWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            version_read!("disabled"),
+            " A disable is never gated: no pending operation is from it."
+        ),
+    }
+}
+
+/// The failure of a keyset version write, as [`source_written`]'s: exit 1
+/// for a refusal, with the hint of a `widening_not_acknowledged` (a create,
+/// an enable, sent without `--acknowledge-widening`), a `stale_revision`
+/// (an enable, a disable) or a `conflict`
+/// (a create); exit 5 when it was sent and its outcome is unknown, with
+/// the reads that reconcile it (a 2xx status, whole or failed after its
+/// status line, to a write the service refuses, which contradicts it,
+/// with [`CONTRADICTED`] for an unacknowledged create or enable and
+/// [`UNACCEPTED`] for a create of an incomplete body); else 6.
+fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::Unaccepted) => {
+            return Failure::Unknown(message).with_line(UNACCEPTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(DISABLE_PENDING);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(keyset_reconcile(write));
+    }
+    let create = matches!(write, KeysetWriteFlags::Create { .. });
+    let disable = matches!(write, KeysetWriteFlags::Disable { .. });
+    // The widening hint repeats with the flag: never once it was given.
+    let acknowledged = matches!(
+        write,
+        KeysetWriteFlags::Create {
+            acknowledge_widening: true,
+            ..
+        } | KeysetWriteFlags::Enable {
+            acknowledge_widening: true,
+            ..
+        }
+    );
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
+            Failure::Refused(message).with_line(
+                "this write widens access: review it, then repeat with --acknowledge-widening",
+            )
+        }
+        RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the object and compare \
+             its revision and values before writing again (remote keyset-versions get)",
+        ),
+        RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
+            "if an earlier create may have committed, find it by its window (its effective_at \
+             and expires_at, in remote keyset-versions list --tenant --keyset)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// The instance security policy's toggle: the credential files, then the
+/// instance read and the write on one connection; its answer printed as a
+/// keyset version write's, the applied policy as `get` prints it.
+pub fn run_policy_write(flags: &RemotePolicyWrite) -> Outcome {
+    let conn = &flags.conn;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let write = PolicyWrite::update(
+        flags.widening_second_approver,
+        flags.expected_revision,
+        flags.acknowledge_widening,
+    );
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_policy(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(policy)) => Outcome {
+            output: shown(&policy, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => policy_written(&write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for the toggle to `false` sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
+/// instance's operations, listed without `--tenant`.
+const POLICY_CONTRADICTED: &str = contradicted!(
+    "this toggle to false, sent without --acknowledge-widening, with a 2xx (success) status, \
+     which it never does (it refuses every unacknowledged toggle to false)",
+    "the policy with remote instance-security-policy get",
+    "instance's",
+    ""
+);
+
+/// What to run, after the toggle's exit 5, before it is run again
+/// ("Reconcile first"), as [`keyset_reconcile`] for a keyset version
+/// write. The service refuses the toggle to `false` without
+/// `--acknowledge-widening` before it writes anything
+/// (`service/src/operation/toggle.rs`), so such a toggle did nothing when no
+/// 2xx status was received for it (one that was is
+/// [`POLICY_CONTRADICTED`]'s). Any other toggle can have applied or left a
+/// pending operation: the policy and the instance's open operations are
+/// read. The toggle has no idempotency key, and one to the value the policy
+/// holds still raises its revision, so a higher revision proves nothing of
+/// this request.
+const fn policy_reconcile(write: &PolicyWrite) -> &'static str {
+    if write.is_unacknowledged() {
+        return "Without --acknowledge-widening the service refuses every toggle of \
+                widening_second_approver to false before it writes anything, so nothing was \
+                changed by this command and no operation is pending from it. If the toggle is \
+                intended, review it, then run it with --acknowledge-widening.";
+    }
+    concat!(
+        settled!(),
+        "read the policy with remote instance-security-policy get and compare its revision and \
+         widening_second_approver with --expected-revision and --widening-second-approver; and \
+         list the instance's open operations with remote operations list --json (without \
+         --tenant), every page (follow next), which prints each operation's actor_id, \
+         expected_revision, expires_at and plan: a pending instance_security_policy_update \
+         whose expected_revision is --expected-revision and whose plan holds \
+         --widening-second-approver (as widening_second_approver) ",
+        equivalent!(),
+        decoded!(),
+        " and compare its widening_second_approver with --widening-second-approver (the plan \
+         adds requester_credential_id). The toggle has no idempotency key, and one to the value \
+         the policy already holds still raises its revision by one, so a revision past \
+         --expected-revision does not prove that this request applied. Its revision still \
+         --expected-revision with no equivalent proposal means the toggle had not applied when \
+         read; past it with the value sent, the value is set (by this toggle or by another \
+         write): do not run it again; past it with the other value, another write intervened: \
+         review before writing.",
+        unqueued!("a pending toggle leaves the revision unchanged")
+    )
+}
+
+/// The failure of the toggle, as [`keyset_written`]'s: exit 1 for a
+/// refusal, with the hint of a `widening_not_acknowledged` (the toggle to
+/// `false` sent without `--acknowledge-widening` only: the toggle to `true`
+/// needs no acknowledgement, and the flag given is not repeated) or a
+/// `stale_revision`; exit 5 when it was sent and its outcome is unknown,
+/// with the reads that reconcile it ([`POLICY_CONTRADICTED`] for a 2xx to
+/// the unacknowledged toggle to `false`); else 6.
+fn policy_written(write: &PolicyWrite, error: RemoteError) -> Failure {
+    let name = RemotePolicyWrite::NAME;
+    let message = format!("{name}: {error}");
+    if error == RemoteError::WriteFailed(ReadFailure::Unacknowledged) {
+        return Failure::Unknown(message).with_line(POLICY_CONTRADICTED);
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(policy_reconcile(write));
+    }
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if write.is_unacknowledged() => {
+            Failure::Refused(message).with_line(
+                "this write widens access: review it, then repeat with --acknowledge-widening",
+            )
+        }
+        RemoteError::Refused("stale_revision") => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the policy and compare \
+             its revision and widening_second_approver before writing again (remote \
+             instance-security-policy get)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// An egress allowlist write: its body built from the flags first (a
+/// create's over 64 KiB is exit 3 before any file is read), then the
+/// credential files, then the instance read and the write on one
+/// connection; its answer printed as a keyset version write's, the applied
+/// entry as `get` prints it.
+pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let write = match &flags.write {
+        EgressWriteFlags::Create {
+            purpose,
+            exact_destination,
+            enabled,
+            acknowledge_widening,
+        } => {
+            match EgressWrite::create(*purpose, exact_destination, *enabled, *acknowledge_widening)
+            {
+                Ok(write) => write,
+                Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
+            }
+        }
+        EgressWriteFlags::Enable {
+            entry,
+            expected_revision,
+            acknowledge_widening,
+        } => EgressWrite::enable(entry.clone(), *expected_revision, *acknowledge_widening),
+        EgressWriteFlags::Disable {
+            entry,
+            expected_revision,
+        } => EgressWrite::disable(entry.clone(), *expected_revision),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_egress(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(entry)) => Outcome {
+            output: shown(&entry, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => egress_written(&flags.write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for an egress allowlist create or enable sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
+/// instance's allowlist and operations, listed without `--tenant`.
+const EGRESS_CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged egress allowlist create and enable)",
+    "the egress allowlist with remote egress-allowlist list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to an egress allowlist
+/// disable, which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const EGRESS_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every egress \
+     allowlist disable at once)",
+    "the entry with remote egress-allowlist get (the same --entry)",
+    "instance's",
+    ""
+);
+
+/// The instance's open operations, listed as [`listed!`] lists a tenant's.
+macro_rules! instance_listed {
+    () => {
+        "list the instance's open operations with remote operations list --json (without \
+         --tenant), every page (follow next), which prints each operation's actor_id, \
+         expected_revision, expires_at and plan: "
+    };
+}
+
+/// What `remote egress-allowlist get` settles after an enable's or a
+/// disable's exit 5, as [`version_read!`] for a keyset version.
+macro_rules! entry_read {
+    ($status:literal) => {
+        entry_read!(
+            $status,
+            "means the write was not applied and may be run again"
+        )
+    };
+    ($status:literal, $still:literal) => {
+        concat!(
+            "read the entry with remote egress-allowlist get (the same --entry): its revision \
+             still --expected-revision ",
+            $still,
+            "; past it and ",
+            $status,
+            ", the entry is ",
+            $status,
+            " (by this write or by another): do not run it again; past it and not ",
+            $status,
+            ", another write intervened: review before writing."
+        )
+    };
+}
+
+/// What to run, after an egress allowlist write's exit 5, before it is run
+/// again ("Reconcile first"), as [`keyset_reconcile`]. The service refuses
+/// every create (a disabled one too) and every enable without
+/// `--acknowledge-widening` before it reads or writes an entry
+/// (`service/src/admin/egress.rs`, its `widening_mode`), so such a write
+/// did nothing when no 2xx status was received for it (one that was is
+/// [`EGRESS_CONTRADICTED`]'s). An entry's `purpose` and
+/// `exact_destination` are unique together, but the service has no
+/// idempotency key and queues a pending create before it reads the pair:
+/// a repeat applied at once is refused (`conflict`), and a repeat with the
+/// gate on (a second approver, not single-actor) queues another open
+/// operation (202), even when the entry exists, whose approve is then
+/// refused (`not_approvable`). No text names the destination: the flags
+/// are named, never their values.
+const fn egress_reconcile(write: &EgressWriteFlags) -> &'static str {
+    match write {
+        EgressWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every egress allowlist create \
+             before it writes anything, so nothing was created by this command and no \
+             operation is pending from it. If the create is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
+        EgressWriteFlags::Create { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending egress_allowlist_entry_create whose plan holds --purpose, \
+             --exact-destination and --status ",
+            equivalent!(),
+            decoded!(),
+            " and compare its purpose, exact_destination and status with the flags (the plan \
+             adds entry_id and requester_credential_id). Then find the entry by its purpose and \
+             exact_destination in remote egress-allowlist list --json, every page (compare the \
+             decoded strings, not the text output): the pair is unique, so such an entry means a \
+             create committed (this one or another write's; its status may have changed since): \
+             do not run it again. The service has no idempotency key: a repeated create may be \
+             refused (conflict) or queue another open operation (202), even when the entry \
+             exists, so find the entry and the open operations first and do not run it again \
+             until the first create's outcome is established.",
+            unqueued!("a pending create leaves no entry")
+        ),
+        EgressWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every egress allowlist enable \
+             before it writes anything, so nothing was enabled by this command and no \
+             operation is pending from it. If the enable is intended, review it, then run it \
+             with --acknowledge-widening."
+        }
+        EgressWriteFlags::Enable { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending egress_allowlist_entry_enable whose expected_revision is \
+             --expected-revision and whose plan holds --entry (as entry_id) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its entry_id with --entry (the plan adds purpose, exact_destination, \
+             status and requester_credential_id). Then ",
+            entry_read!(
+                "enabled",
+                "with no equivalent proposal means the enable had not applied when read"
+            ),
+            unqueued!("a pending enable leaves the revision unchanged")
+        ),
+        EgressWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            entry_read!("disabled"),
+            " A disable is never gated: no pending operation is from it."
+        ),
+    }
+}
+
+/// The failure of an egress allowlist write, as [`keyset_written`]'s: exit
+/// 1 for a refusal, with the hint of a `widening_not_acknowledged` (a
+/// create or an enable sent without `--acknowledge-widening`), a
+/// `stale_revision` (an enable, a disable) or a `conflict` (a create: its
+/// purpose and destination, never printed, are another entry's); exit 5
+/// when it was sent and its outcome is unknown, with the reads that
+/// reconcile it ([`EGRESS_CONTRADICTED`] for a 2xx to an unacknowledged
+/// create or enable, [`EGRESS_DISABLE_PENDING`] for a 202 to a disable);
+/// else 6.
+fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(EGRESS_DISABLE_PENDING);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(egress_reconcile(write));
+    }
+    let create = matches!(write, EgressWriteFlags::Create { .. });
+    // The widening hint repeats with the flag: never once it was given, and
+    // never to a disable.
+    let unacknowledged = matches!(
+        write,
+        EgressWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } | EgressWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        }
+    );
+    match error {
+        RemoteError::Refused("widening_not_acknowledged") if unacknowledged => Failure::Refused(
+            message,
+        )
+        .with_line("this write widens access: review it, then repeat with --acknowledge-widening"),
+        RemoteError::Refused("stale_revision") if !create => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the entry and compare \
+             its revision and status before writing again (remote egress-allowlist get)",
+        ),
+        RemoteError::Refused("conflict") if create => Failure::Refused(message).with_line(
+            "if an earlier create may have committed, find it by its purpose and \
+             exact_destination (remote egress-allowlist list)",
+        ),
+        _ => refused(name, error),
+    }
+}
+
+/// A role binding write: the credential files, then the instance read and
+/// the write on one connection; its answer printed as an egress allowlist
+/// write's, the applied binding as `get` prints it.
+pub fn run_role_write(flags: &RemoteRoleWrite) -> Outcome {
+    let conn = &flags.conn;
+    let write = match &flags.write {
+        RoleWriteFlags::Create {
+            operator,
+            role,
+            tenant,
+            acknowledge_widening,
+        } => RoleWrite::create(
+            operator.clone(),
+            *role,
+            tenant.clone(),
+            *acknowledge_widening,
+        ),
+        RoleWriteFlags::Enable {
+            binding,
+            expected_revision,
+            acknowledge_widening,
+        } => RoleWrite::enable(binding.clone(), *expected_revision, *acknowledge_widening),
+        RoleWriteFlags::Disable {
+            binding,
+            expected_revision,
+        } => RoleWrite::disable(binding.clone(), *expected_revision),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_role(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(binding)) => Outcome {
+            output: shown(&binding, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => role_written(&flags.write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for a role binding create or enable sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the role
+/// bindings and the instance's operations, listed without `--tenant`.
+const ROLE_CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged role binding create and enable)",
+    "the role bindings with remote operator-roles list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a role binding
+/// disable, which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const ROLE_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every role \
+     binding disable at once)",
+    "the binding with remote operator-roles get (the same --binding)",
+    "instance's",
+    ""
+);
+
+/// What `remote operator-roles get` settles after an enable's or a
+/// disable's exit 5, as [`entry_read!`] for an egress allowlist entry.
+macro_rules! binding_read {
+    ($status:literal, $still:literal) => {
+        concat!(
+            "read the binding with remote operator-roles get (the same --binding): its revision \
+             still --expected-revision ",
+            $still,
+            "; past it and ",
+            $status,
+            ", the binding is ",
+            $status,
+            " (by this write or by another): do not run it again; past it and not ",
+            $status,
+            ", another write intervened: review before writing."
+        )
+    };
+}
+
+/// What to run, after a role binding write's exit 5, before it is run
+/// again ("Reconcile first"), as [`egress_reconcile`]. The service refuses
+/// every create and every enable without `--acknowledge-widening` before
+/// it reads or writes a row (`service/src/admin/operator.rs`, its
+/// `widening_mode`), so such a write did nothing when no 2xx status was
+/// received for it (one that was is [`ROLE_CONTRADICTED`]'s). A binding's
+/// operator, role and scope are unique together, but the service has no
+/// idempotency key and queues a pending create without reading the
+/// bindings (`create_role_binding`: the scope alone is checked): a repeat
+/// applied at once is refused (`conflict`), and a repeat with the gate on
+/// (a second approver, not single-actor) queues another open operation
+/// (202), even when the binding exists, whose approve is then refused
+/// (`not_approvable`). A repeated enable is checked against the stored
+/// revision: after an applied one it is refused (`stale_revision`), after
+/// a pending one (the revision unchanged) it queues another operation, so
+/// its reconcile lists the open operations before it reads the binding. A
+/// disable is never gated, and a
+/// repeat of an applied one is refused (`stale_revision`): the binding's
+/// read settles it.
+const fn role_reconcile(write: &RoleWriteFlags) -> &'static str {
+    match write {
+        RoleWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every role binding create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        RoleWriteFlags::Create { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_role_binding_create whose plan holds --operator (as admin_id), \
+             --role (as role) and --tenant (as tenant_id, null without --tenant) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its admin_id, role and tenant_id with the flags (the plan adds \
+             binding_id and requester_credential_id). Then find the binding by its operator, role \
+             and scope in remote operator-roles list --json, every page (admin_id, role and \
+             tenant_id, null for the instance's scope): the three are unique together, so such a \
+             binding means a create committed (this one or another write's; its status may have \
+             changed since): do not run it again. A create has no idempotency key: a repeated \
+             create may be refused (conflict) or queue another open operation (202), even when \
+             the binding exists, so find the binding and the open operations first and do not run \
+             it again until the first create's outcome is established. With neither, get \
+             independent confirmation outside this command (from the instance's other operators \
+             and approvers) that no such binding was created.",
+            unqueued!("a pending create leaves no binding")
+        ),
+        RoleWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every role binding enable before \
+             it writes anything, so nothing was enabled by this command and no operation is \
+             pending from it. If the enable is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        RoleWriteFlags::Enable { .. } => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_role_binding_enable whose expected_revision is \
+             --expected-revision and whose plan holds --binding (as binding_id) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its binding_id with --binding (the plan adds admin_id, role, tenant_id \
+             and requester_credential_id). Then ",
+            binding_read!(
+                "enabled",
+                "with no equivalent proposal means the enable had not applied when read"
+            ),
+            unqueued!("a pending enable leaves the revision unchanged")
+        ),
+        RoleWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            binding_read!(
+                "disabled",
+                "means the write was not applied and may be run again"
+            ),
+            " A disable is never gated: no pending operation is from it, and a repeat of an \
+             applied disable is refused (stale_revision), so this read is enough."
+        ),
+    }
+}
+
+/// The failure of a role binding write, as [`egress_written`]'s: exit 1
+/// for a refusal, with the hint of a `widening_not_acknowledged` (a create
+/// or an enable sent without `--acknowledge-widening`), a `stale_revision`
+/// (an enable, a disable) or a `conflict` (a create: its operator, role and
+/// scope are bound already; a disable: it would leave no active instance
+/// `security_admin`); exit 5 when it was sent and its outcome is unknown,
+/// with the reads that reconcile it ([`ROLE_CONTRADICTED`],
+/// [`ROLE_DISABLE_PENDING`]); else 6. No hint repeats an ID.
+fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(ROLE_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+            return Failure::Unknown(message).with_line(ROLE_DISABLE_PENDING);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(role_reconcile(write));
+    }
+    // The widening hint repeats with the flag: never once it was given, and
+    // never to a disable.
+    let unacknowledged = matches!(
+        write,
+        RoleWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } | RoleWriteFlags::Enable {
+            acknowledge_widening: false,
+            ..
+        }
+    );
+    let hint = match (write, &error) {
+        (_, RemoteError::Refused("widening_not_acknowledged")) if unacknowledged => {
+            "this write widens access: review it, then repeat with --acknowledge-widening"
+        }
+        (RoleWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "the operator holds this role in this scope already, enabled or not (a disabled \
+             binding is enabled, not created again); if an earlier create may have committed, \
+             find it by its operator, role and scope (remote operator-roles list)"
+        }
+        (RoleWriteFlags::Disable { .. }, RemoteError::Refused("conflict")) => {
+            "the write would leave no active instance security_admin, which the service refuses: \
+             give that role to another operator first"
+        }
+        (
+            RoleWriteFlags::Enable { .. } | RoleWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the binding and compare \
+             its revision and status before writing again (remote operator-roles get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// An operator disable or a credential revocation: the credential files,
+/// then the instance read and the write on one connection; its answer
+/// printed as a role binding write's, the applied row as `get` prints it.
+/// A `stale_revision` re-reads the row ([`stale_reread`]).
+pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
+    let conn = &flags.conn;
+    let write = match &flags.write {
+        OperatorWriteFlags::Disable { operator } => OperatorWrite::disable(operator.clone()),
+        OperatorWriteFlags::Revoke {
+            operator,
+            credential,
+        } => OperatorWrite::revoke(operator.clone(), credential.clone()),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_operator(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(row)) => Outcome {
+            output: shown(&row, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a narrowing (its 202 is an error,
+        // `OperatorWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => operator_written(
+            &flags.write,
+            RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending),
+        )
+        .into(),
+        Err(RemoteError::Refused("stale_revision")) => {
+            stale_reread(conn, &remote, &write, &flags.write)
+        }
+        Err(error) => operator_written(&flags.write, error).into(),
+    }
+}
+
+/// A narrowing refused `stale_revision` (lead, 2026-12-11): both writes
+/// are state-idempotent, so the row is re-read on a second connection
+/// ([`reread_operator`], a `GET`: the `PATCH` is never sent again) and
+/// its current state reported. Already disabled (or revoked): the row as
+/// `get` prints it, `result: already_disabled` (`already_revoked`), exit
+/// 0. Not so: the row, `result: unexpected_state` and exit 1 with the
+/// unexpected state's line, no retry. A re-read that fails is a read's
+/// failure (1 refused, else 6), after the `stale_revision`, never a
+/// success; no message holds a byte of the answer.
+fn stale_reread(
+    conn: &Conn,
+    remote: &Remote<'_>,
+    write: &OperatorWrite,
+    flags: &OperatorWriteFlags,
+) -> Outcome {
+    let name = flags.name();
+    let stale = format!("{name}: refused by the server: stale_revision");
+    match reread_operator(remote, write, &mut |step| progress(conn, step)) {
+        Ok((row, Reread::Narrowed)) => {
+            let result = match flags {
+                OperatorWriteFlags::Disable { .. } => "already_disabled",
+                OperatorWriteFlags::Revoke { .. } => "already_revoked",
+            };
+            Outcome {
+                output: shown(&row, conn.json, result),
+                result: Ok(()),
+            }
+        }
+        Ok((row, state)) => Outcome {
+            output: shown(&row, conn.json, "unexpected_state"),
+            result: Err(
+                Failure::Refused(stale).with_line(if state == Reread::Unrevoked {
+                    "unexpected state: not revoked after stale_revision"
+                } else {
+                    "unexpected state: still enabled after stale_revision"
+                }),
+            ),
+        },
+        Err(error) => refused(&format!("{stale}; its re-read"), error).into(),
+    }
+}
+
+/// [`contradicted!`] for the 202 (pending) status to an operator disable,
+/// which the service applies at once and never queues
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const OPERATOR_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every operator \
+     disable at once)",
+    "the operator with remote operators get --operator=ID (the same --operator)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a credential
+/// revocation, as [`OPERATOR_DISABLE_PENDING`].
+const CREDENTIAL_REVOKE_PENDING: &str = contradicted!(
+    "this revocation with a pending (202) status, which it never does (it applies every \
+     credential revocation at once)",
+    "the credential with remote credentials get --operator=ID --credential=ID (the same \
+     --operator and --credential)",
+    "instance's",
+    ""
+);
+
+/// What to run, after a narrowing's exit 5, before it is run again
+/// ("Reconcile first"), as a role binding disable's: neither write is ever
+/// gated, so none is queued, and the service refuses a repeat of an
+/// applied one (`stale_revision`: the row has no revision, its status is
+/// what moved), so the row's read settles it. A narrowing of the caller's
+/// own `--cert` credential (its operator disabled, or that credential
+/// revoked) leaves it unusable: the service answers its next
+/// instance-identity read `unauthenticated` (401), so that read is made
+/// with another instance `security_admin`'s credential.
+const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
+    match write {
+        OperatorWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the operator with remote operators get --operator=ID (the same --operator): \
+             its status disabled means the operator is disabled (by this write or by another): \
+             do not run it again; enabled means the write was not applied and may be run again. \
+             A disable is never gated: it is never queued, so no operations list is needed, and \
+             a repeat of an applied disable is refused (stale_revision) and then reported \
+             already_disabled (exit 0), so this read is enough. \
+             If --operator is the operator of the --cert credential, this CONN is refused \
+             (unauthenticated) once the disable applied, a repeat too (not stale_revision): read \
+             with another instance security_admin's CONN; that refusal itself shows the \
+             credential is no longer usable, as an applied disable leaves it."
+        ),
+        OperatorWriteFlags::Revoke { .. } => concat!(
+            settled!(),
+            "read the credential with remote credentials get --operator=ID --credential=ID (the \
+             same --operator and --credential): a revoked_at (its status disabled) means the \
+             credential is revoked (by this write or by another): do not run it again; revoked_at \
+             null means the write was not applied and may be run again. A revocation is never \
+             gated: it is never queued, so no operations list is needed, and a repeat of an \
+             applied revocation is refused (stale_revision) and then reported already_revoked \
+             (exit 0), so this read is enough. If \
+             --credential is the --cert credential, this CONN is refused (unauthenticated) once \
+             the revocation applied, a repeat too (not stale_revision): read with another \
+             instance security_admin's CONN; that refusal itself shows the credential is no \
+             longer usable, as an applied revocation leaves it."
+        ),
+    }
+}
+
+/// The failure of a narrowing, as [`role_written`]'s: exit 1 for a
+/// refusal, with the hint of a `conflict` (it would leave no active
+/// instance `security_admin`; a `stale_revision` is [`stale_reread`]'s);
+/// exit 5 when it was sent and its outcome is unknown, with the read that
+/// reconciles it ([`OPERATOR_DISABLE_PENDING`],
+/// [`CREDENTIAL_REVOKE_PENDING`] for a 202); else 6. No hint repeats an
+/// ID, and none is of a widening: nothing here is acknowledged.
+fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    let disable = matches!(write, OperatorWriteFlags::Disable { .. });
+    if error == RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) {
+        let text = if disable {
+            OPERATOR_DISABLE_PENDING
+        } else {
+            CREDENTIAL_REVOKE_PENDING
+        };
+        return Failure::Unknown(message).with_line(text);
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(operator_reconcile(write));
+    }
+    let hint = match (disable, &error) {
+        (true, RemoteError::Refused("conflict")) => {
+            "the write would leave no active instance security_admin, which the service refuses: \
+             give that role to another operator first"
+        }
+        (false, RemoteError::Refused("conflict")) => {
+            "the write would leave no active instance security_admin, which the service refuses: \
+             give that role to another operator, or another credential to this one, first"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// An enrollment or a credential add: the credential files, then the
+/// `--public-key` file (no byte of it, nor its path, is ever shown), then
+/// the instance read and the write on one connection; its answer printed
+/// as a role binding write's, the applied object as `get` prints it.
+pub fn run_enroll_write(flags: &RemoteEnrollWrite) -> Outcome {
+    let conn = &flags.conn;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let key = match read_public_key(&flags.public_key) {
+        Ok(key) => key,
+        Err(error) => return failure(error).into(),
+    };
+    let anchor = flags.trust_anchor_ref.clone();
+    let write = match &flags.operator {
+        None => EnrollWrite::enroll(&key, anchor, flags.acknowledge_widening),
+        Some(operator) => {
+            EnrollWrite::add(operator.clone(), &key, anchor, flags.acknowledge_widening)
+        }
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_enroll(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(object)) => Outcome {
+            output: shown(&object, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => enroll_written(flags, error).into(),
+    }
+}
+
+/// [`contradicted!`] for an enrollment sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const ENROLL_CONTRADICTED: &str = contradicted!(
+    "this enrollment, sent without --acknowledge-widening, with a 2xx (success) status, which \
+     it never does (it refuses every unacknowledged enrollment)",
+    "the operators with remote operators list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for a credential add sent without
+/// `--acknowledge-widening`.
+const ADD_CONTRADICTED: &str = contradicted!(
+    "this credential add, sent without --acknowledge-widening, with a 2xx (success) status, \
+     which it never does (it refuses every unacknowledged credential add)",
+    "the operator's credentials with remote credentials list (the same --operator, every page)",
+    "instance's",
+    ""
+);
+
+/// How a committed enrollment or credential add is found: by its key, the
+/// one thing a lost answer leaves to match (the IDs are the server's).
+macro_rules! key_searched {
+    ($where:literal) => {
+        concat!(
+            "Then look for a credential of this key: ",
+            $where,
+            " read each credential not known before with remote credentials get --operator=ID \
+             --credential=ID: one whose public_identity is the key's (spki-sha256: and the \
+             SHA-256 of the --public-key file's DER in lowercase hexadecimal) means the key is \
+             registered (by this write or by another: an earlier or concurrent request can send \
+             the same key and reference): do not run it again, and get independent confirmation \
+             before taking it as this write's. A key registered to any credential, revoked or not, \
+             is unique, and a retry sends the same key, so a retry never registers a second \
+             credential of it: once the first applied, a repeat applied at once is refused \
+             (conflict); but neither write has an idempotency key, and a pending request does \
+             not check the key's uniqueness, so a repeat with the gate on queues another open \
+             operation (202), even when the key is registered, whose approve is then refused \
+             (not_approvable) and which stays pending until it is cancelled, rejected or \
+             expires. With neither \
+             such a credential nor an equivalent proposal, get independent confirmation outside \
+             this command (from the instance's other operators and approvers) that no such \
+             credential was created."
+        )
+    };
+}
+
+/// What to run, after an enrollment's or a credential add's exit 5, before
+/// it is run again ("Reconcile first"), as [`role_reconcile`]. The service
+/// refuses either without `--acknowledge-widening` before it reads a row
+/// or checks the key (`service/src/admin/operator.rs`, `enroll_operator`
+/// and `add_operator_credential`: `widening_mode` first), so such a write
+/// did nothing when no 2xx status was received for it (one that was is
+/// [`ENROLL_CONTRADICTED`]'s or [`ADD_CONTRADICTED`]'s). No text shows the
+/// key, the file or the reference: the flags are named, never their
+/// values.
+const fn enroll_reconcile(flags: &RemoteEnrollWrite) -> &'static str {
+    match (flags.acknowledge_widening, &flags.operator) {
+        (false, _) => {
+            "Without --acknowledge-widening the service refuses every enrollment and every \
+             credential add before it reads a row or checks the key, so nothing was created by \
+             this command and no operation is pending from it. If the write is intended, review \
+             it, then run it with --acknowledge-widening."
+        }
+        (true, None) => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_enroll whose plan holds the --public-key file's DER as this \
+             command sent it (public_key_der, unpadded base64url) and --trust-anchor-ref \
+             (trust_anchor_ref) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its public_key_der and trust_anchor_ref (the plan adds admin_id, \
+             credential_id, credential_event_id, created_at_us and requester_credential_id). ",
+            key_searched!(
+                "list the operators with remote operators list --json, every page, then, for \
+                 each operator not known before, its credentials with remote credentials list \
+                 (that operator's --operator, every page), and"
+            ),
+            unqueued!("a pending enrollment leaves no operator")
+        ),
+        (true, Some(_)) => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_credential_add whose plan holds --operator (as admin_id), the \
+             --public-key file's DER as this command sent it (public_key_der, unpadded \
+             base64url) and --trust-anchor-ref (trust_anchor_ref) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its admin_id, public_key_der and trust_anchor_ref (the plan adds \
+             credential_id and requester_credential_id). ",
+            key_searched!(
+                "list the operator's credentials with remote credentials list (the same \
+                 --operator, every page), and"
+            ),
+            unqueued!("a pending add leaves no credential")
+        ),
+    }
+}
+
+/// The failure of an enrollment or a credential add, as [`role_written`]'s:
+/// exit 1 for a refusal, with the hint of a `widening_not_acknowledged`
+/// (sent without `--acknowledge-widening`) or a `conflict` (the key is
+/// registered already); exit 5 when it was sent and its outcome is
+/// unknown, with the reads that reconcile it ([`ENROLL_CONTRADICTED`],
+/// [`ADD_CONTRADICTED`]); else 6. No hint repeats a value.
+fn enroll_written(flags: &RemoteEnrollWrite, error: RemoteError) -> Failure {
+    let name = flags.name();
+    let message = format!("{name}: {error}");
+    if let RemoteError::WriteFailed(ReadFailure::Unacknowledged) = error {
+        let text = if flags.operator.is_some() {
+            ADD_CONTRADICTED
+        } else {
+            ENROLL_CONTRADICTED
+        };
+        return Failure::Unknown(message).with_line(text);
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(enroll_reconcile(flags));
+    }
+    let hint = match &error {
+        // The widening hint repeats with the flag: never once it was given.
+        RemoteError::Refused("widening_not_acknowledged") if !flags.acknowledge_widening => {
+            "this write widens access: review it, then repeat with --acknowledge-widening"
+        }
+        RemoteError::Refused("conflict") => {
+            "a credential of this key exists already, revoked or not (a key's public_identity is \
+             unique); if an earlier attempt may have committed, find it (remote credentials list \
+             and get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
 /// The operation read before a decision, on standard error, one line per
 /// member in the response's order, its strings quoted (the plan's
 /// canonical text included), flushed. Its error, of the write or of the
 /// flush, stops the decision before the second connection: the review is
 /// required before the decision is sent (exit 3).
 ///
-/// It is written through a [`File`] of a duplicate of standard error's
-/// descriptor, taken under its lock, not through the lock itself: `std`
-/// takes `EBADF` on standard error for success (a closed descriptor 2, or
-/// one open read-only, would show nothing and still let the decision go),
-/// and its flush does nothing. The duplicate shares the descriptor's open
-/// file, so the review keeps its place among the other lines.
+/// It is written through a duplicate of standard error's descriptor,
+/// taken under its lock ([`crate::write_locked`]), not through the lock
+/// itself: `std` takes `EBADF` on standard error for success (a
+/// descriptor 2 open read-only would show nothing and still let the
+/// decision go; a closed one is reopened as `/dev/null` before `main`, so
+/// the review is discarded as with `2>/dev/null`), and its flush does
+/// nothing. An operation always has members, so the review is never empty
+/// ([`skyoauth_operator::remote::output::deliver`] skips an empty one).
 fn review(operation: &Object) -> Result<(), RemoteError> {
     let mut lines = String::new();
     for (name, value) in operation.members() {
@@ -215,15 +1992,7 @@ fn review(operation: &Object) -> Result<(), RemoteError> {
             value_text(value)
         ));
     }
-    let stderr = io::stderr().lock();
-    stderr
-        .as_fd()
-        .try_clone_to_owned()
-        .map(File::from)
-        .and_then(|mut file| {
-            file.write_all(lines.as_bytes())?;
-            file.flush()
-        })
+    crate::write_locked(io::stderr().lock(), lines.as_bytes())
         .map_err(|err| RemoteError::NotReviewed(err.kind()))
 }
 

@@ -578,3 +578,73 @@ fn no_malformed_response_shows_a_byte() {
         assert!(!malformed.to_string().is_empty());
     }
 }
+
+// Mutants: a 2xx status not seen once its `2` came (whole, or cut inside
+// it); another class, a cut before the status's first digit, another
+// version or a status not of three digits and a space seen as one.
+#[test]
+fn a_2xx_status_is_seen_from_its_first_digit() {
+    for received in [
+        "HTTP/1.1 2",
+        "HTTP/1.1 20",
+        "HTTP/1.1 201",
+        "HTTP/1.1 201 ",
+        "HTTP/1.1 204 No Content\r\n",
+        "HTTP/1.1 299 X\r\nContent-Length: 9",
+    ] {
+        assert!(success_status(received.as_bytes()), "{received:?}");
+    }
+    for received in [
+        "",
+        "HTTP/1.1",
+        "HTTP/1.1 ",
+        "HTTP/1.1 1",
+        "HTTP/1.1 3",
+        "HTTP/1.1 422 ",
+        "HTTP/1.1 2x",
+        "HTTP/1.1 20x",
+        "HTTP/1.1 2011",
+        "HTTP/1.1  201 ",
+        "HTTP/1.0 201 ",
+        "http/1.1 201 ",
+    ] {
+        assert!(!success_status(received.as_bytes()), "{received:?}");
+    }
+}
+
+// Mutants: the 202 not seen as pending once its three digits came (whole,
+// or with what follows); a 2xx cut before they tell (`2`, `20`), another
+// 2xx, a status of other digits after `202`, or another class seen as
+// pending; a whole status's class other than its own.
+#[test]
+fn the_202_is_seen_from_its_third_digit() {
+    for (received, seen) in [
+        ("HTTP/1.1 202", Seen::Pending),
+        ("HTTP/1.1 202 ", Seen::Pending),
+        ("HTTP/1.1 202 Accepted\r\nContent-Length: 9", Seen::Pending),
+        ("HTTP/1.1 2", Seen::Success),
+        ("HTTP/1.1 20", Seen::Success),
+        ("HTTP/1.1 200 ", Seen::Success),
+        ("HTTP/1.1 201", Seen::Success),
+        ("HTTP/1.1 2022", Seen::Other),
+        ("HTTP/1.1 202x", Seen::Other),
+        ("HTTP/1.1 422 ", Seen::Other),
+        ("HTTP/1.0 202 ", Seen::Other),
+        ("HTTP/1.1 ", Seen::Other),
+        ("", Seen::Other),
+    ] {
+        assert_eq!(seen_status(received.as_bytes()), seen, "{received:?}");
+    }
+    for (status, seen) in [
+        (202, Seen::Pending),
+        (200, Seen::Success),
+        (201, Seen::Success),
+        (204, Seen::Success),
+        (299, Seen::Success),
+        (199, Seen::Other),
+        (300, Seen::Other),
+        (422, Seen::Other),
+    ] {
+        assert_eq!(Seen::of(status), seen, "{status}");
+    }
+}

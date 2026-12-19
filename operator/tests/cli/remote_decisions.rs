@@ -214,7 +214,7 @@ fn the_help_shows_the_decisions() {
         "for a trust\nsource operation, a trust source of the tenant",
         "a review that\ncannot be written is exit 3, the decision not sent.",
         "6 nothing was changed: the request was not sent (a remote decision: the\ndecision was \
-         not sent)",
+         not sent;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -229,6 +229,7 @@ mod unix {
     use std::ffi::OsString;
 
     use serde_json::Value;
+    use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
     use super::{DECISIONS, DIGEST, INSTANCE, decision};
     use crate::{
@@ -245,19 +246,30 @@ mod unix {
         },
     };
 
-    /// The instance operation of the shared bodies, as the service writes
-    /// it.
-    fn operation() -> String {
+    /// The shared body `name`, as the service writes it.
+    fn shared(name: &str) -> String {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/admin_bodies.v1.json"
         ))
         .unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"]["operation_instance"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        fixture["bodies"][name].as_str().unwrap().to_owned()
+    }
+
+    /// The instance operation of the shared bodies, as the service writes
+    /// it.
+    fn operation() -> String {
+        shared("operation_instance")
+    }
+
+    /// The approve's answer of the operation `id`: the policy of the shared
+    /// bodies, as [`operation`]'s plan leaves it (S9b PR 3).
+    fn approved(id: &str) -> String {
+        format!(
+            r#"{{"result":"applied","operation_id":"{id}","object":{}}}"#,
+            shared("policy")
+        )
     }
 
     /// The review lines of [`operation`].
@@ -322,30 +334,35 @@ mod unix {
     // approve's `result` member printed.
     #[test]
     fn each_decision_prints_its_review_then_its_answer() {
+        // The policy is printed as received, its members in order.
+        let policy = shared("policy");
         for (command, flags) in DECISIONS {
             let (answer, stdout, json) = match command {
                 "approve" => (
-                    r#"{"result":"applied","operation_id":"op_instance_1","object":{"n":[1]}}"#,
-                    "operation_id: \"op_instance_1\"\nobject: {\"n\":[1]}\nresult: applied\n",
-                    r#"{"operation_id":"op_instance_1","object":{"n":[1]},"result":"applied"}"#,
+                    approved("op_instance_1"),
+                    format!("operation_id: \"op_instance_1\"\nobject: {policy}\nresult: applied\n"),
+                    format!(
+                        r#"{{"operation_id":"op_instance_1","object":{policy},"result":"applied"}}"#
+                    ),
                 ),
                 "cancel" => (
-                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#,
-                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n",
-                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#,
+                    r#"{"id":"op_instance_1","outcome":"cancelled"}"#.to_owned(),
+                    "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n".to_owned(),
+                    r#"{"id":"op_instance_1","outcome":"cancelled","result":"applied"}"#.to_owned(),
                 ),
                 _ => (
-                    r#"{"id":"op_instance_1","outcome":"rejected"}"#,
-                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n",
-                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#,
+                    r#"{"id":"op_instance_1","outcome":"rejected"}"#.to_owned(),
+                    "id: \"op_instance_1\"\noutcome: \"rejected\"\nresult: applied\n".to_owned(),
+                    r#"{"id":"op_instance_1","outcome":"rejected","result":"applied"}"#.to_owned(),
                 ),
             };
             let read = operation();
-            let good = |more: &[&str]| run(command, more, &read, response("200 OK", answer), false);
+            let good =
+                |more: &[&str]| run(command, more, &read, response("200 OK", &answer), false);
             let (printed, seen) = good(flags);
             let expected = Run {
                 code: 0,
-                stdout: stdout.to_owned(),
+                stdout,
                 stderr: review(),
             };
             assert_eq!(printed, expected, "{command}");
@@ -463,6 +480,113 @@ mod unix {
         assert!(run_6.stderr.ends_with(UNCHANGED_NEXT), "{run_6:?}");
     }
 
+    // Mutants: a tenant's decision of the instance's toggle sent (the scope
+    // check dropped, or an approve's only), or not exit 1; the instance's
+    // toggle refused without `--tenant`.
+    #[test]
+    fn a_decision_of_the_instances_toggle_with_tenant_is_never_sent() {
+        // The shared toggle as a tenant's read would answer it, its digest
+        // its envelope's: every other check of an approve passes.
+        let placeholder = operation().replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#);
+        let tenant = PathValue::parse("ten_a").unwrap();
+        let id = PathValue::parse("op_instance_1").unwrap();
+        let read = Object::operation(placeholder.as_bytes(), Some(&tenant), &id).unwrap();
+        let digest = recomputed_digest(&read).unwrap();
+        let scoped = placeholder.replace(DIGEST, &digest);
+        let answer = || response("200 OK", &approved("op_instance_1"));
+        for (command, flags) in DECISIONS {
+            let mut more: Vec<&str> = flags
+                .iter()
+                .map(|flag| {
+                    if *flag == DIGEST {
+                        digest.as_str()
+                    } else {
+                        flag
+                    }
+                })
+                .collect();
+            more.extend(["--tenant", "ten_a"]);
+            let (printed, seen) = run(command, &more, &scoped, answer(), false);
+            assert_eq!(printed.code, 1, "{command}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{command}: {printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("skyoauth-operator: review: tenant_id: \"ten_a\"\n"),
+                "{command}: {printed:?}"
+            );
+            assert!(
+                printed.stderr.ends_with(&format!(
+                    "skyoauth-operator: remote operations {command}: the decision was not sent: \
+                     the operation's kind is the instance's alone, and the decision has \
+                     --tenant\n"
+                )),
+                "{command}: {printed:?}"
+            );
+            assert!(!seen.handshake, "{command}");
+        }
+        // The same toggle, the instance's, without `--tenant`: sent.
+        let (printed, seen) = run("approve", DECISIONS[0].1, &operation(), answer(), false);
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(seen.requests.len(), 2);
+    }
+
+    /// An operation like [`operation`], `op_dash_678`, whose recomputed
+    /// digest (OQ-API-14's preimage, as for the shared bodies) begins with
+    /// `--`: about one digest in 4096 does.
+    const DASH_DIGEST: &str = "--RIPPAwz6Nhe--aT7k-buCc5Et3a6-AfTh09zH3pEg";
+
+    // Mutants: a value after `--request-digest=` refused for beginning
+    // with `--` (the approval of such an operation impossible); the
+    // argument split at its last `=`; the digest re-encoded on its way to
+    // the body.
+    #[test]
+    fn a_digest_that_begins_with_two_hyphens_is_given_after_an_equals_sign() {
+        let read = operation()
+            .replace("op_instance_1", "op_dash_678")
+            .replace(DIGEST, DASH_DIGEST);
+        let joined = format!("--request-digest={DASH_DIGEST}");
+        let flags = [
+            "--operation=op_dash_678",
+            joined.as_str(),
+            "--expected-revision",
+            "7",
+        ];
+        let answer = approved("op_dash_678");
+        let (printed, seen) = run("approve", &flags, &read, response("200 OK", &answer), false);
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert_eq!(
+            printed.stdout,
+            format!(
+                "operation_id: \"op_dash_678\"\nobject: {}\nresult: applied\n",
+                shared("policy")
+            )
+        );
+        assert!(
+            printed
+                .stderr
+                .contains(&format!("review: request_digest: \"{DASH_DIGEST}\"\n")),
+            "{printed:?}"
+        );
+        let body = format!(r#"{{"request_digest":"{DASH_DIGEST}","expected_revision":7}}"#);
+        assert!(seen.requests[1].starts_with(b"POST /admin/v1/operations/op_dash_678/approve "));
+        assert!(seen.requests[1].ends_with(format!("\r\n\r\n{body}").as_bytes()));
+
+        // As the next argument, it is read as a flag: a usage error.
+        let separate = [
+            "--operation",
+            "op_dash_678",
+            "--request-digest",
+            DASH_DIGEST,
+            "--expected-revision",
+            "7",
+        ];
+        assert_eq!(
+            remote(&super::unread("approve", &separate), &[]),
+            super::usage("--request-digest needs a value")
+        );
+    }
+
     // Mutants: a decision that committed but whose output cannot be
     // written (standard output a pipe whose reading end is closed) not
     // exit 3, or without the line that says it committed and what to read.
@@ -517,6 +641,66 @@ mod unix {
                 std::io::ErrorKind::BrokenPipe
             )
         );
+    }
+
+    // Mutant: the result written through standard output's lock, whose
+    // `EBADF` `std` takes for success (exit 0, the result lost). (With
+    // standard error read-only too, the review fails first: exit 3, the
+    // decision not sent, `a_decision_whose_review_fails_is_exit_3_and_not_sent`.)
+    #[test]
+    fn a_decision_whose_output_is_read_only_is_exit_3() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let read_only = files.ca.with_file_name("read-only.txt");
+        std::fs::write(&read_only, b"").unwrap();
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(
+            "cancel",
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            DECISIONS[1].1,
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::open(&read_only).unwrap())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        assert_eq!(seen[1].requests.len(), 2);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        let after = stderr.strip_prefix(&review()).unwrap();
+        assert!(
+            after.starts_with("skyoauth-operator: the output cannot be written ("),
+            "{stderr}"
+        );
+        assert!(
+            after.ends_with(
+                ")\nthe decision committed, but its output cannot be written: read the \
+                 operation's outcome with remote operations get\n"
+            ),
+            "{stderr}"
+        );
+        assert!(std::fs::read(&read_only).unwrap().is_empty());
     }
 
     // Mutants: the review's write or flush error ignored (the decision sent
@@ -583,6 +767,278 @@ mod unix {
         assert!(seen[1].requests.is_empty(), "{case}");
         if read_only {
             assert!(std::fs::read(&stderr_path).unwrap().is_empty(), "{case}");
+        }
+    }
+
+    /// The shared pending egress create's digest (`operation_egress_create`,
+    /// at 0) and enable's (`operation_egress_enable`, at 1).
+    const EGRESS_CREATE_DIGEST: &str = "VyIVC2QFdZtXX1S9ibPh5J1ygXqBtRNkyjSjNOFlUD8";
+    const EGRESS_ENABLE_DIGEST: &str = "WB6WIkE5A1xuuBH4zyQPs40l5hb97ymXtLgIBALVnU4";
+
+    /// The entry of the shared egress create's plan (`egr_3`, `jwks`, its
+    /// destination as the plan's), `status` at `revision`.
+    fn created_entry(id: &str, status: &str, revision: i64) -> String {
+        format!(
+            r#"{{"id":"{id}","purpose":"jwks","exact_destination":"https://jwks.example/.well-known/jwks.json","status":"{status}","revision":{revision}}}"#
+        )
+    }
+
+    /// The entry of the shared egress enable's plan (`egr_1`), `status` at
+    /// `revision`.
+    fn enabled_entry(status: &str, revision: i64) -> String {
+        format!(
+            r#"{{"id":"egr_1","purpose":"oidc_discovery","exact_destination":"https://issuer.example/.well-known/openid-configuration","status":"{status}","revision":{revision}}}"#
+        )
+    }
+
+    fn approved_entry(id: &str, entry: &str) -> Vec<u8> {
+        response(
+            "200 OK",
+            &format!(r#"{{"result":"applied","operation_id":"{id}","object":{entry}}}"#),
+        )
+    }
+
+    // Mutants: an approve of an egress create or enable taking any object
+    // (the plan not compared: another entry, purpose, destination or
+    // status, another revision); a refusal of the plan (`not_approvable`,
+    // 409) not exit 1; a decision of an egress operation with `--tenant`
+    // sent.
+    #[test]
+    fn an_egress_approve_answers_the_entry_of_its_plan() {
+        let create = shared("operation_egress_create");
+        let enable = shared("operation_egress_enable");
+        let create_flags = [
+            "--operation",
+            "op_egress_1",
+            "--request-digest",
+            EGRESS_CREATE_DIGEST,
+            "--expected-revision",
+            "0",
+        ];
+        let enable_flags = [
+            "--operation",
+            "op_egress_2",
+            "--request-digest",
+            EGRESS_ENABLE_DIGEST,
+            "--expected-revision",
+            "1",
+        ];
+        for (flags, read, good, bad) in [
+            (
+                &create_flags,
+                &create,
+                created_entry("egr_3", "enabled", 1),
+                vec![
+                    created_entry("egr_4", "enabled", 1),
+                    created_entry("egr_3", "disabled", 1),
+                    created_entry("egr_3", "enabled", 2),
+                    created_entry("egr_3", "enabled", 1).replace("\"jwks\"", "\"token_review\""),
+                    created_entry("egr_3", "enabled", 1).replace("jwks.json", "keys.json"),
+                ],
+            ),
+            (
+                &enable_flags,
+                &enable,
+                enabled_entry("enabled", 2),
+                vec![
+                    enabled_entry("disabled", 2),
+                    enabled_entry("enabled", 3),
+                    enabled_entry("enabled", 2).replace("egr_1", "egr_2"),
+                    enabled_entry("enabled", 2).replace("issuer.example", "other.example"),
+                ],
+            ),
+        ] {
+            let id = flags[1];
+            let (printed, seen) = run("approve", flags, read, approved_entry(id, &good), false);
+            assert_eq!(printed.code, 0, "{id}: {printed:?}");
+            assert!(
+                printed.stdout.ends_with("\nresult: applied\n"),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            for entry in bad {
+                let (printed, _) = run("approve", flags, read, approved_entry(id, &entry), false);
+                assert_eq!(printed.code, 5, "{entry}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{printed:?}");
+            }
+            // The plan refused at the approve (its destination, or the
+            // pair another entry's since).
+            let (printed, _) = run(
+                "approve",
+                flags,
+                read,
+                response("409 Conflict", r#"{"error":"not_approvable"}"#),
+                false,
+            );
+            assert_eq!(printed.code, 1, "{id}: {printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("refused by the server: not_approvable\n"),
+                "{printed:?}"
+            );
+            // The same operation as a tenant's read would answer it, its
+            // digest its envelope's: never sent.
+            let placeholder = read.replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#);
+            let tenant = PathValue::parse("ten_a").unwrap();
+            let operation = PathValue::parse(id).unwrap();
+            let object =
+                Object::operation(placeholder.as_bytes(), Some(&tenant), &operation).unwrap();
+            let digest = recomputed_digest(&object).unwrap();
+            let scoped = placeholder.replace(flags[3], &digest);
+            let mut more = flags.to_vec();
+            more[3] = &digest;
+            more.extend(["--tenant", "ten_a"]);
+            for command in ["approve", "cancel", "reject"] {
+                let more: &[&str] = if command == "approve" {
+                    &more
+                } else {
+                    &["--operation", id, "--tenant", "ten_a"]
+                };
+                let (printed, seen) = run(command, more, &scoped, approved_entry(id, &good), false);
+                assert_eq!(printed.code, 1, "{command} {id}: {printed:?}");
+                assert!(
+                    printed
+                        .stderr
+                        .ends_with("the operation's kind is the instance's alone, and the decision has --tenant\n"),
+                    "{printed:?}"
+                );
+                assert!(!seen.handshake, "{command} {id}");
+            }
+        }
+    }
+
+    /// The shared pending role binding create's digest
+    /// (`operation_binding_create`, at 0) and enable's
+    /// (`operation_binding_enable`, at 4).
+    const BINDING_CREATE_DIGEST: &str = "xDnIh-Z8KVy0WhLIeYUygY7Bt75VRBeZb7NrFiUo1Lg";
+    const BINDING_ENABLE_DIGEST: &str = "aAXMvsxnYUC94sQQuyOIcHWTger683gn3Y-Y0FRBLqg";
+
+    /// A binding of `adm_1`, `tenant` a JSON value.
+    fn binding(id: &str, role: &str, tenant: &str, status: &str, revision: i64) -> String {
+        format!(
+            r#"{{"id":"{id}","admin_id":"adm_1","role":"{role}","tenant_id":{tenant},"status":"{status}","revision":{revision}}}"#
+        )
+    }
+
+    // Mutants: an approve of a role binding create or enable taking any
+    // object (the plan not compared: another binding, operator, role or
+    // scope, another status or revision; an egress entry taken for a
+    // binding); a refusal of the plan (`not_approvable`, 409) not exit 1; a
+    // decision of a role binding operation with `--tenant` sent.
+    #[test]
+    fn a_role_binding_approve_answers_the_binding_of_its_plan() {
+        let create = shared("operation_binding_create");
+        let enable = shared("operation_binding_enable");
+        let create_flags = [
+            "--operation",
+            "op_binding_1",
+            "--request-digest",
+            BINDING_CREATE_DIGEST,
+            "--expected-revision",
+            "0",
+        ];
+        let enable_flags = [
+            "--operation",
+            "op_binding_2",
+            "--request-digest",
+            BINDING_ENABLE_DIGEST,
+            "--expected-revision",
+            "4",
+        ];
+        let tenant = r#""ten_a""#;
+        for (flags, read, good, bad) in [
+            (
+                &create_flags,
+                &create,
+                shared("role_binding_instance"),
+                vec![
+                    binding("arb_2", "security_admin", "null", "enabled", 1),
+                    binding("arb_1", "security_admin", "null", "disabled", 1),
+                    binding("arb_1", "security_admin", "null", "enabled", 2),
+                    binding("arb_1", "auditor", "null", "enabled", 1),
+                    binding("arb_1", "security_admin", tenant, "enabled", 1),
+                    binding("arb_1", "security_admin", "null", "enabled", 1)
+                        .replace("adm_1", "adm_2"),
+                    shared("egress_entry"),
+                ],
+            ),
+            (
+                &enable_flags,
+                &enable,
+                binding("arb_2", "trust_admin", tenant, "enabled", 5),
+                vec![
+                    binding("arb_2", "trust_admin", tenant, "disabled", 5),
+                    binding("arb_2", "trust_admin", tenant, "enabled", 4),
+                    binding("arb_2", "trust_admin", tenant, "enabled", 6),
+                    binding("arb_1", "trust_admin", tenant, "enabled", 5),
+                    binding("arb_2", "client_admin", tenant, "enabled", 5),
+                    binding("arb_2", "trust_admin", "null", "enabled", 5),
+                    binding("arb_2", "trust_admin", r#""ten_b""#, "enabled", 5),
+                ],
+            ),
+        ] {
+            let id = flags[1];
+            let (printed, seen) = run("approve", flags, read, approved_entry(id, &good), false);
+            assert_eq!(printed.code, 0, "{id}: {printed:?}");
+            assert!(
+                printed.stdout.ends_with("\nresult: applied\n"),
+                "{printed:?}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            for object in bad {
+                let (printed, _) = run("approve", flags, read, approved_entry(id, &object), false);
+                assert_eq!(printed.code, 5, "{object}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{printed:?}");
+            }
+            // The plan refused at the approve (the operator, the binding or
+            // its tenant changed since).
+            let (printed, _) = run(
+                "approve",
+                flags,
+                read,
+                response("409 Conflict", r#"{"error":"not_approvable"}"#),
+                false,
+            );
+            assert_eq!(printed.code, 1, "{id}: {printed:?}");
+            assert!(
+                printed
+                    .stderr
+                    .contains("refused by the server: not_approvable\n"),
+                "{printed:?}"
+            );
+            // The same operation as a tenant's read would answer it, its
+            // digest its envelope's: never sent.
+            let placeholder = read.replace(
+                r#""tenant_id":null,"actor"#,
+                r#""tenant_id":"ten_a","actor"#,
+            );
+            let tenant = PathValue::parse("ten_a").unwrap();
+            let operation = PathValue::parse(id).unwrap();
+            let object =
+                Object::operation(placeholder.as_bytes(), Some(&tenant), &operation).unwrap();
+            let digest = recomputed_digest(&object).unwrap();
+            let scoped = placeholder.replace(flags[3], &digest);
+            let mut more = flags.to_vec();
+            more[3] = &digest;
+            more.extend(["--tenant", "ten_a"]);
+            for command in ["approve", "cancel", "reject"] {
+                let more: &[&str] = if command == "approve" {
+                    &more
+                } else {
+                    &["--operation", id, "--tenant", "ten_a"]
+                };
+                let (printed, seen) = run(command, more, &scoped, approved_entry(id, &good), false);
+                assert_eq!(printed.code, 1, "{command} {id}: {printed:?}");
+                assert!(
+                    printed.stderr.ends_with(
+                        "the operation's kind is the instance's alone, and the decision has \
+                         --tenant\n"
+                    ),
+                    "{printed:?}"
+                );
+                assert!(!seen.handshake, "{command} {id}");
+            }
         }
     }
 }

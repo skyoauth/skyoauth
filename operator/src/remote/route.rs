@@ -7,17 +7,49 @@
 //!   under `/admin/v1/tenants/{tenant}` with one;
 //! - the trust sources, which exist only under a tenant:
 //!   `GET /admin/v1/tenants/{tenant}/trust-sources` and
-//!   `.../trust-sources/{source}`.
+//!   `.../trust-sources/{source}`;
+//! - the versions of a keyset (S9b PR 2a), under a tenant too:
+//!   `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
+//!   `.../versions/{version}`;
+//! - the instance's egress allowlist (S9b PR 4a), with no tenant:
+//!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`;
+//!   and its writes (S9b PR 4b), crate-internal, each body the client's
+//!   own: `POST /admin/v1/egress-allowlist` (a create) and `PATCH
+//!   .../egress-allowlist/{entry}` (an enable or a disable);
+//! - the instance's operators, their credentials and the role bindings
+//!   (S9b PR 5a), with no tenant: `GET /admin/v1/operators` and
+//!   `.../operators/{admin}`, `.../operators/{admin}/credentials` and
+//!   `.../credentials/{credential}`, `GET /admin/v1/operator-roles` and
+//!   `.../operator-roles/{binding}`; and the role binding writes (S9b PR
+//!   5b), crate-internal, each body the client's own: `POST
+//!   /admin/v1/operator-roles` (a create) and `PATCH
+//!   .../operator-roles/{binding}` (an enable or a disable); and the two
+//!   narrowings (S9b PR 5c), crate-internal, each body exactly
+//!   `{"status":"disabled"}`: `PATCH /admin/v1/operators/{admin}` (an
+//!   operator disable) and `PATCH .../operators/{admin}/credentials/
+//!   {credential}` (a credential revocation).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
 //!   {operation}/approve`, `.../cancel` and `.../reject`, instance and
 //!   tenant.
+//! - the trust source writes (S9b PR 1b-b), crate-internal so that a body
+//!   is sent only once checked: `POST .../trust-sources` (a create),
+//!   `PATCH .../trust-sources/{source}` (an update, and the short
+//!   disable).
+//! - the keyset version writes (S9b PR 2b), crate-internal as well:
+//!   `POST .../keysets/{keyset}/versions` (a create) and
+//!   `PATCH .../versions/{version}` (an enable or a disable, its body the
+//!   client's own).
+//! - the instance security policy (S9b PR 3), a single row with no ID:
+//!   `GET /admin/v1/instance-security-policy`, and the toggle of its second
+//!   approver, crate-internal: a `PATCH` to the same path, its body the
+//!   client's own.
 //!
 //! A list sends no `limit` (the lead's ruling of 2026-12-17: the server's
 //! default page): its query is `after=<cursor>` when a cursor is given,
 //! else none. Its page is at most [`MAX_PAGE_BODY_BYTES`], a single object
-//! at most [`MAX_OBJECT_BODY_BYTES`], a decision's answer at most
+//! at most [`MAX_OBJECT_BODY_BYTES`], a write's answer at most
 //! [`MAX_WRITE_BODY_BYTES`].
 
 use super::{
@@ -28,9 +60,16 @@ use super::{
 const TENANTS: &str = "tenants";
 const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
+const KEYSETS: &str = "keysets";
+const VERSIONS: &str = "versions";
 const APPROVE: &str = "approve";
 const CANCEL: &str = "cancel";
 const REJECT: &str = "reject";
+const INSTANCE_SECURITY_POLICY: &str = "instance-security-policy";
+const EGRESS_ALLOWLIST: &str = "egress-allowlist";
+const OPERATORS: &str = "operators";
+const CREDENTIALS: &str = "credentials";
+const OPERATOR_ROLES: &str = "operator-roles";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -70,6 +109,106 @@ impl Request {
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
+    /// One page of the versions of the keyset `keyset` of `tenant`, after
+    /// the cursor `after`, if given.
+    #[must_use]
+    pub fn keyset_versions_list(
+        tenant: &PathValue,
+        keyset: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Self {
+        Self::get(
+            &versions(tenant, keyset),
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The version `version` of the keyset `keyset` of `tenant`.
+    #[must_use]
+    pub fn keyset_version(tenant: &PathValue, keyset: &PathValue, version: &PathValue) -> Self {
+        let mut segments = versions(tenant, keyset);
+        segments.push(Segment::Value(version));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the instance's egress allowlist entries, after the
+    /// cursor `after`, if given.
+    #[must_use]
+    pub fn egress_allowlist_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(EGRESS_ALLOWLIST)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The egress allowlist entry `entry`.
+    #[must_use]
+    pub fn egress_allowlist_entry(entry: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(EGRESS_ALLOWLIST), Segment::Value(entry)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// One page of the instance's operators, after the cursor `after`, if
+    /// given.
+    #[must_use]
+    pub fn operators_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATORS)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The operator `operator`.
+    #[must_use]
+    pub fn operator(operator: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATORS), Segment::Value(operator)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// One page of the credentials of the operator `operator`, after the
+    /// cursor `after`, if given.
+    #[must_use]
+    pub fn credentials_list(operator: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&credentials(operator), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The credential `credential` of the operator `operator`.
+    #[must_use]
+    pub fn credential(operator: &PathValue, credential: &PathValue) -> Self {
+        let mut segments = credentials(operator);
+        segments.push(Segment::Value(credential));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the role bindings, after the cursor `after`, if given.
+    #[must_use]
+    pub fn operator_roles_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATOR_ROLES)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The role binding `binding`.
+    #[must_use]
+    pub fn operator_role(binding: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(OPERATOR_ROLES), Segment::Value(binding)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
     /// The approve of the pending operation `operation` (the instance's
     /// without `tenant`, the tenant's with it): its body exactly
     /// `{"request_digest":"<digest>","expected_revision":<N>}`, the digest
@@ -102,6 +241,204 @@ impl Request {
         Self::decision(tenant, operation, REJECT, b"{}".to_vec())
     }
 
+    /// The create of a trust source of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/trust-sources` with `body`, the
+    /// `--body` file as [`source_body`](super::body::source_body) made it.
+    pub(crate) fn trust_source_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = scope(Some(tenant));
+        segments.push(Segment::Fixed(TRUST_SOURCES));
+        Self::post(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the trust source `source` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}` with
+    /// `body`, as for a create.
+    pub(crate) fn trust_source_update(
+        tenant: &PathValue,
+        source: &PathValue,
+        body: Vec<u8>,
+    ) -> Self {
+        let mut segments = scope(Some(tenant));
+        segments.extend([Segment::Fixed(TRUST_SOURCES), Segment::Value(source)]);
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the trust source `source` of `tenant` (public-api
+    /// API-157's exception): the update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, no other member
+    /// (one more would make it a full replace).
+    pub(crate) fn trust_source_disable(
+        tenant: &PathValue,
+        source: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!(
+            "{{\"status\":\"disabled\",\"expected_revision\":{}}}",
+            expected_revision.get()
+        );
+        Self::trust_source_update(tenant, source, body.into_bytes())
+    }
+
+    /// The create of a version of the keyset `keyset` of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` with
+    /// `body`, the `--body` file as
+    /// [`keyset_body`](super::body::keyset_body) made it.
+    pub(crate) fn keyset_version_create(
+        tenant: &PathValue,
+        keyset: &PathValue,
+        body: Vec<u8>,
+    ) -> Self {
+        Self::post(&versions(tenant, keyset), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The enable (`enabled`) or the disable of the version `version` of
+    /// the keyset `keyset` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}`
+    /// with exactly `{"status":"enabled"|"disabled","expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening` (the caller never gives it to a disable). At
+    /// most 89 bytes, far under the route's 64 KiB.
+    pub(crate) fn keyset_version_patch(
+        tenant: &PathValue,
+        keyset: &PathValue,
+        version: &PathValue,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let body = status_body(enabled, expected_revision, acknowledge_widening);
+        let mut segments = versions(tenant, keyset);
+        segments.push(Segment::Value(version));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The create of an egress allowlist entry:
+    /// `POST /admin/v1/egress-allowlist` with `body`, the client's own
+    /// ([`EgressWrite::create`](super::EgressWrite::create)).
+    pub(crate) fn egress_allowlist_create(body: Vec<u8>) -> Self {
+        Self::post(
+            &[Segment::Fixed(EGRESS_ALLOWLIST)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The enable (`enabled`) or the disable of the egress allowlist entry
+    /// `entry`: `PATCH /admin/v1/egress-allowlist/{entry}` with exactly
+    /// the keyset version enable's or disable's body
+    /// ([`Self::keyset_version_patch`]), `acknowledge_widening` never given
+    /// to a disable by the caller.
+    pub(crate) fn egress_allowlist_patch(
+        entry: &PathValue,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        Self::patch(
+            &[Segment::Fixed(EGRESS_ALLOWLIST), Segment::Value(entry)],
+            status_body(enabled, expected_revision, acknowledge_widening),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The create of a role binding: `POST /admin/v1/operator-roles` with
+    /// `body`, the client's own
+    /// ([`RoleWrite::create`](super::RoleWrite::create)).
+    pub(crate) fn operator_role_create(body: Vec<u8>) -> Self {
+        Self::post(
+            &[Segment::Fixed(OPERATOR_ROLES)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The enable (`enabled`) or the disable of the role binding `binding`:
+    /// `PATCH /admin/v1/operator-roles/{binding}` with exactly the keyset
+    /// version enable's or disable's body ([`Self::keyset_version_patch`]),
+    /// `acknowledge_widening` never given to a disable by the caller.
+    pub(crate) fn operator_role_patch(
+        binding: &PathValue,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        Self::patch(
+            &[Segment::Fixed(OPERATOR_ROLES), Segment::Value(binding)],
+            status_body(enabled, expected_revision, acknowledge_widening),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The disable of the operator `operator`: `PATCH
+    /// /admin/v1/operators/{admin}` with exactly [`DISABLED_BODY`].
+    pub(crate) fn operator_disable(operator: &PathValue) -> Self {
+        Self::patch(
+            &[Segment::Fixed(OPERATORS), Segment::Value(operator)],
+            DISABLED_BODY.to_vec(),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The revocation of the credential `credential` of the operator
+    /// `operator`: `PATCH /admin/v1/operators/{admin}/credentials/
+    /// {credential}` with exactly [`DISABLED_BODY`].
+    pub(crate) fn credential_revoke(operator: &PathValue, credential: &PathValue) -> Self {
+        let mut segments = credentials(operator);
+        segments.push(Segment::Value(credential));
+        Self::patch(&segments, DISABLED_BODY.to_vec(), MAX_WRITE_BODY_BYTES)
+    }
+
+    /// An enrollment: `POST /admin/v1/operators` with `body`, the client's
+    /// own ([`EnrollWrite::enroll`](super::EnrollWrite::enroll)).
+    pub(crate) fn operator_enroll(body: Vec<u8>) -> Self {
+        Self::post(&[Segment::Fixed(OPERATORS)], body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// A credential add of the operator `operator`: `POST
+    /// /admin/v1/operators/{admin}/credentials` with `body`, the client's
+    /// own ([`EnrollWrite::add`](super::EnrollWrite::add)).
+    pub(crate) fn credential_add(operator: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&credentials(operator), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The instance security policy, a single row with no ID:
+    /// `GET /admin/v1/instance-security-policy`.
+    #[must_use]
+    pub fn instance_security_policy() -> Self {
+        Self::get(
+            &[Segment::Fixed(INSTANCE_SECURITY_POLICY)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// The toggle of the instance security policy's second approver:
+    /// `PATCH /admin/v1/instance-security-policy` with exactly
+    /// `{"widening_second_approver":true|false,"expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening`.
+    pub(crate) fn instance_security_policy_update(
+        widening_second_approver: bool,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let acknowledgement = if acknowledge_widening {
+            ",\"acknowledge_widening\":true"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{{\"widening_second_approver\":{widening_second_approver},\"expected_revision\":{}\
+             {acknowledgement}}}",
+            expected_revision.get()
+        );
+        Self::patch(
+            &[Segment::Fixed(INSTANCE_SECURITY_POLICY)],
+            body.into_bytes(),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
     /// `POST .../operations/{operation}/{action}` with `body`.
     fn decision(
         tenant: Option<&PathValue>,
@@ -127,6 +464,56 @@ fn scope(tenant: Option<&PathValue>) -> Vec<Segment<'_>> {
     })
 }
 
+/// The segments of a keyset's versions: `tenants/{tenant}/keysets/
+/// {keyset}/versions`.
+fn versions<'a>(tenant: &'a PathValue, keyset: &'a PathValue) -> Vec<Segment<'a>> {
+    let mut segments = scope(Some(tenant));
+    segments.extend([
+        Segment::Fixed(KEYSETS),
+        Segment::Value(keyset),
+        Segment::Fixed(VERSIONS),
+    ]);
+    segments
+}
+
+/// The segments of an operator's credentials: `operators/{operator}/
+/// credentials`.
+fn credentials(operator: &PathValue) -> Vec<Segment<'_>> {
+    vec![
+        Segment::Fixed(OPERATORS),
+        Segment::Value(operator),
+        Segment::Fixed(CREDENTIALS),
+    ]
+}
+
+/// The body of an operator disable and of a credential revocation: exactly
+/// `{"status":"disabled"}`, the service's `DisableBody`
+/// (`service/src/admin_http/operators.rs`): no revision, no
+/// acknowledgement, and `"enabled"` is refused (400).
+const DISABLED_BODY: &[u8] = br#"{"status":"disabled"}"#;
+
+/// The body of an enable (`enabled`) or a disable: exactly
+/// `{"status":"enabled"|"disabled","expected_revision":N}`,
+/// `,"acknowledge_widening":true` before its `}` for
+/// `acknowledge_widening`.
+fn status_body(
+    enabled: bool,
+    expected_revision: ExpectedRevision,
+    acknowledge_widening: bool,
+) -> Vec<u8> {
+    let status = if enabled { "enabled" } else { "disabled" };
+    let acknowledgement = if acknowledge_widening {
+        ",\"acknowledge_widening\":true"
+    } else {
+        ""
+    };
+    format!(
+        "{{\"status\":\"{status}\",\"expected_revision\":{}{acknowledgement}}}",
+        expected_revision.get()
+    )
+    .into_bytes()
+}
+
 /// A list's query: the cursor alone, or nothing.
 fn cursor(after: Option<&PathValue>) -> Vec<(&'static str, &PathValue)> {
     after.map(|after| (AFTER, after)).into_iter().collect()
@@ -135,6 +522,7 @@ fn cursor(after: Option<&PathValue>) -> Vec<(&'static str, &PathValue)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::http::Method;
 
     fn value(text: &str) -> PathValue {
         PathValue::parse(text).unwrap()
@@ -149,15 +537,23 @@ mod tests {
     }
 
     // Mutants: the tenant's scope dropped or always added; a segment out
-    // of order or misspelled; the cursor not sent, sent under another
-    // name, or with a `limit`; the query's `?` or `&` wrong; the caps
-    // swapped.
+    // of order or misspelled (the egress allowlist's under a tenant, or its
+    // entry dropped; an operator's, a credential's or a binding's dropped,
+    // or the credentials not under their operator); the cursor not sent,
+    // sent under another name, or with a `limit`; the query's `?` or `&`
+    // wrong; the caps swapped.
     #[test]
     fn each_route_is_its_path_and_cursor_alone() {
         let tenant = value("ten_a");
         let op = value("op_1");
         let source = value("tsrc_1");
+        let keyset = value("kset_1");
+        let version = value("kver_1");
         let after = value("op_0-x");
+        let entry = value("egr_0-x");
+        let admin = value("adm_0-x");
+        let credential = value("crd_9");
+        let binding = value("arb_-1");
         for (request, expected, cap) in [
             (
                 Request::operations_list(None, None),
@@ -202,6 +598,81 @@ mod tests {
             (
                 Request::trust_source(&tenant, &source),
                 "GET /admin/v1/tenants/ten_a/trust-sources/tsrc_1 HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::keyset_versions_list(&tenant, &keyset, None),
+                "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::keyset_versions_list(&tenant, &keyset, Some(&after)),
+                "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::keyset_version(&tenant, &keyset, &version),
+                "GET /admin/v1/tenants/ten_a/keysets/kset_1/versions/kver_1 HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::egress_allowlist_list(None),
+                "GET /admin/v1/egress-allowlist HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::egress_allowlist_list(Some(&after)),
+                "GET /admin/v1/egress-allowlist?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::egress_allowlist_entry(&entry),
+                "GET /admin/v1/egress-allowlist/egr_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::operators_list(None),
+                "GET /admin/v1/operators HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operators_list(Some(&after)),
+                "GET /admin/v1/operators?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operator(&admin),
+                "GET /admin/v1/operators/adm_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::credentials_list(&admin, None),
+                "GET /admin/v1/operators/adm_0-x/credentials HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::credentials_list(&admin, Some(&after)),
+                "GET /admin/v1/operators/adm_0-x/credentials?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::credential(&admin, &credential),
+                "GET /admin/v1/operators/adm_0-x/credentials/crd_9 HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::operator_roles_list(None),
+                "GET /admin/v1/operator-roles HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operator_roles_list(Some(&after)),
+                "GET /admin/v1/operator-roles?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::operator_role(&binding),
+                "GET /admin/v1/operator-roles/arb_-1 HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -282,5 +753,257 @@ mod tests {
         let bytes = Request::approve(None, &op, &digest, zero).bytes("h:1", true);
         assert!(bytes.ends_with(b",\"expected_revision\":0}"));
         assert_eq!(MAX_WRITE_BODY_BYTES, 1_048_576);
+    }
+
+    // Mutants: a trust source write's method swapped (`POST` for the
+    // update or the disable, `PATCH` for the create); its tenant or source
+    // dropped from the path, or swapped; the create's body or the update's
+    // changed; the short disable's body with another member, another
+    // order, another status or without its revision; the cap not the
+    // write's.
+    #[test]
+    fn each_trust_source_write_is_its_method_path_and_body() {
+        let tenant = value("ten_a");
+        let source = value("tsrc_1");
+        let revision = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let file = br#"{"name":"x"}"#.to_vec();
+        for (request, method, target, body) in [
+            (
+                Request::trust_source_create(&tenant, file.clone()),
+                Method::Post,
+                "/admin/v1/tenants/ten_a/trust-sources",
+                r#"{"name":"x"}"#,
+            ),
+            (
+                Request::trust_source_update(&tenant, &source, file),
+                Method::Patch,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+                r#"{"name":"x"}"#,
+            ),
+            (
+                Request::trust_source_disable(&tenant, &source, revision),
+                Method::Patch,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+        ] {
+            assert_eq!(request.method(), method);
+            let method = if method == Method::Post {
+                "POST"
+            } else {
+                "PATCH"
+            };
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "{method} {target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+            assert!(!format!("{request:?}").contains("ten_a"));
+        }
+        // The shortest body: a stored source's least revision, 1.
+        let first = ExpectedRevision::parse("1").unwrap();
+        let bytes = Request::trust_source_disable(&tenant, &source, first).bytes("h:1", false);
+        assert!(bytes.ends_with(b"\r\n\r\n{\"status\":\"disabled\",\"expected_revision\":1}"));
+    }
+
+    // Mutants: a keyset version write's method swapped (`PATCH` for the
+    // create, `POST` for the enable or the disable); its tenant, keyset or
+    // version dropped from the path or swapped; its status member changed;
+    // the acknowledgement added without its flag or dropped with it, or
+    // placed elsewhere; the cap not the write's; the body over the route's
+    // 64 KiB (it cannot be).
+    #[test]
+    fn each_keyset_version_write_is_its_method_path_and_body() {
+        let (tenant, keyset, version) = (value("ten_a"), value("ks_1"), value("kv_1"));
+        let max = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let patch = |enabled, flag| {
+            Request::keyset_version_patch(&tenant, &keyset, &version, enabled, max, flag)
+        };
+        let path = "/admin/v1/tenants/ten_a/keysets/ks_1/versions";
+        let at_version = "/admin/v1/tenants/ten_a/keysets/ks_1/versions/kv_1";
+        let longest = r#"{"status":"disabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#;
+        for (request, method, target, body) in [
+            (
+                Request::keyset_version_create(&tenant, &keyset, br#"{"a":1}"#.to_vec()),
+                Method::Post,
+                path,
+                r#"{"a":1}"#,
+            ),
+            (
+                patch(true, true),
+                Method::Patch,
+                at_version,
+                r#"{"status":"enabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                patch(true, false),
+                Method::Patch,
+                at_version,
+                r#"{"status":"enabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                patch(false, false),
+                Method::Patch,
+                at_version,
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (patch(false, true), Method::Patch, at_version, longest),
+        ] {
+            assert_eq!(request.method(), method);
+            let method = if method == Method::Post {
+                "POST"
+            } else {
+                "PATCH"
+            };
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "{method} {target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+            assert!(!format!("{request:?}").contains("ks_1"));
+        }
+        // The longest body the client builds, far under the route's cap.
+        assert_eq!(longest.len(), 89);
+        assert!(longest.len() < 65_536);
+    }
+
+    // Mutants: the policy's path misspelled or under a tenant; the read
+    // not a `GET` or not of an object's cap; the toggle not a `PATCH`, its
+    // value quoted or fixed, its members in another order, the
+    // acknowledgement added without its flag, dropped with it, or placed
+    // elsewhere; the toggle's cap not the write's.
+    #[test]
+    fn each_policy_route_is_its_method_path_and_body() {
+        let read = Request::instance_security_policy();
+        assert_eq!(read.method(), Method::Get);
+        assert_eq!(
+            line(&read),
+            "GET /admin/v1/instance-security-policy HTTP/1.1"
+        );
+        assert_eq!(read.success_cap(), MAX_OBJECT_BODY_BYTES);
+        let max = ExpectedRevision::parse("9223372036854775807").unwrap();
+        let first = ExpectedRevision::parse("1").unwrap();
+        for (request, body) in [
+            (
+                Request::instance_security_policy_update(true, first, false),
+                r#"{"widening_second_approver":true,"expected_revision":1}"#,
+            ),
+            (
+                Request::instance_security_policy_update(false, max, false),
+                r#"{"widening_second_approver":false,"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::instance_security_policy_update(false, first, true),
+                r#"{"widening_second_approver":false,"expected_revision":1,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::instance_security_policy_update(true, max, true),
+                r#"{"widening_second_approver":true,"expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+        ] {
+            assert_eq!(request.method(), Method::Patch);
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "PATCH /admin/v1/instance-security-policy HTTP/1.1\r\nHost: h:1\r\nAccept: \
+                     application/json\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+        }
+    }
+
+    // Mutants: an egress or a role binding write under a tenant, or the
+    // entry or the binding dropped from the `PATCH`'s path, or one family's
+    // path given to the other; the create not a `POST` of its body as given;
+    // the status, the revision or the acknowledgement of the `PATCH`
+    // wrong; the cap not the write's. An operator disable not a `PATCH` of
+    // the operator, a revocation's credential dropped or not under its
+    // operator, either body not exactly `{"status":"disabled"}`.
+    #[test]
+    fn each_egress_write_is_its_method_path_and_body() {
+        let entry = value("egr_1");
+        let binding = value("arb_1");
+        let max = ExpectedRevision::parse("9223372036854775807").unwrap();
+        for (request, target, body) in [
+            (
+                Request::egress_allowlist_create(br#"{"a":"\u00e9"}"#.to_vec()),
+                "POST /admin/v1/egress-allowlist",
+                r#"{"a":"\u00e9"}"#,
+            ),
+            (
+                Request::egress_allowlist_patch(&entry, true, max, true),
+                "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"enabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::egress_allowlist_patch(&entry, true, max, false),
+                "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"enabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::egress_allowlist_patch(&entry, false, max, false),
+                "PATCH /admin/v1/egress-allowlist/egr_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::operator_role_create(br#"{"b":null}"#.to_vec()),
+                "POST /admin/v1/operator-roles",
+                r#"{"b":null}"#,
+            ),
+            (
+                Request::operator_role_patch(&binding, true, max, true),
+                "PATCH /admin/v1/operator-roles/arb_1",
+                r#"{"status":"enabled","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::operator_role_patch(&binding, false, max, false),
+                "PATCH /admin/v1/operator-roles/arb_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::operator_disable(&value("adm_0-x")),
+                "PATCH /admin/v1/operators/adm_0-x",
+                r#"{"status":"disabled"}"#,
+            ),
+            (
+                Request::credential_revoke(&value("adm_0-x"), &value("crd_9")),
+                "PATCH /admin/v1/operators/adm_0-x/credentials/crd_9",
+                r#"{"status":"disabled"}"#,
+            ),
+            (
+                Request::operator_enroll(br#"{"c":1}"#.to_vec()),
+                "POST /admin/v1/operators",
+                r#"{"c":1}"#,
+            ),
+            (
+                Request::credential_add(&value("adm_0-x"), br#"{"d":2}"#.to_vec()),
+                "POST /admin/v1/operators/adm_0-x/credentials",
+                r#"{"d":2}"#,
+            ),
+        ] {
+            assert_eq!(
+                String::from_utf8(request.bytes("h:1", true)).unwrap(),
+                format!(
+                    "{target} HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+            assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
+        }
     }
 }

@@ -50,13 +50,33 @@
 //! commands read (S9b, PR 1a): `remote operations list` and `get`,
 //! `remote trust-sources list` and `get`, each the instance read and then
 //! its one `GET` on the same connection, its response checked against the
-//! route's exact shape and printed. A read changes nothing: none exits 5.
+//! route's exact shape and printed. Two more read a keyset's versions
+//! (S9b, PR 2a): `remote keyset-versions list` and `get`. A read changes
+//! nothing: none exits 5.
 //! Three remote commands write (S9b, PR 1b-a): `remote operations
 //! approve`, `cancel` and `reject`, each a decision on a pending
 //! operation, sent on a second connection after the operation was read
 //! on a first one, shown for review on standard error and, for an
 //! approve, checked against `--request-digest` and
-//! `--expected-revision`.
+//! `--expected-revision`. Three more write a trust source (S9b, PR 1b-b):
+//! `remote trust-sources create`, `update` and `disable`, each the instance
+//! read and then the write on one connection, the `--body` file (create,
+//! update) checked for JSON syntax and sent as given; a write left pending
+//! for a second approver exits 0 and says it was not applied. Three more
+//! write a keyset version (S9b PR 2b): `remote keyset-versions create`,
+//! `enable` and `disable`. One more reads and one writes the instance
+//! security policy (S9b PR 3): `remote instance-security-policy get` and
+//! `update`. Two more read the egress allowlist (S9b PR 4a): `remote
+//! egress-allowlist list` and `get`; three more write it (S9b PR 4b):
+//! `create`, `enable` and `disable`. Six more read the operators, an
+//! operator's credentials and the role bindings (S9b PR 5a): `remote
+//! operators`, `remote credentials` and `remote operator-roles`, `list`
+//! and `get`; three more write a role binding (S9b PR 5b): `remote
+//! operator-roles create`, `enable` and `disable`; two more narrow (S9b PR
+//! 5c): `remote operators disable` and `remote credentials revoke`, never
+//! gated; two more widen (S9b PR 5d): `remote operators enroll` and
+//! `remote credentials add`, of an operator's public key (`--public-key`,
+//! read from its file only, never shown) and its trust anchor reference.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -98,12 +118,15 @@ mod out_file;
 mod seed_file;
 mod show;
 
+#[cfg(unix)]
+use std::{fs::File, os::fd::AsFd};
 use std::{
     io::{self, Write},
     process::ExitCode,
 };
 
 use args::Command;
+use skyoauth_operator::remote::output;
 
 /// Every check passed (for `verify-challenge`, the replacement is
 /// confirmed; for `sign`, the response is written), or the help was
@@ -116,7 +139,9 @@ const EXIT_OK: u8 = 0;
 /// catalogue error of the server, or another instance ID; for a remote
 /// decision also an approve whose operation read does not match its flags,
 /// a catalogue 4xx answered to it, and `auth_unavailable` with exactly one
-/// `Retry-After: 1` (not applied, retry later).
+/// `Retry-After: 1` (not applied, retry later); for a remote trust source
+/// write also those refusals, and a `--body` file of another syntax than
+/// one JSON object's.
 const EXIT_REFUSED: u8 = 1;
 
 /// The command line is wrong: an unknown command or flag, a flag missing,
@@ -133,7 +158,7 @@ const EXIT_USAGE: u8 = 2;
 /// after an issue whose `--out` cannot then be written). A remote decision
 /// whose review cannot be written on standard error stops there: the
 /// decision is not sent, and its message does not say it committed.
-const EXIT_IO: u8 = 3;
+const EXIT_IO: u8 = output::EXIT_IO;
 
 /// `verify-challenge`: every given check passed, but the replacement is not
 /// confirmed, since its identity, trust anchor or new recovery key was not
@@ -152,8 +177,17 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// `cancel`, `reject`) exits 5 once it was sent and no complete answer says
 /// whether it applied (`server_error`, another `auth_unavailable`, a
 /// failure or a malformed answer): the next line says to read the
-/// operation's outcome first.
-const EXIT_UNKNOWN: u8 = 5;
+/// operation's outcome first. So does a remote trust source write
+/// (`remote trust-sources create`, `update`, `disable`), a remote keyset
+/// version write (`remote keyset-versions create`, `enable`, `disable`),
+/// the policy toggle (`remote instance-security-policy update`), an egress
+/// allowlist write (`remote egress-allowlist create`, `enable`, `disable`)
+/// a role binding write (`remote operator-roles create`, `enable`,
+/// `disable`), a narrowing (`remote operators disable`, `remote
+/// credentials revoke`) and an enrollment or a credential add (`remote
+/// operators enroll`, `remote credentials add`): the next line says what to
+/// read before writing again.
+const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
 /// decision: the decision was not sent, though its reads may have been), or
@@ -298,6 +332,62 @@ fn run(command: Command) -> Outcome {
             flags.decide.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteSourceWrite(flags) => cmd_remote_status::run_source_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteSourceWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
+        #[cfg(unix)]
+        Command::RemoteKeysetWrite(flags) => cmd_remote_status::run_keyset_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteKeysetWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
+        #[cfg(unix)]
+        Command::RemotePolicyWrite(flags) => cmd_remote_status::run_policy_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemotePolicyWrite(_) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            args::RemotePolicyWrite::NAME
+        ))
+        .into(),
+        #[cfg(unix)]
+        Command::RemoteEgressWrite(flags) => cmd_remote_status::run_egress_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteEgressWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
+        #[cfg(unix)]
+        Command::RemoteRoleWrite(flags) => cmd_remote_status::run_role_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteRoleWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
+        #[cfg(unix)]
+        Command::RemoteOperatorWrite(flags) => cmd_remote_status::run_operator_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteOperatorWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
+        #[cfg(unix)]
+        Command::RemoteEnrollWrite(flags) => cmd_remote_status::run_enroll_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteEnrollWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.name()
+        ))
+        .into(),
     }
 }
 
@@ -320,6 +410,46 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::RemoteDecide(_) => Some(
             "the decision committed, but its output cannot be written: read the operation's \
              outcome with remote operations get",
+        ),
+        // Applied or pending: the server answered the write, and this text
+        // must not say which.
+        Command::RemoteSourceWrite(_) => Some(
+            "the server answered the trust source write, but its output cannot be written: list \
+             the tenant's open operations (remote operations list) and read the trust source \
+             (remote trust-sources list or get) before writing again",
+        ),
+        Command::RemoteKeysetWrite(_) => Some(
+            "the server answered the keyset version write, but its output cannot be written: \
+             list the tenant's open operations (remote operations list) and read the keyset \
+             version (remote keyset-versions list or get) before writing again",
+        ),
+        Command::RemotePolicyWrite(_) => Some(
+            "the server answered the instance security policy update, but its output cannot be \
+             written: list the instance's open operations (remote operations list) and read the \
+             policy (remote instance-security-policy get) before writing again",
+        ),
+        Command::RemoteEgressWrite(_) => Some(
+            "the server answered the egress allowlist write, but its output cannot be written: \
+             list the instance's open operations (remote operations list) and read the egress \
+             allowlist (remote egress-allowlist list or get) before writing again",
+        ),
+        Command::RemoteRoleWrite(_) => Some(
+            "the server answered the role binding write, but its output cannot be written: list \
+             the instance's open operations (remote operations list) and read the role bindings \
+             (remote operator-roles list or get) before writing again",
+        ),
+        // Never pending: the server applied the narrowing, or its re-read
+        // after a `stale_revision` found it applied already.
+        Command::RemoteOperatorWrite(_) => Some(
+            "the server answered the operator or credential write, but its output cannot be \
+             written: read the operator (remote operators get) or the credential (remote \
+             credentials get) before writing again",
+        ),
+        Command::RemoteEnrollWrite(_) => Some(
+            "the server answered the enrollment or credential add, but its output cannot be \
+             written: list the instance's open operations (remote operations list) and read the \
+             operators (remote operators list) or the operator's credentials (remote credentials \
+             list) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)
@@ -344,11 +474,43 @@ fn no_socket(command: &Command) -> Outcome {
     .into()
 }
 
-/// Writes `output` to standard output, flushed.
+/// Writes `output` to standard output, flushed ([`write_locked`]).
 fn write_output(output: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(output.as_bytes())?;
-    stdout.flush()
+    write_locked(io::stdout().lock(), output.as_bytes())
+}
+
+/// Writes `bytes` to the stream of `lock` (standard output's or standard
+/// error's, held until written), flushed, through a [`File`] of a
+/// duplicate of the stream's descriptor, not through the lock itself:
+/// `std` takes `EBADF` on these streams for success, so a descriptor open
+/// read-only would lose the result or the message without an error, and
+/// its exit code would not say so. The duplicate
+/// shares the descriptor's open file, so the bytes keep their place among
+/// the stream's others. Its error is the write's. No bytes write nothing
+/// and duplicate nothing ([`output::deliver`]), so a failure's empty output
+/// can never fail (and so never changes its exit code).
+///
+/// The standard library reopens a closed descriptor 0, 1 or 2 as
+/// `/dev/null` before `main`, so a stream closed when the command starts
+/// is seen as one redirected to `/dev/null`: its writes succeed and the
+/// bytes are discarded. Only a descriptor open read-only fails here
+/// (`EBADF`).
+#[cfg(unix)]
+fn write_locked<L: Write + AsFd>(lock: L, bytes: &[u8]) -> io::Result<()> {
+    output::deliver(bytes, |bytes| {
+        let mut file = File::from(lock.as_fd().try_clone_to_owned()?);
+        file.write_all(bytes)?;
+        file.flush()
+    })
+}
+
+/// Writes `bytes` through `lock`, flushed (no descriptor to duplicate).
+#[cfg(not(unix))]
+fn write_locked<L: Write>(mut lock: L, bytes: &[u8]) -> io::Result<()> {
+    output::deliver(bytes, |bytes| {
+        lock.write_all(bytes)?;
+        lock.flush()
+    })
 }
 
 fn main() -> ExitCode {
@@ -372,12 +534,14 @@ fn main() -> ExitCode {
             _ => {}
         }
     }
-    // The result was not delivered: exit 3, whatever it was, and say why.
-    // A write that committed says so on standard error, as does the message
+    // The result was not delivered: exit 3, whatever it was but a 5 (an
+    // unknown outcome stays one: `output::after_output`), and say why. A
+    // write that committed says so on standard error, as does the message
     // of a failure after a write that committed.
     let mut says_committed = matches!(outcome.result, Err(Failure::IoAfterCommit(_)));
-    if let Err(err) = write_output(&outcome.output) {
-        code = EXIT_IO;
+    let written = write_output(&outcome.output);
+    code = output::after_output(code, written.is_ok());
+    if let Err(err) = written {
         errors.push_str(&format!(
             "skyoauth-operator: the output cannot be written ({})\n",
             err.kind()
@@ -389,22 +553,12 @@ fn main() -> ExitCode {
         }
     }
     if !errors.is_empty() {
-        let mut stderr = io::stderr().lock();
         // Standard error is the last channel: its failure is reported by the
         // exit code alone. It never lowers a 5; and a write that committed,
         // which no channel could then say, is 5: its outcome is unknown to
-        // the operator, who must not repeat it.
-        if stderr
-            .write_all(errors.as_bytes())
-            .and_then(|()| stderr.flush())
-            .is_err()
-        {
-            if says_committed {
-                code = EXIT_UNKNOWN;
-            } else if code != EXIT_UNKNOWN {
-                code = EXIT_IO;
-            }
-        }
+        // the operator, who must not repeat it (`output::after_errors`).
+        let written = write_locked(io::stderr().lock(), errors.as_bytes()).is_ok();
+        code = output::after_errors(code, written, says_committed);
     }
     ExitCode::from(code)
 }

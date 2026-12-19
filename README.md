@@ -646,10 +646,24 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Four remote reads (Unix only), `remote operations list` and `get` and
-`remote trust-sources list` and `get`, make the same connection and
+5. Fourteen remote reads (Unix only), `remote operations list` and `get`,
+`remote trust-sources list` and `get`, `remote keyset-versions list`
+and `get`, `remote egress-allowlist list` and `get`, `remote operators
+list` and `get`, `remote credentials list` and `get` and `remote
+operator-roles list` and `get`, make the same
+connection and
 instance check, then send their one `GET` on it: the instance's
-operations, or a tenant's with `--tenant`, and a tenant's trust sources.
+operations, or a tenant's with `--tenant`, a tenant's trust sources,
+the versions of a tenant's keyset (`--tenant` and `--keyset`; each
+version's fingerprint, window, status, provenance and revision, never its
+keys), the entries of the instance's egress allowlist (a get's
+`--entry`; each entry's purpose, exact destination, status and revision),
+the instance's operators (a get's `--operator`), an operator's
+credentials (`--operator`, a get's `--credential`; each one's status and
+revocation time, a get's also its public identity and trust anchor
+reference, never key material) and the role bindings (a get's
+`--binding`; each one's operator, role, tenant or `null`, status and
+revision).
 A list prints one page and its `next`, the `--after` of the following
 page (`null` after the last); each response must be exactly its route's
 shape, at most 1 MiB. Their exit codes are those of `remote status`.
@@ -660,7 +674,57 @@ else exit 1 and the decision is not sent), then send the decision on a
 second connection to the same server certificate: exit 0 applied, 1
 refused, 6 the decision not sent, and 5 when it was sent and its outcome
 is unknown (read the operation with `remote operations get` before
-running it again). They are in
+running it again). Three trust source writes (Unix only), `remote
+trust-sources create`, `update` and `disable`, send the write on one
+connection after the instance check (create and update the `--body`
+file, a JSON object of at most 64 KiB checked for syntax only): exit 0
+when it is applied, and exit 0 too when it is pending, not applied until
+a distinct `security_admin` approves it; 1 refused, 6 not sent, 5 sent
+with its outcome unknown (reconcile as the message says before running
+it again). Three keyset version writes (Unix only), `remote
+keyset-versions create`, `enable` and `disable`, are sent the same way
+(create the `--body` file, a JSON object of at most 128 KiB checked for
+syntax only; enable and disable a `--version` at an
+`--expected-revision`, with no body file), with the same exit codes; a
+create or an enable without `--acknowledge-widening` is sent and the
+service's refusal reported (exit 1), and a disable is never gated.
+`remote instance-security-policy get` (Unix only) reads the instance
+security policy as the other reads do, and `remote
+instance-security-policy update` sets its `widening_second_approver`
+(`--widening-second-approver true|false` at an `--expected-revision`,
+with no body file) as a keyset version enable is sent, with the same
+exit codes; setting it to `false` without `--acknowledge-widening` is
+sent and the service's refusal reported (exit 1). Three egress allowlist
+writes (Unix only), `remote egress-allowlist create`, `enable` and
+`disable`, write the instance's allowlist with no `--tenant` and no body
+file (create its `--purpose`, `--exact-destination` and `--status`;
+enable and disable an `--entry` at an `--expected-revision`), with the
+same exit codes; a create (a disabled one too) or an enable without
+`--acknowledge-widening` is sent and the service's refusal reported (exit
+1), and a disable is never gated. Three role binding writes (Unix only),
+`remote operator-roles create`, `enable` and `disable`, write the role
+bindings the same way, with no body file (create its `--operator`,
+`--role` and optional `--tenant`, the binding's scope, the instance's
+without it; enable and disable a `--binding` at an
+`--expected-revision`), with the same exit codes; a create or an enable
+without `--acknowledge-widening` is sent and the service's refusal
+reported (exit 1), and a disable is never gated. Two narrowings (Unix
+only), `remote operators disable` (an `--operator`) and `remote
+credentials revoke` (a `--credential` of an `--operator`), send exactly
+`{"status":"disabled"}` the same way, with the same exit codes; neither
+is ever gated nor acknowledged; a repeat the service refuses
+(`stale_revision`) is followed by one read of the row (never a second
+`PATCH`), reported already disabled or revoked (exit 0) or, if still
+enabled, an unexpected state (exit 1); and one that would leave no
+active instance `security_admin` is refused (`conflict`). Two widenings (Unix only), `remote operators enroll` (a new
+operator and its first credential) and `remote credentials add` (a
+credential of an `--operator`), send the `--public-key` file's key (DER
+or one `PUBLIC KEY` PEM section, never a private key) and its
+`--trust-anchor-ref` the same way, with the same exit codes; either
+without `--acknowledge-widening` is sent and the service's refusal
+reported (exit 1), and no message shows the key, the file or the
+reference. A flag's value may also be given as `--flag=VALUE`, the one
+way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 
 ```bash

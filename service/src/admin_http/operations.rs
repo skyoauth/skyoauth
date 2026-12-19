@@ -618,6 +618,17 @@ mod tests {
         kind: crate::operation::OperationKind,
         plan: &serde_json::Value,
     ) -> OperationBody {
+        shared_operation_at(id, tenant_id, kind, 7, plan)
+    }
+
+    /// [`shared_operation`] at `expected_revision`.
+    fn shared_operation_at(
+        id: &str,
+        tenant_id: Option<&str>,
+        kind: crate::operation::OperationKind,
+        expected_revision: i64,
+        plan: &serde_json::Value,
+    ) -> OperationBody {
         let serde_json::Value::Object(plan) = plan else {
             panic!("a plan is an object");
         };
@@ -626,7 +637,7 @@ mod tests {
             tenant_id,
             actor_id: "adm_requester",
             kind: kind.as_str(),
-            expected_revision: 7,
+            expected_revision,
             expires_at_us: 1_790_086_400_123_456,
             plan,
         };
@@ -636,7 +647,7 @@ mod tests {
             actor_id: "adm_requester".to_owned(),
             kind,
             request_digest: envelope.digest().unwrap(),
-            expected_revision: 7,
+            expected_revision,
             expires_at_us: 1_790_086_400_123_456,
             plan: canonical_plan(plan).unwrap(),
             outcome: "pending".to_owned(),
@@ -647,14 +658,28 @@ mod tests {
     /// The remote operator client's shared bodies are, byte for byte, what
     /// the reads write: an instance operation, a tenant's (its plan with
     /// characters the writer escapes, a non-ASCII one and an integer past
-    /// 2^53), each with the real digest of its envelope, and a trust
-    /// source (`operator/tests/remote/reads.rs` parses the same text).
+    /// 2^53), each with the real digest of its envelope, a trust source,
+    /// two keyset versions, the instance security policy and a pending
+    /// toggle of it, an egress allowlist entry and a page of two, a
+    /// pending egress allowlist create and enable, an operator, a
+    /// credential, two role bindings and a page of each, and a pending role
+    /// binding create and enable
+    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// byte, so a change of the member order fails here before every client
+    /// read of the object does.
     #[test]
     fn the_shared_bodies_are_the_serializers_output() {
-        use crate::admin_http::objects::SourceObject;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::admin_http::objects::{
+            CredentialObject, CredentialSummaryObject, EgressEntryObject, KeysetVersionObject,
+            OperatorObject, PolicyObject, RoleBindingObject, SourceObject,
+        };
         use crate::operation::OperationKind;
         use crate::persistence::registry::{
-            AssertionProfile, ReplayMode, Status, TrustSource, TrustSourceKind,
+            AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRole, AdminRoleBinding,
+            AssertionProfile, EgressAllowlistEntry, EgressPurpose, InstanceSecurityPolicy,
+            ReplayMode, Status, TrustKeysetVersion, TrustSource, TrustSourceKind,
         };
         let instance = shared_operation(
             "op_instance_1",
@@ -702,10 +727,384 @@ mod tests {
             status: Status::Disabled,
             revision: 4,
         });
+        // Two keyset versions, as the versions read and every keyset write
+        // answer them (members in the struct's order, byte for byte): one
+        // expiring, enabled, its provenance with a non-ASCII character and
+        // a fraction; one with no expiry, before the epoch, disabled.
+        let members = |value: serde_json::Value| match value {
+            serde_json::Value::Object(members) => members,
+            _ => unreachable!(),
+        };
+        let version = |id: &str| TrustKeysetVersion {
+            id: id.into(),
+            tenant_id: "ten_a".into(),
+            keyset_id: "tks_1".into(),
+            public_jwks: members(serde_json::json!({"keys": [{"kty": "OKP"}]})),
+            fingerprint: "KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI".into(),
+            effective_at: UNIX_EPOCH + Duration::from_micros(1_767_225_600_000_000),
+            expires_at: Some(UNIX_EPOCH + Duration::from_micros(1_798_761_600_123_456)),
+            status: Status::Enabled,
+            provenance: members(serde_json::json!({"n": [1.5, null, {}], "by": "operator \u{e9}"})),
+            revision: 2,
+        };
+        let expiring = KeysetVersionObject::try_from(version("tkv_1")).unwrap();
+        let open = KeysetVersionObject::try_from(TrustKeysetVersion {
+            effective_at: UNIX_EPOCH - Duration::from_micros(5),
+            expires_at: None,
+            status: Status::Disabled,
+            provenance: serde_json::Map::new(),
+            revision: 1,
+            ..version("tkv_2")
+        })
+        .unwrap();
+        // The instance security policy, as its read and an applied toggle
+        // answer it (the client's CLI tests' instance ID, revision 8: one
+        // past the operations' expected revision 7), and a pending toggle to
+        // `false`.
+        let policy = PolicyObject::try_from(InstanceSecurityPolicy {
+            instance_id: "019a9f3c-5b2e-7c41-9d8e-0000000c1001".into(),
+            widening_second_approver: true,
+            single_actor_mode: true,
+            audit_sink_config_digest: Some(vec![0x0a, 0x1b, 0xff]),
+            audit_sink_validated_at: Some(
+                UNIX_EPOCH + Duration::from_micros(1_790_086_400_123_456),
+            ),
+            revision: 8,
+        })
+        .unwrap();
+        let policy_open = shared_operation(
+            "op_policy_1",
+            None,
+            OperationKind::InstanceSecurityPolicyUpdate,
+            &serde_json::json!({
+                "widening_second_approver": false,
+                "requester_credential_id": "crd_2",
+            }),
+        );
+        // An egress allowlist entry, as its read and the list answer it (its
+        // destination with characters the writer escapes and a non-ASCII
+        // one), and a page of two entries with `next` set, as the list
+        // writes a full page.
+        let egress = |id: &str, purpose, destination: &str, status, revision| {
+            EgressEntryObject::from(EgressAllowlistEntry {
+                id: id.into(),
+                purpose,
+                exact_destination: destination.into(),
+                status,
+                revision,
+            })
+        };
+        let egress_entry = egress(
+            "egr_1",
+            EgressPurpose::Jwks,
+            "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
+            Status::Enabled,
+            3,
+        );
+        let egress_page = crate::admin_http::egress::tests::page(
+            vec![
+                egress(
+                    "egr_1",
+                    EgressPurpose::OidcDiscovery,
+                    "https://issuer.example/.well-known/openid-configuration",
+                    Status::Disabled,
+                    1,
+                ),
+                egress(
+                    "egr_2",
+                    EgressPurpose::TokenReview,
+                    "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
+                    Status::Enabled,
+                    2,
+                ),
+            ],
+            Some("egr_2".into()),
+        );
+        // A pending egress allowlist create (a destination the service's
+        // rule takes, as every queued create's) and a pending enable of the
+        // page's disabled `egr_1` at its revision 1, each plan the
+        // service's own five members.
+        let egress_plan = |entry_id: &str, purpose, destination: &str, status, credential: &str| {
+            assert!(
+                crate::admin::is_valid_destination(destination),
+                "{destination}"
+            );
+            serde_json::Value::Object(
+                crate::operation::egress_plan::EgressEntryPlan {
+                    requester_credential_id: credential.into(),
+                    entry_id: entry_id.into(),
+                    entry: crate::admin::EgressEntryCreate {
+                        purpose,
+                        exact_destination: destination.into(),
+                        status,
+                    },
+                }
+                .to_plan(),
+            )
+        };
+        let egress_create = shared_operation_at(
+            "op_egress_1",
+            None,
+            OperationKind::EgressAllowlistEntryCreate,
+            0,
+            &egress_plan(
+                "egr_3",
+                EgressPurpose::Jwks,
+                "https://jwks.example/.well-known/jwks.json",
+                Status::Enabled,
+                "crd_3",
+            ),
+        );
+        let egress_enable = shared_operation_at(
+            "op_egress_2",
+            None,
+            OperationKind::EgressAllowlistEntryEnable,
+            1,
+            &egress_plan(
+                "egr_1",
+                EgressPurpose::OidcDiscovery,
+                "https://issuer.example/.well-known/openid-configuration",
+                Status::Disabled,
+                "crd_3",
+            ),
+        );
+        // The operator reads (S9b PR 5a): an operator and a page of two
+        // with `next` set, as the list writes a full page at limit 2; a
+        // revoked credential, whole, its trust anchor reference with
+        // characters the writer escapes and a non-ASCII one, and a last
+        // page of two summaries of the same operator (`next` null); an
+        // instance and a tenant role binding, and a full page of two at
+        // limit 2.
+        let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
+        let operator = |id: &str, status| {
+            OperatorObject::try_from(AdminIdentity {
+                id: id.into(),
+                status,
+                created_at: at(1_790_000_000_123_456),
+            })
+            .unwrap()
+        };
+        let summary = |id: &str, status, revoked_at| {
+            CredentialSummaryObject::try_from(AdminCredentialSummary {
+                id: id.into(),
+                admin_id: "adm_1".into(),
+                status,
+                revoked_at,
+            })
+            .unwrap()
+        };
+        let binding = |id: &str, role, tenant_id: Option<&str>, status, revision| {
+            RoleBindingObject::from(AdminRoleBinding {
+                id: id.into(),
+                admin_id: "adm_1".into(),
+                role,
+                tenant_id: tenant_id.map(Into::into),
+                status,
+                revision,
+            })
+        };
+        let operator_one = operator("adm_1", Status::Enabled);
+        // The operator as its disable answers it (S9b PR 5c); the revoked
+        // `credential` below is what a revocation answers.
+        let operator_disabled = operator("adm_1", Status::Disabled);
+        let operators_page = crate::admin_http::operators::tests::operators_page(
+            vec![
+                operator("adm_1", Status::Enabled),
+                operator("adm_2", Status::Disabled),
+            ],
+            Some("adm_2".into()),
+        );
+        let credential = CredentialObject::try_from(AdminCredential {
+            id: "crd_1".into(),
+            admin_id: "adm_1".into(),
+            public_identity:
+                "spki-sha256:280292eab9838fde657039d990410c3525af3bcf2882b2cbee438d905d6e877f"
+                    .into(),
+            trust_anchor_ref: "deployment/operator-c\u{e9}a?a=\"b\"&c=\\d".into(),
+            status: Status::Disabled,
+            revoked_at: Some(at(1_790_000_000_654_321)),
+        })
+        .unwrap();
+        let credentials_page = crate::admin_http::operators::tests::credentials_page(
+            vec![
+                summary("crd_1", Status::Disabled, Some(at(1_790_000_000_654_321))),
+                summary("crd_2", Status::Enabled, None),
+            ],
+            None,
+        );
+        let role_instance = binding("arb_1", AdminRole::SecurityAdmin, None, Status::Enabled, 1);
+        let role_tenant = binding(
+            "arb_2",
+            AdminRole::TrustAdmin,
+            Some("ten_a"),
+            Status::Disabled,
+            4,
+        );
+        let roles_page = crate::admin_http::operators::tests::roles_page(
+            vec![
+                binding("arb_1", AdminRole::SecurityAdmin, None, Status::Enabled, 1),
+                binding("arb_3", AdminRole::Auditor, None, Status::Disabled, 2),
+            ],
+            Some("arb_3".into()),
+        );
+        // A pending role binding create of the instance's scope (S9b PR 5b)
+        // and a pending enable of the tenant binding `arb_2` at its revision
+        // 4, each plan the service's own five members.
+        let binding_plan = |binding_id: &str, role, tenant_id: Option<&str>| {
+            serde_json::Value::Object(
+                crate::operation::operator_plan::BindingPlan {
+                    requester_credential_id: "crd_3".into(),
+                    binding_id: binding_id.into(),
+                    binding: crate::admin::operator::RoleBindingCreate {
+                        admin_id: "adm_1".into(),
+                        role,
+                        tenant_id: tenant_id.map(Into::into),
+                    },
+                }
+                .to_plan(),
+            )
+        };
+        let binding_create = shared_operation_at(
+            "op_binding_1",
+            None,
+            OperationKind::OperatorRoleBindingCreate,
+            0,
+            &binding_plan("arb_1", AdminRole::SecurityAdmin, None),
+        );
+        let binding_enable = shared_operation_at(
+            "op_binding_2",
+            None,
+            OperationKind::OperatorRoleBindingEnable,
+            4,
+            &binding_plan("arb_2", AdminRole::TrustAdmin, Some("ten_a")),
+        );
+        // A pending enrollment of `adm_4` and a pending credential add to
+        // `adm_1` (S9b PR 5d), each plan the service's own members, with
+        // RFC 8032's first Ed25519 test key (its base64url text has a `_`
+        // where the standard alphabet's has `/`) and a trust anchor reference with
+        // characters the writer escapes and a non-ASCII one; then what
+        // each applied write answers: the new operator with its first
+        // credential, and the new credential.
+        let key = crate::admin::OperatorKey {
+            public_key_der: [
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+                ][..],
+                &[
+                    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9,
+                    0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02,
+                    0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+                ][..],
+            ]
+            .concat(),
+            trust_anchor_ref: "deployment/operator-c\u{e9}a?a=\"b\"&c=\\d".into(),
+        };
+        let identity_of_key =
+            "spki-sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9";
+        assert_eq!(
+            crate::identity::canonical_public_identity(&key.public_key_der)
+                .unwrap()
+                .as_str(),
+            identity_of_key
+        );
+        let enroll = shared_operation_at(
+            "op_enroll_1",
+            None,
+            OperationKind::OperatorEnroll,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::operator_plan::EnrollPlan {
+                    requester_credential_id: "crd_3".into(),
+                    admin_id: "adm_4".into(),
+                    credential_id: "crd_4".into(),
+                    credential_event_id: "evt_4".into(),
+                    key: key.clone(),
+                    created_at_us: 1_790_000_000_123_456,
+                }
+                .to_plan(),
+            ),
+        );
+        let credential_add = shared_operation_at(
+            "op_credential_1",
+            None,
+            OperationKind::OperatorCredentialAdd,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::operator_plan::CredentialAddPlan {
+                    requester_credential_id: "crd_3".into(),
+                    admin_id: "adm_1".into(),
+                    credential_id: "crd_5".into(),
+                    key: key.clone(),
+                }
+                .to_plan(),
+            ),
+        );
+        let new_credential = |id: &str, admin_id: &str| AdminCredential {
+            id: id.into(),
+            admin_id: admin_id.into(),
+            public_identity: identity_of_key.into(),
+            trust_anchor_ref: key.trust_anchor_ref.clone(),
+            status: Status::Enabled,
+            revoked_at: None,
+        };
+        let enrolled = crate::admin_http::objects::EnrolledObject::new(
+            AdminIdentity {
+                id: "adm_4".into(),
+                status: Status::Enabled,
+                created_at: at(1_790_000_000_123_456),
+            },
+            new_credential("crd_4", "adm_4"),
+        )
+        .unwrap();
+        let credential_added =
+            CredentialObject::try_from(new_credential("crd_5", "adm_1")).unwrap();
         for (name, written) in [
+            ("operation_enroll", serde_json::to_string(&enroll)),
+            (
+                "operation_credential_add",
+                serde_json::to_string(&credential_add),
+            ),
+            ("enrolled", serde_json::to_string(&enrolled)),
+            ("credential_added", serde_json::to_string(&credential_added)),
+            ("operator", serde_json::to_string(&operator_one)),
+            (
+                "operator_disabled",
+                serde_json::to_string(&operator_disabled),
+            ),
+            ("operators_page", serde_json::to_string(&operators_page)),
+            ("credential", serde_json::to_string(&credential)),
+            ("credentials_page", serde_json::to_string(&credentials_page)),
+            (
+                "role_binding_instance",
+                serde_json::to_string(&role_instance),
+            ),
+            ("role_binding_tenant", serde_json::to_string(&role_tenant)),
+            ("operator_roles_page", serde_json::to_string(&roles_page)),
             ("operation_instance", serde_json::to_string(&instance)),
             ("operation_tenant", serde_json::to_string(&tenant)),
             ("trust_source", serde_json::to_string(&source)),
+            ("keyset_version", serde_json::to_string(&expiring)),
+            ("keyset_version_open", serde_json::to_string(&open)),
+            ("policy", serde_json::to_string(&policy)),
+            ("policy_open", serde_json::to_string(&policy_open)),
+            ("egress_entry", serde_json::to_string(&egress_entry)),
+            ("egress_page", serde_json::to_string(&egress_page)),
+            (
+                "operation_egress_create",
+                serde_json::to_string(&egress_create),
+            ),
+            (
+                "operation_egress_enable",
+                serde_json::to_string(&egress_enable),
+            ),
+            (
+                "operation_binding_create",
+                serde_json::to_string(&binding_create),
+            ),
+            (
+                "operation_binding_enable",
+                serde_json::to_string(&binding_enable),
+            ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

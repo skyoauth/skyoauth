@@ -60,6 +60,25 @@ impl Value {
             _ => None,
         }
     }
+
+    /// The member `name`, if the value is an object that has one (the
+    /// first of that name: a shape check refuses a name given twice).
+    #[must_use]
+    pub fn member(&self, name: &str) -> Option<&Self> {
+        match self {
+            Self::Object(members) => member_in(members, name),
+            _ => None,
+        }
+    }
+}
+
+/// The member `name` of an object's `members` ([`Value::member`]'s
+/// lookup, for a caller that holds the members alone).
+pub(crate) fn member_in<'a>(members: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    members
+        .iter()
+        .find(|(member, _)| member == name)
+        .map(|(_, value)| value)
 }
 
 /// `bytes` as one JSON value of the service's compact form; `None` for
