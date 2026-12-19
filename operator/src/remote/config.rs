@@ -128,6 +128,9 @@ pub enum ValueError {
     /// `--expected-revision` is not an integer from 0 to 2^63 - 1 in its
     /// shortest decimal form.
     ExpectedRevision,
+    /// `--trust-anchor-ref` is not 1 to 2048 bytes with no space and no
+    /// control character ([`TrustAnchorRef`]).
+    TrustAnchorRef,
 }
 
 impl fmt::Display for ValueError {
@@ -144,6 +147,7 @@ impl fmt::Display for ValueError {
             Self::ExpectedRevision => {
                 "not an integer from 0 to 9223372036854775807 in its shortest decimal form"
             }
+            Self::TrustAnchorRef => "not 1 to 2048 bytes with no space and no control character",
         })
     }
 }
@@ -369,6 +373,51 @@ impl PathValue {
     }
 
     /// The value's text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A `--trust-anchor-ref` (S9b PR 5d): a credential's trust anchor
+/// reference in the service's format, checked before any connection as the
+/// service checks it (`service/src/persistence/registry/operator.rs`,
+/// `is_valid_trust_anchor_ref`): 1 to [`MAX_TRUST_ANCHOR_REF_BYTES`] bytes,
+/// no ASCII space and no character for which [`char::is_control`] holds.
+/// Resolved nowhere (its format only). `Debug` prints the type's name only:
+/// no message echoes the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TrustAnchorRef(String);
+
+/// The longest trust anchor reference, in bytes: a copy of the service's
+/// `MAX_TRUST_ANCHOR_REF` (the `0005` column's bound).
+pub const MAX_TRUST_ANCHOR_REF_BYTES: usize = 2048;
+
+impl fmt::Debug for TrustAnchorRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrustAnchorRef(..)")
+    }
+}
+
+impl TrustAnchorRef {
+    /// The trust anchor reference of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::TrustAnchorRef`] when `text` is empty, longer than
+    /// [`MAX_TRUST_ANCHOR_REF_BYTES`], or holds a space or a control
+    /// character.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if (1..=MAX_TRUST_ANCHOR_REF_BYTES).contains(&text.len())
+            && !text.chars().any(|c| c == ' ' || c.is_control())
+        {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::TrustAnchorRef)
+        }
+    }
+
+    /// The reference's text, as given.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

@@ -91,24 +91,31 @@
 //! operations. The two narrowings (S9b PR 5c: `remote operators disable`
 //! and `remote credentials revoke`) are [`run_operator_write`]
 //! ([`write_operator`]), printed the same way; never gated, their exit 5
-//! names the row's read alone.
+//! names the row's read alone. The enrollment and the credential add (S9b
+//! PR 5d: `remote operators enroll` and `remote credentials add`) are
+//! [`run_enroll_write`] ([`write_enroll`]): the `--public-key` file is read
+//! after the credential files ([`read_public_key`]: exit 3; a key over the
+//! service's bound is sent, its 400 exit 1), printed as a role binding
+//! write's.
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, EgressWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite, ReadFailure,
-    Remote, RemoteError, Request, Reread, RoleWrite, SourceWrite, Step, Value, Waits, Written,
-    decide, read_body, read_instance_identity, read_keyset_body, read_route, reread_operator,
-    write_egress, write_keyset, write_operator, write_policy, write_role, write_source,
+    DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite,
+    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, SourceWrite, Step, Value, Waits,
+    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
+    read_route, reread_operator, write_egress, write_enroll, write_keyset, write_operator,
+    write_policy, write_role, write_source,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
         Conn, Decide, EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags, Read, RemoteDecide,
-        RemoteEgressWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite, RemoteRead,
-        RemoteRoleWrite, RemoteSourceWrite, RemoteStatus, RoleWriteFlags, SourceWriteFlags,
+        RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
+        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteSourceWrite, RemoteStatus,
+        RoleWriteFlags, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -1781,6 +1788,182 @@ fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
         (false, RemoteError::Refused("conflict")) => {
             "the write would leave no active instance security_admin, which the service refuses: \
              give that role to another operator, or another credential to this one, first"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// An enrollment or a credential add: the credential files, then the
+/// `--public-key` file (no byte of it, nor its path, is ever shown), then
+/// the instance read and the write on one connection; its answer printed
+/// as a role binding write's, the applied object as `get` prints it.
+pub fn run_enroll_write(flags: &RemoteEnrollWrite) -> Outcome {
+    let conn = &flags.conn;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let key = match read_public_key(&flags.public_key) {
+        Ok(key) => key,
+        Err(error) => return failure(error).into(),
+    };
+    let anchor = flags.trust_anchor_ref.clone();
+    let write = match &flags.operator {
+        None => EnrollWrite::enroll(&key, anchor, flags.acknowledge_widening),
+        Some(operator) => {
+            EnrollWrite::add(operator.clone(), &key, anchor, flags.acknowledge_widening)
+        }
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_enroll(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(object)) => Outcome {
+            output: shown(&object, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => enroll_written(flags, error).into(),
+    }
+}
+
+/// [`contradicted!`] for an enrollment sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const ENROLL_CONTRADICTED: &str = contradicted!(
+    "this enrollment, sent without --acknowledge-widening, with a 2xx (success) status, which \
+     it never does (it refuses every unacknowledged enrollment)",
+    "the operators with remote operators list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for a credential add sent without
+/// `--acknowledge-widening`.
+const ADD_CONTRADICTED: &str = contradicted!(
+    "this credential add, sent without --acknowledge-widening, with a 2xx (success) status, \
+     which it never does (it refuses every unacknowledged credential add)",
+    "the operator's credentials with remote credentials list (the same --operator, every page)",
+    "instance's",
+    ""
+);
+
+/// How a committed enrollment or credential add is found: by its key, the
+/// one thing a lost answer leaves to match (the IDs are the server's).
+macro_rules! key_searched {
+    ($where:literal) => {
+        concat!(
+            "Then look for a credential of this key: ",
+            $where,
+            " read each credential not known before with remote credentials get --operator=ID \
+             --credential=ID: one whose public_identity is the key's (spki-sha256: and the \
+             SHA-256 of the --public-key file's DER in lowercase hexadecimal) means the key is \
+             registered (by this write or by another: an earlier or concurrent request can send \
+             the same key and reference): do not run it again, and get independent confirmation \
+             before taking it as this write's. A key registered to any credential, revoked or not, \
+             is unique, and a retry sends the same key, so a retry never registers a second \
+             credential of it: once the first applied, a repeat applied at once is refused \
+             (conflict); but neither write has an idempotency key, and a pending request does \
+             not check the key's uniqueness, so a repeat with the gate on queues another open \
+             operation (202), even when the key is registered, whose approve is then refused \
+             (not_approvable) and which stays pending until it is cancelled, rejected or \
+             expires. With neither \
+             such a credential nor an equivalent proposal, get independent confirmation outside \
+             this command (from the instance's other operators and approvers) that no such \
+             credential was created."
+        )
+    };
+}
+
+/// What to run, after an enrollment's or a credential add's exit 5, before
+/// it is run again ("Reconcile first"), as [`role_reconcile`]. The service
+/// refuses either without `--acknowledge-widening` before it reads a row
+/// or checks the key (`service/src/admin/operator.rs`, `enroll_operator`
+/// and `add_operator_credential`: `widening_mode` first), so such a write
+/// did nothing when no 2xx status was received for it (one that was is
+/// [`ENROLL_CONTRADICTED`]'s or [`ADD_CONTRADICTED`]'s). No text shows the
+/// key, the file or the reference: the flags are named, never their
+/// values.
+const fn enroll_reconcile(flags: &RemoteEnrollWrite) -> &'static str {
+    match (flags.acknowledge_widening, &flags.operator) {
+        (false, _) => {
+            "Without --acknowledge-widening the service refuses every enrollment and every \
+             credential add before it reads a row or checks the key, so nothing was created by \
+             this command and no operation is pending from it. If the write is intended, review \
+             it, then run it with --acknowledge-widening."
+        }
+        (true, None) => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_enroll whose plan holds the --public-key file's DER as this \
+             command sent it (public_key_der, unpadded base64url) and --trust-anchor-ref \
+             (trust_anchor_ref) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its public_key_der and trust_anchor_ref (the plan adds admin_id, \
+             credential_id, credential_event_id, created_at_us and requester_credential_id). ",
+            key_searched!(
+                "list the operators with remote operators list --json, every page, then, for \
+                 each operator not known before, its credentials with remote credentials list \
+                 (that operator's --operator, every page), and"
+            ),
+            unqueued!("a pending enrollment leaves no operator")
+        ),
+        (true, Some(_)) => concat!(
+            settled!(),
+            instance_listed!(),
+            "a pending operator_credential_add whose plan holds --operator (as admin_id), the \
+             --public-key file's DER as this command sent it (public_key_der, unpadded \
+             base64url) and --trust-anchor-ref (trust_anchor_ref) ",
+            equivalent!(),
+            decoded!(),
+            " and compare its admin_id, public_key_der and trust_anchor_ref (the plan adds \
+             credential_id and requester_credential_id). ",
+            key_searched!(
+                "list the operator's credentials with remote credentials list (the same \
+                 --operator, every page), and"
+            ),
+            unqueued!("a pending add leaves no credential")
+        ),
+    }
+}
+
+/// The failure of an enrollment or a credential add, as [`role_written`]'s:
+/// exit 1 for a refusal, with the hint of a `widening_not_acknowledged`
+/// (sent without `--acknowledge-widening`) or a `conflict` (the key is
+/// registered already); exit 5 when it was sent and its outcome is
+/// unknown, with the reads that reconcile it ([`ENROLL_CONTRADICTED`],
+/// [`ADD_CONTRADICTED`]); else 6. No hint repeats a value.
+fn enroll_written(flags: &RemoteEnrollWrite, error: RemoteError) -> Failure {
+    let name = flags.name();
+    let message = format!("{name}: {error}");
+    if let RemoteError::WriteFailed(ReadFailure::Unacknowledged) = error {
+        let text = if flags.operator.is_some() {
+            ADD_CONTRADICTED
+        } else {
+            ENROLL_CONTRADICTED
+        };
+        return Failure::Unknown(message).with_line(text);
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(enroll_reconcile(flags));
+    }
+    let hint = match &error {
+        // The widening hint repeats with the flag: never once it was given.
+        RemoteError::Refused("widening_not_acknowledged") if !flags.acknowledge_widening => {
+            "this write widens access: review it, then repeat with --acknowledge-widening"
+        }
+        RemoteError::Refused("conflict") => {
+            "a credential of this key exists already, revoked or not (a key's public_identity is \
+             unique); if an earlier attempt may have committed, find it (remote credentials list \
+             and get)"
         }
         _ => return refused(name, error),
     };

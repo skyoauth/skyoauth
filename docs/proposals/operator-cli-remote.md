@@ -448,7 +448,8 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   `disable` since S9b PR 5b; the operator's disable and the credential's
   revoke `PATCH`es are `remote operators disable` and `remote credentials
   revoke` since S9b PR 5c; the enrolment and the credential add (the two
-  `POST`s) have no command yet.
+  `POST`s) are `remote operators enroll` and `remote credentials add`
+  since S9b PR 5d.
 - **The egress allowlist** (the instance's, `EGRESS_READ_ROUTES` and the
   writes of `service/src/admin_http/egress.rs`): `GET` and `POST
   /admin/v1/egress-allowlist` (the page of entries; a create) and `GET`
@@ -3049,6 +3050,165 @@ have none, OQ-IR-16). Where the note was silent, PR 5c decided
   the shapes in `remote/reads.rs` (`Object::is_operator`,
   `Object::is_credential`); the commands share `remote status`'s binary
   file.
+
+### S9b PR 5d, enrollment and credential add, as built
+
+Built: `remote operators enroll CONN --public-key FILE
+--trust-anchor-ref REF [--acknowledge-widening]` and `remote credentials
+add CONN --operator ID --public-key FILE --trust-anchor-ref REF
+[--acknowledge-widening]`, over `POST /admin/v1/operators` and `POST
+/admin/v1/operators/{admin}/credentials`
+(`service/src/admin_http/operators.rs`, `enroll` l.214 and
+`add_credential` l.259; `service/src/admin/operator.rs`,
+`enroll_operator` l.738 and `add_operator_credential` l.802), one
+connection each as PR 5b's: the instance read, then the write with
+`Connection: close`, the write class's waits. Both widen and are gated.
+Where the note was silent, PR 5d decided **(pick)**:
+
+- **The body is the client's own**: exactly
+  `{"public_key_der":K,"trust_anchor_ref":T}`, then
+  `,"acknowledge_widening":true` with the flag (the service's `KeyBody`,
+  `operators.rs` l.68, `deny_unknown_fields`, its key canonical unpadded
+  base64url): `K` the key's DER in that form, `T` the reference as a JSON
+  string (RFC 8785's escapes).
+- **The `--public-key` file**: read as `--body` is (a regular file, not a
+  symbolic link, at most 64 KiB, checked before its contents are read;
+  its owner and mode unchecked: it holds no secret), then its contents:
+  DER, or exactly one `PUBLIC KEY` PEM section and no other text, decoded;
+  either way one parse of the DER as a `SubjectPublicKeyInfo` outline
+  (`remote/der.rs`, `is_spki`), so a private key's DER is never sent
+  either. Exit 3, with a fixed text and nothing sent: an empty file, a
+  private key's section (any label ending in `PRIVATE KEY`), a second
+  section, text before or after the section, another label, a body that
+  is not base64, a DER that is not such an outline, a file over 64 KiB,
+  one that is not a regular file. The DER's length has no client bound
+  but the file's cap (the lead's ruling on PR 5d): the 4096-byte bound
+  is the service's (`MAX_SPKI_DER_BYTES`, `service/src/identity.rs`
+  l.200; `IdentityError::TooLarge`, 400 `invalid_request` by
+  `from_identity`, `service/src/admin_http/error.rs` l.213-221), checked
+  after authorization and the acknowledgement's gate, so a client usage
+  error would come before them. Such a key is sent, and its 400 is the
+  ordinary refusal (exit 1, no hint). Whether the key is taken stays the
+  service's check, before any ID is generated
+  (`service/src/admin/operator.rs`, module docs l.149-164): a key
+  `canonical_public_identity` refuses (`check_key`, l.452: an empty or
+  over-long DER, one that is not a key's outline or not a key the
+  service accepts), or whose algorithm the deployment's signature
+  algorithm policy refuses (`AlgorithmRefused`), is 400
+  `invalid_request` (exit 1), so a pending request is refused before its
+  operation exists; at an approve, a policy that has refused the plan
+  key's algorithm since is 409 `not_approvable` (exit 1), and the
+  operation stays pending. The public identity the credential must carry
+  is the client's derivation (`crate::identity::public_identity_of_spki`:
+  `spki-sha256:` and the DER's SHA-256 in lowercase hexadecimal); a DER
+  over the service's bound has none, so no applied or pending answer is
+  taken for it (exit 5).
+- **`--trust-anchor-ref`** is checked as the service checks it
+  (`is_valid_trust_anchor_ref`,
+  `service/src/persistence/registry/operator.rs` l.464): 1 to 2048 bytes,
+  no ASCII space and no character for which `char::is_control` holds,
+  else exit 2 with a fixed text that never shows the value.
+- **The order of the service's checks** (read for this PR): the request
+  layer (400: the body), authorization (an instance `security_admin`),
+  then the acknowledgement (`widening_mode`, `service/src/admin/mod.rs`
+  l.919: 422 `widening_not_acknowledged` before any row is read or the key
+  checked), then the key, the reference and the algorithm policy
+  (`check_key`, `check_policy`; an add first reads the operator,
+  `check_credential_add` l.547: 404 `not_found`), then 201 applied (a
+  registered key: 409 `conflict`), or 202 pending when the gate is on
+  (the key's uniqueness unchecked until the approve).
+- **The answer matrix** (anything else of a 2xx is exit 5 of the route's
+  shape):
+
+  | Write | Applied (exit 0) | Pending (exit 0) |
+  |---|---|---|
+  | enroll | 201, exactly `{"operator":<operator>,"credential":<credential>}` (`EnrolledObject`, `service/src/admin_http/objects.rs` l.339), each of PR 5a's shape: the operator `enabled`, the credential's `admin_id` its `id` | 202, an `operator_enroll` operation of the instance, `expected_revision` 0, its own `revision` 1, its plan the service's seven members (`EnrollPlan`, `service/src/operation/operator_plan.rs` l.86), `public_key_der` the body's text byte for byte, `trust_anchor_ref` the one sent |
+  | add | 201, the credential, `admin_id` the `--operator` | 202, an `operator_credential_add` operation, as above, its plan the five members of `CredentialAddPlan` (l.144), `admin_id` the `--operator` |
+
+  Either credential must be `enabled`, its `revoked_at` `null`, its
+  `public_identity` the key's and its `trust_anchor_ref` the one sent. The
+  IDs are the server's: their shape only is checked. A 2xx (success)
+  status, whole or failed after its status line, to a write sent without
+  `--acknowledge-widening` contradicts the service: exit 5. A 202 to an
+  acknowledged write is never a contradiction.
+- **Approve** (`remote/decide.rs`, `is_of_kind`): an approve of either
+  kind needs `--expected-revision` 0 (the plans' `expected_revision`),
+  and its plan must be exactly the service's members, the IDs stored IDs
+  (`admin_id` an operator's), `created_at_us` a 64-bit integer, the key
+  canonical unpadded base64url of 1 to 4096 bytes. An enroll's object:
+  the operator's `id` the plan's `admin_id`, `enabled`, its `created_at`
+  the plan's `created_at_us` (`apply_operator_enroll`,
+  `service/src/operation/approval.rs` l.1035), the credential's `id` the
+  plan's `credential_id`, of that operator, of the plan key's identity
+  and the plan's reference, `enabled` and unrevoked. An add's: the
+  credential, as an enroll's, of the plan's `admin_id`. Both kinds are
+  instance-only (`Mismatch::Scope` with `--tenant`).
+- **Refusals** (exit 1, the service's code): `widening_not_acknowledged`
+  adds the widening hint only when the write was sent without the flag;
+  `conflict` adds that a credential of this key exists already (a key's
+  `public_identity` is unique, `service/migrations/0005_operator.sql`
+  l.127) and to find it (`remote credentials list` and `get`); 404 (an
+  add: no such operator), 400 and any other code add nothing. No hint
+  repeats a value.
+- **Reconcile (exit 5)**: without the flag, the service refused the write
+  before it read a row, so nothing was created and nothing is pending
+  (unless a 2xx was received: the contradiction's text, to read the
+  operators, or the `--operator`'s credentials, and the instance's open
+  operations, and get independent confirmation before any retry). With
+  the flag: settle (a minimum, not proof), list the instance's open
+  operations with `--json` and decode each plan, an equivalent proposal
+  being one of the kind whose plan holds the key as sent, the reference
+  and (an add) the `--operator`; then look for a credential of this key
+  (by its `public_identity`) among the operators' credentials not known
+  before (each operator's list, every page): one means the key is
+  registered, by this write or by another (an earlier or concurrent
+  request can send the same key and reference), so do not run it again,
+  and get independent confirmation before taking it as this write's;
+  then the unqueued last words. A key registered to any
+  credential, revoked or not, is unique (`AlreadyExists` naming
+  `admin_credential_public_identity_key`), and a retry sends the same
+  key, so a retry never registers a second credential of it. Neither
+  write has an idempotency key: once the first applied, a repeat applied
+  at once is refused `conflict`; a pending request does not check the
+  uniqueness, so a repeat with the gate on (multi-actor) queues another
+  open operation (202), even when the key is registered, whose approve is
+  refused 409 `not_approvable` (`service/src/admin_http/error.rs`,
+  `from_approval`, `AlreadyExists`), the operation staying pending until
+  it is cancelled, rejected or expires. An output that cannot be written
+  after the answer is exit 3 with the line to list the operations and
+  read the operators or credentials.
+- **No leak**: no error holds a byte of the key file, its base64, its
+  path, the reference, the answer or the command line; the endpoint and
+  the instance IDs are never shown. The reference and the identity are
+  printed only on exit 0, as the server's object holds them.
+- **The shared bodies**: `enrolled` (`adm_4` with `crd_4`),
+  `credential_added` (`crd_5` of `adm_1`), `operation_enroll` and
+  `operation_credential_add`, of RFC 8032's first Ed25519 test key and a
+  reference with characters the writer escapes, compared byte for byte in
+  `the_shared_bodies_are_the_serializers_output`.
+- **Where the code is**: `remote/enroll_write.rs` (`EnrollWrite`,
+  `write_enroll`, `KeyPlan`), the routes in `remote/route.rs`
+  (`operator_enroll`, `credential_add`), the file in
+  `remote/credential.rs` (`read_public_key`), the reference in
+  `remote/config.rs` (`TrustAnchorRef`); the commands share `remote
+  status`'s binary file.
+
+Beyond the note, accepted by the lead (PR 5d's review):
+
+- **(a) The outline check**: a `--public-key` DER that is not one
+  `SubjectPublicKeyInfo` outline is exit 3 with nothing sent, so a
+  private key in DER form (PKCS#8 or any other) is never sent; the
+  service would refuse it too, but only after it arrived.
+- **(b) The approve's revision**: an approve of either kind requires
+  `--expected-revision` 0, the revision the service queues both at
+  (their rows have none): an approved object at any other is not of the
+  kind (`is_of_kind`, exit 5), as an operation read at another is not
+  the service's.
+- **(c) The enroll's reconcile**: the search for a credential of this key
+  goes by its `public_identity` among the credentials of the operators
+  not known before, whatever its reference; such a credential means the
+  key is registered (by this write or by another), never credited to this
+  invocation without independent confirmation.
 
 ## S9c, the signer seam
 

@@ -74,7 +74,9 @@
 //! and `get`; three more write a role binding (S9b PR 5b): `remote
 //! operator-roles create`, `enable` and `disable`; two more narrow (S9b PR
 //! 5c): `remote operators disable` and `remote credentials revoke`, never
-//! gated.
+//! gated; two more widen (S9b PR 5d): `remote operators enroll` and
+//! `remote credentials add`, of an operator's public key (`--public-key`,
+//! read from its file only, never shown) and its trust anchor reference.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -181,9 +183,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// the policy toggle (`remote instance-security-policy update`), an egress
 /// allowlist write (`remote egress-allowlist create`, `enable`, `disable`)
 /// a role binding write (`remote operator-roles create`, `enable`,
-/// `disable`) and a narrowing (`remote operators disable`, `remote
-/// credentials revoke`): the next line says what to read before writing
-/// again.
+/// `disable`), a narrowing (`remote operators disable`, `remote
+/// credentials revoke`) and an enrollment or a credential add (`remote
+/// operators enroll`, `remote credentials add`): the next line says what to
+/// read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -377,6 +380,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteEnrollWrite(flags) => cmd_remote_status::run_enroll_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteEnrollWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.name()
+        ))
+        .into(),
     }
 }
 
@@ -433,6 +444,12 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the operator or credential write, but its output cannot be \
              written: read the operator (remote operators get) or the credential (remote \
              credentials get) before writing again",
+        ),
+        Command::RemoteEnrollWrite(_) => Some(
+            "the server answered the enrollment or credential add, but its output cannot be \
+             written: list the instance's open operations (remote operations list) and read the \
+             operators (remote operators list) or the operator's credentials (remote credentials \
+             list) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

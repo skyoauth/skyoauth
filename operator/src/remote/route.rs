@@ -388,6 +388,19 @@ impl Request {
         Self::patch(&segments, DISABLED_BODY.to_vec(), MAX_WRITE_BODY_BYTES)
     }
 
+    /// An enrollment: `POST /admin/v1/operators` with `body`, the client's
+    /// own ([`EnrollWrite::enroll`](super::EnrollWrite::enroll)).
+    pub(crate) fn operator_enroll(body: Vec<u8>) -> Self {
+        Self::post(&[Segment::Fixed(OPERATORS)], body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// A credential add of the operator `operator`: `POST
+    /// /admin/v1/operators/{admin}/credentials` with `body`, the client's
+    /// own ([`EnrollWrite::add`](super::EnrollWrite::add)).
+    pub(crate) fn credential_add(operator: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&credentials(operator), body, MAX_WRITE_BODY_BYTES)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -969,6 +982,16 @@ mod tests {
                 Request::credential_revoke(&value("adm_0-x"), &value("crd_9")),
                 "PATCH /admin/v1/operators/adm_0-x/credentials/crd_9",
                 r#"{"status":"disabled"}"#,
+            ),
+            (
+                Request::operator_enroll(br#"{"c":1}"#.to_vec()),
+                "POST /admin/v1/operators",
+                r#"{"c":1}"#,
+            ),
+            (
+                Request::credential_add(&value("adm_0-x"), br#"{"d":2}"#.to_vec()),
+                "POST /admin/v1/operators/adm_0-x/credentials",
+                r#"{"d":2}"#,
             ),
         ] {
             assert_eq!(

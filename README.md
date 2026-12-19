@@ -716,7 +716,14 @@ is ever gated nor acknowledged; a repeat the service refuses
 (`stale_revision`) is followed by one read of the row (never a second
 `PATCH`), reported already disabled or revoked (exit 0) or, if still
 enabled, an unexpected state (exit 1); and one that would leave no
-active instance `security_admin` is refused (`conflict`). A flag's value may also be given as `--flag=VALUE`, the one
+active instance `security_admin` is refused (`conflict`). Two widenings (Unix only), `remote operators enroll` (a new
+operator and its first credential) and `remote credentials add` (a
+credential of an `--operator`), send the `--public-key` file's key (DER
+or one `PUBLIC KEY` PEM section, never a private key) and its
+`--trust-anchor-ref` the same way, with the same exit codes; either
+without `--acknowledge-widening` is sent and the service's refusal
+reported (exit 1), and no message shows the key, the file or the
+reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. They are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 

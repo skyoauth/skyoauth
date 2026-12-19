@@ -1072,8 +1072,9 @@ fn is(value: &Value, kind: Kind) -> bool {
 }
 
 /// Whether `text` is an integer in its shortest form (no fraction, no
-/// exponent, no `-0`) that a 64-bit signed integer holds.
-fn is_integer(text: &str) -> bool {
+/// exponent, no `-0`) that a 64-bit signed integer holds. An enrollment
+/// plan's `created_at_us` too ([`super::enroll_write`]).
+pub(super) fn is_integer(text: &str) -> bool {
     let digits = text.strip_prefix('-').unwrap_or(text);
     let shortest = match digits.as_bytes() {
         [b'0'] => text == "0",

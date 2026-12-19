@@ -205,17 +205,19 @@ fn each_operator_read_takes_its_own_flags_each_once() {
             );
         }
     }
-    // No other command: the enrollment and the credential add are later
-    // PRs' (the role binding writes are `remote_role_writes`'s, the
-    // operator disable and the credential revocation
-    // `remote_operator_writes`'s).
+    // No other command (the role binding writes are `remote_role_writes`'s,
+    // the operator disable and the credential revocation
+    // `remote_operator_writes`'s, the enrollment and the credential add
+    // `remote_enroll_writes`').
     for family in ["operators", "credentials", "operator-roles"] {
         for command in [
             "create", "enroll", "add", "disable", "enable", "revoke", "update", "delete", "List",
         ] {
             if (family == "operator-roles" && ["create", "enable", "disable"].contains(&command))
                 || (family, command) == ("operators", "disable")
+                || (family, command) == ("operators", "enroll")
                 || (family, command) == ("credentials", "revoke")
+                || (family, command) == ("credentials", "add")
             {
                 continue;
             }
