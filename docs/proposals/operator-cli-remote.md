@@ -3160,7 +3160,11 @@ Where the note was silent, PR 5d decided **(pick)**:
   being one of the kind whose plan holds the key as sent, the reference
   and (an add) the `--operator`; then look for a credential of this key
   (by its `public_identity`) among the operators' credentials not known
-  before; then the unqueued last words. A key registered to any
+  before (each operator's list, every page): one means the key is
+  registered, by this write or by another (an earlier or concurrent
+  request can send the same key and reference), so do not run it again,
+  and get independent confirmation before taking it as this write's;
+  then the unqueued last words. A key registered to any
   credential, revoked or not, is unique (`AlreadyExists` naming
   `admin_credential_public_identity_key`), and a retry sends the same
   key, so a retry never registers a second credential of it. Neither
@@ -3202,8 +3206,9 @@ Beyond the note, accepted by the lead (PR 5d's review):
   the service's.
 - **(c) The enroll's reconcile**: the search for a credential of this key
   goes by its `public_identity` among the credentials of the operators
-  not known before; a credential of this key under another reference
-  counts as registered by another write, not as this one applied.
+  not known before, whatever its reference; such a credential means the
+  key is registered (by this write or by another), never credited to this
+  invocation without independent confirmation.
 
 ## S9c, the signer seam
 

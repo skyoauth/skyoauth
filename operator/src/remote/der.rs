@@ -603,4 +603,39 @@ mod tests {
             assert_eq!(element(bad), None, "{bad:02x?}");
         }
     }
+
+    // Mutants: `is_spki` taking an element after the key's BIT STRING (its
+    // `only` made a `take`), or any first element as the algorithm (its
+    // SEQUENCE tag unchecked).
+    #[test]
+    fn a_public_key_is_one_algorithm_and_one_bit_string() {
+        let algorithm = tlv(SEQUENCE, &tlv(OBJECT_IDENTIFIER, ID_ED25519));
+        let key = tlv(BIT_STRING, &[0; 33]);
+        let spki = |elements: &[&[u8]]| tlv(SEQUENCE, &elements.concat());
+        assert!(is_spki(&spki(&[&algorithm, &key])));
+        for (name, der) in [
+            (
+                "an element after the BIT STRING",
+                spki(&[&algorithm, &key, &tlv(NULL, &[])]),
+            ),
+            ("a second BIT STRING", spki(&[&algorithm, &key, &key])),
+            ("an INTEGER first", spki(&[&tlv(INTEGER, &[0]), &key])),
+            (
+                "an OCTET STRING first",
+                spki(&[&tlv(OCTET_STRING, &algorithm), &key]),
+            ),
+            ("no algorithm", spki(&[&key])),
+            (
+                "an OCTET STRING key",
+                spki(&[&algorithm, &tlv(OCTET_STRING, &[0; 33])]),
+            ),
+            (
+                "a byte after it",
+                [spki(&[&algorithm, &key]), vec![0]].concat(),
+            ),
+            ("a PKCS#8 key", ed25519(32)),
+        ] {
+            assert!(!is_spki(&der), "{name}");
+        }
+    }
 }

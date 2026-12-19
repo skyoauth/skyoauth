@@ -311,7 +311,8 @@ fn a_public_key_file_is_der_or_one_public_key_pem_section() {
 
 // Mutants: a private key's section, a second section, text before or after
 // the section, another label, a body not base64, a DER with a trailing
-// byte or of a private key, an empty file taken for a key; a file over
+// byte or of a private key (bare, or in a `PUBLIC KEY` section), an empty
+// file taken for a key; a file over
 // 64 KiB or a directory read; a refusal's text showing a byte of the
 // file, its base64, its name or its path.
 #[test]
@@ -324,10 +325,21 @@ fn a_file_not_a_public_key_is_refused_with_a_fixed_text() {
         0x20,
     ];
     private_der.extend_from_slice(&DER[12..]);
+    // That private key's DER under a `PUBLIC KEY` label: its outline read
+    // all the same (48 bytes: no padding).
+    let disguised = pem(
+        "PUBLIC KEY",
+        &base64url(&private_der).replace('-', "+").replace('_', "/"),
+    );
     let mut trailing = DER.to_vec();
     trailing.push(0);
     let cases: Vec<(&str, Vec<u8>, CredentialError)> = vec![
         ("empty", Vec::new(), not_key(PublicKeyProblem::Empty)),
+        (
+            "disguised.pem",
+            disguised.into_bytes(),
+            not_key(PublicKeyProblem::NotSpki),
+        ),
         (
             "private.pem",
             pem("PRIVATE KEY", PEM_BODY).into_bytes(),

@@ -94,8 +94,9 @@
 //! names the row's read alone. The enrollment and the credential add (S9b
 //! PR 5d: `remote operators enroll` and `remote credentials add`) are
 //! [`run_enroll_write`] ([`write_enroll`]): the `--public-key` file is read
-//! after the credential files ([`read_public_key`]: exit 3, or 2 for a key
-//! larger than the service takes), printed as a role binding write's.
+//! after the credential files ([`read_public_key`]: exit 3; a key over the
+//! service's bound is sent, its 400 exit 1), printed as a role binding
+//! write's.
 
 use std::io::{self, Write as _};
 
@@ -1864,8 +1865,9 @@ macro_rules! key_searched {
             " read each credential not known before with remote credentials get --operator=ID \
              --credential=ID: one whose public_identity is the key's (spki-sha256: and the \
              SHA-256 of the --public-key file's DER in lowercase hexadecimal) means the key is \
-             registered (by this write if its trust_anchor_ref is --trust-anchor-ref, else by \
-             another): do not run it again. A key registered to any credential, revoked or not, \
+             registered (by this write or by another: an earlier or concurrent request can send \
+             the same key and reference): do not run it again, and get independent confirmation \
+             before taking it as this write's. A key registered to any credential, revoked or not, \
              is unique, and a retry sends the same key, so a retry never registers a second \
              credential of it: once the first applied, a repeat applied at once is refused \
              (conflict); but neither write has an idempotency key, and a pending request does \
@@ -1909,8 +1911,8 @@ const fn enroll_reconcile(flags: &RemoteEnrollWrite) -> &'static str {
              credential_id, credential_event_id, created_at_us and requester_credential_id). ",
             key_searched!(
                 "list the operators with remote operators list --json, every page, then, for \
-                 each operator not known before, its credentials with remote credentials list, \
-                 and"
+                 each operator not known before, its credentials with remote credentials list \
+                 (that operator's --operator, every page), and"
             ),
             unqueued!("a pending enrollment leaves no operator")
         ),

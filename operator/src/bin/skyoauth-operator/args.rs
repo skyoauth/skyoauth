@@ -1388,7 +1388,6 @@ pub struct RemoteEnrollWrite {
 
 impl RemoteEnrollWrite {
     /// The command, as messages name it.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub const fn name(&self) -> &'static str {
         if self.operator.is_some() {
             "remote credentials add"

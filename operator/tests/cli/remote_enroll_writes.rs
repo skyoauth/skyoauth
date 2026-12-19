@@ -596,7 +596,8 @@ mod unix {
     // credential of another key, reference or operator taken; the
     // reconcile of such an answer not the acknowledged write's (the plan's
     // members, the search by public_identity, the uniqueness and the
-    // idempotency clauses).
+    // idempotency clauses; a credential of the key credited to this
+    // invocation).
     #[test]
     fn a_plan_or_an_object_not_of_what_was_sent_is_exit_5() {
         let other_key = {
@@ -651,7 +652,10 @@ mod unix {
             for text in [
                 kind,
                 "whose public_identity is the key's (spki-sha256: and the SHA-256 of the \
-                 --public-key file's DER in lowercase hexadecimal)",
+                 --public-key file's DER in lowercase hexadecimal) means the key is registered \
+                 (by this write or by another: an earlier or concurrent request can send the \
+                 same key and reference): do not run it again, and get independent \
+                 confirmation before taking it as this write's.",
                 "A key registered to any credential, revoked or not, is unique, and a retry \
                  sends the same key, so a retry never registers a second credential of it: once \
                  the first applied, a repeat applied at once is refused (conflict); but neither \
@@ -780,7 +784,8 @@ mod unix {
         }
         assert!(enrolled.stderr.contains(
             "list the operators with remote operators list --json, every page, then, for each \
-             operator not known before, its credentials with remote credentials list"
+             operator not known before, its credentials with remote credentials list (that \
+             operator's --operator, every page), and"
         ));
         assert!(
             enrolled
@@ -800,10 +805,15 @@ mod unix {
         );
     }
 
-    // Mutants: a file that is not one public key read as one, or refused
-    // with another text or exit; the file read after the connection (a
-    // request sent); a refusal showing the file's path, name, bytes or
-    // base64, or the reference.
+    /// A PKCS#8 Ed25519 private key's DER (of [`DER`]'s key bytes) as a
+    /// PEM section's body: under a `PUBLIC KEY` label, it is still refused.
+    const DISGUISED: &str = "MC4CAQAwBQYDK2VwBCIEINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+
+    // Mutants: a file that is not one public key read as one (a private
+    // key's DER in a PUBLIC KEY section among them), or refused with
+    // another text or exit; the file read after the connection (a request
+    // sent); a refusal showing the file's path, name, bytes or base64, or
+    // the reference.
     #[test]
     fn a_key_file_not_a_public_key_is_refused_before_any_connection() {
         let fixture = tls_fixture();
@@ -813,6 +823,12 @@ mod unix {
         trailing.push(0);
         let cases: Vec<(&str, Vec<u8>, i32, &str)> = vec![
             ("empty", Vec::new(), 3, "the file is empty"),
+            (
+                "disguised",
+                pem("PUBLIC KEY", DISGUISED).into_bytes(),
+                3,
+                "not a DER SubjectPublicKeyInfo (nor one PUBLIC KEY PEM section)",
+            ),
             (
                 "private",
                 pem("PRIVATE KEY", PEM_BODY).into_bytes(),
@@ -865,7 +881,7 @@ mod unix {
                 // first.
                 let arguments = widening(command, super::ENDPOINT, [&ca, &cert, &key], &flags);
                 let mut needles = hidden(&files, &path, true);
-                needles.push("zq".to_owned());
+                needles.extend(["zq".to_owned(), "MC4C".to_owned()]);
                 let printed = remote(&arguments, &needles);
                 assert_eq!(
                     printed,

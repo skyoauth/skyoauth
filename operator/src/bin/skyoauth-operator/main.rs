@@ -385,7 +385,7 @@ fn run(command: Command) -> Outcome {
         #[cfg(not(unix))]
         Command::RemoteEnrollWrite(flags) => Failure::Usage(format!(
             "{} needs a Unix system: the first release is Linux only",
-            flags.write.name()
+            flags.name()
         ))
         .into(),
     }
