@@ -671,11 +671,26 @@ public_identity and trust_anchor_ref are not compared. A 202, whole or
 failed after its status line, contradicts the service: exit 5. The waits
 are those of cancel and reject, the exit codes those of the role binding
 writes (not_found: no such operator or credential, or a credential of
-another operator; stale_revision: already disabled or revoked;
-conflict: it would leave no active instance security_admin). Exit 5:
+another operator; conflict: it would leave no active instance
+security_admin). Both are state-idempotent: on a refusal
+stale_revision the command reads the row once more (a GET on a second
+connection, as get does; the PATCH is never sent again) and prints it
+as get prints it: already disabled or revoked, then result:
+already_disabled (or already_revoked), exit 0; still enabled (or not
+revoked), then result: unexpected_state and exit 1 with the line
+unexpected state: still enabled after stale_revision (not revoked, for
+a credential disabled without revoked_at), never retried; a re-read
+that fails exits as a read's failure (1 refused, else 6), after the
+stale_revision, never 0. Exit 5:
 wait until the request has settled (a minimum, not proof), then read the
 operator or the credential (remote operators get, remote credentials
-get): a repeat is refused stale_revision, so that read is enough.
+get): a repeat is refused stale_revision and then reported already
+disabled or revoked (exit 0), so that read is enough. If
+--operator is the operator of the --cert credential, or --credential is
+that credential, this CONN is refused (unauthenticated) once the write
+applied, a repeat too (not stale_revision): read with another instance
+security_admin's CONN; that refusal itself shows the credential is no
+longer usable, as an applied write leaves it.
 
 remote operators enroll and remote credentials add widen: an enroll
 creates an operator and its first credential, an add another credential
@@ -727,7 +742,8 @@ read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist or role binding write, an
 enrollment or a credential add: the same; an operator disable or a
-credential revocation: applied), or the help was printed; 1 refused
+credential revocation: applied, or already so after stale_revision),
+or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before

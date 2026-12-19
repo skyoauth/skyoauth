@@ -102,10 +102,10 @@ use std::io::{self, Write as _};
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
     DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite,
-    ReadFailure, Remote, RemoteError, Request, RoleWrite, SourceWrite, Step, Value, Waits, Written,
-    decide, read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
-    write_egress, write_enroll, write_keyset, write_operator, write_policy, write_role,
-    write_source,
+    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, SourceWrite, Step, Value, Waits,
+    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
+    read_route, reread_operator, write_egress, write_enroll, write_keyset, write_operator,
+    write_policy, write_role, write_source,
 };
 
 use crate::{
@@ -1612,6 +1612,7 @@ fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
 /// An operator disable or a credential revocation: the credential files,
 /// then the instance read and the write on one connection; its answer
 /// printed as a role binding write's, the applied row as `get` prints it.
+/// A `stale_revision` re-reads the row ([`stale_reread`]).
 pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
     let conn = &flags.conn;
     let write = match &flags.write {
@@ -1637,11 +1638,59 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
             output: shown(&row, conn.json, "applied"),
             result: Ok(()),
         },
-        Ok(Written::Pending(operation)) => Outcome {
-            output: pending(&operation, conn.json),
-            result: Ok(()),
-        },
+        // Never returned for a narrowing (its 202 is an error,
+        // `OperatorWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => operator_written(
+            &flags.write,
+            RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending),
+        )
+        .into(),
+        Err(RemoteError::Refused("stale_revision")) => {
+            stale_reread(conn, &remote, &write, &flags.write)
+        }
         Err(error) => operator_written(&flags.write, error).into(),
+    }
+}
+
+/// A narrowing refused `stale_revision` (lead, 2026-12-11): both writes
+/// are state-idempotent, so the row is re-read on a second connection
+/// ([`reread_operator`], a `GET`: the `PATCH` is never sent again) and
+/// its current state reported. Already disabled (or revoked): the row as
+/// `get` prints it, `result: already_disabled` (`already_revoked`), exit
+/// 0. Not so: the row, `result: unexpected_state` and exit 1 with the
+/// unexpected state's line, no retry. A re-read that fails is a read's
+/// failure (1 refused, else 6), after the `stale_revision`, never a
+/// success; no message holds a byte of the answer.
+fn stale_reread(
+    conn: &Conn,
+    remote: &Remote<'_>,
+    write: &OperatorWrite,
+    flags: &OperatorWriteFlags,
+) -> Outcome {
+    let name = flags.name();
+    let stale = format!("{name}: refused by the server: stale_revision");
+    match reread_operator(remote, write, &mut |step| progress(conn, step)) {
+        Ok((row, Reread::Narrowed)) => {
+            let result = match flags {
+                OperatorWriteFlags::Disable { .. } => "already_disabled",
+                OperatorWriteFlags::Revoke { .. } => "already_revoked",
+            };
+            Outcome {
+                output: shown(&row, conn.json, result),
+                result: Ok(()),
+            }
+        }
+        Ok((row, state)) => Outcome {
+            output: shown(&row, conn.json, "unexpected_state"),
+            result: Err(
+                Failure::Refused(stale).with_line(if state == Reread::Unrevoked {
+                    "unexpected state: not revoked after stale_revision"
+                } else {
+                    "unexpected state: still enabled after stale_revision"
+                }),
+            ),
+        },
+        Err(error) => refused(&format!("{stale}; its re-read"), error).into(),
     }
 }
 
@@ -1671,7 +1720,11 @@ const CREDENTIAL_REVOKE_PENDING: &str = contradicted!(
 /// ("Reconcile first"), as a role binding disable's: neither write is ever
 /// gated, so none is queued, and the service refuses a repeat of an
 /// applied one (`stale_revision`: the row has no revision, its status is
-/// what moved), so the row's read settles it.
+/// what moved), so the row's read settles it. A narrowing of the caller's
+/// own `--cert` credential (its operator disabled, or that credential
+/// revoked) leaves it unusable: the service answers its next
+/// instance-identity read `unauthenticated` (401), so that read is made
+/// with another instance `security_admin`'s credential.
 const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
     match write {
         OperatorWriteFlags::Disable { .. } => concat!(
@@ -1680,7 +1733,12 @@ const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
              its status disabled means the operator is disabled (by this write or by another): \
              do not run it again; enabled means the write was not applied and may be run again. \
              A disable is never gated: it is never queued, so no operations list is needed, and \
-             a repeat of an applied disable is refused (stale_revision), so this read is enough."
+             a repeat of an applied disable is refused (stale_revision) and then reported \
+             already_disabled (exit 0), so this read is enough. \
+             If --operator is the operator of the --cert credential, this CONN is refused \
+             (unauthenticated) once the disable applied, a repeat too (not stale_revision): read \
+             with another instance security_admin's CONN; that refusal itself shows the \
+             credential is no longer usable, as an applied disable leaves it."
         ),
         OperatorWriteFlags::Revoke { .. } => concat!(
             settled!(),
@@ -1689,16 +1747,21 @@ const fn operator_reconcile(write: &OperatorWriteFlags) -> &'static str {
              credential is revoked (by this write or by another): do not run it again; revoked_at \
              null means the write was not applied and may be run again. A revocation is never \
              gated: it is never queued, so no operations list is needed, and a repeat of an \
-             applied revocation is refused (stale_revision), so this read is enough."
+             applied revocation is refused (stale_revision) and then reported already_revoked \
+             (exit 0), so this read is enough. If \
+             --credential is the --cert credential, this CONN is refused (unauthenticated) once \
+             the revocation applied, a repeat too (not stale_revision): read with another \
+             instance security_admin's CONN; that refusal itself shows the credential is no \
+             longer usable, as an applied revocation leaves it."
         ),
     }
 }
 
 /// The failure of a narrowing, as [`role_written`]'s: exit 1 for a
-/// refusal, with the hint of a `stale_revision` (the row is disabled or
-/// revoked already) or a `conflict` (it would leave no active instance
-/// `security_admin`); exit 5 when it was sent and its outcome is unknown,
-/// with the read that reconciles it ([`OPERATOR_DISABLE_PENDING`],
+/// refusal, with the hint of a `conflict` (it would leave no active
+/// instance `security_admin`; a `stale_revision` is [`stale_reread`]'s);
+/// exit 5 when it was sent and its outcome is unknown, with the read that
+/// reconciles it ([`OPERATOR_DISABLE_PENDING`],
 /// [`CREDENTIAL_REVOKE_PENDING`] for a 202); else 6. No hint repeats an
 /// ID, and none is of a widening: nothing here is acknowledged.
 fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
@@ -1717,14 +1780,6 @@ fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
         return Failure::Unknown(message).with_line(operator_reconcile(write));
     }
     let hint = match (disable, &error) {
-        (true, RemoteError::Refused("stale_revision")) => {
-            "the operator is already disabled (the service refuses a repeat): read it with remote \
-             operators get"
-        }
-        (false, RemoteError::Refused("stale_revision")) => {
-            "the credential is already revoked (the service refuses a repeat): read it with \
-             remote credentials get"
-        }
         (true, RemoteError::Refused("conflict")) => {
             "the write would leave no active instance security_admin, which the service refuses: \
              give that role to another operator first"

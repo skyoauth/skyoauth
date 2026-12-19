@@ -8,8 +8,10 @@
 //! write class's waits; and the help. Unix: against `exchange`'s
 //! in-process TLS server, each write's exact body, the applied row and
 //! `result: applied` (`--json` too); a 202 exit 5; each refusal's hint;
-//! each unknown outcome's reconcile; exit 3 when the output cannot be
-//! written. Every run is checked as `super::remote::remote` checks one.
+//! a `stale_revision`'s re-read of the row (one `PATCH` only), its state
+//! and its failures; each unknown outcome's reconcile; exit 3 when the
+//! output cannot be written. Every run is checked as
+//! `super::remote::remote` checks one.
 
 use std::ffi::OsString;
 
@@ -97,7 +99,8 @@ const REFUSED_ID: &str = "is refused: not 1 to 128 bytes of 0-9, a-z, _ and -";
 // Mutants: a required flag made optional; an ID not checked as a path
 // value; the `--flag=VALUE` form refused; `--acknowledge-widening` or
 // another write's flag taken (`--binding`, `--expected-revision`,
-// `--status`; `--credential` on a disable); the waits of another class.
+// `--status`; `--credential` on a disable; `--tenant` on either); the
+// waits of another class.
 #[test]
 fn each_narrowing_takes_its_own_flags() {
     assert_eq!(remote(&unread("disable", &DISABLE), &[]), parsed("disable"));
@@ -156,6 +159,8 @@ fn each_narrowing_takes_its_own_flags() {
         ("disable", &DISABLE, "--expected-revision"),
         ("disable", &DISABLE, "--status"),
         ("disable", &DISABLE, "--after"),
+        ("disable", &DISABLE, "--binding"),
+        ("disable", &DISABLE, "--tenant"),
         ("revoke", &REVOKE, "--binding"),
         ("revoke", &REVOKE, "--expected-revision"),
         ("revoke", &REVOKE, "--tenant"),
@@ -202,7 +207,18 @@ fn the_help_shows_the_narrowings() {
         "remote operators disable and remote credentials revoke narrow: each sends\nexactly \
          {\"status\":\"disabled\"} (PATCH)",
         "A 202, whole or\nfailed after its status line, contradicts the service: exit 5.",
-        "an operator disable or a\ncredential revocation: applied)",
+        "an operator disable or a credential revocation: applied, or\nalready so after \
+         stale_revision)",
+        "stale_revision the command reads the row once more (a GET on a second\nconnection, as \
+         get does; the PATCH is never sent again)",
+        "result:\nalready_disabled (or already_revoked), exit 0; still enabled (or not\nrevoked), \
+         then result: unexpected_state and exit 1 with the line\nunexpected state: still enabled \
+         after stale_revision",
+        "If\n--operator is the operator of the --cert credential, or --credential is\nthat \
+         credential, this CONN is refused (unauthenticated) once the write\napplied, a repeat \
+         too (not stale_revision): read with another instance\nsecurity_admin's CONN; that \
+         refusal itself shows the credential is no\nlonger usable, as an applied write leaves \
+         it.\n",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -408,10 +424,6 @@ mod unix {
         }
     }
 
-    const DISABLED_ALREADY: &str = "the operator is already disabled (the service refuses a \
-                                    repeat): read it with remote operators get";
-    const REVOKED_ALREADY: &str = "the credential is already revoked (the service refuses a \
-                                   repeat): read it with remote credentials get";
     const LAST_ADMIN: &str = "the write would leave no active instance security_admin, which the \
                               service refuses: give that role to another operator first";
     const LAST_CREDENTIAL: &str = "the write would leave no active instance security_admin, \
@@ -420,24 +432,23 @@ mod unix {
 
     // Mutants: a refusal printed without its hint, or with the other
     // command's; a hint on a refusal that has none (`not_found`,
-    // `invalid_request`, `widening_not_acknowledged`); a refusal taken as
-    // exit 5 or 6; another instance written to.
+    // `forbidden`, `unauthenticated`); a refusal taken as exit 5 or 6;
+    // another instance written to.
     #[test]
     fn each_refusal_of_a_narrowing_has_its_exit_and_hint() {
-        let stale = ("409 Conflict", "stale_revision");
         let conflict = ("409 Conflict", "conflict");
         let missing = ("404 Not Found", "not_found");
-        let invalid = ("400 Bad Request", "invalid_request");
-        let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
+        let forbidden = ("403 Forbidden", "forbidden");
+        let unauthenticated = ("401 Unauthorized", "unauthenticated");
         for (command, (status, code), hint) in [
-            ("disable", stale, Some(DISABLED_ALREADY)),
-            ("revoke", stale, Some(REVOKED_ALREADY)),
             ("disable", conflict, Some(LAST_ADMIN)),
             ("revoke", conflict, Some(LAST_CREDENTIAL)),
             ("disable", missing, None),
             ("revoke", missing, None),
-            ("disable", invalid, None),
-            ("revoke", widening, None),
+            ("disable", forbidden, None),
+            ("revoke", forbidden, None),
+            ("disable", unauthenticated, None),
+            ("revoke", unauthenticated, None),
         ] {
             let (printed, seen) = run(command, &[], error(status, code));
             let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
@@ -468,6 +479,203 @@ mod unix {
         assert_eq!(seen.requests.len(), 1);
     }
 
+    /// Runs `command` against a server whose first connection answers the
+    /// instance read, then the write `409 stale_revision`, and whose second
+    /// answers `reread`, one response per request: the run, and the
+    /// requests each connection saw. Exactly one `PATCH` reached it.
+    fn run_stale(command: &str, more: &[&str], reread: Vec<Vec<u8>>) -> (Run, Vec<Vec<String>>) {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    error("409 Conflict", "stale_revision"),
+                ]),
+            ),
+            Script::Tls(good_server(&fixture), Reply::Exchanges(reread)),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let own: &[&str] = if command == "disable" {
+            &DISABLE
+        } else {
+            &REVOKE
+        };
+        let arguments = narrowing(
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            &[own, more].concat(),
+        );
+        let mut hidden = files.hidden.clone();
+        hidden.push(host);
+        hidden.push(OTHER_INSTANCE.to_owned());
+        let printed = remote(&arguments, &hidden);
+        let seen: Vec<Vec<String>> = server
+            .seen_each()
+            .iter()
+            .map(|seen| {
+                seen.requests
+                    .iter()
+                    .map(|request| String::from_utf8(request.clone()).unwrap())
+                    .collect()
+            })
+            .collect();
+        let patches = seen
+            .iter()
+            .flatten()
+            .filter(|request| request.starts_with("PATCH "))
+            .count();
+        assert_eq!(patches, 1, "{seen:?}");
+        (printed, seen)
+    }
+
+    /// The re-read's row, as the fixture's: `adm_1` (disabled) or `crd_1`
+    /// of `adm_1` (revoked), with `status` (and `revoked_at`) replaced.
+    fn row(command: &str, narrowed: bool) -> String {
+        if command == "disable" {
+            let row = shared("operator_disabled");
+            if narrowed {
+                row
+            } else {
+                row.replace("\"disabled\"", "\"enabled\"")
+            }
+        } else {
+            let row = shared("credential");
+            if narrowed {
+                row
+            } else {
+                row.replace("\"disabled\"", "\"enabled\"")
+                    .replace("1790000000654321", "null")
+            }
+        }
+    }
+
+    // Mutants (lead, 2026-12-11): a `stale_revision` given its old hint,
+    // or re-read with a second `PATCH`, or on the write's connection; the
+    // re-read not a `GET` of the write's own row; a row already narrowed
+    // reported `applied` or as a failure, one still enabled reported a
+    // success, without its row or its line; another result's name.
+    #[test]
+    fn a_stale_revision_rereads_the_row_and_reports_its_state() {
+        for command in ["disable", "revoke"] {
+            let path = if command == "disable" {
+                "/admin/v1/operators/adm_1"
+            } else {
+                "/admin/v1/operators/adm_1/credentials/crd_1"
+            };
+            let already = if command == "disable" {
+                "already_disabled"
+            } else {
+                "already_revoked"
+            };
+            // The row as `get` prints it, `"result"` the state's.
+            let shown = |row: &str, result: &str| {
+                let mut shown: Value = serde_json::from_str(row).unwrap();
+                shown["result"] = result.into();
+                shown
+            };
+            let narrowed = row(command, true);
+            let reread = || vec![kept_identity(INSTANCE), response("200 OK", &narrowed)];
+            let (printed, seen) = run_stale(command, &[], reread());
+            assert_eq!(printed.code, 0, "{command}: {printed:?}");
+            assert!(printed.stderr.is_empty(), "{printed:?}");
+            assert!(
+                printed.stdout.starts_with("id: \"")
+                    && printed.stdout.ends_with(&format!("\nresult: {already}\n")),
+                "{printed:?}"
+            );
+            assert_eq!(seen[0].len(), 2);
+            assert!(seen[0][1].starts_with("PATCH "), "{seen:?}");
+            assert_eq!(seen[1].len(), 2);
+            assert!(
+                seen[1][0].starts_with("GET /admin/v1/instance-identity HTTP/1.1\r\n"),
+                "{seen:?}"
+            );
+            assert!(
+                seen[1][1].starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+                "{seen:?}"
+            );
+            let (printed, _) = run_stale(command, &["--json"], reread());
+            assert_eq!(printed.code, 0, "{command}: {printed:?}");
+            let printed: Value = serde_json::from_str(&printed.stdout).unwrap();
+            assert_eq!(printed, shown(&narrowed, already), "{command}");
+            let enabled = row(command, false);
+            let reread = || vec![kept_identity(INSTANCE), response("200 OK", &enabled)];
+            let line = format!(
+                "skyoauth-operator: {}: refused by the server: stale_revision\nunexpected state: \
+                 still enabled after stale_revision\n",
+                name(command)
+            );
+            let (printed, seen) = run_stale(command, &[], reread());
+            assert_eq!(printed.code, 1, "{command}: {printed:?}");
+            assert_eq!(printed.stderr, line, "{command}");
+            assert!(
+                printed.stdout.starts_with("id: \"")
+                    && printed.stdout.ends_with("\nresult: unexpected_state\n"),
+                "{printed:?}"
+            );
+            assert_eq!(seen[1].len(), 2);
+            let (printed, _) = run_stale(command, &["--json"], reread());
+            assert_eq!((printed.code, &printed.stderr), (1, &line), "{command}");
+            let printed: Value = serde_json::from_str(&printed.stdout).unwrap();
+            assert_eq!(printed, shown(&enabled, "unexpected_state"), "{command}");
+        }
+    }
+
+    // Mutants: a re-read's refusal or failure reported as a success, or
+    // without the `stale_revision` before it; a refused re-read taken for
+    // exit 6, an off-shape one for exit 1; an answer's byte in the
+    // message.
+    #[test]
+    fn a_failed_reread_is_never_a_success() {
+        for command in ["disable", "revoke"] {
+            let stale = format!(
+                "skyoauth-operator: {}: refused by the server: stale_revision; its re-read: ",
+                name(command)
+            );
+            // The credential no longer usable at the re-read's instance
+            // read (the caller's own, made unusable in between): exit 1.
+            let (printed, seen) = run_stale(
+                command,
+                &[],
+                vec![response(
+                    "401 Unauthorized",
+                    "{\"error\":\"unauthenticated\"}",
+                )],
+            );
+            assert_eq!(
+                printed,
+                Run {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{stale}refused by the server: unauthenticated\n"),
+                },
+                "{command}"
+            );
+            assert_eq!(seen[1].len(), 1);
+            // The other command's row, or a row of another ID: exit 6.
+            let other = if command == "disable" {
+                row("revoke", true)
+            } else {
+                row("disable", true)
+            };
+            for body in [other, row(command, true).replace("adm_1", "adm_2")] {
+                let (printed, _) = run_stale(
+                    command,
+                    &[],
+                    vec![kept_identity(INSTANCE), response("200 OK", &body)],
+                );
+                assert_eq!(printed.code, 6, "{command}: {printed:?}");
+                assert!(printed.stdout.is_empty(), "{printed:?}");
+                assert!(printed.stderr.starts_with(&stale), "{printed:?}");
+                assert!(!printed.stderr.contains("adm_"), "{printed:?}");
+            }
+        }
+    }
+
     // Mutants: an unknown outcome without the read that reconciles it, or
     // with the other command's; the settle wait or the stale clause
     // dropped; an operations list or a widening clause added; an answer of
@@ -487,7 +695,12 @@ mod unix {
                  or by another): do not run it again; enabled means the write was not applied \
                  and may be run again. A disable is never gated: it is never queued, so no \
                  operations list is needed, and a repeat of an applied disable is refused \
-                 (stale_revision), so this read is enough.\n"
+                 (stale_revision) and then reported already_disabled (exit 0), so this read is \
+                 enough. If --operator is the operator of the --cert credential, this CONN is \
+                 refused (unauthenticated) once the disable applied, a repeat too (not \
+                 stale_revision): read with another instance security_admin's CONN; that refusal \
+                 itself shows the credential is no longer usable, as an applied disable leaves \
+                 it.\n"
             ),
             "{disabled:?}"
         );
@@ -502,7 +715,12 @@ mod unix {
                  another): do not run it again; revoked_at null means the write was not applied \
                  and may be run again. A revocation is never gated: it is never queued, so no \
                  operations list is needed, and a repeat of an applied revocation is refused \
-                 (stale_revision), so this read is enough.\n"
+                 (stale_revision) and then reported already_revoked (exit 0), so this read is \
+                 enough. If --credential is the --cert credential, this CONN is refused \
+                 (unauthenticated) once the revocation applied, a repeat too (not \
+                 stale_revision): read with another instance security_admin's CONN; that refusal \
+                 itself shows the credential is no longer usable, as an applied revocation leaves \
+                 it.\n"
             ),
             "{printed:?}"
         );
