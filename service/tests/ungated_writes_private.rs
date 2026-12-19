@@ -880,13 +880,16 @@ admin/workload.rs | pub async fn update_tenant( | append_event | 1
 admin/workload.rs | pub async fn update_tenant( | update_tenant | 2
 admin/workload.rs | pub async fn add_service_identity_resource_server( | add_service_identity_resource_server | 2
 admin/workload.rs | pub async fn add_service_identity_resource_server( | append_event | 1
-admin/workload.rs | pub async fn create_service_grant( | append_event | 1
-admin/workload.rs | pub async fn create_service_grant( | create_service_grant | 2
+admin/workload.rs | async fn append_applied( | append_event | 1
+admin/workload.rs | pub async fn create_service_grant( | create_service_grant | 1
+admin/workload.rs | pub async fn create_service_grant( | request_pending | 1
+admin/workload.rs | pub(crate) async fn apply_grant_create( | create_service_grant | 1
 admin/workload.rs | pub async fn create_service_principal( | append_event | 2
 admin/workload.rs | pub async fn create_service_principal( | create_principal | 1
 admin/workload.rs | pub async fn create_service_principal( | create_service_identity | 1
-admin/workload.rs | pub async fn delete_service_grant( | append_event | 1
-admin/workload.rs | pub async fn delete_service_grant( | delete_service_grant | 2
+admin/workload.rs | pub async fn delete_service_grant( | delete_service_grant | 1
+admin/workload.rs | pub async fn delete_service_grant( | request_pending | 1
+admin/workload.rs | pub(crate) async fn apply_grant_delete( | delete_service_grant | 1
 admin/workload.rs | pub async fn create_principal_binding( | append_event | 1
 admin/workload.rs | pub async fn create_principal_binding( | create_principal_binding | 2
 admin/workload.rs | pub async fn update_principal_binding( | append_event | 1
@@ -901,8 +904,10 @@ admin/workload.rs | pub async fn disable_service_identity( | append_event | 1
 admin/workload.rs | pub async fn disable_service_identity( | disable_status | 1
 admin/workload.rs | pub async fn remove_service_identity_resource_server( | append_event | 1
 admin/workload.rs | pub async fn remove_service_identity_resource_server( | remove_service_identity_resource_server | 2
-admin/workload.rs | pub async fn update_service_grant( | append_event | 1
-admin/workload.rs | pub async fn update_service_grant( | update_service_grant | 2
+admin/workload.rs | pub async fn update_service_grant( | request_pending | 1
+admin/workload.rs | pub async fn update_service_grant( | update_service_grant | 1
+admin/workload.rs | pub(crate) async fn apply_grant_update( | update_service_grant | 1
+admin/workload.rs | use super::operator::request_pending; | request_pending | 1
 admin/workload.rs | pub async fn update_service_identity( | append_event | 1
 admin/workload.rs | pub async fn update_service_identity( | update_service_identity | 2
 admin/workload.rs | pub async fn add_service_grant_binding( | add_service_grant_binding | 2

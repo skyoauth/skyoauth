@@ -505,7 +505,10 @@ paths (`trust/source.rs`:347-379) and the approve's tenant re-read
 domain row instead. S3c-0 reconciles them before any kind lands
 (**pick**): the tenant row is taken once, `FOR SHARE`, after the operator
 rows, the operation row (an approve) and the policy row and before every
-`0002` to `0004` domain row, and never again in a stronger mode (the
+`0002` to `0004` domain row (the policy row only where the kind reads it:
+the grant kinds' approve takes none, README item 3 takes it for the
+signature-policy kinds only, and the second approver at the approve is
+their gate; S3c-3a, lead 2026-12-19), and never again in a stronger mode (the
 operation insert's foreign-key check and the audit append take
 `FOR KEY SHARE` on it, which `FOR SHARE` covers); every other domain row
 keeps the `0005` order (tables by name, rows by key), in the modes of
