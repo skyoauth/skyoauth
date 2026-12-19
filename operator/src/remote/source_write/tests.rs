@@ -2,6 +2,7 @@ use super::*;
 use crate::remote::{
     body::FlagMember,
     http::{MAX_WRITE_BODY_BYTES, Method},
+    reads::off_digests,
 };
 
 fn value(text: &str) -> PathValue {
@@ -593,7 +594,8 @@ fn a_pending_update_is_of_the_source_its_plan_names() {
 // Mutants: a 202 taken as applied; a pending answer of 200 or 201
 // accepted; the operation's kind, tenant,
 // outcome or (an update's) expected revision not checked, or its shape not
-// held to the operation read's (an empty `id` taken).
+// held to the operation read's (an empty `id`, or an empty or malformed
+// `request_digest`, taken).
 #[test]
 fn a_pending_answer_is_a_202_of_the_writes_operation() {
     let created = operation("ten_a", CREATE_KIND, "0", "pending");
@@ -668,6 +670,16 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             "{status} {}",
             String::from_utf8_lossy(&body)
         );
+    }
+    // An empty or malformed `request_digest`, none the service writes.
+    for (write, good) in [(create(true), &created), (update(true), &updated)] {
+        for operation in off_digests(good) {
+            assert_eq!(
+                write.answer(202, &pending(&operation)).unwrap_err(),
+                SHAPE,
+                "{operation}"
+            );
+        }
     }
 }
 

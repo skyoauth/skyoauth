@@ -1,6 +1,6 @@
 use super::*;
 use crate::remote::http::{MAX_WRITE_BODY_BYTES, Method};
-use crate::remote::reads::MAX_DESTINATION_BYTES;
+use crate::remote::reads::{MAX_DESTINATION_BYTES, off_digests};
 
 const DESTINATION: &str = "https://idp.example/.well-known/openid-configuration";
 
@@ -254,7 +254,8 @@ fn an_applied_status_write_is_its_entry_at_the_successor() {
 }
 
 // Mutants: the pending operation's kind, tenant, outcome, own revision or
-// `expected_revision` not checked, an empty `id` taken; the plan's members
+// `expected_revision` not checked, an empty `id` or an empty or malformed
+// `request_digest` taken; the plan's members
 // not compared with those sent (a create) or its entry with `--entry` (an
 // enable); the plan taken in another form.
 #[test]
@@ -327,14 +328,17 @@ fn a_pending_write_is_its_instance_operation() {
 /// `good` (a pending operation) made off-shape in the ways common to both
 /// kinds.
 fn common_bad(good: &str) -> Vec<String> {
-    vec![
+    let mut bad = vec![
         good.replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#),
         good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
         good.replace(r#""id":"op_1""#, r#""id":"""#),
         good.replace(r#"\"requester_credential_id\":\"crd_1\","#, ""),
         good.replace(r#"\"crd_1\""#, r#"\"\""#),
-    ]
+    ];
+    // An empty or malformed `request_digest`, none the service writes.
+    bad.extend(off_digests(good));
+    bad
 }
 
 // Mutants: a pending plan's `entry_id` or `requester_credential_id` taken

@@ -1,5 +1,6 @@
 use super::*;
 use crate::remote::http::{MAX_WRITE_BODY_BYTES, Method};
+use crate::remote::reads::off_digests;
 
 fn value(text: &str) -> PathValue {
     PathValue::parse(text).unwrap()
@@ -231,7 +232,8 @@ fn an_applied_add_is_the_new_credential_of_the_operator() {
 }
 
 // Mutants: the operation's kind, outcome, revision, expected revision or
-// scope not checked, an empty `id` taken; the plan not of its kind's
+// scope not checked, an empty `id` or an empty or malformed
+// `request_digest` taken; the plan not of its kind's
 // exact members (missing, added, out of order), its IDs or `created_at_us`
 // not checked; its key not the one sent byte for byte, its reference not
 // the one sent, an add's `admin_id` not the `--operator`.
@@ -285,6 +287,8 @@ fn a_pending_write_is_the_operation_of_what_was_sent() {
         } else {
             bad.push(operation(kind, &plan(kind, "adm_3"), 0));
         }
+        // An empty or malformed `request_digest`, none the service writes.
+        bad.extend(off_digests(&operation(kind, &good, 0)));
         for operation in bad {
             assert_eq!(
                 write.answer(202, &pending(&operation)).err(),

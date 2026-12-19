@@ -1519,7 +1519,7 @@ named by its title there, with the row "S9b closing" as their index):
 
 | Owner | Rows |
 | --- | --- |
-| coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: compare a pending create's plan with the body"; "Operator remote instance-security-policy: check the pending operation's request_digest, and borrow in decide.rs"; "Operator remote egress allowlist writes: a predictable refusal's message, and one argument builder for the CLI tests"; "Operator remote egress writes: tests with answers the service cannot produce"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
+| coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: compare a pending create's plan with the body"; "Operator remote egress allowlist writes: a predictable refusal's message, and one argument builder for the CLI tests"; "Operator remote egress writes: tests with answers the service cannot produce"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
 | TEST | "Operator remote trust-source approve check against the real service"; "Operator remote trust-source writes: a real-router test"; "Operator remote keyset-version writes: a real-router test"; "Operator remote instance-security-policy: a real-router test for get and update"; "Operator remote egress allowlist: a drift check and a real-listener test"; "Operator remote operator, credential and role binding reads: a drift check and a real-listener test" (its (c) the role binding writes); "Operator remote decisions: what 1b-a left open" (b); "Operator remote keyset-version reads: open" (g); the real-listener test of the 5c and 5d writes, in no row but "S9b closing" |
 | lead or user | Open question 4, the exit code of a pending gated write (the user; the lead interim stands); open question 3, the S9c adapters (the user); open question 8, the identity the commands show (not ruled); keep-alive in the contract (open question 6); "Operator remote trust-source writes: what 1b-b left open" (questions for the lead) |
 
@@ -1580,10 +1580,21 @@ PR 1a decided **(pick)**:
   a boolean or `null`, `proof_bounds` an object of any members or `null`.
   The closed sets are checked: an operation's `outcome`, a source's
   `kind`, `assertion_profile`, `replay_mode` and `status`. An operation's
-  `kind`, `plan` (a string) and `request_digest` are not parsed further.
+  `kind` and `plan` (a string) are not parsed further.
   Since hardening batch 1 an operation's `id` is a stored ID (1 to 255
   bytes, no NUL, the column's bound), in a list and in a write's pending
   answer: an empty one is of another shape (exit 6, a write's exit 5).
+  Since the digest-shape PR (lead ruling 2026-12-19) an operation's
+  `request_digest` is the text the service writes there, in a `get`, a
+  list and a write's pending answer alike: canonical unpadded base64url
+  of the stored 32 bytes, 43 characters of `A-Z`, `a-z`, `0-9`, `-` and
+  `_`, the last one of `AEIMQUYcgkosw048` (the rule of
+  `--request-digest`; the service's `base64url::encode` of its
+  `RequestDigest`, `service/src/admin_http/operations.rs` l.60 and l.112).
+  An empty or malformed one is of another shape (exit 6, a write's exit
+  5). It is not recomputed outside an approve: the approver's recompute
+  (`decide.rs`, `recomputed_digest`) is the control, and a write's pending
+  answer checks its shape only (lead ruling 2026-12-19).
 - **The object asked for**: an operation's `tenant_id` is `null` on the
   instance routes and the `--tenant` on the tenant's, a source's
   `tenant_id` the `--tenant`, in a page's every element as in a `get`; a
