@@ -119,8 +119,10 @@ const REFUSED_ANCHOR: &str =
 // Mutants: a required flag made optional (`--public-key`,
 // `--trust-anchor-ref`, an add's `--operator`); `--operator` taken by an
 // enrollment or not checked as a path value; the reference's rule loosened
-// (a space, a control character, an empty or a 2049-byte value taken) or
-// tightened (2048 bytes, a non-ASCII or a quote refused), or its value
+// (a space, a control character, an empty or a 2049-byte value taken, one
+// of fewer characters included: the bound counted in characters, M13) or
+// tightened (2048 bytes, of multibyte characters too, a non-ASCII or a
+// quote refused), or its value
 // shown; `--acknowledge-widening` refused; another write's flag taken; the
 // waits of another class.
 #[test]
@@ -160,7 +162,15 @@ fn each_write_takes_its_own_flags() {
             "{command}"
         );
         let longest = "a".repeat(2048);
-        for value in ["zqx", "zq\u{e9}x\"\\", longest.as_str()] {
+        // 2048 bytes in 1025 characters; one byte more refused below.
+        let longest_multibyte = format!("zq{}", "\u{e9}".repeat(1023));
+        assert_eq!(longest_multibyte.len(), 2048);
+        for value in [
+            "zqx",
+            "zq\u{e9}x\"\\",
+            longest.as_str(),
+            longest_multibyte.as_str(),
+        ] {
             let mut more = anchorless.clone();
             more.extend(["--trust-anchor-ref", value]);
             assert_eq!(
@@ -170,6 +180,11 @@ fn each_write_takes_its_own_flags() {
             );
         }
         let over = format!("zq{}", "a".repeat(2047));
+        let over_multibyte = format!("{longest_multibyte}a");
+        assert_eq!(
+            (over_multibyte.len(), over_multibyte.chars().count()),
+            (2049, 1026)
+        );
         let mut empty = anchorless.clone();
         empty.push("--trust-anchor-ref=");
         assert_eq!(
@@ -183,6 +198,7 @@ fn each_write_takes_its_own_flags() {
             "zq\u{7f}x",
             "zq\u{85}x",
             over.as_str(),
+            over_multibyte.as_str(),
         ] {
             let mut more = anchorless.clone();
             more.push("--trust-anchor-ref");

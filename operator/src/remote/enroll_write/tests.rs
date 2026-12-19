@@ -368,6 +368,158 @@ fn an_approved_object_is_the_object_of_its_plan() {
     assert!(KeyPlan::parse(&plan(ENROLL_KIND, "adm_9"), "operator_role_binding_create").is_none());
 }
 
+/// `object` (a JSON object's text) with a member `"x":1` after its last.
+fn with_member_more(object: &str) -> String {
+    format!(r#"{},"x":1}}"#, object.strip_suffix('}').unwrap())
+}
+
+// Mutants: each `&&` of `enrolled` made `||`: an enrollment's object of a
+// misnamed member (the operator's or the credential's), or of an operator
+// or a credential not of its read's shape (a member more), taken for the
+// applied enrollment or the approved one, each object otherwise the plan's
+// and the one sent.
+#[test]
+fn an_enrollments_object_is_exactly_its_operator_and_its_credential() {
+    let write = enroll(true);
+    let planned = KeyPlan::parse(&plan(ENROLL_KIND, "adm_9"), ENROLL_KIND).unwrap();
+    let parse = |text: &str| json::parse(text.as_bytes()).unwrap();
+    let operator = operator("adm_9", "enabled");
+    let new = credential("crd_2", "adm_9", "enabled", "null");
+    let good = enrolled(&operator, &new);
+    assert!(matches!(
+        write.answer(201, &applied(&good)),
+        Ok(Written::Applied(_))
+    ));
+    assert!(planned.is_object(&parse(&good)));
+    for object in [
+        format!(r#"{{"operators":{operator},"credential":{new}}}"#),
+        format!(r#"{{"operator":{operator},"credentials":{new}}}"#),
+        enrolled(&with_member_more(&operator), &new),
+        enrolled(&operator, &with_member_more(&new)),
+    ] {
+        assert_eq!(
+            write.answer(201, &applied(&object)).err(),
+            Some(SHAPE),
+            "{object}"
+        );
+        assert!(!planned.is_object(&parse(&object)), "{object}");
+    }
+}
+
+// Mutants: the member-name check of `KeyPlan::parse` loosened: the count of
+// members not compared (a member after the last taken: the names are
+// paired up to the shorter list), or the count and the names joined by
+// `&&` (the service's members out of their canonical order taken).
+#[test]
+fn a_plan_is_its_kinds_members_in_their_canonical_order() {
+    let key = base64url(&spki(0x11));
+    let pair = format!(r#""credential_id":"crd_2","public_key_der":"{key}""#);
+    let swapped = format!(r#""public_key_der":"{key}","credential_id":"crd_2""#);
+    for (write, kind, admin_id) in [
+        (enroll(true), ENROLL_KIND, "adm_9"),
+        (add(true), CREDENTIAL_ADD_KIND, "adm_2"),
+    ] {
+        let good = plan(kind, admin_id);
+        assert!(KeyPlan::parse(&good, kind).is_some(), "{kind}");
+        assert!(good.contains(&pair), "{good}");
+        for bad in [good.replace(&pair, &swapped), with_member_more(&good)] {
+            assert!(KeyPlan::parse(&bad, kind).is_none(), "{bad}");
+            assert_eq!(
+                write.answer(202, &pending(&operation(kind, &bad, 0))).err(),
+                Some(SHAPE),
+                "{bad}"
+            );
+        }
+    }
+}
+
+// Mutants: the `Object::is_credential` guard of `KeyPlan::is_object`
+// dropped (an add's approved object not of the credential read's shape
+// taken when the members it compares by name are the plan's), or the same
+// check of an applied add.
+#[test]
+fn an_adds_object_is_a_credential_of_its_reads_shape() {
+    let write = add(true);
+    let planned = KeyPlan::parse(&plan(CREDENTIAL_ADD_KIND, "adm_2"), CREDENTIAL_ADD_KIND).unwrap();
+    let parse = |text: &str| json::parse(text.as_bytes()).unwrap();
+    let good = credential("crd_2", "adm_2", "enabled", "null");
+    assert!(planned.is_object(&parse(&good)));
+    assert!(matches!(
+        write.answer(201, &applied(&good)),
+        Ok(Written::Applied(_))
+    ));
+    let first = r#"{"id":"crd_2","admin_id":"adm_2","#;
+    assert!(good.starts_with(first), "{good}");
+    for object in [
+        with_member_more(&good),
+        good.replacen(first, r#"{"admin_id":"adm_2","id":"crd_2","#, 1),
+    ] {
+        assert!(!planned.is_object(&parse(&object)), "{object}");
+        assert_eq!(
+            write.answer(201, &applied(&object)).err(),
+            Some(SHAPE),
+            "{object}"
+        );
+    }
+}
+
+// Mutants: a trust anchor reference bounded in characters, not bytes (M13):
+// the `--trust-anchor-ref`'s (`TrustAnchorRef::parse`) or a plan's
+// (`is_destination`); a 2049-byte reference of fewer than 2048 characters
+// taken, or the longest one of multibyte characters not sent as is.
+#[test]
+fn a_trust_anchor_ref_is_bounded_in_bytes_not_characters() {
+    let longest = format!("zq{}", "\u{e9}".repeat(1023));
+    let over = format!("{longest}a");
+    assert_eq!((longest.len(), longest.chars().count()), (2048, 1025));
+    assert_eq!((over.len(), over.chars().count()), (2049, 1026));
+    assert_eq!(
+        TrustAnchorRef::parse(&over).err(),
+        Some(crate::remote::ValueError::TrustAnchorRef)
+    );
+    let reference = TrustAnchorRef::parse(&longest).unwrap();
+    assert_eq!(reference.as_str(), longest);
+    let as_json = |text: &str| {
+        let mut json = String::new();
+        push_string(&mut json, text);
+        json
+    };
+    for (write, kind, admin_id, target) in [
+        (
+            EnrollWrite::enroll(&key(), reference.clone(), true),
+            ENROLL_KIND,
+            "adm_9",
+            "POST /admin/v1/operators HTTP/1.1\r\n",
+        ),
+        (
+            EnrollWrite::add(value("adm_2"), &key(), reference.clone(), true),
+            CREDENTIAL_ADD_KIND,
+            "adm_2",
+            "POST /admin/v1/operators/adm_2/credentials HTTP/1.1\r\n",
+        ),
+    ] {
+        let text = request_text(&write);
+        assert!(text.starts_with(target), "{kind}");
+        assert!(
+            text.ends_with(&format!(
+                r#""trust_anchor_ref":"{longest}","acknowledge_widening":true}}"#
+            )),
+            "{kind}"
+        );
+        let good = plan(kind, admin_id).replace(&anchor_json(), &as_json(&longest));
+        assert!(KeyPlan::parse(&good, kind).is_some(), "{kind}");
+        assert!(
+            matches!(
+                write.answer(202, &pending(&operation(kind, &good, 0))),
+                Ok(Written::Pending(_))
+            ),
+            "{kind}"
+        );
+        let bad = plan(kind, admin_id).replace(&anchor_json(), &as_json(&over));
+        assert!(KeyPlan::parse(&bad, kind).is_none(), "{kind}");
+    }
+}
+
 // Mutants: a non-canonical or non-base64url key text decoded.
 #[test]
 fn a_plan_key_is_canonical_unpadded_base64url() {
