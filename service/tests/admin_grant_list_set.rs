@@ -809,6 +809,158 @@ async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
     .expect("the writer never waited for the other one");
 }
 
+/// The revision of the row `id` of `table`.
+async fn revision_of(pool: &PgPool, table: &str, id: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT revision FROM {table} WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The audiences `rx0001` to `rx<last>` (of [`more_audiences`]) added to
+/// `svc_1`, next to its `rs_1`, as a restore would write them.
+async fn identity_audiences(pool: &PgPool, last: i32) {
+    owner_sql(
+        pool,
+        &format!(
+            "INSERT INTO service_identity_resource_server \
+             (service_id, tenant_id, resource_server_id) \
+             SELECT 'svc_1', 'ten_a', id FROM resource_server \
+             WHERE id LIKE 'rx%' AND id <= 'rx{last:04}'"
+        ),
+    )
+    .await;
+}
+
+/// The checker `chk_1` of `rs_1` with the tenants `tx0001` to `tx<count>`
+/// (copies of `ten_b`, each assigned `rs_1` by `ay<n>`, a copy of
+/// `ata_1b`), written as a restore would write them.
+async fn checker_with_tenants(pool: &PgPool, count: i32) {
+    registry::test_support::create_resource_server_checker(
+        pool,
+        &NewResourceServerChecker {
+            id: "chk_1".into(),
+            resource_server_id: "rs_1".into(),
+            public_mtls_identity: "spki-sha256:chk1".into(),
+            key_algorithm: KeyAlgorithm::Ed25519,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let columns = [
+        ("id", "tx"),
+        ("name", "tenant-tx"),
+        ("secret_namespace", "ns_tx"),
+    ];
+    copies(pool, ("tenant", "ten_b"), &columns, count).await;
+    let columns = [("id", "ay"), ("tenant_id", "tx")];
+    copies(
+        pool,
+        ("audience_tenant_assignment", "ata_1b"),
+        &columns,
+        count,
+    )
+    .await;
+    owner_sql(
+        pool,
+        "INSERT INTO resource_server_checker_tenant (checker_id, resource_server_id, tenant_id) \
+         SELECT 'chk_1', 'rs_1', id FROM tenant WHERE id LIKE 'tx%'",
+    )
+    .await;
+}
+
+/// The four list sets: `grt_1`'s bindings and audiences, `svc_1`'s
+/// audiences and `chk_1`'s tenants.
+#[derive(Debug, Clone, Copy)]
+enum ListSet {
+    GrantBindings,
+    GrantAudiences,
+    IdentityAudiences,
+    CheckerTenants,
+}
+
+impl ListSet {
+    /// The set's member count.
+    async fn members(self, pool: &PgPool) -> i64 {
+        let (table, column, id) = match self {
+            Self::GrantBindings => ("service_grant_binding", "grant_id", "grt_1"),
+            Self::GrantAudiences => ("service_grant_resource_server", "grant_id", "grt_1"),
+            Self::IdentityAudiences => ("service_identity_resource_server", "service_id", "svc_1"),
+            Self::CheckerTenants => ("resource_server_checker_tenant", "checker_id", "chk_1"),
+        };
+        members(pool, table, column, id).await
+    }
+
+    /// Adds the set's new member (`bnd_3`, `rs_3`, `rs_3`, `ten_a`) when
+    /// `removed` is `None`, else removes `removed`, by the set's writer at
+    /// the owner's current revision, acknowledged, committed either way;
+    /// the error as text.
+    async fn change(
+        self,
+        pool: &PgPool,
+        ids: &dyn IdGenerator,
+        removed: Option<&str>,
+    ) -> Result<(), String> {
+        let text = |err: AdminWriteError| format!("{err:?}");
+        match self {
+            Self::GrantBindings | Self::GrantAudiences => {
+                let write = match (self, removed) {
+                    (Self::GrantBindings, None) => Write::AddBinding,
+                    (Self::GrantBindings, Some(_)) => Write::RemoveBinding,
+                    (_, None) => Write::AddAudience,
+                    (_, Some(_)) => Write::RemoveAudience,
+                };
+                run_on(pool, ids, (write, KEY_TRUST_A, "grt_1"), removed, ACK)
+                    .await
+                    .map(|_| ())
+                    .map_err(text)
+            }
+            Self::IdentityAudiences => {
+                let rev = revision_of(pool, "service_identity", "svc_1").await;
+                let r = request(KEY_TRUST_A, ids);
+                let mut tx = pool.begin().await.unwrap();
+                let result = match removed {
+                    None => admin::add_service_identity_resource_server(
+                        &mut tx, &r, "ten_a", "svc_1", rev, "rs_3",
+                    )
+                    .await
+                    .map(|_| ()),
+                    Some(member) => admin::remove_service_identity_resource_server(
+                        &mut tx, &r, "ten_a", "svc_1", rev, member,
+                    )
+                    .await
+                    .map(|_| ()),
+                };
+                tx.commit().await.unwrap();
+                result.map_err(text)
+            }
+            Self::CheckerTenants => {
+                let rev = revision_of(pool, "resource_server_checker", "chk_1").await;
+                let r = request(KEY_SEC, ids);
+                let mut tx = pool.begin().await.unwrap();
+                let result = match removed {
+                    None => admin::add_resource_server_checker_tenant(
+                        &mut tx, &r, "chk_1", rev, "ten_a",
+                    )
+                    .await
+                    .map(|_| ()),
+                    Some(member) => admin::remove_resource_server_checker_tenant(
+                        &mut tx, &r, "chk_1", rev, member,
+                    )
+                    .await
+                    .map(|_| ()),
+                };
+                tx.commit().await.unwrap();
+                result.map_err(text)
+            }
+        }
+    }
+}
+
 /// Sets a short `lock_timeout` in `transaction`.
 async fn short_lock_timeout(connection: &mut PgConnection) {
     sqlx::query("SET LOCAL lock_timeout = '200ms'")
@@ -1548,6 +1700,159 @@ async fn an_identitys_audiences_and_a_checkers_tenants_hold_at_most_1024() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An addition never applies at a revision its count did not see: with
+/// `svc_1`'s audiences (and `chk_1`'s tenants) at 1,023 members at revision
+/// R, an addition that names R + 1 counts nothing at R + 1; a holder of its
+/// tenant row `FOR NO KEY UPDATE` keeps it waiting at its tenant check,
+/// between its count and its compare-and-set, while a concurrent addition
+/// (the bare registry writer, which takes no tenant row) commits the
+/// 1,024th member and advances the owner to R + 1. Once the holder ends,
+/// the waiting addition is `StaleRevision` (its read saw R), not a 1,025th
+/// member written at R + 1; a retry at R + 1 is `ListSetFull`. Each wait is
+/// observed with `pg_blocking_pids`.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_list_addition_never_applies_at_a_revision_it_did_not_count() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(81);
+    more_audiences(&pool, 1024).await;
+    identity_audiences(&pool, 1022).await;
+    checker_with_tenants(&pool, 1023).await;
+    for set in [ListSet::IdentityAudiences, ListSet::CheckerTenants] {
+        assert_eq!(set.members(&pool).await, 1023, "{set:?}");
+        // The owner, the key, the concurrent member, the waiting member and
+        // the waiting addition's tenant.
+        let (table, id, key, concurrent, member, tenant) = match set {
+            ListSet::IdentityAudiences => (
+                "service_identity",
+                "svc_1",
+                KEY_TRUST_A,
+                "rx1023",
+                "rx1024",
+                "ten_a",
+            ),
+            _ => (
+                "resource_server_checker",
+                "chk_1",
+                KEY_SEC,
+                "ten_a",
+                "ten_b",
+                "ten_b",
+            ),
+        };
+        let revision = revision_of(&pool, table, id).await;
+        let add = async |tx: &mut Transaction<'_, Postgres>, expected: i64| {
+            let r = request(key, &ids);
+            match set {
+                ListSet::IdentityAudiences => admin::add_service_identity_resource_server(
+                    tx, &r, tenant, id, expected, member,
+                )
+                .await
+                .map(|_| ()),
+                _ => admin::add_resource_server_checker_tenant(tx, &r, id, expected, member)
+                    .await
+                    .map(|_| ()),
+            }
+        };
+        let mut holder_conn = pool.acquire().await.unwrap();
+        let holder_pid = backend_pid(&mut holder_conn).await;
+        let mut holder = Connection::begin(&mut *holder_conn).await.unwrap();
+        sqlx::query("SELECT 1 FROM tenant WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(tenant)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let mut writer_conn = pool.acquire().await.unwrap();
+        let writer_pid = backend_pid(&mut writer_conn).await;
+        let mut writer = Connection::begin(&mut *writer_conn).await.unwrap();
+        let (result, ()) = tokio::join!(add(&mut writer, revision + 1), async {
+            wait_until_blocked(&pool, writer_pid, holder_pid).await;
+            let advanced = match set {
+                ListSet::IdentityAudiences => {
+                    registry::test_support::add_service_identity_resource_server(
+                        &pool, tenant, id, revision, concurrent,
+                    )
+                    .await
+                }
+                _ => {
+                    registry::test_support::add_resource_server_checker_tenant(
+                        &pool, id, revision, concurrent,
+                    )
+                    .await
+                }
+            };
+            assert_eq!(advanced.unwrap(), revision + 1, "{set:?}");
+            holder.rollback().await.unwrap();
+        });
+        refused(result, "Registry(StaleRevision)");
+        writer.commit().await.unwrap();
+        drop((holder_conn, writer_conn));
+        assert_eq!(set.members(&pool).await, 1024, "{set:?}");
+        assert_eq!(revision_of(&pool, table, id).await, revision + 1);
+        let mut tx = pool.begin().await.unwrap();
+        refused(add(&mut tx, revision + 1).await, "ListSetFull");
+        tx.commit().await.unwrap();
+        assert_eq!(set.members(&pool).await, 1024, "{set:?}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A set written past the bound outside the service (1,025 members, as a
+/// restore may write it) stays readable and can only shrink: on each of the
+/// four sets an addition is `ListSetFull` at 1,025 and again at 1,024, a
+/// removal applies at 1,025 and again at 1,024, and at 1,023 an addition
+/// applies again.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_oversized_set_only_shrinks() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(83);
+    // `grt_1`: `bnd_1`, `bnd_2` and `bx0001` to `bx1023`, 1,025 bindings.
+    more_bindings(&pool, 1023).await;
+    owner_sql(
+        &pool,
+        "INSERT INTO service_grant_binding (grant_id, binding_id, tenant_id, actor_principal_id) \
+         SELECT 'grt_1', id, tenant_id, workload_principal_id FROM principal_binding \
+         WHERE id LIKE 'bx%'",
+    )
+    .await;
+    // `grt_1` and `svc_1`: `rs_1` and `rx0001` to `rx1024`, 1,025
+    // audiences each.
+    more_audiences(&pool, 1024).await;
+    owner_sql(
+        &pool,
+        "INSERT INTO service_grant_resource_server (grant_id, tenant_id, resource_server_id) \
+         SELECT 'grt_1', 'ten_a', id FROM resource_server WHERE id LIKE 'rx%'",
+    )
+    .await;
+    identity_audiences(&pool, 1024).await;
+    // `chk_1`: `tx0001` to `tx1025`.
+    checker_with_tenants(&pool, 1025).await;
+    for (set, removed) in [
+        (ListSet::GrantBindings, ["bx0001", "bx0002"]),
+        (ListSet::GrantAudiences, ["rx0001", "rx0002"]),
+        (ListSet::IdentityAudiences, ["rx0001", "rx0002"]),
+        (ListSet::CheckerTenants, ["tx0001", "tx0002"]),
+    ] {
+        for (count, member) in [(1025, removed[0]), (1024, removed[1])] {
+            assert_eq!(set.members(&pool).await, count, "{set:?}");
+            let refusal = set.change(&pool, &ids, None).await.unwrap_err();
+            assert_eq!(refusal, "ListSetFull", "{set:?} at {count}");
+            set.change(&pool, &ids, Some(member))
+                .await
+                .unwrap_or_else(|err| panic!("{set:?}: removal at {count}: {err}"));
+        }
+        assert_eq!(set.members(&pool).await, 1023, "{set:?}");
+        set.change(&pool, &ids, None)
+            .await
+            .unwrap_or_else(|err| panic!("{set:?}: addition at 1,023: {err}"));
+        assert_eq!(set.members(&pool).await, 1024, "{set:?}");
+    }
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

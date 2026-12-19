@@ -460,10 +460,10 @@ fn check_room(members: usize) -> Result<(), AdminWriteError> {
 }
 
 /// The stored sets [`check_stored_room`] counts, for the additions that read
-/// no stored row before their compare-and-set: a closed set, so that it runs
-/// one of two fixed statements and never one its caller passes. A grant's
-/// sets are counted from the stored grant its additions read
-/// ([`stored_list_grant`]).
+/// no stored row of their own before their compare-and-set: a closed set,
+/// so that it runs one of two fixed statements and never one its caller
+/// passes. A grant's sets are counted from the stored grant its additions
+/// read ([`stored_list_grant`]), whose revision they check first.
 #[derive(Clone, Copy)]
 enum CountedSet<'a> {
     /// The audiences of a service identity of the tenant `tenant_id`, so
@@ -473,41 +473,52 @@ enum CountedSet<'a> {
     CheckerTenants,
 }
 
-/// [`check_room`] for the set `set` of the row `id` at `expected_revision`,
-/// counted in one statement with the owner's revision, without a lock. A
-/// row that is missing (another tenant's included) or at another revision
-/// is no refusal here: the addition's compare-and-set then reports it
-/// ([`RegistryError::NotFound`], [`RegistryError::StaleRevision`]), and a
-/// set that grows after the count advances the owner's revision, so the
-/// compare-and-set refuses the addition too.
+/// [`check_room`] for the set `set` of the row `id`: the owner's revision
+/// and its set's count, read in one statement (one snapshot), without a
+/// lock. The count is used only when that revision is `expected_revision`:
+/// a full set is then [`AdminWriteError::ListSetFull`] at once. A row that
+/// is missing (another tenant's included) is [`RegistryError::NotFound`],
+/// one at another revision [`RegistryError::StaleRevision`]; neither is
+/// returned here but as the inner `Err`, which the caller returns after its
+/// tenant check, where the compare-and-set would have reported it, and
+/// without running the compare-and-set: a request that names a revision
+/// the owner reaches only later (a concurrent addition commits it) must not
+/// apply to a set this read never counted. A set that grows after the read
+/// advances the owner's revision, so the compare-and-set at
+/// `expected_revision` refuses the addition ([`RegistryError::StaleRevision`]):
+/// the count holds for the revision the addition writes from.
 async fn check_stored_room(
     transaction: &mut Transaction<'_, Postgres>,
     set: CountedSet<'_>,
     id: &str,
     expected_revision: i64,
-) -> Result<(), AdminWriteError> {
+) -> Result<Result<(), RegistryError>, AdminWriteError> {
     let query = match set {
-        CountedSet::ServiceIdentityAudiences { tenant_id } => sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM service_identity_resource_server r \
+        CountedSet::ServiceIdentityAudiences { tenant_id } => sqlx::query_as(
+            "SELECT s.revision, (SELECT count(*) FROM service_identity_resource_server r \
              WHERE r.service_id = s.id) FROM service_identity s \
-             WHERE s.id = $1 AND s.revision = $2 AND s.tenant_id = $3",
+             WHERE s.id = $1 AND s.tenant_id = $2",
         )
         .bind(id)
-        .bind(expected_revision)
         .bind(tenant_id),
-        CountedSet::CheckerTenants => sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM resource_server_checker_tenant t \
-             WHERE t.checker_id = c.id) FROM resource_server_checker c \
-             WHERE c.id = $1 AND c.revision = $2",
+        CountedSet::CheckerTenants => sqlx::query_as(
+            "SELECT c.revision, (SELECT count(*) FROM resource_server_checker_tenant t \
+             WHERE t.checker_id = c.id) FROM resource_server_checker c WHERE c.id = $1",
         )
-        .bind(id)
-        .bind(expected_revision),
+        .bind(id),
     };
-    let members: Option<i64> = query.fetch_optional(&mut **transaction).await?;
-    // A count is never negative; one past `usize` would be full anyway.
-    members.map_or(Ok(()), |members| {
-        check_room(usize::try_from(members).unwrap_or(usize::MAX))
-    })
+    let stored: Option<(i64, i64)> = query.fetch_optional(&mut **transaction).await?;
+    match stored {
+        None => Ok(Err(RegistryError::NotFound)),
+        Some((revision, _)) if revision != expected_revision => {
+            Ok(Err(RegistryError::StaleRevision))
+        }
+        // A count is never negative; one past `usize` would be full anyway.
+        Some((_, members)) => {
+            check_room(usize::try_from(members).unwrap_or(usize::MAX))?;
+            Ok(Ok(()))
+        }
+    }
 }
 
 /// Step 3 of a write in a tenant: the write needs an eligible tenant, one
@@ -1415,7 +1426,10 @@ pub async fn disable_resource_server_checker(
 /// writer's rules). A checker at `expected_revision` whose set already
 /// holds [`MAX_LIST_SET_MEMBERS`] tenants is
 /// [`AdminWriteError::ListSetFull`], checked after the authorization and
-/// before the tenant.
+/// before the tenant; a missing checker, or one at another revision, is
+/// [`RegistryError::NotFound`] or [`RegistryError::StaleRevision`] after
+/// the tenant check, from the read that counts the set, never applied at a
+/// revision that read did not count.
 pub async fn add_resource_server_checker_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1426,8 +1440,9 @@ pub async fn add_resource_server_checker_tenant(
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
         let set = CountedSet::CheckerTenants;
-        check_stored_room(transaction, set, checker_id, expected_revision).await?;
+        let stored = check_stored_room(transaction, set, checker_id, expected_revision).await?;
         check_tenant(transaction, tenant_id, false).await?;
+        stored?;
         let revision = registry::add_resource_server_checker_tenant(
             &mut **transaction,
             checker_id,
@@ -1643,7 +1658,10 @@ pub async fn disable_service_identity(
 /// rules). Another tenant's identity is `NotFound`. An identity at
 /// `expected_revision` that already has [`MAX_LIST_SET_MEMBERS`] audiences
 /// is [`AdminWriteError::ListSetFull`], checked after the authorization and
-/// before the tenant.
+/// before the tenant; a missing identity, or one at another revision, is
+/// [`RegistryError::NotFound`] or [`RegistryError::StaleRevision`] after
+/// the tenant check, from the read that counts the set, never applied at a
+/// revision that read did not count.
 pub async fn add_service_identity_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1655,8 +1673,9 @@ pub async fn add_service_identity_resource_server(
     in_savepoint(transaction, async |transaction| {
         let requester = trust_admin(transaction, request, tenant_id).await?;
         let set = CountedSet::ServiceIdentityAudiences { tenant_id };
-        check_stored_room(transaction, set, service_id, expected_revision).await?;
+        let stored = check_stored_room(transaction, set, service_id, expected_revision).await?;
         check_tenant(transaction, tenant_id, false).await?;
+        stored?;
         let revision = registry::add_service_identity_resource_server(
             &mut **transaction,
             tenant_id,

@@ -639,7 +639,14 @@
 //! [`workload::add_resource_server_checker_tenant`]) is
 //! [`AdminWriteError::ListSetFull`], checked after the stored row's checks
 //! and before the gate and the tenant check. Both write nothing and take
-//! no ID. A removal is never refused by the bound. The bound is not
+//! no ID. An addition counts the set only at the revision it writes from:
+//! it reads the owner's revision and the count in one statement (a grant's
+//! from the stored grant), and a missing owner or one at another revision
+//! is `NotFound` or `StaleRevision` (for an identity or a checker after the
+//! tenant check, where the compare-and-set reported them), never a write
+//! at a revision the count did not see; a set that grows after the count
+//! advances the owner's revision, so the addition's compare-and-set is
+//! `StaleRevision`. A removal is never refused by the bound. The bound is not
 //! enforced by the schema: the registry writers and the database accept a
 //! larger set, and a set the registry writers grew past it stays readable
 //! and can shrink.
