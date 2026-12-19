@@ -16,9 +16,8 @@
 //!
 //! The approve of a pending binding write is S3c-3b: what happens between
 //! a request and its approve (an operation that names the binding is
-//! counted here; the delete's own operation, which only an approve can
-//! pass, is not reachable from these tests) is covered only as far as the
-//! library expresses it now.
+//! counted here; an operation of the delete's own kind that names it is
+//! not) is covered only as far as the library expresses it now.
 //!
 //! Every helper here commits the outer transaction even when the call
 //! returned an error, so each refusal also shows that the call's savepoint
@@ -255,7 +254,8 @@ fn grant_of(id: &str, binding: &str) -> NewServiceGrant {
 /// A bootstrapped instance (its policy row with both flags off) when
 /// `bootstrap`, and: tenants `ten_a` and `ten_b`; in `ten_a` the workload
 /// `wld_1`, the service principal `svc_1`, `rs_1` assigned, the source
-/// `src_a`, the enabled bindings `bnd_1` and `bnd_2`, the disabled bindings `bnd_off`,
+/// `src_a`, the enabled bindings `bnd_1` to `bnd_5` (the policy of `bnd_5`
+/// also has `sub`, so it meets the generic profile too), the disabled bindings `bnd_off`,
 /// `bnd_off2` and `bnd_op`, the disabled binding `bnd_ref` that the
 /// disabled grant `grt_ref` names; in `ten_b` the workload `wld_b`, `src_b`
 /// and the disabled binding `bnd_b`; and the operators of [`KEY_TRUST_A`],
@@ -361,13 +361,23 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
     for (tenant, id, status) in [
         ("ten_a", "bnd_1", Status::Enabled),
         ("ten_a", "bnd_2", Status::Enabled),
+        ("ten_a", "bnd_3", Status::Enabled),
+        ("ten_a", "bnd_4", Status::Enabled),
+        ("ten_a", "bnd_5", Status::Enabled),
         ("ten_a", "bnd_off", Status::Disabled),
         ("ten_a", "bnd_off2", Status::Disabled),
         ("ten_a", "bnd_op", Status::Disabled),
         ("ten_a", "bnd_ref", Status::Enabled),
         ("ten_b", "bnd_b", Status::Disabled),
     ] {
-        registry::test_support::create_principal_binding(&pool, &seed_binding(tenant, id, status))
+        let mut new = seed_binding(tenant, id, status);
+        if id == "bnd_5" {
+            new.claim_match_policy.insert(
+                "sub".into(),
+                "repo:acme/platform:environment:production".into(),
+            );
+        }
+        registry::test_support::create_principal_binding(&pool, &new)
             .await
             .unwrap();
     }
@@ -443,21 +453,30 @@ enum Write {
     /// acknowledgement needed, refused in a disabled tenant) and recorded as
     /// an update, not a disable.
     DisableAndPolicy,
+    /// `bnd_4` disabled through an update that also renames it: as
+    /// [`Write::DisableAndPolicy`].
+    DisableAndRename,
+    /// `bnd_5` disabled through an update that also changes its profile to
+    /// the generic one (its policy, as stored, meets both): as
+    /// [`Write::DisableAndPolicy`].
+    DisableAndProfile,
     /// `bnd_off2` enabled through an update.
     Enable,
-    /// `bnd_1` disabled.
+    /// `bnd_3`, enabled, disabled.
     Disable,
     /// `bnd_off` deleted.
     Delete,
 }
 
 /// In an order each applies in, one after the other, gate off.
-const WRITES: [Write; 10] = [
+const WRITES: [Write; 12] = [
     Write::Create,
     Write::CreateDisabled,
     Write::Update,
     Write::PolicyUpdate,
     Write::DisableAndPolicy,
+    Write::DisableAndRename,
+    Write::DisableAndProfile,
     Write::NoopUpdate,
     Write::Enable,
     Write::Delete,
@@ -478,8 +497,10 @@ impl Write {
             Self::Update | Self::PolicyUpdate | Self::NoopUpdate | Self::DisableOnly => {
                 Some("bnd_1")
             }
-            Self::Disable => Some("bnd_1"),
+            Self::Disable => Some("bnd_3"),
             Self::DisableAndPolicy => Some("bnd_2"),
+            Self::DisableAndRename => Some("bnd_4"),
+            Self::DisableAndProfile => Some("bnd_5"),
             Self::Enable => Some("bnd_off2"),
             Self::Delete => Some("bnd_off"),
         }
@@ -488,9 +509,12 @@ impl Write {
     fn action(self) -> &'static str {
         match self {
             Self::Create | Self::CreateDisabled => "principal_binding.create",
-            Self::Update | Self::PolicyUpdate | Self::NoopUpdate | Self::DisableAndPolicy => {
-                "principal_binding.update"
-            }
+            Self::Update
+            | Self::PolicyUpdate
+            | Self::NoopUpdate
+            | Self::DisableAndPolicy
+            | Self::DisableAndRename
+            | Self::DisableAndProfile => "principal_binding.update",
             Self::DisableOnly | Self::Disable => "principal_binding.disable",
             Self::Enable => "principal_binding.enable",
             Self::Delete => "principal_binding.delete",
@@ -588,6 +612,8 @@ async fn call(
         | Write::NoopUpdate
         | Write::DisableOnly
         | Write::DisableAndPolicy
+        | Write::DisableAndRename
+        | Write::DisableAndProfile
         | Write::Enable => {
             let target = write.target().unwrap();
             let mut changes = changes_of(&binding(pool, target).await);
@@ -604,6 +630,14 @@ async fn call(
                         .claim_match_policy
                         .insert("environment".into(), format!("staging-{name}"));
                 }
+                Write::DisableAndRename => {
+                    changes.status = Status::Disabled;
+                    changes.name = format!("renamed-{name}");
+                }
+                Write::DisableAndProfile => {
+                    changes.status = Status::Disabled;
+                    changes.profile = BindingProfile::GenericProduction;
+                }
                 Write::DisableOnly => changes.status = Status::Disabled,
                 Write::Enable => changes.status = Status::Enabled,
                 _ => {}
@@ -618,7 +652,7 @@ async fn call(
             .await
             .map(|done| done.event)
         }
-        Write::Disable => admin::disable_principal_binding(tx, r, tenant, "bnd_1", expected)
+        Write::Disable => admin::disable_principal_binding(tx, r, tenant, "bnd_3", expected)
             .await
             .map(|done| done.event),
         Write::Delete => {
@@ -870,6 +904,10 @@ async fn every_binding_write_applies_with_its_event() {
     let (db, pool) = seeded().await;
     for write in WRITES {
         let expected = revision(&pool, write).await;
+        let before = match write.target() {
+            Some(id) => Some(binding(&pool, id).await.status),
+            None => None,
+        };
         let seed = 100 + write as u64;
         let ids = SequentialIds::with_seed(seed);
         let count = event_count(&pool).await;
@@ -942,14 +980,46 @@ async fn every_binding_write_applies_with_its_event() {
                     )
                 );
             }
-            _ => assert_eq!(
-                (event.previous_revision, event.new_revision),
-                (Some(expected), Some(revision(&pool, write).await)),
-                "{write:?}"
-            ),
+            _ => {
+                assert_eq!(
+                    (event.previous_revision, event.new_revision),
+                    (Some(expected), Some(revision(&pool, write).await)),
+                    "{write:?}"
+                );
+                if write == Write::Disable {
+                    // An enabled binding, disabled, its revision bumped.
+                    let after = binding(&pool, "bnd_3").await;
+                    assert_eq!(
+                        (before, after.status, after.revision),
+                        (Some(Status::Enabled), Status::Disabled, expected + 1)
+                    );
+                }
+            }
         }
     }
     assert_eq!(binding(&pool, "bnd_off2").await.status, Status::Enabled);
+    let bnd_3 = binding(&pool, "bnd_3").await;
+    assert_eq!(
+        (bnd_3.status, bnd_3.name.as_str()),
+        (Status::Disabled, "binding-bnd_3")
+    );
+    let bnd_4 = binding(&pool, "bnd_4").await;
+    assert_eq!(bnd_4.status, Status::Disabled);
+    assert!(bnd_4.name.starts_with("renamed-"), "{}", bnd_4.name);
+    assert_eq!(bnd_4.claim_match_policy, github_claims());
+    let bnd_5 = binding(&pool, "bnd_5").await;
+    assert_eq!(
+        (bnd_5.status, bnd_5.profile, bnd_5.name.as_str()),
+        (
+            Status::Disabled,
+            BindingProfile::GenericProduction,
+            "binding-bnd_5"
+        )
+    );
+    assert_eq!(
+        bnd_5.claim_match_policy["sub"],
+        "repo:acme/platform:environment:production"
+    );
     let bnd_1 = binding(&pool, "bnd_1").await;
     assert_eq!(bnd_1.status, Status::Disabled);
     assert!(bnd_1.name.starts_with("renamed-"), "{}", bnd_1.name);
@@ -1200,12 +1270,14 @@ async fn a_widening_binding_write_needs_the_policy_row() {
     run(&pool, &ids, (Write::Disable, KEY_TRUST_A, "p"), ACK)
         .await
         .unwrap();
+    assert_eq!(binding(&pool, "bnd_3").await.status, Status::Disabled);
     db.drop([pool]).await;
 }
 
 /// In a disabled tenant every binding write that is not disable-only is
 /// `TenantDisabled` and writes nothing: a create, a rename, a policy
-/// change, an unchanged update, an enable and a delete. A disable-only
+/// change, a disable that also changes the policy, the name or the profile,
+/// an unchanged update, an enable and a delete. A disable-only
 /// update and a disable apply. Gate off, acknowledged.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
@@ -1535,7 +1607,66 @@ async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
         }
     })
     .await
-    .expect("the delete never waited for the grant");
+    .expect("the delete never waited for the holder");
+}
+
+/// The delete reads the tenant before it locks the binding: with a tenant
+/// status write uncommitted, the delete waits in the tenant's `FOR SHARE`
+/// read (`pg_blocking_pids`), and meanwhile another connection takes the
+/// binding `FOR UPDATE NOWAIT`. Once the tenant write rolls back, the
+/// delete applies.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_binding_delete_takes_the_tenant_before_the_binding() {
+    let (db, pool) = seeded().await;
+    let mut tenant_tx = pool.begin().await.unwrap();
+    let tenant_pid = backend_pid(&mut tenant_tx).await;
+    sqlx::query(
+        "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
+    )
+    .execute(&mut *tenant_tx)
+    .await
+    .unwrap();
+    let mut delete_tx = pool.begin().await.unwrap();
+    let delete_pid = backend_pid(&mut delete_tx).await;
+    let waiting = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let ids = SequentialIds::with_seed(69);
+            let result = delete_in(&mut delete_tx, &pool, &ids, "bnd_off").await;
+            delete_tx.commit().await.unwrap();
+            result
+        }
+    });
+    wait_until_blocked(&pool, delete_pid, tenant_pid).await;
+    let statement: String = sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
+        .bind(delete_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        statement.contains("FROM tenant") && statement.contains("FOR SHARE"),
+        "{statement}"
+    );
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM principal_binding WHERE id = 'bnd_off' FOR UPDATE NOWAIT")
+        .execute(&mut *other)
+        .await
+        .unwrap_or_else(|err| panic!("the binding is locked already: {err:?}"));
+    other.rollback().await.unwrap();
+    assert!(!waiting.is_finished());
+    tenant_tx.rollback().await.unwrap();
+    let event = waiting.await.unwrap().unwrap();
+    assert_eq!(
+        (event.action.as_str(), event.object_id.as_str()),
+        ("principal_binding.delete", "bnd_off")
+    );
+    assert!(matches!(
+        registry::get_principal_binding(&pool, "ten_a", "bnd_off").await,
+        Err(RegistryError::NotFound)
+    ));
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
 }
 
 /// The reference check reads what committed while its lock waited: a

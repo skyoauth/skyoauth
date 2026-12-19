@@ -554,14 +554,16 @@
 //! operation of the tenant (neither consumed nor revoked, an expired one
 //! included) of kind `service_grant_create` whose plan's
 //! `allowed_binding_ids` holds it or `service_grant_binding_add` whose
-//! plan's `binding_id` is it; the delete's own operation never counts
-//! (an argument the approve of S3c-3b passes). A reference is
+//! plan's `binding_id` is it. The delete's own operation is never a
+//! reference (its kind names no binding in a referencing member). A
+//! reference is
 //! [`RegistryError::Guard`] (inferred: the stored state's refusal, as the
 //! `0006` guard's of an enabled binding). The binding's own audit events
 //! name it as their object and are no reference (inferred: its create
 //! event would otherwise forbid every delete).
 //!
-//! A pending grant write would create an `administrative_operation`. It
+//! A pending grant or binding write would create an
+//! `administrative_operation`. It
 //! keeps the tenant step of this module (see "Order and locks") in its
 //! place and mode: the tenant row `FOR SHARE`, once, after the operator
 //! rows, the policy row and, at an approve, the operation row, and before
@@ -652,9 +654,7 @@
 //! - A pending binding write and its approve
 //!   (`docs/proposals/workload-admin-routes.md`, S3c-3a and S3c-3b): with
 //!   the gate on and no single actor, a widening binding write is
-//!   [`AdminWriteError::SecondApproverRequired`], as a grant write is. The
-//!   delete's reference check already takes the delete's own operation to
-//!   leave out, which only that approve will pass.
+//!   [`AdminWriteError::SecondApproverRequired`], as a grant write is.
 //!
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`AUDIT_ACTIONS`]: crate::persistence::registry::AUDIT_ACTIONS

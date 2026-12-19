@@ -2020,7 +2020,7 @@ pub async fn delete_principal_binding(
         let outcome =
             widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
-        lock_unreferenced_binding(transaction, (tenant_id, id, expected_revision), None).await?;
+        lock_unreferenced_binding(transaction, (tenant_id, id, expected_revision)).await?;
         registry::delete_principal_binding(&mut **transaction, tenant_id, id, expected_revision)
             .await?;
         let change = Change {
@@ -2053,9 +2053,8 @@ pub async fn delete_principal_binding(
 ///   D28, and its requester may still cancel it), of kind
 ///   `service_grant_create` whose plan's `allowed_binding_ids` holds the
 ///   binding, or `service_grant_binding_add` whose plan's `binding_id` is
-///   it; `own_operation`, the delete's own operation at its approve, never
-///   counts (at the request it does not exist yet, and a delete applied at
-///   once passes `None`).
+///   it. The delete's own operation is never a reference: its kind names no
+///   binding in a referencing member.
 ///
 /// A reference is [`RegistryError::Guard`], as the `0006` guard's refusal
 /// of an enabled binding is (inferred: the stored state refuses the delete,
@@ -2069,7 +2068,6 @@ pub async fn delete_principal_binding(
 pub(crate) async fn lock_unreferenced_binding(
     transaction: &mut Transaction<'_, Postgres>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
-    own_operation: Option<&str>,
 ) -> Result<(), AdminWriteError> {
     let revision: Option<i64> = sqlx::query_scalar(
         "SELECT revision FROM principal_binding WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
@@ -2086,14 +2084,12 @@ pub(crate) async fn lock_unreferenced_binding(
          WHERE tenant_id = $1 AND binding_id = $2) \
          OR EXISTS (SELECT FROM administrative_operation \
          WHERE tenant_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL \
-         AND id IS DISTINCT FROM $3 \
-         AND ((kind = $4 AND jsonb_typeof(immutable_plan -> $5::text) = 'array' \
-         AND immutable_plan -> $5::text ? $2::text) \
-         OR (kind = $6 AND immutable_plan -> $7::text = to_jsonb($2::text))))",
+         AND ((kind = $3 AND jsonb_typeof(immutable_plan -> $4::text) = 'array' \
+         AND immutable_plan -> $4::text ? $2::text) \
+         OR (kind = $5 AND immutable_plan -> $6::text = to_jsonb($2::text))))",
     )
     .bind(tenant_id)
     .bind(id)
-    .bind(own_operation)
     .bind(create_kind)
     .bind(create_member)
     .bind(add_kind)
