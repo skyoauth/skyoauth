@@ -510,11 +510,12 @@ fn an_applied_version_is_at_the_revision_the_service_writes() {
     refused(&disable(), 200, &applied(&quoted));
 }
 
-// Mutants: the pending operation's kind, its expected revision (0 for a
-// create, `--expected-revision` for an enable, off by one) or its own
-// revision (1) not checked; a disable's 202 taken as pending; an enable's
-// 202 and 200 accepted for each other; a pending answer of 201 accepted;
-// an enable's expected revision below a stored version's 1 taken.
+// Mutants: an empty operation `id` taken; the pending operation's kind,
+// its expected revision (0 for a create, `--expected-revision` for an
+// enable, off by one) or its own revision (1) not checked; a disable's 202
+// taken as pending; an enable's 202 and 200 accepted for each other; a
+// pending answer of 201 accepted; an enable's expected revision below a
+// stored version's 1 taken.
 #[test]
 fn a_pending_answer_is_a_202_of_the_writes_operation() {
     let created = operation("ten_a", KEYSET_CREATE_KIND, "0");
@@ -587,6 +588,11 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             enable(true),
             202,
             pending(&enabled.replace(r#""outcome":"pending""#, r#""outcome":"applied""#)),
+        ),
+        (
+            create(true),
+            202,
+            pending(&created.replace(r#""id":"op_1""#, r#""id":"""#)),
         ),
         (
             create(true),

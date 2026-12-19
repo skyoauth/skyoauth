@@ -353,18 +353,23 @@ fn a_source_has_its_bounds_but_from_the_short_disable() {
         }
         assert_eq!(write.answer(202, &queued).unwrap_err(), NEVER_PENDING);
     }
-    // A full replacement, whatever status it writes: the bounds stored.
-    for write in [
-        update(true),
-        update(false),
-        with(br#"{"status":"disabled"}"#, true),
-        with(br#"{"status":"disabled","name":"x"}"#, false),
-        with(br#"{"status":"enabled"}"#, false),
-        with(br#"{"status":["disabled"]}"#, false),
-        with(br#"{"p":{"status":"disabled"}}"#, false),
-        with(b"{}", false),
+    // A full replacement, whatever status it writes (the status sent, when
+    // the body holds it as a string): the bounds stored.
+    let both = [&enabled, &disabled];
+    for (write, objects) in [
+        (update(true), &both[..]),
+        (update(false), &both[..]),
+        (with(br#"{"status":"disabled"}"#, true), &both[1..]),
+        (
+            with(br#"{"status":"disabled","name":"x"}"#, false),
+            &both[1..],
+        ),
+        (with(br#"{"status":"enabled"}"#, true), &both[..1]),
+        (with(br#"{"status":["disabled"]}"#, false), &both[..]),
+        (with(br#"{"p":{"status":"disabled"}}"#, false), &both[..]),
+        (with(b"{}", false), &both[..]),
     ] {
-        for object in [&enabled, &disabled] {
+        for object in objects {
             assert_eq!(
                 write.answer(200, &applied(object)).unwrap_err(),
                 SHAPE,
@@ -575,7 +580,7 @@ fn a_pending_update_is_of_the_source_its_plan_names() {
 // Mutants: a 202 taken as applied; a pending answer of 200 or 201
 // accepted; the operation's kind, tenant,
 // outcome or (an update's) expected revision not checked, or its shape not
-// held to the operation read's.
+// held to the operation read's (an empty `id` taken).
 #[test]
 fn a_pending_answer_is_a_202_of_the_writes_operation() {
     let created = operation("ten_a", CREATE_KIND, "0", "pending");
@@ -612,6 +617,16 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
             create(true),
             202,
             pending(&created.replace(r#","revision":1"#, "")),
+        ),
+        (
+            create(true),
+            202,
+            pending(&created.replace(r#""id":"op_1""#, r#""id":"""#)),
+        ),
+        (
+            update(true),
+            202,
+            pending(&updated.replace(r#""id":"op_1""#, r#""id":"""#)),
         ),
         (
             create(true),
@@ -749,4 +764,100 @@ fn a_failure_after_a_contradicting_status_is_that_contradiction() {
             assert_eq!(write.failed(RemoteError::WriteTotalWait, seen), failure);
         }
     }
+}
+
+// Mutants: the body's `name`, `kind` (a create's), `exact_issuer` or
+// `status` not compared with the applied source's, or compared before its
+// escapes are decoded; an update's `kind`, or a member the body holds as
+// no string, compared; a member compared in a pending answer.
+#[test]
+fn an_applied_source_holds_what_the_body_sent() {
+    let full = br#"{"name":"\u0078","kind":"uploaded_jwks","exact_issuer":"https:\/\/issuer.example\/a","status":"enabled"}"#;
+    let new = created_source("ten_a", "tsrc_1");
+    let create = SourceWrite::create(value("ten_a"), full, true).unwrap();
+    assert!(is_applied(create.answer(201, &applied(&new))));
+    let update = |file: &[u8]| {
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), file, revision("7"), true).unwrap()
+    };
+    let stored = source("ten_a", "tsrc_1", "enabled").replace(NO_BOUNDS, BOUNDS);
+    let sent = br#"{"name":"x","exact_issuer":"https://issuer.example/a","status":"enabled"}"#;
+    assert!(is_applied(update(sent).answer(200, &applied(&stored))));
+    // An update's `kind` is immutable (the service refuses it, 400), and
+    // a member held as no string is the service's 400: neither compared.
+    for file in [
+        &br#"{"kind":"oidc_discovery","name":"x"}"#[..],
+        br#"{"name":5,"exact_issuer":null,"status":["disabled"]}"#,
+    ] {
+        assert!(is_applied(update(file).answer(200, &applied(&stored))));
+    }
+    for (from, to) in [
+        (r#""name":"x""#, r#""name":"y""#),
+        (r#""name":"x""#, r#""name":"X""#),
+        (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+        (r#"issuer.example/a""#, r#"issuer.example/b""#),
+        (r#""status":"enabled""#, r#""status":"disabled""#),
+    ] {
+        let other = new.replace(from, to);
+        assert_ne!(other, new);
+        assert_eq!(create.answer(201, &applied(&other)).unwrap_err(), SHAPE);
+        let other = stored.replace(from, to);
+        if other != stored && from != r#""kind":"uploaded_jwks""# {
+            assert_eq!(
+                update(sent).answer(200, &applied(&other)).unwrap_err(),
+                SHAPE
+            );
+        }
+    }
+    let other_kind = stored.replace(r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#);
+    assert!(is_applied(update(sent).answer(200, &applied(&other_kind))));
+    // A pending operation's plan is not compared.
+    let queued = pending(&operation("ten_a", UPDATE_KIND, "7", "pending"));
+    assert!(is_pending(update(br#"{"name":"y"}"#).answer(202, &queued)));
+}
+
+// Mutants: any 2xx (whole, or failed after its status line) to an update
+// sent without `--acknowledge-widening` whose body sends the status
+// `enabled` (decoded) taken as applied, pending or the 202's
+// contradiction; one sent with the flag, or one of another status, taken
+// as this contradiction.
+#[test]
+fn any_2xx_to_an_unacknowledged_update_to_enabled_contradicts_the_service() {
+    let update = |file: &[u8], flag| {
+        SourceWrite::update(value("ten_a"), value("tsrc_1"), file, revision("7"), flag).unwrap()
+    };
+    let enabled = applied(&source("ten_a", "tsrc_1", "enabled").replace(NO_BOUNDS, BOUNDS));
+    let disabled = applied(&source("ten_a", "tsrc_1", "disabled").replace(NO_BOUNDS, BOUNDS));
+    let queued = pending(&operation("ten_a", UPDATE_KIND, "7", "pending"));
+    let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
+    for file in [
+        &br#"{"name":"x","status":"enabled"}"#[..],
+        br#"{"status":"en\u0061bled"}"#,
+    ] {
+        let write = update(file, false);
+        for (status, body) in [
+            (200, &enabled),
+            (201, &enabled),
+            (204, &b"".to_vec()),
+            (202, &queued),
+        ] {
+            assert_eq!(
+                write.answer(status, body).unwrap_err(),
+                UNACKNOWLEDGED,
+                "{status}"
+            );
+        }
+        for seen in [Seen::Success, Seen::Pending] {
+            assert_eq!(write.failed(cut, seen), UNACKNOWLEDGED, "{seen:?}");
+        }
+        assert_eq!(write.failed(cut, Seen::Other), cut);
+        let acknowledged = update(file, true);
+        assert!(is_applied(acknowledged.answer(200, &enabled)));
+        assert!(is_pending(acknowledged.answer(202, &queued)));
+        assert_eq!(acknowledged.failed(cut, Seen::Success), cut);
+    }
+    // A full replacement to `disabled`: applied at once when disable-only.
+    let write = update(br#"{"name":"x","status":"disabled"}"#, false);
+    assert!(is_applied(write.answer(200, &disabled)));
+    assert_eq!(write.failed(cut, Seen::Success), cut);
+    assert_eq!(write.answer(202, &queued).unwrap_err(), NEVER_PENDING);
 }

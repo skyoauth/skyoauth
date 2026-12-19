@@ -243,7 +243,7 @@ impl Request {
 
     /// The create of a trust source of `tenant`:
     /// `POST /admin/v1/tenants/{tenant}/trust-sources` with `body`, the
-    /// `--body` file as [`source_body`](super::body::source_body) made it.
+    /// `--body` file as [`create_body`](super::body::create_body) made it.
     pub(crate) fn trust_source_create(tenant: &PathValue, body: Vec<u8>) -> Self {
         let mut segments = scope(Some(tenant));
         segments.push(Segment::Fixed(TRUST_SOURCES));

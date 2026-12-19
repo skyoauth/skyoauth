@@ -391,7 +391,8 @@ mod unix {
 
     // Mutants: a 202 to either narrowing, whole or failed after its status
     // line, printed as pending or applied, or given the other's or no
-    // reconcile; a 200 taken as contradicted.
+    // reconcile, or a text naming --acknowledge-widening, which neither
+    // takes; a 200 taken as contradicted.
     #[test]
     fn a_202_is_exit_5() {
         let queued = format!(
@@ -410,8 +411,7 @@ mod unix {
                         5,
                         &format!(
                             "{}: the write was sent, but it was answered with a pending (202) \
-                             status without --acknowledge-widening, which the service never \
-                             does for this write\n{}",
+                             status, which the service never answers for this write\n{}",
                             name(command),
                             text.trim_end()
                         )

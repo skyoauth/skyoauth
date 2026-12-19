@@ -16,9 +16,11 @@
 //!   (`auth_unavailable` with `Retry-After: 1` included), `server_error`,
 //!   another `auth_unavailable`, a wrong status for the write, a cut-off or
 //!   no answer within the idle wait exit 5;
-//! - without `--acknowledge-widening`, any 2xx to a create and the 202 to
-//!   an update or a disable, whole or cut off after it, contradict the
-//!   service: exit 5 of their own failure.
+//! - without `--acknowledge-widening`, any 2xx to a create or to an update
+//!   to `enabled` and the 202 to another update or a disable, whole or cut
+//!   off after it, contradict the service: exit 5 of their own failure;
+//!   the service's complete update body to `disabled` is applied;
+//! - an applied source holds the `name` sent, escapes decoded.
 //!
 //! Each test names, in a comment, the mutants it kills.
 
@@ -43,9 +45,24 @@ const WAITS: Waits = Waits {
     idle: Duration::from_secs(5),
 };
 
-/// The `--body` file of the writes: whitespace after it, which the
-/// appended members replace.
-const FILE: &[u8] = b"{\"name\":\"jwks \\u00e9\"} \n";
+/// The `--body` file of the writes, a synthetic one (the service refuses a
+/// body of only a `name`, 400: its own answer), for the escapes it holds:
+/// whitespace after it, which the appended members replace. Its `name`,
+/// escaped, has no whitespace or control character (as the service's
+/// table requires); an applied answer ([`source`]) holds it decoded.
+const FILE: &[u8] = b"{\"name\":\"jwks-\\u00e9-\\\"q\\\"-\\\\\"} \n";
+
+/// [`FILE`]'s member, as sent.
+const NAMED: &str = r#"{"name":"jwks-\u00e9-\"q\"-\\""#;
+
+/// The service's complete update body (`update_value`,
+/// `service/src/admin_http/sources.rs`), its `expected_revision` left to
+/// the write: a disable-only update of [`DISABLED`].
+const UPDATE_FILE: &str = r#"{"name":"issuer","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["https://identity.example.com"],"algorithms":["RS256"],"proof_bounds":{"skew":1.5},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"disabled"}"#;
+
+/// The source [`UPDATE_FILE`] applied at revision 3 writes: its members,
+/// `tsrc_1` of `ten_a`, an `oidc_discovery` source at revision 4.
+const DISABLED: &str = r#"{"id":"tsrc_1","tenant_id":"ten_a","name":"issuer","kind":"oidc_discovery","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","jwks_keyset_id":null,"cluster_id":null,"token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["https://identity.example.com"],"algorithms":["RS256"],"proof_bounds":{"skew":1.5},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"disabled","revision":4}"#;
 
 fn value(text: &str) -> PathValue {
     PathValue::parse(text).unwrap()
@@ -83,9 +100,12 @@ fn disable() -> SourceWrite {
 }
 
 /// The service's trust source (`tsrc_1` of `ten_a`, disabled, revision
-/// 4): an update's or a disable's at 3.
+/// 4), an update's or a disable's at 3, its `name` [`FILE`]'s, decoded.
 fn source() -> String {
-    shared_body("trust_source")
+    let source = shared_body("trust_source");
+    let name = r#""name":"jwks é\t\"q\"""#;
+    assert!(source.contains(name));
+    source.replace(name, r#""name":"jwks-é-\"q\"-\\""#)
 }
 
 /// [`source`] as a create writes it: revision 1.
@@ -245,7 +265,7 @@ fn members(written: &Written) -> Vec<String> {
 fn each_write_is_sent_after_the_instance_read_on_one_connection() {
     let collection = "/admin/v1/tenants/ten_a/trust-sources";
     let one = "/admin/v1/tenants/ten_a/trust-sources/tsrc_1";
-    let name = r#"{"name":"jwks \u00e9""#;
+    let name = NAMED;
     for (write, method, target, body, status) in [
         (
             create(true),
@@ -326,7 +346,9 @@ const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::Unackno
 // 202 to an update sent without it, or to a disable, whole or cut off
 // after its status, taken as pending or of another shape; a 200 to such an
 // update, whole or cut off, or a status cut before its digits tell it is
-// 202, taken as the contradiction.
+// 202, taken as the contradiction; any 2xx to an unacknowledged update to
+// `enabled`, whole or cut off, taken as applied or as the 202's
+// contradiction.
 #[test]
 fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
     let cut = |status: &str, body: &str, keep: usize| {
@@ -344,8 +366,35 @@ fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
         false,
     )
     .unwrap();
+    let full = |status: &str| {
+        let file = format!(r#"{{"name":"x","status":"{status}"}}"#);
+        SourceWrite::update(
+            value("ten_a"),
+            value("tsrc_1"),
+            file.as_bytes(),
+            revision("3"),
+            false,
+        )
+        .unwrap()
+    };
     let cut_off = RemoteError::WriteFailed(ReadFailure::CutOff);
     for (write, answer, outcome) in [
+        // Every update to `enabled` widens: any 2xx to one unacknowledged.
+        (
+            full("enabled"),
+            response("200 OK", &applied(&source())),
+            UNACKNOWLEDGED,
+        ),
+        (
+            full("enabled"),
+            cut("200 OK", &applied(&source()), 40),
+            UNACKNOWLEDGED,
+        ),
+        (
+            full("enabled"),
+            cut("202 Accepted", &queued, 12),
+            UNACKNOWLEDGED,
+        ),
         (
             create(false),
             response("202 Accepted", &queued_create),
@@ -401,6 +450,41 @@ fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
     }
     let wrote = write_answered(&update(false), response("200 OK", &applied(&source())));
     assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+}
+
+// Mutants: the service's complete update body to `disabled`, sent without
+// `--acknowledge-widening` (a disable-only update, applied at once),
+// taken as the contradiction of an update to `enabled`, or its 200 not
+// taken as applied; its revision not appended.
+#[test]
+fn a_disable_only_full_update_is_applied_unacknowledged() {
+    let write = SourceWrite::update(
+        value("ten_a"),
+        value("tsrc_1"),
+        format!("{UPDATE_FILE}\n").as_bytes(),
+        revision("3"),
+        false,
+    )
+    .unwrap();
+    let wrote = write_answered(&write, response("200 OK", &applied(DISABLED)));
+    let Ok(Written::Applied(object)) = wrote.result else {
+        panic!("{:?}", wrote.result);
+    };
+    assert_eq!(object.members().len(), 21);
+    let host = wrote.host.as_str();
+    let body = format!(
+        "{},\"expected_revision\":3}}",
+        UPDATE_FILE.strip_suffix('}').unwrap()
+    );
+    assert_eq!(
+        wrote.seen.requests[1],
+        sent(
+            "PATCH",
+            "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+            host,
+            &body
+        )
+    );
 }
 
 // Mutants: a 202 taken as applied, or a pending answer of 200 or 201

@@ -302,7 +302,13 @@ fn a_page_is_its_objects_and_its_cursor() {
         assert_eq!(read.next().map(PathValue::as_str), Some(next));
     }
     let too_long = format!(r#""{}""#, "a".repeat(129));
+    // An operation's ID is a stored one: 1 to 255 bytes, no NUL.
+    let longest = operation(&"o".repeat(255), "null");
+    assert!(Page::operations(page(&longest, "null").as_bytes(), None).is_ok());
     let bad = [
+        page(&operation("", "null"), "null"),
+        page(&operation(&"o".repeat(256), "null"), "null"),
+        page(&operation("op\\u0000", "null"), "null"),
         page(&instance, r#""Op_1""#),
         page(&instance, r#""op 1""#),
         page(&instance, r#""op/1""#),
