@@ -1170,6 +1170,8 @@ async fn an_impersonation_grants_sets_are_frozen() {
     let cases = [
         (Write::AddBinding, "bnd_2"),
         (Write::RemoveBinding, "bnd_1"),
+        // Not listed: still `Guard`, the stored grant's check first.
+        (Write::RemoveBinding, "bnd_2"),
         (Write::AddAudience, "rs_3"),
         (Write::RemoveAudience, "rs_1"),
     ];
@@ -1351,6 +1353,23 @@ async fn an_identitys_audiences_and_a_checkers_tenants_hold_at_most_1024() {
          SELECT 'svc_1', 'ten_a', id FROM resource_server WHERE id LIKE 'rx%' AND id <= 'rx1022'",
     )
     .await;
+    // `ten_b`'s `svc_b` full: `rs_2` and `rx0001` to `rx1023`, each
+    // assigned to `ten_b` by `by<n>`, a copy of `ata_2`. Its count must stay
+    // in its tenant: naming it in `ten_a` is `NotFound`, not `ListSetFull`.
+    let columns = [("id", "by"), ("resource_server_id", "rx")];
+    copies(
+        &pool,
+        ("audience_tenant_assignment", "ata_2"),
+        &columns,
+        1023,
+    )
+    .await;
+    owner_sql(
+        &pool,
+        "INSERT INTO service_identity_resource_server (service_id, tenant_id, resource_server_id) \
+         SELECT 'svc_b', 'ten_b', id FROM resource_server WHERE id LIKE 'rx%'",
+    )
+    .await;
     let r = request(KEY_TRUST_A, &ids);
     let revision = |pool: PgPool, table: &'static str, id: &'static str| async move {
         sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
@@ -1494,19 +1513,32 @@ async fn an_identitys_audiences_and_a_checkers_tenants_hold_at_most_1024() {
     let fresh = SequentialIds::with_seed(63);
     let f = request(KEY_SEC, &fresh);
     let mut tx = pool.begin().await.unwrap();
-    for (id, expected_revision, expected) in [
-        ("chk_1", rev, "ListSetFull"),
-        ("chk_1", rev + 1, "Registry(StaleRevision)"),
-        ("chk_none", 1, "Registry(NotFound)"),
+    // The bound comes before the tenant check: a missing tenant is
+    // `ListSetFull` on a full set too.
+    for (id, expected_revision, tenant, expected) in [
+        ("chk_1", rev, "ten_b", "ListSetFull"),
+        ("chk_1", rev, "ten_none", "ListSetFull"),
+        ("chk_1", rev + 1, "ten_b", "Registry(StaleRevision)"),
+        ("chk_none", 1, "ten_b", "Registry(NotFound)"),
     ] {
         refused(
-            admin::add_resource_server_checker_tenant(&mut tx, &f, id, expected_revision, "ten_b")
+            admin::add_resource_server_checker_tenant(&mut tx, &f, id, expected_revision, tenant)
                 .await,
             expected,
         );
     }
     tx.commit().await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
+    // A disabled tenant too.
+    set_tenant(&pool, "ten_b", Status::Disabled).await;
+    let mut tx = pool.begin().await.unwrap();
+    refused(
+        admin::add_resource_server_checker_tenant(&mut tx, &f, "chk_1", rev, "ten_b").await,
+        "ListSetFull",
+    );
+    tx.commit().await.unwrap();
+    set_tenant(&pool, "ten_b", Status::Enabled).await;
+    assert_eq!(unchanged(snapshot(&pool).await), unchanged(before));
     no_id_taken(&fresh, 63);
     let mut tx = pool.begin().await.unwrap();
     let done = admin::remove_resource_server_checker_tenant(&mut tx, &s, "chk_1", rev, "tx0001")
@@ -1873,8 +1905,9 @@ async fn a_failing_generator_leaves_nothing() {
 /// locked by another transaction past a `lock_timeout`) rolls the write
 /// back with the savepoint and releases every lock it took (the operator
 /// rows, the tenant row, the policy row, the grant, the binding or the
-/// assignment); a successful write holds the tenant row until its
-/// transaction ends, so a tenant status change waits for it.
+/// assignment); a successful write holds the tenant row `FOR SHARE`, never
+/// upgraded, until its transaction ends, so another share lock is granted
+/// at once and a tenant status change waits for it.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_list_write_releases_its_locks_on_failure_and_holds_them_on_success() {
@@ -1922,7 +1955,14 @@ async fn a_list_write_releases_its_locks_on_failure_and_holds_them_on_success() 
         call(&mut tx, &ids, (write, KEY_TRUST_A), expected, ACK)
             .await
             .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+        // The write holds the tenant row `FOR SHARE`, never upgraded: a
+        // share lock is granted at once (a `FOR NO KEY UPDATE` would refuse
+        // it with `55P03`), a status change waits.
         let mut tenant = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE NOWAIT")
+            .execute(&mut *tenant)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
         short_lock_timeout(&mut tenant).await;
         let err = sqlx::query("UPDATE tenant SET status = 'disabled' WHERE id = 'ten_a'")
             .execute(&mut *tenant)
@@ -2017,6 +2057,15 @@ async fn the_lock_order_of_a_list_write() {
         ),
         async {
             wait_until_blocked(&pool, second_pid, first_pid).await;
+            // The second waits at the grant row, past its tenant row: the
+            // first holds the tenant row `FOR SHARE` only, never upgraded.
+            let waiting: String =
+                sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
+                    .bind(second_pid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(waiting.contains("UPDATE service_grant"), "{waiting}");
             first.commit().await.unwrap();
         }
     );
