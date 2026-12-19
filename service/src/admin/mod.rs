@@ -32,7 +32,10 @@
 //!    identity audience changes
 //!    ([`workload::add_service_identity_resource_server`],
 //!    [`workload::remove_service_identity_resource_server`]) read no stored
-//!    row and rely on that compare-and-set alone, and so do
+//!    row and rely on that compare-and-set alone (an addition counts the
+//!    stored set's members at the expected revision for the list-set
+//!    bound, see "List sets", and a missing or stale row is left to the
+//!    compare-and-set), and so do
 //!    [`egress::enable_egress_entry`] and [`egress::disable_egress_entry`],
 //!    which change only `status` and need no stored column before it (an
 //!    enable applied at once checks the destination of the row it returns;
@@ -156,6 +159,8 @@
 //! | [`workload::update_service_grant`] | the grant's | only disable-only |
 //! | [`workload::disable_service_grant`] | the grant's | allowed |
 //! | [`workload::delete_service_grant`] | the grant's | refused: a delete is not disable-only |
+//! | [`workload::add_service_grant_binding`], [`workload::add_service_grant_resource_server`] | the grant's | refused: adding a binding or an audience widens the grant |
+//! | [`workload::remove_service_grant_binding`], [`workload::remove_service_grant_resource_server`] | the grant's | allowed: removing one narrows |
 //! | [`operator::create_role_binding`] of a tenant role or a tenant `auditor` | the binding's | refused (the lead, 2026-12-04, R5) |
 //! | [`operator::enable_role_binding`] of a tenant binding | the binding's | refused (R5) |
 //! | [`operator::disable_role_binding`] of a tenant binding | the binding's | allowed: it checks no tenant |
@@ -258,6 +263,10 @@
 //! | [`workload::update_service_grant`] | `service_grant.enable` or `service_grant.disable` when status-only, else `service_grant.update` | the grant's |
 //! | [`workload::disable_service_grant`] | `service_grant.disable`, also when already disabled | the grant's |
 //! | [`workload::delete_service_grant`] | `service_grant.delete` | the grant's |
+//! | [`workload::add_service_grant_binding`] | `service_grant.update` | the grant's |
+//! | [`workload::remove_service_grant_binding`] | `service_grant.update` | the grant's |
+//! | [`workload::add_service_grant_resource_server`] | `service_grant.update` | the grant's |
+//! | [`workload::remove_service_grant_resource_server`] | `service_grant.update` | the grant's |
 //! | [`operator::enroll_operator`] | `admin_identity.create`, then `admin_credential.create` | none |
 //! | [`operator::add_operator_credential`] | `admin_credential.create` | none |
 //! | [`operator::disable_operator`] | `admin_identity.disable` | none |
@@ -434,7 +443,12 @@
 //! head. A widening grant write takes the policy row `FOR SHARE` after the
 //! operator rows and the stored row and before the tenant row; a grant
 //! delete locks the grant `FOR UPDATE` at the expected revision and then
-//! deletes its binding and audience rows and the grant, in one statement.
+//! deletes its binding and audience rows and the grant, in one statement;
+//! a grant list-set change takes, after the tenant row, the grant row by
+//! its compare-and-set and then, for an addition, the foreign-key checks'
+//! `FOR KEY SHARE` on the binding or the assignment and, for an audience,
+//! the `0010` guard's assignment `FOR SHARE`, in one statement, as the
+//! service identity audience addition does.
 //! An operator write's order is in [`operator`], "Order and locks".
 //!
 //! # Errors and rollback
@@ -468,7 +482,11 @@
 //!   ([`workload::create_service_grant`]), enabled or disabled, but a
 //!   dormant impersonation one; a grant update that is not disable-only,
 //!   an enable and a write that changes nothing included
-//!   ([`workload::update_service_grant`]); the delete of a disabled grant
+//!   ([`workload::update_service_grant`]); the addition of a binding or an
+//!   audience to a grant ([`workload::add_service_grant_binding`],
+//!   [`workload::add_service_grant_resource_server`]; a grant update,
+//!   ruled 2026-12-04, IR-052; D3 and R1 of
+//!   `docs/proposals/workload-admin-routes.md`); the delete of a disabled grant
 //!   that is not an impersonation grant ([`workload::delete_service_grant`];
 //!   D3: "DELETE of a disabled, unreferenced binding or grant"; nothing in
 //!   the schema references a grant but its own binding and audience rows,
@@ -488,6 +506,9 @@
 //! - **Applied directly**, with outcome `success` and no gate step: a
 //!   disable-only grant update and [`workload::disable_service_grant`] (a
 //!   soft disable is fail-safe and not widening, ADR-008 item 3); the
+//!   removal of a binding or an audience from a grant
+//!   ([`workload::remove_service_grant_binding`],
+//!   [`workload::remove_service_grant_resource_server`]; it narrows); the
 //!   create of a dormant impersonation grant (mode `impersonation`,
 //!   `disabled` and `requires_reapproval`, the only form `0004` stores one
 //!   in; any other impersonation input is gated and then refused by the
@@ -505,10 +526,20 @@
 //! A grant update or delete of an impersonation grant (never updated,
 //! `0009`; never deleted, `0006`), and the delete of an enabled grant, are
 //! [`RegistryError::Guard`], checked on the stored row before the gate, so
-//! they write nothing whatever the mode. Not done here: the grant's binding
-//! and audience set changes (the registry has the writers; whether an
-//! audience addition is a "grant update" that D3 gates, ruled 2026-12-04:
-//! it is gated as a grant update, IR-052).
+//! they write nothing whatever the mode; so is every change of an
+//! impersonation grant's binding or audience set (`0009` freezes both),
+//! an addition and a removal alike.
+//!
+//! A grant list-set change reads the stored grant and checks its revision
+//! and mode as an update does; an addition then checks the list-set bound
+//! (see "List sets") and passes the gate; then the tenant row
+//! `FOR SHARE`, the registry's list statement and a read of the written
+//! grant for the event. The removal of a grant's last binding is refused
+//! by the deferred trigger of `0004` at the caller's commit, not by the
+//! write ([`RegistryError::Guard`] once mapped with
+//! [`RegistryError::from`]; the proposal's "409 conflict at commit"), so
+//! a removal and an addition of another binding in one transaction may
+//! replace the last binding.
 //!
 //! A pending grant write would create an `administrative_operation`. It
 //! keeps the tenant step of this module (see "Order and locks") in its
@@ -538,6 +569,28 @@
 //! README notes and [`crate::trust::source`], "Order and locks": a source
 //! update holds its row and then takes the entry `FOR SHARE`); it may list
 //! the affected sources without a lock after its entry `UPDATE`.
+//!
+//! # List sets
+//!
+//! Every list set (a grant's bindings, a grant's audiences, a service
+//! identity's audiences, a checker's tenants) holds at most
+//! [`MAX_LIST_SET_MEMBERS`] (1,024) members
+//! (`docs/proposals/workload-admin-routes.md`, "Conventions every new route
+//! keeps"). A create whose input set is larger
+//! ([`workload::create_service_grant`], [`workload::create_service_principal`])
+//! is [`AdminWriteError::ListSetTooLarge`], checked after the authorization
+//! and before the gate, the tenant check and the ID; an addition to a set
+//! that already holds the bound
+//! ([`workload::add_service_grant_binding`],
+//! [`workload::add_service_grant_resource_server`],
+//! [`workload::add_service_identity_resource_server`],
+//! [`workload::add_resource_server_checker_tenant`]) is
+//! [`AdminWriteError::ListSetFull`], checked after the stored row's checks
+//! and before the gate and the tenant check. Both write nothing and take
+//! no ID. A removal is never refused by the bound. The bound is not
+//! enforced by the schema: the registry writers and the database accept a
+//! larger set, and a set the registry writers grew past it stays readable
+//! and can shrink.
 //!
 //! # Not done here
 //!
@@ -633,15 +686,17 @@ pub use operator::{
     revoke_operator_credential,
 };
 pub use workload::{
-    ActionCreate, AssignmentCreate, CheckerChanges, CheckerCreate, GrantCreate, PrincipalCreate,
-    ResourceServerCreate, ServiceCreate, ServiceCreated, TenantCreate,
-    add_resource_server_checker_tenant, add_service_identity_resource_server,
+    ActionCreate, AssignmentCreate, CheckerChanges, CheckerCreate, GrantCreate,
+    MAX_LIST_SET_MEMBERS, PrincipalCreate, ResourceServerCreate, ServiceCreate, ServiceCreated,
+    TenantCreate, add_resource_server_checker_tenant, add_service_grant_binding,
+    add_service_grant_resource_server, add_service_identity_resource_server,
     create_audience_tenant_assignment, create_resource_action, create_resource_server,
     create_resource_server_checker, create_service_grant, create_service_principal, create_tenant,
     create_workload_principal, delete_service_grant, disable_audience_tenant_assignment,
     disable_principal, disable_resource_action, disable_resource_server,
     disable_resource_server_checker, disable_service_grant, disable_service_identity,
-    disable_tenant, remove_resource_server_checker_tenant, remove_service_identity_resource_server,
+    disable_tenant, remove_resource_server_checker_tenant, remove_service_grant_binding,
+    remove_service_grant_resource_server, remove_service_identity_resource_server,
     update_audience_tenant_assignment, update_principal, update_resource_action,
     update_resource_server, update_resource_server_checker, update_service_grant,
     update_service_identity, update_tenant,
@@ -770,6 +825,19 @@ pub enum AdminWriteError {
     /// egress create or enable goes pending instead (its operation kinds,
     /// "Egress allowlist").
     SecondApproverRequired,
+    /// A create's input list set (a grant's bindings or audiences, a
+    /// service identity's audiences) has more members than the list-set
+    /// bound, [`workload::MAX_LIST_SET_MEMBERS`]
+    /// (`docs/proposals/workload-admin-routes.md`, "Conventions every new
+    /// route keeps"): a refusal of the request's value, after the
+    /// authorization and before the gate, writing nothing.
+    ListSetTooLarge,
+    /// An addition to a list set (a grant's bindings or audiences, a
+    /// service identity's audiences, a checker's tenants) whose stored set
+    /// already holds [`workload::MAX_LIST_SET_MEMBERS`] members: a refusal
+    /// by the stored state, after the authorization and the stored row's
+    /// checks and before the gate, writing nothing. A removal makes room.
+    ListSetFull,
     /// The generator gave no ID, for the new object or for the audit
     /// event: a server error, not retried with another source (see
     /// "Generators" in [`crate::ids`]; lead decision, 2026-11-24).
@@ -818,6 +886,12 @@ impl fmt::Display for AdminWriteError {
                 "the operator write is widening and needs a second approver, \
                  which this write cannot request yet",
             ),
+            Self::ListSetTooLarge => {
+                f.write_str("a list set of the write has more members than the list-set bound")
+            }
+            Self::ListSetFull => {
+                f.write_str("the list set already holds as many members as the list-set bound")
+            }
             Self::Id(_) => f.write_str("operator write could not generate an ID"),
             Self::Registry(err) => write!(f, "operator write failed: {err}"),
         }
@@ -841,7 +915,9 @@ impl std::error::Error for AdminWriteError {
             | Self::InvalidStoredDestination
             | Self::WideningNotAcknowledged
             | Self::PolicyUnavailable
-            | Self::SecondApproverRequired => None,
+            | Self::SecondApproverRequired
+            | Self::ListSetTooLarge
+            | Self::ListSetFull => None,
         }
     }
 }
@@ -1009,6 +1085,16 @@ mod tests {
                 AdminWriteError::AlgorithmRefused,
                 "AlgorithmRefused",
                 "the public key's algorithm is refused by the signature algorithm policy",
+            ),
+            (
+                AdminWriteError::ListSetTooLarge,
+                "ListSetTooLarge",
+                "a list set of the write has more members than the list-set bound",
+            ),
+            (
+                AdminWriteError::ListSetFull,
+                "ListSetFull",
+                "the list set already holds as many members as the list-set bound",
             ),
         ];
         for (err, debug, display) in cases {

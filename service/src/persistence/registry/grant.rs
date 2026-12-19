@@ -610,12 +610,12 @@ pub(crate) async fn delete_service_grant<'e>(
 /// actor: otherwise [`RegistryError::Invariant`] with
 /// `service_grant_binding_binding_id_fkey`. One already listed is
 /// [`RegistryError::AlreadyExists`] with `service_grant_binding_pkey`.
-/// Neither error changes the revision.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_grant_binding<'e>(
+/// Neither error changes the revision. On an impersonation grant the
+/// change is [`RegistryError::Guard`] (`0009`).
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::add_service_grant_binding`].
+pub(crate) async fn add_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -648,11 +648,10 @@ pub(super) async fn add_service_grant_binding<'e>(
 /// ([`RegistryError::Guard`]): at once on an executor that commits at once,
 /// at the caller's commit inside a transaction, unless a binding is added
 /// before it.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_grant_binding<'e>(
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::remove_service_grant_binding`].
+pub(crate) async fn remove_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -688,12 +687,11 @@ pub(super) async fn remove_service_grant_binding<'e>(
 /// grant row, then the assignment `FOR SHARE`, then the caller's audit
 /// event.
 ///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::add_service_grant_resource_server`].
+///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_grant_resource_server<'e>(
+pub(crate) async fn add_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -721,11 +719,10 @@ pub(super) async fn add_service_grant_resource_server<'e>(
 /// `tenant_id` at `expected_revision` and advances its revision by one,
 /// returning the new revision. An audience not listed is
 /// [`RegistryError::NotFound`] and changes nothing.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_grant_resource_server<'e>(
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::remove_service_grant_resource_server`].
+pub(crate) async fn remove_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,

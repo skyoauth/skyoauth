@@ -71,17 +71,18 @@
 //! So are the service identity writers [`create_service_identity`],
 //! [`update_service_identity`], [`add_service_identity_resource_server`]
 //! and [`remove_service_identity_resource_server`] and the grant writers
-//! [`create_service_grant`], [`update_service_grant`] and
-//! [`delete_service_grant`]: the audited, authorized (and, for a grant,
+//! [`create_service_grant`], [`update_service_grant`],
+//! [`delete_service_grant`], [`add_service_grant_binding`],
+//! [`remove_service_grant_binding`], [`add_service_grant_resource_server`]
+//! and [`remove_service_grant_resource_server`] (the list writers since
+//! S3c-2): the audited, authorized (and, for a grant write that widens,
 //! gated) writes of [`crate::admin::workload`] call them, and nothing else
 //! in the crate does.
 //!
-//! The remaining writers of the principal binding, grant list set and
-//! trust keyset tables ([`create_principal_binding`],
-//! [`update_principal_binding`], [`add_service_grant_binding`] to
-//! [`remove_service_grant_resource_server`], [`create_trust_keyset`] and
-//! [`update_trust_keyset`] below) write those rows, a re-enable or a
-//! widened list set included, with no authorization and no audit event.
+//! The remaining writers of the principal binding and trust keyset tables
+//! ([`create_principal_binding`], [`update_principal_binding`],
+//! [`create_trust_keyset`] and [`update_trust_keyset`] below) write those
+//! rows, a re-enable included, with no authorization and no audit event.
 //! Nothing in the crate calls them, so they are `pub(super)` with the
 //! `expect(dead_code)` that `update_admin_role_binding` had before S5b, and the
 //! scenario tests under `tests/security` reach them here too (the
@@ -576,9 +577,9 @@ pub async fn delete_service_grant<'e>(
     grant::delete_service_grant(executor, tenant_id, id, expected_revision).await
 }
 
-/// The registry's `add_service_grant_binding` (`pub(super)`, no caller in
-/// the crate): a binding added to a grant, unauthorized and unaudited.
-/// Tests only.
+/// The registry's `add_service_grant_binding` (`pub(crate)`, called only
+/// by `crate::admin`): a binding added to a grant, unauthorized, ungated
+/// and unaudited. Tests only.
 pub async fn add_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -590,9 +591,9 @@ pub async fn add_service_grant_binding<'e>(
         .await
 }
 
-/// The registry's `remove_service_grant_binding` (`pub(super)`, no caller
-/// in the crate): a binding removed from a grant, unauthorized and
-/// unaudited. Tests only.
+/// The registry's `remove_service_grant_binding` (`pub(crate)`, called
+/// only by `crate::admin`): a binding removed from a grant, unauthorized
+/// and unaudited. Tests only.
 pub async fn remove_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -610,9 +611,9 @@ pub async fn remove_service_grant_binding<'e>(
     .await
 }
 
-/// The registry's `add_service_grant_resource_server` (`pub(super)`, no
-/// caller in the crate): an audience added to a grant, unauthorized and
-/// unaudited. Tests only.
+/// The registry's `add_service_grant_resource_server` (`pub(crate)`,
+/// called only by `crate::admin`): an audience added to a grant,
+/// unauthorized, ungated and unaudited. Tests only.
 pub async fn add_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -630,9 +631,9 @@ pub async fn add_service_grant_resource_server<'e>(
     .await
 }
 
-/// The registry's `remove_service_grant_resource_server` (`pub(super)`, no
-/// caller in the crate): an audience removed from a grant, unauthorized and
-/// unaudited. Tests only.
+/// The registry's `remove_service_grant_resource_server` (`pub(crate)`,
+/// called only by `crate::admin`): an audience removed from a grant,
+/// unauthorized and unaudited. Tests only.
 pub async fn remove_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
