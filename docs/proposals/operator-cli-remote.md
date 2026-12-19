@@ -1854,6 +1854,16 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   levels, its own object included; the client's cap is one above it, so
   every body the service reads can be sent, and a file nested exactly 128
   deep is sent and refused by the service (400 `invalid_request`, exit 1).
+  The same limit holds for every route this scanner reaches: the trust
+  source create and update (`service/src/admin_http/sources.rs` l.296 and
+  l.354) and the keyset version create (`keysets.rs` l.287, whose
+  `public_jwks` and `provenance` are `JsonObject`s) all read their body
+  through the one `AdminWrite` extractor, which parses with
+  `serde_json::from_slice` and then walks the bytes again with
+  `is_strict_json` (`write.rs` l.260 and l.344-347), both on a default
+  `serde_json::Deserializer` (1.0.157 in the lock, no `unbounded_depth`);
+  the keyset create differs only in its larger size bound
+  (`KEYSET_UPLOAD_BODY_LIMIT`), not in its depth.
   The scan recurses once per level; a test scans a body 128 deep, of
   arrays and of objects, on a thread of a 256 KiB stack in a debug build.
   A top-level `acknowledge_widening` is exit 2 whether or not the flag is
