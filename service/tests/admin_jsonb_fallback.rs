@@ -678,6 +678,34 @@ async fn the_list_removals_and_their_re_read_apply_over_a_member_too_deep() {
     assert_eq!(identity.event.action, "service_identity.update");
     assert_eq!(identity.event.new_revision, Some(3));
 
+    // The identity addition inserts the membership and advances the
+    // revision before its strict read fails: the refusal must roll both
+    // back, and the outer commit must write nothing.
+    let events = event_count(&pool).await;
+    let mut transaction = pool.begin().await.unwrap();
+    let refused = admin::add_service_identity_resource_server(
+        &mut transaction,
+        &trust,
+        "ten_a",
+        "svc_1",
+        3,
+        "rs_2",
+    )
+    .await;
+    transaction.commit().await.unwrap();
+    match refused {
+        Err(AdminWriteError::Registry(error)) => {
+            assert_undecodable::<()>(Err(error), "identity addition");
+        }
+        other => panic!("expected the decode error, got {other:?}"),
+    }
+    assert_eq!(event_count(&pool).await, events);
+    let identity = registry::get_service_identity_rendered(&pool, "ten_a", "svc_1")
+        .await
+        .unwrap();
+    assert_eq!(identity.row.revision, 3);
+    assert_eq!(identity.row.resource_server_ids, strings(&["rs_1"]));
+
     let mut transaction = pool.begin().await.unwrap();
     let revision = registry::test_support::remove_service_grant_binding(
         &mut *transaction,

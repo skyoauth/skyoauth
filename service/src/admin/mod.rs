@@ -59,9 +59,12 @@
 //!    free-form `jsonb` member rendered from its text
 //!    ([`Rendered`](crate::persistence::registry::Rendered), the trust
 //!    sources' rule), so a stored member that does not decode (nesting of
-//!    128 levels or more, a number beyond `f64` range: only a row written
-//!    outside the service holds one) stops none of these incident writes,
-//!    and their answer's `rendered` is false (the list additions, widening
+//!    128 levels or more: only a row written
+//!    outside the service holds one) stops none of these incident writes
+//!    (a number beyond `f64` range is clamped and still renders; `rendered`
+//!    is false only for a member that still fails to parse after clamping,
+//!    which is then replaced by its default), and their answer's
+//!    `rendered` is false for such a member (the list additions, widening
 //!    and no incident path, read it strictly, so such a member refuses
 //!    them); the egress entry writers'
 //!    registry status update sets only those two columns too;
