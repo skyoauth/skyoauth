@@ -454,8 +454,11 @@ impl Mutable {
     }
 
     /// The eight members of `object`, with their types, or `None`:
-    /// `max_ttl` in the `i32` range, `resource_constraints` the text of a
-    /// JSON object, `valid_until` in the `0007` range.
+    /// `max_ttl` in the `i32` range, `resource_constraints` the compact JSON
+    /// text of an object exactly as [`object_text`] writes it (keys sorted,
+    /// no whitespace, numbers as written back), as [`read_binding`] and
+    /// [`read_grant`] require their objects to be rendered, `valid_until` in
+    /// the `0007` range.
     fn from_object(object: &JsonObject) -> Option<Self> {
         let text = |name: &str| object.get(name)?.as_str().map(str::to_owned);
         let default_scopes = match object.get(DEFAULT_SCOPES)? {
@@ -463,12 +466,16 @@ impl Mutable {
             value => Some(read_texts(value)?),
         };
         let resource_constraints = object.get(RESOURCE_CONSTRAINTS)?;
-        read_object_text(resource_constraints)?;
+        let parsed = read_object_text(resource_constraints)?;
+        let resource_constraints = resource_constraints.as_str()?;
+        if object_text(&parsed) != resource_constraints {
+            return None;
+        }
         Some(Self {
             name: text(NAME)?,
             scopes: read_texts(object.get(SCOPES)?)?,
             default_scopes,
-            resource_constraints: resource_constraints.as_str()?.to_owned(),
+            resource_constraints: resource_constraints.to_owned(),
             max_ttl: i32::try_from(object.get(MAX_TTL)?.as_i64()?).ok()?,
             valid_until: read_optional_micros(object.get(VALID_UNTIL)?)?,
             status: text(STATUS)?.parse().ok()?,
@@ -1287,6 +1294,124 @@ mod tests {
             edit(&mut plan);
             assert_eq!(CreateGrantPlan::from_plan(&plan), None, "edit {n}");
         }
+    }
+
+    /// A create plan carries exactly one stored object per distinct ID its
+    /// lists name: the IDs in another order or repeated read back, but a
+    /// named ID with no stored object, or a stored object no ID names, is
+    /// refused, for the bindings and the resource servers alike.
+    #[test]
+    fn a_create_plans_stored_objects_are_its_distinct_ids() {
+        let good = create_plan().to_plan();
+        for (member, ids) in [
+            ("allowed_binding_ids", json!(["bnd_1", "bnd_2"])),
+            (
+                "allowed_binding_ids",
+                json!(["bnd_2", "bnd_2", "bnd_1", "bnd_1"]),
+            ),
+            ("resource_server_ids", json!(["rs_1", "rs_2", "rs_1"])),
+        ] {
+            let mut plan = good.clone();
+            plan.insert(member.into(), ids.clone());
+            let read = CreateGrantPlan::from_plan(&plan);
+            assert!(read.is_some(), "{member} {ids}");
+        }
+        for (member, ids) in [
+            ("allowed_binding_ids", json!(["bnd_1"])),
+            ("allowed_binding_ids", json!(["bnd_1", "bnd_2", "bnd_3"])),
+            ("allowed_binding_ids", json!(["bnd_1", "bnd_3"])),
+            ("resource_server_ids", json!(["rs_2"])),
+            ("resource_server_ids", json!(["rs_1", "rs_2", "rs_0"])),
+        ] {
+            let mut plan = good.clone();
+            plan.insert(member.into(), ids.clone());
+            assert_eq!(CreateGrantPlan::from_plan(&plan), None, "{member} {ids}");
+        }
+        // A stored object twice.
+        let mut plan = good.clone();
+        let first = plan["bindings"][0].clone();
+        plan["bindings"].as_array_mut().unwrap().insert(0, first);
+        assert_eq!(CreateGrantPlan::from_plan(&plan), None);
+    }
+
+    /// A stored object reads back only when it is exactly what its renderer
+    /// writes: one that parses into the type but carries another member, or
+    /// a `constraint_versions` text written another way, is refused.
+    #[test]
+    fn a_stored_object_reads_back_only_as_rendered() {
+        let rendered = binding_object(&binding("bnd_1"));
+        assert_eq!(read_binding(&rendered), Some(binding("bnd_1")));
+        let mut extra = rendered.clone();
+        extra.insert("extra".into(), json!(1));
+        assert_eq!(read_binding(&extra), None);
+        let rendered = resource_server_object(&server("rs_1"));
+        assert_eq!(read_resource_server(&rendered), Some(server("rs_1")));
+        let mut extra = rendered.clone();
+        extra.insert("extra".into(), json!(1));
+        assert_eq!(read_resource_server(&extra), None);
+        let mut spaced = rendered.clone();
+        spaced.insert(
+            "constraint_versions".into(),
+            json!(r#"[{"weight": 0.5, "version": 1}]"#),
+        );
+        assert_eq!(read_resource_server(&spaced), None);
+        let mut principal = principal_object(&service_principal()).unwrap();
+        assert!(read_principal(&principal).is_some());
+        principal.insert("extra".into(), json!(1));
+        assert_eq!(read_principal(&principal), None);
+    }
+
+    /// `resource_constraints` reads back only as the compact text a plan
+    /// writes ([`object_text`]): a text that parses to the same object but
+    /// is written another way (keys out of order, whitespace, a number in
+    /// another notation) is refused in a create's members, an update's new
+    /// members and its `prior`, and a delete's grant.
+    #[test]
+    fn resource_constraints_read_back_only_as_the_plan_writes_them() {
+        let canonical = r#"{"a":[1,2.25,"x"],"z":{"ratio":1.5}}"#;
+        let others = [
+            r#"{"z":{"ratio":1.5},"a":[1,2.25,"x"]}"#,
+            r#"{"a": [1, 2.25, "x"], "z": {"ratio": 1.5}}"#,
+            r#"{"a":[1,2.25,"x"],"z":{"ratio":15e-1}}"#,
+            r#"{"a":[1,225e-2,"x"],"z":{"ratio":1.5}}"#,
+        ];
+        for other in others {
+            let parsed: JsonObject = serde_json::from_str(other).unwrap();
+            assert_eq!(object_text(&parsed), canonical, "{other}");
+        }
+        let create = create_plan().to_plan();
+        assert_eq!(create["resource_constraints"], json!(canonical));
+        let stored = stored_grant();
+        let changes = ServiceGrantChanges {
+            resource_constraints: object(json!({"ratio": 2.5})),
+            ..changes_of(&stored)
+        };
+        let equal = GrantJsonEqual {
+            resource_constraints: false,
+            ..ALL_EQUAL
+        };
+        let update = UpdateGrantPlan::new("crd_1", &stored, &changes, equal)
+            .unwrap()
+            .to_plan();
+        assert_eq!(update["prior"]["resource_constraints"], json!(canonical));
+        let delete = DeleteGrantPlan::new("crd_1", &stored).unwrap().to_plan();
+        assert!(CreateGrantPlan::from_plan(&create).is_some());
+        assert!(UpdateGrantPlan::from_plan(&update).is_some());
+        assert!(DeleteGrantPlan::from_plan(&delete).is_some());
+        for other in others {
+            let mut plan = create.clone();
+            plan.insert("resource_constraints".into(), json!(other));
+            assert_eq!(CreateGrantPlan::from_plan(&plan), None, "create {other}");
+            let mut plan = update.clone();
+            plan["prior"]["resource_constraints"] = json!(other);
+            assert_eq!(UpdateGrantPlan::from_plan(&plan), None, "prior {other}");
+            let mut plan = delete.clone();
+            plan["grant"]["resource_constraints"] = json!(other);
+            assert_eq!(DeleteGrantPlan::from_plan(&plan), None, "delete {other}");
+        }
+        let mut plan = update.clone();
+        plan.insert("resource_constraints".into(), json!(r#"{ "ratio": 2.5 }"#));
+        assert_eq!(UpdateGrantPlan::from_plan(&plan), None, "new members");
     }
 
     /// An update plan holds the twelve members: the new mutable members,

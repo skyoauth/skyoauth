@@ -855,6 +855,73 @@ mod tests {
         );
     }
 
+    /// A grant approved: exactly its columns and both lists, `mode`,
+    /// `status` and `activation_state` by their stored names,
+    /// `resource_constraints` as the stored object (not the plan's text),
+    /// `valid_until` in microseconds or `null`; a time an `i64` cannot hold
+    /// is an unreadable timestamp.
+    #[test]
+    fn a_service_grant_body() {
+        use crate::persistence::registry::{ActivationState, GrantMode};
+        let grant = ServiceGrant {
+            id: "grt_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "grant-1".into(),
+            actor_principal_id: "wld_1".into(),
+            target_service_id: Some("svc_1".into()),
+            mode: GrantMode::Delegation,
+            scopes: vec!["read".into()],
+            default_scopes: None,
+            resource_constraints: object(json!({"ratio": 1.5, "a": [1]})),
+            max_ttl: 300,
+            valid_until: Some(UNIX_EPOCH + Duration::from_micros(1_790_000_000_123_456)),
+            status: Status::Enabled,
+            activation_state: ActivationState::NotRequired,
+            allowed_binding_ids: vec!["bnd_1".into(), "bnd_2".into()],
+            resource_server_ids: vec!["rs_1".into()],
+            revision: 3,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::ServiceGrant(grant.clone())).unwrap()),
+            json!({
+                "id": "grt_1", "tenant_id": "ten_a", "name": "grant-1",
+                "actor_principal_id": "wld_1", "target_service_id": "svc_1",
+                "mode": "delegation", "scopes": ["read"], "default_scopes": null,
+                "resource_constraints": {"a": [1], "ratio": 1.5}, "max_ttl": 300,
+                "valid_until": 1_790_000_000_123_456_i64, "status": "enabled",
+                "activation_state": "not_required",
+                "allowed_binding_ids": ["bnd_1", "bnd_2"], "resource_server_ids": ["rs_1"],
+                "revision": 3,
+            })
+        );
+        let direct = ServiceGrant {
+            target_service_id: None,
+            mode: GrantMode::Direct,
+            valid_until: None,
+            default_scopes: Some(vec![]),
+            ..grant.clone()
+        };
+        let direct = body(&AppliedObject::try_from(Applied::ServiceGrant(direct)).unwrap());
+        assert_eq!(
+            (
+                &direct["target_service_id"],
+                &direct["mode"],
+                &direct["valid_until"],
+                &direct["default_scopes"]
+            ),
+            (&Value::Null, &json!("direct"), &Value::Null, &json!([]))
+        );
+        let far = ServiceGrant {
+            valid_until: Some(UNIX_EPOCH + Duration::from_secs(u64::MAX / 1_000_000)),
+            ..grant
+        };
+        let err = AppliedObject::try_from(Applied::ServiceGrant(far)).unwrap_err();
+        let RegistryError::UnreadableTimestamp { table, column, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!((*table, *column), ("service_grant", "valid_until"));
+    }
+
     /// An operator object's time an `i64` cannot hold is an unreadable
     /// timestamp (500), as a keyset version's.
     #[test]

@@ -13,8 +13,10 @@
 //! the approve (409 `tenant_disabled`, still pending); a delete whose grant
 //! was enabled since; the refused approvers; cancel and reject; a fraction
 //! in `resource_constraints`; the policy's arms (the gate off,
-//! `single_actor_mode`); a pending create's hold on the bindings it names;
-//! and the lock order through the real request and approve: the tenant
+//! `single_actor_mode`); a pending request refused in a disabled tenant,
+//! and a pending create refused by its own reads (a binding of another
+//! actor, a disabled assignment), each queuing nothing; a pending create's
+//! hold on the bindings it names; and the lock order through the real request and approve: the tenant
 //! row `FOR SHARE` once, before the domain rows, so that a request, an
 //! approve, a binding delete and a tenant status write wait for each other
 //! and never deadlock.
@@ -1665,6 +1667,124 @@ async fn a_pending_create_holds_the_bindings_it_names() {
     db.drop([pool]).await;
 }
 
+/// The number of administrative operations stored.
+async fn operations(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM administrative_operation")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A pending request in a disabled tenant: a create, a widening update and
+/// a delete, acknowledged with the gate on, are each `TenantDisabled`
+/// (409 `tenant_disabled`) and queue nothing: no operation, no event, no
+/// grant. The update and the delete read the stored grant before the gate,
+/// so the tenant check on their pending path is their own.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_request_in_a_disabled_tenant_queues_nothing() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(30);
+    let writes = [
+        Write::Create(direct("grant-x1")),
+        ttl_update(&pool, "grt_1", 130).await,
+        Write::Delete("grt_off"),
+    ];
+    set_tenant(&pool, Status::Disabled).await;
+    let before = snapshot(&pool).await;
+    for write in writes {
+        let result = submit(&pool, KEY_TRUST_A, &ids, &write, true).await;
+        assert_eq!(
+            wire(&from_admin_write(result.as_ref().unwrap_err())),
+            (409, "tenant_disabled"),
+            "{write:?}"
+        );
+        refused(result, "TenantDisabled");
+        assert_eq!(snapshot(&pool).await, before, "{write:?}");
+    }
+    assert_eq!(operations(&pool).await, 0);
+    db.drop([pool]).await;
+}
+
+/// The request's own reads of a pending create
+/// (`check_grant_references`), which refuse before any operation is queued,
+/// each 409 `conflict` with the refusal the insert would give: a binding of
+/// another workload principal than the actor
+/// (`service_grant_binding_binding_id_fkey`, the composite key of `0004`)
+/// and an audience whose assignment is disabled (the `0010` guard's
+/// `service_grant_resource_server_assignment_active`). Each writes nothing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_create_refuses_a_foreign_binding_or_a_disabled_assignment() {
+    let (db, pool) = seeded().await;
+    registry::test_support::create_principal(
+        &pool,
+        &NewPrincipal {
+            id: "wld_2".into(),
+            tenant_id: "ten_a".into(),
+            kind: PrincipalKind::Workload,
+            name: "principal-wld_2".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_principal_binding(
+        &pool,
+        &NewPrincipalBinding {
+            id: "bnd_w2".into(),
+            tenant_id: "ten_a".into(),
+            name: "binding-bnd_w2".into(),
+            trust_source_id: "src_a".into(),
+            profile: BindingProfile::GithubProduction,
+            claim_match_policy: github_claims("qa"),
+            workload_principal_id: "wld_2".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    moved(
+        &pool,
+        "audience_tenant_assignment",
+        "ata_3",
+        "status = 'disabled'",
+    )
+    .await;
+    let ids = SequentialIds::with_seed(31);
+    let cases = [
+        (
+            GrantCreate {
+                allowed_binding_ids: strings(&["bnd_1", "bnd_w2"]),
+                ..direct("grant-y1")
+            },
+            "Registry(Invariant { kind: ForeignKey, \
+             constraint: Some(\"service_grant_binding_binding_id_fkey\") })",
+        ),
+        (
+            GrantCreate {
+                resource_server_ids: strings(&["rs_1", "rs_3"]),
+                ..direct("grant-y2")
+            },
+            "Registry(Invariant { kind: AssignmentActive, \
+             constraint: Some(\"service_grant_resource_server_assignment_active\") })",
+        ),
+    ];
+    for (new, expected) in cases {
+        let before = snapshot(&pool).await;
+        let result = submit(&pool, KEY_TRUST_A, &ids, &Write::Create(new), true).await;
+        assert_eq!(
+            wire(&from_admin_write(result.as_ref().unwrap_err())),
+            (409, "conflict"),
+            "{expected}"
+        );
+        refused(result, expected);
+        assert_eq!(snapshot(&pool).await, before, "{expected}");
+    }
+    assert_eq!(operations(&pool).await, 0);
+    db.drop([pool]).await;
+}
+
 /// Whether a statement of another transaction that takes `strength` on the
 /// row `id` of `table` would wait.
 async fn conflicts(pool: &PgPool, table: &str, id: &str, strength: &str) -> bool {
@@ -1899,7 +2019,8 @@ fn names_off(name: &str) -> Write {
 /// operator and operation rows, the tenant row `FOR SHARE` once, then the
 /// domain rows. A held approval of a create holds the tenant `FOR SHARE`
 /// (a tenant status write waits, another `FOR SHARE` does not) and its
-/// binding and resource server `FOR SHARE`; a binding delete waits for the
+/// binding and resource server `FOR SHARE`, and a delegation's its target's
+/// service principal `FOR SHARE`; a binding delete waits for the
 /// binding holding the tenant `FOR SHARE`, a tenant disable waits for the
 /// tenant row, and once the approval commits the delete finds the grant's
 /// binding row (`Guard`) and the disable applies: no `40P01`. The other way
@@ -1938,6 +2059,20 @@ async fn an_approve_takes_the_tenant_row_before_its_domain_rows() {
     assert_eq!(joined(status).await, Ok(()));
     assert_eq!(operation(&pool, &create.id).await.outcome, "applied");
     set_tenant(&pool, Status::Enabled).await;
+
+    // A held approval of a delegation also holds its target's service
+    // principal `FOR SHARE`, a stored object its plan carries: a principal
+    // write (`FOR NO KEY UPDATE`) waits, another `FOR SHARE` does not. The
+    // insert's foreign-key checks alone take `FOR KEY SHARE`, which
+    // conflicts with neither.
+    let create = pending(&pool, &ids, &Write::Create(delegation("grant-a3"))).await;
+    let prepared = prepare(&pool, KEY_SEC2, &create.id).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    applied_grant(approve_in(&mut held, KEY_SEC2, &prepared, &echo(&create), 10).await);
+    assert!(conflicts(&pool, "principal", "svc_1", "FOR NO KEY UPDATE").await);
+    assert!(!conflicts(&pool, "principal", "svc_1", "FOR SHARE").await);
+    held.commit().await.unwrap();
+    assert_eq!(operation(&pool, &create.id).await.outcome, "applied");
 
     // The tenant disable first.
     let writes = [

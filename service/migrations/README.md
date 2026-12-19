@@ -1656,7 +1656,12 @@ The database does not enforce these rules; the service must:
      possible), each in its mode:
      - `audience_tenant_assignment` `FOR SHARE` (the mode of the `0010`
        guard): the assignments a pending grant create with audiences or an
-       audience add checks, at its request and at its approve;
+       audience add checks, at its request and at its approve. The mode is
+       the order's intent, not a guard: the approve reads the assignments
+       again and the insert's own `0010` guard takes them `FOR SHARE` again
+       in its list row's statement, so a weaker mode here would change when
+       an assignment disable waits, not what is written; no test pins this
+       mode;
      - `principal` `FOR SHARE`: at the approve of a `service_grant_create`
        with a target, the target's service principal, a stored object the
        plan carries (its request reads it without a lock; the actor is
@@ -1681,9 +1686,14 @@ The database does not enforce these rules; the service must:
        at the expected revision before the plan's `changed` and `prior` are
        compared, then its compare-and-set; at the approve of a
        `service_grant_delete`, the target `FOR UPDATE` at the expected
-       revision before the plan's grant is compared, then the delete. A
-       pending update or delete request locks no grant row (it reads the
-       stored row without a lock);
+       revision before the plan's grant is compared, then the delete. These
+       two approve modes are the order's intent (each the mode its write
+       takes next), not a guard: the compare-and-set or the delete at the
+       expected revision refuses a grant moved after the read whatever the
+       mode, so the outcome is the same under a weaker one, and the tests
+       pin only that the grant row follows the tenant row. A pending update
+       or delete request locks no grant row (it reads the stored row
+       without a lock);
      - `trust_keyset` `FOR NO KEY UPDATE` (a keyset kind), then the
        `trust_keyset_version` row by an enable's compare-and-set;
      - `trust_source` `FOR NO KEY UPDATE` (a source update; `FOR UPDATE`
@@ -1761,8 +1771,10 @@ The database does not enforce these rules; the service must:
   pending grant create's request and a binding delete, in both orders: the
   delete finds the operation that names the binding, or the request finds
   the binding gone) and `an_approve_takes_the_tenant_row_before_its_domain_rows`
-  (a held approve of a create makes a binding delete and a tenant status
-  write wait, and each then proceeds or is refused; an approve of each
+  (a held approve of a create holds its binding and resource server and,
+  for a delegation, its target's service principal `FOR SHARE`, and makes
+  a binding delete and a tenant status write wait, and each then proceeds
+  or is refused; an approve of each
   grant kind waits for an uncommitted tenant disable holding no domain
   row, then is refused), and
   `a_direct_grant_write_takes_the_tenant_row_before_its_domain_rows` (a

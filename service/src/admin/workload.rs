@@ -1953,7 +1953,10 @@ fn time_out_of_range() -> AdminWriteError {
 ///    one statement: a missing one is the foreign key
 ///    `service_grant_resource_server_assignment_fkey`, a disabled one the
 ///    `0010` guard's [`InvariantKind::AssignmentActive`]
-///    (`service_grant_resource_server_assignment_active`);
+///    (`service_grant_resource_server_assignment_active`). The mode is the
+///    order's intent, not a guard: the approve reads them again and the
+///    insert's `0010` guard locks them again, so a weaker mode changes when
+///    an assignment disable waits, not the outcome (no test pins it);
 /// 2. the actor, without a lock: no workload principal of the tenant is the
 ///    foreign key `service_grant_actor_principal_id_fkey`; the target, a
 ///    service identity of the tenant (`service_grant_target_service_id_fkey`
@@ -2163,6 +2166,12 @@ async fn append_applied(
 /// the tenant row; then the row itself, read strictly
 /// ([`registry::get_service_grant`]). None is [`RegistryError::NotFound`],
 /// another revision [`RegistryError::StaleRevision`].
+///
+/// The mode is the lock order's intent (the mode the write that follows
+/// takes), not a guard: that compare-and-set or delete at
+/// `expected_revision` refuses a grant moved after this read whatever the
+/// mode, so a weaker one gives the same outcome. The tests pin the revision
+/// check and that this lock follows the tenant row, not the mode.
 pub(crate) async fn lock_grant(
     transaction: &mut Transaction<'_, Postgres>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
