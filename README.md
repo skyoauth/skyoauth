@@ -720,12 +720,17 @@ active instance `security_admin` is refused (`conflict`). Two widenings (Unix on
 operator and its first credential) and `remote credentials add` (a
 credential of an `--operator`), send the `--public-key` file's key (DER
 or one `PUBLIC KEY` PEM section, never a private key) and its
-`--trust-anchor-ref` the same way, with the same exit codes; either
+`--trust-anchor-ref` the same way, with the same exit codes; a
+`--public-key` file that cannot be read or is not one public key is exit
+3, nothing sent; either
 without `--acknowledge-widening` is sent and the service's refusal
 reported (exit 1), and no message shows the key, the file or the
 reference. A flag's value may also be given as `--flag=VALUE`, the one
-way to give a value that begins with `--`. They are in
-[the remote client proposal](docs/proposals/operator-cli-remote.md).
+way to give a value that begins with `--`. Every remote family is built
+(S9b); they are in
+[the remote client proposal](docs/proposals/operator-cli-remote.md),
+whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
+lists the commands, the exit codes they share and the open rows.
 
 ```bash
 cargo test -p skyoauth-operator --all-features
