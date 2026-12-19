@@ -453,7 +453,7 @@ update sends it to --source (PATCH) with \"expected_revision\":N of
 regular file, not a symbolic link, of at most 65536 bytes (else exit 3),
 read after the credential files; it is checked for JSON syntax only (UTF-8
 without a byte order mark, one object, no member name twice in an object,
-no NUL, at most 32 arrays and objects nested, nothing after it; else exit
+no NUL, at most 128 arrays and objects nested, nothing after it; else exit
 1, naming the kind of fault) and sent as it is. A file that names
 acknowledge_widening at its top level, or expected_revision with
 --expected-revision, is exit 2: only the flags give them.
