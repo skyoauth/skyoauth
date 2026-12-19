@@ -255,7 +255,7 @@ fn grant_of(id: &str, binding: &str) -> NewServiceGrant {
 /// A bootstrapped instance (its policy row with both flags off) when
 /// `bootstrap`, and: tenants `ten_a` and `ten_b`; in `ten_a` the workload
 /// `wld_1`, the service principal `svc_1`, `rs_1` assigned, the source
-/// `src_a`, the enabled binding `bnd_1`, the disabled bindings `bnd_off`,
+/// `src_a`, the enabled bindings `bnd_1` and `bnd_2`, the disabled bindings `bnd_off`,
 /// `bnd_off2` and `bnd_op`, the disabled binding `bnd_ref` that the
 /// disabled grant `grt_ref` names; in `ten_b` the workload `wld_b`, `src_b`
 /// and the disabled binding `bnd_b`; and the operators of [`KEY_TRUST_A`],
@@ -360,6 +360,7 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
     }
     for (tenant, id, status) in [
         ("ten_a", "bnd_1", Status::Enabled),
+        ("ten_a", "bnd_2", Status::Enabled),
         ("ten_a", "bnd_off", Status::Disabled),
         ("ten_a", "bnd_off2", Status::Disabled),
         ("ten_a", "bnd_op", Status::Disabled),
@@ -437,6 +438,11 @@ enum Write {
     NoopUpdate,
     /// `bnd_1` disabled through an update, nothing else changed.
     DisableOnly,
+    /// `bnd_2` disabled through an update that also changes its
+    /// `environment` predicate: not disable-only, so widening (gated, its
+    /// acknowledgement needed, refused in a disabled tenant) and recorded as
+    /// an update, not a disable.
+    DisableAndPolicy,
     /// `bnd_off2` enabled through an update.
     Enable,
     /// `bnd_1` disabled.
@@ -446,11 +452,12 @@ enum Write {
 }
 
 /// In an order each applies in, one after the other, gate off.
-const WRITES: [Write; 9] = [
+const WRITES: [Write; 10] = [
     Write::Create,
     Write::CreateDisabled,
     Write::Update,
     Write::PolicyUpdate,
+    Write::DisableAndPolicy,
     Write::NoopUpdate,
     Write::Enable,
     Write::Delete,
@@ -472,6 +479,7 @@ impl Write {
                 Some("bnd_1")
             }
             Self::Disable => Some("bnd_1"),
+            Self::DisableAndPolicy => Some("bnd_2"),
             Self::Enable => Some("bnd_off2"),
             Self::Delete => Some("bnd_off"),
         }
@@ -480,7 +488,9 @@ impl Write {
     fn action(self) -> &'static str {
         match self {
             Self::Create | Self::CreateDisabled => "principal_binding.create",
-            Self::Update | Self::PolicyUpdate | Self::NoopUpdate => "principal_binding.update",
+            Self::Update | Self::PolicyUpdate | Self::NoopUpdate | Self::DisableAndPolicy => {
+                "principal_binding.update"
+            }
             Self::DisableOnly | Self::Disable => "principal_binding.disable",
             Self::Enable => "principal_binding.enable",
             Self::Delete => "principal_binding.delete",
@@ -577,12 +587,19 @@ async fn call(
         | Write::PolicyUpdate
         | Write::NoopUpdate
         | Write::DisableOnly
+        | Write::DisableAndPolicy
         | Write::Enable => {
             let target = write.target().unwrap();
             let mut changes = changes_of(&binding(pool, target).await);
             match write {
                 Write::Update => changes.name = format!("renamed-{name}"),
                 Write::PolicyUpdate => {
+                    changes
+                        .claim_match_policy
+                        .insert("environment".into(), format!("staging-{name}"));
+                }
+                Write::DisableAndPolicy => {
+                    changes.status = Status::Disabled;
                     changes
                         .claim_match_policy
                         .insert("environment".into(), format!("staging-{name}"));
@@ -937,6 +954,9 @@ async fn every_binding_write_applies_with_its_event() {
     assert_eq!(bnd_1.status, Status::Disabled);
     assert!(bnd_1.name.starts_with("renamed-"), "{}", bnd_1.name);
     assert!(bnd_1.claim_match_policy["environment"].starts_with("staging-"));
+    let bnd_2 = binding(&pool, "bnd_2").await;
+    assert_eq!(bnd_2.status, Status::Disabled);
+    assert!(bnd_2.claim_match_policy["environment"].starts_with("staging-"));
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
@@ -1488,33 +1508,82 @@ async fn the_binding_delete_checks_run_in_order() {
     db.drop([pool]).await;
 }
 
+/// The backend of `transaction`'s connection.
+async fn backend_pid(transaction: &mut Transaction<'_, Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **transaction)
+        .await
+        .unwrap()
+}
+
+/// Waits, up to ten seconds, until the backend `blocked` waits for a lock
+/// that the backend `holder` holds. A local copy of the helper of
+/// `schema_operator.rs` (`common/mod.rs` does not share one).
+async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(holder)
+                .bind(blocked)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the delete never waited for the grant");
+}
+
 /// The reference check reads what committed while its lock waited: a
 /// grant that names a disabled binding, uncommitted when the delete starts,
 /// holds the binding `FOR KEY SHARE` (its binding row's foreign key), so
-/// the delete's `FOR UPDATE` waits; once the grant commits, the delete
-/// sees its binding row and is the `Guard`, not the foreign key's
-/// `Invariant`. A delete that applied holds the binding, the tenant row and
-/// the policy row until its transaction ends, so a grant naming the binding
-/// and a tenant or policy change wait for it.
+/// the delete's `FOR UPDATE` of the binding waits for it. The test commits
+/// the grant only once the delete is seen blocked by the grant's
+/// transaction (`pg_blocking_pids`) in that statement, so the reference
+/// read starts after the commit only if it is a statement of its own: the
+/// delete then sees the grant's binding row and is the `Guard`. A check
+/// that locked and read in one statement would read with a snapshot taken
+/// before the commit, miss the grant, and reach the foreign key's
+/// `Invariant` instead. A delete that applied holds the binding, the tenant
+/// row and the policy row until its transaction ends, so a grant naming the
+/// binding and a tenant or policy change wait for it.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_binding_delete_locks_the_binding() {
     let (db, pool) = seeded().await;
     let mut grant_tx = pool.begin().await.unwrap();
+    let grant_pid = backend_pid(&mut grant_tx).await;
     registry::test_support::create_service_grant(&mut *grant_tx, &grant_of("grt_new", "bnd_off"))
         .await
         .unwrap();
+    let mut delete_tx = pool.begin().await.unwrap();
+    let delete_pid = backend_pid(&mut delete_tx).await;
     let waiting = tokio::spawn({
         let pool = pool.clone();
         async move {
             let ids = SequentialIds::with_seed(67);
-            let mut tx = pool.begin().await.unwrap();
-            let result = delete_in(&mut tx, &pool, &ids, "bnd_off").await;
-            tx.commit().await.unwrap();
+            let result = delete_in(&mut delete_tx, &pool, &ids, "bnd_off").await;
+            delete_tx.commit().await.unwrap();
             result
         }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_until_blocked(&pool, delete_pid, grant_pid).await;
+    // The statement the delete waits in is the lock of the binding, not an
+    // earlier one (the operator, policy and tenant rows take no lock the
+    // grant's foreign keys conflict with).
+    let statement: String = sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
+        .bind(delete_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        statement.contains("FROM principal_binding") && statement.contains("FOR UPDATE"),
+        "{statement}"
+    );
     assert!(!waiting.is_finished());
     grant_tx.commit().await.unwrap();
     refused(waiting.await.unwrap(), "Registry(Guard)");
