@@ -482,19 +482,31 @@ the direct write's checks and write from the plan, samples the clock
 
 **Locks (S3c-0).** A pending write creates an `administrative_operation`,
 so it follows steps 1 to 3 of "What 0005 adds"
-(`service/migrations/README.md`:1508-1534), which order the `0002` to
-`0004` tables by name and so put `tenant` after `principal_binding` and
-`service_grant`. The tenant step of `crate::admin` (`admin/mod.rs`:513-527;
-README:396-411), the trust source and keyset paths
-(`trust/source.rs`:347-371) and the approve's tenant re-read
+(`service/migrations/README.md`:1515-1548 as of S3c-0), which order the
+`0002` to `0004` tables by name and so put `tenant` after
+`principal_binding` and `service_grant`. The tenant step of `crate::admin`
+(`admin/mod.rs`:513-536; README:396-418), the trust source and keyset
+paths (`trust/source.rs`:347-379) and the approve's tenant re-read
 (tasks:1082, item (b)) take the tenant row `FOR SHARE` before every
 domain row instead. S3c-0 reconciles them before any kind lands
 (**pick**): the tenant row is taken once, `FOR SHARE`, after the operator
 rows, the operation row (an approve) and the policy row and before every
 `0002` to `0004` domain row, and never again in a stronger mode (the
 operation insert's foreign-key check and the audit append take
-`FOR KEY SHARE` on it, which `FOR SHARE` covers); every other row keeps
-the `0005` order and mode. `FOR SHARE` rather than step 1's
+`FOR KEY SHARE` on it, which `FOR SHARE` covers); every other domain row
+keeps the `0005` order (tables by name, rows by key), in the modes of
+step 7 and of the direct write. The README's list (README:1591-1727,
+"The order of the gated tenant writes") names the exceptions to the
+order by name, as built: the tenant row (this pick), the
+`instance_security_policy` row `FOR SHARE` before every domain row
+(inferred free of deadlock: its writers, the toggle, the startup mirror
+and the bootstrap, lock no tenant or domain row), and a trust source's
+egress entries after its source row; and one to the `0005` tables first,
+an operator kind's own `0005` rows after the tenant row (a create,
+applied, takes `recovery_state` `FOR SHARE` before its insert; an
+enable, applied at once or at the approve, its target binding by the
+`UPDATE` and then `recovery_state` `FOR SHARE` in the same statement).
+`FOR SHARE` rather than step 1's
 `FOR NO KEY UPDATE`: neither conflicts with a foreign-key check's
 `FOR KEY SHARE`, and with `FOR SHARE` two gated writes in one tenant do
 not wait for each other (**inferred**). S3c-0 states the whole order in the README, every table the
@@ -505,12 +517,18 @@ of "What 0005 adds" and the tenant step's note) and the module docs of
 `crate::admin`, text and no migration, and adds a two-connection test
 with the statements in the new order, as
 `writers_locking_rows_in_key_order_wait_instead_of_deadlocking` does
-(README:1555-1566): a writer holding the tenant `FOR SHARE` and then a
+(README:1550-1580): a writer holding the tenant `FOR SHARE` and then a
 binding `FOR SHARE`, against a binding delete holding the tenant
 `FOR SHARE` and then the binding `FOR UPDATE`, and against a tenant
 status `UPDATE`, each in both orders: the later one waits, then proceeds
-or is refused, and no `40P01` occurs. S3c-3a and S3c-3b repeat it
-through the real request and approve.
+or is refused, and no `40P01` occurs. As built (README:1708-1727), the
+property the tests pin is that the tenant lock is taken `FOR SHARE` once
+and never upgraded, not that it comes first: step 1's order (bindings,
+then the tenant `FOR NO KEY UPDATE`) against the binding delete, and two
+writers that upgrade a shared tenant lock, each end in one `40P01`,
+interleaved step by step, while the same interleaving in the new order
+commits both. S3c-3a and S3c-3b repeat it through the real request and
+approve.
 
 ### The binding delete
 
@@ -884,7 +902,9 @@ ruling where there is one.
 - That the tenant-first order of S3c-0 is free of deadlock is inferred
   from the orders the writers take today; S3c-0's two-connection test is
   the check, and a `40P01` it finds is the retryable 503, not a wrong
-  answer.
+  answer. As built, the test runs raw statements with binding rows only:
+  the keyset and source rows, the policy row's exception and the real
+  request and approve (S3c-3a, S3c-3b) remain inferred.
 - That every refusal maps to one of the eleven existing codes is inferred
   from the library's error variants; a new `ApprovalError` arm per family
   is expected and maps by the classes of `admin_http/mod.rs`:1022-1040.
