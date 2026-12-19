@@ -1591,8 +1591,24 @@ PR 1a decided **(pick)**:
   `_`, the last one of `AEIMQUYcgkosw048` (the rule of
   `--request-digest`; the service's `base64url::encode` of its
   `RequestDigest`, `service/src/admin_http/operations.rs` l.60 and l.112).
-  An empty or malformed one is of another shape (exit 6, a write's exit
-  5). It is not recomputed outside an approve: the approver's recompute
+  An empty or malformed one is of another shape: exit 6 for `remote
+  operations get` and `list`, exit 5 for a write's pending answer. A
+  decision (`remote operations approve`, `cancel` and `reject` alike)
+  reads the operation on its first connection (the handshake, the
+  instance read, then the operation's `GET`, `decide.rs` l.376-388) and
+  holds it to this shape at `Object::operation` (l.389), before the
+  review is shown (l.391) and before the decision's checks (l.392): such
+  an operation is exit 6 (`RequestFailed(Shape)`, the binary's
+  `Failure::Unchanged`, `cmd_remote_status.rs` l.2061 and l.2140-2146),
+  no review is shown, no second connection is made and the decision is
+  not sent (the first connection's two reads were). Before this PR the
+  read took any string there: the review was shown, then an approve was
+  refused at its digest check, exit 1 (`Mismatch::Digest`, `decide.rs`
+  l.248: no malformed text equals the recomputed digest), with one
+  connection and the decision not sent, while a
+  cancel or a reject, which checks only the scope (l.234), made the
+  second connection and sent the decision. It is not recomputed outside
+  an approve: the approver's recompute
   (`decide.rs`, `recomputed_digest`) is the control, and a write's pending
   answer checks its shape only (lead ruling 2026-12-19).
 - **The object asked for**: an operation's `tenant_id` is `null` on the
