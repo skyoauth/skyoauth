@@ -369,7 +369,7 @@
 //! either takes a source row or an entry; as for the keyset writes
 //! ([`crate::trust::keyset`], "Order and locks"), no test shows this order
 //! free of deadlock with the source row (the migrations README's
-//! two-connection test of "The order of the gated tenant writes" shows it
+//! two-connection tests of "The order of the gated tenant writes" show it
 //! with binding rows), and a deadlock would be the retryable `40P01`. This differs from
 //! step 1 of "What 0005 adds" in the migrations README, which orders the
 //! `0002` to `0004` tables by name (`egress_allowlist_entry` before

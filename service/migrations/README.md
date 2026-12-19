@@ -1529,10 +1529,13 @@ The database does not enforce these rules; the service must:
      `SELECT … FROM <table> WHERE … ORDER BY <primary key> COLLATE "C" FOR NO KEY UPDATE`
      (a `bytea` key column takes no `COLLATE`; it already compares
      bytewise). The gated tenant writes are an amended, documented
-     exception: they lock the `tenant` row `FOR SHARE`, once, after the
-     policy row and before every `0002` to `0004` domain row, not in its
-     place by name and not `FOR NO KEY UPDATE` ("The order of the gated
-     tenant writes", below);
+     exception, in three places ("The order of the gated tenant writes",
+     below): they lock the `instance_security_policy` row `FOR SHARE`
+     first, before the domain rows that sort before it by name; then the
+     `tenant` row `FOR SHARE`, once, never upgraded, before every `0002` to
+     `0004` domain row, not in its place by name and not
+     `FOR NO KEY UPDATE`; and a trust source write locks its egress entries
+     after its source row;
   2. then lock the audit head, insert the audit event and insert the
      operation. The insert's guards read the event it names and any
      operation it approves without a lock (see "Approval, audit and
@@ -1613,8 +1616,15 @@ The database does not enforce these rules; the service must:
      takes the gate's policy step (a widening write, and every trust source
      update, a disable-only one included), and at an approve that reads the
      signature algorithm policy (a keyset or source kind). Read again later
-     in the same mode, it adds no lock;
-  4. the `tenant` row `FOR SHARE`, once, which also refuses a missing
+     in the same mode, it adds no lock. It is taken before every `0002` to
+     `0004` domain row, so out of its place by name (it sorts after
+     `audience_tenant_assignment` and `egress_allowlist_entry`): the first
+     of the three exceptions, inferred free of deadlock, since no writer of
+     the policy row (the toggle, the startup mirror, the bootstrap) locks a
+     `tenant` row or a `0002` to `0004` domain row;
+  4. the `tenant` row `FOR SHARE`, once and never upgraded (the second
+     exception: before every domain row, not in its place by name and not
+     in step 1's mode), which also refuses a missing
      tenant: at every request of these writes, a disable-only one included
      (which a disabled tenant never refuses), and at every approve but that
      of a disable-only trust source update plan; a cancel or a reject reads
@@ -1651,7 +1661,8 @@ The database does not enforce these rules; the service must:
      - `trust_source` `FOR NO KEY UPDATE` (a source update; `FOR UPDATE`
        from its compare-and-set on, but for the short disable), then the
        `egress_allowlist_entry` rows `FOR SHARE`, discovery before
-       TokenReview: the one exception to the order by name, since an update
+       TokenReview: the third exception to the order by name (after the
+       policy row of item 3 and the tenant row of item 4), since an update
        reads the stored row before it knows which entry to lock ("Trust
        source writes" under "Rust registry surface").
 
@@ -1668,29 +1679,52 @@ The database does not enforce these rules; the service must:
      at its request, the references a binding delete counts) takes no
      place here;
   6. for an operator kind of a tenant binding, the registry write's own
-     `0005` rows, after the tenant row: `recovery_state` `FOR SHARE` (a
-     create or an enable) and, applied at once, an enable's target
-     `admin_role_binding` row by its `UPDATE`. A second exception, to the
-     `0005` tables first (inferred free of deadlock: the only write that
-     locks the tenant row in a mode that conflicts with `FOR SHARE`, a
-     tenant status write, holds nothing but its own instance operator rows,
-     `FOR SHARE`, while it waits, and a restoration, which updates `recovery_state`,
-     takes no tenant row);
+     `0005` rows, after the tenant row (`crate::admin::operator`, the
+     registry's `create_admin_role_binding` and `update_admin_role_binding`):
+     a create, applied, takes `recovery_state` `FOR SHARE` in its insert's
+     statement, before the insert; an enable, applied (at once or at the
+     approve), updates its target `admin_role_binding` row (`FOR NO KEY
+     UPDATE`) and then takes `recovery_state` `FOR SHARE` in the same
+     statement's `RETURNING` (`UPDATE_BINDING`), the binding before the
+     recovery state as in the `0005` order. At the approve of an enable the
+     target binding is already held from item 1, so its `UPDATE` adds no
+     lock. A pending request takes neither row. An exception of another
+     kind than items 3 to 5, to step 1's `0005` tables first (inferred free
+     of deadlock: the only write that locks the tenant row in a mode that
+     conflicts with `FOR SHARE`, a tenant status write, holds nothing but
+     its own instance operator rows, `FOR SHARE`, while it waits, and a
+     restoration, which updates `recovery_state`, takes no tenant row).
+     A role binding disable, which takes no tenant row, runs the same
+     statement (the binding, then `recovery_state` `FOR SHARE`) and then
+     locks `FOR SHARE`, by ID, the identity, credential and binding of an
+     active instance `security_admin` (`lock_active_security_admin`, from
+     `require_security_admin_left`), after the rows above, as an identity
+     disable and a credential revoke do;
   7. the event's tenant row `FOR KEY SHARE` and then the audit head
      (`audit_chain_head` `FOR UPDATE`), the events, and, for a pending
      request or an approve, the operation insert and an approve's update
      of the consumed operation (step 3). An approve samples the clock
      before the head (D28).
 
-  `gated_tenant_writes_lock_the_tenant_first_and_wait_instead_of_deadlocking`
-  (in `service/tests/schema_operator.rs`, with the tests above) runs items
-  4 and 5 on two connections: a writer that holds the tenant and then two
-  bindings `FOR SHARE`, against a binding delete that holds the tenant
-  `FOR SHARE` and then its binding `FOR UPDATE`, and against a tenant
-  status `UPDATE`, each in both orders. The later one waits, then
+  What the tests pin is that the tenant lock is taken `FOR SHARE` once and
+  never upgraded, before the domain rows; two tests in
+  `service/tests/schema_operator.rs`, with the tests above, run items 4
+  and 5 on two connections, step by step.
+  `an_upgraded_tenant_lock_deadlocks_and_one_share_lock_does_not` shows
+  why: a writer in step 1's order and mode (two bindings, then the tenant
+  `FOR NO KEY UPDATE`) against a binding delete that holds the tenant
+  `FOR SHARE` and then locks its binding `FOR UPDATE` ends in exactly one
+  `40P01`, and so do two writers that each take the tenant `FOR SHARE` and
+  then upgrade it; the same interleaving in this order (the tenant
+  `FOR SHARE`, then the bindings `FOR SHARE`, then only `FOR KEY SHARE`
+  on the tenant) ends with both committed.
+  `gated_tenant_writes_wait_for_each_other_instead_of_deadlocking` runs a
+  writer in this order against a binding delete and against a tenant
+  status `UPDATE`, each in both orders: the later one waits, then
   proceeds, or is refused (the writer finds the deleted binding gone, or
-  reads the tenant disabled), and no `40P01` occurs; two writers hold
-  both locks together, also while a tenant status write waits.
+  reads the tenant disabled), and no `40P01` occurs; a writer that waits
+  for a status write holds no binding yet; two writers hold both locks
+  together, also while a tenant status write waits.
 
 - `0005` makes two `0002` tables foreign-key targets, so a bare `TRUNCATE`
   of them now fails with `0A000` (a table referenced in a foreign key) before

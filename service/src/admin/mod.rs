@@ -521,7 +521,11 @@
 //! (`tenant` after `principal_binding` and `service_grant`) and locks
 //! `FOR NO KEY UPDATE`; the README states the whole order of the gated
 //! tenant writes there ("The order of the gated tenant writes"), every
-//! table with its row mode, and its two-connection test. `FOR SHARE`, not
+//! table with its row mode, its other exceptions (the policy row
+//! `FOR SHARE` before the domain rows; a trust source's egress entries
+//! after its source row) and its two-connection tests: what they pin is
+//! that the tenant row is taken `FOR SHARE` once and never upgraded, since
+//! an upgrade deadlocks (`40P01`). `FOR SHARE`, not
 //! `FOR NO KEY UPDATE`: neither conflicts with the `FOR KEY SHARE` of a
 //! foreign-key check or of the audit append, and two gated writes in one
 //! tenant hold it together; a tenant status write waits for them, or they
