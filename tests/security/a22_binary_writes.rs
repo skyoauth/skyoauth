@@ -40,11 +40,11 @@
 //! the only one, and the recomputation is first checked against the
 //! contract's two vectors.
 //!
-//! **What is not claimed.** No test shows that the binary's second
-//! connection presents the first's certificate: the listener has no hook
-//! that counts or shows its connections, so that rule is exercised only
-//! implicitly (an approve that succeeds made both connections to the same
-//! server). The decisions' exits 5 and 6 (a connection that ends, a wait
+//! **What is not claimed.** No test shows that the binary refuses a second
+//! connection whose server certificate is not the first's: the listener
+//! has no hook that counts or shows its connections, so that rule is
+//! exercised only implicitly (an approve that succeeds made both
+//! connections to the same server). The decisions' exits 5 and 6 (a connection that ends, a wait
 //! that runs out, another certificate on the second connection) are the
 //! operator's own tests'; a real listener cannot be made to end a
 //! connection at those points without a proxy. A tenant's decisions (a
@@ -57,7 +57,10 @@
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
-use skyoauth_service::{admin_http::INSTANCE_SECURITY_POLICY, persistence::registry::AdminRole};
+use skyoauth_service::{
+    admin_http::INSTANCE_SECURITY_POLICY,
+    persistence::registry::{AdminRole, AuditActor},
+};
 
 use super::{
     a22_binary::{Run, Workstation, refused},
@@ -86,7 +89,11 @@ const MEMBERS: [&str; 10] = [
 
 /// The review lines of `operation` (the read's object): one
 /// `skyoauth-operator: review: NAME: VALUE` per member, in the contract's
-/// order, each value as compact JSON.
+/// order, each value as compact JSON. Every value here is printable ASCII,
+/// where the binary's quoting of a string and `serde_json`'s agree; the
+/// binary escapes a character that is not printable ASCII (`\u{e9}`,
+/// `\u{1}`), so a test whose values hold one (a tenant's or a trust
+/// source's decision) needs that quoting here first.
 fn review(operation: &Value) -> String {
     let object = operation.as_object().unwrap();
     assert_eq!(object.len(), MEMBERS.len(), "{operation}");
@@ -202,7 +209,7 @@ fn digest(operation: &Value) -> String {
 /// and the SHA-256 of the domain line and `C`, in hexadecimal), and the encoding of a digest of 32
 /// bytes in 43 characters.
 #[test]
-fn a22_pos_the_test_side_digest_recompute_is_the_contracts_preimage() {
+fn digest_recompute_is_the_contracts_preimage() {
     let first = json!({
         "actor_id": "adm_1", "expected_revision": 3, "expires_at": 1_790_086_400_123_456_i64,
         "id": "op_1", "kind": "instance_security_policy_update",
@@ -262,36 +269,21 @@ fn workstation(stage: &Stage, leaf: &str) -> Workstation {
 /// the policy's `revision` over TLS (a turn-off acknowledges the widening):
 /// the 202's pending operation, whose digest the contract's preimage
 /// reproduces.
-///
-/// A digest that starts with `--` (one in 4096) is requested again: the
-/// operator's flag parser refuses a value that starts with `--`, so
-/// `--request-digest` cannot carry it (reported to the coding session; the
-/// retry goes when that is fixed). The refused operation stays pending
-/// and is never used.
 async fn request(stage: &Stage, on: bool, revision: i64) -> Value {
     let mut body = json!({"widening_second_approver": on, "expected_revision": revision});
     if !on {
         body["acknowledge_widening"] = json!(true);
     }
-    for _ in 0..64 {
-        let request = Request::patch(INSTANCE_SECURITY_POLICY, body.to_string().into_bytes())
-            .header("Content-Type", "application/json");
-        let answer = stage.once(FIRST, request).await;
-        let operation = assert_pending(&answer, &format!("adm_{FIRST}"), "the toggle's request");
-        assert_eq!(
-            digest(&operation),
-            operation["request_digest"],
-            "{operation}"
-        );
-        if !operation["request_digest"]
-            .as_str()
-            .unwrap()
-            .starts_with("--")
-        {
-            return operation;
-        }
-    }
-    panic!("64 digests in a row start with `--`");
+    let request = Request::patch(INSTANCE_SECURITY_POLICY, body.to_string().into_bytes())
+        .header("Content-Type", "application/json");
+    let answer = stage.once(FIRST, request).await;
+    let operation = assert_pending(&answer, &format!("adm_{FIRST}"), "the toggle's request");
+    assert_eq!(
+        digest(&operation),
+        operation["request_digest"],
+        "{operation}"
+    );
+    operation
 }
 
 /// The operation `id` as `SECOND` reads it from the listener.
@@ -317,20 +309,59 @@ async fn policy(stage: &Stage) -> Value {
     assert_ok(&answer, "the policy")
 }
 
-/// `remote operations approve` of `operation` with its own digest and
-/// revision, then `more`.
+/// The bytes of the same read's body, as the listener wrote them.
+async fn policy_body(stage: &Stage) -> String {
+    let answer = stage
+        .once(SECOND, Request::get(INSTANCE_SECURITY_POLICY))
+        .await;
+    assert_ok(&answer, "the policy");
+    String::from_utf8(answer.body.to_vec()).unwrap()
+}
+
+/// The decision row the operation `id` links to (`revocation_operation_id`)
+/// and the audit event it names: `(kind, actor, outcome, approves,
+/// audit action, audit actor, audit object)`.
+async fn decision(
+    stage: &Stage,
+    id: &str,
+) -> (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+) {
+    let linked: String = sqlx::query_scalar(
+        "SELECT revocation_operation_id FROM administrative_operation WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&stage.pool)
+    .await
+    .unwrap();
+    sqlx::query_as(
+        "SELECT o.kind, o.actor_id, o.outcome, o.approves_operation_id, e.action, e.actor, \
+         e.object_id FROM administrative_operation o JOIN audit_event e ON e.id = o.audit_id \
+         WHERE o.id = $1",
+    )
+    .bind(linked)
+    .fetch_one(&stage.pool)
+    .await
+    .unwrap()
+}
+
+/// `remote operations approve` of `operation` with its own digest (as
+/// `--request-digest=DIGEST`, the one form that carries a digest that starts
+/// with `--`) and revision, then `more`.
 fn approve(workstation: &Workstation, operation: &Value, more: &[&str]) -> Run {
     let id = operation["id"].as_str().unwrap();
-    let digest = operation["request_digest"].as_str().unwrap();
+    let digest = format!(
+        "--request-digest={}",
+        operation["request_digest"].as_str().unwrap()
+    );
     let revision = operation["expected_revision"].to_string();
-    let mut flags = vec![
-        "--operation",
-        id,
-        "--request-digest",
-        digest,
-        "--expected-revision",
-        &revision,
-    ];
+    let mut flags = vec!["--operation", id, &digest, "--expected-revision", &revision];
     flags.extend(more);
     workstation.run(&["operations", "approve"], &flags)
 }
@@ -373,17 +404,20 @@ async fn a22_pos_the_binary_approves_a_gated_toggle_on_and_off() {
 
         let run = approve(&second, &read, &[]);
         let object = policy(&stage).await;
+        let body = policy_body(&stage).await;
         assert_eq!(object["widening_second_approver"], on, "{object}");
         assert_eq!(object["revision"], revision + 1, "{object}");
         assert_eq!((run.code, &run.stderr), (0, &review(&read)), "{run:?}");
-        // The printed object is the service's body as it was written, its
-        // members in the service's order: parsed, it is the policy read.
+        // The printed object is the service's text as it was written
+        // (OQ: as received): for this fixed policy it is the policy read's
+        // body byte for byte, members in the service's order.
         let printed: Vec<&str> = run.stdout.lines().collect();
         assert_eq!(printed.len(), 3, "{run:?}");
         assert_eq!(printed[0], format!("operation_id: {}", json!(id)));
         let applied: Value =
             serde_json::from_str(printed[1].strip_prefix("object: ").unwrap()).unwrap();
         assert_eq!(applied, object, "{run:?}");
+        assert_eq!(printed[1].strip_prefix("object: "), Some(body.as_str()));
         assert_eq!(printed[2], "result: applied");
         assert!(run.stdout.ends_with('\n'));
         assert_eq!(outcome(&stage, &id).await, "applied");
@@ -446,8 +480,7 @@ async fn a22_neg_the_binary_does_not_send_an_approve_whose_digest_or_revision_is
             &[
                 "--operation",
                 id,
-                "--request-digest",
-                given,
+                &format!("--request-digest={given}"),
                 "--expected-revision",
                 &revision,
             ],
@@ -472,8 +505,7 @@ async fn a22_neg_the_binary_does_not_send_an_approve_whose_digest_or_revision_is
         &[
             "--operation",
             id,
-            "--request-digest",
-            digest,
+            &format!("--request-digest={digest}"),
             "--expected-revision",
             "2",
         ],
@@ -495,8 +527,7 @@ async fn a22_neg_the_binary_does_not_send_an_approve_whose_digest_or_revision_is
         &[
             "--operation",
             id,
-            "--request-digest",
-            &digest[..42],
+            &format!("--request-digest={}", &digest[..42]),
             "--expected-revision",
             &revision,
         ],
@@ -613,6 +644,23 @@ async fn a22_pos_the_binary_cancels_as_the_requester_and_rejects_as_another_admi
             "{command}"
         );
         assert_eq!(outcome(&stage, id).await, outcome_word);
+        // The decision row the operation links to is the decider's, a
+        // success, with its audit event.
+        let decider = format!("adm_{}", if command == "cancel" { FIRST } else { SECOND });
+        let actor = AuditActor::Operator(decider.clone()).canonical_json();
+        assert_eq!(
+            decision(&stage, id).await,
+            (
+                command.to_owned(),
+                decider,
+                "success".to_owned(),
+                None,
+                format!("administrative_operation.{command}"),
+                actor,
+                id.to_owned()
+            ),
+            "{command}"
+        );
         assert_eq!(
             changed_tables(&before, &ledger(&stage.pool).await),
             DECIDED,

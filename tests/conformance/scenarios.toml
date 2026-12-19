@@ -635,7 +635,6 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_of_the_requester_is_refused_its_own_approve",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_pos_the_binary_approves_a_gated_toggle_on_and_off",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_pos_the_binary_cancels_as_the_requester_and_rejects_as_another_admin",
-  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_pos_the_test_side_digest_recompute_is_the_contracts_preimage",
 ]
 
 [[scenario.stage]]
