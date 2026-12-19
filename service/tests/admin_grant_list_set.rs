@@ -40,6 +40,7 @@ use skyoauth_service::{
         ServiceCreate,
     },
     ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
+    operation::Gated,
     persistence::{
         self, PgPool,
         registry::{
@@ -1967,7 +1968,7 @@ async fn a_create_takes_at_most_1024_members_a_set() {
     tx.commit().await.unwrap();
     // 1,024 apply.
     let mut tx = pool.begin().await.unwrap();
-    let done = admin::create_service_grant(
+    let Gated::Applied(done) = admin::create_service_grant(
         &mut tx,
         &r,
         "ten_a",
@@ -1975,7 +1976,9 @@ async fn a_create_takes_at_most_1024_members_a_set() {
         ACK,
     )
     .await
-    .unwrap();
+    .unwrap() else {
+        panic!("the gate is off, so the create applies");
+    };
     let created =
         admin::create_service_principal(&mut tx, &r, "ten_a", &service_input(&audiences[1..]))
             .await

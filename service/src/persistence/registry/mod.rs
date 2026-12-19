@@ -622,6 +622,11 @@ pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
 pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant};
+// Crate-private: the locked reads of the gated grant writes of
+// `crate::admin` and their approve (`crate::operation`).
+pub(crate) use audience::read_resource_servers;
+pub(crate) use grant::lock_principal_bindings_shared;
+pub(crate) use tenant::lock_principal_shared;
 pub use trust::{
     IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
     count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,

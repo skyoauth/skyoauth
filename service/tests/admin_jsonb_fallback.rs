@@ -16,9 +16,9 @@
 //! (`registry::get_*_rendered`) read the member as text and render it as
 //! the trust sources render `proof_bounds`, so the read, the short
 //! disables, the service identity's audience removal and a grant's binding
-//! and audience removals all apply, with `rendered` false, and the stored
-//! value is never written. The list additions stay strict and refuse such a
-//! row. A normal value round-trips unchanged.
+//! and audience removals all apply, and the stored value is never written.
+//! The list additions stay strict and refuse such a row. A normal value
+//! round-trips unchanged.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are

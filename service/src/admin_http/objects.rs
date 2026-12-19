@@ -1,7 +1,8 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
-//! a role binding, and an egress allowlist entry, as an approval returns them ([`AppliedObject`]) and as a
+//! a role binding, an egress allowlist entry and, since S3c-3a, a service
+//! grant, as an approval returns them ([`AppliedObject`]) and as a
 //! direct write does; a keyset's versions read lists each version as the
 //! same [`KeysetVersionObject`], and each single-object read answers its
 //! row as the same type its writes answer. The registry models derive no `Serialize`, so each
@@ -27,7 +28,7 @@ use serde::Serialize;
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding, EgressAllowlistEntry,
-    InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion,
+    InstanceSecurityPolicy, JsonObject, RegistryError, ServiceGrant, TrustKeysetVersion,
     TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
@@ -417,6 +418,64 @@ pub(super) enum AppliedObject {
     OperatorRoleBinding(RoleBindingObject),
     /// An `egress_allowlist_entry_create`'s or `_enable`'s entry.
     EgressAllowlistEntry(EgressEntryObject),
+    /// A `service_grant_create`'s or `_update`'s grant, or a
+    /// `service_grant_delete`'s as it was.
+    ServiceGrant(Box<ServiceGrantObject>),
+}
+
+/// A service grant: every column of its row and its two lists, as the
+/// approve of a grant kind answers it (the grant routes, S10a-9, answer
+/// their rows as the same type). The approve's row was read strictly, so
+/// every member renders; `resource_constraints` is the stored object.
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceGrantObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    actor_principal_id: String,
+    target_service_id: Option<String>,
+    mode: &'static str,
+    scopes: Vec<String>,
+    default_scopes: Option<Vec<String>>,
+    resource_constraints: JsonObject,
+    /// Seconds.
+    max_ttl: i32,
+    /// Whole microseconds since the Unix epoch, `null` for no end.
+    valid_until: Option<i64>,
+    status: &'static str,
+    activation_state: &'static str,
+    allowed_binding_ids: Vec<String>,
+    resource_server_ids: Vec<String>,
+    revision: i64,
+}
+
+impl TryFrom<ServiceGrant> for ServiceGrantObject {
+    type Error = RegistryError;
+
+    fn try_from(grant: ServiceGrant) -> Result<Self, RegistryError> {
+        let valid_until = grant
+            .valid_until
+            .map(|at| microseconds(at, "service_grant", "valid_until", &grant.id))
+            .transpose()?;
+        Ok(Self {
+            id: grant.id,
+            tenant_id: grant.tenant_id,
+            name: grant.name,
+            actor_principal_id: grant.actor_principal_id,
+            target_service_id: grant.target_service_id,
+            mode: grant.mode.as_str(),
+            scopes: grant.scopes,
+            default_scopes: grant.default_scopes,
+            resource_constraints: grant.resource_constraints,
+            max_ttl: grant.max_ttl,
+            valid_until,
+            status: grant.status.as_str(),
+            activation_state: grant.activation_state.as_str(),
+            allowed_binding_ids: grant.allowed_binding_ids,
+            resource_server_ids: grant.resource_server_ids,
+            revision: grant.revision,
+        })
+    }
 }
 
 impl TryFrom<Applied> for AppliedObject {
@@ -438,6 +497,7 @@ impl TryFrom<Applied> for AppliedObject {
             }
             Applied::OperatorRoleBinding(binding) => Self::OperatorRoleBinding(binding.into()),
             Applied::EgressAllowlistEntry(entry) => Self::EgressAllowlistEntry(entry.into()),
+            Applied::ServiceGrant(grant) => Self::ServiceGrant(Box::new(grant.try_into()?)),
         })
     }
 }
@@ -793,6 +853,73 @@ mod tests {
                 "status": "enabled", "revision": 2,
             })
         );
+    }
+
+    /// A grant approved: exactly its columns and both lists, `mode`,
+    /// `status` and `activation_state` by their stored names,
+    /// `resource_constraints` as the stored object (not the plan's text),
+    /// `valid_until` in microseconds or `null`; a time an `i64` cannot hold
+    /// is an unreadable timestamp.
+    #[test]
+    fn a_service_grant_body() {
+        use crate::persistence::registry::{ActivationState, GrantMode};
+        let grant = ServiceGrant {
+            id: "grt_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "grant-1".into(),
+            actor_principal_id: "wld_1".into(),
+            target_service_id: Some("svc_1".into()),
+            mode: GrantMode::Delegation,
+            scopes: vec!["read".into()],
+            default_scopes: None,
+            resource_constraints: object(json!({"ratio": 1.5, "a": [1]})),
+            max_ttl: 300,
+            valid_until: Some(UNIX_EPOCH + Duration::from_micros(1_790_000_000_123_456)),
+            status: Status::Enabled,
+            activation_state: ActivationState::NotRequired,
+            allowed_binding_ids: vec!["bnd_1".into(), "bnd_2".into()],
+            resource_server_ids: vec!["rs_1".into()],
+            revision: 3,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::ServiceGrant(grant.clone())).unwrap()),
+            json!({
+                "id": "grt_1", "tenant_id": "ten_a", "name": "grant-1",
+                "actor_principal_id": "wld_1", "target_service_id": "svc_1",
+                "mode": "delegation", "scopes": ["read"], "default_scopes": null,
+                "resource_constraints": {"a": [1], "ratio": 1.5}, "max_ttl": 300,
+                "valid_until": 1_790_000_000_123_456_i64, "status": "enabled",
+                "activation_state": "not_required",
+                "allowed_binding_ids": ["bnd_1", "bnd_2"], "resource_server_ids": ["rs_1"],
+                "revision": 3,
+            })
+        );
+        let direct = ServiceGrant {
+            target_service_id: None,
+            mode: GrantMode::Direct,
+            valid_until: None,
+            default_scopes: Some(vec![]),
+            ..grant.clone()
+        };
+        let direct = body(&AppliedObject::try_from(Applied::ServiceGrant(direct)).unwrap());
+        assert_eq!(
+            (
+                &direct["target_service_id"],
+                &direct["mode"],
+                &direct["valid_until"],
+                &direct["default_scopes"]
+            ),
+            (&Value::Null, &json!("direct"), &Value::Null, &json!([]))
+        );
+        let far = ServiceGrant {
+            valid_until: Some(UNIX_EPOCH + Duration::from_secs(u64::MAX / 1_000_000)),
+            ..grant
+        };
+        let err = AppliedObject::try_from(Applied::ServiceGrant(far)).unwrap_err();
+        let RegistryError::UnreadableTimestamp { table, column, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!((*table, *column), ("service_grant", "valid_until"));
     }
 
     /// An operator object's time an `i64` cannot hold is an unreadable

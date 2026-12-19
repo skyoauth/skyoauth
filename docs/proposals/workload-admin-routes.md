@@ -424,9 +424,14 @@ operation stays pending); the plan's revision with other content, or a
 (500), as a keyset enable's keyset or fingerprint unequal to the plan's
 (`operation/mod.rs`:158-161; **inferred**: a revision has one content,
 so only a plan written outside the service can differ). A plan is
-bounded by its request body and the stored objects it carries, which the
-list-set bound keeps under the client's 1 MiB caps
-([Conventions](#conventions-every-new-route-keeps)).
+bounded by its request body and the stored objects it carries, but the
+list-set bound alone does not keep it under the client's 1 MiB caps
+([Conventions](#conventions-every-new-route-keeps)): a grant create
+embeds a whole binding for each of up to 1,024 names (tasks, "Workload
+routes: per-PR checklist", item (1)). A check of the encoded operation
+and of its answer against those caps before it is queued is therefore a
+hard prerequisite of S3c-3b, which designs and lands it at the latest, and
+of S10a-9, which queues a grant create over HTTP.
 
 ### The pending path
 
@@ -505,7 +510,10 @@ paths (`trust/source.rs`:347-379) and the approve's tenant re-read
 domain row instead. S3c-0 reconciles them before any kind lands
 (**pick**): the tenant row is taken once, `FOR SHARE`, after the operator
 rows, the operation row (an approve) and the policy row and before every
-`0002` to `0004` domain row, and never again in a stronger mode (the
+`0002` to `0004` domain row (the policy row only where the kind reads it:
+the grant kinds' approve takes none, README item 3 takes it for the
+signature-policy kinds only, and the second approver at the approve is
+their gate; S3c-3a, lead 2026-12-19), and never again in a stronger mode (the
 operation insert's foreign-key check and the audit append take
 `FOR KEY SHARE` on it, which `FOR SHARE` covers); every other domain row
 keeps the `0005` order (tables by name, rows by key), in the modes of
@@ -651,7 +659,7 @@ calibration counts them), **(pick)**, likely within ±40%.
 | S3c-2 | the grant's list-set writes: binding and audience add (gated as S3c-1), removals (direct); the list-set bound of the four sets | 500 | none |
 | S3c-2b | the `null` fallback for a stored too-deep `jsonb` member on the incident paths (the four short disables, the list removals' reads; the list additions stay strict): `Rendered<T>` readers, the trust sources' rule | 300 | S3c-2 |
 | S3c-3a | the five grant kinds, their plans (the stored objects, `changed` and `prior`) and approval arms; the tenant re-read at the approve | 1,700 to 2,200 | S3c-0, S3c-2, S3c-2b |
-| S3c-3b | the three binding kinds | 800 | S3c-1, S3c-3a |
+| S3c-3b | the three binding kinds; at the latest here, the size check of an encoded operation and its answer against the 1 MiB caps before queuing ([What is gated, and why](#what-is-gated-and-why), the plan bound; tasks checklist item (1), a hard prerequisite) | 800 | S3c-1, S3c-3a |
 | S10a-1 | resource servers: routes, objects, budgeted list | 450 | S10-0 |
 | S10a-2 | audience tenant assignments, list by server | 450 | S10a-1 |
 | S10a-3 | resource actions, list by server | 400 | S10a-1 |
@@ -660,7 +668,7 @@ calibration counts them), **(pick)**, likely within ±40%.
 | S10a-6 | tenant create, with the IR-034 generator (OQ-WR-2, ruled) | 250 | S10a-5 |
 | S10a-7 | principals and services, the service audience routes | 900 | S10-0 |
 | S10a-8 | bindings | 600 | S10-0, S3c-3b |
-| S10a-9 | grants, their list-set routes | 900 | S10-0, S3c-3a (its tests seed bindings through the library, not S10a-8) |
+| S10a-9 | grants, their list-set routes | 900 | S10-0, S3c-3a (its tests seed bindings through the library, not S10a-8), the operation size check of tasks checklist item (1) (a hard prerequisite: S3c-3b at the latest) |
 
 Service total about 9,350 non-test lines (library 4,200 with S3c-3a at
 1,950, routes 5,150; the first draft's "8,500" was a sum error for

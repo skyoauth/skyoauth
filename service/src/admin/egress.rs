@@ -240,7 +240,8 @@ pub async fn create_egress_entry(
                 let kind = OperationKind::EgressAllowlistEntryCreate;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
@@ -328,7 +329,7 @@ pub async fn enable_egress_entry(
                     transaction,
                     request,
                     &requester,
-                    kind,
+                    (kind, None),
                     expected_revision,
                     plan,
                 )

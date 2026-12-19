@@ -26,25 +26,33 @@ use std::{collections::BTreeMap, fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction, types::Json};
 
-use super::{AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_outcome};
+use super::operator::request_pending;
+use super::{
+    AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_mode,
+    widening_outcome,
+};
 use crate::algorithm_enforcement::{CHECKER_FLAGGED, warn_flagged};
 use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
-use crate::operation::{OUTCOME_SUCCESS, Requester};
+use crate::operation::grant_plan::{
+    CreateGrantPlan, CreateReferences, DeleteGrantPlan, GrantJsonEqual, PLAN_ALLOWED_BINDING_IDS,
+    PLAN_BINDING_ID, UpdateGrantPlan, changed_members, readable_in_plan,
+};
+use crate::operation::{Gated, OUTCOME_SUCCESS, OperationKind, Requester, UnstampedEvent};
 use crate::persistence::registry::{
     self, ActivationState, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges,
-    AuditActor, AuditEvent, BindingProfile, GrantMode, JsonObject, NewAudienceTenantAssignment,
-    NewAuditEvent, NewPrincipal, NewPrincipalBinding, NewResourceAction, NewResourceServer,
-    NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant, OperatorRequest,
-    OperatorScope, Principal, PrincipalBinding, PrincipalBindingChanges, PrincipalKind,
-    PrincipalPatch, Profile, RegistryError, Rendered, ResourceAction, ResourceActionChanges,
-    ResourceServer, ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges,
-    ServiceGrant, ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant,
-    TenantPatch, append_audit_event, authorize_operator_locked, floor_to_microsecond,
-    validate_claim_match_policy,
+    AuditActor, AuditEvent, BindingProfile, GrantMode, InvariantKind, JsonObject,
+    NewAudienceTenantAssignment, NewAuditEvent, NewPrincipal, NewPrincipalBinding,
+    NewResourceAction, NewResourceServer, NewResourceServerChecker, NewServiceGrant,
+    NewServiceIdentity, NewTenant, OperatorRequest, OperatorScope, Principal, PrincipalBinding,
+    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, RegistryError, Rendered,
+    ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
+    ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, append_audit_event,
+    authorize_operator_locked, validate_claim_match_policy,
 };
 use crate::trust::write::{
-    GatedRequester, authorize_gated_identity, in_savepoint, require_read_committed,
+    GatedRequester, Mode, authorize_gated_identity, in_savepoint, require_read_committed,
 };
 
 /// The audit actions of one table (identity-registry IR-059; the names of
@@ -143,12 +151,17 @@ const BINDING_DELETE: &str = "principal_binding.delete";
 /// (`docs/proposals/workload-admin-routes.md`, "The binding delete"): a
 /// `service_grant_create` whose `allowed_binding_ids` (an array of IDs)
 /// holds it, and a `service_grant_binding_add` whose `binding_id` is it.
-/// The kinds are S3c-3a's, named by that proposal; no
-/// [`OperationKind`](crate::operation::OperationKind) has them yet, so no
-/// operation can reference a binding before S3c-3a, but the check already
-/// reads them, and S3c-3a's plans must use these member names.
-const REFERENCING_GRANT_CREATE: (&str, &str) = ("service_grant_create", "allowed_binding_ids");
-const REFERENCING_BINDING_ADD: (&str, &str) = ("service_grant_binding_add", "binding_id");
+/// The member names are the plan builder's own constants
+/// ([`PLAN_ALLOWED_BINDING_IDS`], [`PLAN_BINDING_ID`]), so a rename of a
+/// plan member renames the check's. `service_grant_binding_add` is the next
+/// slice's kind, named by that proposal; no
+/// [`OperationKind`] has it yet, so no such operation exists, but the check
+/// already reads it.
+const REFERENCING_GRANT_CREATE: (&str, &str) = (
+    OperationKind::ServiceGrantCreate.as_str(),
+    PLAN_ALLOWED_BINDING_IDS,
+);
+const REFERENCING_BINDING_ADD: (&str, &str) = ("service_grant_binding_add", PLAN_BINDING_ID);
 
 /// The list-set bound (`docs/proposals/workload-admin-routes.md`,
 /// "Conventions every new route keeps", **pick**): a grant's bindings, a
@@ -531,8 +544,9 @@ async fn check_stored_room(
 /// or disable waits for this write, and this write for it; when the write
 /// returns `Err` the savepoint's rollback releases it. Shared with
 /// [`super::operator`], whose tenant-scoped role binding creates and enables
-/// check it the same way.
-pub(super) async fn check_tenant(
+/// check it the same way, and with the approve of the grant kinds
+/// (`crate::operation`), which reads the operation's tenant again.
+pub(crate) async fn check_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
     narrowing: bool,
@@ -691,21 +705,25 @@ async fn same_service_identity(
     same.ok_or(RegistryError::StaleRevision.into())
 }
 
-/// Whether `changes` keeps every mutable column of the grant `before` (the
-/// row `id` of `tenant_id` at `expected_revision`) but `status`: its `jsonb`
-/// columns compared in PostgreSQL with `jsonb` equality, as an assignment's
-/// are, the others in Rust (`valid_until` floored to a whole microsecond,
-/// as the registry writer stores it). The row is read without a lock; a row
-/// no longer at `expected_revision` is [`RegistryError::StaleRevision`].
-async fn same_service_grant(
+/// The members of `changes` that differ from the grant `before` (the row
+/// `id` of `tenant_id` at `expected_revision`), sorted byte-wise
+/// ([`changed_members`]), with the `jsonb` comparison they were computed
+/// from: its `jsonb` columns compared in PostgreSQL with `jsonb` equality,
+/// as an assignment's are (`1` and `1.0` are one number there), the others
+/// in Rust (`valid_until` floored to a whole microsecond, as the registry
+/// writer stores it). The row is read without a lock (at an approve it is
+/// already locked); a row no longer at `expected_revision` is
+/// [`RegistryError::StaleRevision`]. Shared with the approve of a
+/// `service_grant_update`, which compares the result with its plan.
+pub(crate) async fn grant_changes(
     transaction: &mut Transaction<'_, Postgres>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     before: &ServiceGrant,
     changes: &ServiceGrantChanges,
-) -> Result<bool, AdminWriteError> {
-    let same: Option<bool> = sqlx::query_scalar(
-        "SELECT scopes = $4 AND default_scopes IS NOT DISTINCT FROM $5::jsonb \
-         AND resource_constraints = $6 \
+) -> Result<(Vec<&'static str>, GrantJsonEqual), AdminWriteError> {
+    let same: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT scopes = $4, default_scopes IS NOT DISTINCT FROM $5::jsonb, \
+         resource_constraints = $6 \
          FROM service_grant WHERE id = $1 AND revision = $2 AND tenant_id = $3",
     )
     .bind(id)
@@ -716,12 +734,20 @@ async fn same_service_grant(
     .bind(Json(&changes.resource_constraints))
     .fetch_optional(&mut **transaction)
     .await?;
-    let same_json = same.ok_or(AdminWriteError::from(RegistryError::StaleRevision))?;
-    Ok(same_json
-        && changes.name == before.name
-        && changes.max_ttl == before.max_ttl
-        && changes.valid_until.map(floor_to_microsecond) == before.valid_until
-        && changes.activation_state == before.activation_state)
+    let (scopes, default_scopes, resource_constraints) =
+        same.ok_or(AdminWriteError::from(RegistryError::StaleRevision))?;
+    let json_equal = GrantJsonEqual {
+        scopes,
+        default_scopes,
+        resource_constraints,
+    };
+    Ok((changed_members(before, changes, json_equal), json_equal))
+}
+
+/// Whether the members `changed` names are `status` alone, or none: a
+/// status-only update, whose event is `.enable` or `.disable`.
+fn status_only(changed: &[&str]) -> bool {
+    changed.iter().all(|name| *name == "status")
 }
 
 /// Step 6: the write's event, last, with a generated ID.
@@ -1773,60 +1799,444 @@ pub async fn remove_service_identity_resource_server(
 /// authorization: `acknowledge_widening`, then the policy row `FOR SHARE`
 /// and the mode, so it applies only with `widening_second_approver` off
 /// (outcome `success_widening`) or single-actor with a requester who also
-/// holds instance `security_admin` (`success_single_actor`), and is
-/// [`AdminWriteError::SecondApproverRequired`] otherwise. Before the gate,
+/// holds instance `security_admin` (`success_single_actor`), and goes
+/// pending otherwise, a single-actor request by a `trust_admin` without
+/// instance `security_admin` included. Before the gate,
 /// more than [`MAX_LIST_SET_MEMBERS`] bindings or audiences are
 /// [`AdminWriteError::ListSetTooLarge`] (the list-set bound, checked before
 /// the gate for a gated write; a dormant create too). Then the tenant
 /// must exist and be enabled, a dormant impersonation create included, and
 /// an empty binding set is the registry's [`RegistryError::Guard`] (the
 /// commit-time check `service_grant_has_binding` would refuse it), before
-/// any ID is generated. The registry writer and the database check the
-/// rest (same-tenant actor, target and bindings, enabled assignments, the
-/// `0004` mode, activation and default-scope checks).
+/// any ID is generated, applied or pending. Applied, the registry writer
+/// and the database check the rest (same-tenant actor, target and bindings,
+/// enabled assignments, the `0004` mode, activation and default-scope
+/// checks).
+///
+/// Pending (`docs/proposals/workload-admin-routes.md`, "The pending
+/// path"), the request writes no grant row, so it checks as reads what the
+/// insert leaves to the database (the crate-private
+/// `check_grant_references`): each
+/// audience's assignment `FOR SHARE`, existing and enabled; the actor, a
+/// workload principal of the tenant; the target, a service of the tenant;
+/// each named binding `FOR SHARE`, the tenant's and the actor's. A refusal
+/// is the direct write's [`RegistryError::Invariant`], naming its
+/// constraint. It reads no unique key and evaluates no check constraint: a
+/// name or an ID taken, and a value a `0004` check refuses, are the
+/// approve's refusal. Then the grant's ID, then the operation's and its
+/// event's, and a `service_grant_create` operation of the tenant at
+/// expected revision 0, whose plan holds the grant's ID and members and the
+/// stored bindings, resource servers and service principal it names
+/// (`CreateGrantPlan` of the crate-private `operation::grant_plan`). A
+/// `valid_until` outside the registry's range is
+/// the direct write's encode error ([`RegistryError::Other`]). A
+/// `resource_constraints` nested 128 levels or deeper is refused after the
+/// list-set bound, before the gate, applied or pending alike (the
+/// crate-private `check_plan_readable`).
 pub async fn create_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     tenant_id: &str,
     new: &GrantCreate,
     acknowledge_widening: bool,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         check_input_set(new.allowed_binding_ids.len())?;
         check_input_set(new.resource_server_ids.len())?;
-        let outcome = if new.is_dormant() {
-            OUTCOME_SUCCESS
+        check_plan_readable(&new.resource_constraints)?;
+        let mode = if new.is_dormant() {
+            Mode::Apply(OUTCOME_SUCCESS)
         } else {
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?
+            widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?
         };
         check_tenant(transaction, tenant_id, false).await?;
         if new.allowed_binding_ids.is_empty() {
             return Err(RegistryError::Guard.into());
         }
-        let new = NewServiceGrant {
-            id: request.ids.new_id(IdKind::ServiceGrant)?,
-            tenant_id: tenant_id.into(),
-            name: new.name.clone(),
-            actor_principal_id: new.actor_principal_id.clone(),
-            target_service_id: new.target_service_id.clone(),
-            mode: new.mode,
-            scopes: new.scopes.clone(),
-            default_scopes: new.default_scopes.clone(),
-            resource_constraints: new.resource_constraints.clone(),
-            max_ttl: new.max_ttl,
-            valid_until: new.valid_until,
-            status: new.status,
-            activation_state: new.activation_state,
-            allowed_binding_ids: new.allowed_binding_ids.clone(),
-            resource_server_ids: new.resource_server_ids.clone(),
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let names = GrantNames {
+                    tenant_id,
+                    actor_principal_id: &new.actor_principal_id,
+                    target_service_id: new.target_service_id.as_deref(),
+                    allowed_binding_ids: &new.allowed_binding_ids,
+                    resource_server_ids: &new.resource_server_ids,
+                };
+                let references = check_grant_references(transaction, &names, false).await?;
+                let id = request.ids.new_id(IdKind::ServiceGrant)?;
+                let new = new_grant(id, tenant_id, new);
+                let stored = CreateReferences {
+                    bindings: &references.bindings,
+                    resource_servers: &references.resource_servers,
+                    service_principal: references.service_principal.as_ref(),
+                };
+                let plan = CreateGrantPlan::new(&gated.requester.credential_id, &new, &stored)
+                    .ok_or_else(time_out_of_range)?;
+                let kind = (OperationKind::ServiceGrantCreate, Some(tenant_id));
+                let plan = plan.to_plan();
+                let pending =
+                    request_pending(transaction, request, &gated.requester, kind, 0, plan).await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let row = registry::create_service_grant(&mut **transaction, &new).await?;
-        let change = created(&GRANT, Some(tenant_id), &row.id, row.revision).with_outcome(outcome);
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row, event })
+        let new = new_grant(request.ids.new_id(IdKind::ServiceGrant)?, tenant_id, new);
+        let (row, event) = apply_grant_create(transaction, &gated.requester, &new).await?;
+        let event = append_applied(transaction, request, &gated.requester, &event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
+}
+
+/// The grant `new` describes, with the generated `id`, in `tenant_id`.
+fn new_grant(id: String, tenant_id: &str, new: &GrantCreate) -> NewServiceGrant {
+    NewServiceGrant {
+        id,
+        tenant_id: tenant_id.into(),
+        name: new.name.clone(),
+        actor_principal_id: new.actor_principal_id.clone(),
+        target_service_id: new.target_service_id.clone(),
+        mode: new.mode,
+        scopes: new.scopes.clone(),
+        default_scopes: new.default_scopes.clone(),
+        resource_constraints: new.resource_constraints.clone(),
+        max_ttl: new.max_ttl,
+        valid_until: new.valid_until,
+        status: new.status,
+        activation_state: new.activation_state,
+        allowed_binding_ids: new.allowed_binding_ids.clone(),
+        resource_server_ids: new.resource_server_ids.clone(),
+    }
+}
+
+/// The IDs a grant create names, in `tenant_id`, which
+/// [`check_grant_references`] reads.
+pub(crate) struct GrantNames<'a> {
+    pub(crate) tenant_id: &'a str,
+    pub(crate) actor_principal_id: &'a str,
+    pub(crate) target_service_id: Option<&'a str>,
+    pub(crate) allowed_binding_ids: &'a [String],
+    pub(crate) resource_server_ids: &'a [String],
+}
+
+/// The stored objects a grant create names, as [`check_grant_references`]
+/// read them: its bindings and resource servers, each once, by ID
+/// byte-wise, and its service principal.
+#[derive(Debug)]
+pub(crate) struct GrantReferences {
+    pub(crate) bindings: Vec<PrincipalBinding>,
+    pub(crate) resource_servers: Vec<ResourceServer>,
+    pub(crate) service_principal: Option<Principal>,
+}
+
+/// A foreign-key refusal of the grant create's insert, as the registry
+/// reports it.
+fn foreign_key(constraint: &'static str) -> AdminWriteError {
+    RegistryError::Invariant {
+        kind: InvariantKind::ForeignKey,
+        constraint: Some(constraint),
+    }
+    .into()
+}
+
+/// Refuses a grant's `resource_constraints` nested to `serde_json`'s
+/// recursion limit (128 levels, the object itself the first) or deeper,
+/// before anything is written, applied or pending alike: such a value
+/// cannot be read back from a plan (the approve's reader, the crate-private
+/// `grant_plan::readable_in_plan`) nor from the row once stored (a strict
+/// reader's decode error). The admin routes never pass one (they parse a
+/// body with the same limit); a library caller can build one. The refusal
+/// is the registry's check family, [`RegistryError::Invariant`] with
+/// [`InvariantKind::Check`] and no constraint (the bound is the service's,
+/// not a `0004` check), 400 `invalid_request` on the wire.
+fn check_plan_readable(resource_constraints: &JsonObject) -> Result<(), AdminWriteError> {
+    if readable_in_plan(resource_constraints) {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: None,
+        }
+        .into())
+    }
+}
+
+/// The registry's refusal of a time outside its range, as a direct write's
+/// encode gives it (`since_epoch` of the registry model).
+fn time_out_of_range() -> AdminWriteError {
+    RegistryError::from(sqlx::Error::Encode("timestamp out of range".into())).into()
+}
+
+/// Steps 6 and 7 of a pending grant create
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path"), after
+/// the tenant row, and the same reads again at its approve: as reads, the
+/// checks the insert leaves to the database, with the locks of the
+/// `0005` order (tables by name, rows by key), the tenant row already held
+/// `FOR SHARE`:
+///
+/// 1. the assignments of `resource_server_ids` in the tenant `FOR SHARE`,
+///    one statement: a missing one is the foreign key
+///    `service_grant_resource_server_assignment_fkey`, a disabled one the
+///    `0010` guard's [`InvariantKind::AssignmentActive`]
+///    (`service_grant_resource_server_assignment_active`). The mode is the
+///    order's intent, not a guard: the approve reads them again and the
+///    insert's `0010` guard locks them again, so a weaker mode changes when
+///    an assignment disable waits, not the outcome (no test pins it);
+/// 2. the actor, without a lock: no workload principal of the tenant is the
+///    foreign key `service_grant_actor_principal_id_fkey`; the target, a
+///    service identity of the tenant (`service_grant_target_service_id_fkey`
+///    otherwise; its existence only, without a lock and without decoding a
+///    member, so a stored `max_resource_constraints` too deep to decode
+///    refuses no delegation), and its service principal, `FOR SHARE` at the
+///    approve (`approve`), without a lock at the request;
+/// 3. the bindings of `allowed_binding_ids` in the tenant `FOR SHARE`, one
+///    statement: one that is missing, or not the actor's, is the foreign key
+///    `service_grant_binding_binding_id_fkey` (the composite key of `0004`);
+/// 4. the resource servers of `resource_server_ids`, `FOR SHARE` at the
+///    approve, without a lock at the request.
+///
+/// Returns the stored rows the plan carries. A write that waits for a lock
+/// here holds only the operator rows, the policy row (a request), the
+/// operation row (an approve) and the tenant row.
+pub(crate) async fn check_grant_references(
+    transaction: &mut Transaction<'_, Postgres>,
+    names: &GrantNames<'_>,
+    approve: bool,
+) -> Result<GrantReferences, AdminWriteError> {
+    let tenant_id = names.tenant_id;
+    let assignments: Vec<(String, String)> = sqlx::query_as(
+        "SELECT resource_server_id, status FROM audience_tenant_assignment \
+         WHERE tenant_id = $1 AND resource_server_id = ANY($2) \
+         ORDER BY id COLLATE \"C\" FOR SHARE",
+    )
+    .bind(tenant_id)
+    .bind(names.resource_server_ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    for server_id in names.resource_server_ids {
+        match assignments.iter().find(|(id, _)| id == server_id) {
+            None => return Err(foreign_key("service_grant_resource_server_assignment_fkey")),
+            Some((_, status)) if status != Status::Enabled.as_str() => {
+                return Err(RegistryError::Invariant {
+                    kind: InvariantKind::AssignmentActive,
+                    constraint: Some("service_grant_resource_server_assignment_active"),
+                }
+                .into());
+            }
+            Some(_) => {}
+        }
+    }
+    match registry::get_principal(&mut **transaction, tenant_id, names.actor_principal_id).await {
+        Ok(actor) if actor.kind == PrincipalKind::Workload => {}
+        Ok(_) | Err(RegistryError::NotFound) => {
+            return Err(foreign_key("service_grant_actor_principal_id_fkey"));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let service_principal = match names.target_service_id {
+        None => None,
+        Some(target) => {
+            const TARGET: &str = "service_grant_target_service_id_fkey";
+            // Its existence alone, by ID in the tenant: no member of the
+            // identity is the plan's, so a stored `max_resource_constraints`
+            // that no strict reader decodes refuses nothing here.
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM service_identity WHERE tenant_id = $1 AND id = $2)",
+            )
+            .bind(tenant_id)
+            .bind(target)
+            .fetch_one(&mut **transaction)
+            .await?;
+            if !exists {
+                return Err(foreign_key(TARGET));
+            }
+            let principal = if approve {
+                registry::lock_principal_shared(&mut **transaction, tenant_id, target).await
+            } else {
+                registry::get_principal(&mut **transaction, tenant_id, target).await
+            };
+            match principal {
+                Ok(principal) => Some(principal),
+                Err(RegistryError::NotFound) => return Err(foreign_key(TARGET)),
+                Err(err) => return Err(err.into()),
+            }
+        }
+    };
+    let bindings = registry::lock_principal_bindings_shared(
+        &mut **transaction,
+        tenant_id,
+        names.allowed_binding_ids,
+    )
+    .await?;
+    for binding_id in names.allowed_binding_ids {
+        let found = bindings.iter().find(|binding| &binding.id == binding_id);
+        if found.is_none_or(|binding| binding.workload_principal_id != names.actor_principal_id) {
+            return Err(foreign_key("service_grant_binding_binding_id_fkey"));
+        }
+    }
+    let resource_servers =
+        registry::read_resource_servers(&mut **transaction, names.resource_server_ids, approve)
+            .await?;
+    Ok(GrantReferences {
+        bindings,
+        resource_servers,
+        service_principal,
+    })
+}
+
+/// The insert of a grant create, applied at once or at the approve of a
+/// `service_grant_create`: the registry's insert of `new` (in its
+/// tenant), and its `service_grant.create` event, unstamped (the requester
+/// as actor). Authorizes, gates and appends nothing: the direct write and
+/// the approve do.
+pub(crate) async fn apply_grant_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    new: &NewServiceGrant,
+) -> Result<(ServiceGrant, UnstampedEvent), AdminWriteError> {
+    let row = registry::create_service_grant(&mut **transaction, new).await?;
+    let event = grant_event(requester, GRANT.create, &row, None, Some(row.revision));
+    Ok((row, event))
+}
+
+/// The compare-and-set of a grant update, applied at once or at the
+/// approve of a `service_grant_update`: `changes` written to the grant
+/// `before` at `expected_revision`, and its event, unstamped:
+/// `service_grant.enable` or `.disable` when `changed` (the members that
+/// differ from `before`) is the status alone, else `service_grant.update`.
+pub(crate) async fn apply_grant_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    (before, expected_revision): (&ServiceGrant, i64),
+    changes: &ServiceGrantChanges,
+    changed: &[&str],
+) -> Result<(ServiceGrant, UnstampedEvent), AdminWriteError> {
+    let row = registry::update_service_grant(
+        &mut **transaction,
+        &before.tenant_id,
+        &before.id,
+        expected_revision,
+        changes,
+    )
+    .await?;
+    let action = GRANT.of_update(status_only(changed), before.status, row.status);
+    let event = grant_event(
+        requester,
+        action,
+        &row,
+        Some(expected_revision),
+        Some(row.revision),
+    );
+    Ok((row, event))
+}
+
+/// The delete of the grant `before` at `expected_revision`, applied at once
+/// or at the approve of a `service_grant_delete`, and its
+/// `service_grant.delete` event, unstamped, with the expected revision as
+/// the previous one and no new revision.
+pub(crate) async fn apply_grant_delete(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    before: &ServiceGrant,
+    expected_revision: i64,
+) -> Result<UnstampedEvent, AdminWriteError> {
+    registry::delete_service_grant(
+        &mut **transaction,
+        &before.tenant_id,
+        &before.id,
+        expected_revision,
+    )
+    .await?;
+    Ok(grant_event(
+        requester,
+        GRANT_DELETE,
+        before,
+        Some(expected_revision),
+        None,
+    ))
+}
+
+/// The event of a grant write on `grant`, in its tenant, by `requester`.
+fn grant_event(
+    requester: &Requester,
+    action: &'static str,
+    grant: &ServiceGrant,
+    previous_revision: Option<i64>,
+    new_revision: Option<i64>,
+) -> UnstampedEvent {
+    UnstampedEvent {
+        tenant_id: Some(grant.tenant_id.clone()),
+        actor: AuditActor::Operator(requester.admin_id.clone()),
+        action,
+        object_id: grant.id.clone(),
+        previous_revision,
+        new_revision,
+    }
+}
+
+/// Step 6 of a grant write applied at once: `event` with `outcome`, a
+/// generated ID and the request's time, last.
+async fn append_applied(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    requester: &Requester,
+    event: &UnstampedEvent,
+    outcome: &'static str,
+) -> Result<AuditEvent, AdminWriteError> {
+    let change = Change {
+        tenant_id: event.tenant_id.as_deref(),
+        action: event.action,
+        object_id: &event.object_id,
+        previous_revision: event.previous_revision,
+        new_revision: event.new_revision,
+        outcome,
+    };
+    append_event(transaction, request, requester, change).await
+}
+
+/// The grant `id` of `tenant_id` locked at `expected_revision`, at the
+/// approve of a `service_grant_update` (`lock` [`GrantLock::NoKeyUpdate`],
+/// the mode of the compare-and-set that follows) or a
+/// `service_grant_delete` ([`GrantLock::Update`], the delete's mode), after
+/// the tenant row; then the row itself, read strictly
+/// ([`registry::get_service_grant`]). None is [`RegistryError::NotFound`],
+/// another revision [`RegistryError::StaleRevision`].
+///
+/// The mode is the lock order's intent (the mode the write that follows
+/// takes), not a guard: that compare-and-set or delete at
+/// `expected_revision` refuses a grant moved after this read whatever the
+/// mode, so a weaker one gives the same outcome. The tests pin the revision
+/// check and that this lock follows the tenant row, not the mode.
+pub(crate) async fn lock_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    lock: GrantLock,
+) -> Result<ServiceGrant, AdminWriteError> {
+    let statement = match lock {
+        GrantLock::NoKeyUpdate => {
+            "SELECT revision FROM service_grant WHERE tenant_id = $1 AND id = $2 \
+             FOR NO KEY UPDATE"
+        }
+        GrantLock::Update => {
+            "SELECT revision FROM service_grant WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+        }
+    };
+    let revision: Option<i64> = sqlx::query_scalar(statement)
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    check_revision(revision.ok_or(RegistryError::NotFound)?, expected_revision)?;
+    Ok(registry::get_service_grant(&mut **transaction, tenant_id, id).await?)
+}
+
+/// The mode [`lock_grant`] takes: a closed set, so that it runs one of two
+/// fixed statements.
+#[derive(Clone, Copy)]
+pub(crate) enum GrantLock {
+    NoKeyUpdate,
+    Update,
 }
 
 /// Replaces the mutable columns of the grant `id` of `tenant_id` at
@@ -1845,13 +2255,23 @@ pub async fn create_service_grant(
 /// an enabled tenant. An impersonation grant is never updated (`0009`):
 /// the registry's [`RegistryError::Guard`], checked on the stored row
 /// before the gate, so it writes nothing whatever the mode.
+///
+/// Pending, after the tenant row: a `service_grant_update` operation of the
+/// tenant at `expected_revision`, whose plan holds the grant's ID, the
+/// eight new mutable members, `changed` (the members that differ from the
+/// stored row, by the same comparison, sorted byte-wise) and `prior` (their
+/// stored values) (`UpdateGrantPlan`). A `valid_until` outside the
+/// registry's range is the direct write's encode error. A
+/// `resource_constraints` nested 128 levels or deeper is refused after the
+/// stored row's checks, before the classification and the gate (the
+/// crate-private `check_plan_readable`).
 pub async fn update_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     changes: &ServiceGrantChanges,
     acknowledge_widening: bool,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
@@ -1859,34 +2279,46 @@ pub async fn update_service_grant(
         if before.mode == GrantMode::Impersonation {
             return Err(RegistryError::Guard.into());
         }
+        check_plan_readable(&changes.resource_constraints)?;
         let target = (tenant_id, id, expected_revision);
-        let status_only = same_service_grant(transaction, target, &before, changes).await?;
-        let disable_only = status_only && changes.status == Status::Disabled;
+        let (changed, json_equal) = grant_changes(transaction, target, &before, changes).await?;
+        let disable_only = status_only(&changed) && changes.status == Status::Disabled;
         let outcome = if disable_only {
             OUTCOME_SUCCESS
         } else {
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?
+            match widening_mode(transaction, acknowledge_widening, gated.security_admin()).await? {
+                Mode::Apply(outcome) => outcome,
+                Mode::Pending => {
+                    check_tenant(transaction, tenant_id, false).await?;
+                    let credential_id = &gated.requester.credential_id;
+                    let plan = UpdateGrantPlan::new(credential_id, &before, changes, json_equal)
+                        .ok_or_else(time_out_of_range)?;
+                    let kind = (OperationKind::ServiceGrantUpdate, Some(tenant_id));
+                    let plan = plan.to_plan();
+                    let pending = request_pending(
+                        transaction,
+                        request,
+                        &gated.requester,
+                        kind,
+                        expected_revision,
+                        plan,
+                    )
+                    .await?;
+                    return Ok(Gated::Pending(pending));
+                }
+            }
         };
         check_tenant(transaction, tenant_id, disable_only).await?;
-        let row = registry::update_service_grant(
-            &mut **transaction,
-            tenant_id,
-            id,
-            expected_revision,
+        let (row, event) = apply_grant_update(
+            transaction,
+            &gated.requester,
+            (&before, expected_revision),
             changes,
+            &changed,
         )
         .await?;
-        let action = GRANT.of_update(status_only, before.status, row.status);
-        let change = changed(
-            action,
-            Some(tenant_id),
-            &row.id,
-            expected_revision,
-            row.revision,
-        );
-        let change = change.with_outcome(outcome);
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row, event })
+        let event = append_applied(transaction, request, &gated.requester, &event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
 }
@@ -1949,36 +2381,74 @@ pub async fn disable_service_grant(
 /// write (D3: "DELETE of a disabled, unreferenced binding or grant"), gated
 /// as [`create_service_grant`] is, and refused in a disabled tenant, as
 /// every write that is not disable-only.
+///
+/// Pending, after the tenant row: a `service_grant_delete` operation of the
+/// tenant at `expected_revision`, whose plan holds the grant's ID and the
+/// stored grant (`DeleteGrantPlan`), so the approver sees what goes. The
+/// stored grant is read strictly ([`registry::get_service_grant`]), applied
+/// or pending, not through a rendering read that would print an unreadable
+/// member as `null`: the approver must see the whole grant that goes. A
+/// row the strict read cannot return (a `resource_constraints` nested
+/// beyond `serde_json`'s recursion limit, or holding a number beyond `f64`
+/// range) fails the delete before the gate, writing nothing. Such a row is
+/// reachable only by direct registry writes: creation caps the depth (the
+/// admin routes parse a body with that same limit). The incident path for
+/// it is the short disable ([`disable_service_grant`], which writes only
+/// `status` and `revision` and reads the grant rendered, so it applies);
+/// the runtime selection already fails closed on such a grant. The delete
+/// stays refused, as does [`update_service_grant`] (also a strict read),
+/// until the stored member is rewritten outside the admin writes. A grant
+/// enabled since the request is the approve's `not_approvable`.
 pub async fn delete_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     acknowledge_widening: bool,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
         check_revision(before.revision, expected_revision)?;
-        if before.status != Status::Disabled || before.mode == GrantMode::Impersonation {
-            return Err(RegistryError::Guard.into());
-        }
-        let outcome =
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_deletable(&before)?;
+        let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
-        registry::delete_service_grant(&mut **transaction, tenant_id, id, expected_revision)
-            .await?;
-        let change = Change {
-            tenant_id: Some(tenant_id),
-            action: GRANT_DELETE,
-            object_id: &before.id,
-            previous_revision: Some(expected_revision),
-            new_revision: None,
-            outcome,
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let plan = DeleteGrantPlan::new(&gated.requester.credential_id, &before)
+                    .ok_or_else(time_out_of_range)?;
+                let kind = (OperationKind::ServiceGrantDelete, Some(tenant_id));
+                let plan = plan.to_plan();
+                let pending = request_pending(
+                    transaction,
+                    request,
+                    &gated.requester,
+                    kind,
+                    expected_revision,
+                    plan,
+                )
+                .await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row: before, event })
+        let event =
+            apply_grant_delete(transaction, &gated.requester, &before, expected_revision).await?;
+        let event = append_applied(transaction, request, &gated.requester, &event, outcome).await?;
+        Ok(Gated::Applied(Audited { row: before, event }))
     })
     .await
+}
+
+/// The guards of a grant delete on the stored row `grant`: only a disabled
+/// grant that is not an impersonation grant (the `0006` guard), another
+/// being the registry's [`RegistryError::Guard`]. Shared with the approve of
+/// a `service_grant_delete`.
+pub(crate) fn check_deletable(grant: &ServiceGrant) -> Result<(), AdminWriteError> {
+    if grant.status != Status::Disabled || grant.mode == GrantMode::Impersonation {
+        Err(RegistryError::Guard.into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Step 3 of a grant list-set write (S3c-2): the grant `id` of `tenant_id`

@@ -274,7 +274,8 @@ fn denial_lines(
 }
 
 /// The grant write of `new` by `side`'s `trust_admin` in `tenant`,
-/// acknowledged as widening, in a committed transaction.
+/// acknowledged as widening, in a committed transaction. The gate is off,
+/// so a create that is not refused applies at once.
 async fn grant_write(
     pool: &PgPool,
     ids: &SequentialIds,
@@ -288,6 +289,10 @@ async fn grant_write(
         admin::create_service_grant(tx, &request, tenant, new, true).await
     })
     .await
+    .map(|gated| match gated {
+        Gated::Applied(audited) => audited,
+        Gated::Pending(pending) => panic!("the grant went pending: {pending:?}"),
+    })
 }
 
 /// The service principal write `name` on `audience` by `side`'s

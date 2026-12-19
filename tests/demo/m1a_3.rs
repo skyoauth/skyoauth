@@ -381,15 +381,19 @@ async fn create_grant(
     now: SystemTime,
 ) -> Audited<ServiceGrant> {
     let mut transaction = pool.begin().await.unwrap();
-    let audited = admin::create_service_grant(
+    let outcome = admin::create_service_grant(
         &mut transaction,
         &request(&tenant.key, ids, now),
         &tenant.id,
         new,
         true,
     )
-    .await
-    .unwrap_or_else(|err| panic!("the grant {}: {err:?}", new.name));
+    .await;
+    // The gate is off: the create applies at once.
+    let audited = match outcome {
+        Ok(Gated::Applied(audited)) => audited,
+        other => panic!("the grant {}: {other:?}", new.name),
+    };
     transaction.commit().await.unwrap();
     let row = &audited.row;
     assert!(

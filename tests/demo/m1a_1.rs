@@ -878,11 +878,15 @@ async fn journey(pool: &PgPool) -> Transcript {
         &[&binding.id],
         &audience,
     );
-    let grant = committed(pool, async |tx| {
+    let outcome = committed(pool, async |tx| {
         admin::create_service_grant(tx, &grant_request, &tenant.id, &new_grant, true).await
     })
-    .await
-    .unwrap_or_else(|err| panic!("the grant: {err:?}"));
+    .await;
+    // The gate is off: the create applies at once.
+    let grant = match outcome {
+        Ok(Gated::Applied(grant)) => grant,
+        other => panic!("the grant: {other:?}"),
+    };
     let row = &grant.row;
     assert!(
         (
