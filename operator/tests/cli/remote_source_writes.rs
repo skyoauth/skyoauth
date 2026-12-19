@@ -358,8 +358,12 @@ mod unix {
     }
 
     /// The `--body` file's text: whitespace after it, which the appended
-    /// members replace.
-    const FILE: &str = "{\"name\":\"x\"}\n";
+    /// members replace. Its `name`, escaped, is the shared source's: an
+    /// applied answer holds the name sent.
+    const FILE: &str = "{\"name\":\"jwks \\u00e9\\t\\\"q\\\"\"}\n";
+
+    /// [`FILE`]'s member, as sent.
+    const NAMED: &str = r#"{"name":"jwks \u00e9\t\"q\"""#;
 
     /// The credential files and a `--body` file of `body` beside them.
     fn files(body: &[u8]) -> (Files, PathBuf) {
@@ -540,7 +544,10 @@ mod unix {
             "{}",
             String::from_utf8_lossy(request)
         );
-        assert!(request.ends_with(b"\r\n\r\n{\"name\":\"x\",\"acknowledge_widening\":true}"));
+        assert!(
+            request
+                .ends_with(format!("\r\n\r\n{NAMED},\"acknowledge_widening\":true}}").as_bytes())
+        );
 
         let (printed, seen) = run(
             "update",
@@ -558,9 +565,12 @@ mod unix {
         );
         let request = &seen.requests[1];
         assert!(request.starts_with(b"PATCH /admin/v1/tenants/ten_a/trust-sources/tsrc_1 "));
-        assert!(request.ends_with(
-            b"\r\n\r\n{\"name\":\"x\",\"expected_revision\":7,\"acknowledge_widening\":true}"
-        ));
+        assert!(
+            request.ends_with(
+                format!("\r\n\r\n{NAMED},\"expected_revision\":7,\"acknowledge_widening\":true}}")
+                    .as_bytes()
+            )
+        );
         let (printed, _) = run(
             "update",
             &[
@@ -1191,14 +1201,14 @@ mod unix {
                 "update",
                 &["--expected-revision", "7"][..],
                 update_pending(),
-                r#"{"name":"x","expected_revision":7}"#.to_owned(),
+                format!(r#"{NAMED},"expected_revision":7}}"#),
                 queued("update"),
             ),
             (
                 "update",
                 &[][..],
                 cut(update_pending(), 12),
-                r#"{"name":"x","expected_revision":3}"#.to_owned(),
+                format!(r#"{NAMED},"expected_revision":3}}"#),
                 queued("update"),
             ),
             (
@@ -1246,6 +1256,107 @@ mod unix {
             update_pending(),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
+    }
+
+    /// [`FILE`] with the status `status`.
+    fn with_status(status: &str) -> String {
+        format!("{NAMED},\"status\":\"{status}\"}}\n")
+    }
+
+    // Mutants: any 2xx to an update sent without `--acknowledge-widening`
+    // whose body sends the status `enabled` (every such update widens),
+    // whole or failed after its status line, printed as applied or given
+    // the 202's or a create's hint; one sent with the flag, or a
+    // disable-only full replacement's 200, taken as the contradiction.
+    #[test]
+    fn a_2xx_to_an_unacknowledged_update_to_enabled_is_exit_5() {
+        let stderr = format!(
+            "skyoauth-operator: remote trust-sources update: the write was sent, but it was \
+             answered with a 2xx (success) status without --acknowledge-widening, which the \
+             service never does\nReconcile first: the service answered this update to the \
+             status enabled, sent without --acknowledge-widening, with a 2xx (success) status, \
+             which it never does (it refuses every unacknowledged trust source update to \
+             enabled), so its outcome is unknown. Do not run this command again now: read the \
+             source with remote trust-sources get (the same --tenant and --source){RECONCILED}"
+        );
+        let enabled = applied().replace(r#""status":"disabled""#, r#""status":"enabled""#);
+        let whole = response("200 OK", &enabled);
+        let mut cut = whole.clone();
+        cut.truncate(40);
+        let queued = response("202 Accepted", &pending("trust_source_update"));
+        let body = with_status("enabled");
+        for answer in [whole.clone(), cut, queued] {
+            let (printed, seen) = run("update", &[], body.as_bytes(), answer);
+            assert_eq!(
+                printed,
+                Run {
+                    code: 5,
+                    stdout: String::new(),
+                    stderr: stderr.clone(),
+                }
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+        let (printed, _) = run(
+            "update",
+            &["--acknowledge-widening"],
+            body.as_bytes(),
+            whole,
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        // A disable-only full replacement: the disabled source, applied.
+        let (printed, _) = run(
+            "update",
+            &[],
+            with_status("disabled").as_bytes(),
+            response("200 OK", &applied()),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(
+            printed
+                .stdout
+                .ends_with("status: \"disabled\"\nrevision: 4\nresult: applied\n"),
+            "{printed:?}"
+        );
+    }
+
+    // Mutants: an applied source whose `name`, `kind`, `exact_issuer` or
+    // `status` is not the body's printed as applied.
+    #[test]
+    fn an_applied_source_not_of_the_body_is_exit_5() {
+        let source = created();
+        let body = format!(
+            "{NAMED},\"kind\":\"uploaded_jwks\",\"exact_issuer\":\"https://issuer.example/a\",\
+             \"status\":\"disabled\"}}"
+        );
+        let answer = |source: &str| {
+            response(
+                "201 Created",
+                &format!(r#"{{"result":"applied","object":{source}}}"#),
+            )
+        };
+        let flag = ["--acknowledge-widening"];
+        let (printed, _) = run("create", &flag, body.as_bytes(), answer(&source));
+        assert_eq!(printed.code, 0, "{printed:?}");
+        for (from, to) in [
+            (r#""name":"jwks"#, r#""name":"Jwks"#),
+            (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+            ("issuer.example/a", "issuer.example/b"),
+            (r#""status":"disabled""#, r#""status":"enabled""#),
+        ] {
+            let other = source.replace(from, to);
+            assert_ne!(other, source);
+            let (printed, _) = run("create", &flag, body.as_bytes(), answer(&other));
+            assert_eq!(printed.code, 5, "{to}: {printed:?}");
+            assert!(printed.stdout.is_empty());
+            assert!(
+                printed.stderr.starts_with(
+                    "skyoauth-operator: remote trust-sources create: the write was sent, but its \
+                     response is not of the route's shape\nReconcile first: "
+                ),
+                "{printed:?}"
+            );
+        }
     }
 
     // Mutants: a write the server answered (applied or pending) whose

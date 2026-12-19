@@ -35,7 +35,7 @@ fn applied(object: &str) -> Vec<u8> {
 }
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
-const PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 fn request_text(write: &OperatorWrite) -> String {
     String::from_utf8(write.request().bytes("h:1", true)).unwrap()

@@ -231,10 +231,10 @@ fn an_applied_add_is_the_new_credential_of_the_operator() {
 }
 
 // Mutants: the operation's kind, outcome, revision, expected revision or
-// scope not checked; the plan not of its kind's exact members (missing,
-// added, out of order), its IDs or `created_at_us` not checked; its key
-// not the one sent byte for byte, its reference not the one sent, an
-// add's `admin_id` not the `--operator`.
+// scope not checked, an empty `id` taken; the plan not of its kind's
+// exact members (missing, added, out of order), its IDs or `created_at_us`
+// not checked; its key not the one sent byte for byte, its reference not
+// the one sent, an add's `admin_id` not the `--operator`.
 #[test]
 fn a_pending_write_is_the_operation_of_what_was_sent() {
     for (write, kind, admin_id) in [
@@ -261,6 +261,7 @@ fn a_pending_write_is_the_operation_of_what_was_sent() {
             operation(kind, &good, 0).replace(r#""revision":1"#, r#""revision":2"#),
             operation(kind, &good, 0).replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
             operation(kind, &good, 0).replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#),
+            operation(kind, &good, 0).replace(r#""id":"op_1""#, r#""id":"""#),
             operation(kind, &good.replace(&key, &base64url(&spki(0x12))), 0),
             operation(kind, &good.replace(&key, &format!("{key}=")), 0),
             operation(kind, &good.replace(&anchor_json(), r#""deployment/ca""#), 0),

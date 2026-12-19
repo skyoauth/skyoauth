@@ -636,14 +636,21 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
 /// a `conflict`; exit 5 when it was sent and its outcome is unknown, with
 /// the reads that reconcile it (a status the service never answers to a
 /// write sent without `--acknowledge-widening`, which contradicts it, with
-/// [`SOURCE_CONTRADICTED`] for any 2xx to a create and [`SOURCE_PENDING`]
-/// for the 202 to an update or a disable); else 6.
+/// [`SOURCE_CONTRADICTED`] for any 2xx to a create,
+/// [`SOURCE_ENABLE_CONTRADICTED`] for any 2xx to an update to `enabled`
+/// and [`SOURCE_PENDING`] for the 202 to another update or a disable);
+/// else 6.
 fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
     match error {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
-            return Failure::Unknown(message).with_line(SOURCE_CONTRADICTED);
+            let text = if matches!(write, SourceWriteFlags::Update { .. }) {
+                SOURCE_ENABLE_CONTRADICTED
+            } else {
+                SOURCE_CONTRADICTED
+            };
+            return Failure::Unknown(message).with_line(text);
         }
         RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
             return Failure::Unknown(message).with_line(SOURCE_PENDING);
@@ -867,6 +874,16 @@ const SOURCE_CONTRADICTED: &str = contradicted!(
      never does (it refuses every unacknowledged trust source create)",
     "the tenant's sources with remote trust-sources list --tenant (every page, for this \
      body's name)"
+);
+
+/// [`contradicted!`] for a trust source update to the status `enabled`
+/// sent without `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]):
+/// the service takes every such update for a widening.
+const SOURCE_ENABLE_CONTRADICTED: &str = contradicted!(
+    "this update to the status enabled, sent without --acknowledge-widening, with a 2xx \
+     (success) status, which it never does (it refuses every unacknowledged trust source update \
+     to enabled)",
+    "the source with remote trust-sources get (the same --tenant and --source)"
 );
 
 /// [`contradicted!`] for the 202 (pending) status to a trust source update
@@ -1643,7 +1660,7 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
         // `OperatorWrite::answer`): if it were, it is the same contradiction.
         Ok(Written::Pending(_)) => operator_written(
             &flags.write,
-            RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending),
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
         )
         .into(),
         Err(RemoteError::Refused("stale_revision")) => {
@@ -1697,7 +1714,7 @@ fn stale_reread(
 
 /// [`contradicted!`] for the 202 (pending) status to an operator disable,
 /// which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const OPERATOR_DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every operator \
      disable at once)",
@@ -1769,7 +1786,7 @@ fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
     let disable = matches!(write, OperatorWriteFlags::Disable { .. });
-    if error == RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) {
+    if error == RemoteError::WriteFailed(ReadFailure::NeverPending) {
         let text = if disable {
             OPERATOR_DISABLE_PENDING
         } else {

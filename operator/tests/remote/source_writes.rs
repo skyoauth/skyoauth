@@ -16,9 +16,10 @@
 //!   (`auth_unavailable` with `Retry-After: 1` included), `server_error`,
 //!   another `auth_unavailable`, a wrong status for the write, a cut-off or
 //!   no answer within the idle wait exit 5;
-//! - without `--acknowledge-widening`, any 2xx to a create and the 202 to
-//!   an update or a disable, whole or cut off after it, contradict the
-//!   service: exit 5 of their own failure.
+//! - without `--acknowledge-widening`, any 2xx to a create or to an update
+//!   to `enabled` and the 202 to another update or a disable, whole or cut
+//!   off after it, contradict the service: exit 5 of their own failure;
+//! - an applied source holds the `name` sent.
 //!
 //! Each test names, in a comment, the mutants it kills.
 
@@ -44,8 +45,9 @@ const WAITS: Waits = Waits {
 };
 
 /// The `--body` file of the writes: whitespace after it, which the
-/// appended members replace.
-const FILE: &[u8] = b"{\"name\":\"jwks \\u00e9\"} \n";
+/// appended members replace. Its `name`, escaped, is the service's
+/// source's: an applied answer holds the name sent.
+const FILE: &[u8] = b"{\"name\":\"jwks \\u00e9\\t\\\"q\\\"\"} \n";
 
 fn value(text: &str) -> PathValue {
     PathValue::parse(text).unwrap()
@@ -245,7 +247,7 @@ fn members(written: &Written) -> Vec<String> {
 fn each_write_is_sent_after_the_instance_read_on_one_connection() {
     let collection = "/admin/v1/tenants/ten_a/trust-sources";
     let one = "/admin/v1/tenants/ten_a/trust-sources/tsrc_1";
-    let name = r#"{"name":"jwks \u00e9""#;
+    let name = r#"{"name":"jwks \u00e9\t\"q\"""#;
     for (write, method, target, body, status) in [
         (
             create(true),
@@ -326,7 +328,9 @@ const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::Unackno
 // 202 to an update sent without it, or to a disable, whole or cut off
 // after its status, taken as pending or of another shape; a 200 to such an
 // update, whole or cut off, or a status cut before its digits tell it is
-// 202, taken as the contradiction.
+// 202, taken as the contradiction; any 2xx to an unacknowledged update to
+// `enabled`, whole or cut off, taken as applied or as the 202's
+// contradiction; a disable-only full replacement's 200 taken as one.
 #[test]
 fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
     let cut = |status: &str, body: &str, keep: usize| {
@@ -344,8 +348,35 @@ fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
         false,
     )
     .unwrap();
+    let full = |status: &str| {
+        let file = format!(r#"{{"name":"x","status":"{status}"}}"#);
+        SourceWrite::update(
+            value("ten_a"),
+            value("tsrc_1"),
+            file.as_bytes(),
+            revision("3"),
+            false,
+        )
+        .unwrap()
+    };
     let cut_off = RemoteError::WriteFailed(ReadFailure::CutOff);
     for (write, answer, outcome) in [
+        // Every update to `enabled` widens: any 2xx to one unacknowledged.
+        (
+            full("enabled"),
+            response("200 OK", &applied(&source())),
+            UNACKNOWLEDGED,
+        ),
+        (
+            full("enabled"),
+            cut("200 OK", &applied(&source()), 40),
+            UNACKNOWLEDGED,
+        ),
+        (
+            full("enabled"),
+            cut("202 Accepted", &queued, 12),
+            UNACKNOWLEDGED,
+        ),
         (
             create(false),
             response("202 Accepted", &queued_create),
@@ -400,6 +431,11 @@ fn a_status_the_service_never_answers_unacknowledged_contradicts_it() {
         assert_eq!(wrote.seen.requests.len(), 2);
     }
     let wrote = write_answered(&update(false), response("200 OK", &applied(&source())));
+    assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+    // A disable-only full replacement: the service's disabled source.
+    let disabled = source().replace(r#""name":"jwks é\t\"q\"""#, r#""name":"x""#);
+    assert_ne!(disabled, source());
+    let wrote = write_answered(&full("disabled"), response("200 OK", &applied(&disabled)));
     assert!(matches!(wrote.result, Ok(Written::Applied(_))));
 }
 

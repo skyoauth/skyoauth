@@ -1439,6 +1439,9 @@ PR 1a decided **(pick)**:
   The closed sets are checked: an operation's `outcome`, a source's
   `kind`, `assertion_profile`, `replay_mode` and `status`. An operation's
   `kind`, `plan` (a string) and `request_digest` are not parsed further.
+  Since hardening batch 1 an operation's `id` is a stored ID (1 to 255
+  bytes, no NUL, the column's bound), in a list and in a write's pending
+  answer: an empty one is of another shape (exit 6, a write's exit 5).
 - **The object asked for**: an operation's `tenant_id` is `null` on the
   instance routes and the `--tenant` on the tenant's, a source's
   `tenant_id` the `--tenant`, in a page's every element as in a `get`; a
@@ -2176,7 +2179,7 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   | --- | --- | --- | --- | --- | --- |
   | source create | without | 422 before writing: `trust/write.rs` l.301 (`require_acknowledged` in `authorize_widening_write`, called at `trust/source.rs` l.1431) | never | never | any 2xx, whole or after: `Unacknowledged` |
   | source create | with | the mode table, `trust/write.rs` l.248-280 | 201 | 202 `trust_source_create` | none |
-  | source update, full replacement | without | disable-only: applied at once, `trust/source.rs` l.2084-2085; widening: 422, l.2087 | 200 | never | 202, whole or after: `UnacknowledgedPending` |
+  | source update, full replacement | without | disable-only: applied at once, `trust/source.rs` l.2084-2085; widening: 422, l.2087 | 200 | never | 202, whole or after: `UnacknowledgedPending`; to the status `enabled` (always widening, `update_class`), any 2xx, whole or after: `Unacknowledged` (hardening batch 1) |
   | source update, full replacement | with | disable-only: applied at once; widening: the mode table, l.2088 | 200 | 202 `trust_source_update` | none |
   | source update, the short disable's form (never with the flag) | without | `submit_disable_source`, `admin_http/sources.rs` l.375-381, `trust/source.rs` l.1967-1983 | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
   | source disable | refused, exit 2 | as the short disable | 200, disabled | never | 202, whole or after: `UnacknowledgedPending` |
@@ -2198,7 +2201,13 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   `kind` (a create), `exact_issuer` and `status` with the body's is cheap
   (strings the answer renders as written, found by the one scan that
   `keyset_body` already makes) and worth it: `name` is the natural key a
-  lost answer is searched by. Not recommended without a check of the
+  lost answer is searched by. Built in hardening batch 1 for an applied
+  answer (`body.rs`, `Sent`; `SourceWrite::is_applied`): each of those
+  members that the body holds as a string, escapes decoded, must be the
+  source's, else exit 5 (`Shape`); a member the body leaves out or holds
+  as no string is not compared (the service answers such a body 400), nor
+  an update's `kind` (immutable: 400). A pending create's plan is still
+  not compared. Not recommended without a check of the
   service's rendering first: `proof_bounds` (JSON stored and rendered
   again, its member order and number forms may differ), `audiences` and
   `algorithms` (their order and duplicates as stored, not verified), and
@@ -3030,9 +3039,13 @@ have none, OQ-IR-16). Where the note was silent, PR 5c decided
   `security_admin`'s credential, and that refusal itself shows the write
   applied (or another one did). A 202 is the contradiction's text (PR
   5b's disable style: read the row and the instance's open operations, and get
-  independent confirmation before any retry). An output that cannot be
-  written after the answer is exit 3 with the line to read the operator
-  or the credential.
+  independent confirmation before any retry). Its message names no flag,
+  since neither write takes `--acknowledge-widening`
+  (`ReadFailure::NeverPending`, since hardening batch 1: "it was answered
+  with a pending (202) status, which the service never answers for this
+  write"); the gated writes keep `ReadFailure::UnacknowledgedPending`'s.
+  An output that cannot be written after the answer is exit 3 with the
+  line to read the operator or the credential.
 - **No leak**: no error holds a byte of the answer, of the body or of the
   command line; the endpoint and the instance IDs are never shown; the
   credential's `public_identity` and `trust_anchor_ref` are printed only
