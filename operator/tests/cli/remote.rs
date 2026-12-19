@@ -611,23 +611,17 @@ pub(super) mod unix {
         fixture["bodies"][name].as_str().unwrap().to_owned()
     }
 
-    /// Runs `remote FAMILY COMMAND` with `more` after CONN against a
-    /// server answering the instance read, then `answer`; none of `hidden`
-    /// printed, nor the client's files, the endpoint or another instance.
-    /// The run, what the server saw and its endpoint.
-    pub(in crate::cli) fn ask_read(
+    /// Runs `remote FAMILY COMMAND` with `files` against `server`, `more`
+    /// after CONN; none of the files' hidden values printed, nor the
+    /// endpoint or another instance. The run, what the server saw and its
+    /// endpoint.
+    pub(in crate::cli) fn ask(
+        files: &Files,
+        server: Server,
         family: &str,
         command: &str,
         more: &[&str],
-        answer: Vec<u8>,
-        hidden: &[&str],
     ) -> (Run, Seen, String) {
-        let fixture = tls_fixture();
-        let files = Files::new(&fixture, "client_ed25519");
-        let server = Server::start(Script::Tls(
-            good_server(&fixture),
-            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
-        ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
         let arguments = remote_command(
@@ -639,9 +633,29 @@ pub(super) mod unix {
         );
         let mut needles = files.hidden.clone();
         needles.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
-        needles.extend(hidden.iter().map(|needle| (*needle).to_owned()));
         let run = remote(&arguments, &needles);
         (run, server.seen(), host)
+    }
+
+    /// [`ask`] of new files against a server answering the instance read,
+    /// then `answer`; none of `hidden` printed either.
+    pub(in crate::cli) fn ask_read(
+        family: &str,
+        command: &str,
+        more: &[&str],
+        answer: Vec<u8>,
+        hidden: &[&str],
+    ) -> (Run, Seen, String) {
+        let fixture = tls_fixture();
+        let mut files = Files::new(&fixture, "client_ed25519");
+        files
+            .hidden
+            .extend(hidden.iter().map(|needle| (*needle).to_owned()));
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ));
+        ask(&files, server, family, command, more)
     }
 
     /// The exit 6 of `message`, with its next line.

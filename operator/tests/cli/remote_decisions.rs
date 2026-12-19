@@ -18,15 +18,10 @@
 //! `super::remote::remote` checks one: the endpoint, a path and the key
 //! file never printed.
 
-use std::ffi::OsString;
+use super::remote::{parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "operations";
 
 /// The digest of the instance operation of the shared bodies
 /// (`tests/fixtures/admin_bodies.v1.json`).
@@ -49,50 +44,6 @@ const DECISIONS: [(&str, &[&str]); 3] = [
     ("reject", &["--operation", "op_instance_1"]),
 ];
 
-/// `remote operations DECISION` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn decision(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["remote", "operations", command, "--endpoint", endpoint]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`decision`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    decision(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a decision whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote operations {command} needs a Unix system: the first \
-                 release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
-
 // Mutants: a required flag of a decision made optional; a flag of another
 // command taken (`--request-digest` by a cancel); `RequestDigest::parse`
 // or `ExpectedRevision::parse` not called; a decision of the trust
@@ -100,8 +51,8 @@ fn parsed(command: &str) -> Run {
 #[test]
 fn a_decision_takes_its_own_flags_each_canonical() {
     for (command, flags) in DECISIONS {
-        let run = remote(&unread(command, flags), &[]);
-        assert_eq!(run, parsed(command), "{command}");
+        let run = remote(&unread(FAMILY, command, flags), &[]);
+        assert_eq!(run, parsed(FAMILY, command), "{command}");
         for pair in flags.chunks(2) {
             let more: Vec<&str> = flags
                 .chunks(2)
@@ -110,7 +61,7 @@ fn a_decision_takes_its_own_flags_each_canonical() {
                 .copied()
                 .collect();
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!("{} is required", pair[0])),
                 "{command} {}",
                 pair[0]
@@ -120,7 +71,7 @@ fn a_decision_takes_its_own_flags_each_canonical() {
             let mut more = flags.to_vec();
             more.extend(["--request-digest", DIGEST]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!(
                     "remote operations {command} has no flag --request-digest"
                 )),
@@ -130,6 +81,7 @@ fn a_decision_takes_its_own_flags_each_canonical() {
     }
     let approve = |digest: &str, revision: &str| {
         unread(
+            FAMILY,
             "approve",
             &[
                 "--operation",
@@ -178,7 +130,7 @@ fn each_decision_takes_the_waits_of_its_class() {
             let mut more = flags.to_vec();
             more.extend([flag, under]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!(
                     "{flag} is out of range: {shortest} to 1000000000 seconds for this command"
                 )),
@@ -187,8 +139,8 @@ fn each_decision_takes_the_waits_of_its_class() {
             let mut more = flags.to_vec();
             more.extend([flag, shortest]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
-                parsed(command),
+                remote(&unread(FAMILY, command, &more), &[]),
+                parsed(FAMILY, command),
                 "{command} {flag}"
             );
         }
@@ -230,12 +182,12 @@ mod unix {
 
     use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
-    use super::{DECISIONS, DIGEST, INSTANCE, decision};
+    use super::{DECISIONS, DIGEST, FAMILY};
     use crate::{
         cli::{
             Run,
             remote::{
-                UNCHANGED_NEXT, remote,
+                INSTANCE, UNCHANGED_NEXT, remote, remote_command,
                 unix::{Files, shared, tls_fixture},
             },
         },
@@ -309,7 +261,13 @@ mod unix {
         ]);
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let arguments = remote_command(
+            FAMILY,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
         let mut hidden = files.hidden.clone();
         hidden.extend([host, OTHER_INSTANCE.to_owned()]);
         let run = remote(&arguments, &hidden);
@@ -597,7 +555,7 @@ mod unix {
             "7",
         ];
         assert_eq!(
-            remote(&super::unread("approve", &separate), &[]),
+            remote(&super::unread(FAMILY, "approve", &separate), &[]),
             super::usage("--request-digest needs a value")
         );
     }
@@ -627,7 +585,8 @@ mod unix {
         ]);
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = decision(
+        let arguments = remote_command(
+            FAMILY,
             "cancel",
             &host,
             [&paths[0], &paths[1], &paths[2]],
@@ -686,7 +645,8 @@ mod unix {
         ]);
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = decision(
+        let arguments = remote_command(
+            FAMILY,
             "cancel",
             &host,
             [&paths[0], &paths[1], &paths[2]],
@@ -757,7 +717,13 @@ mod unix {
         ]);
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
+        let arguments = remote_command(
+            FAMILY,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            flags,
+        );
         // An empty file beside the credential files, in their directory.
         let stderr_path = files.ca.with_file_name("stderr");
         let stderr = if read_only {
