@@ -732,9 +732,11 @@ mod unix {
     }
 
     // Mutants: the review's write or flush error ignored (the decision sent
-    // without its review shown, exit 0), or taken as exit 6 or 5; the
-    // review written through standard error's lock, which takes the
-    // `EBADF` of a read-only descriptor 2 for success.
+    // without its review shown, exit 0), or taken as exit 5; the review
+    // written through standard error's lock, which takes the `EBADF` of a
+    // read-only descriptor 2 for success. A review failure taken as exit 6
+    // or 1 is killed by
+    // `a_decision_whose_review_alone_fails_is_exit_3_with_its_message`.
     #[test]
     fn a_decision_whose_review_fails_is_exit_3_and_not_sent() {
         for read_only in [false, true] {
@@ -849,6 +851,9 @@ mod unix {
             .unwrap();
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.connect(receiver.local_addr().unwrap()).unwrap();
+        // Only the child's datagrams (it inherits the sender's descriptor)
+        // reach the receiver.
+        receiver.connect(sender.local_addr().unwrap()).unwrap();
         // One write longer than a datagram fails, and sends nothing.
         let kind = sender
             .send(&vec![b'a'; LONG_ACTOR_BYTES])
