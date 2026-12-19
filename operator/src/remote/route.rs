@@ -23,7 +23,11 @@
 //!   `.../operator-roles/{binding}`; and the role binding writes (S9b PR
 //!   5b), crate-internal, each body the client's own: `POST
 //!   /admin/v1/operator-roles` (a create) and `PATCH
-//!   .../operator-roles/{binding}` (an enable or a disable).
+//!   .../operator-roles/{binding}` (an enable or a disable); and the two
+//!   narrowings (S9b PR 5c), crate-internal, each body exactly
+//!   `{"status":"disabled"}`: `PATCH /admin/v1/operators/{admin}` (an
+//!   operator disable) and `PATCH .../operators/{admin}/credentials/
+//!   {credential}` (a credential revocation).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -365,6 +369,25 @@ impl Request {
         )
     }
 
+    /// The disable of the operator `operator`: `PATCH
+    /// /admin/v1/operators/{admin}` with exactly [`DISABLED_BODY`].
+    pub(crate) fn operator_disable(operator: &PathValue) -> Self {
+        Self::patch(
+            &[Segment::Fixed(OPERATORS), Segment::Value(operator)],
+            DISABLED_BODY.to_vec(),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The revocation of the credential `credential` of the operator
+    /// `operator`: `PATCH /admin/v1/operators/{admin}/credentials/
+    /// {credential}` with exactly [`DISABLED_BODY`].
+    pub(crate) fn credential_revoke(operator: &PathValue, credential: &PathValue) -> Self {
+        let mut segments = credentials(operator);
+        segments.push(Segment::Value(credential));
+        Self::patch(&segments, DISABLED_BODY.to_vec(), MAX_WRITE_BODY_BYTES)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -449,6 +472,12 @@ fn credentials(operator: &PathValue) -> Vec<Segment<'_>> {
         Segment::Fixed(CREDENTIALS),
     ]
 }
+
+/// The body of an operator disable and of a credential revocation: exactly
+/// `{"status":"disabled"}`, the service's `DisableBody`
+/// (`service/src/admin_http/operators.rs`): no revision, no
+/// acknowledgement, and `"enabled"` is refused (400).
+const DISABLED_BODY: &[u8] = br#"{"status":"disabled"}"#;
 
 /// The body of an enable (`enabled`) or a disable: exactly
 /// `{"status":"enabled"|"disabled","expected_revision":N}`,
@@ -887,7 +916,9 @@ mod tests {
     // entry or the binding dropped from the `PATCH`'s path, or one family's
     // path given to the other; the create not a `POST` of its body as given;
     // the status, the revision or the acknowledgement of the `PATCH`
-    // wrong; the cap not the write's.
+    // wrong; the cap not the write's. An operator disable not a `PATCH` of
+    // the operator, a revocation's credential dropped or not under its
+    // operator, either body not exactly `{"status":"disabled"}`.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
@@ -928,6 +959,16 @@ mod tests {
                 Request::operator_role_patch(&binding, false, max, false),
                 "PATCH /admin/v1/operator-roles/arb_1",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::operator_disable(&value("adm_0-x")),
+                "PATCH /admin/v1/operators/adm_0-x",
+                r#"{"status":"disabled"}"#,
+            ),
+            (
+                Request::credential_revoke(&value("adm_0-x"), &value("crd_9")),
+                "PATCH /admin/v1/operators/adm_0-x/credentials/crd_9",
+                r#"{"status":"disabled"}"#,
             ),
         ] {
             assert_eq!(

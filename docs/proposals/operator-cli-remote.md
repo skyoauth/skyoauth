@@ -187,8 +187,10 @@ A `remote` command family in the existing binary, built on a library
    then the role binding writes (5b: `remote operator-roles create`,
    `enable` and `disable`, and the approve's check of a binding; built,
    [as built](#s9b-pr-5b-the-role-binding-writes-as-built)), an
-   operator's disable and a credential's revoke (5c), and an operator's
-   enrolment and a credential's add (5d), neither built.
+   operator's disable and a credential's revoke (5c: `remote operators
+   disable` and `remote credentials revoke`; built,
+   [as built](#s9b-pr-5c-the-operator-and-credential-narrowings-as-built)),
+   and an operator's enrolment and a credential's add (5d), not built.
    1a needs no write route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -261,8 +263,11 @@ skyoauth-operator remote egress-allowlist disable CONN --entry ID
     --expected-revision N
 skyoauth-operator remote operators list CONN [--after ID]
 skyoauth-operator remote operators get CONN --operator ID
+skyoauth-operator remote operators disable CONN --operator ID
 skyoauth-operator remote credentials list CONN --operator ID [--after ID]
 skyoauth-operator remote credentials get CONN --operator ID --credential ID
+skyoauth-operator remote credentials revoke CONN --operator ID
+    --credential ID
 skyoauth-operator remote operator-roles list CONN [--after ID]
 skyoauth-operator remote operator-roles get CONN --binding ID
 skyoauth-operator remote operator-roles create CONN --operator ID
@@ -347,8 +352,13 @@ the role bindings are written by `remote operator-roles create`
 (`--operator`, `--role`, `--tenant` the binding's scope), `enable` and
 `disable` (`--binding`, `--expected-revision`) since S9b PR 5b ([S9b PR
 5b, the role binding writes, as
-built](#s9b-pr-5b-the-role-binding-writes-as-built)); the operators' and
-credentials' writes have no command yet. The keyset versions' writes (create, enable,
+built](#s9b-pr-5b-the-role-binding-writes-as-built)); an operator is
+disabled by `remote operators disable` (`--operator`) and a credential
+revoked by `remote credentials revoke` (`--operator`, `--credential`)
+since S9b PR 5c, each body exactly `{"status":"disabled"}` ([S9b PR 5c,
+the operator and credential narrowings, as
+built](#s9b-pr-5c-the-operator-and-credential-narrowings-as-built)); the
+enrolment and the credential add have no command yet. The keyset versions' writes (create, enable,
 disable) are `remote keyset-versions create`, `enable` and `disable`
 since S9b PR 2b ([S9b PR 2b, the keyset-version writes, as
 built](#s9b-pr-2b-the-keyset-version-writes-as-built)). The instance
@@ -435,8 +445,10 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   `GET`s are `remote operators`, `remote credentials` and `remote
   operator-roles`, `list` and `get`, since S9b PR 5a; the role bindings'
   `POST` and `PATCH` are `remote operator-roles create`, `enable` and
-  `disable` since S9b PR 5b; the operators' and credentials' writes have
-  no command yet.
+  `disable` since S9b PR 5b; the operator's disable and the credential's
+  revoke `PATCH`es are `remote operators disable` and `remote credentials
+  revoke` since S9b PR 5c; the enrolment and the credential add (the two
+  `POST`s) have no command yet.
 - **The egress allowlist** (the instance's, `EGRESS_READ_ROUTES` and the
   writes of `service/src/admin_http/egress.rs`): `GET` and `POST
   /admin/v1/egress-allowlist` (the page of entries; a create) and `GET`
@@ -2708,7 +2720,8 @@ revoke, a binding's create, enable and disable) are later PRs (5b to 5d)
 and have no command: `create`, `enroll`, `add`, `disable`, `enable`,
 `revoke` and every other command of the three families are exit 2 (since
 PR 5b, but for `remote operator-roles create`, `enable` and
-`disable`). Where
+`disable`; since PR 5c, but for `remote operators disable` and `remote
+credentials revoke` too). Where
 the note was silent, PR 5a decided **(pick)**:
 
 - **The families and their flags**: `operators`, `credentials` and
@@ -2925,6 +2938,117 @@ PR 5b decided **(pick)**:
   (`operator_role_create`, `operator_role_patch`), the role in
   `remote/config.rs` (`OperatorRole`), the approve's check in
   `remote/decide.rs`; the commands share `remote status`'s binary file.
+
+### S9b PR 5c, the operator and credential narrowings, as built
+
+Built: `remote operators disable CONN --operator ID` and `remote
+credentials revoke CONN --operator ID --credential ID`, over the
+operator's and the credential's `PATCH`
+(`service/src/admin_http/operators.rs`, `disable` and `revoke`;
+`service/src/admin/operator.rs`, `disable_operator` and
+`revoke_operator_credential`), one connection each as PR 5b's: the
+instance read, then the write with `Connection: close`, the write class's
+waits (a second one, a `GET`, after a `stale_revision` only). Both
+narrow: never gated, no acknowledgement, no revision (the two tables
+have none, OQ-IR-16). Where the note was silent, PR 5c decided
+**(pick)**:
+
+- **The body is the client's own and fixed**: exactly
+  `{"status":"disabled"}` for both (the service's `DisableBody`,
+  `deny_unknown_fields`, whose `status` takes `"disabled"` alone:
+  `"enabled"` is 400, since no route enables either row again). Neither
+  command has a switch: `--acknowledge-widening`, `--expected-revision`
+  and every other write's flag are exit 2. `--operator` and
+  `--credential` are path values (UTF-8, else exit 2).
+- **The order of the service's refusals** (read for this PR): the request
+  layer (400: the body, a path value with NUL), then authorization (401,
+  403), then the status compare-and-set: an operator disable changes the
+  row only from `enabled` (`DISABLE_ENABLED_IDENTITY`), a revocation only
+  from an unset `revoked_at`, setting it and `status = 'disabled'` in one
+  statement (`REVOKE_UNREVOKED_CREDENTIAL`); a missing row is 404, an
+  already disabled or revoked one 409 `stale_revision` (the row has no
+  revision: its status is what moved). Then the last-`security_admin`
+  check, after the write in its savepoint: a write that leaves no active
+  instance `security_admin` is 409 `conflict` (`LastSecurityAdmin`),
+  writing nothing. A revocation is then held to the path's operator
+  (`of_the_operator`): on its `Ok`, and on `stale_revision` and
+  `conflict` (which come only after the credential was read), a
+  credential of another operator is 404, the bytes of a missing one, the
+  write rolled back. 200 applied only.
+- **The answer matrix** (anything else of a 2xx is exit 5 of the route's
+  shape):
+
+  | Write | Applied (exit 0) | Pending |
+  |---|---|---|
+  | operator disable | 200, an operator of PR 5a's shape, `id` the `--operator`, `status` `disabled` | 202, whole or cut after its status line: exit 5, contradiction |
+  | credential revoke | 200, the whole credential of PR 5a's shape (revoked only if disabled), `id` the `--credential`, `admin_id` the `--operator`, `status` `disabled`, `revoked_at` a stored time (not `null`) | 202, whole or cut after its status line: exit 5, contradiction |
+
+  Not compared (the client read nothing before): the operator's
+  `created_at`; the credential's `public_identity` and `trust_anchor_ref`,
+  each still held to its shape. The answer is printed as `get` prints the
+  row, then `result: applied` (`--json`: the row's members and
+  `"result":"applied"`).
+- **Refusals** (exit 1, the service's code): `conflict` adds that the
+  write would leave no active instance `security_admin` (to a
+  revocation: give the role to another operator, or another credential
+  to this one, first); 404, 403, 401, 400 and any other code add
+  nothing. No hint repeats an ID, and none is of a widening.
+- **`stale_revision` re-reads the row** (the lead's ruling of
+  2026-12-11, "Reconcile", above: both writes are state-idempotent, not
+  revision-guarded): the command reads the row once more through its
+  single-object `GET` (`remote operators get`'s, `remote credentials
+  get`'s, on a second connection with its own instance read; the `PATCH`
+  is sent exactly once and never repeated), of PR 5a's exact shape, its
+  `id` the `--operator` (the `--credential`, its `admin_id` the
+  `--operator`). Already disabled (a credential's `revoked_at` a stored
+  time): the row as `get` prints it, then `result: already_disabled`
+  (`already_revoked`), exit 0, never `applied`. Still enabled: the row,
+  `result: unexpected_state`, and exit 1 with the line `unexpected
+  state: still enabled after stale_revision` (for a credential disabled
+  with `revoked_at` `null`, which the service's `stale_revision`
+  excludes too: `not revoked`), no retry. A re-read that fails keeps a
+  read's exit (a refusal or another instance 1, any other failure 6),
+  its message the `stale_revision` and then the re-read's failure; it is
+  never exit 0. A caller whose own `--cert` credential the row disables
+  (its operator disabled, that credential revoked) is refused
+  `unauthenticated` at the instance read before any `PATCH` once the
+  write applied (Reconcile, below); a re-read refused `unauthenticated`
+  (the credential made unusable in between) is exit 1.
+- **Reconcile (exit 5)**, as the role binding disable's: settle (the
+  write's request deadline plus `--idle-wait`; a minimum, not proof),
+  then read the row (`remote operators get --operator=ID`, its `status`;
+  `remote credentials get --operator=ID --credential=ID`, its
+  `revoked_at`): a narrowing is never queued, so no operations list is
+  needed, and a repeat of an applied one is refused `stale_revision` and
+  then reported `already_disabled` (`already_revoked`, exit 0), so the
+  read is enough. When `--operator` is the operator of the `--cert`
+  credential, or `--credential` is that credential, the same CONN is
+  refused `unauthenticated` once the write applied (the service finds no
+  usable credential at the instance-identity read), a repeat too, not
+  `stale_revision`: the read is made with another instance
+  `security_admin`'s credential, and that refusal itself shows the write
+  applied (or another one did). A 202 is the contradiction's text (PR
+  5b's disable style: read the row and the instance's open operations, and get
+  independent confirmation before any retry). An output that cannot be
+  written after the answer is exit 3 with the line to read the operator
+  or the credential.
+- **No leak**: no error holds a byte of the answer, of the body or of the
+  command line; the endpoint and the instance IDs are never shown; the
+  credential's `public_identity` and `trust_anchor_ref` are printed only
+  on exit 0, as `get` prints them.
+- **The shared bodies**: `operator_disabled` (`adm_1`, disabled), and
+  PR 5a's `credential` (`crd_1` of `adm_1`, revoked), are the answers the
+  tests take, compared byte for byte in
+  `the_shared_bodies_are_the_serializers_output`.
+- **One list of role names**: the binding read's `role` check
+  (`remote/reads.rs`, `ROLES`) is `OperatorRole::NAMES`
+  (`remote/config.rs`), the names of `OperatorRole::ALL`, not a copy.
+- **Where the code is**: `remote/operator_write.rs` (`OperatorWrite`,
+  `write_operator`, the re-read `reread_operator` and `Reread`), the
+  routes in `remote/route.rs` (`operator_disable`, `credential_revoke`),
+  the shapes in `remote/reads.rs` (`Object::is_operator`,
+  `Object::is_credential`); the commands share `remote status`'s binary
+  file.
 
 ## S9c, the signer seam
 

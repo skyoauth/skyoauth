@@ -77,7 +77,7 @@
 
 use super::{
     client::{ReadFailure, RemoteError},
-    config::{InstanceId, PathValue},
+    config::{InstanceId, OperatorRole, PathValue},
     json::{self, Value},
 };
 use crate::{identity::PUBLIC_IDENTITY_PREFIX, recovery::DEPLOYMENT_OPERATOR_ACTOR};
@@ -266,14 +266,9 @@ const ROLE_BINDING: [(&str, Kind); 6] = [
 
 /// The stored role names: the service's `AdminRole`
 /// (`service/src/persistence/registry/model.rs`), the column's check
-/// (`service/migrations/0005_operator.sql` l.174-176).
-const ROLES: [&str; 5] = [
-    "security_admin",
-    "trust_admin",
-    "client_admin",
-    "provider_admin",
-    "auditor",
-];
+/// (`service/migrations/0005_operator.sql` l.174-176); the names of
+/// [`OperatorRole`], the one list (S9b PR 5c).
+const ROLES: [&str; 5] = OperatorRole::NAMES;
 
 /// The longest stored ID, in bytes, each non-empty too (`CHECK (id <> '')`):
 /// an egress entry's (`service/migrations/0002_foundation.sql` l.311, and
@@ -573,6 +568,21 @@ impl Object {
     pub(crate) fn is_role_binding(value: &Value) -> bool {
         matches!(value, Value::Object(members)
             if fits(members, &ROLE_BINDING, &[]) && is_scope(members))
+    }
+
+    /// Whether `value` is an operator object, as a `get` reads one (an
+    /// operator disable's applied `object`, [`super::operator_write`]);
+    /// checked borrowed.
+    pub(crate) fn is_operator(value: &Value) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &OPERATOR, &[]))
+    }
+
+    /// Whether `value` is a credential object, whole, as a `get` reads one,
+    /// revoked only if disabled (a credential revocation's applied
+    /// `object`, [`super::operator_write`]); checked borrowed.
+    pub(crate) fn is_credential(value: &Value) -> bool {
+        matches!(value, Value::Object(members)
+            if fits(members, &CREDENTIAL, &[]) && is_revocation(members))
     }
 
     /// The object's `id`, its first member.

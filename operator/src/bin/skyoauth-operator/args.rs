@@ -54,6 +54,9 @@
 //! `--tenant` (the binding's scope, a body member, not a path segment),
 //! an enable and a disable `--binding` and `--expected-revision`, and the
 //! switch `--acknowledge-widening` (but a disable), with the write class's
+//! waits. The two narrowings (`remote operators disable` and `remote
+//! credentials revoke`) take CONN, `--operator` and, a revocation,
+//! `--credential`, and no switch of their own, with the write class's
 //! waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
@@ -150,9 +153,12 @@ Usage:
       --expected-revision N                                        (Unix only)
   skyoauth-operator remote operators list CONN [--after ID]        (Unix only)
   skyoauth-operator remote operators get CONN --operator ID        (Unix only)
+  skyoauth-operator remote operators disable CONN --operator ID    (Unix only)
   skyoauth-operator remote credentials list CONN --operator ID
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote credentials get CONN --operator ID
+      --credential ID                                              (Unix only)
+  skyoauth-operator remote credentials revoke CONN --operator ID
       --credential ID                                              (Unix only)
   skyoauth-operator remote operator-roles list CONN [--after ID]   (Unix only)
   skyoauth-operator remote operator-roles get CONN --binding ID    (Unix only)
@@ -643,6 +649,39 @@ binding exists, so a create is run again only with independent
 confirmation. A write with --acknowledge-widening is run again only once
 the request is confirmed to have neither applied nor queued it.
 
+remote operators disable and remote credentials revoke narrow: each sends
+exactly {\"status\":\"disabled\"} (PATCH) over one connection, as the role
+binding writes do, to --operator, or to --credential of --operator; no
+re-enable exists, and neither has a revision or --acknowledge-widening.
+Neither is ever gated: the answer must be 200 applied, the operator (its
+id --operator, disabled) or the whole credential (its id --credential,
+its admin_id --operator, disabled, revoked_at a time) printed as get
+prints it, then result: applied, else exit 5; created_at,
+public_identity and trust_anchor_ref are not compared. A 202, whole or
+failed after its status line, contradicts the service: exit 5. The waits
+are those of cancel and reject, the exit codes those of the role binding
+writes (not_found: no such operator or credential, or a credential of
+another operator; conflict: it would leave no active instance
+security_admin). Both are state-idempotent: on a refusal
+stale_revision the command reads the row once more (a GET on a second
+connection, as get does; the PATCH is never sent again) and prints it
+as get prints it: already disabled or revoked, then result:
+already_disabled (or already_revoked), exit 0; still enabled (or not
+revoked), then result: unexpected_state and exit 1 with the line
+unexpected state: still enabled after stale_revision (not revoked, for
+a credential disabled without revoked_at), never retried; a re-read
+that fails exits as a read's failure (1 refused, else 6), after the
+stale_revision, never 0. Exit 5:
+wait until the request has settled (a minimum, not proof), then read the
+operator or the credential (remote operators get, remote credentials
+get): a repeat is refused stale_revision and then reported already
+disabled or revoked (exit 0), so that read is enough. If
+--operator is the operator of the --cert credential, or --credential is
+that credential, this CONN is refused (unauthenticated) once the write
+applied, a repeat too (not stale_revision): read with another instance
+security_admin's CONN; that refusal itself shows the credential is no
+longer usable, as an applied write leaves it.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -650,7 +689,8 @@ answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist or role binding write: the
-same), or the help was printed; 1 refused
+same; an operator disable or a credential revocation: applied, or
+already so after stale_revision), or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
@@ -663,13 +703,14 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
-allowlist or role binding write) is unknown: do not repeat
+allowlist or role binding write, an operator disable or a credential
+revocation) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
-egress allowlist or role binding write: the write was not sent), or the
-reply of
+egress allowlist or role binding write, an operator disable or a
+credential revocation: the write was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
 ";
@@ -731,6 +772,10 @@ pub enum Command {
     /// are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteRoleWrite(RemoteRoleWrite),
+    /// `remote operators disable` or `remote credentials revoke` (their
+    /// flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteOperatorWrite(RemoteOperatorWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1239,6 +1284,37 @@ impl RoleWriteFlags {
     }
 }
 
+/// The flags of `remote operators disable` or `remote credentials revoke`:
+/// a narrowing of an operator's row, the instance's.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteOperatorWrite {
+    pub conn: Conn,
+    pub write: OperatorWriteFlags,
+}
+
+/// Which narrowing, with its flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum OperatorWriteFlags {
+    /// `remote operators disable`: `--operator`.
+    Disable { operator: PathValue },
+    /// `remote credentials revoke`: `--operator`, `--credential`.
+    Revoke {
+        operator: PathValue,
+        credential: PathValue,
+    },
+}
+
+impl OperatorWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Disable { .. } => "remote operators disable",
+            Self::Revoke { .. } => "remote credentials revoke",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -1260,7 +1336,8 @@ impl Command {
             | Self::RemoteKeysetWrite(_)
             | Self::RemotePolicyWrite(_)
             | Self::RemoteEgressWrite(_)
-            | Self::RemoteRoleWrite(_) => None,
+            | Self::RemoteRoleWrite(_)
+            | Self::RemoteOperatorWrite(_) => None,
         }
     }
 }
@@ -1293,6 +1370,7 @@ const CREATE: &str = "create";
 const UPDATE: &str = "update";
 const ENABLE: &str = "enable";
 const DISABLE: &str = "disable";
+const REVOKE: &str = "revoke";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -1675,6 +1753,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (OPERATOR_ROLES, Some(write @ (CREATE | ENABLE | DISABLE))) = (family, command.to_str())
     {
         return remote_role_write(write, flags);
+    }
+    if let (OPERATORS, Some(DISABLE)) | (CREDENTIALS, Some(REVOKE)) = (family, command.to_str()) {
+        return remote_operator_write(family, flags);
     }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
@@ -2070,6 +2151,44 @@ fn remote_role_write(write: &str, arguments: &[OsString]) -> Result<Command, Fai
         },
     };
     Ok(Command::RemoteRoleWrite(RemoteRoleWrite { conn, write }))
+}
+
+/// A narrowing of `family` (`operators`: its `disable`; `credentials`: its
+/// `revoke`), from its flags: CONN, `--operator` and, for a revocation,
+/// `--credential`, each a path value; no switch of its own (nothing is
+/// acknowledged). Its waits are the write class's. Nothing here reads a
+/// file.
+fn remote_operator_write(family: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = if family == OPERATORS {
+        ("remote operators disable", &[OPERATOR])
+    } else {
+        ("remote credentials revoke", &[OPERATOR, CREDENTIAL])
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let operator = given.required_path_value(OPERATOR)?;
+    let write = if family == OPERATORS {
+        OperatorWriteFlags::Disable { operator }
+    } else {
+        OperatorWriteFlags::Revoke {
+            operator,
+            credential: given.required_path_value(CREDENTIAL)?,
+        }
+    };
+    Ok(Command::RemoteOperatorWrite(RemoteOperatorWrite {
+        conn,
+        write,
+    }))
 }
 
 /// A keyset version write (`create`, `enable` or `disable`, `write`), from

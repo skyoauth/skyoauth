@@ -120,7 +120,12 @@
 //!   `--tenant`, its scope). The answer is [`Written`]: the applied binding
 //!   or the pending operation of [`ROLE_CREATE_KIND`] or
 //!   [`ROLE_ENABLE_KIND`], whose approve answers the binding of its plan.
-//!   The operator and credential writes have no command yet.
+//! - S9b PR 5c, the operator and credential narrowings: [`write_operator`]
+//!   (`remote operators disable` and `remote credentials revoke`, an
+//!   [`OperatorWrite`]), one connection as [`write_role`]'s, each body
+//!   exactly `{"status":"disabled"}`. Never gated: the answer is the
+//!   applied operator or credential ([`Written::Applied`]) only, a 202 a
+//!   contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -144,6 +149,8 @@ pub mod http;
 mod json;
 #[cfg(unix)]
 mod keyset_write;
+#[cfg(unix)]
+mod operator_write;
 pub mod output;
 #[cfg(unix)]
 mod pem;
@@ -203,6 +210,8 @@ pub use json::{MAX_DEPTH, Value};
 pub use keyset_write::{
     KEYSET_CREATE_KIND, KEYSET_ENABLE_KIND, KeysetVerb, KeysetWrite, write_keyset,
 };
+#[cfg(unix)]
+pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator};
 #[cfg(unix)]
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]

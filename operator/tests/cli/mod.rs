@@ -15,8 +15,9 @@
 //! [`remote_keyset_writes`], the instance security policy's read and
 //! toggle in [`remote_policy`], the egress allowlist's reads and writes in
 //! [`remote_egress`] and [`remote_egress_writes`], and the operator,
-//! credential and role binding reads in [`remote_operators`] and the role
-//! binding writes in [`remote_role_writes`] (S9b).
+//! credential and role binding reads in [`remote_operators`], the role
+//! binding writes in [`remote_role_writes`] and the operator disable and
+//! credential revocation in [`remote_operator_writes`] (S9b).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -32,6 +33,7 @@ mod remote_decisions;
 mod remote_egress;
 mod remote_egress_writes;
 mod remote_keyset_writes;
+mod remote_operator_writes;
 mod remote_operators;
 mod remote_policy;
 mod remote_reads;
