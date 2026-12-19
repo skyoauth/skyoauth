@@ -634,7 +634,10 @@ fn a_2xx_to_an_unacknowledged_write_contradicts_the_service() {
         let wrote = write_answered(&enroll(false), refused[..at].to_vec());
         assert_eq!(wrote.result.unwrap_err(), cut_off, "{at}");
     }
-    for write in [enroll(false), add(false), enroll(true)] {
+    // The unacknowledged writes only: the service's gate refuses no
+    // acknowledged write `widening_not_acknowledged` (`widening_mode`,
+    // `service/src/admin/mod.rs`).
+    for write in [enroll(false), add(false)] {
         let wrote = write_answered(&write, refused.clone());
         assert_eq!(
             wrote.result.unwrap_err(),
@@ -770,33 +773,46 @@ fn an_approves_object_is_the_enrollment_or_credential_of_its_plan() {
 }
 
 // Mutants: the 1-vs-5 mapping of a write's answers inverted or merged; the
-// write sent after an instance read of another instance.
+// write sent after an instance read of another instance. Each answer is one
+// the service can give to the write it answers: a `not_found` to an add
+// only, which reads its operator (an enrollment creates its identity,
+// `service/src/admin/operator.rs`).
 #[test]
 fn each_answer_to_an_enrollment_or_add_has_its_exit() {
     let error = |status: &str, code: &str| response(status, &format!("{{\"error\":\"{code}\"}}"));
-    for (answer, outcome) in [
+    for (answer, outcome, enrollment) in [
         (
             error("409 Conflict", "conflict"),
             RemoteError::Refused("conflict"),
+            true,
         ),
         (
             error("404 Not Found", "not_found"),
             RemoteError::Refused("not_found"),
+            false,
         ),
         (
             error("400 Bad Request", "invalid_request"),
             RemoteError::Refused("invalid_request"),
+            true,
         ),
         (
             error("403 Forbidden", "forbidden"),
             RemoteError::Refused("forbidden"),
+            true,
         ),
         (
             error("500 Internal Server Error", "server_error"),
             RemoteError::WriteAnswered("server_error"),
+            true,
         ),
     ] {
-        for write in [enroll(true), add(true)] {
+        let writes = if enrollment {
+            vec![enroll(true), add(true)]
+        } else {
+            vec![add(true)]
+        };
+        for write in writes {
             let wrote = write_answered(&write, answer.clone());
             let error = wrote.result.unwrap_err();
             assert_eq!(error, outcome);

@@ -269,11 +269,10 @@ mod unix {
         },
     };
 
-    // The shared bodies read here: `egress_entry` (`egr_1`, enabled at 3);
-    // `operation_egress_create`, a pending create of a `jwks` entry enabled
-    // at `DESTINATION`, its digest the service's; `operation_egress_enable`,
-    // a pending enable of
-    // `egr_1` at 1.
+    // The shared bodies read here: `operation_egress_create`, a pending
+    // create of a `jwks` entry enabled at `DESTINATION`, its digest the
+    // service's; `operation_egress_enable`, a pending enable of `egr_1` at
+    // 1.
 
     /// The destination of the shared pending create, one the service's rule
     /// takes, as every applied or queued create's.
@@ -281,6 +280,10 @@ mod unix {
 
     /// [`DESTINATION`] as the body writes it.
     const ESCAPED: &str = "\"https://jwks.example/.well-known/jwks.json\"";
+
+    /// A destination the service's rule refuses: a quote, a backslash and
+    /// a non-ASCII character.
+    const ODD: &str = "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d";
 
     /// The create's flags of [`DESTINATION`], `status`.
     fn create_flags(status: &str) -> Vec<String> {
@@ -435,18 +438,29 @@ mod unix {
         expected["result"] = "applied".into();
         assert_eq!(shown, expected);
 
-        // A destination the service's rule refuses (400) is sent as the
-        // flag's JSON string all the same: its quote and backslash escaped,
-        // its non-ASCII character as is.
+        // A destination the service's rule refuses is sent as the flag's
+        // JSON string all the same: its quote and backslash escaped, its
+        // non-ASCII character as is. Sent without the acknowledgement, it
+        // is refused by the gate, which the service checks before the
+        // destination rule (422, not the rule's 400).
         let mut flags = create_flags("enabled");
-        flags[3] = "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d".to_owned();
+        flags[3] = ODD.to_owned();
         let (printed, seen) = run_at(
             "create",
             &flags[..],
             INSTANCE,
-            error("400 Bad Request", "invalid_request"),
+            error("422 Unprocessable Entity", "widening_not_acknowledged"),
         );
-        assert_eq!(printed.code, 1, "{printed:?}");
+        assert_eq!(
+            printed,
+            failed(
+                1,
+                &format!(
+                    "remote egress-allowlist create: refused by the server: \
+                     widening_not_acknowledged\n{WIDENING}"
+                )
+            )
+        );
         sent(
             &seen,
             "POST /admin/v1/egress-allowlist HTTP/1.1\r\n",
@@ -471,14 +485,16 @@ mod unix {
         );
         assert_eq!(seen.requests.len(), 2);
 
-        // The shared entry (`egr_1`, enabled at 3) as an enable's answer at
-        // 2, and the shared pending enable at 1.
+        // An entry of `DESTINATION` (`egr_1`, enabled at 3) as an enable's
+        // answer at 2, and the shared pending enable at 1. Not the shared
+        // `egress_entry`: the service's rule refuses its stored destination
+        // at an enable (409 `conflict`), so no enable applies it.
         let at = |revision: &'static str| ["--entry", "egr_1", "--expected-revision", revision];
         let (printed, seen) = run_at(
             "enable",
             &[&at("2")[..], &["--acknowledge-widening"]].concat()[..],
             INSTANCE,
-            response("200 OK", &applied(&shared("egress_entry"))),
+            response("200 OK", &applied(&entry("egr_1", "enabled", 3))),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
         assert!(
@@ -685,9 +701,15 @@ mod unix {
                             exact_destination (remote egress-allowlist list)";
 
     // Mutants: a refusal printed without its hint, or with another's (the
-    // widening hint with the flag given, or to a disable; the conflict hint
-    // to an enable); a refusal taken as exit 5 or 6; another instance
-    // written to.
+    // conflict hint to an enable); a refusal taken as exit 5 or 6; another
+    // instance written to. Each answer is one the service can give to the
+    // write it answers (`service/src/admin/egress.rs`): no
+    // `widening_not_acknowledged` to an acknowledged write or a disable
+    // (its gate refuses only an unacknowledged create or enable), no
+    // `stale_revision` to a create (it has no revision), and
+    // `invalid_request` only to an acknowledged create of a destination
+    // its rule refuses. So the widening hint's and the stale hint's guards
+    // against those answers are not driven here.
     #[test]
     fn each_refusal_of_an_egress_write_has_its_exit_and_hint() {
         let flag = &["--acknowledge-widening"][..];
@@ -695,21 +717,16 @@ mod unix {
         let conflict = ("409 Conflict", "conflict");
         let stale = ("409 Conflict", "stale_revision");
         let missing = ("404 Not Found", "not_found");
-        let invalid = ("400 Bad Request", "invalid_request");
         for (command, more, (status, code), hint) in [
             ("create", &[][..], widening, Some(WIDENING)),
-            ("create", flag, widening, None),
             ("enable", &[], widening, Some(WIDENING)),
-            ("enable", flag, widening, None),
-            ("disable", &[], widening, None),
             ("create", flag, conflict, Some(CONFLICT)),
+            // A stored destination the rule refuses (written another way).
             ("enable", flag, conflict, None),
             ("enable", flag, stale, Some(STALE)),
             ("disable", &[], stale, Some(STALE)),
-            ("create", flag, stale, None),
             ("enable", flag, missing, None),
             ("disable", &[], missing, None),
-            ("create", flag, invalid, None),
         ] {
             let (printed, seen) = run(command, "enabled", more, error(status, code));
             let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
@@ -725,6 +742,23 @@ mod unix {
             );
             assert_eq!(seen.requests.len(), 2);
         }
+        let mut odd = create_flags("enabled");
+        odd[3] = ODD.to_owned();
+        odd.push("--acknowledge-widening".to_owned());
+        let (printed, seen) = run_at(
+            "create",
+            &odd[..],
+            INSTANCE,
+            error("400 Bad Request", "invalid_request"),
+        );
+        assert_eq!(
+            printed,
+            failed(
+                1,
+                "remote egress-allowlist create: refused by the server: invalid_request"
+            )
+        );
+        assert_eq!(seen.requests.len(), 2);
         let (printed, seen) = run_at(
             "create",
             &[&CREATE[..], &["--acknowledge-widening"]].concat()[..],
