@@ -3051,20 +3051,28 @@ Where the note was silent, PR 5d decided **(pick)**:
   private key's section (any label ending in `PRIVATE KEY`), a second
   section, text before or after the section, another label, a body that
   is not base64, a DER that is not such an outline, a file over 64 KiB,
-  one that is not a regular file. A key whose DER is over 4096 bytes
-  (`MAX_SPKI_DER_BYTES`, `service/src/identity.rs` l.200, which the
-  service refuses with 400) is exit 2, as a value the service refuses.
-  Whether the key is taken stays the service's check, before any ID is
-  generated (`service/src/admin/operator.rs`, module docs l.149-164): a
-  key `canonical_public_identity` refuses (`check_key`, l.452), or whose
-  algorithm the deployment's signature algorithm policy refuses
-  (`AlgorithmRefused`), is 400 `invalid_request` (exit 1), so a pending
-  request is refused before its operation exists; at an approve, a policy
-  that has refused the plan key's algorithm since is 409
-  `not_approvable` (exit 1), and the operation stays pending. The
-  public identity the credential must carry is the client's derivation
-  (`crate::identity::public_identity_of_spki`: `spki-sha256:` and the
-  DER's SHA-256 in lowercase hexadecimal).
+  one that is not a regular file. The DER's length has no client bound
+  but the file's cap (the lead's ruling on PR 5d): the 4096-byte bound
+  is the service's (`MAX_SPKI_DER_BYTES`, `service/src/identity.rs`
+  l.200; `IdentityError::TooLarge`, 400 `invalid_request` by
+  `from_identity`, `service/src/admin_http/error.rs` l.213-221), checked
+  after authorization and the acknowledgement's gate, so a client usage
+  error would come before them. Such a key is sent, and its 400 is the
+  ordinary refusal (exit 1, no hint). Whether the key is taken stays the
+  service's check, before any ID is generated
+  (`service/src/admin/operator.rs`, module docs l.149-164): a key
+  `canonical_public_identity` refuses (`check_key`, l.452: an empty or
+  over-long DER, one that is not a key's outline or not a key the
+  service accepts), or whose algorithm the deployment's signature
+  algorithm policy refuses (`AlgorithmRefused`), is 400
+  `invalid_request` (exit 1), so a pending request is refused before its
+  operation exists; at an approve, a policy that has refused the plan
+  key's algorithm since is 409 `not_approvable` (exit 1), and the
+  operation stays pending. The public identity the credential must carry
+  is the client's derivation (`crate::identity::public_identity_of_spki`:
+  `spki-sha256:` and the DER's SHA-256 in lowercase hexadecimal); a DER
+  over the service's bound has none, so no applied or pending answer is
+  taken for it (exit 5).
 - **`--trust-anchor-ref`** is checked as the service checks it
   (`is_valid_trust_anchor_ref`,
   `service/src/persistence/registry/operator.rs` l.464): 1 to 2048 bytes,
@@ -3150,6 +3158,22 @@ Where the note was silent, PR 5d decided **(pick)**:
   `remote/credential.rs` (`read_public_key`), the reference in
   `remote/config.rs` (`TrustAnchorRef`); the commands share `remote
   status`'s binary file.
+
+Beyond the note, accepted by the lead (PR 5d's review):
+
+- **(a) The outline check**: a `--public-key` DER that is not one
+  `SubjectPublicKeyInfo` outline is exit 3 with nothing sent, so a
+  private key in DER form (PKCS#8 or any other) is never sent; the
+  service would refuse it too, but only after it arrived.
+- **(b) The approve's revision**: an approve of either kind requires
+  `--expected-revision` 0, the revision the service queues both at
+  (their rows have none): an approved object at any other is not of the
+  kind (`is_of_kind`, exit 5), as an operation read at another is not
+  the service's.
+- **(c) The enroll's reconcile**: the search for a credential of this key
+  goes by its `public_identity` among the credentials of the operators
+  not known before; a credential of this key under another reference
+  counts as registered by another write, not as this one applied.
 
 ## S9c, the signer seam
 

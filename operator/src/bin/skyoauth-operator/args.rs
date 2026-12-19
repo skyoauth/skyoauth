@@ -686,12 +686,12 @@ with --acknowledge-widening it adds \"acknowledge_widening\":true. The
 file is DER or one PUBLIC KEY PEM section and nothing else, at most 64
 KiB, else exit 3 and nothing is sent (a private key, a second section,
 text around the section, an empty file, one that is not a regular file);
-a key whose DER is over 4096 bytes, or a --trust-anchor-ref that is not
-1 to 2048 bytes with no space and no control character, is exit 2.
-Whether the server takes the key is its check: a key it cannot read or
-whose algorithm its signature algorithm policy refuses is 400 (exit 1);
-an approve after the policy came to refuse it is 409 not_approvable
-(exit 1), the operation staying pending. No message
+a --trust-anchor-ref that is not 1 to 2048 bytes with no space and no
+control character is exit 2. Whether the server takes the key is its
+check: a key it cannot read, whose DER is over its bound of 4096 bytes
+or whose algorithm its signature algorithm policy refuses is 400 (exit
+1); an approve after the policy came to refuse it is 409
+not_approvable (exit 1), the operation staying pending. No message
 shows the key, the file, its path or the reference. Every write is
 refused without --acknowledge-widening (widening_not_acknowledged, exit
 1, nothing applied). The answer must be the route's: applied (201), the

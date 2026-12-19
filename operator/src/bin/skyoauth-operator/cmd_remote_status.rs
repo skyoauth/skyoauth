@@ -101,11 +101,11 @@ use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, EgressWrite, EnrollWrite, FileProblem, KeysetWrite, Object, OperatorWrite, Page,
-    PolicyWrite, PublicKeyProblem, ReadFailure, Remote, RemoteError, Request, RoleWrite,
-    SourceWrite, Step, Value, Waits, Written, decide, read_body, read_instance_identity,
-    read_keyset_body, read_public_key, read_route, write_egress, write_enroll, write_keyset,
-    write_operator, write_policy, write_role, write_source,
+    DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite,
+    ReadFailure, Remote, RemoteError, Request, RoleWrite, SourceWrite, Step, Value, Waits, Written,
+    decide, read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
+    write_egress, write_enroll, write_keyset, write_operator, write_policy, write_role,
+    write_source,
 };
 
 use crate::{
@@ -2089,14 +2089,9 @@ fn client(conn: &Conn) -> Result<ClientTls, Failure> {
 }
 
 /// The failure of a credential file: exit 3 for the file, 1 for its
-/// contents; 2 for a `--public-key` whose DER is larger than the service
-/// takes, a value it refuses (400).
+/// contents.
 fn failure(error: CredentialError) -> Failure {
     match error {
-        CredentialError::Io {
-            problem: FileProblem::NotPublicKey(PublicKeyProblem::TooLarge),
-            ..
-        } => Failure::Usage(error.to_string()),
         CredentialError::Io { .. } => Failure::Io(error.to_string()),
         CredentialError::Refused { .. } => Failure::Refused(error.to_string()),
     }

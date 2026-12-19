@@ -44,7 +44,7 @@ fn add(acknowledge_widening: bool) -> EnrollWrite {
 }
 
 fn identity() -> String {
-    key().public_identity().to_owned()
+    key().public_identity().unwrap().to_owned()
 }
 
 /// A credential as a `get` reads it, `revoked_at` a JSON value.

@@ -95,7 +95,9 @@ pub struct EnrollWrite {
     body: Vec<u8>,
     /// The key as the body sends it.
     public_key_der: String,
-    public_identity: String,
+    /// `None` for a key over the service's bound ([`PublicKey`]): no
+    /// answer is then of the route's shape.
+    public_identity: Option<String>,
     trust_anchor_ref: TrustAnchorRef,
     acknowledge_widening: bool,
 }
@@ -147,7 +149,7 @@ impl EnrollWrite {
             operator,
             body: body.into_bytes(),
             public_key_der,
-            public_identity: key.public_identity().to_owned(),
+            public_identity: key.public_identity().map(str::to_owned),
             trust_anchor_ref,
             acknowledge_widening,
         }
@@ -209,7 +211,9 @@ impl EnrollWrite {
     /// unrevoked and `enabled`.
     fn is_applied(&self, value: &Value) -> bool {
         let new = |credential: &Value, admin_id: &str| {
-            is_new_credential(credential, admin_id, &self.public_identity)
+            self.public_identity
+                .as_deref()
+                .is_some_and(|identity| is_new_credential(credential, admin_id, identity))
                 && text(credential, "trust_anchor_ref") == Some(self.trust_anchor_ref.as_str())
         };
         match &self.operator {

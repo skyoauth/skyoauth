@@ -8,7 +8,9 @@
 //!   another label, a body not base64, a DER that is not a key's outline,
 //!   an empty file, a file over 64 KiB and a directory each refused (exit
 //!   3) with a fixed text that shows no byte, no base64 and no path; a DER
-//!   over 4096 bytes refused before any connection (exit 2, the binary's);
+//!   over the service's bound of 4096 bytes sent (the bound is the
+//!   service's check, its 400 a refusal), no answer of the route's shape
+//!   taken for it;
 //! - the instance read, then `POST /admin/v1/operators` (an enrollment) or
 //!   `POST /admin/v1/operators/{admin}/credentials` (an add) with exactly
 //!   the client's body and `Connection: close`;
@@ -114,6 +116,33 @@ fn pem(label: &str, body: &str) -> String {
 fn key_of(bytes: &[u8]) -> PublicKey {
     let dir = TempDir::new();
     read_public_key(&dir.file("key", bytes)).unwrap()
+}
+
+/// The outline of a key one byte over the service's bound of 4096 bytes:
+/// SEQUENCE { SEQUENCE { OID }, BIT STRING of 4082 bytes }, 4097 bytes.
+fn over_bound() -> Vec<u8> {
+    let mut der = vec![
+        0x30, 0x82, 0x0f, 0xfd, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x82, 0x0f, 0xf2,
+        0x00,
+    ];
+    der.resize(4097, 0x11);
+    der
+}
+
+/// `bytes` as canonical unpadded base64url.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut group = [0_u8; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let bits = (u32::from(group[0]) << 16) | (u32::from(group[1]) << 8) | u32::from(group[2]);
+        for index in 0..=chunk.len() {
+            let symbol = (bits >> (18 - 6 * index)) & 63;
+            text.push(char::from(ALPHABET[usize::try_from(symbol).unwrap()]));
+        }
+    }
+    text
 }
 
 /// An Ed25519 key's DER, its 32 bytes all `byte`: not the fixtures' key.
@@ -270,20 +299,21 @@ fn a_public_key_file_is_der_or_one_public_key_pem_section() {
     ] {
         let key = read_public_key(&dir.file(name, &bytes)).unwrap();
         assert_eq!(key.der(), DER, "{name}");
-        assert_eq!(key.public_identity(), IDENTITY, "{name}");
+        assert_eq!(key.public_identity(), Some(IDENTITY), "{name}");
         assert_eq!(format!("{key:?}"), "PublicKey(..)");
     }
     // Another key's DER: another identity, of the same form.
     let other = key_of(&other_der(0x11));
-    assert_ne!(other.public_identity(), IDENTITY);
-    assert_eq!(other.public_identity().len(), IDENTITY.len());
+    let identity = other.public_identity().unwrap();
+    assert_ne!(identity, IDENTITY);
+    assert_eq!(identity.len(), IDENTITY.len());
 }
 
 // Mutants: a private key's section, a second section, text before or after
 // the section, another label, a body not base64, a DER with a trailing
 // byte or of a private key, an empty file taken for a key; a file over
-// 64 KiB or a directory read; a DER over 4096 bytes taken; a refusal's
-// text showing a byte of the file, its base64, its name or its path.
+// 64 KiB or a directory read; a refusal's text showing a byte of the
+// file, its base64, its name or its path.
 #[test]
 fn a_file_not_a_public_key_is_refused_with_a_fixed_text() {
     let dir = TempDir::new();
@@ -296,13 +326,6 @@ fn a_file_not_a_public_key_is_refused_with_a_fixed_text() {
     private_der.extend_from_slice(&DER[12..]);
     let mut trailing = DER.to_vec();
     trailing.push(0);
-    // An outline of a key over 4096 bytes: SEQUENCE { SEQUENCE { OID },
-    // BIT STRING of 5001 bytes }.
-    let mut large = vec![
-        0x30, 0x82, 0x13, 0x94, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x82, 0x13, 0x89,
-        0x00,
-    ];
-    large.resize(large.len() + 5000, 0x11);
     let cases: Vec<(&str, Vec<u8>, CredentialError)> = vec![
         ("empty", Vec::new(), not_key(PublicKeyProblem::Empty)),
         (
@@ -351,7 +374,6 @@ fn a_file_not_a_public_key_is_refused_with_a_fixed_text() {
             PEM_BODY.as_bytes().to_vec(),
             not_key(PublicKeyProblem::NotSpki),
         ),
-        ("large.der", large, not_key(PublicKeyProblem::TooLarge)),
         (
             "over.der",
             vec![0x30; 64 * 1024 + 1],
@@ -644,7 +666,10 @@ fn plan_of(operation: &str) -> String {
 #[test]
 fn an_approves_object_is_the_enrollment_or_credential_of_its_plan() {
     let shape = Err(SHAPE);
-    let other_identity = key_of(&other_der(0x11)).public_identity().to_owned();
+    let other_identity = key_of(&other_der(0x11))
+        .public_identity()
+        .unwrap()
+        .to_owned();
     let enrolled = shared_body("enrolled");
     let added = shared_body("credential_added");
     for (kind, operation, good, other_kinds, bad) in [
@@ -772,4 +797,56 @@ fn each_answer_to_an_enrollment_or_add_has_its_exit() {
     );
     assert!(!wrote.result.unwrap_err().is_unknown());
     assert_eq!(wrote.seen.requests.len(), 1);
+}
+
+// Mutants: a key over the service's bound of 4096 bytes refused before any
+// connection (a client bound, which would come before the service's
+// authorization and the acknowledgement's gate) or sent in another form;
+// the service's 400 not a refusal; an applied or pending answer taken for
+// such a key.
+#[test]
+fn a_key_over_the_services_bound_is_sent_and_left_to_the_service() {
+    assert_eq!(base64url(&DER), DER_TEXT);
+    let der = over_bound();
+    let key = key_of(&der);
+    assert_eq!(key.der(), der);
+    assert_eq!(key.public_identity(), None);
+    let body = format!(
+        r#"{{"public_key_der":"{}","trust_anchor_ref":"deployment/operator-céa?a=\"b\"&c=\\d","acknowledge_widening":true}}"#,
+        base64url(&der)
+    );
+    let refusal = response("400 Bad Request", r#"{"error":"invalid_request"}"#);
+    for (write, target, object, operation) in [
+        (
+            EnrollWrite::enroll(&key, anchor(ANCHOR), true),
+            "/admin/v1/operators",
+            "enrolled",
+            "operation_enroll",
+        ),
+        (
+            EnrollWrite::add(id("adm_1"), &key, anchor(ANCHOR), true),
+            "/admin/v1/operators/adm_1/credentials",
+            "credential_added",
+            "operation_credential_add",
+        ),
+    ] {
+        let wrote = write_answered(&write, refusal.clone());
+        let host = wrote.host.as_str();
+        assert_eq!(wrote.steps, steps(400), "{target}");
+        assert_eq!(
+            wrote.seen.requests,
+            [instance_read(host), sent(host, target, &body)],
+            "{target}"
+        );
+        let error = wrote.result.unwrap_err();
+        assert_eq!(error, RemoteError::Refused("invalid_request"), "{target}");
+        assert!(error.is_refusal(), "{target}");
+        // No answer of the route's shape is of a key the service refuses.
+        for answer in [
+            response("201 Created", &applied(&shared_body(object))),
+            response("202 Accepted", &pending(&shared_body(operation))),
+        ] {
+            assert_eq!(write_answered(&write, answer).result.unwrap_err(), SHAPE);
+        }
+    }
 }

@@ -103,7 +103,7 @@ use super::{
     der::{self, KeyKind, KeyRefusal},
     pem::{self, PemError},
 };
-use crate::identity::{IdentityError, public_identity_of_spki};
+use crate::identity::public_identity_of_spki;
 
 /// The largest key file, in bytes (a pick of the proposal: an Ed25519
 /// key's PEM is about 120 bytes, a P-256 key's about 240).
@@ -241,7 +241,10 @@ fn read_body_of(path: &Path, flag: CredentialFlag) -> Result<Vec<u8>, Credential
 /// no secret), at most [`MAX_PUBLIC_KEY_FILE_BYTES`]; then its contents:
 /// DER, or exactly one `PUBLIC KEY` PEM section and no other text, decoded;
 /// either way one parse of the DER (`der::is_spki`), and the public
-/// identity the service derives from it ([`public_identity_of_spki`]).
+/// identity the service derives from it ([`public_identity_of_spki`]). The
+/// DER's length is not bounded here but by the file's cap: the service's
+/// bound (4096 bytes, `MAX_SPKI_DER_BYTES`) is its own check, answered 400
+/// `invalid_request` after authorization and the acknowledgement's gate.
 ///
 /// # Errors
 ///
@@ -256,12 +259,9 @@ pub fn read_public_key(path: &Path) -> Result<PublicKey, CredentialError> {
         problem: FileProblem::NotPublicKey(problem),
     };
     let der = decode_public_key(&text).map_err(failure)?;
-    let public_identity = public_identity_of_spki(&der).map_err(|error| {
-        failure(match error {
-            IdentityError::TooLarge => PublicKeyProblem::TooLarge,
-            _ => PublicKeyProblem::Empty,
-        })
-    })?;
+    // `None` only for a DER over the service's bound: no answer of it can
+    // be applied or pending.
+    let public_identity = public_identity_of_spki(&der).ok();
     Ok(PublicKey {
         der,
         public_identity,
@@ -305,12 +305,12 @@ fn decode_public_key(text: &[u8]) -> Result<Vec<u8>, PublicKeyProblem> {
 }
 
 /// An operator's public key, from a `--public-key` file: its DER
-/// `SubjectPublicKeyInfo`, 1 to 4096 bytes, and the public identity the
-/// service derives from it. Public material, but `Debug` prints the type's
-/// name only.
+/// `SubjectPublicKeyInfo` outline, and the public identity the service
+/// derives from it. Public material, but `Debug` prints the type's name
+/// only.
 pub struct PublicKey {
     der: Vec<u8>,
-    public_identity: String,
+    public_identity: Option<String>,
 }
 
 impl fmt::Debug for PublicKey {
@@ -327,26 +327,26 @@ impl PublicKey {
     }
 
     /// The key's canonical public identity, `spki-sha256:` and 64
-    /// lowercase hexadecimal digits.
+    /// lowercase hexadecimal digits; `None` for a DER over the service's
+    /// 4096 bytes, which it refuses (400) before it writes or queues
+    /// anything.
     #[must_use]
-    pub fn public_identity(&self) -> &str {
-        &self.public_identity
+    pub fn public_identity(&self) -> Option<&str> {
+        self.public_identity.as_deref()
     }
 
-    /// The key of `der`, 1 to 4096 bytes, its outline unchecked: the unit
-    /// tests' own.
+    /// The key of `der`, its outline unchecked: the unit tests' own.
     #[cfg(test)]
     pub(crate) fn of_der(der: &[u8]) -> Self {
         Self {
             der: der.to_vec(),
-            public_identity: public_identity_of_spki(der).unwrap(),
+            public_identity: public_identity_of_spki(der).ok(),
         }
     }
 }
 
 /// Why a `--public-key` file's contents are not an operator's public key
-/// (exit 3, but [`Self::TooLarge`]'s exit 2). Every text is fixed: no byte
-/// of the file is shown.
+/// (exit 3). Every text is fixed: no byte of the file is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PublicKeyProblem {
@@ -367,10 +367,6 @@ pub enum PublicKeyProblem {
     /// The DER is not one `SubjectPublicKeyInfo` outline and nothing else
     /// (`der::is_spki`): a private key's DER among others.
     NotSpki,
-    /// The DER is longer than the service takes (4096 bytes: its
-    /// `MAX_SPKI_DER_BYTES`, `service/src/identity.rs`, refused with 400
-    /// `invalid_request`): exit 2, as a value the service refuses.
-    TooLarge,
 }
 
 impl PublicKeyProblem {
@@ -384,7 +380,6 @@ impl PublicKeyProblem {
             Self::OtherSection => "a section other than PUBLIC KEY",
             Self::Base64 => "the PEM section's body is not valid base64",
             Self::NotSpki => "not a DER SubjectPublicKeyInfo (nor one PUBLIC KEY PEM section)",
-            Self::TooLarge => "the public key's DER is larger than 4096 bytes",
         }
     }
 }

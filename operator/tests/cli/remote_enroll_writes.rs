@@ -12,7 +12,8 @@
 //! a plan or an object of another key, reference or operator exit 5; each
 //! refusal's hint (the widening hint only without the flag); each unknown
 //! outcome's reconcile; a `--public-key` file that is not one public key
-//! refused (exit 3, a DER over 4096 bytes exit 2) before any connection;
+//! refused (exit 3) before any connection, one whose DER is over the
+//! service's bound of 4096 bytes sent and its 400 exit 1;
 //! exit 3 when the output cannot be written. No failure shows the key, its
 //! base64, the file's path or the reference. Every run is checked as
 //! `super::remote::remote` checks one.
@@ -257,7 +258,9 @@ fn the_help_shows_the_enrollment_and_the_credential_add() {
         "No message\nshows the key, the file, its path or the reference.",
         "Exit 5: a retry sends the same key,\nso it never registers a second credential of it",
         "whose approve is refused (not_approvable)",
-        "an approve after the policy came to refuse it is 409 not_approvable",
+        "a key it cannot read, whose DER is over its bound of 4096 bytes\nor whose algorithm its \
+         signature algorithm policy refuses is 400 (exit\n1); an approve after the policy came \
+         to refuse it is 409\nnot_approvable (exit 1)",
         "an\nenrollment or a credential add: the same;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
@@ -287,7 +290,7 @@ mod unix {
     use super::{ADD, ANCHOR, ANCHOR_NEEDLE, ENROLL, INSTANCE, name, own, widening};
     use crate::{
         cli::{
-            HINT, Run,
+            Run,
             remote::{
                 remote,
                 unix::{Files, failed, shared, tls_fixture},
@@ -808,11 +811,6 @@ mod unix {
         let section = pem("PUBLIC KEY", PEM_BODY);
         let mut trailing = DER.to_vec();
         trailing.push(0);
-        let mut large = vec![
-            0x30, 0x82, 0x13, 0x94, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x82, 0x13,
-            0x89, 0x00,
-        ];
-        large.resize(large.len() + 5000, 0x11);
         let cases: Vec<(&str, Vec<u8>, i32, &str)> = vec![
             ("empty", Vec::new(), 3, "the file is empty"),
             (
@@ -845,12 +843,6 @@ mod unix {
                 3,
                 "the file is larger than 65536 bytes",
             ),
-            (
-                "large",
-                large,
-                2,
-                "the public key's DER is larger than 4096 bytes",
-            ),
         ];
         let directory = files.ca.with_file_name("zq-directory");
         fs::create_dir(&directory).unwrap();
@@ -875,17 +867,81 @@ mod unix {
                 let mut needles = hidden(&files, &path, true);
                 needles.push("zq".to_owned());
                 let printed = remote(&arguments, &needles);
-                let message = format!("--public-key: {text}");
-                let expected = if code == 2 {
-                    Run {
-                        code,
-                        stdout: String::new(),
-                        stderr: format!("skyoauth-operator: {message}\n{HINT}"),
-                    }
-                } else {
-                    failed(code, &message)
-                };
-                assert_eq!(printed, expected, "{command} {path:?}");
+                assert_eq!(
+                    printed,
+                    failed(code, &format!("--public-key: {text}")),
+                    "{command} {path:?}"
+                );
+            }
+        }
+    }
+
+    /// The outline of a key one byte over the service's bound of 4096
+    /// bytes: SEQUENCE { SEQUENCE { OID }, BIT STRING of 4082 bytes }, 4097
+    /// bytes.
+    fn over_bound() -> Vec<u8> {
+        let mut der = vec![
+            0x30, 0x82, 0x0f, 0xfd, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x82, 0x0f,
+            0xf2, 0x00,
+        ];
+        der.resize(4097, 0x11);
+        der
+    }
+
+    // Mutants: a key over the service's bound of 4096 bytes refused before
+    // any connection (a client bound, a usage error that would come before
+    // the service's authorization and the acknowledgement's gate) or sent
+    // in another form; the service's 400 not the ordinary refusal (exit 1,
+    // no hint); an applied or pending answer taken for such a key.
+    #[test]
+    fn a_key_over_the_services_bound_is_sent_and_its_400_is_exit_1() {
+        // The DER as unpadded base64url: its first 15 bytes, the 16th with
+        // two filler bytes, then 1359 groups of three filler bytes and two.
+        let text = format!("MIIP_TAFBgMrZXADgg_yABER{}ERE", "ERER".repeat(1359));
+        let body = format!(
+            r#"{{"public_key_der":"{text}","trust_anchor_ref":"deployment/operator-céa?a=\"b\"&c=\\d","acknowledge_widening":true}}"#
+        );
+        for (command, start, object, operation) in [
+            (
+                "enroll",
+                "POST /admin/v1/operators HTTP/1.1\r\n",
+                "enrolled",
+                "operation_enroll",
+            ),
+            (
+                "add",
+                "POST /admin/v1/operators/adm_1/credentials HTTP/1.1\r\n",
+                "credential_added",
+                "operation_credential_add",
+            ),
+        ] {
+            let flags = [own(command), ACK].concat();
+            let (printed, seen) = run_with(
+                command,
+                &over_bound(),
+                &flags,
+                INSTANCE,
+                error("400 Bad Request", "invalid_request"),
+            );
+            assert_eq!(
+                printed,
+                failed(
+                    1,
+                    &format!("{}: refused by the server: invalid_request", name(command))
+                ),
+                "{command}"
+            );
+            sent(&seen, start, &body);
+            for answer in [
+                response("201 Created", &applied(&shared(object))),
+                response("202 Accepted", &pending(operation).0),
+            ] {
+                let (printed, _) = run_with(command, &over_bound(), &flags, INSTANCE, answer);
+                assert_eq!(printed.code, 5, "{command}: {printed:?}");
+                assert!(
+                    printed.stderr.starts_with(&not_of_shape(command)),
+                    "{printed:?}"
+                );
             }
         }
     }
