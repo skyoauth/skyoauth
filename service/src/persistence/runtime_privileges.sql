@@ -59,7 +59,7 @@ DECLARE
   "trust_keyset":                     {"select": true,  "insert": true,  "delete": false, "update": ["name", "status", "revision"]},
   "trust_keyset_version":             {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "trust_source":                     {"select": true,  "insert": true,  "delete": false, "update": ["name", "exact_issuer", "discovery_url", "token_review_endpoint", "ca_bundle_ref", "ca_fingerprint", "reviewer_credential_ref", "review_timeout_ms", "audiences", "algorithms", "proof_bounds", "assertion_profile", "stale_revocation_acknowledged", "replay_mode", "status", "revision"]},
-  "principal_binding":                {"select": true,  "insert": true,  "delete": false, "update": ["name", "profile", "claim_match_policy", "status", "revision"]},
+  "principal_binding":                {"select": true,  "insert": true,  "delete": true,  "update": ["name", "profile", "claim_match_policy", "status", "revision"]},
   "service_identity":                 {"select": true,  "insert": true,  "delete": false, "update": ["name", "max_scopes", "max_resource_constraints", "status", "revision"]},
   "service_identity_resource_server": {"select": true,  "insert": true,  "delete": true,  "update": []},
   "service_grant":                    {"select": true,  "insert": true,  "delete": true,  "update": ["name", "scopes", "default_scopes", "resource_constraints", "max_ttl", "valid_until", "status", "activation_state", "revision"]},

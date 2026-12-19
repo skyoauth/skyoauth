@@ -336,8 +336,9 @@ mod tests {
             }
         );
         // DELETE only on the list tables, whose rows the 0006 guards do not
-        // keep, and on service_grant, whose writer (S3b) deletes a disabled,
-        // non-impersonation grant (F6: not on principal_binding or
+        // keep, on service_grant, whose writer (S3b) deletes a disabled,
+        // non-impersonation grant, and on principal_binding, whose writer
+        // (S3c-1) deletes a disabled, unreferenced binding (F6: not on
         // consumed_assertion until a writer exists).
         let deletable: BTreeSet<&str> = entries
             .iter()
@@ -347,6 +348,7 @@ mod tests {
         assert_eq!(
             deletable,
             BTreeSet::from([
+                "principal_binding",
                 "resource_server_checker_tenant",
                 "service_grant",
                 "service_grant_binding",

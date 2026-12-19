@@ -1,11 +1,11 @@
 //! The audited, authorized writes of the workload provisioning objects:
 //! tenants, workload and service principals, service identities with their
-//! audiences, service grants, resource servers, audience tenant
-//! assignments, checkers with their tenant sets, and resource actions. See
-//! the [module docs](super) for who may perform each write, the steps, the
-//! audit event, the lock order and which writes D3 gates (the grant writes
-//! that widen: a create, an update and an addition to a grant's bindings
-//! or audiences; a removal from them is direct).
+//! audiences, principal bindings, service grants, resource servers,
+//! audience tenant assignments, checkers with their tenant sets, and
+//! resource actions. See the [module docs](super) for who may perform each
+//! write, the steps, the audit event, the lock order and which writes D3
+//! gates (the grant and binding writes only; of the changes to a grant's
+//! bindings or audiences, an addition is gated and a removal is direct).
 //!
 //! Every list set (a grant's bindings and audiences, a service identity's
 //! audiences, a checker's tenants) holds at most [`MAX_LIST_SET_MEMBERS`]
@@ -22,7 +22,7 @@
 //! the caller. A `disable_*` write sets only `status` to `disabled` at the
 //! expected revision and keeps every other column.
 
-use std::{fmt, time::SystemTime};
+use std::{collections::BTreeMap, fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction, types::Json};
 
@@ -33,13 +33,15 @@ use crate::ids::IdKind;
 use crate::operation::{OUTCOME_SUCCESS, Requester};
 use crate::persistence::registry::{
     self, ActivationState, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges,
-    AuditActor, AuditEvent, GrantMode, JsonObject, NewAudienceTenantAssignment, NewAuditEvent,
-    NewPrincipal, NewResourceAction, NewResourceServer, NewResourceServerChecker, NewServiceGrant,
-    NewServiceIdentity, NewTenant, OperatorRequest, OperatorScope, Principal, PrincipalKind,
+    AuditActor, AuditEvent, BindingProfile, GrantMode, JsonObject, NewAudienceTenantAssignment,
+    NewAuditEvent, NewPrincipal, NewPrincipalBinding, NewResourceAction, NewResourceServer,
+    NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant, OperatorRequest,
+    OperatorScope, Principal, PrincipalBinding, PrincipalBindingChanges, PrincipalKind,
     PrincipalPatch, Profile, RegistryError, ResourceAction, ResourceActionChanges, ResourceServer,
     ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant,
     ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch,
     append_audit_event, authorize_operator_locked, floor_to_microsecond,
+    validate_claim_match_policy,
 };
 use crate::trust::write::{
     GatedRequester, authorize_gated_identity, in_savepoint, require_read_committed,
@@ -125,6 +127,28 @@ const GRANT: Actions = Actions {
 
 /// The audit action of [`delete_service_grant`].
 const GRANT_DELETE: &str = "service_grant.delete";
+
+const BINDING: Actions = Actions {
+    create: "principal_binding.create",
+    update: "principal_binding.update",
+    enable: "principal_binding.enable",
+    disable: "principal_binding.disable",
+};
+
+/// The audit action of [`delete_principal_binding`].
+const BINDING_DELETE: &str = "principal_binding.delete";
+
+/// The operation kinds whose open operations reference a binding, and the
+/// plan member of each that names it
+/// (`docs/proposals/workload-admin-routes.md`, "The binding delete"): a
+/// `service_grant_create` whose `allowed_binding_ids` (an array of IDs)
+/// holds it, and a `service_grant_binding_add` whose `binding_id` is it.
+/// The kinds are S3c-3a's, named by that proposal; no
+/// [`OperationKind`](crate::operation::OperationKind) has them yet, so no
+/// operation can reference a binding before S3c-3a, but the check already
+/// reads them, and S3c-3a's plans must use these member names.
+const REFERENCING_GRANT_CREATE: (&str, &str) = ("service_grant_create", "allowed_binding_ids");
+const REFERENCING_BINDING_ADD: (&str, &str) = ("service_grant_binding_add", "binding_id");
 
 /// The list-set bound (`docs/proposals/workload-admin-routes.md`,
 /// "Conventions every new route keeps", **pick**): a grant's bindings, a
@@ -288,6 +312,24 @@ impl GrantCreate {
     }
 }
 
+/// The input of [`create_principal_binding`]: a binding without its ID and
+/// its tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingCreate {
+    /// Unique within the tenant.
+    pub name: String,
+    /// A trust source of the binding's tenant; immutable once created.
+    pub trust_source_id: String,
+    pub profile: BindingProfile,
+    /// ANDed exact-string predicates, claim name to value: every predicate
+    /// `profile` requires must be present and non-empty
+    /// ([`validate_claim_match_policy`]).
+    pub claim_match_policy: BTreeMap<String, String>,
+    /// A workload principal of the binding's tenant; immutable once created.
+    pub workload_principal_id: String,
+    pub status: Status,
+}
+
 /// The input of [`create_resource_action`]: an action rule without its ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionCreate {
@@ -309,7 +351,7 @@ struct Change<'a> {
     previous_revision: Option<i64>,
     /// `None` only for a delete: the row has no revision after it.
     new_revision: Option<i64>,
-    /// `success`, or for a gated grant write the gate's outcome
+    /// `success`, or for a gated grant or binding write the gate's outcome
     /// (`success_widening`, `success_single_actor`).
     outcome: &'static str,
 }
@@ -2121,6 +2163,282 @@ pub async fn remove_service_grant_resource_server(
 }
 
 // ---------------------------------------------------------------------------
+// Principal bindings: `trust_admin` of the tenant, gated as D3 says (see the
+// module docs, "D3 and the grant and binding writes").
+
+/// Creates a binding of `tenant_id` with a generated ID
+/// ([`IdKind::PrincipalBinding`]) and appends `principal_binding.create` in
+/// the tenant.
+///
+/// A widening write (D3: "binding create"), enabled or disabled, as a grant
+/// create is: after the authorization, `acknowledge_widening`, then the
+/// policy row `FOR SHARE` and the mode, so it applies only with
+/// `widening_second_approver` off (outcome `success_widening`) or
+/// single-actor with a requester who also holds instance `security_admin`
+/// (`success_single_actor`), and is
+/// [`AdminWriteError::SecondApproverRequired`] otherwise. Then the tenant
+/// must exist and be enabled, and the policy must hold every predicate its
+/// profile requires ([`RegistryError::RequiredPredicate`]), before any ID
+/// is generated. The database checks the rest: a source and a workload
+/// principal of the same tenant (`principal_binding_trust_source_id_fkey`,
+/// `principal_binding_workload_principal_id_fkey`, so another tenant's or a
+/// service principal is [`RegistryError::Invariant`]), a name not taken
+/// (`principal_binding_tenant_id_name_key`) and the `0004` and `0008`
+/// checks.
+pub async fn create_principal_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    new: &BindingCreate,
+    acknowledge_widening: bool,
+) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let outcome =
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        validate_claim_match_policy(new.profile, &new.claim_match_policy)?;
+        let new = NewPrincipalBinding {
+            id: request.ids.new_id(IdKind::PrincipalBinding)?,
+            tenant_id: tenant_id.into(),
+            name: new.name.clone(),
+            trust_source_id: new.trust_source_id.clone(),
+            profile: new.profile,
+            claim_match_policy: new.claim_match_policy.clone(),
+            workload_principal_id: new.workload_principal_id.clone(),
+            status: new.status,
+        };
+        let row = registry::create_principal_binding(&mut **transaction, &new).await?;
+        let change =
+            created(&BINDING, Some(tenant_id), &row.id, row.revision).with_outcome(outcome);
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Replaces the mutable columns of the binding `id` of `tenant_id` at
+/// `expected_revision` with `changes`, and appends
+/// `principal_binding.update`, or `.enable` or `.disable` for a status-only
+/// change, in the tenant. Another tenant's binding is `NotFound`. Its
+/// source and workload principal are immutable and unchanged.
+///
+/// A disable-only update (`status` disabled, and the name, the profile and
+/// the claim match policy as stored) applies directly with outcome
+/// `success`, also in a disabled tenant (D3: "binding disable
+/// (disable-only update)"). Every other update, an enable and a write that
+/// changes nothing included, is widening (D3: removing an optional
+/// predicate widens a binding, ADR-016 item 2) and takes the gate's steps
+/// as [`create_principal_binding`] does, after the stored row is read, and
+/// needs an enabled tenant. The new policy must hold every predicate the
+/// new profile requires: the registry writer checks it before its
+/// statement ([`RegistryError::RequiredPredicate`]). The policy is a map of
+/// strings, so its comparison in Rust is the stored `jsonb`'s.
+pub async fn update_principal_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    changes: &PrincipalBindingChanges,
+    acknowledge_widening: bool,
+) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_principal_binding(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        let status_only = changes.name == before.name
+            && changes.profile == before.profile
+            && changes.claim_match_policy == before.claim_match_policy;
+        let disable_only = status_only && changes.status == Status::Disabled;
+        let outcome = if disable_only {
+            OUTCOME_SUCCESS
+        } else {
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?
+        };
+        check_tenant(transaction, tenant_id, disable_only).await?;
+        let row = registry::update_principal_binding(
+            &mut **transaction,
+            tenant_id,
+            id,
+            expected_revision,
+            changes,
+        )
+        .await?;
+        let action = BINDING.of_update(status_only, before.status, row.status);
+        let change = changed(
+            action,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            row.revision,
+        );
+        let change = change.with_outcome(outcome);
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Disables the binding `id` of `tenant_id` at `expected_revision`, keeping
+/// its other columns as stored, and appends `principal_binding.disable` in
+/// the tenant with outcome `success`: a soft disable is fail-safe and not
+/// widening (ADR-008 item 3; D3), so it is never gated and applies in a
+/// disabled tenant too. Another tenant's binding is `NotFound`.
+pub async fn disable_principal_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_principal_binding(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        check_tenant(transaction, tenant_id, true).await?;
+        // The stored policy passes the `0008` checks, so the registry
+        // writer's predicate check, run again on it, cannot refuse it.
+        let changes = PrincipalBindingChanges {
+            name: before.name,
+            profile: before.profile,
+            claim_match_policy: before.claim_match_policy,
+            status: Status::Disabled,
+        };
+        let row = registry::update_principal_binding(
+            &mut **transaction,
+            tenant_id,
+            id,
+            expected_revision,
+            &changes,
+        )
+        .await?;
+        let change = changed(
+            BINDING.disable,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            row.revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Hard-deletes the binding `id` of `tenant_id` at `expected_revision`, and
+/// appends `principal_binding.delete` in the tenant, with the expected
+/// revision as the previous one and no new revision; the returned row is
+/// the binding as it was. Another tenant's binding is `NotFound`.
+///
+/// Only a disabled binding that nothing references (ADR-008 item 3;
+/// public-api section 7.1, the `/bindings` row). An enabled one is the
+/// registry's [`RegistryError::Guard`] (the `0006` guard), checked on the
+/// stored row before the gate, so it writes nothing whatever the mode. A
+/// widening write (D3: "DELETE of a disabled, unreferenced binding or
+/// grant"), gated as [`create_principal_binding`] is, and refused in a
+/// disabled tenant, as every write that is not disable-only. After the
+/// tenant row, the binding is locked `FOR UPDATE` at the expected revision
+/// and its references are read (`lock_unreferenced_binding`): a
+/// referenced binding is [`RegistryError::Guard`] too, writing nothing.
+pub async fn delete_principal_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    acknowledge_widening: bool,
+) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_principal_binding(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        if before.status != Status::Disabled {
+            return Err(RegistryError::Guard.into());
+        }
+        let outcome =
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        lock_unreferenced_binding(transaction, (tenant_id, id, expected_revision)).await?;
+        registry::delete_principal_binding(&mut **transaction, tenant_id, id, expected_revision)
+            .await?;
+        let change = Change {
+            tenant_id: Some(tenant_id),
+            action: BINDING_DELETE,
+            object_id: &before.id,
+            previous_revision: Some(expected_revision),
+            new_revision: None,
+            outcome,
+        };
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row: before, event })
+    })
+    .await
+}
+
+/// The reference check of a binding delete
+/// (`docs/proposals/workload-admin-routes.md`, "The binding delete"), for a
+/// delete applied at once and, from S3c-3b, the approve of a pending one:
+/// the binding `id` of `tenant_id` locked `FOR UPDATE` at
+/// `expected_revision` (none is [`RegistryError::NotFound`], another
+/// revision [`RegistryError::StaleRevision`]), then, in a statement of its
+/// own, so that its snapshot sees what committed while the lock waited
+/// (`READ COMMITTED`), whether anything references it:
+///
+/// - a grant's binding row (`service_grant_binding.binding_id`, the only
+///   column of `0002` to `0012` that names a binding);
+/// - an operation of the tenant that is neither consumed nor revoked, an
+///   expired one included (the approve reads no clock before its write,
+///   D28, and its requester may still cancel it), of kind
+///   `service_grant_create` whose plan's `allowed_binding_ids` holds the
+///   binding, or `service_grant_binding_add` whose plan's `binding_id` is
+///   it. The delete's own operation is never a reference: its kind names no
+///   binding in a referencing member.
+///
+/// A reference is [`RegistryError::Guard`], as the `0006` guard's refusal
+/// of an enabled binding is (inferred: the stored state refuses the delete,
+/// 409 `conflict` at a request; the approve maps it to `not_approvable`).
+/// The binding's own audit events, a pending update or delete of the same
+/// binding, are no reference. The lock is taken after the tenant row
+/// (S3c-0's order) and held until the transaction ends, so a request that
+/// would add a reference (which locks the binding `FOR SHARE`, S3c-3a) or
+/// a grant's binding row insert (whose foreign-key check locks it `FOR KEY
+/// SHARE`) waits for the delete, or the delete for it.
+pub(crate) async fn lock_unreferenced_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+) -> Result<(), AdminWriteError> {
+    let revision: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM principal_binding WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    check_revision(revision.ok_or(RegistryError::NotFound)?, expected_revision)?;
+    let (create_kind, create_member) = REFERENCING_GRANT_CREATE;
+    let (add_kind, add_member) = REFERENCING_BINDING_ADD;
+    let referenced: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM service_grant_binding \
+         WHERE tenant_id = $1 AND binding_id = $2) \
+         OR EXISTS (SELECT FROM administrative_operation \
+         WHERE tenant_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL \
+         AND ((kind = $3 AND jsonb_typeof(immutable_plan -> $4::text) = 'array' \
+         AND immutable_plan -> $4::text ? $2::text) \
+         OR (kind = $5 AND immutable_plan -> $6::text = to_jsonb($2::text))))",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .bind(create_kind)
+    .bind(create_member)
+    .bind(add_kind)
+    .bind(add_member)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if referenced {
+        Err(RegistryError::Guard.into())
+    } else {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Resource actions: instance `security_admin`.
 
 /// Creates an action rule with a generated ID ([`IdKind::ResourceAction`])
@@ -2242,6 +2560,7 @@ mod tests {
             &ACTION,
             &SERVICE_IDENTITY,
             &GRANT,
+            &BINDING,
         ] {
             for action in [
                 actions.create,
@@ -2253,6 +2572,7 @@ mod tests {
             }
         }
         assert!(is_audit_action(GRANT_DELETE));
+        assert!(is_audit_action(BINDING_DELETE));
     }
 
     #[test]

@@ -75,13 +75,14 @@
 //! [`delete_service_grant`], [`add_service_grant_binding`],
 //! [`remove_service_grant_binding`], [`add_service_grant_resource_server`]
 //! and [`remove_service_grant_resource_server`] (the list writers since
-//! S3c-2): the audited, authorized (and, for a grant write that widens,
+//! S3c-2), and the principal binding writers [`create_principal_binding`],
+//! [`update_principal_binding`] and [`delete_principal_binding`] (S3c-1):
+//! the audited, authorized (and, for a grant or binding write that widens,
 //! gated) writes of [`crate::admin::workload`] call them, and nothing else
 //! in the crate does.
 //!
-//! The remaining writers of the principal binding and trust keyset tables
-//! ([`create_principal_binding`], [`update_principal_binding`],
-//! [`create_trust_keyset`] and [`update_trust_keyset`] below) write those
+//! The remaining writers of the trust keyset table
+//! ([`create_trust_keyset`] and [`update_trust_keyset`] below) write those
 //! rows, a re-enable included, with no authorization and no audit event.
 //! Nothing in the crate calls them, so they are `pub(super)` with the
 //! `expect(dead_code)` that `update_admin_role_binding` had before S5b, and the
@@ -456,9 +457,10 @@ pub async fn update_audience_tenant_assignment<'e>(
     audience::update_audience_tenant_assignment(executor, id, expected_revision, changes).await
 }
 
-/// The registry's `create_principal_binding` (`pub(super)`, no caller in
-/// the crate): a principal binding, the claims of a trust source that map
-/// to a workload principal, unauthorized and unaudited. Tests only.
+/// The registry's `create_principal_binding` (`pub(crate)`, called only by
+/// `crate::admin`): a principal binding, the claims of a trust source that
+/// map to a workload principal, unauthorized, ungated and unaudited. Tests
+/// only.
 pub async fn create_principal_binding<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewPrincipalBinding,
@@ -466,9 +468,9 @@ pub async fn create_principal_binding<'e>(
     grant::create_principal_binding(executor, new).await
 }
 
-/// The registry's `update_principal_binding` (`pub(super)`, no caller in
-/// the crate): a binding's mutable columns, a re-enable included,
-/// unauthorized and unaudited. Tests only.
+/// The registry's `update_principal_binding` (`pub(crate)`, called only by
+/// `crate::admin`): a binding's mutable columns, a re-enable included,
+/// unauthorized, ungated and unaudited. Tests only.
 pub async fn update_principal_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -477,6 +479,18 @@ pub async fn update_principal_binding<'e>(
     changes: &PrincipalBindingChanges,
 ) -> Result<PrincipalBinding, RegistryError> {
     grant::update_principal_binding(executor, tenant_id, id, expected_revision, changes).await
+}
+
+/// The registry's `delete_principal_binding` (`pub(crate)`, called only by
+/// `crate::admin`): a disabled binding hard-deleted, unauthorized, ungated,
+/// unaudited and without the service's reference check. Tests only.
+pub async fn delete_principal_binding<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(), RegistryError> {
+    grant::delete_principal_binding(executor, tenant_id, id, expected_revision).await
 }
 
 /// The registry's `create_service_identity` (`pub(crate)`, called only by

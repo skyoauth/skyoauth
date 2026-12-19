@@ -390,18 +390,19 @@
 //!   [`crate::admin::egress`] call them (inferred, as above);
 //! - the service identity writers `create_service_identity`,
 //!   `update_service_identity`, `add_service_identity_resource_server` and
-//!   `remove_service_identity_resource_server`, and the grant writers
+//!   `remove_service_identity_resource_server`, the grant writers
 //!   `create_service_grant`, `update_service_grant`,
 //!   `delete_service_grant`, `add_service_grant_binding`,
 //!   `remove_service_grant_binding`, `add_service_grant_resource_server`
 //!   and `remove_service_grant_resource_server` (the list writers since
-//!   S3c-2), also `pub(crate)`: only the audited, authorized writes of
-//!   [`crate::admin::workload`] call them, the grant writes that widen
-//!   through the D3 gate (inferred, as above);
-//! - the other writers of the principal binding and trust keyset tables:
-//!   `create_principal_binding`, `update_principal_binding`,
-//!   `create_trust_keyset` and `update_trust_keyset`, `pub(super)` with
-//!   no caller in the crate, so
+//!   S3c-2), and the principal binding writers `create_principal_binding`,
+//!   `update_principal_binding` and `delete_principal_binding` (S3c-1),
+//!   also `pub(crate)`: only the audited, authorized writes of
+//!   [`crate::admin::workload`] call them, the grant and binding writes that
+//!   widen through the D3 gate (inferred, as above);
+//! - the other writers of the trust keyset table: `create_trust_keyset`
+//!   and `update_trust_keyset`, `pub(super)` with no caller in the crate,
+//!   so
 //!   each carries the `expect(dead_code)` that `update_admin_role_binding`
 //!   carried before S5b (inferred: the narrowest visibility; the
 //!   follow-up of the same survey; the scenario tests under
@@ -533,9 +534,11 @@ pub use grant::{
 // writes; tests reach them through `test_support`.
 pub(crate) use grant::{
     add_service_grant_binding, add_service_grant_resource_server,
-    add_service_identity_resource_server, create_service_grant, create_service_identity,
-    delete_service_grant, remove_service_grant_binding, remove_service_grant_resource_server,
-    remove_service_identity_resource_server, update_service_grant, update_service_identity,
+    add_service_identity_resource_server, create_principal_binding, create_service_grant,
+    create_service_identity, delete_principal_binding, delete_service_grant,
+    remove_service_grant_binding, remove_service_grant_resource_server,
+    remove_service_identity_resource_server, update_principal_binding, update_service_grant,
+    update_service_identity,
 };
 pub use instance::{
     get_egress_allowlist_entry, get_instance_security_policy, list_egress_allowlist_entries,

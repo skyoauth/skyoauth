@@ -1062,8 +1062,9 @@ impl FromRow<'_, PgRow> for PrincipalBinding {
     }
 }
 
-/// The input of the registry-private `create_principal_binding` (tests
-/// reach it through the `test-support` feature).
+/// The input of the crate-private `create_principal_binding`, which the
+/// audited write of [`crate::admin::workload`] calls (tests reach it
+/// through the `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewPrincipalBinding {
     pub id: String,
@@ -1076,9 +1077,10 @@ pub struct NewPrincipalBinding {
     pub status: Status,
 }
 
-/// The mutable columns of a binding, all replaced by the registry-private
-/// `update_principal_binding` (tests only, through the `test-support`
-/// feature).
+/// The mutable columns of a binding, all replaced by the crate-private
+/// `update_principal_binding`, which the audited writes of
+/// [`crate::admin::workload`] call (tests reach it through the
+/// `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalBindingChanges {
     pub name: String,
