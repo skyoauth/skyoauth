@@ -22,7 +22,9 @@
 //!   the service's complete update body to `disabled` is applied;
 //! - an applied source holds the `name` sent, escapes decoded, and a
 //!   pending create's plan the `name`, `kind`, `exact_issuer` and `status`
-//!   sent (the service's plan of a complete body).
+//!   sent (the service's plan of a complete body);
+//! - an update whose `proof_bounds` nests 100 objects deep is sent as its
+//!   file holds it.
 //!
 //! Each test names, in a comment, the mutants it kills.
 
@@ -506,6 +508,51 @@ fn a_disable_only_full_update_is_applied_unacknowledged() {
     let body = format!(
         "{},\"expected_revision\":3}}",
         UPDATE_FILE.strip_suffix('}').unwrap()
+    );
+    assert_eq!(
+        wrote.seen.requests[1],
+        sent(
+            "PATCH",
+            "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+            host,
+            &body
+        )
+    );
+}
+
+// Mutants: the `--body` depth cap below the service's own reader (the
+// earlier 32), so that an update of a source whose `proof_bounds` nests
+// deep is refused before it is sent; the deep bounds sent other than as
+// the file holds them, or their answer not taken as applied.
+#[test]
+fn an_update_with_deep_bounds_is_sent() {
+    // `proof_bounds` nesting 100 objects, its own included: the body 101.
+    let bounds = format!(
+        r#""proof_bounds":{}{{"skew":1.5}}{}"#,
+        r#"{"a":"#.repeat(99),
+        "}".repeat(99)
+    );
+    let shallow = r#""proof_bounds":{"skew":1.5}"#;
+    assert!(UPDATE_FILE.contains(shallow) && DISABLED.contains(shallow));
+    let file = UPDATE_FILE.replace(shallow, &bounds);
+    let write = SourceWrite::update(
+        value("ten_a"),
+        value("tsrc_1"),
+        file.as_bytes(),
+        revision("3"),
+        false,
+    )
+    .unwrap();
+    let answer = DISABLED.replace(shallow, &bounds);
+    let wrote = write_answered(&write, response("200 OK", &applied(&answer)));
+    let Ok(Written::Applied(object)) = wrote.result else {
+        panic!("{:?}", wrote.result);
+    };
+    assert_eq!(object.members().len(), 21);
+    let host = wrote.host.as_str();
+    let body = format!(
+        "{},\"expected_revision\":3}}",
+        file.strip_suffix('}').unwrap()
     );
     assert_eq!(
         wrote.seen.requests[1],

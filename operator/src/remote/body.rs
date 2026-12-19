@@ -50,8 +50,13 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_KEYSET_BODY_BYTES: usize = 128 * 1024;
 
 /// The most arrays and objects nested in a `--body` file, its top-level
-/// object included.
-pub const MAX_BODY_DEPTH: usize = 32;
+/// object included: 128, one more than the service's reader takes
+/// (`serde_json`'s recursion limit of 128 refuses the 128th array or
+/// object nested, so it reads at most 127, its top-level object included),
+/// so that every body the service reads can be sent; a body nested exactly
+/// 128 deep is sent, and the service's 400 is its answer. The scan recurses
+/// once per array or object nested, at most this many times.
+pub const MAX_BODY_DEPTH: usize = 128;
 
 /// A syntax fault of a `--body` file (exit 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +117,7 @@ impl fmt::Display for BodyError {
                 Syntax::NotJson => "the file is not JSON",
                 Syntax::DuplicateMember => "the file names a member twice in one object",
                 Syntax::Nul => "the file holds a NUL in a string or a member name",
-                Syntax::TooDeep => "the file nests more than 32 arrays and objects",
+                Syntax::TooDeep => "the file nests more than 128 arrays and objects",
                 Syntax::AfterValue => "the file has more than whitespace after its object",
             }),
             Self::FlagMember(FlagMember::ExpectedRevision) => f.write_str(
