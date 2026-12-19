@@ -500,7 +500,14 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
 #[test]
 fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
     let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
-    let over = "a".repeat(MAX_DESTINATION_BYTES + 1);
+    // The service's own bound fixtures (`service/src/admin/egress.rs`,
+    // `a_destination_has_the_writers_bounds`): a URL its rule takes, padded
+    // to the column's limit, and one byte over it, so the length is the
+    // only bound tested.
+    let base = "https://idp.example/";
+    let at = format!("{base}{}", "a".repeat(MAX_DESTINATION_BYTES - base.len()));
+    assert_eq!(at.len(), MAX_DESTINATION_BYTES);
+    let over = format!("{at}a");
     let answers = |destination: &str| {
         let entry = format!(
             r#"{{"id":"egr_9","purpose":"jwks","exact_destination":"{destination}","status":"enabled","revision":1}}"#
@@ -554,7 +561,6 @@ fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
     // At the bound the column holds the destination: an unacknowledged
     // create's 2xx is the contradiction, an acknowledged one's failure
     // after its status line that failure.
-    let at = "a".repeat(MAX_DESTINATION_BYTES);
     let write = EgressWrite::create(EgressPurpose::Jwks, &at, true, false).unwrap();
     for (status, body) in answers(&at) {
         assert_eq!(

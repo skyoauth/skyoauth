@@ -611,8 +611,9 @@ mod unix {
     // Mutants: a complete 2xx answer to a create of a destination the
     // column cannot hold (a space, a tab, a control character; an empty
     // value is a usage error), which the service refuses, given the
-    // contradiction's text (without the flag) or taken as applied or
-    // pending (with it), or given another exit or reconcile; one cut after
+    // contradiction's message (without the flag) or taken as applied or
+    // pending (with it), or given another exit or reconcile (without the
+    // flag, the advice that nothing was created); one cut after
     // its 2xx status line taken for the route's shape, not its own failure
     // (with the flag) or the contradiction (without).
     #[test]
@@ -626,17 +627,18 @@ mod unix {
                      complete\n";
         let contradicted = "the write was sent, but it was answered with a 2xx (success) status \
                             without --acknowledge-widening, which the service never does\n";
-        let without = "\nWithout --acknowledge-widening the service refuses every egress \
-                       allowlist create before it writes anything";
         let settle = "\nReconcile first: wait until the request has settled";
         for destination in [
             "https://jwks.example/a b",
             "https://jwks.example/a\tb",
             "https://jwks.example/a\u{7f}b",
         ] {
+            // Without the flag, a complete 2xx leaves the outcome unknown
+            // as a cut one does: the reads first, never "nothing was
+            // created".
             for (more, answer, first, reconcile) in [
-                (&[][..], created.clone(), shape, without),
-                (&[][..], queued.clone(), shape, without),
+                (&[][..], created.clone(), shape, CONTRADICTED),
+                (&[][..], queued.clone(), shape, CONTRADICTED),
                 (&[][..], cut.clone(), contradicted, CONTRADICTED),
                 (
                     &["--acknowledge-widening"][..],
@@ -665,6 +667,10 @@ mod unix {
                     "{printed:?}"
                 );
                 assert!(printed.stderr.contains(reconcile), "{printed:?}");
+                assert!(
+                    !printed.stderr.contains("nothing was created"),
+                    "{printed:?}"
+                );
                 assert_eq!(seen.requests.len(), 2);
             }
         }

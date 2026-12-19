@@ -1219,9 +1219,10 @@ pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
 /// [`contradicted!`] for an egress allowlist create or enable sent without
 /// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
 /// instance's allowlist and operations, listed without `--tenant`. A
-/// complete 2xx answer to a create whose destination the column cannot
-/// hold is not this one but an answer not of the route's shape
-/// ([`ReadFailure::Shape`]); one cut after its status line is this one.
+/// complete 2xx answer to such a create whose destination the column
+/// cannot hold has the message of an answer not of the route's shape
+/// ([`ReadFailure::Shape`]) and this text after it; one cut after its
+/// status line is [`ReadFailure::Unacknowledged`], as any.
 const EGRESS_CONTRADICTED: &str = contradicted!(
     "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
      never does (it refuses every unacknowledged egress allowlist create and enable)",
@@ -1281,7 +1282,9 @@ macro_rules! entry_read {
 /// `--acknowledge-widening` before it reads or writes an entry
 /// (`service/src/admin/egress.rs`, its `widening_mode`), so such a write
 /// did nothing when no 2xx status was received for it (one that was is
-/// [`EGRESS_CONTRADICTED`]'s). An entry's `purpose` and
+/// [`EGRESS_CONTRADICTED`]'s, whole or cut, and so is a complete 2xx to a
+/// create of a destination the column cannot hold, whose message is the
+/// route's shape's). An entry's `purpose` and
 /// `exact_destination` are unique together, but the service has no
 /// idempotency key and queues a pending create before it reads the pair:
 /// a repeat applied at once is refused (`conflict`), and a repeat with the
@@ -1357,13 +1360,26 @@ const fn egress_reconcile(write: &EgressWriteFlags) -> &'static str {
 /// purpose and destination, never printed, are another entry's); exit 5
 /// when it was sent and its outcome is unknown, with the reads that
 /// reconcile it ([`EGRESS_CONTRADICTED`] for a 2xx to an unacknowledged
-/// create or enable, [`EGRESS_DISABLE_PENDING`] for a 202 to a disable);
-/// else 6.
+/// create or enable, the route's shape's message included,
+/// [`EGRESS_DISABLE_PENDING`] for a 202 to a disable); else 6.
 fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
     match error {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
+            return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
+        }
+        // A complete 2xx to an unacknowledged create of a destination the
+        // column cannot hold: the route's shape's message, the same reads.
+        RemoteError::WriteFailed(ReadFailure::Shape)
+            if matches!(
+                write,
+                EgressWriteFlags::Create {
+                    acknowledge_widening: false,
+                    ..
+                }
+            ) =>
+        {
             return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
         }
         RemoteError::WriteFailed(ReadFailure::NeverPending) => {

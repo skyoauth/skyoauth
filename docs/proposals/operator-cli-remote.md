@@ -2858,7 +2858,7 @@ silent, PR 4b decided **(pick)**:
 
   | Write | Without the flag | With the flag | Applied (exit 0) | Pending (exit 0) |
   |---|---|---|---|---|
-  | create | 2xx: exit 5, contradiction (a complete answer to a destination the column cannot hold, either way: exit 5, the route's shape) | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes with no NUL |
+  | create | 2xx: exit 5, contradiction (a complete answer to a destination the column cannot hold, either way: exit 5, the route's shape's message, the same reads) | 201 or 202 | 201, the entry: `purpose`, `exact_destination`, `status` those sent, `revision` 1, `id` of 1 to 255 bytes | 202, `egress_allowlist_entry_create`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` 0, plan of the five members, its `purpose`, `exact_destination`, `status` those sent, `entry_id` and `requester_credential_id` of 1 to 255 bytes with no NUL |
   | enable | 2xx: exit 5, contradiction | 200 or 202 | 200, `id` the `--entry`, `enabled`, `revision` `--expected-revision` plus one | 202, `egress_allowlist_entry_enable`, `tenant_id` `null`, `pending`, own `revision` 1, `expected_revision` `--expected-revision`, plan of the five members, its `entry_id` the `--entry`, `purpose` and `status` stored names, destination one the column can hold (`is_destination`: 1 to 2048 bytes, no ASCII whitespace, no control character), `requester_credential_id` of 1 to 255 bytes with no NUL |
   | disable | (no flag) | (no flag) | 200, `id` the `--entry`, `disabled`, `revision` `--expected-revision` plus one | 202: exit 5, contradiction |
 
@@ -2870,8 +2870,13 @@ silent, PR 4b decided **(pick)**:
   column cannot hold (`is_destination`: empty, over 2048 bytes, or with an
   ASCII whitespace or a control character), with the flag or without, is
   exit 5 of the route's shape (`ReadFailure::Shape`, "its response is not
-  of the route's shape", and the create's reconcile), not the
-  contradiction's text: the client knows the service refuses such a
+  of the route's shape"), not the contradiction's message; its outcome is
+  unknown all the same, so the lines after it say to read before any
+  retry, never that nothing was created: without the flag the
+  contradiction's reads (`EGRESS_CONTRADICTED`: the allowlist and the
+  instance's open operations), with it the create's reconcile (settle,
+  then the open operations and the allowlist). The client knows the
+  service refuses such a
   destination (400 `invalid_request` from its `is_valid_destination`; 422
   `widening_not_acknowledged` first without the flag), so a 2xx is an
   answer the service cannot give. A response cut after its 2xx status
