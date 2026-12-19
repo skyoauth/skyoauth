@@ -7,8 +7,8 @@ use sqlx::{PgExecutor, types::Json};
 
 use super::{
     NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
-    PrincipalBindingChanges, RegistryError, ServiceGrant, ServiceGrantChanges, ServiceIdentity,
-    ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
+    PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
     tenant_compare_and_set, tenant_list_page, updated, validate_claim_match_policy,
 };
 
@@ -19,19 +19,34 @@ macro_rules! binding_columns {
     };
 }
 
+/// The columns of a [`ServiceIdentity`] row; with an argument, the select
+/// expression in place of `max_resource_constraints` (for a [`Rendered`]
+/// row, the placeholder `{}` and the stored value as text), so the two
+/// lists cannot drift.
 macro_rules! service_base_columns {
     () => {
-        "id, tenant_id, name, max_scopes, max_resource_constraints, status, revision"
+        service_base_columns!("max_resource_constraints")
+    };
+    ($max_resource_constraints:expr) => {
+        concat!(
+            "id, tenant_id, name, max_scopes, ",
+            $max_resource_constraints,
+            ", status, revision"
+        )
     };
 }
 
 /// `resource_server_ids` is derived from the identity's rows; the subquery
 /// names the table, not an alias, so the list serves `SELECT` and
-/// `RETURNING`, as for checkers.
+/// `RETURNING`, as for checkers. An argument is
+/// [`service_base_columns!`]'s.
 macro_rules! service_columns {
     () => {
+        service_columns!("max_resource_constraints")
+    };
+    ($max_resource_constraints:expr) => {
         concat!(
-            service_base_columns!(),
+            service_base_columns!($max_resource_constraints),
             ", ARRAY(SELECT r.resource_server_id FROM service_identity_resource_server r \
              WHERE r.service_id = service_identity.id \
              ORDER BY r.resource_server_id COLLATE \"C\") AS resource_server_ids"
@@ -39,11 +54,19 @@ macro_rules! service_columns {
     };
 }
 
+/// The columns of a [`ServiceGrant`] row but its derived lists; with an
+/// argument, the select expression in place of `resource_constraints`, as
+/// for [`service_base_columns!`].
 macro_rules! grant_base_columns {
     () => {
+        grant_base_columns!("resource_constraints")
+    };
+    ($resource_constraints:expr) => {
         concat!(
             "id, tenant_id, name, actor_principal_id, target_service_id, mode, scopes, \
-             default_scopes, resource_constraints, max_ttl, ",
+             default_scopes, ",
+            $resource_constraints,
+            ", max_ttl, ",
             micros!("valid_until"),
             ", status, activation_state, revision"
         )
@@ -52,11 +75,15 @@ macro_rules! grant_base_columns {
 pub(super) use grant_base_columns;
 
 /// `allowed_binding_ids` and `resource_server_ids` are derived from the
-/// grant's rows, as for service identities.
+/// grant's rows, as for service identities. An argument is
+/// [`grant_base_columns!`]'s.
 macro_rules! grant_columns {
     () => {
+        grant_columns!("resource_constraints")
+    };
+    ($resource_constraints:expr) => {
         concat!(
-            grant_base_columns!(),
+            grant_base_columns!($resource_constraints),
             ", ARRAY(SELECT b.binding_id FROM service_grant_binding b \
              WHERE b.grant_id = service_grant.id \
              ORDER BY b.binding_id COLLATE \"C\") AS allowed_binding_ids, \
@@ -365,6 +392,29 @@ pub async fn get_service_identity<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Reads a service identity of `tenant_id` as [`get_service_identity`]
+/// does, but its `max_resource_constraints` rendered from its text
+/// ([`Rendered`]), so a stored value that cannot be rendered fails no read.
+pub async fn get_service_identity_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Rendered<ServiceIdentity>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        service_columns!(
+            "'{}'::jsonb AS max_resource_constraints, \
+             max_resource_constraints::text AS max_resource_constraints_text"
+        ),
+        " FROM service_identity WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the service identities of `tenant_id`, with their audiences, by
 /// ID.
 pub async fn list_service_identities<'e>(
@@ -554,6 +604,31 @@ pub async fn get_service_grant<'e>(
     sqlx::query_as(concat!(
         "SELECT ",
         grant_columns!(),
+        " FROM service_grant WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
+/// Reads a grant of `tenant_id` as [`get_service_grant`] does, but its
+/// `resource_constraints` rendered from its text ([`Rendered`]), so a
+/// stored value that cannot be rendered fails no read: the re-read of a
+/// grant's list-set change and of its short disable. The runtime selection
+/// reads the grant strictly, as [`get_service_grant`] does.
+pub async fn get_service_grant_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Rendered<ServiceGrant>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        grant_columns!(
+            "'{}'::jsonb AS resource_constraints, \
+             resource_constraints::text AS resource_constraints_text"
+        ),
         " FROM service_grant WHERE tenant_id = $1 AND id = $2"
     ))
     .bind(tenant_id)

@@ -49,8 +49,8 @@ use skyoauth_service::{
             NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAudienceTenantAssignment,
             NewPrincipal, NewPrincipalBinding, NewResourceServer, NewResourceServerChecker,
             NewServiceGrant, NewServiceIdentity, NewTenant, NewTrustSource, PrincipalKind, Profile,
-            RegistryError, ReplayMode, ServiceGrant, Status, TrustSourceKind, bootstrap_instance,
-            verify_audit_chain,
+            RegistryError, Rendered, ReplayMode, ServiceGrant, Status, TrustSourceKind,
+            bootstrap_instance, verify_audit_chain,
         },
     },
 };
@@ -536,16 +536,29 @@ async fn call_on(
         Write::AddBinding => {
             admin::add_service_grant_binding(transaction, r, target, member, acknowledge).await
         }
-        Write::RemoveBinding => {
-            admin::remove_service_grant_binding(transaction, r, target, member).await
-        }
+        Write::RemoveBinding => admin::remove_service_grant_binding(transaction, r, target, member)
+            .await
+            .map(rendered),
         Write::AddAudience => {
             admin::add_service_grant_resource_server(transaction, r, target, member, acknowledge)
                 .await
         }
         Write::RemoveAudience => {
-            admin::remove_service_grant_resource_server(transaction, r, target, member).await
+            admin::remove_service_grant_resource_server(transaction, r, target, member)
+                .await
+                .map(rendered)
         }
+    }
+}
+
+/// A removal's answer as an addition's: every grant these tests store
+/// renders (`service/tests/admin_jsonb_fallback.rs` stores one that does
+/// not).
+fn rendered(done: Audited<Rendered<ServiceGrant>>) -> Audited<ServiceGrant> {
+    assert!(done.row.rendered, "{done:?}");
+    Audited {
+        row: done.row.row,
+        event: done.event,
     }
 }
 
@@ -1593,7 +1606,7 @@ async fn an_identitys_audiences_and_a_checkers_tenants_hold_at_most_1024() {
         &r,
         "ten_a",
         "svc_1",
-        done.row.revision,
+        done.row.row.revision,
         "rx1023",
     )
     .await

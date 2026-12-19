@@ -5,22 +5,49 @@ use sqlx::{PgExecutor, types::Json};
 
 use super::{
     AudienceTenantAssignment, AudienceTenantAssignmentChanges, NewAudienceTenantAssignment,
-    NewResourceAction, NewResourceServer, NewResourceServerChecker, Page, RegistryError,
+    NewResourceAction, NewResourceServer, NewResourceServerChecker, Page, RegistryError, Rendered,
     ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
     ResourceServerChecker, ResourceServerCheckerChanges, compare_and_set, list_change, list_page,
     updated,
 };
 
-macro_rules! resource_server_columns {
+/// The free-form `constraint_versions` of a resource server or assignment
+/// read as text for a [`Rendered`] row: a placeholder `[]` in the column the
+/// row type decodes, and the stored value as text beside it.
+macro_rules! constraint_versions_text {
     () => {
-        "id, audience, name, allowed_profiles, scopes, constraint_versions, status, revision"
+        "'[]'::jsonb AS constraint_versions, constraint_versions::text AS constraint_versions_text"
     };
 }
 
+/// The columns of a [`ResourceServer`]; with an argument, the select
+/// expression in place of `constraint_versions` (for a [`Rendered`] row,
+/// [`constraint_versions_text!`]), so the two lists cannot drift.
+macro_rules! resource_server_columns {
+    () => {
+        resource_server_columns!("constraint_versions")
+    };
+    ($constraint_versions:expr) => {
+        concat!(
+            "id, audience, name, allowed_profiles, scopes, ",
+            $constraint_versions,
+            ", status, revision"
+        )
+    };
+}
+
+/// The columns of an [`AudienceTenantAssignment`]; with an argument, as
+/// [`resource_server_columns!`].
 macro_rules! assignment_columns {
     () => {
-        "id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
-         constraint_versions, status, revision"
+        assignment_columns!("constraint_versions")
+    };
+    ($constraint_versions:expr) => {
+        concat!(
+            "id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, ",
+            $constraint_versions,
+            ", status, revision"
+        )
     };
 }
 
@@ -106,6 +133,24 @@ pub(crate) async fn read_resource_servers<'e>(
         .await?)
 }
 
+/// Reads a resource server by ID as [`get_resource_server`] does, but its
+/// `constraint_versions` rendered from its text ([`Rendered`]), so a stored
+/// value that cannot be rendered fails no read.
+pub async fn get_resource_server_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<Rendered<ResourceServer>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        resource_server_columns!(constraint_versions_text!()),
+        " FROM resource_server WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists resource servers by ID.
 pub async fn list_resource_servers<'e>(
     executor: impl PgExecutor<'e>,
@@ -175,6 +220,24 @@ pub async fn get_audience_tenant_assignment<'e>(
     sqlx::query_as(concat!(
         "SELECT ",
         assignment_columns!(),
+        " FROM audience_tenant_assignment WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
+/// Reads an assignment by ID as [`get_audience_tenant_assignment`] does,
+/// but its `constraint_versions` rendered from its text ([`Rendered`]), so
+/// a stored value that cannot be rendered fails no read.
+pub async fn get_audience_tenant_assignment_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<Rendered<AudienceTenantAssignment>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        assignment_columns!(constraint_versions_text!()),
         " FROM audience_tenant_assignment WHERE id = $1"
     ))
     .bind(id)

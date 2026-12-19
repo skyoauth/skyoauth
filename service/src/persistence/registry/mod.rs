@@ -489,9 +489,10 @@ pub use assertion::{
     Consumption, MAX_ASSERTION_SET, NewConsumedAssertion, consume_assertion, consume_assertion_set,
 };
 pub use audience::{
-    get_audience_tenant_assignment, get_resource_action, get_resource_server,
-    get_resource_server_checker, list_audience_tenant_assignments, list_resource_actions,
-    list_resource_server_checkers, list_resource_servers,
+    get_audience_tenant_assignment, get_audience_tenant_assignment_rendered, get_resource_action,
+    get_resource_server, get_resource_server_checker, get_resource_server_rendered,
+    list_audience_tenant_assignments, list_resource_actions, list_resource_server_checkers,
+    list_resource_servers,
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
@@ -527,8 +528,9 @@ pub(crate) use events::{append_audit_event, push_string};
 // The audit sink forwarder's read (D6b).
 pub(crate) use events::{first_oversized_event, read_events_after};
 pub use grant::{
-    get_principal_binding, get_service_grant, get_service_identity, list_principal_bindings,
-    list_service_grants, list_service_identities,
+    get_principal_binding, get_service_grant, get_service_grant_rendered, get_service_identity,
+    get_service_identity_rendered, list_principal_bindings, list_service_grants,
+    list_service_identities,
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
@@ -555,11 +557,12 @@ pub use model::{
     NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
     NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant,
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
-    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, ReplayMode, ResourceAction,
-    ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
-    ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges, ServiceIdentity,
-    ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset, TrustKeysetChanges,
-    TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind, UnknownValue,
+    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, Rendered, ReplayMode,
+    ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
+    ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset,
+    TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind,
+    UnknownValue,
 };
 pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
 pub use operation::{
