@@ -558,8 +558,9 @@ impl Object {
 
     /// Whether `value` is an instance security policy object, of the
     /// instance `instance` when given (a policy write's applied `object`,
-    /// [`super::policy_write`]; an approve's names no instance,
-    /// [`super::decide`]); checked borrowed, as [`Object::policy`] checks a
+    /// [`super::policy_write`]; an approve's, [`super::decide`], of the
+    /// `--instance-id` in a decision sent, of none in an answer checked
+    /// alone); checked borrowed, as [`Object::policy`] checks a
     /// read's ([`is_sink`] too).
     pub(crate) fn is_policy(value: &Value, instance: Option<&InstanceId>) -> bool {
         let pinned = instance.map(instance_of);

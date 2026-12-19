@@ -1,4 +1,5 @@
 use super::*;
+use crate::remote::decide::recomputed_digest;
 use crate::remote::http::{MAX_WRITE_BODY_BYTES, Method};
 use crate::remote::reads::off_digests;
 
@@ -6,18 +7,25 @@ fn value(text: &str) -> PathValue {
     PathValue::parse(text).unwrap()
 }
 
-/// An Ed25519 `SubjectPublicKeyInfo` (RFC 8410) whose key octets are all
-/// `fill`.
-fn spki(fill: u8) -> Vec<u8> {
-    let mut der = vec![
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    der.extend([fill; 32]);
+/// The Ed25519 key of RFC 8032 section 7.1, test 1, as a
+/// `SubjectPublicKeyInfo` (RFC 8410): a key the service's check accepts
+/// (`service/src/identity.rs`, `the_two_accepted_forms`), the one of its
+/// pending enrollment in `tests/fixtures/admin_bodies.v1.json`.
+const DER: [u8; 44] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0xd7, 0x5a, 0x98, 0x01,
+    0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3,
+    0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+
+/// [`DER`] with its last octet changed: another key's bytes.
+fn other_der() -> Vec<u8> {
+    let mut der = DER.to_vec();
+    der[43] ^= 1;
     der
 }
 
 fn key() -> PublicKey {
-    PublicKey::of_der(&spki(0x11))
+    PublicKey::of_der(&DER)
 }
 
 /// The reference sent: with a `"`, a `\` and a non-ASCII character, which
@@ -72,7 +80,7 @@ fn applied(object: &str) -> Vec<u8> {
 
 /// A plan of `kind` with the service's members, the key and reference sent.
 fn plan(kind: &str, admin_id: &str) -> String {
-    let key = base64url(&spki(0x11));
+    let key = base64url(&DER);
     let anchor = anchor_json();
     if kind == ENROLL_KIND {
         format!(
@@ -85,13 +93,22 @@ fn plan(kind: &str, admin_id: &str) -> String {
     }
 }
 
-/// The pending operation of `kind` at `expected_revision` with `plan`.
+/// The pending operation of `kind` at `expected_revision` with `plan`, its
+/// `request_digest` the digest of its own envelope, as the service computes
+/// it ([`recomputed_digest`]).
 fn operation(kind: &str, plan: &str, expected_revision: i64) -> String {
     let mut text = String::new();
     push_string(&mut text, plan);
-    format!(
-        r#"{{"id":"op_1","tenant_id":null,"actor_id":"adm_requester","kind":"{kind}","request_digest":"xDnIh-Z8KVy0WhLIeYUygY7Bt75VRBeZb7NrFiUo1Lg","expected_revision":{expected_revision},"expires_at":1790086400123456,"plan":{text},"outcome":"pending","revision":1}}"#
-    )
+    let with = |digest: &str| {
+        format!(
+            r#"{{"id":"op_1","tenant_id":null,"actor_id":"adm_requester","kind":"{kind}","request_digest":"{digest}","expected_revision":{expected_revision},"expires_at":1790086400123456,"plan":{text},"outcome":"pending","revision":1}}"#
+        )
+    };
+    // Read first with a digest of the right form, not the envelope's: the
+    // digest is not part of the envelope it is computed from.
+    let placeholder = with(&"A".repeat(43));
+    let read = Object::operation(placeholder.as_bytes(), None, &value("op_1")).unwrap();
+    with(&recomputed_digest(&read).unwrap())
 }
 
 fn pending(operation: &str) -> Vec<u8> {
@@ -112,8 +129,8 @@ fn request_text(write: &EnrollWrite) -> String {
 // showing a value.
 #[test]
 fn each_write_sends_exactly_its_body() {
-    let key = "MCowBQYDK2VwAyEAERERERERERERERERERERERERERERERERERERERERERE";
-    assert_eq!(base64url(&spki(0x11)), key);
+    let key = "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+    assert_eq!(base64url(&DER), key);
     let body = format!(r#"{{"public_key_der":"{key}","trust_anchor_ref":"deployment/ca\"b\\cé""#);
     for (write, target, acknowledged) in [
         (
@@ -256,7 +273,7 @@ fn a_pending_write_is_the_operation_of_what_was_sent() {
         } else {
             ENROLL_KIND
         };
-        let key = base64url(&spki(0x11));
+        let key = base64url(&DER);
         let mut bad = vec![
             operation(other, &plan(other, admin_id), 0),
             operation(kind, &good, 1),
@@ -264,7 +281,7 @@ fn a_pending_write_is_the_operation_of_what_was_sent() {
             operation(kind, &good, 0).replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
             operation(kind, &good, 0).replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#),
             operation(kind, &good, 0).replace(r#""id":"op_1""#, r#""id":"""#),
-            operation(kind, &good.replace(&key, &base64url(&spki(0x12))), 0),
+            operation(kind, &good.replace(&key, &base64url(&other_der())), 0),
             operation(kind, &good.replace(&key, &format!("{key}=")), 0),
             operation(kind, &good.replace(&anchor_json(), r#""deployment/ca""#), 0),
             operation(kind, &good.replace(r#""crd_2""#, r#""""#), 0),
@@ -416,7 +433,7 @@ fn an_enrollments_object_is_exactly_its_operator_and_its_credential() {
 // `&&` (the service's members out of their canonical order taken).
 #[test]
 fn a_plan_is_its_kinds_members_in_their_canonical_order() {
-    let key = base64url(&spki(0x11));
+    let key = base64url(&DER);
     let pair = format!(r#""credential_id":"crd_2","public_key_der":"{key}""#);
     let swapped = format!(r#""public_key_der":"{key}","credential_id":"crd_2""#);
     for (write, kind, admin_id) in [

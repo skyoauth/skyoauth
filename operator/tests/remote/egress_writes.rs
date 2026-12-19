@@ -16,11 +16,10 @@
 //!   of the catalogue is exit 1, `server_error` or a cut-off exit 5; no
 //!   error shows the destination.
 //!
-//! The service's own entry (`tests/fixtures/admin_bodies.v1.json`,
-//! `egress_entry`) and its pending create and enable
-//! (`operation_egress_create`, `operation_egress_enable`) are the
-//! serializer's bytes; the other answers are built here. Each test names,
-//! in a comment, the mutants it kills.
+//! The service's own pending create and enable
+//! (`tests/fixtures/admin_bodies.v1.json`, `operation_egress_create`,
+//! `operation_egress_enable`) are the serializer's bytes; the other answers
+//! are built here. Each test names, in a comment, the mutants it kills.
 
 use std::time::{Duration, Instant};
 
@@ -61,6 +60,19 @@ fn entry_id(text: &str) -> PathValue {
 /// [`DESTINATION`], enabled.
 fn create(acknowledge_widening: bool) -> EgressWrite {
     EgressWrite::create(EgressPurpose::Jwks, DESTINATION, true, acknowledge_widening).unwrap()
+}
+
+/// An acknowledged create of a destination the service's rule refuses (a
+/// quote, a backslash, a non-ASCII character): its answer is 400
+/// `invalid_request`, the rule being checked after the gate.
+fn odd() -> EgressWrite {
+    EgressWrite::create(
+        EgressPurpose::Jwks,
+        "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
+        true,
+        true,
+    )
+    .unwrap()
 }
 
 struct Wrote {
@@ -193,8 +205,10 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
             "PATCH",
             "/admin/v1/egress-allowlist/egr_1",
             r#"{"status":"enabled","expected_revision":2,"acknowledge_widening":true}"#.to_owned(),
-            // The service's own entry: `egr_1`, enabled at 3.
-            response("200 OK", &applied(&shared_body("egress_entry"))),
+            // `egr_1` of [`DESTINATION`], enabled at 3. Not the service's
+            // own `egress_entry`: its stored destination is one the rule
+            // refuses at an enable (409 `conflict`), so no enable applies it.
+            response("200 OK", &applied(&entry("egr_1", "enabled", 3))),
         ),
         (
             EgressWrite::disable(entry_id("egr_1"), revision("2")),
@@ -222,13 +236,7 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
     // A destination the service's rule refuses (400) is sent as a JSON
     // string all the same: its quote and backslash escaped, its non-ASCII
     // character as is.
-    let odd = EgressWrite::create(
-        EgressPurpose::Jwks,
-        "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d",
-        true,
-        true,
-    )
-    .unwrap();
+    let odd = odd();
     let wrote = write_answered(
         &odd,
         response("400 Bad Request", r#"{"error":"invalid_request"}"#),
@@ -369,40 +377,52 @@ fn a_2xx_to_an_unacknowledged_widening_or_a_202_to_a_disable_contradicts_the_ser
 }
 
 // Mutants: the 1-vs-5 mapping of a write's answers inverted or merged; the
-// write sent after an instance read of another instance.
+// write sent after an instance read of another instance. Each answer is one
+// the service can give to the write it answers: a `stale_revision` or a
+// `not_found` to an enable (a create has no revision and reads no row), an
+// `invalid_request` to an acknowledged create of a destination its rule
+// refuses.
 #[test]
 fn each_answer_to_an_egress_write_has_its_exit() {
     let error = |status: &str, code: &str| response(status, &format!("{{\"error\":\"{code}\"}}"));
-    for (answer, outcome) in [
+    let create = create(true);
+    let enable = EgressWrite::enable(entry_id("egr_1"), revision("2"), true);
+    let odd = odd();
+    for (write, answer, outcome) in [
         (
+            &create,
             error("409 Conflict", "conflict"),
             RemoteError::Refused("conflict"),
         ),
         (
+            &enable,
             error("409 Conflict", "stale_revision"),
             RemoteError::Refused("stale_revision"),
         ),
         (
+            &enable,
             error("404 Not Found", "not_found"),
             RemoteError::Refused("not_found"),
         ),
         (
+            &odd,
             error("400 Bad Request", "invalid_request"),
             RemoteError::Refused("invalid_request"),
         ),
         (
+            &create,
             error("500 Internal Server Error", "server_error"),
             RemoteError::WriteAnswered("server_error"),
         ),
     ] {
-        let wrote = write_answered(&create(true), answer);
+        let wrote = write_answered(write, answer);
         let error = wrote.result.unwrap_err();
         assert_eq!(error, outcome);
         assert_eq!(error.is_unknown(), !error.is_refusal(), "{outcome:?}");
         assert_eq!(wrote.seen.requests.len(), 2);
     }
     let wrote = write_to(
-        &create(true),
+        &create,
         OTHER_INSTANCE,
         response("201 Created", &applied(&entry("egr_3", "enabled", 1))),
     );
