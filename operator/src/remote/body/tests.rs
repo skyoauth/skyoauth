@@ -142,9 +142,11 @@ fn arrays(depth: usize) -> String {
 }
 
 /// The stack of the thread [`scanned_on_a_small_stack`] scans on: 256 KiB,
-/// an eighth of a test thread's default 2 MiB. The tests' debug build has
-/// the largest frames (an object's level about 500 bytes, 128 levels about
-/// 62 KiB), so a release build's scan fits too.
+/// an eighth of a test thread's default 2 MiB. Measured: the tests' debug
+/// build takes about 496 bytes for an object's level (128 levels about
+/// 62 KiB; the smallest stack that passes is 72 KiB), a release build 400
+/// to 544 bytes a level depending on inlining, at most 76 KiB, so 256 KiB
+/// is at least 3.3 times the worst seen.
 const SMALL_STACK: usize = 256 * 1024;
 
 /// `scan`'s result, run on a new thread of [`SMALL_STACK`] bytes: a stack

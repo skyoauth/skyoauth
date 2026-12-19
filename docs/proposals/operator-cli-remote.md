@@ -1574,8 +1574,8 @@ PR 1a decided **(pick)**:
   every other character as its own UTF-8, numbers in the JSON grammar
   kept as their text (a `proof_bounds` number may be `1000000000000000.0`
   or `1.8446744073709552e+19`), no member name twice in an object, at
-  most 160 arrays and objects nested (the service's reader takes 128 in a
-  `proof_bounds`), no byte after the value. The members are exactly the
+  most 160 arrays and objects nested (the service's reader takes 127 in a
+  `proof_bounds`, the top-level object included), no byte after the value. The members are exactly the
   route's, in the service's order, each of its type: a string, a string
   or `null`, an integer in its shortest form that a 64-bit signed integer
   holds (or `null` where the column is nullable), an array of strings,
