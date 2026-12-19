@@ -36,7 +36,7 @@ use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::grant_plan::{
     CreateGrantPlan, CreateReferences, DeleteGrantPlan, GrantJsonEqual, PLAN_ALLOWED_BINDING_IDS,
-    PLAN_BINDING_ID, UpdateGrantPlan, changed_members,
+    PLAN_BINDING_ID, UpdateGrantPlan, changed_members, readable_in_plan,
 };
 use crate::operation::{Gated, OUTCOME_SUCCESS, OperationKind, Requester, UnstampedEvent};
 use crate::persistence::registry::{
@@ -1829,7 +1829,10 @@ pub async fn remove_service_identity_resource_server(
 /// stored bindings, resource servers and service principal it names
 /// (`CreateGrantPlan` of the crate-private `operation::grant_plan`). A
 /// `valid_until` outside the registry's range is
-/// the direct write's encode error ([`RegistryError::Other`]).
+/// the direct write's encode error ([`RegistryError::Other`]). A
+/// `resource_constraints` nested 128 levels or deeper is refused after the
+/// list-set bound, before the gate, applied or pending alike (the
+/// crate-private `check_plan_readable`).
 pub async fn create_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1841,6 +1844,7 @@ pub async fn create_service_grant(
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         check_input_set(new.allowed_binding_ids.len())?;
         check_input_set(new.resource_server_ids.len())?;
+        check_plan_readable(&new.resource_constraints)?;
         let mode = if new.is_dormant() {
             Mode::Apply(OUTCOME_SUCCESS)
         } else {
@@ -1936,6 +1940,28 @@ fn foreign_key(constraint: &'static str) -> AdminWriteError {
     .into()
 }
 
+/// Refuses a grant's `resource_constraints` nested to `serde_json`'s
+/// recursion limit (128 levels, the object itself the first) or deeper,
+/// before anything is written, applied or pending alike: such a value
+/// cannot be read back from a plan (the approve's reader, the crate-private
+/// `grant_plan::readable_in_plan`) nor from the row once stored (a strict
+/// reader's decode error). The admin routes never pass one (they parse a
+/// body with the same limit); a library caller can build one. The refusal
+/// is the registry's check family, [`RegistryError::Invariant`] with
+/// [`InvariantKind::Check`] and no constraint (the bound is the service's,
+/// not a `0004` check), 400 `invalid_request` on the wire.
+fn check_plan_readable(resource_constraints: &JsonObject) -> Result<(), AdminWriteError> {
+    if readable_in_plan(resource_constraints) {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: None,
+        }
+        .into())
+    }
+}
+
 /// The registry's refusal of a time outside its range, as a direct write's
 /// encode gives it (`since_epoch` of the registry model).
 fn time_out_of_range() -> AdminWriteError {
@@ -1960,8 +1986,10 @@ fn time_out_of_range() -> AdminWriteError {
 /// 2. the actor, without a lock: no workload principal of the tenant is the
 ///    foreign key `service_grant_actor_principal_id_fkey`; the target, a
 ///    service identity of the tenant (`service_grant_target_service_id_fkey`
-///    otherwise), and its service principal, `FOR SHARE` at the approve
-///    (`approve`), without a lock at the request;
+///    otherwise; its existence only, without a lock and without decoding a
+///    member, so a stored `max_resource_constraints` too deep to decode
+///    refuses no delegation), and its service principal, `FOR SHARE` at the
+///    approve (`approve`), without a lock at the request;
 /// 3. the bindings of `allowed_binding_ids` in the tenant `FOR SHARE`, one
 ///    statement: one that is missing, or not the actor's, is the foreign key
 ///    `service_grant_binding_binding_id_fkey` (the composite key of `0004`);
@@ -2010,10 +2038,18 @@ pub(crate) async fn check_grant_references(
         None => None,
         Some(target) => {
             const TARGET: &str = "service_grant_target_service_id_fkey";
-            match registry::get_service_identity(&mut **transaction, tenant_id, target).await {
-                Ok(_) => {}
-                Err(RegistryError::NotFound) => return Err(foreign_key(TARGET)),
-                Err(err) => return Err(err.into()),
+            // Its existence alone, by ID in the tenant: no member of the
+            // identity is the plan's, so a stored `max_resource_constraints`
+            // that no strict reader decodes refuses nothing here.
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM service_identity WHERE tenant_id = $1 AND id = $2)",
+            )
+            .bind(tenant_id)
+            .bind(target)
+            .fetch_one(&mut **transaction)
+            .await?;
+            if !exists {
+                return Err(foreign_key(TARGET));
             }
             let principal = if approve {
                 registry::lock_principal_shared(&mut **transaction, tenant_id, target).await
@@ -2225,7 +2261,10 @@ pub(crate) enum GrantLock {
 /// eight new mutable members, `changed` (the members that differ from the
 /// stored row, by the same comparison, sorted byte-wise) and `prior` (their
 /// stored values) (`UpdateGrantPlan`). A `valid_until` outside the
-/// registry's range is the direct write's encode error.
+/// registry's range is the direct write's encode error. A
+/// `resource_constraints` nested 128 levels or deeper is refused after the
+/// stored row's checks, before the classification and the gate (the
+/// crate-private `check_plan_readable`).
 pub async fn update_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2240,6 +2279,7 @@ pub async fn update_service_grant(
         if before.mode == GrantMode::Impersonation {
             return Err(RegistryError::Guard.into());
         }
+        check_plan_readable(&changes.resource_constraints)?;
         let target = (tenant_id, id, expected_revision);
         let (changed, json_equal) = grant_changes(transaction, target, &before, changes).await?;
         let disable_only = status_only(&changed) && changes.status == Status::Disabled;

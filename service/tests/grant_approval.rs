@@ -12,7 +12,10 @@
 //! object unequal at its revision (`PlanIntegrity`); a tenant disabled at
 //! the approve (409 `tenant_disabled`, still pending); a delete whose grant
 //! was enabled since; the refused approvers; cancel and reject; a fraction
-//! in `resource_constraints`; the policy's arms (the gate off,
+//! in `resource_constraints`, and its depth at the plan reader's limit
+//! (127 levels queued and applied, 128 refused before anything is
+//! written); a delegation whose target's stored `max_resource_constraints`
+//! cannot be decoded; the policy's arms (the gate off,
 //! `single_actor_mode`); a pending request refused in a disabled tenant,
 //! and a pending create refused by its own reads (a binding of another
 //! actor, a disabled assignment), each queuing nothing; a pending create's
@@ -1536,6 +1539,134 @@ async fn a_fraction_in_resource_constraints_round_trips_as_text() {
 /// `security_admin`, `success_single_actor`; otherwise pending, a
 /// single-actor request of a `trust_admin` alone included, which another
 /// `security_admin` then approves.
+/// An object nested `levels` objects deep, itself the first:
+/// `{"a": {"a": ... {}}}`, as `admin_jsonb_fallback.rs` counts the depth
+/// limit (127 levels read, 128 do not).
+fn nested(levels: usize) -> JsonObject {
+    let mut value = Value::Object(JsonObject::new());
+    for _ in 1..levels {
+        value = json!({ "a": value });
+    }
+    object(value)
+}
+
+/// `resource_constraints` at the plan reader's limit (`serde_json`'s
+/// recursion limit, which the approve's reader and every strict reader
+/// apply). Nested 128 levels, a value no plan could read back: a create and
+/// an update are refused before anything is written, pending (the gate on)
+/// or applied at once (the gate off), with the registry's check refusal
+/// (`Invariant { kind: Check, constraint: None }`, 400 `invalid_request`),
+/// so no operation exists whose own plan its approve could not read.
+/// Nested 127 levels: the pending create and update are queued, approved
+/// and stored, and read back strictly.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn resource_constraints_past_the_plan_readers_limit_are_refused() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(40);
+    let deep = nested(128);
+    let stored = grant(&pool, "grt_1").await.unwrap();
+    let writes = [
+        Write::Create(GrantCreate {
+            resource_constraints: deep.clone(),
+            ..direct("grant-z1")
+        }),
+        Write::Update(
+            "grt_1",
+            ServiceGrantChanges {
+                resource_constraints: deep,
+                ..changes(&stored)
+            },
+        ),
+    ];
+    for widening in [true, false] {
+        set_policy(&pool, widening, false).await;
+        for write in &writes {
+            let before = snapshot(&pool).await;
+            let result = submit(&pool, KEY_TRUST_A, &ids, write, true).await;
+            let case = format!("{widening} {:?}", write.kind());
+            assert_eq!(
+                wire(&from_admin_write(result.as_ref().unwrap_err())),
+                (400, "invalid_request"),
+                "{case}"
+            );
+            refused(
+                result,
+                "Registry(Invariant { kind: Check, constraint: None })",
+            );
+            assert_eq!(snapshot(&pool).await, before, "{case}");
+        }
+    }
+    assert_eq!(operations(&pool).await, 0);
+
+    set_policy(&pool, true, false).await;
+    let limit = nested(127);
+    let create = Write::Create(GrantCreate {
+        resource_constraints: limit.clone(),
+        ..direct("grant-z2")
+    });
+    let create = pending(&pool, &ids, &create).await;
+    let created = applied_grant(prepare_and_approve(&pool, &create).await);
+    assert_eq!(created.resource_constraints, limit);
+    let update = Write::Update(
+        "grt_1",
+        ServiceGrantChanges {
+            resource_constraints: limit.clone(),
+            ..changes(&stored)
+        },
+    );
+    let update = pending(&pool, &ids, &update).await;
+    let updated = applied_grant(prepare_and_approve(&pool, &update).await);
+    assert_eq!(updated.resource_constraints, limit);
+    assert_eq!(
+        grant(&pool, "grt_1").await.unwrap().resource_constraints,
+        limit
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A delegation whose target's stored `max_resource_constraints` no strict
+/// reader decodes (nested 200 levels, written outside the service as
+/// `admin_jsonb_fallback.rs` writes it): the request checks the target
+/// service identity's existence only, and the plan carries the target's
+/// service principal, a row with no free-form member, which the approve
+/// locks and compares. So the request queues and the approve applies; the
+/// stored identity is unchanged and still undecodable.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_delegation_needs_only_its_targets_existence() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(41);
+    sqlx::query(
+        "UPDATE service_identity SET max_resource_constraints = \
+         ('{\"a\": ' || repeat('[', 200) || repeat(']', 200) || '}')::jsonb, \
+         revision = revision + 1 WHERE id = 'svc_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let undecodable = |result: Result<_, RegistryError>| {
+        matches!(
+            result,
+            Err(RegistryError::Other(sqlx::Error::ColumnDecode { .. }))
+        )
+    };
+    let identity = registry::get_service_identity(&pool, "ten_a", "svc_1").await;
+    assert!(undecodable(identity.map(drop)));
+    let create = pending(&pool, &ids, &Write::Create(delegation("grant-d1"))).await;
+    let applied = applied_grant(prepare_and_approve(&pool, &create).await);
+    assert_eq!(
+        (applied.mode, applied.target_service_id.as_deref()),
+        (GrantMode::Delegation, Some("svc_1"))
+    );
+    assert_eq!(grant(&pool, &applied.id).await, Some(applied));
+    let identity = registry::get_service_identity(&pool, "ten_a", "svc_1").await;
+    assert!(undecodable(identity.map(drop)));
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_mode_follows_the_policy_and_the_requesters_roles() {
@@ -2043,11 +2174,17 @@ async fn an_approve_takes_the_tenant_row_before_its_domain_rows() {
     applied_grant(approve_in(&mut held, KEY_SEC2, &prepared, &echo(&create), 10).await);
     assert!(conflicts(&pool, "tenant", "ten_a", "FOR NO KEY UPDATE").await);
     assert!(!conflicts(&pool, "tenant", "ten_a", "FOR SHARE").await);
+    // `FOR NO KEY UPDATE`, not `FOR UPDATE`: the insert's foreign-key
+    // checks take `FOR KEY SHARE`, which conflicts with `FOR UPDATE` only,
+    // so only the approve's own `FOR SHARE` makes this probe wait.
     for (table, id) in [
         ("principal_binding", "bnd_off"),
         ("resource_server", "rs_1"),
     ] {
-        assert!(conflicts(&pool, table, id, "FOR UPDATE").await, "{table}");
+        assert!(
+            conflicts(&pool, table, id, "FOR NO KEY UPDATE").await,
+            "{table}"
+        );
         assert!(!conflicts(&pool, table, id, "FOR SHARE").await, "{table}");
     }
     let (delete_pid, delete) = spawn_delete_binding(&pool, 14, KEY_BOTH_A, "bnd_off").await;

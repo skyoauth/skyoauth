@@ -170,6 +170,16 @@ fn read_object_text(value: &Value) -> Option<JsonObject> {
     serde_json::from_str(value.as_str()?).ok()
 }
 
+/// Whether `object`, written as a plan writes it ([`object_text`]), reads
+/// back through the reader the approve uses ([`read_object_text`]). False
+/// for an object nested to `serde_json`'s recursion limit (128 levels,
+/// the object itself the first) or deeper: a library caller can build one,
+/// but no plan could hold it, and no strict reader could read it back once
+/// stored. The admin routes parse a body with that same limit.
+pub(crate) fn readable_in_plan(object: &JsonObject) -> bool {
+    read_object_text(&Value::String(object_text(object))).is_some()
+}
+
 /// A revision: an integer of at least 1.
 fn read_revision(value: &Value) -> Option<i64> {
     value.as_i64().filter(|revision| *revision >= 1)
@@ -1294,6 +1304,34 @@ mod tests {
             edit(&mut plan);
             assert_eq!(CreateGrantPlan::from_plan(&plan), None, "edit {n}");
         }
+    }
+
+    /// An object nested 127 levels (itself the first) reads back from a
+    /// plan; one nested 128 levels, `serde_json`'s recursion limit, does
+    /// not, and a plan holding it would not parse.
+    #[test]
+    fn a_plan_reads_back_constraints_nested_up_to_127_levels() {
+        let nested = |levels: usize| {
+            let mut value = Value::Object(JsonObject::new());
+            for _ in 1..levels {
+                value = json!({ "a": value });
+            }
+            object(value)
+        };
+        assert!(readable_in_plan(&nested(1)));
+        assert!(readable_in_plan(&nested(127)));
+        assert!(!readable_in_plan(&nested(128)));
+        let mut plan = create_plan().to_plan();
+        plan.insert(
+            "resource_constraints".into(),
+            Value::String(object_text(&nested(127))),
+        );
+        assert!(CreateGrantPlan::from_plan(&plan).is_some());
+        plan.insert(
+            "resource_constraints".into(),
+            Value::String(object_text(&nested(128))),
+        );
+        assert_eq!(CreateGrantPlan::from_plan(&plan), None);
     }
 
     /// A create plan carries exactly one stored object per distinct ID its
