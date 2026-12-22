@@ -163,9 +163,7 @@ async fn tenancy() -> Tenancy {
         bodies: PrivateDir::new(),
         files: Cell::new(0),
     };
-    let (_, run) = tenancy.toggle(true, 1).await;
-    assert_eq!(run.code, 0, "the gate on: {run:?}");
-    assert_eq!(tenancy.policy().await["widening_second_approver"], true);
+    tenancy.toggle(true, 1).await;
     tenancy
 }
 
@@ -196,10 +194,6 @@ impl Tenancy {
             None => INSTANCE_OPERATION.replace("{operation}", id),
         };
         serde_json::from_str(&self.raw(SECOND, &uri).await).unwrap()
-    }
-
-    async fn policy(&self) -> Value {
-        serde_json::from_str(&self.raw(SECOND, INSTANCE_SECURITY_POLICY).await).unwrap()
     }
 
     /// `run` is a pending write of `kind` by `adm_<leaf>` at
@@ -271,9 +265,10 @@ impl Tenancy {
     }
 
     /// `OTHER`'s binary requests the toggle to `on` at the policy's
-    /// `revision` (acknowledged when off), and `SECOND`'s approves it: the
-    /// pending operation and the approve's run.
-    async fn toggle(&self, on: bool, revision: i64) -> (Value, Run) {
+    /// `revision` (acknowledged when off), pending, and `SECOND`'s approves
+    /// it ([`Tenancy::approved`]): the policy applied has the gate `on` at
+    /// `revision` plus one.
+    async fn toggle(&self, on: bool, revision: i64) {
         let (value, revision_text) = (on.to_string(), revision.to_string());
         let mut more = vec![
             "--widening-second-approver",
@@ -289,7 +284,12 @@ impl Tenancy {
             .run(&["instance-security-policy", "update"], &more);
         let kind = "instance_security_policy_update";
         let operation = self.pending(&run, None, (OTHER, kind, revision)).await;
-        (operation.clone(), approve(&self.approver, &operation, &[]))
+        assert_eq!(plan(&operation)["widening_second_approver"], on);
+        let policy = self
+            .approved(&operation, None, INSTANCE_SECURITY_POLICY)
+            .await;
+        let gate = (&policy["widening_second_approver"], &policy["revision"]);
+        assert_eq!(gate, (&json!(on), &json!(revision + 1)), "{policy}");
     }
 
     /// `leaf`'s `trust-sources create` of [`source_text`] `name`, with
@@ -894,25 +894,8 @@ async fn a22_pos_the_binary_reads_and_toggles_the_instance_security_policy() {
 
     for (on, revision) in [(false, 2), (true, 3)] {
         let before = ledger(&stage.pool).await;
-        let (operation, run) = tenancy.toggle(on, revision).await;
+        tenancy.toggle(on, revision).await;
         let body = tenancy.raw(SECOND, INSTANCE_SECURITY_POLICY).await;
-        let policy: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            (&policy["widening_second_approver"], &policy["revision"]),
-            (&json!(on), &json!(revision + 1))
-        );
-        assert_eq!(
-            run,
-            Run {
-                code: 0,
-                stdout: format!(
-                    "operation_id: {}\nobject: {body}\nresult: applied\n",
-                    operation["id"]
-                ),
-                stderr: review(&operation),
-            }
-        );
-        assert_eq!(plan(&operation)["widening_second_approver"], on);
         assert_eq!(
             changed_tables(&before, &ledger(&stage.pool).await),
             [
