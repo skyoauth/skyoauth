@@ -390,17 +390,19 @@
 //!   [`crate::admin::egress`] call them (inferred, as above);
 //! - the service identity writers `create_service_identity`,
 //!   `update_service_identity`, `add_service_identity_resource_server` and
-//!   `remove_service_identity_resource_server`, and the grant writers
-//!   `create_service_grant`, `update_service_grant` and
-//!   `delete_service_grant`, also `pub(crate)`: only the audited,
-//!   authorized writes of [`crate::admin::workload`] call them, the grant
-//!   writes through the D3 gate (inferred, as above);
-//! - the other writers of the principal binding, grant and trust keyset
-//!   tables: `create_principal_binding`, `update_principal_binding`,
-//!   `add_service_grant_binding`, `remove_service_grant_binding`,
-//!   `add_service_grant_resource_server`,
-//!   `remove_service_grant_resource_server`, `create_trust_keyset` and
-//!   `update_trust_keyset`, `pub(super)` with no caller in the crate, so
+//!   `remove_service_identity_resource_server`, the grant writers
+//!   `create_service_grant`, `update_service_grant`,
+//!   `delete_service_grant`, `add_service_grant_binding`,
+//!   `remove_service_grant_binding`, `add_service_grant_resource_server`
+//!   and `remove_service_grant_resource_server` (the list writers since
+//!   S3c-2), and the principal binding writers `create_principal_binding`,
+//!   `update_principal_binding` and `delete_principal_binding` (S3c-1),
+//!   also `pub(crate)`: only the audited, authorized writes of
+//!   [`crate::admin::workload`] call them, the grant and binding writes that
+//!   widen through the D3 gate (inferred, as above);
+//! - the other writers of the trust keyset table: `create_trust_keyset`
+//!   and `update_trust_keyset`, `pub(super)` with no caller in the crate,
+//!   so
 //!   each carries the `expect(dead_code)` that `update_admin_role_binding`
 //!   carried before S5b (inferred: the narrowest visibility; the
 //!   follow-up of the same survey; the scenario tests under
@@ -487,9 +489,10 @@ pub use assertion::{
     Consumption, MAX_ASSERTION_SET, NewConsumedAssertion, consume_assertion, consume_assertion_set,
 };
 pub use audience::{
-    get_audience_tenant_assignment, get_resource_action, get_resource_server,
-    get_resource_server_checker, list_audience_tenant_assignments, list_resource_actions,
-    list_resource_server_checkers, list_resource_servers,
+    get_audience_tenant_assignment, get_audience_tenant_assignment_rendered, get_resource_action,
+    get_resource_server, get_resource_server_checker, get_resource_server_rendered,
+    list_audience_tenant_assignments, list_resource_actions, list_resource_server_checkers,
+    list_resource_servers,
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
@@ -525,14 +528,18 @@ pub(crate) use events::{append_audit_event, push_string};
 // The audit sink forwarder's read (D6b).
 pub(crate) use events::{first_oversized_event, read_events_after};
 pub use grant::{
-    get_principal_binding, get_service_grant, get_service_identity, list_principal_bindings,
-    list_service_grants, list_service_identities,
+    get_principal_binding, get_service_grant, get_service_grant_rendered, get_service_identity,
+    get_service_identity_rendered, list_principal_bindings, list_service_grants,
+    list_service_identities,
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
 pub(crate) use grant::{
-    add_service_identity_resource_server, create_service_grant, create_service_identity,
-    delete_service_grant, remove_service_identity_resource_server, update_service_grant,
+    add_service_grant_binding, add_service_grant_resource_server,
+    add_service_identity_resource_server, create_principal_binding, create_service_grant,
+    create_service_identity, delete_principal_binding, delete_service_grant,
+    remove_service_grant_binding, remove_service_grant_resource_server,
+    remove_service_identity_resource_server, update_principal_binding, update_service_grant,
     update_service_identity,
 };
 pub use instance::{
@@ -550,11 +557,12 @@ pub use model::{
     NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
     NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant,
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
-    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, ReplayMode, ResourceAction,
-    ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
-    ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges, ServiceIdentity,
-    ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset, TrustKeysetChanges,
-    TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind, UnknownValue,
+    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, Rendered, ReplayMode,
+    ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
+    ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset,
+    TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind,
+    UnknownValue,
 };
 pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
 pub use operation::{
@@ -614,6 +622,11 @@ pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
 pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant};
+// Crate-private: the locked reads of the gated grant writes of
+// `crate::admin` and their approve (`crate::operation`).
+pub(crate) use audience::read_resource_servers;
+pub(crate) use grant::lock_principal_bindings_shared;
+pub(crate) use tenant::lock_principal_shared;
 pub use trust::{
     IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
     count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,

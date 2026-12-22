@@ -5,9 +5,9 @@
 //! nothing the database does not, authorize no one and append no audit
 //! event. This module is the write path above them for the workload
 //! provisioning objects of M1a ([`workload`]): tenants, workload and service
-//! principals, service identities with their audiences, service grants,
-//! resource servers, audience tenant assignments, checkers with their tenant
-//! sets, and resource actions; for the instance-global
+//! principals, service identities with their audiences, principal bindings,
+//! service grants, resource servers, audience tenant assignments, checkers
+//! with their tenant sets, and resource actions; for the instance-global
 //! egress allowlist ([`egress`]; see "Egress allowlist"); and for operators,
 //! their credentials and their role bindings ([`operator`], S5b, whose own
 //! docs give its gate, its pending operations (S5c), its last-admin refusal
@@ -22,22 +22,24 @@
 //!    write succeeds (see "Errors and rollback" for an `Err`); an egress
 //!    entry create or enable, which is widening, then passes the gate's
 //!    acknowledgement and policy steps (see "Egress allowlist"), and so
-//!    does a widening grant write, after step 3 (see "D3 and the grant
-//!    writes");
+//!    does a widening grant or binding write, after step 3 (see "D3 and the
+//!    grant and binding writes");
 //! 3. for an update, reads the stored row and checks the caller's expected
 //!    revision (IR-022), and the compare-and-set of the write checks it
-//!    again; [`workload::disable_tenant`] and the checker tenant set
-//!    changes ([`workload::add_resource_server_checker_tenant`],
-//!    [`workload::remove_resource_server_checker_tenant`]) and the service
-//!    identity audience changes
-//!    ([`workload::add_service_identity_resource_server`],
-//!    [`workload::remove_service_identity_resource_server`]) read no stored
-//!    row and rely on that compare-and-set alone, and so do
+//!    again; [`workload::disable_tenant`] and the removals from a checker's
+//!    tenants ([`workload::remove_resource_server_checker_tenant`]) and
+//!    from a service identity's audiences
+//!    ([`workload::remove_service_identity_resource_server`]) read no
+//!    stored row and rely on that compare-and-set alone, and so do
 //!    [`egress::enable_egress_entry`] and [`egress::disable_egress_entry`],
 //!    which change only `status` and need no stored column before it (an
 //!    enable applied at once checks the destination of the row it returns;
 //!    a pending one reads the stored row for its plan, see "Egress
-//!    allowlist");
+//!    allowlist"); the additions to those two sets
+//!    ([`workload::add_resource_server_checker_tenant`],
+//!    [`workload::add_service_identity_resource_server`]) read the owner's
+//!    revision with the set's count and return a missing or stale owner
+//!    after the tenant check (see "List sets");
 //! 4. for a create, takes the new object's ID from the [`IdGenerator`]
 //!    the request carries (IR-020, IR-022; T10.2), never from the caller,
 //!    after every check of the request's input (a checker's key is derived
@@ -49,8 +51,28 @@
 //!    [`workload::disable_service_grant`], one statement
 //!    of its own that sets only `status` and `revision`, so the other
 //!    columns are not read into Rust and written back (a `jsonb` number an
-//!    `f64` cannot hold is kept as stored); the egress entry writers'
+//!    `f64` cannot hold is kept as stored); these four and the list
+//!    removals ([`workload::remove_service_identity_resource_server`],
+//!    [`workload::remove_service_grant_binding`],
+//!    [`workload::remove_service_grant_resource_server`]) read the stored
+//!    row (step 3, if they read one) and their answer with the object's
+//!    free-form `jsonb` member rendered from its text
+//!    ([`Rendered`](crate::persistence::registry::Rendered), the trust
+//!    sources' rule), so a stored member that does not decode (nesting of
+//!    128 levels or more: only a row written
+//!    outside the service holds one) stops none of these incident writes
+//!    (a number beyond `f64` range is clamped and still renders; `rendered`
+//!    is false only for a member that still fails to parse after clamping,
+//!    which is then replaced by its default), and their answer's
+//!    `rendered` is false for such a member (the list additions, widening
+//!    and no incident path, read it strictly, so such a member refuses
+//!    them); the egress entry writers'
 //!    registry status update sets only those two columns too;
+//!    [`workload::disable_principal_binding`] writes the stored columns
+//!    back through the registry writer, since a binding's `jsonb` holds
+//!    only strings, which read back exactly; a binding delete first locks
+//!    the binding and reads its references (see "D3 and the grant and
+//!    binding writes");
 //! 6. appends the write's audit event, whose ID the generator gives too,
 //!    and returns the row with the stored event ([`Audited`]).
 //!
@@ -90,14 +112,15 @@
 //!   2026-11-21 that only workload and service principals change through
 //!   this path); a service principal create, with its service identity
 //!   ([`workload::create_service_principal`]), a service identity update,
-//!   disable and audience change, and a service grant create, update,
-//!   disable and delete (identity-registry section 1, "Tenant (scoped
-//!   roles)": service principals and grants are tenant-owned; public-api
-//!   section 7.1, `/admin/v1/tenants/{tenant}/services` and
-//!   `/grants`). A grant write asks in the same locked lookup whether the
-//!   operator also holds instance `security_admin`, which only
-//!   `single_actor_mode` needs (see "D3 and the grant writes"); only the
-//!   `trust_admin` authorizes it.
+//!   disable and audience change, a service grant create, update,
+//!   disable and delete, and a principal binding create, update, disable
+//!   and delete (identity-registry section 1, "Tenant (scoped roles)":
+//!   service principals, bindings and grants are tenant-owned; public-api
+//!   section 7.1, `/admin/v1/tenants/{tenant}/services`, `/bindings` and
+//!   `/grants`). A grant or binding write that may be gated asks in the
+//!   same locked lookup whether the operator also holds instance
+//!   `security_admin`, which only `single_actor_mode` needs (see "D3 and
+//!   the grant and binding writes"); only the `trust_admin` authorizes it.
 //!
 //! Every miss is the one [`AdminWriteError::Unauthorized`]: an unknown
 //! credential, a revoked or disabled one, a disabled operator, no binding
@@ -156,6 +179,12 @@
 //! | [`workload::update_service_grant`] | the grant's | only disable-only |
 //! | [`workload::disable_service_grant`] | the grant's | allowed |
 //! | [`workload::delete_service_grant`] | the grant's | refused: a delete is not disable-only |
+//! | [`workload::add_service_grant_binding`], [`workload::add_service_grant_resource_server`] | the grant's | refused: adding a binding or an audience widens the grant |
+//! | [`workload::remove_service_grant_binding`], [`workload::remove_service_grant_resource_server`] | the grant's | allowed: removing one narrows |
+//! | [`workload::create_principal_binding`] | the binding's | refused, a disabled binding too |
+//! | [`workload::update_principal_binding`] | the binding's | only disable-only |
+//! | [`workload::disable_principal_binding`] | the binding's | allowed |
+//! | [`workload::delete_principal_binding`] | the binding's | refused: a delete is not disable-only |
 //! | [`operator::create_role_binding`] of a tenant role or a tenant `auditor` | the binding's | refused (the lead, 2026-12-04, R5) |
 //! | [`operator::enable_role_binding`] of a tenant binding | the binding's | refused (R5) |
 //! | [`operator::disable_role_binding`] of a tenant binding | the binding's | allowed: it checks no tenant |
@@ -185,18 +214,20 @@
 //! compares its scopes and constraint ceiling the same way, and its name
 //! as text; a grant update its scopes, default scopes and constraints the
 //! same way, and its name, `max_ttl`, `valid_until` (to the microsecond the
-//! registry stores) and `activation_state` as values.
+//! registry stores) and `activation_state` as values. A binding update
+//! compares its name, profile and claim match policy as values: the policy
+//! is a map of strings, whose `jsonb` equality is the map's.
 //!
 //! # Audit events
 //!
-//! One event per write, last, with outcome `success` (a widening egress or
-//! grant write's is the gate's, see "Egress allowlist" and "D3 and the
-//! grant writes"), the authorized
+//! One event per write, last, with outcome `success` (a widening egress,
+//! grant or binding write's is the gate's, see "Egress allowlist" and "D3
+//! and the grant and binding writes"), the authorized
 //! operator as actor (`{"type": "operator", "id": <admin_id>}`) and the
 //! written object's ID as `object_id`, with no previous revision and the
 //! new row's revision for a create, the expected revision and no new one
-//! for a grant delete, and the expected and the new revision for every
-//! other write. A service principal create appends two events, the
+//! for a grant or binding delete, and the expected and the new revision for
+//! every other write. A service principal create appends two events, the
 //! principal's and then the service identity's, with the one ID as
 //! `object_id`. The action is the table's verb of
 //! [`AUDIT_ACTIONS`] (identity-registry IR-059): `<resource>.create` for a
@@ -211,8 +242,8 @@
 //! tenant set, which advances the checker's revision (inferred: the
 //! classification, the verb of a no-op write and of a repeated disable);
 //! `service_identity.update` for a change of an identity's audiences.
-//! Principal, service identity and grant events carry their tenant as
-//! `tenant_id`; the events
+//! Principal, service identity, grant and binding events carry their tenant
+//! as `tenant_id`; the events
 //! of the instance-owned objects (tenants, resource servers, assignments,
 //! checkers, actions, egress entries) are instance events, with no tenant
 //! (lead decision, 2026-11-24: they are writes of instance
@@ -258,6 +289,14 @@
 //! | [`workload::update_service_grant`] | `service_grant.enable` or `service_grant.disable` when status-only, else `service_grant.update` | the grant's |
 //! | [`workload::disable_service_grant`] | `service_grant.disable`, also when already disabled | the grant's |
 //! | [`workload::delete_service_grant`] | `service_grant.delete` | the grant's |
+//! | [`workload::add_service_grant_binding`] | `service_grant.update` | the grant's |
+//! | [`workload::remove_service_grant_binding`] | `service_grant.update` | the grant's |
+//! | [`workload::add_service_grant_resource_server`] | `service_grant.update` | the grant's |
+//! | [`workload::remove_service_grant_resource_server`] | `service_grant.update` | the grant's |
+//! | [`workload::create_principal_binding`] | `principal_binding.create`, enabled or disabled | the binding's |
+//! | [`workload::update_principal_binding`] | `principal_binding.enable` or `principal_binding.disable` when status-only, else `principal_binding.update` | the binding's |
+//! | [`workload::disable_principal_binding`] | `principal_binding.disable`, also when already disabled | the binding's |
+//! | [`workload::delete_principal_binding`] | `principal_binding.delete` | the binding's |
 //! | [`operator::enroll_operator`] | `admin_identity.create`, then `admin_credential.create` | none |
 //! | [`operator::add_operator_credential`] | `admin_credential.create` | none |
 //! | [`operator::disable_operator`] | `admin_identity.disable` | none |
@@ -431,10 +470,27 @@
 //! allowlist"), then only its own: the insert's unique index entry, or the
 //! entry row `FOR NO KEY UPDATE` by its compare-and-set, then the audit
 //! head; a pending create or enable takes none of its own, only the audit
-//! head. A widening grant write takes the policy row `FOR SHARE` after the
-//! operator rows and the stored row and before the tenant row; a grant
-//! delete locks the grant `FOR UPDATE` at the expected revision and then
-//! deletes its binding and audience rows and the grant, in one statement.
+//! head. A widening grant or binding write takes the policy row `FOR SHARE`
+//! after the operator rows and the stored row and before the tenant row; a
+//! grant delete locks the grant `FOR UPDATE` at the expected revision and
+//! then deletes its binding and audience rows and the grant, in one
+//! statement; a binding delete locks the binding `FOR UPDATE` at the
+//! expected revision after the tenant row, reads its references in a
+//! statement of its own, then deletes it; a grant list-set change takes,
+//! after the tenant row, the grant row by its compare-and-set and then, for
+//! an addition, the foreign-key checks' `FOR KEY SHARE` on the binding or
+//! the assignment and, for an audience, the `0010` guard's assignment
+//! `FOR SHARE`, in one statement, as the service identity audience
+//! addition does. A pending grant create takes, after the tenant row, its
+//! audiences' assignments `FOR SHARE`, then its bindings `FOR SHARE`, and
+//! reads its actor, its target's service principal and its resource
+//! servers without a lock; a pending update or delete takes no domain row
+//! after the tenant; each then appends the operation's event (the tenant
+//! `FOR KEY SHARE`, the audit head) and inserts the operation. The approve
+//! of each takes its locks in the same order ("Pending grant writes"). The
+//! tenant row stays the first domain row each takes, as
+//! the lock order of the gated tenant writes asks
+//! (`docs/proposals/workload-admin-routes.md`, "Locks (S3c-0)").
 //! An operator write's order is in [`operator`], "Order and locks".
 //!
 //! # Errors and rollback
@@ -456,23 +512,35 @@
 //! `Display` and `Debug` of an [`AdminWriteError`] never contain an ID, a
 //! public identity, a name or another value of the request.
 //!
-//! # D3 and the grant writes
+//! # D3 and the grant and binding writes
 //!
 //! D3 of the M1a plan is the widening rule (the user, 2026-11-27, relayed
 //! by the lead; tasks section 13, "D3 widening rule"): a write is widening
 //! if it can make some request succeed that failed before, and of the
 //! writes it classifies only those IR-052 names wait for a second
-//! approver. Of this module's writes, IR-052 names the grant writes:
+//! approver. Of this module's writes, IR-052 names the grant and binding
+//! writes:
 //!
 //! - **Gated** while `widening_second_approver` is on: a grant create
 //!   ([`workload::create_service_grant`]), enabled or disabled, but a
 //!   dormant impersonation one; a grant update that is not disable-only,
 //!   an enable and a write that changes nothing included
-//!   ([`workload::update_service_grant`]); the delete of a disabled grant
+//!   ([`workload::update_service_grant`]); the addition of a binding or an
+//!   audience to a grant ([`workload::add_service_grant_binding`],
+//!   [`workload::add_service_grant_resource_server`]; a grant update,
+//!   ruled 2026-12-04, IR-052; D3 and R1 of
+//!   `docs/proposals/workload-admin-routes.md`); the delete of a disabled grant
 //!   that is not an impersonation grant ([`workload::delete_service_grant`];
 //!   D3: "DELETE of a disabled, unreferenced binding or grant"; nothing in
 //!   the schema references a grant but its own binding and audience rows,
-//!   so such a grant is unreferenced, inferred). They take the gate's
+//!   so such a grant is unreferenced, inferred); a binding create
+//!   ([`workload::create_principal_binding`]), enabled or disabled (inferred:
+//!   as a grant create; D3 names "binding create" with no exception); a
+//!   binding update that is not disable-only, an enable and a write that
+//!   changes nothing included ([`workload::update_principal_binding`];
+//!   removing an optional predicate widens a binding, ADR-016 item 2); and
+//!   the delete of a disabled, unreferenced binding
+//!   ([`workload::delete_principal_binding`]). They take the gate's
 //!   request steps 3 and 4 after the authorization and the stored row's
 //!   revision check, as the egress create and enable do ("Egress
 //!   allowlist"): without `acknowledge_widening`,
@@ -481,13 +549,20 @@
 //!   the mode table: the toggle off applies the write with outcome
 //!   `success_widening` (D23); on, under `single_actor_mode` and for a
 //!   `trust_admin` that also holds instance `security_admin` (Q4), with
-//!   `success_single_actor`; otherwise the write would be a pending
-//!   operation, and a grant write has no operation kind yet, so it is
-//!   [`AdminWriteError::SecondApproverRequired`]: nothing written, no ID
-//!   taken.
+//!   `success_single_actor`; otherwise the write is a pending operation.
+//!   A grant create, update or delete goes pending, as
+//!   `service_grant_create`, `service_grant_update` or
+//!   `service_grant_delete` (S3c-3a; see "Pending grant writes"). The
+//!   addition of a binding or an audience to a grant and a binding write
+//!   have no operation kind yet (the next part of S3c-3a and S3c-3b add
+//!   them), so each is [`AdminWriteError::SecondApproverRequired`]:
+//!   nothing written, no ID taken.
 //! - **Applied directly**, with outcome `success` and no gate step: a
-//!   disable-only grant update and [`workload::disable_service_grant`] (a
-//!   soft disable is fail-safe and not widening, ADR-008 item 3); the
+//!   disable-only grant or binding update, [`workload::disable_service_grant`]
+//!   and [`workload::disable_principal_binding`] (a soft disable is
+//!   fail-safe and not widening, ADR-008 item 3); the removal of a binding
+//!   or an audience from a grant ([`workload::remove_service_grant_binding`],
+//!   [`workload::remove_service_grant_resource_server`]; it narrows); the
 //!   create of a dormant impersonation grant (mode `impersonation`,
 //!   `disabled` and `requires_reapproval`, the only form `0004` stores one
 //!   in; any other impersonation input is gated and then refused by the
@@ -503,28 +578,128 @@
 //!   not in IR-052's list either and are not gated.
 //!
 //! A grant update or delete of an impersonation grant (never updated,
-//! `0009`; never deleted, `0006`), and the delete of an enabled grant, are
+//! `0009`; never deleted, `0006`), and the delete of an enabled grant or
+//! binding (`0006`), are
 //! [`RegistryError::Guard`], checked on the stored row before the gate, so
-//! they write nothing whatever the mode. Not done here: the grant's binding
-//! and audience set changes (the registry has the writers; whether an
-//! audience addition is a "grant update" that D3 gates, ruled 2026-12-04:
-//! it is gated as a grant update, IR-052).
+//! they write nothing whatever the mode; so is every change of an
+//! impersonation grant's binding or audience set (`0009` freezes both),
+//! an addition and a removal alike.
 //!
-//! A pending grant write would create an `administrative_operation`, so it
-//! must take its locks as steps 1 to 3 of "What 0005 adds" in the
-//! migrations README prescribe: every row the operation references or the
-//! write updates `FOR NO KEY UPDATE`, the tables in that section's fixed
-//! order, before the audit head. The tenant step of this module is not in
-//! that order: it locks the tenant row `FOR SHARE`, before the domain rows.
-//! The pending path must reconcile the two (inferred: take the tenant row
-//! once, in its place in the `0005` order and in the mode that order asks
-//! for, not `FOR SHARE` first and stronger later, since two writes that
-//! each hold it `FOR SHARE` and then ask for more deadlock, `40P01`), and
-//! the migrations README's lock order with it. An egress entry write that
+//! A grant list-set change reads the stored grant and checks its revision
+//! and mode as an update does (a removal reads it, and its answer, with
+//! `resource_constraints` rendered, an addition strictly: see step 5 of
+//! the overview); an addition then checks the list-set bound
+//! (see "List sets") and passes the gate; then the tenant row
+//! `FOR SHARE`, the registry's list statement and a read of the written
+//! grant for the event. The removal of a grant's last binding is refused
+//! by the deferred trigger of `0004` at the caller's commit, not by the
+//! write ([`RegistryError::Guard`] once mapped with
+//! [`RegistryError::from`]; the proposal's "409 conflict at commit"), so
+//! a removal and an addition of another binding in one transaction may
+//! replace the last binding.
+//!
+//! **The binding delete's references**
+//! (`docs/proposals/workload-admin-routes.md`, "The binding delete"). A
+//! binding is deleted only when disabled and unreferenced (ADR-008 item 3;
+//! public-api section 7.1: "no grant, approval or audit-required record
+//! references it"). The database checks the status (`0006`) and a grant's
+//! binding row (its foreign key); the rest is the service's. After the
+//! gate and the tenant row, [`workload::delete_principal_binding`] locks
+//! the binding `FOR UPDATE` at the expected revision and then reads, in a
+//! statement of its own, a grant's binding row naming it and an open
+//! operation of the tenant (neither consumed nor revoked, an expired one
+//! included) of kind `service_grant_create` whose plan's
+//! `allowed_binding_ids` holds it or `service_grant_binding_add` whose
+//! plan's `binding_id` is it. The delete's own operation is never a
+//! reference (its kind names no binding in a referencing member). A
+//! reference is
+//! [`RegistryError::Guard`] (inferred: the stored state's refusal, as the
+//! `0006` guard's of an enabled binding). The binding's own audit events
+//! name it as their object and are no reference (inferred: its create
+//! event would otherwise forbid every delete).
+//!
+//! **Pending grant writes** (S3c-3a of
+//! `docs/proposals/workload-admin-routes.md`, "The pending path"). A
+//! pending grant create, update or delete runs the direct write's steps up
+//! to the gate (the authorization, the stored row and its guards, the
+//! list-set bound, the acknowledgement, the policy row and the mode), then
+//! the tenant row `FOR SHARE`, enabled; a create then checks as reads what
+//! its insert would leave to the database (each audience's assignment and
+//! each named binding `FOR SHARE`, the actor and the target without a
+//! lock). It writes no grant row: its `administrative_operation` of the
+//! tenant, requested by the `trust_admin`, holds a plan that shows the
+//! approver what it approves (the crate-private `grant_plan` module of
+//! [`crate::operation`]), and its one event is
+//! `administrative_operation.create` (the requester as actor, the
+//! operation as `object_id`, revisions none and 1, outcome `success`, in
+//! the tenant). Another instance `security_admin` approves it on the
+//! tenant path ([`crate::operation::approve_operation`]), which reads the
+//! tenant and every stored object of the plan again under its lock and
+//! applies the plan with the direct write's registry write and event (the
+//! crate-private `apply_grant_create`, `apply_grant_update` and
+//! `apply_grant_delete`, shared by both paths). A dormant impersonation
+//! create and a disable-only update stay direct. The delete reads the
+//! stored grant strictly, applied or pending (see
+//! [`workload::delete_service_grant`]).
+//!
+//! A pending grant or binding write creates an
+//! `administrative_operation` (a binding write from S3c-3b). It
+//! keeps the tenant step of this module (see "Order and locks") in its
+//! place and mode: the tenant row `FOR SHARE`, once, after the operator
+//! rows, the policy row and, at an approve, the operation row, and before
+//! every `0002` to `0004` domain row, never later in a stronger mode
+//! (S3c-0 of `docs/proposals/workload-admin-routes.md`). That is the
+//! amended, documented exception to step 1 of "What 0005 adds" in the
+//! migrations README, which orders the `0002` to `0004` tables by name
+//! (`tenant` after `principal_binding` and `service_grant`) and locks
+//! `FOR NO KEY UPDATE`; the README states the whole order of the gated
+//! tenant writes there ("The order of the gated tenant writes"), every
+//! table with its row mode, its other exceptions (the policy row
+//! `FOR SHARE` before the domain rows; a trust source's egress entries
+//! after its source row) and its two-connection tests: what they pin is
+//! that the tenant row is taken `FOR SHARE` once and never upgraded, since
+//! an upgrade deadlocks (`40P01`). `FOR SHARE`, not
+//! `FOR NO KEY UPDATE`: neither conflicts with the `FOR KEY SHARE` of a
+//! foreign-key check or of the audit append, and two gated writes in one
+//! tenant hold it together; a tenant status write waits for them, or they
+//! for it, before they hold a domain row. The domain rows then keep that
+//! section's order and modes: the assignments and the bindings the write
+//! checks `FOR SHARE`, by table name and key, then its target row as the
+//! direct write takes it (a delete `FOR UPDATE`), then the audit head and
+//! the operation. An egress entry write that
 //! creates an operation must also lock no `trust_source` row (the `0011`
 //! README notes and [`crate::trust::source`], "Order and locks": a source
 //! update holds its row and then takes the entry `FOR SHARE`); it may list
 //! the affected sources without a lock after its entry `UPDATE`.
+//!
+//! # List sets
+//!
+//! Every list set (a grant's bindings, a grant's audiences, a service
+//! identity's audiences, a checker's tenants) holds at most
+//! [`MAX_LIST_SET_MEMBERS`] (1,024) members
+//! (`docs/proposals/workload-admin-routes.md`, "Conventions every new route
+//! keeps"). A create whose input set is larger
+//! ([`workload::create_service_grant`], [`workload::create_service_principal`])
+//! is [`AdminWriteError::ListSetTooLarge`], checked after the authorization
+//! and before the gate, the tenant check and the ID; an addition to a set
+//! that already holds the bound
+//! ([`workload::add_service_grant_binding`],
+//! [`workload::add_service_grant_resource_server`],
+//! [`workload::add_service_identity_resource_server`],
+//! [`workload::add_resource_server_checker_tenant`]) is
+//! [`AdminWriteError::ListSetFull`], checked after the stored row's checks
+//! and before the gate and the tenant check. Both write nothing and take
+//! no ID. An addition counts the set only at the revision it writes from:
+//! it reads the owner's revision and the count in one statement (a grant's
+//! from the stored grant), and a missing owner or one at another revision
+//! is `NotFound` or `StaleRevision` (for an identity or a checker after the
+//! tenant check, where the compare-and-set reported them), never a write
+//! at a revision the count did not see; a set that grows after the count
+//! advances the owner's revision, so the addition's compare-and-set is
+//! `StaleRevision`. A removal is never refused by the bound. The bound is not
+//! enforced by the schema: the registry writers and the database accept a
+//! larger set, and a set the registry writers grew past it stays readable
+//! and can shrink.
 //!
 //! # Not done here
 //!
@@ -585,6 +760,14 @@
 //!   `single_actor_mode` and sink columns; no egress mirror has landed,
 //!   and none would be these writers. Nothing here bumps a revision for
 //!   one.
+//! - A pending binding write, a pending addition of a binding or an
+//!   audience to a grant, and their approves
+//!   (`docs/proposals/workload-admin-routes.md`, S3c-3a's
+//!   `service_grant_binding_add` and `service_grant_audience_add`, and
+//!   S3c-3b): with the gate on and no single actor, each is
+//!   [`AdminWriteError::SecondApproverRequired`]. The binding delete's
+//!   reference check already reads a `service_grant_binding_add`
+//!   operation's `binding_id`.
 //!
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`AUDIT_ACTIONS`]: crate::persistence::registry::AUDIT_ACTIONS
@@ -620,18 +803,21 @@ pub use operator::{
     revoke_operator_credential,
 };
 pub use workload::{
-    ActionCreate, AssignmentCreate, CheckerChanges, CheckerCreate, GrantCreate, PrincipalCreate,
-    ResourceServerCreate, ServiceCreate, ServiceCreated, TenantCreate,
-    add_resource_server_checker_tenant, add_service_identity_resource_server,
-    create_audience_tenant_assignment, create_resource_action, create_resource_server,
-    create_resource_server_checker, create_service_grant, create_service_principal, create_tenant,
-    create_workload_principal, delete_service_grant, disable_audience_tenant_assignment,
-    disable_principal, disable_resource_action, disable_resource_server,
+    ActionCreate, AssignmentCreate, BindingCreate, CheckerChanges, CheckerCreate, GrantCreate,
+    MAX_LIST_SET_MEMBERS, PrincipalCreate, ResourceServerCreate, ServiceCreate, ServiceCreated,
+    TenantCreate, add_resource_server_checker_tenant, add_service_grant_binding,
+    add_service_grant_resource_server, add_service_identity_resource_server,
+    create_audience_tenant_assignment, create_principal_binding, create_resource_action,
+    create_resource_server, create_resource_server_checker, create_service_grant,
+    create_service_principal, create_tenant, create_workload_principal, delete_principal_binding,
+    delete_service_grant, disable_audience_tenant_assignment, disable_principal,
+    disable_principal_binding, disable_resource_action, disable_resource_server,
     disable_resource_server_checker, disable_service_grant, disable_service_identity,
-    disable_tenant, remove_resource_server_checker_tenant, remove_service_identity_resource_server,
-    update_audience_tenant_assignment, update_principal, update_resource_action,
-    update_resource_server, update_resource_server_checker, update_service_grant,
-    update_service_identity, update_tenant,
+    disable_tenant, remove_resource_server_checker_tenant, remove_service_grant_binding,
+    remove_service_grant_resource_server, remove_service_identity_resource_server,
+    update_audience_tenant_assignment, update_principal, update_principal_binding,
+    update_resource_action, update_resource_server, update_resource_server_checker,
+    update_service_grant, update_service_identity, update_tenant,
 };
 
 /// What every write takes from its caller besides the target: the
@@ -739,24 +925,41 @@ pub enum AdminWriteError {
     /// with nothing written. The text never quotes the destination.
     InvalidStoredDestination,
     /// A widening egress write (a create, enabled or disabled, or an enable;
-    /// IR-052, IR-152) or a widening grant write (D3: a create but a dormant
-    /// impersonation one, an update that is not disable-only, a delete) was
+    /// IR-052, IR-152) or a widening grant or binding write (D3: a create
+    /// but a dormant impersonation grant's, an update that is not
+    /// disable-only, a delete) was
     /// submitted without `acknowledge_widening`, as a gated trust write's
     /// `WideningNotAcknowledged` (see the module docs, "Egress allowlist"
-    /// and "D3 and the grant writes"). Checked after the authorization.
+    /// and "D3 and the grant and binding writes"). Checked after the
+    /// authorization.
     WideningNotAcknowledged,
-    /// A widening egress or grant write found no `instance_security_policy`
-    /// row (before bootstrap; D18), as a gated trust write's
-    /// `PolicyUnavailable`.
+    /// A widening egress, grant or binding write found no
+    /// `instance_security_policy` row (before bootstrap; D18), as a gated
+    /// trust write's `PolicyUnavailable`.
     PolicyUnavailable,
-    /// A widening grant write while `widening_second_approver` is on and the
+    /// A widening binding write, or the addition of a binding or an
+    /// audience to a grant, while `widening_second_approver` is on and the
     /// write is not single-actor: IR-052 and D3 say it must not take effect
-    /// until an approval applies it, and a grant write has no pending
+    /// until an approval applies it, and such a write has no pending
     /// operation yet, so it is refused, writing nothing (fails closed; see
-    /// the module docs, "D3 and the grant writes"). Grant writes only: an
-    /// egress create or enable goes pending instead (its operation kinds,
-    /// "Egress allowlist").
+    /// the module docs, "D3 and the grant and binding writes"). An egress
+    /// create or enable and a grant create, update or delete go pending
+    /// instead (their operation kinds, "Egress allowlist" and "Pending
+    /// grant writes").
     SecondApproverRequired,
+    /// A create's input list set (a grant's bindings or audiences, a
+    /// service identity's audiences) has more members than the list-set
+    /// bound, [`workload::MAX_LIST_SET_MEMBERS`]
+    /// (`docs/proposals/workload-admin-routes.md`, "Conventions every new
+    /// route keeps"): a refusal of the request's value, after the
+    /// authorization and before the gate, writing nothing.
+    ListSetTooLarge,
+    /// An addition to a list set (a grant's bindings or audiences, a
+    /// service identity's audiences, a checker's tenants) whose stored set
+    /// already holds [`workload::MAX_LIST_SET_MEMBERS`] members: a refusal
+    /// by the stored state, after the authorization and the stored row's
+    /// checks and before the gate, writing nothing. A removal makes room.
+    ListSetFull,
     /// The generator gave no ID, for the new object or for the audit
     /// event: a server error, not retried with another source (see
     /// "Generators" in [`crate::ids`]; lead decision, 2026-11-24).
@@ -805,6 +1008,12 @@ impl fmt::Display for AdminWriteError {
                 "the operator write is widening and needs a second approver, \
                  which this write cannot request yet",
             ),
+            Self::ListSetTooLarge => {
+                f.write_str("a list set of the write has more members than the list-set bound")
+            }
+            Self::ListSetFull => {
+                f.write_str("the list set already holds as many members as the list-set bound")
+            }
             Self::Id(_) => f.write_str("operator write could not generate an ID"),
             Self::Registry(err) => write!(f, "operator write failed: {err}"),
         }
@@ -828,7 +1037,9 @@ impl std::error::Error for AdminWriteError {
             | Self::InvalidStoredDestination
             | Self::WideningNotAcknowledged
             | Self::PolicyUnavailable
-            | Self::SecondApproverRequired => None,
+            | Self::SecondApproverRequired
+            | Self::ListSetTooLarge
+            | Self::ListSetFull => None,
         }
     }
 }
@@ -887,8 +1098,8 @@ pub(crate) async fn check_identity_algorithm(
 }
 
 /// The gate's request steps 3 and 4 for a widening write of this module
-/// that has no operation kind (a grant create, enable, widening update or
-/// delete), after the authorization: without
+/// that has no operation kind (a grant or binding create, enable, widening
+/// update or delete), after the authorization: without
 /// `acknowledge_widening`, [`AdminWriteError::WideningNotAcknowledged`];
 /// then the `instance_security_policy` row `FOR SHARE` (D10), whose absence
 /// is [`AdminWriteError::PolicyUnavailable`] (D18), and the mode of the
@@ -996,6 +1207,16 @@ mod tests {
                 AdminWriteError::AlgorithmRefused,
                 "AlgorithmRefused",
                 "the public key's algorithm is refused by the signature algorithm policy",
+            ),
+            (
+                AdminWriteError::ListSetTooLarge,
+                "ListSetTooLarge",
+                "a list set of the write has more members than the list-set bound",
+            ),
+            (
+                AdminWriteError::ListSetFull,
+                "ListSetFull",
+                "the list set already holds as many members as the list-set bound",
             ),
         ];
         for (err, debug, display) in cases {

@@ -17,15 +17,10 @@
 //! written. Every run is checked as
 //! `super::remote::remote` checks one.
 
-use std::ffi::OsString;
+use super::remote::{NONE, parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "instance-security-policy";
 
 /// The update's name.
 const UPDATE: &str = "remote instance-security-policy update";
@@ -38,56 +33,6 @@ const FLAGS: [&str; 4] = [
     "7",
 ];
 
-/// `remote instance-security-policy COMMAND` with CONN at `endpoint` and
-/// the files `ca`, `cert` and `key`, then `more`.
-fn policy(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = [
-        "remote",
-        "instance-security-policy",
-        command,
-        "--endpoint",
-        endpoint,
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`policy`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    policy(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a command whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote instance-security-policy {command} needs a Unix \
-                 system: the first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
-
 // Mutants: a required flag made optional; a value other than `true` or
 // `false` taken (another case, `1`, empty); the `--flag=VALUE` form
 // refused; the switch taking a value or given twice; a flag of another
@@ -95,8 +40,14 @@ fn parsed(command: &str) -> Run {
 // another class; an ID taken by the get.
 #[test]
 fn the_update_takes_its_own_flags() {
-    assert_eq!(remote(&unread("update", &FLAGS), &[]), parsed("update"));
-    assert_eq!(remote(&unread("get", &[]), &[]), parsed("get"));
+    assert_eq!(
+        remote(&unread(FAMILY, "update", &FLAGS), &[]),
+        parsed(FAMILY, "update")
+    );
+    assert_eq!(
+        remote(&unread(FAMILY, "get", &[]), &[]),
+        parsed(FAMILY, "get")
+    );
     for pair in FLAGS.chunks(2) {
         let more: Vec<&str> = FLAGS
             .chunks(2)
@@ -105,7 +56,7 @@ fn the_update_takes_its_own_flags() {
             .copied()
             .collect();
         assert_eq!(
-            remote(&unread("update", &more), &[]),
+            remote(&unread(FAMILY, "update", &more), &[]),
             usage(&format!("{} is required", pair[0])),
             "{}",
             pair[0]
@@ -117,19 +68,22 @@ fn the_update_takes_its_own_flags() {
             "--expected-revision=1",
             "--acknowledge-widening",
         ];
-        assert_eq!(remote(&unread("update", &flags), &[]), parsed("update"));
+        assert_eq!(
+            remote(&unread(FAMILY, "update", &flags), &[]),
+            parsed(FAMILY, "update")
+        );
     }
     let mut more = FLAGS.to_vec();
     more[1] = "";
     assert_eq!(
-        remote(&unread("update", &more), &[]),
+        remote(&unread(FAMILY, "update", &more), &[]),
         usage("--widening-second-approver has an empty value")
     );
     for value in ["TRUE", "False", "1", "0", "yes", " true", "true "] {
         let mut more = FLAGS.to_vec();
         more[1] = value;
         assert_eq!(
-            remote(&unread("update", &more), &[]),
+            remote(&unread(FAMILY, "update", &more), &[]),
             usage("--widening-second-approver must be true or false"),
             "{value:?}"
         );
@@ -137,19 +91,22 @@ fn the_update_takes_its_own_flags() {
     let mut more = FLAGS.to_vec();
     more[3] = "0";
     assert_eq!(
-        remote(&unread("update", &more), &[]),
+        remote(&unread(FAMILY, "update", &more), &[]),
         usage(
             "--expected-revision must be at least 1 for an update, enable or disable: a stored \
              object starts at revision 1"
         )
     );
     more[3] = "1";
-    assert_eq!(remote(&unread("update", &more), &[]), parsed("update"));
+    assert_eq!(
+        remote(&unread(FAMILY, "update", &more), &[]),
+        parsed(FAMILY, "update")
+    );
 
     let mut more = FLAGS.to_vec();
     more.extend(["--acknowledge-widening", "--acknowledge-widening"]);
     assert_eq!(
-        remote(&unread("update", &more), &[]),
+        remote(&unread(FAMILY, "update", &more), &[]),
         usage("--acknowledge-widening is given more than once")
     );
     for extra in [
@@ -159,7 +116,7 @@ fn the_update_takes_its_own_flags() {
         let mut valued = FLAGS.to_vec();
         valued.extend(extra);
         assert_eq!(
-            remote(&unread("update", &valued), &[]),
+            remote(&unread(FAMILY, "update", &valued), &[]),
             usage(&format!(
                 "argument {} is not a flag of {UPDATE}",
                 valued.len() + 13
@@ -175,12 +132,12 @@ fn the_update_takes_its_own_flags() {
         let mut more = FLAGS.to_vec();
         more.extend([flag, value]);
         assert_eq!(
-            remote(&unread("update", &more), &[]),
+            remote(&unread(FAMILY, "update", &more), &[]),
             usage(&format!("{UPDATE} has no flag {flag}")),
             "{flag}"
         );
     }
-    let run = remote(&unread("get", &["--tenant", "ten_a"]), &[]);
+    let run = remote(&unread(FAMILY, "get", &["--tenant", "ten_a"]), &[]);
     assert_eq!(run.code, 2, "{run:?}");
     assert!(run.stdout.is_empty(), "{run:?}");
 
@@ -188,7 +145,7 @@ fn the_update_takes_its_own_flags() {
         let mut more = FLAGS.to_vec();
         more.extend([flag, "50"]);
         assert_eq!(
-            remote(&unread("update", &more), &[]),
+            remote(&unread(FAMILY, "update", &more), &[]),
             usage(&format!(
                 "{flag} is out of range: 51 to 1000000000 seconds for this command"
             )),
@@ -197,8 +154,8 @@ fn the_update_takes_its_own_flags() {
         let mut more = FLAGS.to_vec();
         more.extend([flag, "51"]);
         assert_eq!(
-            remote(&unread("update", &more), &[]),
-            parsed("update"),
+            remote(&unread(FAMILY, "update", &more), &[]),
+            parsed(FAMILY, "update"),
             "{flag}"
         );
     }
@@ -238,12 +195,12 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::{INSTANCE, UPDATE, policy};
+    use super::{FAMILY, UPDATE};
     use crate::{
         cli::{
             Run,
             remote::{
-                UNCHANGED_NEXT, remote,
+                INSTANCE, UNCHANGED_NEXT, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
             },
         },
@@ -323,7 +280,13 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = policy(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let arguments = remote_command(
+            FAMILY,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
         let mut hidden = files.hidden.clone();
         hidden.push(host);
         if instance == INSTANCE {
@@ -576,9 +539,13 @@ mod unix {
                          policy and compare its revision and widening_second_approver before \
                          writing again (remote instance-security-policy get)";
 
-    // Mutants: a refusal printed without its hint, or with another's (the
-    // widening hint for the toggle on); a refusal taken as exit 5 or 6;
-    // another instance written to.
+    // Mutants: a refusal printed without its hint; a refusal taken as exit
+    // 5 or 6; another instance written to. Each answer is one the service
+    // can give to the toggle it answers (`submit_widening_toggle`,
+    // `service/src/operation/toggle.rs`): no `widening_not_acknowledged`
+    // to an acknowledged toggle or a toggle to `true` (it refuses only the
+    // toggle to `false` sent without the flag). So the widening hint's
+    // guard against those answers is not driven here.
     #[test]
     fn each_refusal_of_the_toggle_has_its_exit_and_hint() {
         let flag = &["--acknowledge-widening"][..];
@@ -589,21 +556,6 @@ mod unix {
                 "422 Unprocessable Entity",
                 "widening_not_acknowledged",
                 Some(WIDENING),
-            ),
-            // With the flag given, the hint to give it is not repeated.
-            (
-                "false",
-                flag,
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                None,
-            ),
-            (
-                "true",
-                &[],
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                None,
             ),
             ("true", &[], "409 Conflict", "stale_revision", Some(STALE)),
             ("false", flag, "409 Conflict", "stale_revision", Some(STALE)),
@@ -753,7 +705,8 @@ mod unix {
                 ));
                 let host = server.endpoint();
                 let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-                let arguments = policy(
+                let arguments = remote_command(
+                    FAMILY,
                     "update",
                     &host,
                     [&paths[0], &paths[1], &paths[2]],

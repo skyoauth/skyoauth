@@ -13,15 +13,7 @@
 //! output cannot be written. Every run is checked as
 //! `super::remote::remote` checks one.
 
-use std::ffi::OsString;
-
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+use super::remote::{parsed, remote, unread, usage};
 
 /// A disable's flags that make it parse.
 const DISABLE: [&str; 2] = ["--operator", "adm_1"];
@@ -29,37 +21,13 @@ const DISABLE: [&str; 2] = ["--operator", "adm_1"];
 /// A revocation's flags that make it parse.
 const REVOKE: [&str; 4] = ["--operator", "adm_1", "--credential", "crd_1"];
 
-/// `remote FAMILY COMMAND` (`operators disable` or `credentials revoke`)
-/// with CONN at `endpoint` and the files `ca`, `cert` and `key`, then
-/// `more`.
-fn narrowing<S: AsRef<std::ffi::OsStr>>(
-    command: &str,
-    endpoint: &str,
-    files: [&OsString; 3],
-    more: &[S],
-) -> Vec<OsString> {
-    let family = if command == "disable" {
+/// The command's family: `operators disable` or `credentials revoke`.
+fn family(command: &str) -> &'static str {
+    if command == "disable" {
         "operators"
     } else {
         "credentials"
-    };
-    let mut arguments: Vec<OsString> = ["remote", family, command, "--endpoint", endpoint]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
     }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(|value| value.as_ref().to_owned()));
-    arguments
-}
-
-/// [`narrowing`] at [`ENDPOINT`] with files that do not exist.
-fn unread<S: AsRef<std::ffi::OsStr>>(command: &str, more: &[S]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    narrowing(command, ENDPOINT, [&none, &none, &none], more)
 }
 
 /// The command's name as messages give it.
@@ -68,29 +36,6 @@ fn name(command: &str) -> &'static str {
         "remote operators disable"
     } else {
         "remote credentials revoke"
-    }
-}
-
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: {} needs a Unix system: the first release is Linux \
-                 only\n{HINT}",
-                name(command)
-            ),
-        }
     }
 }
 
@@ -103,22 +48,32 @@ const REFUSED_ID: &str = "is refused: not 1 to 128 bytes of 0-9, a-z, _ and -";
 // waits of another class.
 #[test]
 fn each_narrowing_takes_its_own_flags() {
-    assert_eq!(remote(&unread("disable", &DISABLE), &[]), parsed("disable"));
-    assert_eq!(remote(&unread("revoke", &REVOKE), &[]), parsed("revoke"));
     assert_eq!(
-        remote(
-            &unread("revoke", &["--credential=crd_1", "--operator=adm_1"]),
-            &[]
-        ),
-        parsed("revoke")
+        remote(&unread("operators", "disable", &DISABLE), &[]),
+        parsed("operators", "disable")
     );
     assert_eq!(
-        remote(&unread("disable", &[] as &[&str]), &[]),
+        remote(&unread("credentials", "revoke", &REVOKE), &[]),
+        parsed("credentials", "revoke")
+    );
+    assert_eq!(
+        remote(
+            &unread(
+                "credentials",
+                "revoke",
+                &["--credential=crd_1", "--operator=adm_1"]
+            ),
+            &[]
+        ),
+        parsed("credentials", "revoke")
+    );
+    assert_eq!(
+        remote(&unread("operators", "disable", &[]), &[]),
         usage("--operator is required")
     );
     for (flags, missing) in [(&REVOKE[2..], "--operator"), (&REVOKE[..2], "--credential")] {
         assert_eq!(
-            remote(&unread("revoke", flags), &[]),
+            remote(&unread("credentials", "revoke", flags), &[]),
             usage(&format!("{missing} is required"))
         );
     }
@@ -136,7 +91,7 @@ fn each_narrowing_takes_its_own_flags() {
             let mut more = own.to_vec();
             more[index] = value;
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(family(command), command, &more), &[]),
                 usage(&format!("{flag} {REFUSED_ID}")),
                 "{command} {flag} {value:?}"
             );
@@ -149,7 +104,7 @@ fn each_narrowing_takes_its_own_flags() {
         let mut more = own.to_vec();
         more.push(flag);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(family(command), command, &more), &[]),
             usage(&format!("{} has no flag {flag}", name(command))),
             "{command}"
         );
@@ -168,7 +123,7 @@ fn each_narrowing_takes_its_own_flags() {
         let mut more = own.to_vec();
         more.extend([flag, "x"]);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(family(command), command, &more), &[]),
             usage(&format!("{} has no flag {flag}", name(command))),
             "{command} {flag}"
         );
@@ -177,14 +132,17 @@ fn each_narrowing_takes_its_own_flags() {
         let mut more = REVOKE.to_vec();
         more.extend([flag, "50"]);
         assert_eq!(
-            remote(&unread("revoke", &more), &[]),
+            remote(&unread("credentials", "revoke", &more), &[]),
             usage(&format!(
                 "{flag} is out of range: 51 to 1000000000 seconds for this command"
             )),
             "{flag}"
         );
         more[5] = "51";
-        assert_eq!(remote(&unread("revoke", &more), &[]), parsed("revoke"));
+        assert_eq!(
+            remote(&unread("credentials", "revoke", &more), &[]),
+            parsed("credentials", "revoke")
+        );
     }
     // Neither family has the other's narrowing.
     for (family, command) in [("operators", "revoke"), ("credentials", "disable")] {
@@ -243,12 +201,12 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::{DISABLE, INSTANCE, REVOKE, name, narrowing};
+    use super::{DISABLE, REVOKE, family, name};
     use crate::{
         cli::{
             Run,
             remote::{
-                remote,
+                INSTANCE, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
             },
         },
@@ -281,7 +239,13 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = narrowing(command, &host, [&paths[0], &paths[1], &paths[2]], more);
+        let arguments = remote_command(
+            family(command),
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
         let mut hidden = files.hidden.clone();
         hidden.push(host);
         if instance == INSTANCE {
@@ -391,7 +355,8 @@ mod unix {
 
     // Mutants: a 202 to either narrowing, whole or failed after its status
     // line, printed as pending or applied, or given the other's or no
-    // reconcile; a 200 taken as contradicted.
+    // reconcile, or a text naming --acknowledge-widening, which neither
+    // takes; a 200 taken as contradicted.
     #[test]
     fn a_202_is_exit_5() {
         let queued = format!(
@@ -410,8 +375,7 @@ mod unix {
                         5,
                         &format!(
                             "{}: the write was sent, but it was answered with a pending (202) \
-                             status without --acknowledge-widening, which the service never \
-                             does for this write\n{}",
+                             status, which the service never answers for this write\n{}",
                             name(command),
                             text.trim_end()
                         )
@@ -502,7 +466,8 @@ mod unix {
         } else {
             &REVOKE
         };
-        let arguments = narrowing(
+        let arguments = remote_command(
+            family(command),
             command,
             &host,
             [&paths[0], &paths[1], &paths[2]],
@@ -801,7 +766,8 @@ mod unix {
         ));
         let host = server.endpoint();
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = narrowing(
+        let arguments = remote_command(
+            "operators",
             "disable",
             &host,
             [&paths[0], &paths[1], &paths[2]],

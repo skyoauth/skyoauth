@@ -26,7 +26,7 @@
 //! `public_identity` and `trust_anchor_ref` are compared with nothing).
 //! Any other 2xx, or one of another shape, is [`RemoteError::WriteFailed`]
 //! with [`ReadFailure::Shape`]: exit 5. The 202 (pending) status, whole or
-//! failed after it, is exit 5 of [`ReadFailure::UnacknowledgedPending`]:
+//! failed after it, is exit 5 of [`ReadFailure::NeverPending`]:
 //! the service applies both at once and never queues either. No error
 //! holds a byte of the body, of the answer or of the command line.
 //!
@@ -152,7 +152,7 @@ impl OperatorWrite {
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
     /// other status or shape: exit 5; with
-    /// [`ReadFailure::UnacknowledgedPending`] for a 202.
+    /// [`ReadFailure::NeverPending`] for a 202.
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
         if let Some(failure) = contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
@@ -190,9 +190,9 @@ impl OperatorWrite {
 /// received of it) shows: the 202 (pending), which the service never
 /// answers to a narrowing (`service/src/admin_http/operators.rs`,
 /// `disable` and `revoke`: `Written::Updated` only),
-/// [`ReadFailure::UnacknowledgedPending`]; else none.
+/// [`ReadFailure::NeverPending`]; else none.
 fn contradicted(seen: Seen) -> Option<ReadFailure> {
-    (seen == Seen::Pending).then_some(ReadFailure::UnacknowledgedPending)
+    (seen == Seen::Pending).then_some(ReadFailure::NeverPending)
 }
 
 /// The failure `error` of the write once sent, `seen` what its response

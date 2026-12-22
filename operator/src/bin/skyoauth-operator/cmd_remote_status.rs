@@ -636,17 +636,27 @@ const fn reconcile(write: &SourceWriteFlags) -> &'static str {
 /// a `conflict`; exit 5 when it was sent and its outcome is unknown, with
 /// the reads that reconcile it (a status the service never answers to a
 /// write sent without `--acknowledge-widening`, which contradicts it, with
-/// [`SOURCE_CONTRADICTED`] for any 2xx to a create and [`SOURCE_PENDING`]
-/// for the 202 to an update or a disable); else 6.
+/// [`SOURCE_CONTRADICTED`] for any 2xx to a create,
+/// [`SOURCE_ENABLE_CONTRADICTED`] for any 2xx to an update to `enabled`
+/// and [`SOURCE_PENDING`] for the 202 to another update; and the 202 to a
+/// disable, which takes no flag, with [`SOURCE_DISABLE_PENDING`]); else 6.
 fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
     match error {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
-            return Failure::Unknown(message).with_line(SOURCE_CONTRADICTED);
+            let text = if matches!(write, SourceWriteFlags::Update { .. }) {
+                SOURCE_ENABLE_CONTRADICTED
+            } else {
+                SOURCE_CONTRADICTED
+            };
+            return Failure::Unknown(message).with_line(text);
         }
         RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
             return Failure::Unknown(message).with_line(SOURCE_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(SOURCE_DISABLE_PENDING);
         }
         _ => {}
     }
@@ -666,6 +676,10 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `!disable && !acknowledged` and `!create` guards are kept as
+    // defence, though no answer the service gives reaches them (so no test
+    // drives them): it answers no `widening_not_acknowledged` to a disable
+    // or to a write with the flag, and no `stale_revision` to a create.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
             Failure::Refused(message).with_line(
@@ -854,7 +868,7 @@ const CONTRADICTED: &str = contradicted!(
 
 /// [`contradicted!`] for the 202 (pending) status to a keyset version
 /// disable, which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every keyset \
      version disable at once)"
@@ -869,13 +883,32 @@ const SOURCE_CONTRADICTED: &str = contradicted!(
      body's name)"
 );
 
+/// [`contradicted!`] for a trust source update to the status `enabled`
+/// sent without `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]):
+/// the service takes every such update for a widening.
+const SOURCE_ENABLE_CONTRADICTED: &str = contradicted!(
+    "this update to the status enabled, sent without --acknowledge-widening, with a 2xx \
+     (success) status, which it never does (it refuses every unacknowledged trust source update \
+     to enabled)",
+    "the source with remote trust-sources get (the same --tenant and --source)"
+);
+
 /// [`contradicted!`] for the 202 (pending) status to a trust source update
-/// sent without `--acknowledge-widening`, or to a disable
+/// sent without `--acknowledge-widening`
 /// ([`ReadFailure::UnacknowledgedPending`]).
 const SOURCE_PENDING: &str = contradicted!(
     "this write, sent without --acknowledge-widening, with a pending (202) status, which it \
      never does (it applies a disable and a disable-only update at once and refuses any other \
      unacknowledged update)",
+    "the source with remote trust-sources get (the same --tenant and --source)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a trust source
+/// disable, which takes no flag and which the service applies at once and
+/// never queues ([`ReadFailure::NeverPending`]).
+const SOURCE_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every trust \
+     source disable at once)",
     "the source with remote trust-sources get (the same --tenant and --source)"
 );
 
@@ -976,7 +1009,7 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
         RemoteError::WriteFailed(ReadFailure::Unaccepted) => {
             return Failure::Unknown(message).with_line(UNACCEPTED);
         }
-        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
             return Failure::Unknown(message).with_line(DISABLE_PENDING);
         }
         _ => {}
@@ -997,6 +1030,10 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `!disable && !acknowledged` and `!create` guards are kept as
+    // defence, though no answer the service gives reaches them (so no test
+    // drives them): it answers no `widening_not_acknowledged` to a disable
+    // or to a write with the flag, and no `stale_revision` to a create.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if !disable && !acknowledged => {
             Failure::Refused(message).with_line(
@@ -1117,6 +1154,10 @@ fn policy_written(write: &PolicyWrite, error: RemoteError) -> Failure {
     if error.is_unknown() {
         return Failure::Unknown(message).with_line(policy_reconcile(write));
     }
+    // The `is_unacknowledged` guard is kept as defence, though no answer
+    // the service gives reaches it (so no test drives it): it answers no
+    // `widening_not_acknowledged` to the toggle to `true` or to one with
+    // the flag.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if write.is_unacknowledged() => {
             Failure::Refused(message).with_line(
@@ -1189,7 +1230,11 @@ pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
 
 /// [`contradicted!`] for an egress allowlist create or enable sent without
 /// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]): the
-/// instance's allowlist and operations, listed without `--tenant`.
+/// instance's allowlist and operations, listed without `--tenant`. A
+/// complete 2xx answer to such a create whose destination the column
+/// cannot hold has the message of an answer not of the route's shape
+/// ([`ReadFailure::Shape`]) and this text after it; one cut after its
+/// status line is [`ReadFailure::Unacknowledged`], as any.
 const EGRESS_CONTRADICTED: &str = contradicted!(
     "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
      never does (it refuses every unacknowledged egress allowlist create and enable)",
@@ -1200,7 +1245,7 @@ const EGRESS_CONTRADICTED: &str = contradicted!(
 
 /// [`contradicted!`] for the 202 (pending) status to an egress allowlist
 /// disable, which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const EGRESS_DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every egress \
      allowlist disable at once)",
@@ -1249,7 +1294,9 @@ macro_rules! entry_read {
 /// `--acknowledge-widening` before it reads or writes an entry
 /// (`service/src/admin/egress.rs`, its `widening_mode`), so such a write
 /// did nothing when no 2xx status was received for it (one that was is
-/// [`EGRESS_CONTRADICTED`]'s). An entry's `purpose` and
+/// [`EGRESS_CONTRADICTED`]'s, whole or cut, and so is a complete 2xx to a
+/// create of a destination the column cannot hold, whose message is the
+/// route's shape's). An entry's `purpose` and
 /// `exact_destination` are unique together, but the service has no
 /// idempotency key and queues a pending create before it reads the pair:
 /// a repeat applied at once is refused (`conflict`), and a repeat with the
@@ -1325,8 +1372,8 @@ const fn egress_reconcile(write: &EgressWriteFlags) -> &'static str {
 /// purpose and destination, never printed, are another entry's); exit 5
 /// when it was sent and its outcome is unknown, with the reads that
 /// reconcile it ([`EGRESS_CONTRADICTED`] for a 2xx to an unacknowledged
-/// create or enable, [`EGRESS_DISABLE_PENDING`] for a 202 to a disable);
-/// else 6.
+/// create or enable, the route's shape's message included,
+/// [`EGRESS_DISABLE_PENDING`] for a 202 to a disable); else 6.
 fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
@@ -1334,7 +1381,20 @@ fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
             return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
         }
-        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+        // A complete 2xx to an unacknowledged create of a destination the
+        // column cannot hold: the route's shape's message, the same reads.
+        RemoteError::WriteFailed(ReadFailure::Shape)
+            if matches!(
+                write,
+                EgressWriteFlags::Create {
+                    acknowledge_widening: false,
+                    ..
+                }
+            ) =>
+        {
+            return Failure::Unknown(message).with_line(EGRESS_CONTRADICTED);
+        }
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
             return Failure::Unknown(message).with_line(EGRESS_DISABLE_PENDING);
         }
         _ => {}
@@ -1355,6 +1415,10 @@ fn egress_written(write: &EgressWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `unacknowledged` and `!create` guards are kept as defence, though
+    // no answer the service gives reaches them (so no test drives them): it
+    // answers no `widening_not_acknowledged` to a disable or to a write
+    // with the flag, and no `stale_revision` to a create.
     match error {
         RemoteError::Refused("widening_not_acknowledged") if unacknowledged => Failure::Refused(
             message,
@@ -1436,7 +1500,7 @@ const ROLE_CONTRADICTED: &str = contradicted!(
 
 /// [`contradicted!`] for the 202 (pending) status to a role binding
 /// disable, which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const ROLE_DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every role \
      binding disable at once)",
@@ -1565,7 +1629,7 @@ fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
         RemoteError::WriteFailed(ReadFailure::Unacknowledged) => {
             return Failure::Unknown(message).with_line(ROLE_CONTRADICTED);
         }
-        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
             return Failure::Unknown(message).with_line(ROLE_DISABLE_PENDING);
         }
         _ => {}
@@ -1585,6 +1649,13 @@ fn role_written(write: &RoleWriteFlags, error: RemoteError) -> Failure {
             ..
         }
     );
+    // The `unacknowledged` guard and the restrictions of the conflict and
+    // stale arms by kind are kept as defence, though no answer the service
+    // gives tells some of them apart (so no test drives those): it answers
+    // no `widening_not_acknowledged` to a disable or to a write with the
+    // flag, no `conflict` to an enable and no `stale_revision` to a create.
+    // The create restriction of the first conflict arm also keeps a
+    // disable's `conflict` (no active admin left) from the duplicate hint.
     let hint = match (write, &error) {
         (_, RemoteError::Refused("widening_not_acknowledged")) if unacknowledged => {
             "this write widens access: review it, then repeat with --acknowledge-widening"
@@ -1643,7 +1714,7 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
         // `OperatorWrite::answer`): if it were, it is the same contradiction.
         Ok(Written::Pending(_)) => operator_written(
             &flags.write,
-            RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending),
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
         )
         .into(),
         Err(RemoteError::Refused("stale_revision")) => {
@@ -1697,7 +1768,7 @@ fn stale_reread(
 
 /// [`contradicted!`] for the 202 (pending) status to an operator disable,
 /// which the service applies at once and never queues
-/// ([`ReadFailure::UnacknowledgedPending`]).
+/// ([`ReadFailure::NeverPending`]).
 const OPERATOR_DISABLE_PENDING: &str = contradicted!(
     "this disable with a pending (202) status, which it never does (it applies every operator \
      disable at once)",
@@ -1769,7 +1840,7 @@ fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
     let disable = matches!(write, OperatorWriteFlags::Disable { .. });
-    if error == RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) {
+    if error == RemoteError::WriteFailed(ReadFailure::NeverPending) {
         let text = if disable {
             OPERATOR_DISABLE_PENDING
         } else {
@@ -1957,6 +2028,9 @@ fn enroll_written(flags: &RemoteEnrollWrite, error: RemoteError) -> Failure {
     }
     let hint = match &error {
         // The widening hint repeats with the flag: never once it was given.
+        // The guard is kept as defence, though no answer the service gives
+        // reaches it (so no test drives it): it answers no
+        // `widening_not_acknowledged` to a write with the flag.
         RemoteError::Refused("widening_not_acknowledged") if !flags.acknowledge_widening => {
             "this write widens access: review it, then repeat with --acknowledge-widening"
         }

@@ -45,7 +45,7 @@
 //! 5 of [`ReadFailure::Unacknowledged`]: the service refuses every such
 //! write before it reads or writes a row. The 202 (pending) status to a
 //! disable, whole or failed after it, is exit 5 of
-//! [`ReadFailure::UnacknowledgedPending`]. No error holds a byte of the
+//! [`ReadFailure::NeverPending`]. No error holds a byte of the
 //! body, of the answer or of the command line.
 
 use std::fmt;
@@ -213,7 +213,7 @@ impl RoleWrite {
     /// other status or shape: exit 5. Any 2xx to a create or an enable sent
     /// without `--acknowledge-widening` is exit 5 of
     /// [`ReadFailure::Unacknowledged`], a 202 to a disable of
-    /// [`ReadFailure::UnacknowledgedPending`].
+    /// [`ReadFailure::NeverPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
         if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
@@ -236,8 +236,8 @@ impl RoleWrite {
     /// ([`Self::is_unacknowledged`]: `service/src/admin/operator.rs`, the
     /// gate's `widening_mode` before any row is read),
     /// [`ReadFailure::Unacknowledged`]; the 202 (pending) to a disable,
-    /// which the service applies at once and never queues,
-    /// [`ReadFailure::UnacknowledgedPending`]; else none. A 201, 200 or 202
+    /// which the service applies at once and never queues (it takes no
+    /// flag), [`ReadFailure::NeverPending`]; else none. A 201, 200 or 202
     /// to a write sent with the flag is the service's.
     const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match (&self.target, seen) {
@@ -245,7 +245,7 @@ impl RoleWrite {
                 Some(ReadFailure::Unacknowledged)
             }
             (Target::Status { enabled: false, .. }, Seen::Pending) => {
-                Some(ReadFailure::UnacknowledgedPending)
+                Some(ReadFailure::NeverPending)
             }
             _ => None,
         }
@@ -331,7 +331,7 @@ impl RoleWrite {
                 tenant,
                 ..
             } => is_scope_of(&plan.members, operator, *role, tenant.as_ref()),
-            Target::Status { binding, .. } => plan.binding_id == binding.as_str(),
+            Target::Status { binding, .. } => plan.binding_id() == Some(binding.as_str()),
         }
     }
 }
@@ -355,9 +355,8 @@ fn is_scope_of(
 /// The plan of a role binding operation, either kind
 /// (`service/src/operation/operator_plan.rs`, `BindingPlan`).
 pub(super) struct BindingPlan {
-    binding_id: String,
-    /// The plan as parsed, its `admin_id`, `role` and `tenant_id` compared
-    /// by member.
+    /// The plan as parsed, its `binding_id`, `admin_id`, `role` and
+    /// `tenant_id` compared by member.
     members: Value,
 }
 
@@ -403,10 +402,12 @@ impl BindingPlan {
             && scope == "tenant_id"
             && tenant
             && is_scope(fields))
-        .then(|| Self {
-            binding_id: binding_id.clone(),
-            members: members.clone(),
-        })
+        .then_some(Self { members })
+    }
+
+    /// The plan's `binding_id`.
+    fn binding_id(&self) -> Option<&str> {
+        text(&self.members, "binding_id")
     }
 
     /// Whether the binding `object` (of the binding's shape) is the plan's:
@@ -414,7 +415,7 @@ impl BindingPlan {
     /// `tenant_id` the plan's (immutable, and an enable's plan holds the
     /// stored ones). An approve's object ([`super::decide`]).
     pub(super) fn is_binding(&self, object: &Value) -> bool {
-        text(object, "id") == Some(self.binding_id.as_str())
+        text(object, "id") == self.binding_id()
             && ["admin_id", "role", "tenant_id"]
                 .into_iter()
                 .all(|name| object.member(name) == self.members.member(name))

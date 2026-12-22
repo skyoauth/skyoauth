@@ -163,6 +163,41 @@ fn an_operation_is_exactly_its_shape() {
     }
 }
 
+/// An operation's `request_digest` is the text the service writes there:
+/// canonical unpadded base64url of 32 bytes (43 characters of the
+/// base64url alphabet, the last one's two low bits zero), in a `get` and
+/// in a page alike; anything else is a shape failure (exit 6).
+// Mutant: the digest taken as any string (an empty one included); its
+// length, its alphabet or its last character not checked.
+#[test]
+fn an_operation_digest_is_the_services_text() {
+    let good = operation("op_1", "null");
+    let page = |object: &str| format!(r#"{{"operations":[{object}],"next":null}}"#);
+    for last in "AEIMQUYcgkosw048".chars() {
+        let digest = format!("{}{last}", "Az09-_".repeat(7));
+        let body = with(&good, &"A".repeat(43), &digest);
+        assert!(
+            Object::operation(body.as_bytes(), None, &id("op_1")).is_ok(),
+            "{digest}"
+        );
+        assert!(Page::operations(page(&body).as_bytes(), None).is_ok());
+    }
+    let bad = super::off_digests(&good);
+    assert_eq!(bad.len(), 9);
+    for body in &bad {
+        assert_eq!(
+            Object::operation(body.as_bytes(), None, &id("op_1")).unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+        assert_eq!(
+            Page::operations(page(body).as_bytes(), None).unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+}
+
 /// A trust source is exactly its 21 members: its closed sets, its arrays
 /// of strings and its `proof_bounds` of any members (numbers with a
 /// fraction or an exponent included), of the `--tenant` and the `--source`.
@@ -302,7 +337,13 @@ fn a_page_is_its_objects_and_its_cursor() {
         assert_eq!(read.next().map(PathValue::as_str), Some(next));
     }
     let too_long = format!(r#""{}""#, "a".repeat(129));
+    // An operation's ID is a stored one: 1 to 255 bytes, no NUL.
+    let longest = operation(&"o".repeat(255), "null");
+    assert!(Page::operations(page(&longest, "null").as_bytes(), None).is_ok());
     let bad = [
+        page(&operation("", "null"), "null"),
+        page(&operation(&"o".repeat(256), "null"), "null"),
+        page(&operation("op\\u0000", "null"), "null"),
         page(&instance, r#""Op_1""#),
         page(&instance, r#""op 1""#),
         page(&instance, r#""op/1""#),

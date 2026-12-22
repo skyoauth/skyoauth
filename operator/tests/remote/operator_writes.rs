@@ -120,7 +120,7 @@ fn revoked() -> Vec<u8> {
 }
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
-const PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 // Mutants: either write not a `PATCH` of its row (the credential not under
 // its operator, or dropped), its body not exactly `{"status":"disabled"}`;

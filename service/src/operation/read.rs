@@ -70,8 +70,9 @@
 //! (`operator_enroll`, `operator_credential_add`,
 //! `operator_role_binding_create`, `operator_role_binding_enable`, a tenant
 //! binding's included) or an egress kind (`egress_allowlist_entry_create`,
-//! `egress_allowlist_entry_enable`) on the instance path, a trust keyset or
-//! source kind
+//! `egress_allowlist_entry_enable`) on the instance path, a trust keyset,
+//! source or service grant kind (`service_grant_create`,
+//! `service_grant_update`, `service_grant_delete`)
 //! on its tenant's path. An operation of another
 //! tenant, of the other scope, of another kind (an `approve`, `cancel` or
 //! `reject` row, a recovery challenge), another `trust_admin`'s for a
@@ -538,6 +539,9 @@ mod tests {
                 "trust_keyset_version_enable",
                 "trust_source_create",
                 "trust_source_update",
+                "service_grant_create",
+                "service_grant_update",
+                "service_grant_delete",
             ]
         );
     }

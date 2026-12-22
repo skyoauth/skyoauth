@@ -18,6 +18,8 @@
 //!   pending instance operation, its plan the service's members of what
 //!   was sent (the key byte for byte, the trust anchor reference, an add's
 //!   operator);
+//! - a trust anchor reference bounded at 2048 bytes, not characters: the
+//!   longest of multibyte characters sent as is, one byte more refused;
 //! - a 2xx to a write without the acknowledgement, whole or failed after
 //!   its status line, exit 5 of that contradiction;
 //! - another instance sends no write; after the write was sent, an error of
@@ -40,7 +42,7 @@ use skyoauth_operator::remote::{
     CREDENTIAL_ADD_KIND, CredentialError, CredentialFlag, Decision, DecisionKind, ENROLL_KIND,
     Endpoint, EnrollWrite, ExpectedRevision, FileProblem, InstanceId, PathValue, PublicKey,
     PublicKeyProblem, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
-    TrustAnchorRef, Waits, Written, read_public_key, write_enroll,
+    TrustAnchorRef, ValueError, Waits, Written, read_public_key, write_enroll,
 };
 
 use super::{
@@ -632,7 +634,10 @@ fn a_2xx_to_an_unacknowledged_write_contradicts_the_service() {
         let wrote = write_answered(&enroll(false), refused[..at].to_vec());
         assert_eq!(wrote.result.unwrap_err(), cut_off, "{at}");
     }
-    for write in [enroll(false), add(false), enroll(true)] {
+    // The unacknowledged writes only: the service's gate refuses no
+    // acknowledged write `widening_not_acknowledged` (`widening_mode`,
+    // `service/src/admin/mod.rs`).
+    for write in [enroll(false), add(false)] {
         let wrote = write_answered(&write, refused.clone());
         assert_eq!(
             wrote.result.unwrap_err(),
@@ -768,33 +773,46 @@ fn an_approves_object_is_the_enrollment_or_credential_of_its_plan() {
 }
 
 // Mutants: the 1-vs-5 mapping of a write's answers inverted or merged; the
-// write sent after an instance read of another instance.
+// write sent after an instance read of another instance. Each answer is one
+// the service can give to the write it answers: a `not_found` to an add
+// only, which reads its operator (an enrollment creates its identity,
+// `service/src/admin/operator.rs`).
 #[test]
 fn each_answer_to_an_enrollment_or_add_has_its_exit() {
     let error = |status: &str, code: &str| response(status, &format!("{{\"error\":\"{code}\"}}"));
-    for (answer, outcome) in [
+    for (answer, outcome, enrollment) in [
         (
             error("409 Conflict", "conflict"),
             RemoteError::Refused("conflict"),
+            true,
         ),
         (
             error("404 Not Found", "not_found"),
             RemoteError::Refused("not_found"),
+            false,
         ),
         (
             error("400 Bad Request", "invalid_request"),
             RemoteError::Refused("invalid_request"),
+            true,
         ),
         (
             error("403 Forbidden", "forbidden"),
             RemoteError::Refused("forbidden"),
+            true,
         ),
         (
             error("500 Internal Server Error", "server_error"),
             RemoteError::WriteAnswered("server_error"),
+            true,
         ),
     ] {
-        for write in [enroll(true), add(true)] {
+        let writes = if enrollment {
+            vec![enroll(true), add(true)]
+        } else {
+            vec![add(true)]
+        };
+        for write in writes {
             let wrote = write_answered(&write, answer.clone());
             let error = wrote.result.unwrap_err();
             assert_eq!(error, outcome);
@@ -860,5 +878,50 @@ fn a_key_over_the_services_bound_is_sent_and_left_to_the_service() {
         ] {
             assert_eq!(write_answered(&write, answer).result.unwrap_err(), SHAPE);
         }
+    }
+}
+
+// Mutants: `--trust-anchor-ref`'s bound of 2048 bytes counted in characters
+// (M13): a reference of 2049 bytes and fewer than 2048 characters taken, or
+// the longest one, of multibyte characters, refused, not sent as is or its
+// applied answer not taken; its refusal showing the value.
+#[test]
+fn a_trust_anchor_ref_is_bounded_in_bytes_not_characters() {
+    let longest = format!("zq{}", "\u{20ac}".repeat(682));
+    let over = format!("{longest}a");
+    assert_eq!((longest.len(), longest.chars().count()), (2048, 684));
+    assert_eq!((over.len(), over.chars().count()), (2049, 685));
+    let error = TrustAnchorRef::parse(&over).unwrap_err();
+    assert_eq!(error, ValueError::TrustAnchorRef);
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("zq"), "{shown}");
+    assert!(!shown.contains('\u{20ac}'), "{shown}");
+    let fixtures_anchor = r#""trust_anchor_ref":"deployment/operator-céa?a=\"b\"&c=\\d""#;
+    let sent_anchor = format!(r#""trust_anchor_ref":"{longest}""#);
+    let body =
+        format!(r#"{{"public_key_der":"{DER_TEXT}",{sent_anchor},"acknowledge_widening":true}}"#);
+    for (write, target, object) in [
+        (
+            EnrollWrite::enroll(&key_of(&DER), anchor(&longest), true),
+            "/admin/v1/operators",
+            "enrolled",
+        ),
+        (
+            EnrollWrite::add(id("adm_1"), &key_of(&DER), anchor(&longest), true),
+            "/admin/v1/operators/adm_1/credentials",
+            "credential_added",
+        ),
+    ] {
+        let fixture = shared_body(object);
+        assert!(fixture.contains(fixtures_anchor), "{object}");
+        let answer = applied(&fixture.replace(fixtures_anchor, &sent_anchor));
+        let wrote = write_answered(&write, response("201 Created", &answer));
+        let host = wrote.host.as_str();
+        assert!(matches!(wrote.result, Ok(Written::Applied(_))), "{target}");
+        assert_eq!(
+            wrote.seen.requests,
+            [instance_read(host), sent(host, target, &body)],
+            "{target}"
+        );
     }
 }

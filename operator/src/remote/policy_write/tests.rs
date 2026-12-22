@@ -1,5 +1,6 @@
 use super::*;
 use crate::remote::http::{MAX_WRITE_BODY_BYTES, Method};
+use crate::remote::reads::off_digests;
 
 const INSTANCE: &str = "0b5c8f2e-6a41-4c1d-9e73-2f8a5d0c9b14";
 
@@ -192,12 +193,14 @@ fn an_applied_toggle_is_the_policy_it_wrote() {
     }
 }
 
-// Mutants: the pending operation's `tenant_id` not `null`, its kind, its
-// outcome, its own revision or its `expected_revision` not checked; the
-// plan's value not compared with the value written; the plan taken with
-// a member more, a member missing, in another order, an empty credential
-// or a string for the bool; a 202 to the toggle on, or to the toggle off
-// acknowledged, taken for a contradiction.
+// Mutants: an empty operation `id`, or an empty or malformed
+// `request_digest`, taken; the pending operation's `tenant_id` not `null`,
+// its kind, its outcome, its own revision or its `expected_revision` not
+// checked; the plan's value not compared with the value written; the plan
+// taken with a member more, a member missing, in another order, an empty
+// credential or a string for the bool; a 202 to
+// the toggle on, or to the toggle off acknowledged, taken for a
+// contradiction.
 #[test]
 fn a_pending_toggle_is_its_instance_operation() {
     let kind = POLICY_UPDATE_KIND;
@@ -234,7 +237,10 @@ fn a_pending_toggle_is_its_instance_operation() {
             good.replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#),
             good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
             good.replace(r#""revision":1}"#, r#""revision":2}"#),
+            good.replace(r#""id":"op_1""#, r#""id":"""#),
         ]);
+        // An empty or malformed `request_digest`, none the service writes.
+        operations.extend(off_digests(&good));
         for operation in &operations {
             assert_eq!(
                 shape_of(answered(&write, 202, &pending(operation))),

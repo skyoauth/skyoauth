@@ -17,15 +17,10 @@
 //! checks one, and also never to print a byte of the body file: a value in
 //! its keys and one in its provenance, in every path.
 
-use std::ffi::OsString;
+use super::remote::{NONE, parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "keyset-versions";
 
 /// Each write, with the flags that make it parse.
 const WRITES: [(&str, &[&str]); 3] = [
@@ -61,51 +56,6 @@ const WRITES: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// `remote keyset-versions WRITE` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn write(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> =
-        ["remote", "keyset-versions", command, "--endpoint", endpoint]
-            .iter()
-            .map(OsString::from)
-            .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`write`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    write(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote keyset-versions {command} needs a Unix system: the \
-                 first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
-
 // Mutants: a required flag of a write made optional; a flag of another
 // write taken (`--body` by an enable or a disable, `--version` or
 // `--expected-revision` by a create, `--acknowledge-widening` by a
@@ -115,8 +65,8 @@ fn parsed(command: &str) -> Run {
 fn a_write_takes_its_own_flags() {
     for (command, flags) in WRITES {
         assert_eq!(
-            remote(&unread(command, flags), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, flags), &[]),
+            parsed(FAMILY, command),
             "{command}"
         );
         for pair in flags.chunks(2) {
@@ -127,7 +77,7 @@ fn a_write_takes_its_own_flags() {
                 .copied()
                 .collect();
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!("{} is required", pair[0])),
                 "{command} {}",
                 pair[0]
@@ -138,13 +88,17 @@ fn a_write_takes_its_own_flags() {
         let expected = if command == "disable" {
             usage("remote keyset-versions disable has no flag --acknowledge-widening")
         } else {
-            parsed(command)
+            parsed(FAMILY, command)
         };
-        assert_eq!(remote(&unread(command, &more), &[]), expected, "{command}");
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            expected,
+            "{command}"
+        );
         if command != "disable" {
             more.push("--acknowledge-widening");
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage("--acknowledge-widening is given more than once"),
                 "{command}"
             );
@@ -155,7 +109,7 @@ fn a_write_takes_its_own_flags() {
                 let mut valued = flags.to_vec();
                 valued.extend(extra);
                 assert_eq!(
-                    remote(&unread(command, &valued), &[]),
+                    remote(&unread(FAMILY, command, &valued), &[]),
                     usage(&format!(
                         "argument {} is not a flag of remote keyset-versions {command}",
                         valued.len() + 13
@@ -180,7 +134,7 @@ fn a_write_takes_its_own_flags() {
             .to_vec();
         more.extend([flag, value]);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(&format!(
                 "remote keyset-versions {command} has no flag {flag}"
             )),
@@ -195,7 +149,7 @@ fn a_write_takes_its_own_flags() {
         let mut more = WRITES[2].1.to_vec();
         let at = more.iter().position(|name| *name == flag).unwrap();
         more[at + 1] = value;
-        let run = remote(&unread("disable", &more), &[]);
+        let run = remote(&unread(FAMILY, "disable", &more), &[]);
         assert_eq!(run.code, 2, "{flag}: {run:?}");
         assert!(
             run.stderr
@@ -215,7 +169,7 @@ fn an_enable_or_a_disable_needs_a_stored_revision() {
         let at = flags.len() - 1;
         flags[at] = "0";
         assert_eq!(
-            remote(&unread(command, &flags), &[]),
+            remote(&unread(FAMILY, command, &flags), &[]),
             usage(
                 "--expected-revision must be at least 1 for an update, enable or disable: a \
                  stored object starts at revision 1"
@@ -224,8 +178,8 @@ fn an_enable_or_a_disable_needs_a_stored_revision() {
         );
         flags[at] = "1";
         assert_eq!(
-            remote(&unread(command, &flags), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, &flags), &[]),
+            parsed(FAMILY, command),
             "{command}"
         );
     }
@@ -243,7 +197,7 @@ fn each_write_has_its_class_waits() {
             let under = (least - 1).to_string();
             more.extend([flag, under.as_str()]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!(
                     "{flag} is out of range: {least} to 1000000000 seconds for this command"
                 )),
@@ -253,8 +207,8 @@ fn each_write_has_its_class_waits() {
             let at = least.to_string();
             more.extend([flag, at.as_str()]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
-                parsed(command),
+                remote(&unread(FAMILY, command, &more), &[]),
+                parsed(FAMILY, command),
                 "{command} {flag}"
             );
         }
@@ -322,13 +276,13 @@ mod unix {
     use serde_json::Value;
     use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
-    use super::{ENDPOINT, HINT, INSTANCE, write};
+    use super::FAMILY;
     use crate::{
         cli::{
-            Run,
+            HINT, Run,
             remote::{
-                remote,
-                unix::{Files, failed, tls_fixture},
+                ENDPOINT, INSTANCE, remote, remote_command,
+                unix::{Files, failed, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -379,7 +333,13 @@ mod unix {
             }
         }
         flags.extend(more);
-        let mut arguments = write(command, endpoint, [&paths[0], &paths[1], &paths[2]], &flags);
+        let mut arguments = remote_command(
+            FAMILY,
+            command,
+            endpoint,
+            [&paths[0], &paths[1], &paths[2]],
+            &flags,
+        );
         if command == "create" {
             arguments.extend([OsString::from("--body"), body.into()]);
         }
@@ -421,19 +381,9 @@ mod unix {
         )
     }
 
-    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`):
-    /// `keyset_version_open`, `tks_1`'s `tkv_2` at revision 1 (a create's
-    /// answer), and `keyset_version`, its `tkv_1` enabled at 2 (an enable's
-    /// at 1), the serializer's bytes.
-    fn shared(name: &str) -> String {
-        let text = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
+    // The shared bodies read here (`shared`): `keyset_version_open`,
+    // `tks_1`'s `tkv_2` at revision 1 (a create's answer), and
+    // `keyset_version`, its `tkv_1` enabled at 2 (an enable's at 1).
 
     /// A version of `ten_a`'s `tks_1` as the service writes it, where a
     /// case needs another revision or status than the shared ones: no key,
@@ -856,14 +806,15 @@ mod unix {
     // Mutants: a 202 (pending) status to a disable (which the service
     // applies at once and never queues), whole or failed after its status,
     // printed as pending or given another hint (the disable's reconcile,
-    // which says nothing is pending from it and allows a retry); a status
-    // cut before its digits tell it is 202 given this hint.
+    // which says nothing is pending from it and allows a retry), or its
+    // failure named after --acknowledge-widening, which a disable does not
+    // take; a status cut before its digits tell it is 202 given this hint.
     #[test]
     fn a_202_to_a_disable_is_exit_5() {
         let pending_hint = format!(
             "skyoauth-operator: remote keyset-versions disable: the write was sent, but it was \
-             answered with a pending (202) status without --acknowledge-widening, which the \
-             service never does for this write\nReconcile first: the service answered this \
+             answered with a pending (202) status, which the service never answers for this \
+             write\nReconcile first: the service answered this \
              disable with a pending (202) status, which it never does (it applies every keyset \
              version disable at once){RECONCILED}\n"
         );
@@ -1150,10 +1101,20 @@ mod unix {
                             --tenant --keyset)";
 
     // Mutants: a refusal after the write printed without its hint, or with
-    // another's (the widening hint for a create and an enable, never a
-    // disable; the stale hint for an enable and a disable; the conflict
-    // hint for a create); a refusal taken as exit 5 or 6; another instance
-    // written to; a message naming a byte of the body.
+    // another's (the stale hint for an enable and a disable; the conflict
+    // hint for a create, not an enable); a refusal taken as exit 5 or 6;
+    // another instance written to; a message naming a byte of the body.
+    // Each answer is one the service can give to the write it answers
+    // (`service/src/trust/keyset.rs`, `service/src/admin_http/keysets.rs`):
+    // no `widening_not_acknowledged` to an acknowledged write or a disable
+    // (its gate refuses only an unacknowledged create or enable, after the
+    // authorization and the checks of the body, before the tenant and the
+    // stored versions are read), no `stale_revision` to a create (it has no
+    // revision), no `tenant_disabled` to a disable (it reads no tenant),
+    // and an enable's or a create's refusal past the gate (a moved
+    // revision, the bound, an overlap, a disabled tenant, a missing
+    // version) only with the flag. So the widening hint's and the stale
+    // hint's guards against those answers are not driven here.
     #[test]
     fn each_refusal_of_a_write_has_its_exit_and_hint() {
         let body = FILE.as_bytes();
@@ -1163,38 +1124,29 @@ mod unix {
             r#"{"error":"auth_unavailable"}"#
         )
         .into_bytes();
+        let flag = &["--acknowledge-widening"][..];
+        let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
+        let stale = ("409 Conflict", "stale_revision");
+        let conflict = ("409 Conflict", "conflict");
+        let tenant = ("409 Conflict", "tenant_disabled");
+        let missing = ("404 Not Found", "not_found");
         let cases = [
-            (
-                "create",
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                Some(WIDENING),
-            ),
-            (
-                "enable",
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                Some(WIDENING),
-            ),
-            (
-                "disable",
-                "422 Unprocessable Entity",
-                "widening_not_acknowledged",
-                None,
-            ),
-            ("enable", "409 Conflict", "stale_revision", Some(STALE)),
-            ("disable", "409 Conflict", "stale_revision", Some(STALE)),
-            ("create", "409 Conflict", "stale_revision", None),
-            ("create", "409 Conflict", "conflict", Some(CONFLICT)),
-            ("enable", "409 Conflict", "conflict", None),
-            ("disable", "409 Conflict", "tenant_disabled", None),
-            ("create", "409 Conflict", "tenant_disabled", None),
-            ("enable", "404 Not Found", "not_found", None),
-            ("create", "400 Bad Request", "invalid_request", None),
-            ("disable", "403 Forbidden", "forbidden", None),
+            ("create", &[][..], widening, Some(WIDENING)),
+            ("enable", &[], widening, Some(WIDENING)),
+            ("enable", flag, stale, Some(STALE)),
+            ("disable", &[], stale, Some(STALE)),
+            ("create", flag, conflict, Some(CONFLICT)),
+            // Past the enabled-version bound or on an overlap.
+            ("enable", flag, conflict, None),
+            ("enable", flag, tenant, None),
+            ("create", flag, tenant, None),
+            ("enable", flag, missing, None),
+            ("disable", &[], missing, None),
+            ("create", &[], ("400 Bad Request", "invalid_request"), None),
+            ("disable", &[], ("403 Forbidden", "forbidden"), None),
         ];
-        for (command, status, code, hint) in cases {
-            let (printed, seen) = run(command, &[], body, error(status, code));
+        for (command, more, (status, code), hint) in cases {
+            let (printed, seen) = run(command, more, body, error(status, code));
             let line = hint.map_or_else(String::new, |hint| format!("\n{hint}"));
             assert_eq!(
                 printed,
@@ -1204,27 +1156,9 @@ mod unix {
                         "remote keyset-versions {command}: refused by the server: {code}{line}"
                     )
                 ),
-                "{command} {code}"
+                "{command} {more:?} {code}"
             );
             assert_eq!(seen.requests.len(), 2);
-        }
-        // With the flag given, the hint to give it is not repeated.
-        for command in ["create", "enable"] {
-            let code = "widening_not_acknowledged";
-            let (printed, _) = run(
-                command,
-                &["--acknowledge-widening"],
-                body,
-                error("422 Unprocessable Entity", code),
-            );
-            assert_eq!(
-                printed,
-                failed(
-                    1,
-                    &format!("remote keyset-versions {command}: refused by the server: {code}")
-                ),
-                "{command}"
-            );
         }
         let (printed, _) = run("create", &[], body, unavailable_once);
         assert_eq!(

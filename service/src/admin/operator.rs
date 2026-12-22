@@ -407,11 +407,13 @@ async fn append_operator_event(
 /// `administrative_operation.create` event's from the generator, in that
 /// order, after the IDs the plan holds. The egress create and enable
 /// ([`super::egress`]) call it too: their operations are instance ones.
+/// So do the grant kinds of [`super::workload`], whose operations are their
+/// tenant's (`tenant_id`); every other caller passes `None`.
 pub(super) async fn request_pending(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     requester: &Requester,
-    kind: OperationKind,
+    (kind, tenant_id): (OperationKind, Option<&str>),
     expected_revision: i64,
     plan: JsonObject,
 ) -> Result<PendingOperation, AdminWriteError> {
@@ -426,7 +428,7 @@ pub(super) async fn request_pending(
     };
     let pending = PendingRequest {
         kind,
-        tenant_id: None,
+        tenant_id,
         expected_revision,
         plan,
     };
@@ -762,7 +764,8 @@ pub async fn enroll_operator(
                 let kind = OperationKind::OperatorEnroll;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
@@ -824,7 +827,8 @@ pub async fn add_operator_credential(
                 let kind = OperationKind::OperatorCredentialAdd;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
@@ -926,7 +930,8 @@ pub async fn create_role_binding(
                 let kind = OperationKind::OperatorRoleBindingCreate;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
@@ -986,7 +991,7 @@ pub async fn enable_role_binding(
                     transaction,
                     request,
                     &requester,
-                    kind,
+                    (kind, None),
                     expected_revision,
                     plan,
                 )

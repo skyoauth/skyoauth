@@ -15,7 +15,7 @@ mod common;
 
 use common::TestDb;
 use skyoauth_service::persistence::{self, PgPool};
-use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Row as _};
 use std::time::Duration;
 
 /// Two tenants, the instance policy row and three audit events; a single-use
@@ -2644,6 +2644,304 @@ async fn writers_locking_rows_in_key_order_wait_instead_of_deadlocking() {
         revisions(&pool, "admin_role_binding", "id").await,
         [1, 3, 3]
     );
+    db.drop([pool]).await;
+}
+
+type FetchTask = tokio::task::JoinHandle<(PgConnection, Result<Vec<Vec<String>>, sqlx::Error>)>;
+
+/// Runs `statements` one at a time in a task, collecting each one's rows
+/// (their first column, as text), then rolls back whatever transaction is
+/// left open.
+fn spawn_fetch(mut conn: PgConnection, statements: Vec<&'static str>) -> FetchTask {
+    tokio::spawn(async move {
+        let mut results: Vec<Vec<String>> = Vec::new();
+        let mut failure = None;
+        for sql in statements {
+            match sqlx::raw_sql(sql).fetch_all(&mut conn).await {
+                Ok(rows) => results.push(rows.iter().map(|row| row.get::<String, _>(0)).collect()),
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            }
+        }
+        sqlx::raw_sql("ROLLBACK").execute(&mut conn).await.unwrap();
+        (conn, failure.map_or(Ok(results), Err))
+    })
+}
+
+/// The tenant lock of a gated tenant write (migrations README, "The order of
+/// the gated tenant writes"): the tenant row `FOR SHARE`, taken once and
+/// never upgraded to a stronger mode later in the transaction.
+const TENANT_SHARE: &str = "SELECT status FROM tenant WHERE id = 'ten_a' FOR SHARE";
+/// The bindings a pending grant create or binding add names, one statement
+/// in key order.
+const BINDINGS_SHARE: &str = "SELECT id FROM principal_binding WHERE id IN ('bnd_2', 'bnd_1')
+    ORDER BY id COLLATE \"C\" FOR SHARE";
+/// A gated tenant writer's locks, in its order: the tenant row, then its
+/// domain rows.
+const WRITER: [&str; 2] = [TENANT_SHARE, BINDINGS_SHARE];
+/// The audit append's lock on the event's tenant row, which `FOR SHARE`
+/// already covers: no upgrade.
+const TENANT_KEY_SHARE: &str = "SELECT FROM tenant WHERE id = 'ten_a' FOR KEY SHARE";
+/// The tenant row in step 1's mode, `FOR NO KEY UPDATE`: an upgrade after
+/// `FOR SHARE`.
+const TENANT_NO_KEY_UPDATE: &str = "SELECT FROM tenant WHERE id = 'ten_a' FOR NO KEY UPDATE";
+/// The bindings in step 1's mode and place, before the tenant row by name.
+const STEP_1_BINDINGS: &str = "SELECT FROM principal_binding WHERE id IN ('bnd_2', 'bnd_1')
+    ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE";
+/// Fails at once (`55P03`) when another transaction holds a binding.
+const BINDINGS_FREE: &str =
+    "SELECT FROM principal_binding WHERE id IN ('bnd_1', 'bnd_2') FOR UPDATE NOWAIT";
+/// A binding delete's target.
+const BINDING_LOCK: &str = "SELECT id FROM principal_binding WHERE id = 'bnd_2' FOR UPDATE";
+const BINDING_DELETE: &str = "DELETE FROM principal_binding WHERE id = 'bnd_2'";
+/// A tenant status write.
+const TENANT_DISABLE: &str =
+    "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'";
+/// What the writers leave behind.
+const BINDING_IDS: &str = "SELECT id FROM principal_binding ORDER BY id";
+const TENANT_STATUS: &str = "SELECT status FROM tenant WHERE id = 'ten_a'";
+
+/// The rows of `sql`, one text column.
+async fn texts(pool: &PgPool, sql: &'static str) -> Vec<String> {
+    sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+}
+
+/// Undoes [`BINDING_DELETE`] and [`TENANT_DISABLE`].
+const RESET: &str = r#"
+    UPDATE tenant SET status = 'enabled', revision = revision + 1 WHERE id = 'ten_a' AND status = 'disabled';
+    INSERT INTO principal_binding VALUES
+        ('bnd_2', 'ten_a', 'two', 'src_a', 'generic_production', '{"sub": "repo:2"}', 'wld_1', 'disabled')
+    ON CONFLICT DO NOTHING"#;
+
+/// Whether the backend `waiter`, which runs `task`, waits for a lock (true)
+/// or `task` finishes without waiting (false).
+async fn waits_for<T>(pool: &PgPool, task: &tokio::task::JoinHandle<T>, waiter: i32) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                .bind(waiter)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if waiting {
+                return true;
+            }
+            if task.is_finished() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the writer neither waited nor finished")
+}
+
+/// The first writer takes `held` in a transaction; the later one runs
+/// `later` (each statement in turn, then `COMMIT`) and must wait for it.
+/// While it waits, `probe`, if any, runs on its own connection and must
+/// succeed. The first then runs `finish` without waiting, and commits; the
+/// later one then completes, with no error (no `40P01`). Returns each
+/// statement's rows of the later one.
+async fn later_waits(
+    pool: &PgPool,
+    (held, finish): (&str, &str),
+    later: &[&'static str],
+    probe: Option<&'static str>,
+) -> Vec<Vec<String>> {
+    let mut first = pool.acquire().await.unwrap().detach();
+    let mut second = pool.acquire().await.unwrap().detach();
+    let second_pid = backend_pid(&mut second).await;
+    run_promptly(&mut first, &format!("BEGIN; {held}")).await;
+    let statements = [&["BEGIN"][..], later, &["COMMIT"]].concat();
+    let task = spawn_fetch(second, statements);
+    assert!(
+        waits_for(pool, &task, second_pid).await,
+        "{later:?} did not wait for {held}"
+    );
+    if let Some(probe) = probe {
+        let probed = sqlx::raw_sql(probe).execute(pool).await;
+        assert!(probed.is_ok(), "{probe} while {later:?} waits: {probed:?}");
+    }
+    run_promptly(&mut first, &format!("{finish}; COMMIT")).await;
+    let rows = tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the later writer never finished")
+        .unwrap()
+        .1
+        .unwrap_or_else(|err| panic!("{later:?}: {}: {err}", sqlstate(&err)));
+    rows[1..rows.len() - 1].to_vec()
+}
+
+/// The seed with two disabled, unreferenced bindings of `ten_a`, which a
+/// delete may remove (`0006`).
+async fn seeded_with_bindings() -> (TestDb, PgPool) {
+    let (db, pool) = seeded().await;
+    run(
+        &pool,
+        r#"INSERT INTO principal VALUES ('wld_1', 'ten_a', 'workload', 'w1', 'enabled');
+        INSERT INTO principal_binding VALUES
+            ('bnd_1', 'ten_a', 'one', 'src_a', 'generic_production', '{"sub": "repo:1"}', 'wld_1', 'disabled'),
+            ('bnd_2', 'ten_a', 'two', 'src_a', 'generic_production', '{"sub": "repo:2"}', 'wld_1', 'disabled')"#,
+    )
+    .await;
+    (db, pool)
+}
+
+/// What keeps the gated tenant writes free of deadlock (S3c-0 of
+/// `docs/proposals/workload-admin-routes.md`; migrations README, "The order
+/// of the gated tenant writes"): the tenant row is taken once, `FOR SHARE`,
+/// and never upgraded. Each case interleaves two transactions step by step:
+///
+/// - D1, step 1's order before the exception (the bindings, then the
+///   tenant, `FOR NO KEY UPDATE`) against a binding delete that holds the
+///   tenant `FOR SHARE` and then asks for its binding `FOR UPDATE`: one
+///   `40P01`;
+/// - D2, two writers that each hold the tenant `FOR SHARE` and then upgrade
+///   it to `FOR NO KEY UPDATE`: one `40P01`;
+/// - D3, a gated writer in D1's interleaving (the tenant `FOR SHARE`, the
+///   bindings `FOR SHARE`, then the audit append's `FOR KEY SHARE` on the
+///   tenant, no upgrade) against the same delete: the delete waits, then
+///   deletes, and neither fails.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_upgraded_tenant_lock_deadlocks_and_one_share_lock_does_not() {
+    let (db, pool) = seeded_with_bindings().await;
+
+    // D1.
+    let mut writer = pool.acquire().await.unwrap().detach();
+    let mut delete = pool.acquire().await.unwrap().detach();
+    let (writer_pid, delete_pid) = (
+        backend_pid(&mut writer).await,
+        backend_pid(&mut delete).await,
+    );
+    run_promptly(&mut writer, &format!("BEGIN; {STEP_1_BINDINGS}")).await;
+    run_promptly(&mut delete, &format!("BEGIN; {TENANT_SHARE}")).await;
+    let writer = spawn_sql(writer, TENANT_NO_KEY_UPDATE.to_string());
+    wait_until_blocked(&pool, writer_pid, delete_pid).await;
+    let delete = spawn_sql(delete, BINDING_LOCK.to_string());
+    assert_one_deadlock_victim(writer, delete).await;
+
+    // D2.
+    let mut first = pool.acquire().await.unwrap().detach();
+    let mut second = pool.acquire().await.unwrap().detach();
+    let (first_pid, second_pid) = (
+        backend_pid(&mut first).await,
+        backend_pid(&mut second).await,
+    );
+    run_promptly(&mut first, &format!("BEGIN; {TENANT_SHARE}")).await;
+    run_promptly(&mut second, &format!("BEGIN; {TENANT_SHARE}")).await;
+    let first = spawn_sql(first, TENANT_NO_KEY_UPDATE.to_string());
+    wait_until_blocked(&pool, first_pid, second_pid).await;
+    let second = spawn_sql(second, TENANT_NO_KEY_UPDATE.to_string());
+    assert_one_deadlock_victim(first, second).await;
+
+    // D3: the same steps as D1, in the writer's order and modes.
+    let mut writer = pool.acquire().await.unwrap().detach();
+    let mut delete = pool.acquire().await.unwrap().detach();
+    let delete_pid = backend_pid(&mut delete).await;
+    run_promptly(&mut writer, &format!("BEGIN; {}", WRITER[0])).await;
+    run_promptly(&mut delete, &format!("BEGIN; {TENANT_SHARE}")).await;
+    run_promptly(&mut writer, WRITER[1]).await;
+    let delete = spawn_sql(delete, format!("{BINDING_LOCK}; {BINDING_DELETE}; COMMIT"));
+    assert!(
+        waits_for(&pool, &delete, delete_pid).await,
+        "the delete did not wait for the writer's binding"
+    );
+    let writer = spawn_sql(writer, format!("{TENANT_KEY_SHARE}; COMMIT"));
+    let mut outcomes = Vec::new();
+    for task in [writer, delete] {
+        outcomes.push(finished(task).await.map_err(|err| sqlstate(&err)));
+    }
+    assert_eq!(outcomes, [Ok(()), Ok(())]);
+    assert_eq!(texts(&pool, BINDING_IDS).await, ["bnd_1"]);
+    db.drop([pool]).await;
+}
+
+/// The gated tenant writes in the order of the migrations README ("The
+/// order of the gated tenant writes"): the tenant row `FOR SHARE` once,
+/// after the operator, operation and policy rows and before every `0002` to
+/// `0004` domain row, never upgraded. A writer that holds the tenant and then
+/// two bindings `FOR SHARE` (a pending grant create or binding add), a
+/// binding delete that holds the tenant `FOR SHARE` and then its binding
+/// `FOR UPDATE`, and a tenant status `UPDATE`: in either order the later one
+/// waits, then proceeds or is refused, and no `40P01` occurs; a writer that
+/// waits for a tenant status write holds no binding while it waits. Two
+/// such writers hold the tenant and the bindings together without waiting,
+/// also while a tenant status write waits for the first.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn gated_tenant_writes_wait_for_each_other_instead_of_deadlocking() {
+    let (db, pool) = seeded_with_bindings().await;
+    let writer = WRITER.join("; ");
+
+    // Two writers hold both locks together, also while a tenant status
+    // write waits for the first: the second does not queue behind it.
+    let mut first = pool.acquire().await.unwrap().detach();
+    let mut status = pool.acquire().await.unwrap().detach();
+    let mut second = pool.acquire().await.unwrap().detach();
+    let (status_pid, second_pid) = (
+        backend_pid(&mut status).await,
+        backend_pid(&mut second).await,
+    );
+    run_promptly(&mut first, &format!("BEGIN; {writer}")).await;
+    let disable = spawn_sql(status, format!("BEGIN; {TENANT_DISABLE}"));
+    assert!(
+        waits_for(&pool, &disable, status_pid).await,
+        "the tenant status write did not wait for the writer"
+    );
+    let second = spawn_sql(second, format!("BEGIN; {writer}"));
+    assert!(
+        !waits_for(&pool, &second, second_pid).await,
+        "a second writer waited for the first"
+    );
+    finished(second).await.unwrap();
+    run_promptly(&mut first, "ROLLBACK").await;
+    finished(disable).await.unwrap();
+
+    // The writer first: the delete waits for its binding, holding only the
+    // tenant FOR SHARE, and deletes it once the writer commits.
+    let rows = later_waits(
+        &pool,
+        (&writer, "SELECT 1"),
+        &[TENANT_SHARE, BINDING_LOCK, BINDING_DELETE],
+        None,
+    )
+    .await;
+    assert_eq!(rows, [vec!["enabled"], vec!["bnd_2"], vec![]]);
+    assert_eq!(texts(&pool, BINDING_IDS).await, ["bnd_1"]);
+    run(&pool, RESET).await;
+
+    // The delete first: the writer waits for the binding, holding the
+    // tenant and bnd_1 FOR SHARE, and finds bnd_2 gone (refused).
+    let held = format!("{TENANT_SHARE}; {BINDING_LOCK}");
+    let rows = later_waits(&pool, (&held, BINDING_DELETE), &WRITER, None).await;
+    assert_eq!(rows, [vec!["enabled"], vec!["bnd_1"]]);
+    assert_eq!(texts(&pool, BINDING_IDS).await, ["bnd_1"]);
+    run(&pool, RESET).await;
+
+    // The writer first: the tenant status write waits for the tenant row,
+    // then disables it.
+    let rows = later_waits(&pool, (&writer, "SELECT 1"), &[TENANT_DISABLE], None).await;
+    assert_eq!(rows, [Vec::<String>::new()]);
+    assert_eq!(texts(&pool, TENANT_STATUS).await, ["disabled"]);
+    run(&pool, RESET).await;
+
+    // The status write first: the writer waits for the tenant row holding
+    // no binding (another transaction locks both meanwhile), and reads it
+    // disabled. A real writer is refused there (409 `tenant_disabled`) and
+    // locks no binding; this one goes on to show that it holds none.
+    let rows = later_waits(
+        &pool,
+        (TENANT_DISABLE, "SELECT 1"),
+        &WRITER,
+        Some(BINDINGS_FREE),
+    )
+    .await;
+    assert_eq!(rows, [vec!["disabled"], vec!["bnd_1", "bnd_2"]]);
+    assert_eq!(texts(&pool, TENANT_STATUS).await, ["disabled"]);
+    assert_eq!(texts(&pool, BINDING_IDS).await, ["bnd_1", "bnd_2"]);
     db.drop([pool]).await;
 }
 

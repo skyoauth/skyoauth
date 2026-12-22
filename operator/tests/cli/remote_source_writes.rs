@@ -16,15 +16,10 @@
 //! as `super::remote::remote` checks one: the endpoint, a path and the key
 //! file never printed.
 
-use std::ffi::OsString;
+use super::remote::{NONE, parsed, remote, unread, usage};
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+/// The family of every command here.
+const FAMILY: &str = "trust-sources";
 
 /// Each write, with the flags that make it parse.
 const WRITES: [(&str, &[&str]); 3] = [
@@ -55,50 +50,6 @@ const WRITES: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// `remote trust-sources WRITE` with CONN at `endpoint` and the files
-/// `ca`, `cert` and `key`, then `more`.
-fn write(command: &str, endpoint: &str, files: [&OsString; 3], more: &[&str]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["remote", "trust-sources", command, "--endpoint", endpoint]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`write`] at [`ENDPOINT`] with files that do not exist.
-fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    write(command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote trust-sources {command} needs a Unix system: the \
-                 first release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
-
 /// The flags of `command` in [`WRITES`].
 fn flags_of(command: &str) -> Vec<&'static str> {
     WRITES
@@ -118,8 +69,8 @@ fn flags_of(command: &str) -> Vec<&'static str> {
 fn a_write_takes_its_own_flags() {
     for (command, flags) in WRITES {
         assert_eq!(
-            remote(&unread(command, flags), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, flags), &[]),
+            parsed(FAMILY, command),
             "{command}"
         );
         for pair in flags.chunks(2) {
@@ -130,7 +81,7 @@ fn a_write_takes_its_own_flags() {
                 .copied()
                 .collect();
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!("{} is required", pair[0])),
                 "{command} {}",
                 pair[0]
@@ -141,20 +92,24 @@ fn a_write_takes_its_own_flags() {
         let expected = if command == "disable" {
             usage("remote trust-sources disable has no flag --acknowledge-widening")
         } else {
-            parsed(command)
+            parsed(FAMILY, command)
         };
-        assert_eq!(remote(&unread(command, &more), &[]), expected, "{command}");
+        assert_eq!(
+            remote(&unread(FAMILY, command, &more), &[]),
+            expected,
+            "{command}"
+        );
         if command != "disable" {
             more.push("--acknowledge-widening");
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage("--acknowledge-widening is given more than once"),
                 "{command}"
             );
             let mut valued = flags.to_vec();
             valued.extend(["--acknowledge-widening", "true"]);
             assert_eq!(
-                remote(&unread(command, &valued), &[]),
+                remote(&unread(FAMILY, command, &valued), &[]),
                 usage(&format!(
                     "argument {} is not a flag of remote trust-sources {command}",
                     valued.len() + 13
@@ -164,7 +119,7 @@ fn a_write_takes_its_own_flags() {
             let mut joined = flags.to_vec();
             joined.push("--acknowledge-widening=true");
             assert_eq!(
-                remote(&unread(command, &joined), &[]),
+                remote(&unread(FAMILY, command, &joined), &[]),
                 usage(&format!(
                     "argument {} is not a flag of remote trust-sources {command}",
                     joined.len() + 13
@@ -182,7 +137,7 @@ fn a_write_takes_its_own_flags() {
         let mut more = flags_of(command);
         more.extend([flag, value]);
         assert_eq!(
-            remote(&unread(command, &more), &[]),
+            remote(&unread(FAMILY, command, &more), &[]),
             usage(&format!(
                 "remote trust-sources {command} has no flag {flag}"
             )),
@@ -198,7 +153,7 @@ fn a_write_takes_its_own_flags() {
             "--expected-revision",
             revision,
         ];
-        let run = remote(&unread("disable", &more), &[]);
+        let run = remote(&unread(FAMILY, "disable", &more), &[]);
         assert_eq!(run.code, 2, "{revision}: {run:?}");
         assert!(
             run.stderr
@@ -215,7 +170,7 @@ fn a_write_takes_its_own_flags() {
             "--expected-revision",
             "7",
         ];
-        let run = remote(&unread("disable", &more), &[]);
+        let run = remote(&unread(FAMILY, "disable", &more), &[]);
         assert_eq!(run.code, 2, "{flag}: {run:?}");
         assert!(
             run.stderr
@@ -235,7 +190,7 @@ fn an_update_or_a_disable_needs_a_stored_revision() {
         let at = flags.len() - 1;
         flags[at] = "0";
         assert_eq!(
-            remote(&unread(command, &flags), &[]),
+            remote(&unread(FAMILY, command, &flags), &[]),
             usage(
                 "--expected-revision must be at least 1 for an update, enable or disable: a \
                  stored object starts at revision 1"
@@ -244,8 +199,8 @@ fn an_update_or_a_disable_needs_a_stored_revision() {
         );
         flags[at] = "1";
         assert_eq!(
-            remote(&unread(command, &flags), &[]),
-            parsed(command),
+            remote(&unread(FAMILY, command, &flags), &[]),
+            parsed(FAMILY, command),
             "{command}"
         );
     }
@@ -260,7 +215,7 @@ fn a_write_has_the_write_class_waits() {
             let mut more = flags.to_vec();
             more.extend([flag, "50"]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
+                remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!(
                     "{flag} is out of range: 51 to 1000000000 seconds for this command"
                 )),
@@ -269,8 +224,8 @@ fn a_write_has_the_write_class_waits() {
             let mut more = flags.to_vec();
             more.extend([flag, "51"]);
             assert_eq!(
-                remote(&unread(command, &more), &[]),
-                parsed(command),
+                remote(&unread(FAMILY, command, &more), &[]),
+                parsed(FAMILY, command),
                 "{command} {flag}"
             );
         }
@@ -332,13 +287,13 @@ mod unix {
     use serde_json::Value;
     use skyoauth_operator::remote::{Object, PathValue, recomputed_digest};
 
-    use super::{ENDPOINT, HINT, INSTANCE, write};
+    use super::FAMILY;
     use crate::{
         cli::{
-            Run,
+            HINT, Run,
             remote::{
-                remote,
-                unix::{Files, failed, tls_fixture},
+                ENDPOINT, INSTANCE, remote, remote_command,
+                unix::{Files, failed, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -346,20 +301,26 @@ mod unix {
         },
     };
 
-    /// A body of the shared bodies (`tests/fixtures/admin_bodies.v1.json`).
-    fn shared(name: &str) -> String {
-        let text = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/admin_bodies.v1.json"
-        ))
-        .unwrap();
-        let fixture: Value = serde_json::from_str(&text).unwrap();
-        fixture["bodies"][name].as_str().unwrap().to_owned()
-    }
+    /// The `--body` file's text, a synthetic one (the service refuses a body
+    /// of only a `name`, 400: its own answer), for the escapes it holds:
+    /// whitespace after it, which the appended members replace. Its
+    /// `name`, escaped, has no whitespace or control character (as the
+    /// service's table requires); an applied answer ([`source`]) holds it
+    /// decoded.
+    const FILE: &str = "{\"name\":\"jwks-\\u00e9-\\\"q\\\"-\\\\\"}\n";
 
-    /// The `--body` file's text: whitespace after it, which the appended
-    /// members replace.
-    const FILE: &str = "{\"name\":\"x\"}\n";
+    /// [`FILE`]'s member, as sent.
+    const NAMED: &str = r#"{"name":"jwks-\u00e9-\"q\"-\\""#;
+
+    /// The service's complete update body (`update_value`,
+    /// `service/src/admin_http/sources.rs`), its `expected_revision` left
+    /// to the command: a disable-only update of [`DISABLED`].
+    const UPDATE_FILE: &str = r#"{"name":"issuer","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["https://identity.example.com"],"algorithms":["RS256"],"proof_bounds":{"skew":1.5},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"disabled"}"#;
+
+    /// The source [`UPDATE_FILE`] applied at revision 3 writes: its
+    /// members, `tsrc_1` of `ten_a`, an `oidc_discovery` source at
+    /// revision 4.
+    const DISABLED: &str = r#"{"id":"tsrc_1","tenant_id":"ten_a","name":"issuer","kind":"oidc_discovery","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","jwks_keyset_id":null,"cluster_id":null,"token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["https://identity.example.com"],"algorithms":["RS256"],"proof_bounds":{"skew":1.5},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"disabled","revision":4}"#;
 
     /// The credential files and a `--body` file of `body` beside them.
     fn files(body: &[u8]) -> (Files, PathBuf) {
@@ -391,7 +352,13 @@ mod unix {
             }
         }
         flags.extend(more);
-        let mut arguments = write(command, endpoint, [&paths[0], &paths[1], &paths[2]], &flags);
+        let mut arguments = remote_command(
+            FAMILY,
+            command,
+            endpoint,
+            [&paths[0], &paths[1], &paths[2]],
+            &flags,
+        );
         if command != "disable" {
             arguments.extend([OsString::from("--body"), body.into()]);
         }
@@ -438,16 +405,38 @@ mod unix {
         )
     }
 
+    /// A complete create body (as `create_value`,
+    /// `service/src/admin_http/sources.rs`), of an `uploaded_jwks` source:
+    /// its `name` [`FILE`]'s, its strings escaped otherwise than the
+    /// service writes them.
+    const CREATE_FILE: &str = r#"{"name":"jwks-\u00e9-\"q\"-\\","kind":"uploaded_jwks","exact_issuer":"https:\/\/issuer.example\/a","discovery_url":null,"jwks_keyset_id":"tks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"proof_bounds":{"max_age_s":60},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"en\u0061bled"}"#;
+
+    /// The plan of a pending create of [`CREATE_FILE`] as the service
+    /// renders it (`CreateSourcePlan::to_plan`,
+    /// `service/src/operation/source_plan.rs`, in its canonical text):
+    /// every member of the new source `tsrc_1`, its `name` [`FILE`]'s,
+    /// decoded.
+    const CREATE_PLAN: &str = r#"{"algorithms":null,"assertion_profile":"reusable_jwt","audiences":["aud_a"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks-é-\"q\"-\\","proof_bounds":"{\"max_age_s\":60}","replay_mode":"single_use","requester_credential_id":"crd_1","review_timeout_ms":null,"reviewer_credential_ref":null,"stale_revocation_acknowledged":null,"status":"enabled","tenant_id":"ten_a","token_review_endpoint":null}"#;
+
     /// The shared tenant operation, a pending `trust_source_update` at 7,
     /// or, for `trust_source_create`, as the service inserts a create's:
-    /// expected revision 0 and its digest recomputed. The operation and its
-    /// digest.
+    /// expected revision 0, its plan [`CREATE_PLAN`] and its digest
+    /// recomputed. The operation and its digest.
     fn operation(kind: &str) -> (String, String) {
-        let update = shared("operation_tenant");
         if kind == "trust_source_update" {
-            return (update, UPDATE_DIGEST.to_owned());
+            return (shared("operation_tenant"), UPDATE_DIGEST.to_owned());
         }
-        let other = update
+        planned(kind, CREATE_PLAN)
+    }
+
+    /// The operation of [`operation`] of `kind` at expected revision 0,
+    /// its plan `plan`, its digest recomputed, and that digest.
+    fn planned(kind: &str, plan: &str) -> (String, String) {
+        let update = shared("operation_tenant");
+        let start = update.find(r#""plan":""#).unwrap() + r#""plan":""#.len();
+        let end = update.find(r#"","outcome":"#).unwrap();
+        let quoted = plan.replace('\\', r"\\").replace('"', r#"\""#);
+        let other = format!("{}{quoted}{}", &update[..start], &update[end..])
             .replace("trust_source_update", kind)
             .replace(r#""expected_revision":7,"#, r#""expected_revision":0,"#);
         let tenant = PathValue::parse("ten_a").unwrap();
@@ -465,18 +454,23 @@ mod unix {
         )
     }
 
-    /// The shared trust source as an applied answer: revision 4, an update's
-    /// or a disable's at 3.
-    fn applied() -> String {
-        format!(
-            r#"{{"result":"applied","object":{}}}"#,
-            shared("trust_source")
-        )
+    /// The shared trust source, revision 4 (an update's or a disable's at
+    /// 3), its `name` [`FILE`]'s, decoded.
+    fn source() -> String {
+        let source = shared("trust_source");
+        let name = r#""name":"jwks é\t\"q\"""#;
+        assert!(source.contains(name));
+        source.replace(name, r#""name":"jwks-é-\"q\"-\\""#)
     }
 
-    /// The shared trust source as a create writes it (revision 1).
+    /// [`source`] as an applied answer.
+    fn applied() -> String {
+        format!(r#"{{"result":"applied","object":{}}}"#, source())
+    }
+
+    /// [`source`] as a create writes it (revision 1).
     fn created() -> String {
-        let source = shared("trust_source");
+        let source = source();
         assert!(source.ends_with(r#","revision":4}"#));
         source.replace(r#","revision":4}"#, r#","revision":1}"#)
     }
@@ -540,7 +534,10 @@ mod unix {
             "{}",
             String::from_utf8_lossy(request)
         );
-        assert!(request.ends_with(b"\r\n\r\n{\"name\":\"x\",\"acknowledge_widening\":true}"));
+        assert!(
+            request
+                .ends_with(format!("\r\n\r\n{NAMED},\"acknowledge_widening\":true}}").as_bytes())
+        );
 
         let (printed, seen) = run(
             "update",
@@ -558,9 +555,12 @@ mod unix {
         );
         let request = &seen.requests[1];
         assert!(request.starts_with(b"PATCH /admin/v1/tenants/ten_a/trust-sources/tsrc_1 "));
-        assert!(request.ends_with(
-            b"\r\n\r\n{\"name\":\"x\",\"expected_revision\":7,\"acknowledge_widening\":true}"
-        ));
+        assert!(
+            request.ends_with(
+                format!("\r\n\r\n{NAMED},\"expected_revision\":7,\"acknowledge_widening\":true}}")
+                    .as_bytes()
+            )
+        );
         let (printed, _) = run(
             "update",
             &[
@@ -668,6 +668,60 @@ mod unix {
                 "{printed:?}"
             );
             assert!(printed.stderr.contains(reconcile), "{printed:?}");
+            assert_eq!(seen.requests.len(), 2);
+        }
+    }
+
+    // Mutants: a pending create's plan not compared with the body's
+    // `name`, `kind`, `exact_issuer` or `status`, or compared before their
+    // escapes are decoded; such a plan not exit 5, or its lines without the
+    // reads that reconcile a create, or with a byte of the body.
+    #[test]
+    fn a_pending_create_of_another_plan_is_exit_5() {
+        let answer = |plan: &str| {
+            let (created, digest) = planned("trust_source_create", plan);
+            let body = format!(r#"{{"result":"pending","operation":{created}}}"#);
+            (response("202 Accepted", &body), digest)
+        };
+        let more = ["--acknowledge-widening"];
+        let (planned_answer, digest) = answer(CREATE_PLAN);
+        let (printed, _) = run("create", &more, CREATE_FILE.as_bytes(), planned_answer);
+        assert_eq!(
+            printed,
+            Run {
+                code: 0,
+                stdout: pending_lines(&digest, 0),
+                stderr: String::new(),
+            }
+        );
+        for (from, to) in [
+            (r#"-\\""#, r#"-""#),
+            (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+            (r#"issuer.example/a""#, r#"issuer.example/b""#),
+            (r#""status":"enabled""#, r#""status":"disabled""#),
+            (CREATE_PLAN, "null"),
+        ] {
+            let plan = CREATE_PLAN.replace(from, to);
+            assert_ne!(plan, CREATE_PLAN);
+            let (printed, seen) = run("create", &more, CREATE_FILE.as_bytes(), answer(&plan).0);
+            assert_eq!(printed.code, 5, "{to}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(
+                    "skyoauth-operator: remote trust-sources create: the write was sent, but its \
+                     response is not of the route's shape\nReconcile first: "
+                ),
+                "{printed:?}"
+            );
+            assert!(
+                printed
+                    .stderr
+                    .contains("a pending trust_source_create whose plan holds the values"),
+                "{printed:?}"
+            );
+            for needle in ["jwks-", "issuer.example", "tks_1", "aud_a", "max_age_s"] {
+                assert!(!printed.stderr.contains(needle), "{needle}: {printed:?}");
+            }
             assert_eq!(seen.requests.len(), 2);
         }
     }
@@ -792,13 +846,22 @@ mod unix {
     // again) dropped, or given to a write without the flag; an
     // acknowledged update's unchanged revision said to allow a retry; a
     // create without the flag told to search for what the service never
-    // wrote.
+    // wrote. Each refusal is one the service can give to the write it
+    // answers, by its kind and flag (`service/src/trust/source.rs`): no
+    // `widening_not_acknowledged` to an acknowledged write or a disable
+    // (its gate refuses only an unacknowledged create or widening update;
+    // the short disable reads no acknowledgement), and a create's or a
+    // widening update's `conflict` only with the flag (the gate comes
+    // before the name and entry checks). So the widening hint's guards
+    // against those answers are not driven here.
     #[test]
     fn each_failure_of_a_write_has_its_exit_and_lines() {
         let body = FILE.as_bytes();
-        for (command, answer, hint) in [
+        let flag = &["--acknowledge-widening"][..];
+        for (command, more, answer, hint) in [
             (
                 "create",
+                &[][..],
                 response(
                     "422 Unprocessable Entity",
                     r#"{"error":"widening_not_acknowledged"}"#,
@@ -808,6 +871,7 @@ mod unix {
             ),
             (
                 "update",
+                &[],
                 response("409 Conflict", r#"{"error":"stale_revision"}"#),
                 "refused by the server: stale_revision\nif an earlier attempt of this write may \
                  have committed, read the object and compare its revision and values before \
@@ -815,25 +879,20 @@ mod unix {
             ),
             (
                 "create",
+                flag,
                 response("409 Conflict", r#"{"error":"conflict"}"#),
                 "refused by the server: conflict\nif an earlier create may have committed, find \
                  it by its natural key (its name, in remote trust-sources list --tenant)",
             ),
             (
                 "update",
+                flag,
                 response("409 Conflict", r#"{"error":"conflict"}"#),
                 "refused by the server: conflict",
             ),
             (
-                "disable",
-                response(
-                    "422 Unprocessable Entity",
-                    r#"{"error":"widening_not_acknowledged"}"#,
-                ),
-                "refused by the server: widening_not_acknowledged",
-            ),
-            (
                 "update",
+                &[],
                 response(
                     "422 Unprocessable Entity",
                     r#"{"error":"widening_not_acknowledged"}"#,
@@ -843,42 +902,20 @@ mod unix {
             ),
             (
                 "disable",
+                &[],
                 response("409 Conflict", r#"{"error":"stale_revision"}"#),
                 "refused by the server: stale_revision\nif an earlier attempt of this write may \
                  have committed, read the object and compare its revision and values before \
                  writing again (remote trust-sources get)",
             ),
         ] {
-            let (printed, seen) = run(command, &[], body, answer);
+            let (printed, seen) = run(command, more, body, answer);
             assert_eq!(
                 printed,
                 failed(1, &format!("remote trust-sources {command}: {hint}")),
-                "{command}"
+                "{command} {more:?}"
             );
             assert_eq!(seen.requests.len(), 2);
-        }
-        // With the flag given, the hint to give it is not repeated.
-        for command in ["create", "update"] {
-            let (printed, _) = run(
-                command,
-                &["--acknowledge-widening"],
-                body,
-                response(
-                    "422 Unprocessable Entity",
-                    r#"{"error":"widening_not_acknowledged"}"#,
-                ),
-            );
-            assert_eq!(
-                printed,
-                failed(
-                    1,
-                    &format!(
-                        "remote trust-sources {command}: refused by the server: \
-                         widening_not_acknowledged"
-                    )
-                ),
-                "{command}"
-            );
         }
 
         // Each unknown outcome's reconcile: first let the request settle
@@ -1136,9 +1173,10 @@ mod unix {
     // or to a disable (which the service applies at once or refuses, never
     // queues), whole or failed after its status, printed as applied or
     // pending, or given another hint (the lost answer's, which says nothing
-    // was created or that nothing is pending from it); a 200 to such an
-    // update, or a status cut before its digits tell it is 202, given this
-    // hint; the write not sent without the flag.
+    // was created or that nothing is pending from it), or a disable's
+    // failure or hint named after --acknowledge-widening, which it does not
+    // take; a 200 to such an update, or a status cut before its digits tell
+    // it is 202, given this hint; the write not sent without the flag.
     #[test]
     fn a_status_the_service_never_answers_unacknowledged_is_exit_5() {
         let body = FILE.as_bytes();
@@ -1151,18 +1189,25 @@ mod unix {
              Do not run this command again now: read the tenant's sources with remote \
              trust-sources list --tenant (every page, for this body's name){RECONCILED}"
         );
-        let queued = |command: &str| {
-            format!(
-                "skyoauth-operator: remote trust-sources {command}: the write was sent, but it \
-                 was answered with a pending (202) status without --acknowledge-widening, which \
-                 the service never does for this write\nReconcile first: the service answered \
-                 this write, sent without --acknowledge-widening, with a pending (202) status, \
-                 which it never does (it applies a disable and a disable-only update at once and \
-                 refuses any other unacknowledged update), so its outcome is unknown. Do not run \
-                 this command again now: read the source with remote trust-sources get (the same \
-                 --tenant and --source){RECONCILED}"
-            )
-        };
+        let queued = format!(
+            "skyoauth-operator: remote trust-sources update: the write was sent, but it was \
+             answered with a pending (202) status without --acknowledge-widening, which the \
+             service never does for this write\nReconcile first: the service answered this \
+             write, sent without --acknowledge-widening, with a pending (202) status, which it \
+             never does (it applies a disable and a disable-only update at once and refuses any \
+             other unacknowledged update), so its outcome is unknown. Do not run this command \
+             again now: read the source with remote trust-sources get (the same --tenant and \
+             --source){RECONCILED}"
+        );
+        // A disable takes no flag: neither its failure nor its hint names one.
+        let disabled = format!(
+            "skyoauth-operator: remote trust-sources disable: the write was sent, but it was \
+             answered with a pending (202) status, which the service never answers for this \
+             write\nReconcile first: the service answered this disable with a pending (202) \
+             status, which it never does (it applies every trust source disable at once), so \
+             its outcome is unknown. Do not run this command again now: read the source with \
+             remote trust-sources get (the same --tenant and --source){RECONCILED}"
+        );
         let cut = |answer: Vec<u8>, at: usize| answer[..at].to_vec();
         let update_pending = || response("202 Accepted", &pending("trust_source_update"));
         for (command, more, answer, sent, stderr) in [
@@ -1191,22 +1236,29 @@ mod unix {
                 "update",
                 &["--expected-revision", "7"][..],
                 update_pending(),
-                r#"{"name":"x","expected_revision":7}"#.to_owned(),
-                queued("update"),
+                format!(r#"{NAMED},"expected_revision":7}}"#),
+                queued.clone(),
             ),
             (
                 "update",
                 &[][..],
                 cut(update_pending(), 12),
-                r#"{"name":"x","expected_revision":3}"#.to_owned(),
-                queued("update"),
+                format!(r#"{NAMED},"expected_revision":3}}"#),
+                queued.clone(),
             ),
             (
                 "disable",
                 &[][..],
                 update_pending(),
                 r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
-                queued("disable"),
+                disabled.clone(),
+            ),
+            (
+                "disable",
+                &[][..],
+                cut(update_pending(), 12),
+                r#"{"status":"disabled","expected_revision":3}"#.to_owned(),
+                disabled,
             ),
         ] {
             let (printed, seen) = run(command, more, body, answer);
@@ -1246,6 +1298,135 @@ mod unix {
             update_pending(),
         );
         assert_eq!(printed.code, 0, "{printed:?}");
+    }
+
+    /// [`FILE`] with the status `status`.
+    fn with_status(status: &str) -> String {
+        format!("{NAMED},\"status\":\"{status}\"}}\n")
+    }
+
+    // Mutants: any 2xx to an update sent without `--acknowledge-widening`
+    // whose body sends the status `enabled` (every such update widens),
+    // whole or failed after its status line, printed as applied or given
+    // the 202's or a create's hint; one sent with the flag taken as the
+    // contradiction.
+    #[test]
+    fn a_2xx_to_an_unacknowledged_update_to_enabled_is_exit_5() {
+        let stderr = format!(
+            "skyoauth-operator: remote trust-sources update: the write was sent, but it was \
+             answered with a 2xx (success) status without --acknowledge-widening, which the \
+             service never does\nReconcile first: the service answered this update to the \
+             status enabled, sent without --acknowledge-widening, with a 2xx (success) status, \
+             which it never does (it refuses every unacknowledged trust source update to \
+             enabled), so its outcome is unknown. Do not run this command again now: read the \
+             source with remote trust-sources get (the same --tenant and --source){RECONCILED}"
+        );
+        let enabled = applied().replace(r#""status":"disabled""#, r#""status":"enabled""#);
+        let whole = response("200 OK", &enabled);
+        let mut cut = whole.clone();
+        cut.truncate(40);
+        let queued = response("202 Accepted", &pending("trust_source_update"));
+        let body = with_status("enabled");
+        for answer in [whole.clone(), cut, queued] {
+            let (printed, seen) = run("update", &[], body.as_bytes(), answer);
+            assert_eq!(
+                printed,
+                Run {
+                    code: 5,
+                    stdout: String::new(),
+                    stderr: stderr.clone(),
+                }
+            );
+            assert_eq!(seen.requests.len(), 2);
+        }
+        let (printed, _) = run(
+            "update",
+            &["--acknowledge-widening"],
+            body.as_bytes(),
+            whole,
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+    }
+
+    // Mutants: the service's complete update body to `disabled`, sent
+    // without `--acknowledge-widening` (a disable-only update, applied at
+    // once), given the contradiction of an update to `enabled`, or its 200
+    // not printed as applied; its revision not appended.
+    #[test]
+    fn a_disable_only_full_update_is_applied_unacknowledged() {
+        let (printed, seen) = run(
+            "update",
+            &[],
+            format!("{UPDATE_FILE}\n").as_bytes(),
+            response(
+                "200 OK",
+                &format!(r#"{{"result":"applied","object":{DISABLED}}}"#),
+            ),
+        );
+        assert_eq!(printed.code, 0, "{printed:?}");
+        assert!(printed.stderr.is_empty(), "{printed:?}");
+        assert!(
+            printed.stdout.starts_with(
+                "id: \"tsrc_1\"\ntenant_id: \"ten_a\"\nname: \"issuer\"\nkind: \
+                 \"oidc_discovery\"\n"
+            ),
+            "{printed:?}"
+        );
+        assert!(
+            printed
+                .stdout
+                .ends_with("status: \"disabled\"\nrevision: 4\nresult: applied\n"),
+            "{printed:?}"
+        );
+        let sent = format!(
+            "\r\n\r\n{},\"expected_revision\":3}}",
+            UPDATE_FILE.strip_suffix('}').unwrap()
+        );
+        assert_eq!(seen.requests.len(), 2);
+        assert!(
+            seen.requests[1].ends_with(sent.as_bytes()),
+            "{}",
+            String::from_utf8_lossy(&seen.requests[1])
+        );
+    }
+
+    // Mutants: an applied source whose `name`, `kind`, `exact_issuer` or
+    // `status` is not the body's printed as applied.
+    #[test]
+    fn an_applied_source_not_of_the_body_is_exit_5() {
+        let source = created();
+        let body = format!(
+            "{NAMED},\"kind\":\"uploaded_jwks\",\"exact_issuer\":\"https://issuer.example/a\",\
+             \"status\":\"disabled\"}}"
+        );
+        let answer = |source: &str| {
+            response(
+                "201 Created",
+                &format!(r#"{{"result":"applied","object":{source}}}"#),
+            )
+        };
+        let flag = ["--acknowledge-widening"];
+        let (printed, _) = run("create", &flag, body.as_bytes(), answer(&source));
+        assert_eq!(printed.code, 0, "{printed:?}");
+        for (from, to) in [
+            (r#""name":"jwks"#, r#""name":"Jwks"#),
+            (r#""kind":"uploaded_jwks""#, r#""kind":"oidc_discovery""#),
+            ("issuer.example/a", "issuer.example/b"),
+            (r#""status":"disabled""#, r#""status":"enabled""#),
+        ] {
+            let other = source.replace(from, to);
+            assert_ne!(other, source);
+            let (printed, _) = run("create", &flag, body.as_bytes(), answer(&other));
+            assert_eq!(printed.code, 5, "{to}: {printed:?}");
+            assert!(printed.stdout.is_empty());
+            assert!(
+                printed.stderr.starts_with(
+                    "skyoauth-operator: remote trust-sources create: the write was sent, but its \
+                     response is not of the route's shape\nReconcile first: "
+                ),
+                "{printed:?}"
+            );
+        }
     }
 
     // Mutants: a write the server answered (applied or pending) whose

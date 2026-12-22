@@ -20,13 +20,7 @@
 
 use std::ffi::OsString;
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+use super::remote::{NONE, parsed, remote, usage};
 
 /// The fixtures' trust anchor reference
 /// (`tests/fixtures/admin_bodies.v1.json`, `enrolled`).
@@ -41,39 +35,21 @@ const ENROLL: [&str; 2] = ["--trust-anchor-ref", ANCHOR];
 /// An add's flags that make it parse, the key file aside.
 const ADD: [&str; 4] = ["--operator", "adm_1", "--trust-anchor-ref", ANCHOR];
 
-/// `remote FAMILY COMMAND` (`operators enroll` or `credentials add`) with
-/// CONN at `endpoint` and the files `ca`, `cert` and `key`, then `more`.
-fn widening<S: AsRef<std::ffi::OsStr>>(
-    command: &str,
-    endpoint: &str,
-    files: [&OsString; 3],
-    more: &[S],
-) -> Vec<OsString> {
-    let family = if command == "enroll" {
+/// The command's family: `operators enroll` or `credentials add`.
+fn family(command: &str) -> &'static str {
+    if command == "enroll" {
         "operators"
     } else {
         "credentials"
-    };
-    let mut arguments: Vec<OsString> = ["remote", family, command, "--endpoint", endpoint]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
     }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(|value| value.as_ref().to_owned()));
-    arguments
 }
 
-/// [`widening`] at [`ENDPOINT`] with files that do not exist, the
-/// `--public-key` among them, then `more`.
+/// [`super::remote::unread`] of the command, the `--public-key` (a file
+/// that does not exist) given first, then `more`.
 fn unread(command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
     let mut flags = vec!["--public-key", NONE];
     flags.extend_from_slice(more);
-    widening(command, ENDPOINT, [&none, &none, &none], &flags)
+    super::remote::unread(family(command), command, &flags)
 }
 
 /// The command's name as messages give it.
@@ -90,60 +66,44 @@ fn own(command: &str) -> &'static [&'static str] {
     if command == "enroll" { &ENROLL } else { &ADD }
 }
 
-/// The run of a write whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: {} needs a Unix system: the first release is Linux \
-                 only\n{HINT}",
-                name(command)
-            ),
-        }
-    }
-}
-
 const REFUSED_ANCHOR: &str =
     "--trust-anchor-ref is refused: not 1 to 2048 bytes with no space and no control character";
 
 // Mutants: a required flag made optional (`--public-key`,
 // `--trust-anchor-ref`, an add's `--operator`); `--operator` taken by an
 // enrollment or not checked as a path value; the reference's rule loosened
-// (a space, a control character, an empty or a 2049-byte value taken) or
-// tightened (2048 bytes, a non-ASCII or a quote refused), or its value
+// (a space, a control character, an empty or a 2049-byte value taken, one
+// of fewer characters included: the bound counted in characters, M13) or
+// tightened (2048 bytes, of multibyte characters too, a non-ASCII or a
+// quote refused), or its value
 // shown; `--acknowledge-widening` refused; another write's flag taken; the
 // waits of another class.
 #[test]
 fn each_write_takes_its_own_flags() {
     for command in ["enroll", "add"] {
-        assert_eq!(remote(&unread(command, own(command)), &[]), parsed(command));
+        assert_eq!(
+            remote(&unread(command, own(command)), &[]),
+            parsed(family(command), command)
+        );
         let mut more = own(command).to_vec();
         more.push("--acknowledge-widening");
-        assert_eq!(remote(&unread(command, &more), &[]), parsed(command));
-        let none = OsString::from(NONE);
+        assert_eq!(
+            remote(&unread(command, &more), &[]),
+            parsed(family(command), command)
+        );
         let mut flags = own(command).to_vec();
         flags.push("--public-key=no-such-file");
         assert_eq!(
             remote(
-                &widening(command, ENDPOINT, [&none, &none, &none], &flags),
+                &super::remote::unread(family(command), command, &flags),
                 &[]
             ),
-            parsed(command)
+            parsed(family(command), command)
         );
         let flags = own(command).to_vec();
         assert_eq!(
             remote(
-                &widening(command, ENDPOINT, [&none, &none, &none], &flags),
+                &super::remote::unread(family(command), command, &flags),
                 &[]
             ),
             usage("--public-key is required"),
@@ -160,16 +120,29 @@ fn each_write_takes_its_own_flags() {
             "{command}"
         );
         let longest = "a".repeat(2048);
-        for value in ["zqx", "zq\u{e9}x\"\\", longest.as_str()] {
+        // 2048 bytes in 1025 characters; one byte more refused below.
+        let longest_multibyte = format!("zq{}", "\u{e9}".repeat(1023));
+        assert_eq!(longest_multibyte.len(), 2048);
+        for value in [
+            "zqx",
+            "zq\u{e9}x\"\\",
+            longest.as_str(),
+            longest_multibyte.as_str(),
+        ] {
             let mut more = anchorless.clone();
             more.extend(["--trust-anchor-ref", value]);
             assert_eq!(
                 remote(&unread(command, &more), &[]),
-                parsed(command),
+                parsed(family(command), command),
                 "{value}"
             );
         }
         let over = format!("zq{}", "a".repeat(2047));
+        let over_multibyte = format!("{longest_multibyte}a");
+        assert_eq!(
+            (over_multibyte.len(), over_multibyte.chars().count()),
+            (2049, 1026)
+        );
         let mut empty = anchorless.clone();
         empty.push("--trust-anchor-ref=");
         assert_eq!(
@@ -183,6 +156,7 @@ fn each_write_takes_its_own_flags() {
             "zq\u{7f}x",
             "zq\u{85}x",
             over.as_str(),
+            over_multibyte.as_str(),
         ] {
             let mut more = anchorless.clone();
             more.push("--trust-anchor-ref");
@@ -287,12 +261,12 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::{ADD, ANCHOR, ANCHOR_NEEDLE, ENROLL, INSTANCE, name, own, widening};
+    use super::{ADD, ANCHOR, ANCHOR_NEEDLE, ENROLL, family, name, own};
     use crate::{
         cli::{
             Run,
             remote::{
-                remote,
+                ENDPOINT, INSTANCE, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
             },
         },
@@ -395,7 +369,13 @@ mod unix {
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
         let mut flags: Vec<OsString> = vec!["--public-key".into(), key_path.clone().into()];
         flags.extend(more.iter().map(OsString::from));
-        let arguments = widening(command, &host, [&paths[0], &paths[1], &paths[2]], &flags);
+        let arguments = remote_command(
+            family(command),
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            &flags,
+        );
         let mut needles = hidden(&files, &key_path, false);
         needles.push(host);
         if instance == INSTANCE {
@@ -675,10 +655,13 @@ mod unix {
                             committed, find it (remote credentials list and get)";
 
     // Mutants: a refusal printed without its hint, or with another's (the
-    // widening hint with the flag given; the conflict hint to another
-    // code); a hint on a refusal that has none (`not_found`,
-    // `invalid_request`, `forbidden`); a refusal taken as exit 5 or 6;
-    // another instance written to.
+    // conflict hint to another code); a hint on a refusal that has none
+    // (`not_found`, `invalid_request`, `forbidden`); a refusal taken as exit
+    // 5 or 6; another instance written to. No row answers an acknowledged
+    // write `widening_not_acknowledged`, which the service never does (its
+    // gate refuses only an unacknowledged one, `service/src/admin/mod.rs`
+    // `widening_mode`), so the widening hint's guard against it is not
+    // driven here.
     #[test]
     fn each_refusal_has_its_exit_and_hint() {
         let widening = ("422 Unprocessable Entity", "widening_not_acknowledged");
@@ -686,12 +669,9 @@ mod unix {
         let missing = ("404 Not Found", "not_found");
         let invalid = ("400 Bad Request", "invalid_request");
         let forbidden = ("403 Forbidden", "forbidden");
-        // Deliberately impossible: an acknowledged write's widening refusal.
         for (command, more, (status, code), hint) in [
             ("enroll", &[][..], widening, Some(WIDENING)),
             ("add", &[], widening, Some(WIDENING)),
-            ("enroll", ACK, widening, None),
-            ("add", ACK, widening, None),
             ("enroll", ACK, conflict, Some(CONFLICT)),
             ("add", ACK, conflict, Some(CONFLICT)),
             ("add", ACK, missing, None),
@@ -879,7 +859,13 @@ mod unix {
                 flags.push("--acknowledge-widening".into());
                 // An endpoint no connection reaches: the file is refused
                 // first.
-                let arguments = widening(command, super::ENDPOINT, [&ca, &cert, &key], &flags);
+                let arguments = remote_command(
+                    family(command),
+                    command,
+                    ENDPOINT,
+                    [&ca, &cert, &key],
+                    &flags,
+                );
                 let mut needles = hidden(&files, &path, true);
                 needles.extend(["zq".to_owned(), "MC4C".to_owned()]);
                 let printed = remote(&arguments, &needles);
@@ -990,7 +976,13 @@ mod unix {
         let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
         let mut flags: Vec<OsString> = vec!["--public-key".into(), key_path.into()];
         flags.extend([&ENROLL[..], ACK].concat().iter().map(OsString::from));
-        let arguments = widening("enroll", &host, [&paths[0], &paths[1], &paths[2]], &flags);
+        let arguments = remote_command(
+            "operators",
+            "enroll",
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            &flags,
+        );
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
             .args(&arguments)
             .stdin(std::process::Stdio::null())

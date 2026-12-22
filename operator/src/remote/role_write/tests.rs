@@ -1,5 +1,6 @@
 use super::*;
 use crate::remote::http::{MAX_WRITE_BODY_BYTES, Method};
+use crate::remote::reads::off_digests;
 
 fn revision(text: &str) -> ExpectedRevision {
     ExpectedRevision::parse(text).unwrap()
@@ -70,8 +71,7 @@ fn pending(operation: &str) -> Vec<u8> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
-const UNACKNOWLEDGED_PENDING: RemoteError =
-    RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 fn is_applied(answer: Result<Written, RemoteError>) -> bool {
     matches!(answer, Ok(Written::Applied(_)))
@@ -262,22 +262,28 @@ fn an_applied_status_write_is_its_binding_at_the_successor() {
 /// `good` (a pending operation) made off-shape in the ways common to both
 /// kinds.
 fn common_bad(good: &str) -> Vec<String> {
-    vec![
+    let mut bad = vec![
         good.replace(
             r#""tenant_id":null,"actor_id""#,
             r#""tenant_id":"ten_a","actor_id""#,
         ),
         good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
+        good.replace(r#""id":"op_1""#, r#""id":"""#),
         good.replace(r#"\"requester_credential_id\":\"crd_1\","#, ""),
         good.replace(r#"\"crd_1\""#, r#"\"\""#),
-    ]
+    ];
+    // An empty or malformed `request_digest`, none the service writes.
+    bad.extend(off_digests(good));
+    bad
 }
 
 // Mutants: the pending operation's kind, tenant, outcome, own revision or
-// `expected_revision` not checked; the plan's `admin_id`, `role` or
-// `tenant_id` not compared with those sent (a create), its `binding_id`
-// with `--binding` (an enable); the plan taken in another form.
+// `expected_revision` not checked, an empty `id` or an empty or malformed
+// `request_digest` taken; the plan's
+// `admin_id`, `role` or `tenant_id` not compared with those sent (a
+// create), its `binding_id` with `--binding` (an enable); the plan taken
+// in another form.
 #[test]
 fn a_pending_write_is_its_instance_operation() {
     assert_eq!(ROLE_CREATE_KIND, "operator_role_binding_create");
@@ -588,9 +594,9 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
     let operation = operation(ROLE_ENABLE_KIND, "7", &plan("arb_1", "auditor", None));
     assert_eq!(
         write.answer(202, &pending(&operation)).err(),
-        Some(UNACKNOWLEDGED_PENDING)
+        Some(NEVER_PENDING)
     );
-    assert_eq!(write.failed(cut, Seen::Pending), UNACKNOWLEDGED_PENDING);
+    assert_eq!(write.failed(cut, Seen::Pending), NEVER_PENDING);
     assert_eq!(write.failed(cut, Seen::Success), cut);
     assert_eq!(write.failed(cut, Seen::Other), cut);
     assert_eq!(write.answer(201, b"{}").err(), Some(SHAPE));

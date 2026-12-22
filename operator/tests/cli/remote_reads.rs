@@ -21,13 +21,7 @@
 
 use std::ffi::OsString;
 
-use super::{
-    HINT, Run,
-    remote::{ENDPOINT, INSTANCE, remote, usage},
-};
-
-/// A file that does not exist: a usage error comes before it is read.
-const NONE: &str = "no-such-file";
+use super::remote::{parsed, remote, unread, usage};
 
 /// The six reads, each with the IDs that make it parse.
 const READS: [(&str, &str, &[&str]); 6] = [
@@ -57,56 +51,6 @@ const READS: [(&str, &str, &[&str]); 6] = [
         ],
     ),
 ];
-
-/// `remote FAMILY COMMAND` with CONN at `endpoint` and the files `ca`,
-/// `cert` and `key`, then `more`.
-fn read(
-    family: &str,
-    command: &str,
-    endpoint: &str,
-    files: [&OsString; 3],
-    more: &[&str],
-) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["remote", family, command, "--endpoint", endpoint]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
-        arguments.push(flag.into());
-        arguments.push(path.clone());
-    }
-    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
-    arguments.extend(more.iter().map(OsString::from));
-    arguments
-}
-
-/// [`read`] at [`ENDPOINT`] with files that do not exist.
-fn unread(family: &str, command: &str, more: &[&str]) -> Vec<OsString> {
-    let none = OsString::from(NONE);
-    read(family, command, ENDPOINT, [&none, &none, &none], more)
-}
-
-/// The run of a read whose flags parse: off Unix exit 2 with its fixed
-/// text; on Unix exit 3, the first file read and missing.
-fn parsed(family: &str, command: &str) -> Run {
-    if cfg!(unix) {
-        Run {
-            code: 3,
-            stdout: String::new(),
-            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
-                .to_owned(),
-        }
-    } else {
-        Run {
-            code: 2,
-            stdout: String::new(),
-            stderr: format!(
-                "skyoauth-operator: remote {family} {command} needs a Unix system: the first \
-                 release is Linux only\n{HINT}"
-            ),
-        }
-    }
-}
 
 // Mutants: `PathValue::parse` not called for an ID flag (a bad ID taken,
 // then exit 3 on the missing files); the bound of 128 bytes off by one; a
@@ -339,22 +283,18 @@ fn a_family_takes_list_or_get_and_the_help() {
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::OsString;
-
     use serde_json::Value;
 
-    use super::{INSTANCE, read};
     use crate::{
         cli::{
             Run,
             remote::{
-                UNCHANGED_NEXT, remote,
-                unix::{Files, failed, json_ok, ok, request, tls_fixture},
+                INSTANCE, UNCHANGED_NEXT,
+                unix::{Files, ask, failed, json_ok, ok, request, tls_fixture},
             },
         },
         remote::exchange::{
-            OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, identity, kept_identity,
-            response,
+            OTHER_INSTANCE, Reply, Script, Server, good_server, identity, kept_identity, response,
         },
     };
 
@@ -401,30 +341,6 @@ mod unix {
             good_server(&fixture),
             Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
         ))
-    }
-
-    /// Runs `remote FAMILY COMMAND` with `files` against `server`, `more`
-    /// after CONN; the run and what the server saw.
-    fn ask(
-        files: &Files,
-        server: Server,
-        family: &str,
-        command: &str,
-        more: &[&str],
-    ) -> (Run, Seen, String) {
-        let host = server.endpoint();
-        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
-        let arguments = read(
-            family,
-            command,
-            &host,
-            [&paths[0], &paths[1], &paths[2]],
-            more,
-        );
-        let mut hidden = files.hidden.clone();
-        hidden.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
-        let run = remote(&arguments, &hidden);
-        (run, server.seen(), host)
     }
 
     /// A `--json` list's output, parsed: one line, a JSON object of

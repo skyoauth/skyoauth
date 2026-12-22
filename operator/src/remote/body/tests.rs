@@ -53,14 +53,7 @@ fn a_well_formed_object_is_sent_as_given() {
 // taken; a byte after the object taken; the depth bound off by one.
 #[test]
 fn each_syntax_fault_is_refused_with_its_kind() {
-    let nested = |depth: usize| {
-        let mut file = "{\"a\":".to_owned();
-        file.push_str(&"[".repeat(depth - 1));
-        file.push_str(&"]".repeat(depth - 1));
-        file.push('}');
-        file
-    };
-    assert_eq!(syntax(nested(MAX_BODY_DEPTH).as_bytes()).map(drop), Ok(()));
+    assert_eq!(syntax(arrays(MAX_BODY_DEPTH).as_bytes()).map(drop), Ok(()));
     for (file, kind) in [
         (b"\xff{}".to_vec(), Syntax::NotUtf8),
         (b"{\"a\":\"\xc3\"}".to_vec(), Syntax::NotUtf8),
@@ -99,9 +92,9 @@ fn each_syntax_fault_is_refused_with_its_kind() {
         (b"{} {}".to_vec(), Syntax::AfterValue),
         (b"{}x".to_vec(), Syntax::AfterValue),
         (b"{}\0".to_vec(), Syntax::AfterValue),
-        (nested(MAX_BODY_DEPTH + 1).into_bytes(), Syntax::TooDeep),
+        (arrays(MAX_BODY_DEPTH + 1).into_bytes(), Syntax::TooDeep),
         (
-            format!("{{\"a\":{}1{}}}", "{\"b\":".repeat(40), "}".repeat(40)).into_bytes(),
+            format!("{{\"a\":{}1{}}}", "{\"b\":".repeat(128), "}".repeat(128)).into_bytes(),
             Syntax::TooDeep,
         ),
     ] {
@@ -117,22 +110,95 @@ fn each_syntax_fault_is_refused_with_its_kind() {
 // Mutants: the depth bound off by one for objects (the nesting counted
 // for arrays only, or an object's level not counted).
 #[test]
-fn at_most_32_objects_nest() {
-    let objects = |depth: usize| {
-        let mut file = "{\"b\":".repeat(depth - 1);
-        file.push_str("{}");
-        file.push_str(&"}".repeat(depth - 1));
-        file
-    };
+fn at_most_128_objects_nest() {
     let deepest = objects(MAX_BODY_DEPTH);
-    assert_eq!(deepest.matches('{').count(), 32);
+    assert_eq!(deepest.matches('{').count(), 128);
     assert_eq!(syntax(deepest.as_bytes()), Ok(deepest.into_bytes()));
     let deeper = objects(MAX_BODY_DEPTH + 1);
-    assert_eq!(deeper.matches('{').count(), 33);
+    assert_eq!(deeper.matches('{').count(), 129);
     assert_eq!(
         syntax(deeper.as_bytes()),
         Err(BodyError::Syntax(Syntax::TooDeep))
     );
+}
+
+/// A file of `depth` objects nested, its top-level one included:
+/// `{"b":{"b":...{}...}}`.
+fn objects(depth: usize) -> String {
+    let mut file = "{\"b\":".repeat(depth - 1);
+    file.push_str("{}");
+    file.push_str(&"}".repeat(depth - 1));
+    file
+}
+
+/// A file of `depth` arrays and objects nested, its top-level object and
+/// `depth - 1` arrays: `{"a":[[...[]...]]}`.
+fn arrays(depth: usize) -> String {
+    let mut file = "{\"a\":".to_owned();
+    file.push_str(&"[".repeat(depth - 1));
+    file.push_str(&"]".repeat(depth - 1));
+    file.push('}');
+    file
+}
+
+/// The stack of the thread [`scanned_on_a_small_stack`] scans on: 256 KiB,
+/// an eighth of a test thread's default 2 MiB. Measured: the tests' debug
+/// build takes about 496 bytes for an object's level (128 levels about
+/// 62 KiB; the smallest stack that passes is 72 KiB), a release build 400
+/// to 544 bytes a level depending on inlining, at most 76 KiB, so 256 KiB
+/// is at least 3.3 times the worst seen.
+const SMALL_STACK: usize = 256 * 1024;
+
+/// `scan`'s result, run on a new thread of [`SMALL_STACK`] bytes: a stack
+/// overflow there aborts the test run.
+fn scanned_on_a_small_stack<T: Send + 'static>(scan: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(scan)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+// Mutants: the depth bound lowered (to the earlier 32) or off by one, for
+// arrays or for objects; a scan whose frames per level outgrow a small
+// stack (128 levels in 256 KiB, a debug build's frames). A trust source's
+// update is scanned whole, its `name` taken from the same scan, the flags'
+// members appended to the deepest body.
+#[test]
+fn a_body_128_deep_is_scanned_on_a_256_kib_stack() {
+    assert_eq!(MAX_BODY_DEPTH, 128);
+    let results = scanned_on_a_small_stack(|| {
+        let mut results = Vec::new();
+        for shape in [arrays, objects] {
+            for depth in [MAX_BODY_DEPTH, MAX_BODY_DEPTH + 1] {
+                let file = shape(depth);
+                let named = format!(r#"{{"name":"n",{}"#, &file[1..]);
+                results.push((
+                    depth,
+                    syntax(file.as_bytes()).map(|body| body == file.as_bytes()),
+                    update_body(named.as_bytes(), revision("3").unwrap(), true).map(
+                        |(body, short, sent)| {
+                            let tail = r#","expected_revision":3,"acknowledge_widening":true}"#;
+                            (body.ends_with(tail.as_bytes()), short, sent)
+                        },
+                    ),
+                ));
+            }
+        }
+        results
+    });
+    let too_deep = BodyError::Syntax(Syntax::TooDeep);
+    assert_eq!(results.len(), 4);
+    for (depth, scanned, updated) in results {
+        if depth == MAX_BODY_DEPTH {
+            assert_eq!(scanned, Ok(true));
+            assert_eq!(updated, Ok((true, false, vec![("name", "n".to_owned())])));
+        } else {
+            assert_eq!(scanned, Err(too_deep));
+            assert_eq!(updated, Err(too_deep));
+        }
+    }
 }
 
 // Mutants: a surrogate pair decoded to another character than its own (the
@@ -369,6 +435,10 @@ fn each_message_names_the_flag_and_the_kind() {
         (
             BodyError::Syntax(Syntax::DuplicateMember),
             "--body: the file names a member twice in one object",
+        ),
+        (
+            BodyError::Syntax(Syntax::TooDeep),
+            "--body: the file nests more than 128 arrays and objects",
         ),
         (
             BodyError::FlagMember(FlagMember::AcknowledgeWidening),

@@ -290,11 +290,17 @@ pub enum ReadFailure {
     Unacknowledged,
     /// The 202 (pending) status to a write sent without
     /// `acknowledge_widening` that the service applies or refuses but
-    /// never queues without it (a trust source update or disable, a
-    /// keyset version disable), whether or not the rest of the response
-    /// came whole: the answer contradicts the service and the outcome is
-    /// unknown (S9b PR 2b).
+    /// never queues without it (a trust source update), whether or not
+    /// the rest of the response came whole: the answer contradicts the
+    /// service and the outcome is unknown (S9b PR 2b).
     UnacknowledgedPending,
+    /// The 202 (pending) status to a write that is never gated and takes
+    /// no `--acknowledge-widening` (an operator disable, a credential
+    /// revocation, a trust source, keyset version, egress allowlist entry
+    /// or role binding disable: the service applies each at once),
+    /// whether or not the rest of the response came whole: as
+    /// [`Self::UnacknowledgedPending`], its text naming no flag.
+    NeverPending,
     /// A 2xx (success) status to a keyset version create whose body lacks
     /// a `status`, an `effective_at` or an `expires_at` in the form the
     /// service takes (`service/src/admin_http/keysets.rs`, `CreateBody`,
@@ -515,6 +521,10 @@ impl ReadFailure {
             Self::UnacknowledgedPending => f.write_str(
                 "it was answered with a pending (202) status without --acknowledge-widening, \
                  which the service never does for this write",
+            ),
+            Self::NeverPending => f.write_str(
+                "it was answered with a pending (202) status, which the service never answers \
+                 for this write",
             ),
             Self::Unaccepted => f.write_str(
                 "it was answered with a 2xx (success) status although its body lacks a status, \

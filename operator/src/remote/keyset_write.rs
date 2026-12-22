@@ -45,10 +45,15 @@
 //! service refuses (the body is sent all the same: the service's 400 is
 //! the answer). The 202 (pending) status to a disable, which the service
 //! applies at once and never queues, whole or failed after its status, is
-//! exit 5 of [`ReadFailure::UnacknowledgedPending`]; a status cut off
+//! exit 5 of [`ReadFailure::NeverPending`]; a status cut off
 //! before its digits tell it is 202 (`HTTP/1.1 20`) is not one.
 //! No error holds a byte of the body, of the answer or of the command
 //! line.
+//!
+//! An approve of either gated kind reads the operation's plan exactly
+//! ([`KeysetPlan`], [`super::decide`]): its answer's version must be the
+//! plan's `version_id` of the plan's `keyset_id`. A pending write's
+//! answer reads its plan's members by name only, as above.
 
 use std::fmt;
 
@@ -59,7 +64,7 @@ use super::{
     decide::Remote,
     http::{Request, Seen},
     json::{self, Value},
-    reads::Object,
+    reads::{self, MAX_ID_BYTES, Object, is_stored_id},
     source_write::{Written, classified, is_integer, text},
 };
 
@@ -67,6 +72,30 @@ use super::{
 pub const KEYSET_CREATE_KIND: &str = "trust_keyset_version_create";
 /// The kind of the pending operation of a keyset version enable.
 pub const KEYSET_ENABLE_KIND: &str = "trust_keyset_version_enable";
+
+/// The members of a create's plan in their canonical order
+/// (`service/src/operation/keyset_plan.rs`, `CreatePlan`).
+const CREATE_PLAN: [&str; 10] = [
+    "allowed_algorithms",
+    "effective_at_us",
+    "expires_at_us",
+    "fingerprint",
+    "keyset_id",
+    "provenance",
+    "public_jwks",
+    "requester_credential_id",
+    "status",
+    "version_id",
+];
+
+/// The members of an enable's plan in their canonical order (the same
+/// file, `EnablePlan`).
+const ENABLE_PLAN: [&str; 4] = [
+    "fingerprint",
+    "keyset_id",
+    "requester_credential_id",
+    "version_id",
+];
 
 /// Which keyset version write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +261,7 @@ impl KeysetWrite {
     /// [`ReadFailure::Unaccepted`] for a create whose body lacks its
     /// `status`, `effective_at` or `expires_at` in the form the service
     /// takes; and a 202 to a disable (never gated) is exit 5 of
-    /// [`ReadFailure::UnacknowledgedPending`].
+    /// [`ReadFailure::NeverPending`].
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
         if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
@@ -277,15 +306,15 @@ impl KeysetWrite {
     /// was received of it) shows: for a write the service refuses
     /// ([`Self::refused`]), any 2xx (success) status, that refusal's; for
     /// a disable, which the service applies at once and never queues
-    /// (`service/src/admin_http/keysets.rs`, `update`), the 202 (pending),
-    /// [`ReadFailure::UnacknowledgedPending`]; else none.
+    /// (`service/src/admin_http/keysets.rs`, `update`) and which takes no
+    /// flag, the 202 (pending), [`ReadFailure::NeverPending`]; else none.
     const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
         match (self.refused(), seen) {
             (Some(failure), Seen::Success | Seen::Pending) => Some(failure),
             (None, Seen::Pending)
                 if matches!(self.target, Target::Status { enabled: false, .. }) =>
             {
-                Some(ReadFailure::UnacknowledgedPending)
+                Some(ReadFailure::NeverPending)
             }
             _ => None,
         }
@@ -392,6 +421,78 @@ impl KeysetWrite {
                         plan.member(planned) == Some(copied)
                     })
             })
+    }
+}
+
+/// The plan of a keyset version operation, either kind
+/// (`service/src/operation/keyset_plan.rs`, `CreatePlan` and
+/// `EnablePlan`).
+pub(super) struct KeysetPlan {
+    version_id: String,
+    keyset_id: String,
+}
+
+impl KeysetPlan {
+    /// The plan of the text `plan` of an operation of `kind` when it is
+    /// exactly the service's members of that kind in their canonical
+    /// order, each of its JSON type ([`is_plan_member`]); else `None`, as
+    /// for any other kind.
+    pub(super) fn parse(plan: &str, kind: &str) -> Option<Self> {
+        let names: &[&str] = match kind {
+            KEYSET_CREATE_KIND => &CREATE_PLAN,
+            KEYSET_ENABLE_KIND => &ENABLE_PLAN,
+            _ => return None,
+        };
+        let Some(Value::Object(members)) = json::parse(plan.as_bytes()) else {
+            return None;
+        };
+        let typed = members.len() == names.len()
+            && members
+                .iter()
+                .zip(names)
+                .all(|((name, value), expected)| name == expected && is_plan_member(name, value));
+        if !typed {
+            return None;
+        }
+        let id = |name| json::member_in(&members, name).and_then(Value::as_str);
+        Some(Self {
+            version_id: id("version_id")?.to_owned(),
+            keyset_id: id("keyset_id")?.to_owned(),
+        })
+    }
+
+    /// Whether the keyset version `object` (of the version's shape) is the
+    /// plan's: its `id` the plan's `version_id`, its `keyset_id` the
+    /// plan's. Nothing else of the plan is compared. An approve's object
+    /// ([`super::decide`]).
+    pub(super) fn is_version(&self, object: &Value) -> bool {
+        text(object, "id") == Some(self.version_id.as_str())
+            && text(object, "keyset_id") == Some(self.keyset_id.as_str())
+    }
+}
+
+/// Whether `value` is of the type of a keyset plan's member `name`, with
+/// the column's bounds where the client has them: `version_id`,
+/// `keyset_id` and `requester_credential_id` (the requester's admin
+/// credential ID, compared with nothing) each a stored ID
+/// ([`is_stored_id`], at most [`MAX_ID_BYTES`]); `status` `enabled` or
+/// `disabled`; `effective_at_us` an integer and `expires_at_us` an integer
+/// or `null` ([`reads::is_integer`]); `allowed_algorithms` a non-empty
+/// array of strings; `fingerprint`, `public_jwks` and `provenance` strings
+/// (the service's text, not decoded).
+fn is_plan_member(name: &str, value: &Value) -> bool {
+    match (name, value) {
+        ("version_id" | "keyset_id" | "requester_credential_id", Value::String(id)) => {
+            is_stored_id(id, MAX_ID_BYTES)
+        }
+        ("status", Value::String(status)) => matches!(status.as_str(), "enabled" | "disabled"),
+        ("effective_at_us" | "expires_at_us", Value::Number(number)) => reads::is_integer(number),
+        ("expires_at_us", Value::Null)
+        | ("fingerprint" | "public_jwks" | "provenance", Value::String(_)) => true,
+        ("allowed_algorithms", Value::Array(names)) => {
+            !names.is_empty() && names.iter().all(|name| matches!(name, Value::String(_)))
+        }
+        _ => false,
     }
 }
 

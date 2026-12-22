@@ -7,8 +7,8 @@ use sqlx::{PgExecutor, types::Json};
 
 use super::{
     NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
-    PrincipalBindingChanges, RegistryError, ServiceGrant, ServiceGrantChanges, ServiceIdentity,
-    ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
+    PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
     tenant_compare_and_set, tenant_list_page, updated, validate_claim_match_policy,
 };
 
@@ -19,19 +19,34 @@ macro_rules! binding_columns {
     };
 }
 
+/// The columns of a [`ServiceIdentity`] row; with an argument, the select
+/// expression in place of `max_resource_constraints` (for a [`Rendered`]
+/// row, the placeholder `{}` and the stored value as text), so the two
+/// lists cannot drift.
 macro_rules! service_base_columns {
     () => {
-        "id, tenant_id, name, max_scopes, max_resource_constraints, status, revision"
+        service_base_columns!("max_resource_constraints")
+    };
+    ($max_resource_constraints:expr) => {
+        concat!(
+            "id, tenant_id, name, max_scopes, ",
+            $max_resource_constraints,
+            ", status, revision"
+        )
     };
 }
 
 /// `resource_server_ids` is derived from the identity's rows; the subquery
 /// names the table, not an alias, so the list serves `SELECT` and
-/// `RETURNING`, as for checkers.
+/// `RETURNING`, as for checkers. An argument is
+/// [`service_base_columns!`]'s.
 macro_rules! service_columns {
     () => {
+        service_columns!("max_resource_constraints")
+    };
+    ($max_resource_constraints:expr) => {
         concat!(
-            service_base_columns!(),
+            service_base_columns!($max_resource_constraints),
             ", ARRAY(SELECT r.resource_server_id FROM service_identity_resource_server r \
              WHERE r.service_id = service_identity.id \
              ORDER BY r.resource_server_id COLLATE \"C\") AS resource_server_ids"
@@ -39,11 +54,19 @@ macro_rules! service_columns {
     };
 }
 
+/// The columns of a [`ServiceGrant`] row but its derived lists; with an
+/// argument, the select expression in place of `resource_constraints`, as
+/// for [`service_base_columns!`].
 macro_rules! grant_base_columns {
     () => {
+        grant_base_columns!("resource_constraints")
+    };
+    ($resource_constraints:expr) => {
         concat!(
             "id, tenant_id, name, actor_principal_id, target_service_id, mode, scopes, \
-             default_scopes, resource_constraints, max_ttl, ",
+             default_scopes, ",
+            $resource_constraints,
+            ", max_ttl, ",
             micros!("valid_until"),
             ", status, activation_state, revision"
         )
@@ -52,11 +75,15 @@ macro_rules! grant_base_columns {
 pub(super) use grant_base_columns;
 
 /// `allowed_binding_ids` and `resource_server_ids` are derived from the
-/// grant's rows, as for service identities.
+/// grant's rows, as for service identities. An argument is
+/// [`grant_base_columns!`]'s.
 macro_rules! grant_columns {
     () => {
+        grant_columns!("resource_constraints")
+    };
+    ($resource_constraints:expr) => {
         concat!(
-            grant_base_columns!(),
+            grant_base_columns!($resource_constraints),
             ", ARRAY(SELECT b.binding_id FROM service_grant_binding b \
              WHERE b.grant_id = service_grant.id \
              ORDER BY b.binding_id COLLATE \"C\") AS allowed_binding_ids, \
@@ -159,11 +186,7 @@ async fn change_list<'e>(
 /// `claim_match_policy` must have every predicate its profile requires
 /// ([`validate_claim_match_policy`], checked before the statement; an unmet
 /// one is [`RegistryError::RequiredPredicate`]).
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn create_principal_binding<'e>(
+pub(crate) async fn create_principal_binding<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewPrincipalBinding,
 ) -> Result<PrincipalBinding, RegistryError> {
@@ -204,6 +227,28 @@ pub async fn get_principal_binding<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// The bindings of `tenant_id` among `ids`, locked `FOR SHARE` in one
+/// statement, by ID byte-wise (the `0005` order of rows): the bindings a
+/// pending grant create names, at its request and at its approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path", step 7).
+/// An ID of no binding of the tenant has no row; a repeated ID one.
+pub(crate) async fn lock_principal_bindings_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    ids: &[String],
+) -> Result<Vec<PrincipalBinding>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        binding_columns!(),
+        " FROM principal_binding WHERE tenant_id = $1 AND id = ANY($2) \
+         ORDER BY id COLLATE \"C\" FOR SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(ids)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// Lists the bindings of `tenant_id` by ID.
 pub async fn list_principal_bindings<'e>(
     executor: impl PgExecutor<'e>,
@@ -228,11 +273,7 @@ pub async fn list_principal_bindings<'e>(
 /// the binding exists).
 /// Removing an optional predicate widens the binding; reviewing that stays
 /// with the service (ADR-016 item 2).
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn update_principal_binding<'e>(
+pub(crate) async fn update_principal_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     id: &str,
@@ -255,6 +296,42 @@ pub(super) async fn update_principal_binding<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+/// Hard-deletes the binding of `tenant_id` at `expected_revision`, in one
+/// statement that locks the row `FOR UPDATE` at that revision first
+/// (ADR-008 item 3; migrations README: "hard-delete a binding or grant only
+/// under ADR-008 item 3"). A binding of another tenant, or none, is
+/// [`RegistryError::NotFound`]; another revision is
+/// [`RegistryError::StaleRevision`]. The `0006` guard refuses an enabled
+/// binding with `SK001` ([`RegistryError::Guard`]), and a grant's binding
+/// row that names it makes its foreign key refuse the delete
+/// ([`RegistryError::Invariant`] with
+/// `service_grant_binding_binding_id_fkey`); nothing is deleted either way.
+/// The other references, an approval of an open operation, are the
+/// service's to check before this call (migrations README, "The database
+/// does not enforce these rules").
+pub(crate) async fn delete_principal_binding<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(), RegistryError> {
+    let row = sqlx::query(
+        "WITH target AS (SELECT id FROM principal_binding \
+         WHERE id = $1 AND tenant_id = $3 AND revision = $2 FOR UPDATE), \
+         deleted AS (DELETE FROM principal_binding WHERE id IN (SELECT id FROM target) \
+         RETURNING revision) \
+         SELECT (SELECT revision FROM deleted) AS revision, \
+         (SELECT revision FROM principal_binding WHERE id = $1 AND tenant_id = $3) \
+         AS current_revision, true AS listed",
+    )
+    .bind(id)
+    .bind(expected_revision)
+    .bind(tenant_id)
+    .fetch_one(executor)
+    .await?;
+    list_change(&row, expected_revision).map(|_| ())
 }
 
 /// Creates a service identity at revision 1 with its initial audiences, in
@@ -306,6 +383,29 @@ pub async fn get_service_identity<'e>(
     sqlx::query_as(concat!(
         "SELECT ",
         service_columns!(),
+        " FROM service_identity WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
+/// Reads a service identity of `tenant_id` as [`get_service_identity`]
+/// does, but its `max_resource_constraints` rendered from its text
+/// ([`Rendered`]), so a stored value that cannot be rendered fails no read.
+pub async fn get_service_identity_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Rendered<ServiceIdentity>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        service_columns!(
+            "'{}'::jsonb AS max_resource_constraints, \
+             max_resource_constraints::text AS max_resource_constraints_text"
+        ),
         " FROM service_identity WHERE tenant_id = $1 AND id = $2"
     ))
     .bind(tenant_id)
@@ -513,6 +613,31 @@ pub async fn get_service_grant<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Reads a grant of `tenant_id` as [`get_service_grant`] does, but its
+/// `resource_constraints` rendered from its text ([`Rendered`]), so a
+/// stored value that cannot be rendered fails no read: the re-read of a
+/// grant's list-set change and of its short disable. The runtime selection
+/// reads the grant strictly, as [`get_service_grant`] does.
+pub async fn get_service_grant_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Rendered<ServiceGrant>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        grant_columns!(
+            "'{}'::jsonb AS resource_constraints, \
+             resource_constraints::text AS resource_constraints_text"
+        ),
+        " FROM service_grant WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the grants of `tenant_id`, with their bindings and audiences, by
 /// ID.
 pub async fn list_service_grants<'e>(
@@ -610,12 +735,12 @@ pub(crate) async fn delete_service_grant<'e>(
 /// actor: otherwise [`RegistryError::Invariant`] with
 /// `service_grant_binding_binding_id_fkey`. One already listed is
 /// [`RegistryError::AlreadyExists`] with `service_grant_binding_pkey`.
-/// Neither error changes the revision.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_grant_binding<'e>(
+/// Neither error changes the revision. On an impersonation grant the
+/// change is [`RegistryError::Guard`] (`0009`).
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::add_service_grant_binding`].
+pub(crate) async fn add_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -648,11 +773,10 @@ pub(super) async fn add_service_grant_binding<'e>(
 /// ([`RegistryError::Guard`]): at once on an executor that commits at once,
 /// at the caller's commit inside a transaction, unless a binding is added
 /// before it.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_grant_binding<'e>(
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::remove_service_grant_binding`].
+pub(crate) async fn remove_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -688,12 +812,11 @@ pub(super) async fn remove_service_grant_binding<'e>(
 /// grant row, then the assignment `FOR SHARE`, then the caller's audit
 /// event.
 ///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::add_service_grant_resource_server`].
+///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_grant_resource_server<'e>(
+pub(crate) async fn add_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -721,11 +844,10 @@ pub(super) async fn add_service_grant_resource_server<'e>(
 /// `tenant_id` at `expected_revision` and advances its revision by one,
 /// returning the new revision. An audience not listed is
 /// [`RegistryError::NotFound`] and changes nothing.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_grant_resource_server<'e>(
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::remove_service_grant_resource_server`].
+pub(crate) async fn remove_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,

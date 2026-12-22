@@ -17,7 +17,7 @@ use std::{collections::BTreeSet, fmt, str};
 
 /// The most arrays and objects nested in a body: a page and its element
 /// take two, and a trust source's `proof_bounds` holds what the service's
-/// own JSON reader took (nested at most 128 deep).
+/// own JSON reader took (nested at most 127 deep).
 pub const MAX_DEPTH: usize = 160;
 
 /// A JSON value of a read's body. `Debug` prints the kind of the value

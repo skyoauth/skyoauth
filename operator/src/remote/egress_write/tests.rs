@@ -1,6 +1,6 @@
 use super::*;
 use crate::remote::http::{MAX_WRITE_BODY_BYTES, Method};
-use crate::remote::reads::MAX_DESTINATION_BYTES;
+use crate::remote::reads::{MAX_DESTINATION_BYTES, off_digests};
 
 const DESTINATION: &str = "https://idp.example/.well-known/openid-configuration";
 
@@ -70,8 +70,7 @@ fn pending(operation: &str) -> Vec<u8> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
-const UNACKNOWLEDGED_PENDING: RemoteError =
-    RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+const NEVER_PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
 
 fn is_applied(answer: Result<Written, RemoteError>) -> bool {
     matches!(answer, Ok(Written::Applied(_)))
@@ -255,9 +254,10 @@ fn an_applied_status_write_is_its_entry_at_the_successor() {
 }
 
 // Mutants: the pending operation's kind, tenant, outcome, own revision or
-// `expected_revision` not checked; the plan's members not compared with
-// those sent (a create) or its entry with `--entry` (an enable); the plan
-// taken in another form.
+// `expected_revision` not checked, an empty `id` or an empty or malformed
+// `request_digest` taken; the plan's members
+// not compared with those sent (a create) or its entry with `--entry` (an
+// enable); the plan taken in another form.
 #[test]
 fn a_pending_write_is_its_instance_operation() {
     assert_eq!(EGRESS_CREATE_KIND, "egress_allowlist_entry_create");
@@ -292,12 +292,15 @@ fn a_pending_write_is_its_instance_operation() {
     // The plan's other members are the stored entry's: any valid ones.
     let good = operation(EGRESS_ENABLE_KIND, "7", &plan("egr_1", "disabled"));
     assert!(is_pending(write.answer(202, &pending(&good))));
+    // Another stored destination, one the service's rule takes (its own
+    // test, `service/src/admin/egress.rs`, `a_destination_has_the_writers_bounds`):
+    // the service revalidates the stored one before it queues an enable.
     let stored = operation(
         EGRESS_ENABLE_KIND,
         "7",
         &plan("egr_1", "enabled")
             .replace("oidc_discovery", "jwks")
-            .replace(DESTINATION, "x"),
+            .replace(DESTINATION, "https://idp.example/keys/*/jwks"),
     );
     assert!(is_pending(write.answer(202, &pending(&stored))));
     let mut bad = vec![
@@ -328,13 +331,17 @@ fn a_pending_write_is_its_instance_operation() {
 /// `good` (a pending operation) made off-shape in the ways common to both
 /// kinds.
 fn common_bad(good: &str) -> Vec<String> {
-    vec![
+    let mut bad = vec![
         good.replace(r#""tenant_id":null"#, r#""tenant_id":"ten_a""#),
         good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
+        good.replace(r#""id":"op_1""#, r#""id":"""#),
         good.replace(r#"\"requester_credential_id\":\"crd_1\","#, ""),
         good.replace(r#"\"crd_1\""#, r#"\"\""#),
-    ]
+    ];
+    // An empty or malformed `request_digest`, none the service writes.
+    bad.extend(off_digests(good));
+    bad
 }
 
 // Mutants: a pending plan's `entry_id` or `requester_credential_id` taken
@@ -473,9 +480,9 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
     let operation = operation(EGRESS_ENABLE_KIND, "7", &plan("egr_1", "disabled"));
     assert_eq!(
         write.answer(202, &pending(&operation)).err(),
-        Some(UNACKNOWLEDGED_PENDING)
+        Some(NEVER_PENDING)
     );
-    assert_eq!(write.failed(cut, Seen::Pending), UNACKNOWLEDGED_PENDING);
+    assert_eq!(write.failed(cut, Seen::Pending), NEVER_PENDING);
     assert_eq!(write.failed(cut, Seen::Success), cut);
     assert_eq!(write.failed(cut, Seen::Other), cut);
     assert_eq!(write.answer(201, b"{}").err(), Some(SHAPE));
@@ -484,5 +491,90 @@ fn an_unacknowledged_widening_and_a_pending_disable_are_contradictions() {
             assert_eq!(write.failed(cut, seen), cut, "{seen:?}");
         }
         assert_eq!(write.answer(204, b"").err(), Some(SHAPE));
+    }
+}
+
+// Mutants: a complete 2xx answer to a create of a destination the column
+// cannot hold (empty, over 2048 bytes, a space, a tab, a control
+// character), which the service refuses, taken for an unacknowledged
+// write's contradiction; one cut after its status line taken for the
+// route's shape (not its own failure); a destination the column holds (at
+// the bound) taken for one it cannot.
+#[test]
+fn a_2xx_to_a_create_of_a_destination_the_column_cannot_hold_is_of_no_shape() {
+    let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
+    // The service's own bound fixtures (`service/src/admin/egress.rs`,
+    // `a_destination_has_the_writers_bounds`): a URL its rule takes, padded
+    // to the column's limit, and one byte over it, so the length is the
+    // only bound tested.
+    let base = "https://idp.example/";
+    let at = format!("{base}{}", "a".repeat(MAX_DESTINATION_BYTES - base.len()));
+    assert_eq!(at.len(), MAX_DESTINATION_BYTES);
+    let over = format!("{at}a");
+    let answers = |destination: &str| {
+        let entry = format!(
+            r#"{{"id":"egr_9","purpose":"jwks","exact_destination":"{destination}","status":"enabled","revision":1}}"#
+        );
+        [
+            (201, applied(&entry)),
+            (200, applied(&entry)),
+            (
+                202,
+                pending(&operation(
+                    EGRESS_CREATE_KIND,
+                    "0",
+                    &plan("egr_9", "enabled"),
+                )),
+            ),
+            (204, Vec::new()),
+        ]
+    };
+    for destination in [
+        "",
+        over.as_str(),
+        "https://jwks.example/a b",
+        "https://jwks.example/a\tb",
+        "https://jwks.example/a\u{85}b",
+    ] {
+        for acknowledge_widening in [false, true] {
+            let write =
+                EgressWrite::create(EgressPurpose::Jwks, destination, true, acknowledge_widening)
+                    .unwrap();
+            for (status, body) in answers(destination) {
+                assert_eq!(
+                    write.answer(status, &body).err(),
+                    Some(SHAPE),
+                    "{status} {acknowledge_widening}"
+                );
+            }
+            // Cut after its status line, the answer is not complete: an
+            // acknowledged create keeps the failure, an unacknowledged one
+            // the contradiction, as for a destination the column holds.
+            let after = if acknowledge_widening {
+                cut
+            } else {
+                UNACKNOWLEDGED
+            };
+            for seen in [Seen::Success, Seen::Pending] {
+                assert_eq!(write.failed(cut, seen), after, "{seen:?}");
+            }
+            assert_eq!(write.failed(cut, Seen::Other), cut);
+        }
+    }
+    // At the bound the column holds the destination: an unacknowledged
+    // create's 2xx is the contradiction, an acknowledged one's failure
+    // after its status line that failure.
+    let write = EgressWrite::create(EgressPurpose::Jwks, &at, true, false).unwrap();
+    for (status, body) in answers(&at) {
+        assert_eq!(
+            write.answer(status, &body).err(),
+            Some(UNACKNOWLEDGED),
+            "{status}"
+        );
+    }
+    let write = EgressWrite::create(EgressPurpose::Jwks, &at, true, true).unwrap();
+    assert!(is_applied(write.answer(201, &answers(&at)[0].1)));
+    for seen in [Seen::Success, Seen::Pending] {
+        assert_eq!(write.failed(cut, seen), cut, "{seen:?}");
     }
 }

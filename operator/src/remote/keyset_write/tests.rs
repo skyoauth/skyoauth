@@ -3,6 +3,7 @@ use crate::remote::{
     body::{FlagMember, MAX_BODY_BYTES, MAX_KEYSET_BODY_BYTES},
     client::ReadFailure,
     http::{MAX_WRITE_BODY_BYTES, Method},
+    reads::off_digests,
 };
 
 fn value(text: &str) -> PathValue {
@@ -456,7 +457,7 @@ fn a_failure_after_a_2xx_status_is_the_writes_contradiction() {
             assert_eq!(write.failed(cut, seen), cut, "{:?}", write.verb());
         }
     }
-    let never_pending = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+    let never_pending = RemoteError::WriteFailed(ReadFailure::NeverPending);
     assert_eq!(disable().failed(cut, Seen::Pending), never_pending);
     for seen in [Seen::Other, Seen::Success] {
         assert_eq!(disable().failed(cut, seen), cut, "{seen:?}");
@@ -510,11 +511,13 @@ fn an_applied_version_is_at_the_revision_the_service_writes() {
     refused(&disable(), 200, &applied(&quoted));
 }
 
-// Mutants: the pending operation's kind, its expected revision (0 for a
-// create, `--expected-revision` for an enable, off by one) or its own
-// revision (1) not checked; a disable's 202 taken as pending; an enable's
-// 202 and 200 accepted for each other; a pending answer of 201 accepted;
-// an enable's expected revision below a stored version's 1 taken.
+// Mutants: an empty operation `id`, or an empty or malformed
+// `request_digest`, taken; the pending operation's kind,
+// its expected revision (0 for a create, `--expected-revision` for an
+// enable, off by one) or its own revision (1) not checked; a disable's 202
+// taken as pending; an enable's 202 and 200 accepted for each other; a
+// pending answer of 201 accepted; an enable's expected revision below a
+// stored version's 1 taken.
 #[test]
 fn a_pending_answer_is_a_202_of_the_writes_operation() {
     let created = operation("ten_a", KEYSET_CREATE_KIND, "0");
@@ -591,6 +594,11 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
         (
             create(true),
             202,
+            pending(&created.replace(r#""id":"op_1""#, r#""id":"""#)),
+        ),
+        (
+            create(true),
+            202,
             format!(r#"{{"result":"applied","operation":{created}}}"#).into_bytes(),
         ),
         (
@@ -601,9 +609,16 @@ fn a_pending_answer_is_a_202_of_the_writes_operation() {
     ] {
         refused(&write, status, &body);
     }
+    // An empty or malformed `request_digest`, none the service writes.
+    for (write, good) in [(create(true), &created), (enable(true), &enabled)] {
+        for operation in off_digests(good) {
+            refused(&write, 202, &pending(&operation));
+        }
+    }
     // A disable is never gated: the service applies it at once, so a 202,
-    // whatever its body, contradicts it.
-    let never_pending = RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending);
+    // whatever its body, contradicts it, of the failure that names no flag
+    // (a disable takes none).
+    let never_pending = RemoteError::WriteFailed(ReadFailure::NeverPending);
     for body in [
         pending(&enabled),
         pending(&operation("ten_a", KEYSET_ENABLE_KIND, "7").replace("enable", "disable")),

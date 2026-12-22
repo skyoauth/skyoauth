@@ -4,9 +4,9 @@
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
 //! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
-//! for a trust source write ([`source_body`]), [`MAX_KEYSET_BODY_BYTES`]
-//! for a keyset version's create ([`keyset_body`]), each counted on the
-//! file and again on the body sent.
+//! for a trust source write ([`create_body`], [`update_body`]),
+//! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
+//! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
 //! # The syntax check
 //!
@@ -50,8 +50,13 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_KEYSET_BODY_BYTES: usize = 128 * 1024;
 
 /// The most arrays and objects nested in a `--body` file, its top-level
-/// object included.
-pub const MAX_BODY_DEPTH: usize = 32;
+/// object included: 128, one more than the service's reader takes
+/// (`serde_json`'s recursion limit of 128 refuses the 128th array or
+/// object nested, so it reads at most 127, its top-level object included),
+/// so that every body the service reads can be sent; a body nested exactly
+/// 128 deep is sent, and the service's 400 is its answer. The scan recurses
+/// once per array or object nested, at most this many times.
+pub const MAX_BODY_DEPTH: usize = 128;
 
 /// A syntax fault of a `--body` file (exit 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +117,7 @@ impl fmt::Display for BodyError {
                 Syntax::NotJson => "the file is not JSON",
                 Syntax::DuplicateMember => "the file names a member twice in one object",
                 Syntax::Nul => "the file holds a NUL in a string or a member name",
-                Syntax::TooDeep => "the file nests more than 32 arrays and objects",
+                Syntax::TooDeep => "the file nests more than 128 arrays and objects",
                 Syntax::AfterValue => "the file has more than whitespace after its object",
             }),
             Self::FlagMember(FlagMember::ExpectedRevision) => f.write_str(
@@ -137,11 +142,13 @@ impl std::error::Error for BodyError {}
 /// The body sent for the `--body` file `file` of a trust source write:
 /// checked, then with `"expected_revision":N` when `expected_revision` is
 /// given and `"acknowledge_widening":true` when `acknowledge_widening`,
-/// appended (the module docs), at most [`MAX_BODY_BYTES`].
+/// appended (the module docs), at most [`MAX_BODY_BYTES`]: the tests'
+/// entry, the writes taking [`create_body`] and [`update_body`].
 ///
 /// # Errors
 ///
 /// [`BodyError`]: the file is not sent.
+#[cfg(test)]
 pub(crate) fn source_body(
     file: &[u8],
     expected_revision: Option<ExpectedRevision>,
@@ -156,8 +163,42 @@ pub(crate) fn source_body(
     .map(|(body, _)| body)
 }
 
-/// [`source_body`] for a trust source update, with whether the body sent
-/// is the service's short disable (`DisableBody` in
+/// The string members of a trust source write's `--body` file that the
+/// service copies into the source it writes (`CreateBody::into_new` and
+/// `UpdateBody::into_changes`, `service/src/admin_http/sources.rs`), so an
+/// applied answer holds them as sent, as does a pending create's plan
+/// (`CreateSourcePlan::new`, `service/src/operation/source_plan.rs`): each
+/// name with the file's string, escapes decoded, from the one scan
+/// ([`sent_strings`]). A member the file leaves out, or holds as no
+/// string, is not among them (the service refuses such a body, 400: its
+/// own answer), and none other is compared: `proof_bounds` (stored JSON
+/// rendered again: member order and number forms may differ), `audiences`
+/// and `algorithms` (stored order and duplicates not verified), nor a
+/// pending update's plan.
+pub(crate) type Sent = Vec<(&'static str, String)>;
+
+/// The body sent for the `--body` file `file` of a trust source create:
+/// checked, then with `"acknowledge_widening":true` appended when
+/// `acknowledge_widening` (the module docs), at most [`MAX_BODY_BYTES`];
+/// with what it sends of `name`, `kind`, `exact_issuer` and `status`
+/// ([`Sent`]).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn create_body(
+    file: &[u8],
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, Sent), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, acknowledge_widening)?;
+    let names = ["name", "kind", "exact_issuer", "status"];
+    Ok((body, sent_strings(file, &members, &names)))
+}
+
+/// [`create_body`] for a trust source update, `"expected_revision":N`
+/// appended before the acknowledgement, with what it sends of
+/// `name`, `exact_issuer` and `status` ([`Sent`]; `kind` is immutable) and
+/// whether the body sent is the service's short disable (`DisableBody` in
 /// `service/src/admin_http/sources.rs`: exactly `status` `"disabled"` and
 /// `expected_revision`, no other member, `acknowledge_widening` included):
 /// the file's one top-level member `status`, the string `disabled`, and no
@@ -172,21 +213,32 @@ pub(crate) fn update_body(
     file: &[u8],
     expected_revision: ExpectedRevision,
     acknowledge_widening: bool,
-) -> Result<(Vec<u8>, bool), BodyError> {
+) -> Result<(Vec<u8>, bool, Sent), BodyError> {
     let (body, members) = scanned_body(
         file,
         MAX_BODY_BYTES,
         Some(expected_revision),
         acknowledge_widening,
     )?;
-    let status = members
-        .get("status")
-        .and_then(|span| str::from_utf8(&file[span.clone()]).ok())
-        .and_then(|text| copied("status", text));
+    let sent = sent_strings(file, &members, &["name", "exact_issuer", "status"]);
     let short = !acknowledge_widening
         && members.len() == 1
-        && status == Some(Value::String("disabled".to_owned()));
-    Ok((body, short))
+        && sent.contains(&("status", "disabled".to_owned()));
+    Ok((body, short, sent))
+}
+
+/// The members `names` of `file` that `members`, its top-level members as
+/// its one scan found them, holds as strings, each decoded ([`Sent`]).
+fn sent_strings(file: &[u8], members: &Members, names: &[&'static str]) -> Sent {
+    let string = |name: &'static str| {
+        let mut scanner = Scanner {
+            bytes: &file[members.get(name)?.clone()],
+            at: 0,
+        };
+        let text = (scanner.peek() == Some(b'"')).then(|| scanner.string().ok());
+        Some((name, text.flatten()?))
+    };
+    names.iter().copied().filter_map(string).collect()
 }
 
 /// The members of a keyset version create's body that the service copies
@@ -214,8 +266,9 @@ pub(crate) fn keyset_body(
     Ok((body, copied_members(file, &members)))
 }
 
-/// [`source_body`] and [`keyset_body`], with the route's `cap`: the body,
-/// and the file's top-level members, each with where its value is.
+/// The trust source writes' bodies and [`keyset_body`], with the route's
+/// `cap`: the body, and the file's top-level members, each with where its
+/// value is.
 fn scanned_body(
     file: &[u8],
     cap: usize,

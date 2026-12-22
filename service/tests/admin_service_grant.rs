@@ -35,8 +35,9 @@ use common::TestDb;
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin::{self, AdminRequest, AdminWriteError, GrantCreate, ServiceCreate},
+    admin::{self, AdminRequest, AdminWriteError, Audited, GrantCreate, ServiceCreate},
     ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
+    operation::{Gated, OperationKind},
     persistence::{
         self, PgPool,
         registry::{
@@ -540,6 +541,20 @@ impl Write {
         self.class() == Class::Open
     }
 
+    /// The kind of its pending operation, `None` for a write never gated.
+    fn kind(self) -> Option<OperationKind> {
+        match self {
+            Self::CreateGrant | Self::CreateDisabledGrant => {
+                Some(OperationKind::ServiceGrantCreate)
+            }
+            Self::UpdateGrant | Self::NoopGrantUpdate | Self::EnableGrant => {
+                Some(OperationKind::ServiceGrantUpdate)
+            }
+            Self::DeleteGrant => Some(OperationKind::ServiceGrantDelete),
+            _ => None,
+        }
+    }
+
     fn action(self) -> &'static str {
         match self {
             Self::CreateService => "service_identity.create",
@@ -670,22 +685,54 @@ fn dormant_create(name: &str) -> GrantCreate {
     }
 }
 
+/// The applied write's event; a pending one panics.
+#[track_caller]
+fn applied(
+    result: Result<Gated<AuditEvent>, AdminWriteError>,
+) -> Result<AuditEvent, AdminWriteError> {
+    result.map(|gated| match gated {
+        Gated::Applied(event) => event,
+        Gated::Pending(pending) => panic!("pending, not applied: {pending:?}"),
+    })
+}
+
+/// The event of an applied gated grant write, or its pending operation.
+fn gated_event(gated: Gated<Audited<ServiceGrant>>) -> Gated<AuditEvent> {
+    match gated {
+        Gated::Applied(done) => Gated::Applied(done.event),
+        Gated::Pending(pending) => Gated::Pending(pending),
+    }
+}
+
+/// [`call_gated`], applied (a pending result panics).
+async fn call(
+    transaction: &mut Transaction<'_, Postgres>,
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    target: (Write, &str, &str, &str),
+    expected: i64,
+    acknowledge: bool,
+) -> Result<AuditEvent, AdminWriteError> {
+    applied(call_gated(transaction, pool, ids, target, expected, acknowledge).await)
+}
+
 /// `write` by `key` in `tenant` at `expected`, with `acknowledge`; the
 /// stored rows it changes are read from `pool` first. `tag` makes a
-/// create's name unique. The write's last event on success.
-async fn call(
+/// create's name unique. The write's last event when it applied, or its
+/// pending operation.
+async fn call_gated(
     transaction: &mut Transaction<'_, Postgres>,
     pool: &PgPool,
     ids: &dyn IdGenerator,
     (write, key, tenant, tag): (Write, &str, &str, &str),
     expected: i64,
     acknowledge: bool,
-) -> Result<AuditEvent, AdminWriteError> {
+) -> Result<Gated<AuditEvent>, AdminWriteError> {
     let request = request(key, ids);
     let r = &request;
     let tx = transaction;
     let name = format!("{tag}-{}-{expected}", format!("{write:?}").to_lowercase());
-    match write {
+    let event = match write {
         Write::CreateService => {
             admin::create_service_principal(tx, r, tenant, &service_create(&name))
                 .await
@@ -721,9 +768,9 @@ async fn call(
                 Write::CreateDisabledGrant => grant_create(&name, Status::Disabled),
                 _ => dormant_create(&name),
             };
-            admin::create_service_grant(tx, r, tenant, &new, acknowledge)
+            return admin::create_service_grant(tx, r, tenant, &new, acknowledge)
                 .await
-                .map(|done| done.event)
+                .map(gated_event);
         }
         Write::UpdateGrant
         | Write::NoopGrantUpdate
@@ -737,32 +784,49 @@ async fn call(
                 Write::EnableGrant => changes.status = Status::Enabled,
                 _ => {}
             }
-            admin::update_service_grant(tx, r, (tenant, target, expected), &changes, acknowledge)
-                .await
-                .map(|done| done.event)
+            return admin::update_service_grant(
+                tx,
+                r,
+                (tenant, target, expected),
+                &changes,
+                acknowledge,
+            )
+            .await
+            .map(gated_event);
         }
         Write::DisableGrant => admin::disable_service_grant(tx, r, tenant, "grt_1", expected)
             .await
             .map(|done| done.event),
         Write::DeleteGrant => {
-            admin::delete_service_grant(tx, r, (tenant, "grt_off", expected), acknowledge)
+            return admin::delete_service_grant(tx, r, (tenant, "grt_off", expected), acknowledge)
                 .await
-                .map(|done| done.event)
+                .map(gated_event);
         }
-    }
+    };
+    event.map(Gated::Applied)
+}
+
+/// [`run_gated`], applied (a pending result panics).
+async fn run(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    target: (Write, &str, &str),
+    acknowledge: bool,
+) -> Result<AuditEvent, AdminWriteError> {
+    applied(run_gated(pool, ids, target, acknowledge).await)
 }
 
 /// `write` by `key` in `ten_a` at the target's current revision, with
 /// `acknowledge`, in a transaction committed either way.
-async fn run(
+async fn run_gated(
     pool: &PgPool,
     ids: &dyn IdGenerator,
     (write, key, tag): (Write, &str, &str),
     acknowledge: bool,
-) -> Result<AuditEvent, AdminWriteError> {
+) -> Result<Gated<AuditEvent>, AdminWriteError> {
     let expected = revision(pool, write).await;
     let mut transaction = pool.begin().await.unwrap();
-    let result = call(
+    let result = call_gated(
         &mut transaction,
         pool,
         ids,
@@ -1307,17 +1371,51 @@ async fn a_widening_grant_write_needs_the_acknowledgement() {
     db.drop([pool]).await;
 }
 
+/// The grant rows of a [`snapshot`]: what a pending request leaves as it
+/// was.
+fn grant_rows(rows: Vec<String>) -> Vec<String> {
+    rows.into_iter()
+        .filter(|row| row.starts_with("service_grant"))
+        .collect()
+}
+
+/// A widening write that went pending: an operation of its kind, of
+/// `ten_a`, at the target's revision.
+async fn pending(pool: &PgPool, write: Write, result: Result<Gated<AuditEvent>, AdminWriteError>) {
+    let pending = match result {
+        Ok(Gated::Pending(pending)) => pending,
+        other => panic!("{write:?}: expected pending, got {other:?}"),
+    };
+    let tenant: Option<String> =
+        sqlx::query_scalar("SELECT tenant_id FROM administrative_operation WHERE id = $1")
+            .bind(&pending.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (
+            Some(pending.kind),
+            tenant.as_deref(),
+            pending.expected_revision
+        ),
+        (write.kind(), Some("ten_a"), revision(pool, write).await),
+        "{write:?}"
+    );
+}
+
 /// With `widening_second_approver` on and `single_actor_mode` off, every
-/// widening grant write is refused, acknowledged
-/// (`SecondApproverRequired`) or not (`WideningNotAcknowledged`), writing
-/// nothing and taking no ID; the delete of an enabled grant is still the
-/// `0006` `Guard`. The direct grant writes and the service identity writes
-/// apply with `success`. With `single_actor_mode` on too, a `trust_admin`
-/// without instance `security_admin` is still refused, and one with it
-/// applies every widening write with `success_single_actor` (Q4).
+/// widening grant write without the acknowledgement is
+/// `WideningNotAcknowledged`, writing nothing and taking no ID; the delete
+/// of an enabled grant is still the `0006` `Guard`. Acknowledged, each goes
+/// pending (an operation of its kind in `ten_a`, by either `trust_admin`)
+/// and writes no grant row. The direct grant writes and the service
+/// identity writes apply with `success`. With `single_actor_mode` on too, a
+/// `trust_admin` without instance `security_admin` still goes pending, and
+/// one with it applies every widening write with `success_single_actor`
+/// (Q4).
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
-async fn with_the_gate_on_a_widening_grant_write_is_refused() {
+async fn with_the_gate_on_a_widening_grant_write_goes_pending() {
     let (db, pool) = seeded().await;
     set_policy(&pool, true, false).await;
     let ids = SequentialIds::with_seed(43);
@@ -1329,11 +1427,7 @@ async fn with_the_gate_on_a_widening_grant_write_is_refused() {
     for &write in &widening {
         for key in [KEY_TRUST_A, KEY_BOTH_A] {
             refused(
-                run(&pool, &ids, (write, key, "g"), ACK).await,
-                "SecondApproverRequired",
-            );
-            refused(
-                run(&pool, &ids, (write, key, "g"), false).await,
+                run_gated(&pool, &ids, (write, key, "g"), false).await,
                 "WideningNotAcknowledged",
             );
         }
@@ -1347,12 +1441,17 @@ async fn with_the_gate_on_a_widening_grant_write_is_refused() {
     tx.commit().await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
     no_id_taken(&ids, 43);
+    for &write in &widening {
+        for key in [KEY_TRUST_A, KEY_BOTH_A] {
+            let result = run_gated(&pool, &ids, (write, key, "g"), ACK).await;
+            pending(&pool, write, result).await;
+        }
+    }
+    assert_eq!(grant_rows(snapshot(&pool).await), grant_rows(before));
     set_policy(&pool, true, true).await;
     for &write in &widening {
-        refused(
-            run(&pool, &ids, (write, KEY_TRUST_A, "g"), ACK).await,
-            "SecondApproverRequired",
-        );
+        let result = run_gated(&pool, &ids, (write, KEY_TRUST_A, "g"), ACK).await;
+        pending(&pool, write, result).await;
     }
     for &write in &widening {
         let event = run(&pool, &ids, (write, KEY_BOTH_A, "s"), ACK)
@@ -1573,11 +1672,11 @@ async fn a_stale_or_replayed_write_is_refused() {
 /// each is the registry's `Guard`, writing nothing and taking no ID. The
 /// update, disable and delete guards are checked on the stored row before
 /// the gate, so they hold with the gate on or off. The empty-binding check
-/// of a create comes after the gate and the tenant check, so a gated create
-/// with the gate on gives `SecondApproverRequired` first: the test checks
-/// it with the gate off, and for a dormant create (never gated) in both. An
-/// enabled impersonation input is gated like any other create, then refused
-/// by the database.
+/// of a create comes after the gate's policy read and the tenant check, but
+/// before any ID or the pending branch, so it holds with the gate on or off
+/// too, a dormant create (never gated) included. An enabled impersonation
+/// input is gated like any other create (pending with the gate on), then
+/// refused by the database.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_grant_guards_refuse_before_the_gate() {
@@ -1618,12 +1717,10 @@ async fn the_grant_guards_refuse_before_the_gate() {
         }
         let mut new = grant_create("empty", Status::Enabled);
         new.allowed_binding_ids.clear();
-        if !gate {
-            refused(
-                admin::create_service_grant(&mut tx, &r, "ten_a", &new, ACK).await,
-                "Registry(Guard)",
-            );
-        }
+        refused(
+            admin::create_service_grant(&mut tx, &r, "ten_a", &new, ACK).await,
+            "Registry(Guard)",
+        );
         let mut new = dormant_create("empty-dormant");
         new.allowed_binding_ids.clear();
         refused(
@@ -1634,19 +1731,17 @@ async fn the_grant_guards_refuse_before_the_gate() {
         assert_eq!(snapshot(&pool).await, before, "gate {gate}");
     }
     no_id_taken(&ids, 55);
-    // An enabled impersonation create is not dormant: gated, then refused
-    // by the `0004` checks with the gate off.
+    // An enabled impersonation create is not dormant: gated (pending with
+    // the gate on), then refused by the `0004` checks with the gate off.
     let enabled_imp = GrantCreate {
         status: Status::Enabled,
         ..dormant_create("live-imp")
     };
     set_policy(&pool, true, false).await;
     let mut tx = pool.begin().await.unwrap();
-    refused(
-        admin::create_service_grant(&mut tx, &r, "ten_a", &enabled_imp, ACK).await,
-        "SecondApproverRequired",
-    );
+    let result = admin::create_service_grant(&mut tx, &r, "ten_a", &enabled_imp, ACK).await;
     tx.commit().await.unwrap();
+    pending(&pool, Write::CreateGrant, result.map(gated_event)).await;
     set_policy(&pool, false, false).await;
     let mut tx = pool.begin().await.unwrap();
     let err = admin::create_service_grant(&mut tx, &r, "ten_a", &enabled_imp, ACK)
@@ -1662,11 +1757,9 @@ async fn the_grant_guards_refuse_before_the_gate() {
     };
     set_policy(&pool, true, false).await;
     let mut tx = pool.begin().await.unwrap();
-    refused(
-        admin::create_service_grant(&mut tx, &r, "ten_a", &not_dormant, ACK).await,
-        "SecondApproverRequired",
-    );
+    let result = admin::create_service_grant(&mut tx, &r, "ten_a", &not_dormant, ACK).await;
     tx.commit().await.unwrap();
+    pending(&pool, Write::CreateGrant, result.map(gated_event)).await;
     db.drop([pool]).await;
 }
 
@@ -1675,7 +1768,9 @@ async fn the_grant_guards_refuse_before_the_gate() {
 /// floor to the stored value and a constraint `1.0` for a stored `1` are
 /// the same, so the update applies directly with the gate on; a
 /// `valid_until` a microsecond later, another `max_ttl`, other default
-/// scopes or another activation state make it widening.
+/// scopes or another activation state make it widening: it goes pending,
+/// its plan's `changed` naming that member and the status, and writes no
+/// grant row.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_disable_only_grant_update_compares_as_stored() {
@@ -1690,58 +1785,99 @@ async fn a_disable_only_grant_update_compares_as_stored() {
     };
     let later = stored.valid_until.unwrap() + Duration::from_micros(1);
     let widening = [
-        ServiceGrantChanges {
-            valid_until: Some(later),
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            valid_until: None,
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            max_ttl: 299,
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            default_scopes: None,
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            scopes: strings(&["read", "deploy:write"]),
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            resource_constraints: object(json!({"version": 2})),
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            name: "other".into(),
-            ..disable.clone()
-        },
-        ServiceGrantChanges {
-            activation_state: ActivationState::RequiresReapproval,
-            ..disable.clone()
-        },
+        (
+            ServiceGrantChanges {
+                valid_until: Some(later),
+                ..disable.clone()
+            },
+            "valid_until",
+        ),
+        (
+            ServiceGrantChanges {
+                valid_until: None,
+                ..disable.clone()
+            },
+            "valid_until",
+        ),
+        (
+            ServiceGrantChanges {
+                max_ttl: 299,
+                ..disable.clone()
+            },
+            "max_ttl",
+        ),
+        (
+            ServiceGrantChanges {
+                default_scopes: None,
+                ..disable.clone()
+            },
+            "default_scopes",
+        ),
+        (
+            ServiceGrantChanges {
+                scopes: strings(&["read", "deploy:write"]),
+                ..disable.clone()
+            },
+            "scopes",
+        ),
+        (
+            ServiceGrantChanges {
+                resource_constraints: object(json!({"version": 2})),
+                ..disable.clone()
+            },
+            "resource_constraints",
+        ),
+        (
+            ServiceGrantChanges {
+                name: "other".into(),
+                ..disable.clone()
+            },
+            "name",
+        ),
+        (
+            ServiceGrantChanges {
+                activation_state: ActivationState::RequiresReapproval,
+                ..disable.clone()
+            },
+            "activation_state",
+        ),
     ];
     let before = snapshot(&pool).await;
-    for changes in &widening {
+    for (changes, member) in &widening {
         let mut tx = pool.begin().await.unwrap();
-        refused(
-            admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 1), changes, ACK).await,
-            "SecondApproverRequired",
-        );
+        let result =
+            admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 1), changes, ACK).await;
         tx.commit().await.unwrap();
+        let Ok(Gated::Pending(operation)) = result else {
+            panic!("{member}: expected pending, got {result:?}");
+        };
+        // The plan's `changed`: the member and the status, sorted
+        // byte-wise.
+        let changed: Value = sqlx::query_scalar(
+            "SELECT immutable_plan -> 'changed' FROM administrative_operation WHERE id = $1",
+        )
+        .bind(&operation.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut expected = vec![*member, "status"];
+        expected.sort_unstable();
+        assert_eq!(changed, json!(expected), "{member}");
     }
-    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(grant_rows(snapshot(&pool).await), grant_rows(before));
     let same = ServiceGrantChanges {
         valid_until: Some(stored.valid_until.unwrap() + Duration::from_nanos(999)),
         resource_constraints: object(json!({"version": 1.0})),
         ..disable
     };
     let mut tx = pool.begin().await.unwrap();
-    let done = admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 1), &same, false)
-        .await
-        .unwrap();
+    let Gated::Applied(done) =
+        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 1), &same, false)
+            .await
+            .unwrap()
+    else {
+        panic!("a disable-only update applies directly");
+    };
     tx.commit().await.unwrap();
     assert_eq!(
         (done.event.action.as_str(), done.event.outcome.as_str()),
@@ -1946,23 +2082,39 @@ async fn errors_omit_ids_keys_and_names() {
     let ids = SequentialIds::with_seed(0x5ec7);
     let generated = SequentialIds::with_seed(0x5ec7);
     let mut errors = Vec::new();
-    let mut collect = |result: Result<AuditEvent, AdminWriteError>| {
+    let mut collect = |result: Result<(), AdminWriteError>| {
         if let Err(err) = result {
             errors.push(err);
         }
     };
     for write in WRITES {
-        collect(run(&pool, &ids, (write, "key-marker-7f3a", "marker-7f3a"), ACK).await);
-        collect(run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), false).await);
+        collect(
+            run(&pool, &ids, (write, "key-marker-7f3a", "marker-7f3a"), ACK)
+                .await
+                .map(drop),
+        );
+        collect(
+            run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), false)
+                .await
+                .map(drop),
+        );
     }
     set_tenant(&pool, "ten_a", Status::Disabled).await;
     for write in WRITES {
-        collect(run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK).await);
+        collect(
+            run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK)
+                .await
+                .map(drop),
+        );
     }
     set_tenant(&pool, "ten_a", Status::Enabled).await;
     set_policy(&pool, true, false).await;
     for write in WRITES {
-        collect(run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK).await);
+        collect(
+            run_gated(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK)
+                .await
+                .map(drop),
+        );
     }
     set_policy(&pool, false, false).await;
     let r = request(KEY_TRUST_A, &ids);
@@ -1970,17 +2122,17 @@ async fn errors_omit_ids_keys_and_names() {
     collect(
         admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt-marker-7f3a", 1), ACK)
             .await
-            .map(|done| done.event),
+            .map(drop),
     );
     collect(
         admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_imp", 1), ACK)
             .await
-            .map(|done| done.event),
+            .map(drop),
     );
     collect(
         admin::create_service_principal(&mut tx, &r, "ten_a", &service_create("service-svc_1"))
             .await
-            .map(|done| done.identity.event),
+            .map(drop),
     );
     collect(
         admin::create_service_grant(
@@ -1991,7 +2143,7 @@ async fn errors_omit_ids_keys_and_names() {
             ACK,
         )
         .await
-        .map(|done| done.event),
+        .map(drop),
     );
     tx.commit().await.unwrap();
     for (n, failing) in [(1, IdError::SourceFailed), (2, IdError::Exhausted)] {
@@ -2004,7 +2156,8 @@ async fn errors_omit_ids_keys_and_names() {
                 (Write::CreateGrant, KEY_TRUST_A, "marker-7f3a"),
                 ACK,
             )
-            .await,
+            .await
+            .map(drop),
         );
     }
     let variants: Vec<String> = errors.iter().map(|err| format!("{err:?}")).collect();
@@ -2012,7 +2165,6 @@ async fn errors_omit_ids_keys_and_names() {
         "Unauthorized",
         "WideningNotAcknowledged",
         "TenantDisabled",
-        "SecondApproverRequired",
         "Registry(NotFound)",
         "Registry(Guard)",
         "Id(SourceFailed)",

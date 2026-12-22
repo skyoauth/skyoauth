@@ -320,11 +320,17 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // The gate is on and no grant operation kind exists (the operator
-        // writes go pending since S5c, the egress create and enable since
-        // their kinds), so a grant write cannot proceed in this state (a
-        // conflict with the instance policy).
+        // The gate is on and no grant or binding operation kind exists (the
+        // operator writes go pending since S5c, the egress create and enable
+        // since their kinds), so a grant or binding write cannot proceed in
+        // this state (a conflict with the instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
+        // The list-set bound (`docs/proposals/workload-admin-routes.md`,
+        // "Conventions every new route keeps"): a create's input over it is
+        // a refusal of the request's value; an addition to a full set a
+        // refusal by the stored state, which a removal must change first.
+        AdminWriteError::ListSetTooLarge => code(ErrorCode::InvalidRequest),
+        AdminWriteError::ListSetFull => code(ErrorCode::Conflict),
         // A missing row is effectively unreachable after the
         // authorization: bootstrap writes the policy row in the transaction
         // that enrolls the first operator, so no request before it is
@@ -430,7 +436,7 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// approved write by the stored state that the approver cannot fix: a
 /// target that moved since the request, a unique value already taken, and
 /// a keyset version's overlap or the cap, and a trust source plan's keyset
-/// that is not the tenant's (the operator, egress, keyset and trust
+/// that is not the tenant's (the operator, egress, grant, keyset and trust
 /// source kinds; not the toggle's [`ApprovalError::StaleRevision`]).
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
     match err {
@@ -536,10 +542,37 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             kind: InvariantKind::ForeignKey,
             ..
         })) => code(ErrorCode::NotApprovable),
+        // The grant kinds (`docs/proposals/workload-admin-routes.md`, "The
+        // pending path"), as the egress kinds: a grant or a stored object
+        // of a create plan that moved since the request (`StaleRevision`)
+        // or is gone (`NotFound`), a name or an ID already taken
+        // (`AlreadyExists`), a delete's grant enabled since the request or
+        // an impersonation grant (`Guard`), and a reference the stored state
+        // now refuses: an actor, a target or a binding the insert's foreign
+        // keys refuse (`ForeignKey`), an assignment disabled since
+        // (`AssignmentActive`), a value a `0004` check refuses (`Check`,
+        // `NotNull`). The approver can fix none of them; the operation stays
+        // pending. A disabled tenant stays `tenant_disabled` and a `Retry`
+        // the retryable 503.
+        ApprovalError::Grant(AdminWriteError::Registry(
+            RegistryError::NotFound
+            | RegistryError::StaleRevision
+            | RegistryError::AlreadyExists { .. }
+            | RegistryError::Guard
+            | RegistryError::Invariant {
+                kind:
+                    InvariantKind::ForeignKey
+                    | InvariantKind::AssignmentActive
+                    | InvariantKind::Check
+                    | InvariantKind::NotNull,
+                ..
+            },
+        )) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
         | ApprovalError::Operator(AdminWriteError::Registry(err))
         | ApprovalError::Egress(AdminWriteError::Registry(err))
+        | ApprovalError::Grant(AdminWriteError::Registry(err))
         | ApprovalError::Registry(err) => from_applied_registry(err),
         ApprovalError::Operator(
             err @ (AdminWriteError::Unauthorized
@@ -552,9 +585,29 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::WideningNotAcknowledged
             | AdminWriteError::PolicyUnavailable
             | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::ListSetTooLarge
+            | AdminWriteError::ListSetFull
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
+        ApprovalError::Grant(
+            err @ (AdminWriteError::Unauthorized
+            | AdminWriteError::UnsupportedIsolation
+            | AdminWriteError::PrincipalKindNotAllowed
+            | AdminWriteError::TenantDisabled
+            | AdminWriteError::LastSecurityAdmin
+            | AdminWriteError::InvalidDestination
+            | AdminWriteError::InvalidStoredDestination
+            | AdminWriteError::InvalidTrustAnchorRef
+            | AdminWriteError::AlgorithmRefused
+            | AdminWriteError::WideningNotAcknowledged
+            | AdminWriteError::PolicyUnavailable
+            | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::ListSetTooLarge
+            | AdminWriteError::ListSetFull
+            | AdminWriteError::PublicKey(_)
+            | AdminWriteError::Id(_)),
+        ) => from_admin_write(err),
         ApprovalError::Egress(
             err @ (AdminWriteError::Unauthorized
             | AdminWriteError::UnsupportedIsolation
@@ -566,6 +619,8 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::WideningNotAcknowledged
             | AdminWriteError::PolicyUnavailable
             | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::ListSetTooLarge
+            | AdminWriteError::ListSetFull
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
@@ -956,7 +1011,7 @@ mod tests {
                 .into_iter()
                 .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
         );
-        check(from_admin_write, rows, 15);
+        check(from_admin_write, rows, 17);
     }
 
     /// Every [`AdminWriteError`] but a registry error, with its response.
@@ -975,6 +1030,8 @@ mod tests {
             (AdminWriteError::PolicyUnavailable, RETRY),
             (AdminWriteError::PublicKey(IdentityError::NotDer), INVALID),
             (AdminWriteError::AlgorithmRefused, INVALID),
+            (AdminWriteError::ListSetTooLarge, INVALID),
+            (AdminWriteError::ListSetFull, CONFLICT),
             (AdminWriteError::Id(IdError::SourceFailed), SERVER),
             (AdminWriteError::Id(IdError::Exhausted), SERVER),
         ]
@@ -1218,7 +1275,49 @@ mod tests {
                 expected,
             ));
         }
-        check(from_approval, rows, 16);
+        // A grant write's (`docs/proposals/workload-admin-routes.md`, "The
+        // pending path"): a grant or a stored object moved or gone, a name
+        // or an ID taken, a guard, and a reference or a value the stored
+        // state refuses are 409 `not_approvable`; every other maps as the
+        // direct write's, a disabled tenant `tenant_disabled` and a `Retry`
+        // the retryable 503.
+        rows.extend(
+            admin_write_rows()
+                .into_iter()
+                .map(|(err, expected)| (ApprovalError::Grant(err), expected)),
+        );
+        for (err, expected) in registry_rows() {
+            let expected = match &err {
+                RegistryError::NotFound
+                | RegistryError::StaleRevision
+                | RegistryError::AlreadyExists { .. }
+                | RegistryError::Guard
+                | RegistryError::Invariant {
+                    kind:
+                        InvariantKind::ForeignKey
+                        | InvariantKind::AssignmentActive
+                        | InvariantKind::Check
+                        | InvariantKind::NotNull,
+                    ..
+                } => NOT_APPROVABLE,
+                _ => stored(&err, expected),
+            };
+            rows.push((
+                ApprovalError::Grant(AdminWriteError::Registry(err)),
+                expected,
+            ));
+        }
+        check(from_approval, rows, 17);
+        let grant = |err| ApprovalError::Grant(AdminWriteError::Registry(err));
+        for code in ["40001", "40P01"] {
+            assert_eq!(seen(from_approval(&grant(database(code, None)))), RETRY);
+        }
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Grant(
+                AdminWriteError::TenantDisabled
+            ))),
+            TENANT_DISABLED
+        );
         let egress = |err| ApprovalError::Egress(AdminWriteError::Registry(err));
         for constraint in [
             "egress_allowlist_entry_pkey",

@@ -368,7 +368,9 @@
 //! or an approval that holds the row, or the write waits for it, before
 //! either takes a source row or an entry; as for the keyset writes
 //! ([`crate::trust::keyset`], "Order and locks"), no test shows this order
-//! free of deadlock, and a deadlock would be the retryable `40P01`. This differs from
+//! free of deadlock with the source row (the migrations README's
+//! two-connection tests of "The order of the gated tenant writes" show it
+//! with binding rows), and a deadlock would be the retryable `40P01`. This differs from
 //! step 1 of "What 0005 adds" in the migrations README, which orders the
 //! `0002` to `0004` tables by name (`egress_allowlist_entry` before
 //! `instance_security_policy` and `trust_source`) for a write that creates
@@ -591,6 +593,7 @@
 
 use std::{borrow::Cow, fmt, time::SystemTime};
 
+use serde::de::DeserializeOwned;
 use sqlx::{Postgres, Row, Transaction, types::Json};
 use url::Url;
 
@@ -1616,6 +1619,19 @@ pub(crate) fn rendered_source(stored: TrustSourceText) -> DisabledSource {
 /// ruling, 2026-12-11: the disable always applies, and its answer then
 /// carries `null`; a read answers `null` for that source alone).
 fn rendered_bounds(text: &str) -> Option<JsonObject> {
+    rendered_json(text)
+}
+
+/// The answer of a stored free-form `jsonb` value of type `T` from its
+/// text, by the rule of [`rendered_bounds`]: a number beyond `f64` range
+/// clamped to the largest finite `f64` of its sign, any other number as
+/// `serde_json` reads it, and `None` when the text still does not parse
+/// into a `T` (nesting that reaches `serde_json`'s recursion limit of 128,
+/// or any other parse failure). The workload objects' free-form members
+/// are rendered by it too (`persistence::registry::Rendered`; the proposal
+/// `docs/proposals/workload-admin-routes.md`, "Objects are built member by
+/// member": the trust sources' rule).
+pub(crate) fn rendered_json<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_str(&saturated_numbers(text)).ok()
 }
 
