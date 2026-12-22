@@ -80,13 +80,13 @@ use super::{
 use crate::harness::admin_tls::{Request, credential_identity};
 
 /// `ten_a`'s `trust_admin`, the requester of every tenant write.
-const REQUESTER: &str = FIRST;
+pub(super) const REQUESTER: &str = FIRST;
 /// The instance `security_admin` that turns the gate on, under `client_ca`.
-const OTHER: &str = "client_p256";
+pub(super) const OTHER: &str = "client_p256";
 const TENANT: &str = "ten_a";
 const KEYSET: &str = "ks_a1";
 /// The destination of the enabled `oidc_discovery` egress entry.
-const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
+pub(super) const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 /// The public Ed25519 key of the keyset versions (`security::a05_wire`'s).
 const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 
@@ -102,17 +102,17 @@ const REQUESTED: [&str; 3] = [
 ];
 
 /// The stage, the three workstations and the `--body` files.
-struct Tenancy {
-    stage: Stage,
-    requester: Workstation,
-    approver: Workstation,
-    other: Workstation,
+pub(super) struct Tenancy {
+    pub(super) stage: Stage,
+    pub(super) requester: Workstation,
+    pub(super) approver: Workstation,
+    pub(super) other: Workstation,
     bodies: PrivateDir,
     files: Cell<u32>,
 }
 
 /// See the module docs: the stage, then the gate on through the binaries.
-async fn tenancy() -> Tenancy {
+pub(super) async fn tenancy() -> Tenancy {
     let stage = stage().await;
     for tenant in ["ten_a", "ten_b"] {
         registry::test_support::create_tenant(
@@ -178,7 +178,7 @@ impl Tenancy {
     }
 
     /// The raw body of `GET uri` as `leaf` reads it (200).
-    async fn raw(&self, leaf: &'static str, uri: &str) -> String {
+    pub(super) async fn raw(&self, leaf: &'static str, uri: &str) -> String {
         let answer = self.stage.once(leaf, Request::get(uri)).await;
         assert_ok(&answer, uri);
         String::from_utf8(answer.body.to_vec()).unwrap()
@@ -186,7 +186,7 @@ impl Tenancy {
 
     /// The operation `id` (of `tenant`, or of the instance) as `SECOND`
     /// reads it.
-    async fn operation(&self, tenant: Option<&str>, id: &str) -> Value {
+    pub(super) async fn operation(&self, tenant: Option<&str>, id: &str) -> Value {
         let uri = match tenant {
             Some(tenant) => TENANT_OPERATION
                 .replace("{tenant}", tenant)
@@ -202,7 +202,7 @@ impl Tenancy {
     /// proposal's "Output": the result line, then `operation_id`,
     /// `request_digest`, `expected_revision`, `expires_at`), pending at its
     /// own revision 1, its digest the contract's. The operation.
-    async fn pending(
+    pub(super) async fn pending(
         &self,
         run: &Run,
         tenant: Option<&str>,
@@ -243,7 +243,12 @@ impl Tenancy {
     /// review on standard error, and on standard output the operation's ID,
     /// the object byte for byte as `REQUESTER` (or, for the instance,
     /// `SECOND`) then reads it at `uri` and `result: applied`. The object.
-    async fn approved(&self, operation: &Value, tenant: Option<&str>, uri: &str) -> Value {
+    pub(super) async fn approved(
+        &self,
+        operation: &Value,
+        tenant: Option<&str>,
+        uri: &str,
+    ) -> Value {
         let more: Vec<&str> = tenant.map_or_else(Vec::new, |tenant| vec!["--tenant", tenant]);
         let run = approve(&self.approver, operation, &more);
         let reader = if tenant.is_some() { REQUESTER } else { SECOND };
@@ -268,7 +273,7 @@ impl Tenancy {
     /// `revision` (acknowledged when off), pending, and `SECOND`'s approves
     /// it ([`Tenancy::approved`]): the policy applied has the gate `on` at
     /// `revision` plus one.
-    async fn toggle(&self, on: bool, revision: i64) {
+    pub(super) async fn toggle(&self, on: bool, revision: i64) {
         let (value, revision_text) = (on.to_string(), revision.to_string());
         let mut more = vec![
             "--widening-second-approver",
@@ -350,13 +355,13 @@ impl Tenancy {
         operation
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         self.stage.finish().await;
     }
 }
 
 /// The operation's plan, decoded.
-fn plan(operation: &Value) -> Value {
+pub(super) fn plan(operation: &Value) -> Value {
     serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap()
 }
 
@@ -447,7 +452,7 @@ fn version_text() -> String {
 
 /// The exit 1 of `remote COMMAND` refused `widening_not_acknowledged`,
 /// with its hint.
-fn unacknowledged(command: &str) -> Run {
+pub(super) fn unacknowledged(command: &str) -> Run {
     let mut run = refused(command, "widening_not_acknowledged");
     run.stderr.push_str(&format!("{WIDENING_HINT}\n"));
     run
@@ -456,7 +461,7 @@ fn unacknowledged(command: &str) -> Run {
 /// A direct write's `--json` output: the object `body` as served, then
 /// `"result":"applied"` (the proposal: "the members and
 /// `"result":"applied"` last").
-fn printed_json(body: &str) -> String {
+pub(super) fn printed_json(body: &str) -> String {
     let head = body.strip_suffix('}').unwrap_or_else(|| panic!("{body}"));
     format!("{head},\"result\":\"applied\"}}\n")
 }
