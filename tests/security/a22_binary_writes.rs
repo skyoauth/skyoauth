@@ -94,7 +94,7 @@ const MEMBERS: [&str; 10] = [
 /// binary escapes a character that is not printable ASCII (`\u{e9}`,
 /// `\u{1}`), so a test whose values hold one (a tenant's or a trust
 /// source's decision) needs that quoting here first.
-fn review(operation: &Value) -> String {
+pub(super) fn review(operation: &Value) -> String {
     let object = operation.as_object().unwrap();
     assert_eq!(object.len(), MEMBERS.len(), "{operation}");
     MEMBERS.iter().fold(String::new(), |mut lines, name| {
@@ -105,7 +105,7 @@ fn review(operation: &Value) -> String {
 }
 
 /// The refusal line of `command` by the server with `code`.
-fn refusal(command: &str, code: &str) -> String {
+pub(super) fn refusal(command: &str, code: &str) -> String {
     String::from_utf8(refused(command, code).stderr.into_bytes()).unwrap()
 }
 
@@ -201,7 +201,7 @@ fn preimage(operation: &Value) -> String {
 
 /// The digest of `operation` as the operation read writes it: the
 /// unpadded base64url of the SHA-256 of [`DOMAIN`] and the preimage.
-fn digest(operation: &Value) -> String {
+pub(super) fn digest(operation: &Value) -> String {
     base64url(&sha256(&hashed(&preimage(operation))))
 }
 
@@ -261,7 +261,7 @@ async fn flow() -> (Stage, Workstation, Workstation) {
     (stage, first, second)
 }
 
-fn workstation(stage: &Stage, leaf: &str) -> Workstation {
+pub(super) fn workstation(stage: &Stage, leaf: &str) -> Workstation {
     Workstation::at(&stage.tls, stage.listener.address(), INSTANCE_ID, leaf)
 }
 
@@ -293,7 +293,7 @@ async fn read(stage: &Stage, id: &str) -> Value {
 }
 
 /// The stored outcome of the operation `id`.
-async fn outcome(stage: &Stage, id: &str) -> String {
+pub(super) async fn outcome(stage: &Stage, id: &str) -> String {
     sqlx::query_scalar("SELECT outcome FROM administrative_operation WHERE id = $1")
         .bind(id)
         .fetch_one(&stage.pool)
@@ -354,7 +354,7 @@ async fn decision(
 /// `remote operations approve` of `operation` with its own digest (as
 /// `--request-digest=DIGEST`, the one form that carries a digest that starts
 /// with `--`) and revision, then `more`.
-fn approve(workstation: &Workstation, operation: &Value, more: &[&str]) -> Run {
+pub(super) fn approve(workstation: &Workstation, operation: &Value, more: &[&str]) -> Run {
     let id = operation["id"].as_str().unwrap();
     let digest = format!(
         "--request-digest={}",
