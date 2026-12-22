@@ -87,7 +87,10 @@
 //! `_recovery/recovery.test-key.json`, against its
 //! `preview_recovery_response` and `restore_operator` (on a database): the
 //! cases the `skyoauth-operator` tests check against the workstation's
-//! copies; `harness::socket_path_fixture` (Unix only) builds the trees of
+//! copies; `harness::remote_bounds_drift` holds the remote client's copies
+//! of the egress destination bound and the keyset version window (read from
+//! `operator/src/remote/reads.rs`) to the service's (no database needed);
+//! `harness::socket_path_fixture` (Unix only) builds the trees of
 //! `_wire/socket_path.v1.json` and binds its `local_transport` in each, as
 //! the operator's socket path checks are run on the same trees (no
 //! database needed; the cases that need root, or as root the peer user
@@ -177,6 +180,16 @@ mod security {
     ))]
     #[path = "a22_binary.rs"]
     mod a22_binary;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary_egress.rs"]
+    mod a22_binary_egress;
     #[cfg(all(
         target_os = "linux",
         any(
@@ -360,6 +373,8 @@ mod harness {
     mod recovery_key_fixture;
     #[path = "recovery_signature_fixture.rs"]
     mod recovery_signature_fixture;
+    #[path = "remote_bounds_drift.rs"]
+    mod remote_bounds_drift;
     #[cfg(unix)]
     #[path = "socket_path_fixture.rs"]
     mod socket_path_fixture;
