@@ -66,32 +66,32 @@ use crate::harness::admin_tls::{
 // The fixture
 
 /// The instance ID [`stage`] bootstraps.
-const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f2";
+pub(super) const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f2";
 
 /// The connections of the listener's pool, at least the listener's floor.
 const SERVED_CONNECTIONS: u32 = 4;
 const _: () = assert!(SERVED_CONNECTIONS >= MIN_SERVED_CONNECTIONS);
 
 /// The instance `security_admin` that requests, `adm_<leaf>`.
-const FIRST: &str = "client_ed25519";
+pub(super) const FIRST: &str = "client_ed25519";
 /// The second instance `security_admin`, under the other CA.
-const SECOND: &str = "client_ca2_ed25519";
+pub(super) const SECOND: &str = "client_ca2_ed25519";
 /// An instance `auditor`.
 const AUDITOR: &str = "client_p256";
 
 /// One test's database and the admin listener serving it.
-struct Stage {
+pub(super) struct Stage {
     db: TestDb,
-    pool: PgPool,
+    pub(super) pool: PgPool,
     /// The listener's own pool, so its requests and the test's ledger reads
     /// do not wait on each other.
     served_pool: PgPool,
-    listener: ServedListener,
-    tls: Fixture,
+    pub(super) listener: ServedListener,
+    pub(super) tls: Fixture,
 }
 
 /// The bootstrapped instance and the listener (see the module docs).
-async fn stage() -> Stage {
+pub(super) async fn stage() -> Stage {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let mut transaction = pool.begin().await.unwrap();
@@ -128,7 +128,7 @@ async fn stage() -> Stage {
 impl Stage {
     /// Enrolls `leaf`'s identity as `adm_<leaf>` under `reference` with
     /// `role` on the instance.
-    async fn enroll(&self, leaf: &str, reference: &str, role: AdminRole) {
+    pub(super) async fn enroll(&self, leaf: &str, reference: &str, role: AdminRole) {
         let identity = credential_identity(&self.tls, leaf);
         enroll(&self.pool, leaf, &identity, reference, Some((role, None))).await;
     }
@@ -146,11 +146,11 @@ impl Stage {
     }
 
     /// The one request over its own connection presenting `leaf`.
-    async fn once(&self, leaf: &'static str, request: Request) -> Answer {
+    pub(super) async fn once(&self, leaf: &'static str, request: Request) -> Answer {
         self.over_tls(leaf, vec![request]).await.remove(0)
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         self.listener.stop().await;
         self.db.drop([self.pool, self.served_pool]).await;
     }
