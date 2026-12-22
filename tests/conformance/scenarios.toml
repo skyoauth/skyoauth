@@ -643,6 +643,21 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_pos_the_binary_creates_enables_and_disables_a_keyset_version",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_pos_the_binary_disables_a_trust_source_at_once_with_the_gate_on",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_pos_the_binary_reads_and_toggles_the_instance_security_policy",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_neg_the_binary_reads_a_credential_only_on_its_own_operators_path",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_neg_the_binary_reads_without_the_instance_security_admin_role_are_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_pos_the_binary_gets_each_operator_credential_and_binding_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_pos_the_binary_pages_through_the_operators_credentials_and_bindings_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_enroll::a22_neg_the_binary_credential_adds_the_listener_refuses_write_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_enroll::a22_pos_the_binary_enrollment_and_credential_add_pending_are_approved",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_enroll::a22_pos_the_binary_enrolls_an_operator_and_adds_a_credential_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_narrow::a22_neg_the_binary_narrowing_of_the_last_active_instance_security_admin_is_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_narrow::a22_neg_the_binary_narrowings_the_listener_refuses_write_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_narrow::a22_pos_the_binary_narrows_an_operator_and_a_credential_then_finds_them_already_so",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_neg_the_binary_binding_create_in_a_scope_its_role_does_not_take_is_invalid",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_neg_the_binary_binding_writes_in_a_disabled_tenant_are_tenant_disabled",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_neg_the_binary_disable_of_the_last_active_instance_security_admin_is_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_pos_the_binary_creates_disables_and_enables_bindings_of_both_scopes_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_pos_the_binary_queues_binding_writes_of_both_scopes_and_approves_them",
 ]
 
 [[scenario.stage]]
