@@ -80,7 +80,7 @@ use super::{
 use crate::harness::admin_tls::{Request, credential_identity};
 
 /// `ten_a`'s `trust_admin`, the requester of every tenant write.
-pub(super) const REQUESTER: &str = FIRST;
+const REQUESTER: &str = FIRST;
 /// The instance `security_admin` that turns the gate on, under `client_ca`.
 pub(super) const OTHER: &str = "client_p256";
 const TENANT: &str = "ten_a";
@@ -178,7 +178,7 @@ impl Tenancy {
     }
 
     /// The raw body of `GET uri` as `leaf` reads it (200).
-    pub(super) async fn raw(&self, leaf: &'static str, uri: &str) -> String {
+    async fn raw(&self, leaf: &'static str, uri: &str) -> String {
         let answer = self.stage.once(leaf, Request::get(uri)).await;
         assert_ok(&answer, uri);
         String::from_utf8(answer.body.to_vec()).unwrap()
@@ -273,7 +273,7 @@ impl Tenancy {
     /// `revision` (acknowledged when off), pending, and `SECOND`'s approves
     /// it ([`Tenancy::approved`]): the policy applied has the gate `on` at
     /// `revision` plus one.
-    pub(super) async fn toggle(&self, on: bool, revision: i64) {
+    async fn toggle(&self, on: bool, revision: i64) {
         let (value, revision_text) = (on.to_string(), revision.to_string());
         let mut more = vec![
             "--widening-second-approver",
