@@ -187,6 +187,16 @@ mod security {
     ))]
     #[path = "a22_binary_writes.rs"]
     mod a22_binary_writes;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary_writes_tenant.rs"]
+    mod a22_binary_writes_tenant;
     #[path = "a22_tls_write_refusals.rs"]
     mod a22_tls_write_refusals;
     #[path = "a22_tls_writes.rs"]
