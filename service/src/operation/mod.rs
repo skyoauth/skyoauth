@@ -429,6 +429,7 @@ pub use toggle::{MAX_OPERATION_BYTES, OPERATION_ANSWER_MARGIN, submit_widening_t
 #[cfg(test)]
 pub(crate) use toggle::RenderedOperation;
 pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
+pub(crate) use toggle::{RenderedGrant, check_grant_answer_size};
 
 use crate::admin::AdminWriteError;
 use crate::persistence::registry::{

@@ -160,13 +160,50 @@ impl RenderedOperation<'_> {
     /// The bytes of the operation's compact JSON, as `serde_json` writes
     /// it, counted without building it.
     pub(crate) fn encoded_len(&self) -> usize {
-        let mut counter = ByteCounter(0);
-        match serde_json::to_writer(&mut counter, self) {
-            Ok(()) => counter.0,
-            // The counter never fails and every member serializes, so this
-            // is unreachable; refused as too large, never let through.
-            Err(_) => usize::MAX,
-        }
+        json_len(self)
+    }
+}
+
+/// The grant a `service_grant_update`'s approve will answer, as that answer
+/// renders it (`admin_http`'s grant body): its members, names and types, so
+/// its encoded length is that object's (an `admin_http` test compares the
+/// two). The update's plan omits the grant's two lists, which the answer
+/// holds, so the operation's size bound says nothing about them.
+#[derive(Debug, Serialize)]
+pub(crate) struct RenderedGrant<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) tenant_id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) actor_principal_id: &'a str,
+    pub(crate) target_service_id: Option<&'a str>,
+    pub(crate) mode: &'a str,
+    pub(crate) scopes: &'a [String],
+    pub(crate) default_scopes: Option<&'a [String]>,
+    pub(crate) resource_constraints: &'a JsonObject,
+    pub(crate) max_ttl: i32,
+    pub(crate) valid_until: Option<i64>,
+    pub(crate) status: &'a str,
+    pub(crate) activation_state: &'a str,
+    pub(crate) allowed_binding_ids: &'a [String],
+    pub(crate) resource_server_ids: &'a [String],
+    pub(crate) revision: i64,
+}
+
+impl RenderedGrant<'_> {
+    /// The bytes of the grant's compact JSON.
+    pub(crate) fn encoded_len(&self) -> usize {
+        json_len(self)
+    }
+}
+
+/// The bytes of `value`'s compact JSON, counted without building it.
+fn json_len(value: &impl Serialize) -> usize {
+    let mut counter = ByteCounter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        // The counter never fails and every measured type serializes, so
+        // this is unreachable; refused as too large, never let through.
+        Err(_) => usize::MAX,
     }
 }
 
@@ -194,7 +231,21 @@ impl io::Write for ByteCounter {
 /// constraint: None }`, 400 `invalid_request`, as a plan the approve could
 /// not read back): [`insert_pending`] checks it before it writes anything.
 pub(crate) fn check_operation_size(operation: &RenderedOperation<'_>) -> Result<(), RegistryError> {
-    if operation.encoded_len() <= MAX_OPERATION_BYTES - OPERATION_ANSWER_MARGIN {
+    check_answer_size(operation.encoded_len())
+}
+
+/// The same bound on the grant a queued update's approve will answer, the
+/// margin covering the answer's members around it (`{"result":"applied",
+/// "operation_id":...,"object":...}`): an approve over the client's write
+/// cap would apply and then be unreadable. Checked at the request, before
+/// anything is written; the approve needs the grant at the requested
+/// revision, so the lists it answers are those measured.
+pub(crate) fn check_grant_answer_size(grant: &RenderedGrant<'_>) -> Result<(), RegistryError> {
+    check_answer_size(grant.encoded_len())
+}
+
+fn check_answer_size(length: usize) -> Result<(), RegistryError> {
+    if length <= MAX_OPERATION_BYTES - OPERATION_ANSWER_MARGIN {
         Ok(())
     } else {
         Err(RegistryError::Invariant {

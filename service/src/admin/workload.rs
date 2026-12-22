@@ -42,7 +42,10 @@ use crate::operation::grant_plan::{
     CreateGrantPlan, CreateReferences, DeleteGrantPlan, GrantJsonEqual, PLAN_ALLOWED_BINDING_IDS,
     PLAN_BINDING_ID, UpdateGrantPlan, changed_members, readable_in_plan,
 };
-use crate::operation::{Gated, OUTCOME_SUCCESS, OperationKind, Requester, UnstampedEvent};
+use crate::operation::{
+    Gated, OUTCOME_SUCCESS, OperationKind, RenderedGrant, Requester, UnstampedEvent,
+    check_grant_answer_size, microseconds_since_epoch,
+};
 use crate::persistence::registry::{
     self, ActivationState, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges,
     AuditActor, AuditEvent, BindingProfile, GrantMode, InvariantKind, JsonObject,
@@ -1972,6 +1975,38 @@ fn time_out_of_range() -> AdminWriteError {
     RegistryError::from(sqlx::Error::Encode("timestamp out of range".into())).into()
 }
 
+/// The size bound on the answer of the approve of an update of `before` to
+/// `changes` (`check_grant_answer_size`): the grant with the new mutable
+/// members, the next revision and the two lists it keeps.
+fn check_updated_grant_answer(
+    before: &ServiceGrant,
+    changes: &ServiceGrantChanges,
+) -> Result<(), AdminWriteError> {
+    let valid_until = changes
+        .valid_until
+        .map(|at| microseconds_since_epoch(at).ok_or_else(time_out_of_range))
+        .transpose()?;
+    check_grant_answer_size(&RenderedGrant {
+        id: &before.id,
+        tenant_id: &before.tenant_id,
+        name: &changes.name,
+        actor_principal_id: &before.actor_principal_id,
+        target_service_id: before.target_service_id.as_deref(),
+        mode: before.mode.as_str(),
+        scopes: &changes.scopes,
+        default_scopes: changes.default_scopes.as_deref(),
+        resource_constraints: &changes.resource_constraints,
+        max_ttl: changes.max_ttl,
+        valid_until,
+        status: changes.status.as_str(),
+        activation_state: changes.activation_state.as_str(),
+        allowed_binding_ids: &before.allowed_binding_ids,
+        resource_server_ids: &before.resource_server_ids,
+        revision: before.revision.saturating_add(1),
+    })?;
+    Ok(())
+}
+
 /// Steps 6 and 7 of a pending grant create
 /// (`docs/proposals/workload-admin-routes.md`, "The pending path"), after
 /// the tenant row, and the same reads again at its approve: as reads, the
@@ -2248,7 +2283,9 @@ pub(crate) enum GrantLock {
 /// registry's range is the direct write's encode error. A
 /// `resource_constraints` nested 128 levels or deeper is refused after the
 /// stored row's checks, before the classification and the gate (the
-/// crate-private `check_plan_readable`).
+/// crate-private `check_plan_readable`). An update whose approve would
+/// answer the grant, lists included, over the operation size bound is the
+/// registry's check refusal before anything is written.
 pub async fn update_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2277,6 +2314,7 @@ pub async fn update_service_grant(
                     let credential_id = &gated.requester.credential_id;
                     let plan = UpdateGrantPlan::new(credential_id, &before, changes, json_equal)
                         .ok_or_else(time_out_of_range)?;
+                    check_updated_grant_answer(&before, changes)?;
                     let kind = (OperationKind::ServiceGrantUpdate, Some(tenant_id));
                     let plan = plan.to_plan();
                     let pending = request_pending(

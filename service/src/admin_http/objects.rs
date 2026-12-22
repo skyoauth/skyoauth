@@ -546,6 +546,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::operation::RenderedGrant;
     use crate::persistence::registry::{AssertionProfile, ReplayMode, Status, TrustSourceKind};
 
     fn object(value: Value) -> JsonObject {
@@ -939,6 +940,40 @@ mod tests {
             ..grant.clone()
         };
         let direct = body(&AppliedObject::try_from(Applied::ServiceGrant(direct)).unwrap());
+        // The size bound's rendering of a grant is this body's length.
+        for grant in [
+            grant.clone(),
+            ServiceGrant {
+                target_service_id: None,
+                default_scopes: Some(vec!["read".into()]),
+                valid_until: None,
+                ..grant.clone()
+            },
+        ] {
+            let measured = RenderedGrant {
+                id: &grant.id,
+                tenant_id: &grant.tenant_id,
+                name: &grant.name,
+                actor_principal_id: &grant.actor_principal_id,
+                target_service_id: grant.target_service_id.as_deref(),
+                mode: grant.mode.as_str(),
+                scopes: &grant.scopes,
+                default_scopes: grant.default_scopes.as_deref(),
+                resource_constraints: &grant.resource_constraints,
+                max_ttl: grant.max_ttl,
+                valid_until: grant
+                    .valid_until
+                    .map(|at| microseconds(at, "service_grant", "valid_until", "grt_1").unwrap()),
+                status: grant.status.as_str(),
+                activation_state: grant.activation_state.as_str(),
+                allowed_binding_ids: &grant.allowed_binding_ids,
+                resource_server_ids: &grant.resource_server_ids,
+                revision: grant.revision,
+            }
+            .encoded_len();
+            let answered = AppliedObject::try_from(Applied::ServiceGrant(grant)).unwrap();
+            assert_eq!(measured, serde_json::to_vec(&answered).unwrap().len());
+        }
         assert_eq!(
             (
                 &direct["target_service_id"],

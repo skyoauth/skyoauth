@@ -2600,71 +2600,7 @@ async fn a_maximal_grant_is_queued_and_answered_under_the_client_caps() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(52);
     let router = router(&pool);
-    let mut bindings = Vec::new();
-    let mut servers = Vec::new();
-    for n in 0..1024 {
-        let binding = long_id("bnd_", n);
-        registry::test_support::create_principal_binding(
-            &pool,
-            &NewPrincipalBinding {
-                id: binding.clone(),
-                tenant_id: "ten_a".into(),
-                name: binding.clone(),
-                trust_source_id: "src_a".into(),
-                profile: BindingProfile::GithubProduction,
-                claim_match_policy: github_claims("production"),
-                workload_principal_id: "wld_1".into(),
-                status: Status::Enabled,
-            },
-        )
-        .await
-        .unwrap();
-        let server = long_id("rs_", n);
-        registry::test_support::create_resource_server(
-            &pool,
-            &NewResourceServer {
-                id: server.clone(),
-                audience: format!("aud-{n}"),
-                name: server.clone(),
-                allowed_profiles: vec![Profile::Wif],
-                scopes: strings(&["read"]),
-                constraint_versions: vec![],
-                status: Status::Enabled,
-            },
-        )
-        .await
-        .unwrap();
-        registry::test_support::create_audience_tenant_assignment(
-            &pool,
-            &NewAudienceTenantAssignment {
-                id: long_id("ata_", n),
-                resource_server_id: server.clone(),
-                tenant_id: "ten_a".into(),
-                allowed_profiles: vec![Profile::Wif],
-                allowed_scopes: strings(&["read"]),
-                constraint_versions: vec![],
-                status: Status::Enabled,
-            },
-        )
-        .await
-        .unwrap();
-        bindings.push(binding);
-        servers.push(server);
-    }
-    let id: &'static str = Box::leak(long_id("grt_", 0).into_boxed_str());
-    create_grant(
-        &pool,
-        &NewServiceGrant {
-            id: id.into(),
-            name: "\"".repeat(2048),
-            resource_constraints: object(json!({"pad": "\"".repeat(30_000)})),
-            status: Status::Disabled,
-            allowed_binding_ids: bindings,
-            resource_server_ids: servers,
-            ..seed_grant(id, Status::Disabled)
-        },
-    )
-    .await;
+    let id = maximal_grant(&pool).await;
 
     let delete = pending(&pool, &ids, &Write::Delete(id)).await;
     let body = served(&router, &delete.id).await;
@@ -2692,4 +2628,123 @@ async fn a_maximal_grant_is_queued_and_answered_under_the_client_caps() {
     assert!(answer.len() <= CLIENT_CAP, "{}", answer.len());
     assert_eq!(grant(&pool, id).await, None);
     db.drop([pool]).await;
+}
+
+/// The bound of a grant update's approve answer, which holds the two lists
+/// its plan omits: an update whose answered grant is exactly at the limit
+/// is queued and its approve answers it within the client's cap; one byte
+/// more is refused before anything is written, though its operation is far
+/// under the bound.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_grant_update_whose_answer_passes_the_bound_is_refused() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(53);
+    let router = router(&pool);
+    let id = maximal_grant(&pool).await;
+    let stored = grant(&pool, id).await.unwrap();
+    let update = |pad: usize| {
+        Write::Update(
+            id,
+            ServiceGrantChanges {
+                resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+                ..changes(&stored)
+            },
+        )
+    };
+    // The bytes of the grant in an approve's answer.
+    let approve = async |write: &Write| {
+        let queued = pending(&pool, &ids, write).await;
+        let operation = served(&router, &queued.id).await;
+        assert!(operation.len() <= LIMIT, "{}", operation.len());
+        let (status, answer) = approved_over_http(&router, &operation).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(answer.len() <= CLIENT_CAP, "{}", answer.len());
+        let wrapper = format!(
+            r#"{{"result":"applied","operation_id":"{}","object":}}"#,
+            queued.id
+        );
+        answer.len() - wrapper.len()
+    };
+    // Each approve moves the revision by one, of one digit here, so the
+    // answered length moves with the pad alone.
+    let probe = approve(&update(1_000)).await;
+    let largest = 1_000 + LIMIT - probe;
+    assert_eq!(approve(&update(largest)).await, LIMIT);
+    let before = snapshot(&pool).await;
+    let result = submit(&pool, KEY_TRUST_A, &ids, &update(largest + 1), true).await;
+    refused_by_the_bound(&pool, result, &before).await;
+    db.drop([pool]).await;
+}
+
+/// A disabled grant with 1,024 bindings and 1,024 resource servers, every
+/// ID at its 255-byte bound, a name of 2,048 `"` and constraints of 30,000
+/// `"`: its ID.
+async fn maximal_grant(pool: &PgPool) -> &'static str {
+    let mut bindings = Vec::new();
+    let mut servers = Vec::new();
+    for n in 0..1024 {
+        let binding = long_id("bnd_", n);
+        registry::test_support::create_principal_binding(
+            pool,
+            &NewPrincipalBinding {
+                id: binding.clone(),
+                tenant_id: "ten_a".into(),
+                name: binding.clone(),
+                trust_source_id: "src_a".into(),
+                profile: BindingProfile::GithubProduction,
+                claim_match_policy: github_claims("production"),
+                workload_principal_id: "wld_1".into(),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        let server = long_id("rs_", n);
+        registry::test_support::create_resource_server(
+            pool,
+            &NewResourceServer {
+                id: server.clone(),
+                audience: format!("aud-{n}"),
+                name: server.clone(),
+                allowed_profiles: vec![Profile::Wif],
+                scopes: strings(&["read"]),
+                constraint_versions: vec![],
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        registry::test_support::create_audience_tenant_assignment(
+            pool,
+            &NewAudienceTenantAssignment {
+                id: long_id("ata_", n),
+                resource_server_id: server.clone(),
+                tenant_id: "ten_a".into(),
+                allowed_profiles: vec![Profile::Wif],
+                allowed_scopes: strings(&["read"]),
+                constraint_versions: vec![],
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        bindings.push(binding);
+        servers.push(server);
+    }
+    let id: &'static str = Box::leak(long_id("grt_", 0).into_boxed_str());
+    create_grant(
+        pool,
+        &NewServiceGrant {
+            id: id.into(),
+            name: "\"".repeat(2048),
+            resource_constraints: object(json!({"pad": "\"".repeat(30_000)})),
+            status: Status::Disabled,
+            allowed_binding_ids: bindings,
+            resource_server_ids: servers,
+            ..seed_grant(id, Status::Disabled)
+        },
+    )
+    .await;
+    id
 }
