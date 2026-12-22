@@ -100,9 +100,7 @@ pub(super) async fn admins() -> Admins {
 impl Admins {
     /// The raw body of `GET uri` as `SECOND` reads it (200).
     pub(super) async fn raw(&self, uri: &str) -> String {
-        let answer = self.stage.once(SECOND, Request::get(uri)).await;
-        assert_ok(&answer, uri);
-        String::from_utf8(answer.body.to_vec()).unwrap()
+        raw_as(&self.stage, SECOND, uri).await
     }
 
     /// [`Admins::raw`], decoded.
@@ -182,6 +180,13 @@ impl Admins {
     }
 }
 
+/// The raw body of `GET uri` as `leaf` reads it from the listener (200).
+pub(super) async fn raw_as(stage: &Stage, leaf: &'static str, uri: &str) -> String {
+    let answer = stage.once(leaf, Request::get(uri)).await;
+    assert_ok(&answer, uri);
+    String::from_utf8(answer.body.to_vec()).unwrap()
+}
+
 /// `run` is `SECOND`'s approve of `operation` applied: exit 0, the review
 /// on standard error, and on standard output the operation's ID, `body`
 /// (the object as the listener serves it, byte for byte) and `result:
@@ -220,6 +225,37 @@ pub(super) fn refused_with(command: &str, code: &str, hint: &str) -> Run {
     run.stderr.push_str(hint);
     run.stderr.push('\n');
     run
+}
+
+/// The members of an operator, in the proposal's order (PR 5a, "The
+/// shapes").
+pub(super) const OPERATOR_MEMBERS: [&str; 3] = ["id", "status", "created_at"];
+/// The members of a credential, in the proposal's order.
+pub(super) const CREDENTIAL_MEMBERS: [&str; 6] = [
+    "id",
+    "admin_id",
+    "public_identity",
+    "trust_anchor_ref",
+    "status",
+    "revoked_at",
+];
+/// The members of a role binding, in the proposal's order.
+pub(super) const BINDING_MEMBERS: [&str; 6] =
+    ["id", "admin_id", "role", "tenant_id", "status", "revision"];
+
+/// The text output of the object `body` (ASCII only) of `members`: one
+/// `NAME: value` line each, in that order, strings quoted, then `result:
+/// RESULT` (the proposal's "Output and redaction").
+pub(super) fn printed(body: &str, members: &[&str], result: &str) -> String {
+    assert!(body.is_ascii(), "{body}");
+    let object: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(object.as_object().unwrap().len(), members.len(), "{body}");
+    let mut text = String::new();
+    for member in members {
+        text.push_str(&format!("{member}: {}\n", object[*member]));
+    }
+    text.push_str(&format!("result: {result}\n"));
+    text
 }
 
 /// The widening hint after `widening_not_acknowledged` (the proposal's
@@ -501,16 +537,9 @@ async fn a22_pos_the_binary_gets_each_operator_credential_and_binding_the_listen
         .unwrap();
     let before = ledger(&stage.pool).await;
 
-    let operator_members: &[&str] = &["id", "status", "created_at"];
-    let credential_members: &[&str] = &[
-        "id",
-        "admin_id",
-        "public_identity",
-        "trust_anchor_ref",
-        "status",
-        "revoked_at",
-    ];
-    let binding_members: &[&str] = &["id", "admin_id", "role", "tenant_id", "status", "revision"];
+    let operator_members: &[&str] = &OPERATOR_MEMBERS;
+    let credential_members: &[&str] = &CREDENTIAL_MEMBERS;
+    let binding_members: &[&str] = &BINDING_MEMBERS;
     let reads: [(&str, Vec<&str>, String, &[&str]); 7] = [
         (
             "operators",
