@@ -363,7 +363,7 @@ async fn a22_pos_the_binary_enrollment_and_credential_add_pending_are_approved()
     let credential = enroll_plan["credential_id"].as_str().unwrap();
     let approval = approve(&admins.second, &operation, &[]);
     let object = enrolled(&admins, id, credential).await;
-    assert_approved(&approval, &operation, &object);
+    assert_approved(stage, &approval, &operation, &object).await;
     let object: Value = serde_json::from_str(&object).unwrap();
     assert_eq!(
         (
@@ -392,7 +392,7 @@ async fn a22_pos_the_binary_enrollment_and_credential_add_pending_are_approved()
     let approval = approve(&admins.second, &operation, &[]);
     let uri = credential_uri(&own, add_plan["credential_id"].as_str().unwrap());
     let body = admins.raw(&uri).await;
-    assert_approved(&approval, &operation, &body);
+    assert_approved(stage, &approval, &operation, &body).await;
     of_key(&serde_json::from_str(&body).unwrap(), &own, ADDED, &admins);
 
     let run = admins.first.run(&enroll, &enrollment(&key, &ack));

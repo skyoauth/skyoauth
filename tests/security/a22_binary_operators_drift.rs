@@ -172,8 +172,8 @@ fn the_client_copies_of_the_role_names_and_the_identity_prefix_are_the_services(
 /// `admin_id`, a binding's `id`, `admin_id` and `tenant_id`) are one number
 /// `N` as migrated, and the client's bound is `N`: an operator whose ID is
 /// `N` bytes is listed (exit 0, the page as served), and once the store
-/// holds one of `N + 1` bytes (its check dropped) the same list is exit 6,
-/// though the listener serves it.
+/// holds one of `N + 1` bytes in `N` characters (its check dropped) the same
+/// list is exit 6, though the listener serves it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_binary_takes_operator_ids_up_to_the_stores_bound_and_no_longer() {
     let admins = admins().await;
@@ -212,8 +212,9 @@ async fn the_binary_takes_operator_ids_up_to_the_stores_bound_and_no_longer() {
         "admin_identity_id_octet_length_check",
     )
     .await;
-    let over = format!("adm_{}", "y".repeat(bound - 3));
-    assert_eq!(over.len(), bound + 1);
+    // N characters in N + 1 bytes: the bound counts bytes, as the column does.
+    let over = format!("adm_{}\u{e9}", "y".repeat(bound - 5));
+    assert_eq!((over.len(), over.chars().count()), (bound + 1, bound));
     operator(&admins.stage, &over, 2).await;
     let run = list(&admins, ["operators", "list"]);
     let body = admins.raw(OPERATORS).await;

@@ -234,6 +234,11 @@ async fn a22_pos_the_binary_creates_disables_and_enables_bindings_of_both_scopes
             json!(["adm_target", role, tenant, "enabled", 3])
         );
         assert_eq!(enabled["id"], json!(id));
+        assert_eq!(
+            changed_tables(&written, &ledger(&stage.pool).await),
+            BOUND,
+            "{role}"
+        );
     }
     admins.finish().await;
 }
@@ -302,7 +307,7 @@ async fn a22_pos_the_binary_queues_binding_writes_of_both_scopes_and_approves_th
         let requested = ledger(&stage.pool).await;
         let approval = approve(&admins.second, &operation, &[]);
         let body = admins.raw(&binding_uri(&id)).await;
-        assert_approved(&approval, &operation, &body);
+        assert_approved(stage, &approval, &operation, &body).await;
         let bound: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             state(&bound),
@@ -329,7 +334,7 @@ async fn a22_pos_the_binary_queues_binding_writes_of_both_scopes_and_approves_th
         assert_eq!(plan(&operation)["binding_id"], json!(id));
         let approval = approve(&admins.second, &operation, &[]);
         let body = admins.raw(&binding_uri(&id)).await;
-        assert_approved(&approval, &operation, &body);
+        assert_approved(stage, &approval, &operation, &body).await;
         let enabled: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             state(&enabled),

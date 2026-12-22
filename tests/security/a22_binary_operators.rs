@@ -58,7 +58,7 @@ use skyoauth_service::{
 pub(super) use super::a22_tls_writes::{FIRST, SECOND, Stage};
 use super::{
     a22_binary::{Run, Workstation, refused},
-    a22_binary_writes::{approve, digest, review, workstation},
+    a22_binary_writes::{approve, digest, outcome, review, workstation},
     a22_tls_writes::{assert_ok, stage},
     ledger::{assert_unchanged, ledger},
     tls_fixture::{CLIENT_CA_REF, enroll},
@@ -169,7 +169,7 @@ impl Admins {
             .await;
         let run = approve(&self.second, &operation, &[]);
         let body = self.raw(INSTANCE_SECURITY_POLICY).await;
-        assert_approved(&run, &operation, &body);
+        assert_approved(&self.stage, &run, &operation, &body).await;
         let policy: Value = serde_json::from_str(&body).unwrap();
         let gate = (&policy["widening_second_approver"], &policy["revision"]);
         assert_eq!(gate, (&json!(true), &json!(2)), "{policy}");
@@ -190,9 +190,9 @@ pub(super) async fn raw_as(stage: &Stage, leaf: &'static str, uri: &str) -> Stri
 /// `run` is `SECOND`'s approve of `operation` applied: exit 0, the review
 /// on standard error, and on standard output the operation's ID, `body`
 /// (the object as the listener serves it, byte for byte) and `result:
-/// applied` (the proposal's PR 1b-a "The flow").
-#[track_caller]
-pub(super) fn assert_approved(run: &Run, operation: &Value, body: &str) {
+/// applied` (the proposal's PR 1b-a "The flow"); and the operation itself
+/// is stored `applied`.
+pub(super) async fn assert_approved(stage: &Stage, run: &Run, operation: &Value, body: &str) {
     assert_eq!(
         *run,
         Run {
@@ -204,6 +204,8 @@ pub(super) fn assert_approved(run: &Run, operation: &Value, body: &str) {
             stderr: review(operation),
         }
     );
+    let id = operation["id"].as_str().unwrap();
+    assert_eq!(outcome(stage, id).await, "applied");
 }
 
 /// The operation's plan, decoded.
