@@ -2677,6 +2677,38 @@ async fn a_grant_update_whose_answer_passes_the_bound_is_refused() {
     db.drop([pool]).await;
 }
 
+/// The bound measures `resource_constraints` as `jsonb` reads them back,
+/// not as submitted: 60,000 `1e18` floats are 360,001 bytes of the plan and,
+/// read back as 19-digit integers, 1,200,001 of the approve's answer. A
+/// create and an update holding them are refused before anything is
+/// written, no operation and no audit event.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_grant_write_whose_constraints_grow_on_read_back_is_refused() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(54);
+    let grown = object(json!({"n": vec![1e18_f64; 60_000]}));
+    assert!(serde_json::to_string(&grown).unwrap().len() < LIMIT / 2);
+    let create = Write::Create(GrantCreate {
+        resource_constraints: grown.clone(),
+        ..direct("grant-grown")
+    });
+    let stored = grant(&pool, "grt_1").await.unwrap();
+    let update = Write::Update(
+        "grt_1",
+        ServiceGrantChanges {
+            resource_constraints: grown,
+            ..changes(&stored)
+        },
+    );
+    for write in [create, update] {
+        let before = snapshot(&pool).await;
+        let result = submit(&pool, KEY_TRUST_A, &ids, &write, true).await;
+        refused_by_the_bound(&pool, result, &before).await;
+    }
+    db.drop([pool]).await;
+}
+
 /// A disabled grant with 1,024 bindings and 1,024 resource servers, every
 /// ID at its 255-byte bound, a name of 2,048 `"` and constraints of 30,000
 /// `"`: its ID.

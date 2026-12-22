@@ -534,6 +534,7 @@ pub use grant::{
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
+pub(crate) use grant::read_back_jsonb;
 pub(crate) use grant::{
     add_service_grant_binding, add_service_grant_resource_server,
     add_service_identity_resource_server, create_principal_binding, create_service_grant,

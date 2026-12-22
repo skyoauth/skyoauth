@@ -1839,7 +1839,10 @@ pub async fn remove_service_identity_resource_server(
 /// the direct write's encode error ([`RegistryError::Other`]). A
 /// `resource_constraints` nested 128 levels or deeper is refused after the
 /// list-set bound, before the gate, applied or pending alike (the
-/// crate-private `check_plan_readable`).
+/// crate-private `check_plan_readable`). A pending create whose approve
+/// would answer the grant over the operation size bound, its
+/// `resource_constraints` as `jsonb` reads them back, is the registry's
+/// check refusal before anything is written.
 pub async fn create_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1881,6 +1884,7 @@ pub async fn create_service_grant(
                 };
                 let plan = CreateGrantPlan::new(&gated.requester.credential_id, &new, &stored)
                     .ok_or_else(time_out_of_range)?;
+                check_grant_answer(transaction, &new, 1).await?;
                 let kind = (OperationKind::ServiceGrantCreate, Some(tenant_id));
                 let plan = plan.to_plan();
                 let pending =
@@ -1975,34 +1979,60 @@ fn time_out_of_range() -> AdminWriteError {
     RegistryError::from(sqlx::Error::Encode("timestamp out of range".into())).into()
 }
 
-/// The size bound on the answer of the approve of an update of `before` to
-/// `changes` (`check_grant_answer_size`): the grant with the new mutable
-/// members, the next revision and the two lists it keeps.
-fn check_updated_grant_answer(
-    before: &ServiceGrant,
-    changes: &ServiceGrantChanges,
+/// The grant an update of `before` to `changes` leaves: the new mutable
+/// members, and the rest, both lists included, as stored.
+fn updated_grant(before: &ServiceGrant, changes: &ServiceGrantChanges) -> NewServiceGrant {
+    NewServiceGrant {
+        id: before.id.clone(),
+        tenant_id: before.tenant_id.clone(),
+        name: changes.name.clone(),
+        actor_principal_id: before.actor_principal_id.clone(),
+        target_service_id: before.target_service_id.clone(),
+        mode: before.mode,
+        scopes: changes.scopes.clone(),
+        default_scopes: changes.default_scopes.clone(),
+        resource_constraints: changes.resource_constraints.clone(),
+        max_ttl: changes.max_ttl,
+        valid_until: changes.valid_until,
+        status: changes.status,
+        activation_state: changes.activation_state,
+        allowed_binding_ids: before.allowed_binding_ids.clone(),
+        resource_server_ids: before.resource_server_ids.clone(),
+    }
+}
+
+/// The size bound on the answer of the approve of a queued grant write
+/// (`check_grant_answer_size`), which leaves `grant` at `revision`: its
+/// `resource_constraints` measured as the row will read them back, through
+/// `jsonb` (`read_back_jsonb`).
+async fn check_grant_answer(
+    transaction: &mut Transaction<'_, Postgres>,
+    grant: &NewServiceGrant,
+    revision: i64,
 ) -> Result<(), AdminWriteError> {
-    let valid_until = changes
+    let valid_until = grant
         .valid_until
         .map(|at| microseconds_since_epoch(at).ok_or_else(time_out_of_range))
         .transpose()?;
+    let resource_constraints =
+        registry::read_back_jsonb(&mut **transaction, &grant.resource_constraints).await?;
     check_grant_answer_size(&RenderedGrant {
-        id: &before.id,
-        tenant_id: &before.tenant_id,
-        name: &changes.name,
-        actor_principal_id: &before.actor_principal_id,
-        target_service_id: before.target_service_id.as_deref(),
-        mode: before.mode.as_str(),
-        scopes: &changes.scopes,
-        default_scopes: changes.default_scopes.as_deref(),
-        resource_constraints: &changes.resource_constraints,
-        max_ttl: changes.max_ttl,
+        id: &grant.id,
+        tenant_id: &grant.tenant_id,
+        name: &grant.name,
+        actor_principal_id: &grant.actor_principal_id,
+        target_service_id: grant.target_service_id.as_deref(),
+        mode: grant.mode.as_str(),
+        scopes: &grant.scopes,
+        default_scopes: grant.default_scopes.as_deref(),
+        resource_constraints: &resource_constraints,
+        max_ttl: grant.max_ttl,
         valid_until,
-        status: changes.status.as_str(),
-        activation_state: changes.activation_state.as_str(),
-        allowed_binding_ids: &before.allowed_binding_ids,
-        resource_server_ids: &before.resource_server_ids,
-        revision: before.revision.saturating_add(1),
+        status: grant.status.as_str(),
+        activation_state: grant.activation_state.as_str(),
+        allowed_binding_ids: &grant.allowed_binding_ids,
+        resource_server_ids: &grant.resource_server_ids,
+        revision,
     })?;
     Ok(())
 }
@@ -2284,8 +2314,9 @@ pub(crate) enum GrantLock {
 /// `resource_constraints` nested 128 levels or deeper is refused after the
 /// stored row's checks, before the classification and the gate (the
 /// crate-private `check_plan_readable`). An update whose approve would
-/// answer the grant, lists included, over the operation size bound is the
-/// registry's check refusal before anything is written.
+/// answer the grant, lists included and `resource_constraints` as `jsonb`
+/// reads them back, over the operation size bound is the registry's check
+/// refusal before anything is written.
 pub async fn update_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2314,7 +2345,9 @@ pub async fn update_service_grant(
                     let credential_id = &gated.requester.credential_id;
                     let plan = UpdateGrantPlan::new(credential_id, &before, changes, json_equal)
                         .ok_or_else(time_out_of_range)?;
-                    check_updated_grant_answer(&before, changes)?;
+                    let after = updated_grant(&before, changes);
+                    let revision = expected_revision.saturating_add(1);
+                    check_grant_answer(transaction, &after, revision).await?;
                     let kind = (OperationKind::ServiceGrantUpdate, Some(tenant_id));
                     let plan = plan.to_plan();
                     let pending = request_pending(
