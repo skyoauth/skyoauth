@@ -2,6 +2,8 @@
 //! specifications beside the code; these cases check that the specifications
 //! say what the requirements do.
 
+use core::any::TypeId;
+
 use crate::binding::{Binding, Claim, select_binding};
 use crate::opaque::{BindingId, ClaimName, ClaimValue, Revision, ScopeToken};
 use crate::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
@@ -131,6 +133,24 @@ fn a_token_byte_is_visible_ascii_but_quote_and_backslash() {
     }
     assert_eq!(explicit(&[""], &ceilings(&[""])), None);
     assert_eq!(explicit(&["a b"], &ceilings(&["a b"])), None);
+}
+
+/// The kinds are pairwise different types, so one identity cannot be passed
+/// for another: an alias given another's kind would make two of these equal.
+#[test]
+fn each_identity_is_its_own_type() {
+    let kinds = [
+        TypeId::of::<BindingId>(),
+        TypeId::of::<ClaimName>(),
+        TypeId::of::<ClaimValue>(),
+        TypeId::of::<ScopeToken>(),
+    ];
+    for (at, kind) in kinds.iter().enumerate() {
+        assert!(
+            !kinds[..at].contains(kind),
+            "kind {at} repeats one before it"
+        );
+    }
 }
 
 fn claim(name: &[u8], value: &[u8]) -> Claim {

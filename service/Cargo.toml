@@ -126,6 +126,9 @@ test-support = []
 # features only to builds that need dev-dependencies, so `cargo build` and
 # `cargo run` leave it off.
 skyoauth-service = { path = ".", features = ["test-support"] }
+# The verified decisions, which only `tests/core_differential.rs` calls: no
+# production code uses them yet (AIP-0001 step 2).
+skyoauth-core = { path = "../core" }
 http-body-util = "0.1.5"
 # `time` for timeouts that turn a hung database test into a failure;
 # `test-util` for the paused clock of the admin serve loop's backoff tests
