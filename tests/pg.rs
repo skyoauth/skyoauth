@@ -51,7 +51,8 @@
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
 //! a helper module of the A32 tests over the real local socket
 //! (`security::a32_local`) and of the A48 chain with the built operator
-//! (`security::a48_chain`, whose stage `security::a48_chain_policy` shares,
+//! (`security::a48_chain`, whose stage, `security::a48_chain_fixture`,
+//! `security::a48_chain_policy` shares,
 //! both needing `SKYOAUTH_OPERATOR_BIN`): the service's `LocalTransport` served on a Unix
 //! socket in a private directory on a test's database, and the
 //! `skyoauth-operator` library's checked `LocalClient` of it; a copy, not a
@@ -346,6 +347,16 @@ mod security {
     ))]
     #[path = "a48_chain.rs"]
     mod a48_chain;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a48_chain_fixture.rs"]
+    mod a48_chain_fixture;
     #[cfg(all(
         target_os = "linux",
         any(

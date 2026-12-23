@@ -42,7 +42,8 @@ use super::{
     a22_binary::Run,
     a22_binary_operators::{WIDENING_HINT, refused_with, with_result},
     a22_tls_writes::{assert_ok, assert_pending},
-    a48_chain::{Chain, FIRST, SINK, UPDATE, events_after, operator, policy_of, start, toggle},
+    a48_chain::{UPDATE, toggle},
+    a48_chain_fixture::{Chain, FIRST, SINK, events_after, operator, policy_of, start},
     ledger::{assert_unchanged, changed_tables},
     wire_fixture::{assert_wire_error, wire_error},
 };
