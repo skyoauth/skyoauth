@@ -16,7 +16,7 @@ the lead to drive it to completion. M1a work continues in parallel.
 | --- | --- | --- | --- |
 | 0 | Spike: a pinned Verus, Z3 and Rust that verify one function here and build under the workspace's ordinary toolchain | coding | done 2026-12-23 |
 | 1 | `skyoauth-core`: scope resolution, binding matching, required predicates, with specifications and tests; no production caller changes | coding | merged 2026-12-23, #466 (ac51c8b) |
-| 2 | Old and new decisions compared on the same facts, off the write path | coding (design first), test for protected files | design requested |
+| 2 | Old and new decisions compared on the same facts, off the write path | coding (design first), test for protected files | merged 2026-12-23, #468, #469 |
 | 3 | `service_grant_create` approval exercised in a test harness | coding, test | waits for 2 |
 | 4 | The proof is part of the build: pins, `--no-cheating`, `-V check-api-safety`, every executable body matched to a verified one, trusted-item list, two negative tests of the gate | test (protected CI) | design can start after 0 |
 | 5 | Measure proof lines, CI latency, review effort, test volume; recommend whether to expand | lead, then the owner | waits for 3 and 4 |
@@ -80,7 +80,7 @@ verification, unreviewed trusted assumption, `cfg` twin). Floor on
 
 - PR A (merged, #468, 599d69f): newtypes `BindingId`, `ClaimName`, `ClaimValue`, `ScopeToken`,
   `Revision`; `select_binding` returns `Option<&Binding>`.
-- PR B: `service/tests/core_differential.rs`, no database; `skyoauth-core` as a
+- PR B (merged, #469, f8fd25a): `service/tests/core_differential.rs`, no database; `skyoauth-core` as a
   path dev-dependency of `skyoauth-service`; fixtures and exhaustive bounded
   enumeration; intended differences asserted.
 - "Proposed writes and audit intent" move to step 3's grant-approval design.
