@@ -54,7 +54,12 @@
 //! socket in a private directory on a test's database, and the
 //! `skyoauth-operator` library's checked `LocalClient` of it; a copy, not a
 //! move, of the socket-server fixture of `harness::local_client_round_trip`.
-//! None of them is a scenario. A scenario's tests
+//! `security::binary_tenant_fixture` (the same targets) is the stage of the
+//! A22 tests of a tenant's writes with the built `skyoauth-operator`
+//! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
+//! `_policy` and `security::a22_binary_egress`): the tenants, the seeded
+//! egress entry and keyset, the operators' workstations and the gate turned
+//! on through the binaries. None of them is a scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
 //! already-verified peer, next to `security::aNN`. Some modules hold
@@ -281,6 +286,16 @@ mod security {
     ))]
     #[path = "a22_binary_writes_tenant.rs"]
     mod a22_binary_writes_tenant;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary_writes_tenant_keysets.rs"]
+    mod a22_binary_writes_tenant_keysets;
     #[path = "a22_tls_write_refusals.rs"]
     mod a22_tls_write_refusals;
     #[path = "a22_tls_writes.rs"]
@@ -335,6 +350,18 @@ mod security {
     mod a54_wire;
     #[path = "a65.rs"]
     mod a65;
+    // The stage of the `a22_binary_writes*` and `a22_binary_egress` modules:
+    // the same targets.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "binary_tenant_fixture.rs"]
+    mod binary_tenant_fixture;
     #[path = "consume_fixture.rs"]
     pub(crate) mod consume_fixture;
     #[path = "egress_fixture.rs"]

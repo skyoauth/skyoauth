@@ -3,9 +3,11 @@
 //! `docs/proposals/operator-cli-remote.md` ("S9b PR 1b-b, the trust-source
 //! writes, as built", "S9b PR 2b, the keyset-version writes, as built")
 //! applied at once, with `widening_second_approver` off, on the stage of
-//! [`super::a22_binary_writes_tenant`] ([`untoggled`]: the policy as
-//! bootstrapped, the gate off at revision 1). That module has the same
-//! writes pending under the gate and approved; the tasks' rows "Operator
+//! [`super::binary_tenant_fixture`] ([`untoggled`]: the policy as
+//! bootstrapped, the gate off at revision 1).
+//! [`super::a22_binary_writes_tenant`] and
+//! [`super::a22_binary_writes_tenant_keysets`] have the same writes pending
+//! under the gate and approved; the tasks' rows "Operator
 //! remote trust-source writes: a real-router test" and "Operator remote
 //! keyset-version writes: a real-router test" ask for both answers.
 //!
@@ -39,7 +41,8 @@
 //!
 //! **What is not claimed.** The pending answers (202) and their approval,
 //! the gate-on disables and the unacknowledged create and enable are
-//! [`super::a22_binary_writes_tenant`]'s; the exits 5 and 6 and a body the
+//! [`super::a22_binary_writes_tenant`]'s and
+//! [`super::a22_binary_writes_tenant_keysets`]'s; the exits 5 and 6 and a body the
 //! client refuses for its syntax are the operator's own tests'
 //! (`operator/tests/cli/`); a create's `conflict`, the trust source create's
 //! egress refusals and a disabled tenant are not here.
@@ -54,11 +57,11 @@ use skyoauth_service::admin_http::{INSTANCE_SECURITY_POLICY, KEYSET_VERSIONS};
 use super::{
     a22_binary::Run,
     a22_binary_operators::{printed, refused_with},
-    a22_binary_writes_tenant::{
+    a22_tls_writes::SECOND,
+    binary_tenant_fixture::{
         KEYSET, REQUESTER, TENANT, Tenancy, appended, event_of, printed_json, source_text,
         source_uri, unacknowledged, untoggled, update_text, version_text, version_uri,
     },
-    a22_tls_writes::SECOND,
     ledger::{assert_unchanged, changed_tables, ledger},
     wire_fixture::{assert_wire_error, wire_error},
 };

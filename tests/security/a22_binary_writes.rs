@@ -48,7 +48,9 @@
 //! that runs out, another certificate on the second connection) are the
 //! operator's own tests'; a real listener cannot be made to end a
 //! connection at those points without a proxy. A tenant's writes and their
-//! approval are [`super::a22_binary_writes_tenant`]'s.
+//! approval are [`super::a22_binary_writes_tenant`]'s and
+//! [`super::a22_binary_writes_tenant_keysets`]'s, on the stage of
+//! [`super::binary_tenant_fixture`].
 //!
 //! **A22 partial: no claim.** Like the other A22 tests, these are
 //! registered on A22's planned M1a stage and count for nothing until it
