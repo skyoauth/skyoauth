@@ -1165,86 +1165,155 @@ pub fn check_stored_objects(
     Ok(StagedChange { reviewed: kept, tenant_id: tenant_kept })
 }
 
-fn find_assignment(rows: &[Assignment], id: &[u8]) -> (found: Option<bool>)
+/// No row from `at` to `to` is of `id`, so the first one from `at` on is
+/// the first one from `to` on.
+proof fn first_assignment_after(rows: Seq<Assignment>, id: Seq<u8>, at: int, to: int)
+    requires
+        0 <= at <= to <= rows.len(),
+        forall|k: int| at <= k < to ==> (#[trigger] rows[k]).resource_server_id.bytes@ != id,
     ensures
-        found == first_assignment(rows@, id@, 0),
+        first_assignment(rows, id, at) == first_assignment(rows, id, to),
+    decreases to - at,
 {
+    if at < to {
+        first_assignment_after(rows, id, at + 1, to);
+    }
+}
+
+/// The ID of each assignment row, in row order.
+fn assignment_ids(rows: &[Assignment]) -> (keys: Vec<&[u8]>)
+    ensures
+        keys@.len() == rows@.len(),
+        forall|k: int|
+            0 <= k < rows@.len() ==> keys@[k]@ == (#[trigger] rows@[k]).resource_server_id.bytes@,
+{
+    let mut keys: Vec<&[u8]> = Vec::new();
     let mut at: usize = 0;
     while at < rows.len()
         invariant
             at <= rows@.len(),
-            first_assignment(rows@, id@, 0) == first_assignment(rows@, id@, at as int),
+            keys@.len() == at,
+            forall|k: int|
+                0 <= k < at ==> keys@[k]@ == (#[trigger] rows@[k]).resource_server_id.bytes@,
         decreases rows@.len() - at,
     {
-        if equal(rows[at].resource_server_id.bytes.as_slice(), id) {
-            return Some(rows[at].enabled);
-        }
+        keys.push(rows[at].resource_server_id.bytes.as_slice());
         at += 1;
     }
-    None
+    keys
 }
 
+/// [`assignment_refusal`]: the rows sorted by ID once, then a binary search
+/// for each resource server; O((n + m) log m) comparisons for n resource
+/// servers and m rows.
 fn scan_assignments(ids: &[ResourceServerId], rows: &[Assignment]) -> (refusal: Option<Refusal>)
     ensures
         refusal == assignment_refusal(ids@, rows@, 0),
 {
+    let keys = assignment_ids(rows);
+    let order = sort_rows(keys.as_slice(), 0, keys.len());
     let mut at: usize = 0;
     while at < ids.len()
         invariant
             at <= ids@.len(),
             assignment_refusal(ids@, rows@, 0) == assignment_refusal(ids@, rows@, at as int),
+            keys@.len() == rows@.len(),
+            forall|k: int|
+                0 <= k < rows@.len() ==> keys@[k]@ == (#[trigger] rows@[k]).resource_server_id.bytes@,
+            sorted_rows(slice_views(keys@), order@, 0, keys@.len() as int),
         decreases ids@.len() - at,
     {
-        match find_assignment(rows, ids[at].bytes.as_slice()) {
-            None => return Some(Refusal::AssignmentMissing),
-            Some(false) => return Some(Refusal::AssignmentDisabled),
-            Some(true) => {},
+        let id = ids[at].bytes.as_slice();
+        match find_first(keys.as_slice(), order.as_slice(), id) {
+            None => {
+                proof {
+                    first_assignment_after(rows@, id@, 0, rows@.len() as int);
+                }
+                return Some(Refusal::AssignmentMissing);
+            },
+            Some(row) => {
+                proof {
+                    first_assignment_after(rows@, id@, 0, row as int);
+                }
+                if !rows[row].enabled {
+                    return Some(Refusal::AssignmentDisabled);
+                }
+            },
         }
         at += 1;
     }
     None
 }
 
-/// The index of the first binding row of `id`.
-fn find_binding(rows: &[BindingRead], id: &[u8]) -> (found: Option<usize>)
+/// No row from `at` to `to` is of `id`, so the first one from `at` on is
+/// the first one from `to` on.
+proof fn first_holder_after(rows: Seq<BindingRead>, id: Seq<u8>, at: int, to: int)
+    requires
+        0 <= at <= to <= rows.len(),
+        forall|k: int| at <= k < to ==> (#[trigger] rows[k]).id.bytes@ != id,
     ensures
-        match found {
-            Some(at) => at < rows@.len() && first_holder(rows@, id@, 0) == Some(
-                rows@[at as int].workload_principal_id.bytes@,
-            ),
-            None => first_holder(rows@, id@, 0) is None,
-        },
+        first_holder(rows, id, at) == first_holder(rows, id, to),
+    decreases to - at,
 {
+    if at < to {
+        first_holder_after(rows, id, at + 1, to);
+    }
+}
+
+/// The ID of each binding row, in row order.
+fn binding_ids(rows: &[BindingRead]) -> (keys: Vec<&[u8]>)
+    ensures
+        keys@.len() == rows@.len(),
+        forall|k: int| 0 <= k < rows@.len() ==> keys@[k]@ == (#[trigger] rows@[k]).id.bytes@,
+{
+    let mut keys: Vec<&[u8]> = Vec::new();
     let mut at: usize = 0;
     while at < rows.len()
         invariant
             at <= rows@.len(),
-            first_holder(rows@, id@, 0) == first_holder(rows@, id@, at as int),
+            keys@.len() == at,
+            forall|k: int| 0 <= k < at ==> keys@[k]@ == (#[trigger] rows@[k]).id.bytes@,
         decreases rows@.len() - at,
     {
-        if equal(rows[at].id.bytes.as_slice(), id) {
-            return Some(at);
-        }
+        keys.push(rows[at].id.bytes.as_slice());
         at += 1;
     }
-    None
+    keys
 }
 
+/// [`bindings_held`]: the rows sorted by ID once, then a binary search for
+/// each binding; O((n + m) log m) comparisons for n bindings and m rows.
 fn bindings_are_actors(ids: &[BindingId], rows: &[BindingRead], actor: &[u8]) -> (held: bool)
     ensures
         held == bindings_held(ids@, rows@, actor@),
 {
+    let keys = binding_ids(rows);
+    let order = sort_rows(keys.as_slice(), 0, keys.len());
     let mut at: usize = 0;
     while at < ids.len()
         invariant
             at <= ids@.len(),
             forall|k: int|
                 0 <= k < at ==> first_holder(rows@, #[trigger] ids@[k].bytes@, 0) == Some(actor@),
+            keys@.len() == rows@.len(),
+            forall|k: int| 0 <= k < rows@.len() ==> keys@[k]@ == (#[trigger] rows@[k]).id.bytes@,
+            sorted_rows(slice_views(keys@), order@, 0, keys@.len() as int),
         decreases ids@.len() - at,
     {
-        let held = match find_binding(rows, ids[at].bytes.as_slice()) {
-            Some(row) => equal(rows[row].workload_principal_id.bytes.as_slice(), actor),
-            None => false,
+        let id = ids[at].bytes.as_slice();
+        let held = match find_first(keys.as_slice(), order.as_slice(), id) {
+            Some(row) => {
+                proof {
+                    first_holder_after(rows@, id@, 0, row as int);
+                }
+                equal(rows[row].workload_principal_id.bytes.as_slice(), actor)
+            },
+            None => {
+                proof {
+                    first_holder_after(rows@, id@, 0, rows@.len() as int);
+                }
+                false
+            },
         };
         if !held {
             assert(first_holder(rows@, ids@[at as int].bytes@, 0) != Some(actor@));
@@ -2158,6 +2227,412 @@ fn check_sorted_copy<Kind>(written: &[Opaque<Kind>], planned: &[Opaque<Kind>]) -
         }
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// The first row of an ID: the rows sorted by ID once, then a binary search
+// ---------------------------------------------------------------------------
+/// Row `a` of `keys` goes before row `b`: its ID is before `b`'s byte-wise,
+/// or the same ID at an earlier row.
+spec fn goes_before(keys: Seq<Seq<u8>>, a: int, b: int) -> bool {
+    lex_lt(keys[a], keys[b]) || (keys[a] == keys[b] && a < b)
+}
+
+/// Each row of `order` goes before the next one.
+spec fn in_order(keys: Seq<Seq<u8>>, order: Seq<usize>) -> bool {
+    forall|q: int|
+        0 < q < order.len() ==> goes_before(keys, order[q - 1] as int, #[trigger] order[q] as int)
+}
+
+/// The rows `start` to `end`.
+spec fn span(start: int, end: int) -> Seq<usize> {
+    Seq::new((end - start) as nat, |k: int| (start + k) as usize)
+}
+
+/// `order` holds the rows `start` to `end` of `keys`, each once, by ID, and
+/// the rows of one ID in row order.
+spec fn sorted_rows(keys: Seq<Seq<u8>>, order: Seq<usize>, start: int, end: int) -> bool {
+    &&& in_order(keys, order)
+    &&& order.to_multiset() == span(start, end).to_multiset()
+}
+
+/// "Goes before" is transitive.
+proof fn goes_before_transitive(keys: Seq<Seq<u8>>, a: int, b: int, c: int)
+    requires
+        goes_before(keys, a, b),
+        goes_before(keys, b, c),
+    ensures
+        goes_before(keys, a, c),
+{
+    if lex_lt(keys[a], keys[b]) && lex_lt(keys[b], keys[c]) {
+        lex_lt_transitive(keys[a], keys[b], keys[c]);
+    }
+}
+
+/// Of rows in order, each goes before every later one.
+proof fn in_order_pair(keys: Seq<Seq<u8>>, order: Seq<usize>, p: int, q: int)
+    requires
+        in_order(keys, order),
+        0 <= p < q < order.len(),
+    ensures
+        goes_before(keys, order[p] as int, order[q] as int),
+    decreases q - p,
+{
+    if p + 1 < q {
+        in_order_pair(keys, order, p, q - 1);
+        goes_before_transitive(keys, order[p] as int, order[q - 1] as int, order[q] as int);
+    }
+}
+
+/// Each row of `order` is one of the rows `start` to `end`.
+proof fn in_span(order: Seq<usize>, start: int, end: int, q: int)
+    requires
+        0 <= start <= end <= usize::MAX,
+        order.to_multiset() == span(start, end).to_multiset(),
+        0 <= q < order.len(),
+    ensures
+        start <= order[q] < end,
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    let rows = span(start, end);
+    assert(order.contains(order[q]));
+    assert(order.to_multiset().count(order[q]) > 0);
+    assert(rows.to_multiset().count(order[q]) > 0);
+    assert(rows.contains(order[q]));
+    let k = choose|k: int| 0 <= k < rows.len() && rows[k] == order[q];
+    assert(rows[k] == (start + k) as usize);
+}
+
+/// Each of the rows `start` to `end` is in `order`, at `q`.
+proof fn in_span_somewhere(order: Seq<usize>, start: int, end: int, row: int) -> (q: int)
+    requires
+        0 <= start <= row < end <= usize::MAX,
+        order.to_multiset() == span(start, end).to_multiset(),
+    ensures
+        0 <= q < order.len(),
+        order[q] == row,
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    let rows = span(start, end);
+    assert(rows[row - start] == row as usize);
+    assert(rows.contains(row as usize));
+    assert(rows.to_multiset().count(row as usize) > 0);
+    assert(order.to_multiset().count(row as usize) > 0);
+    assert(order.contains(row as usize));
+    choose|q: int| 0 <= q < order.len() && order[q] == row as usize
+}
+
+/// The rows of `order` are `keys`'s, as many as `keys` has.
+proof fn sorted_rows_bounds(keys: Seq<Seq<u8>>, order: Seq<usize>)
+    requires
+        order.len() <= usize::MAX,
+        sorted_rows(keys, order, 0, keys.len() as int),
+    ensures
+        order.len() == keys.len(),
+        forall|q: int| 0 <= q < order.len() ==> #[trigger] order[q] < keys.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    assert(order.to_multiset().len() == span(0, keys.len() as int).to_multiset().len());
+    assert forall|q: int| 0 <= q < order.len() implies #[trigger] order[q] < keys.len() by {
+        in_span(order, 0, keys.len() as int, q);
+    }
+}
+
+/// Of rows in order, those up to `middle`, whose ID is before `id`, all
+/// have an ID before `id`.
+proof fn all_before(keys: Seq<Seq<u8>>, order: Seq<usize>, id: Seq<u8>, middle: int)
+    requires
+        in_order(keys, order),
+        0 <= middle < order.len(),
+        lex_lt(keys[order[middle] as int], id),
+    ensures
+        forall|q: int| 0 <= q <= middle ==> lex_lt(keys[#[trigger] order[q] as int], id),
+{
+    assert forall|q: int| 0 <= q <= middle implies lex_lt(keys[#[trigger] order[q] as int], id) by {
+        if q < middle {
+            in_order_pair(keys, order, q, middle);
+            if keys[order[q] as int] != keys[order[middle] as int] {
+                lex_lt_transitive(keys[order[q] as int], keys[order[middle] as int], id);
+            }
+        }
+    }
+}
+
+/// Of rows in order, those from `middle` on, whose ID is not before `id`,
+/// all have an ID not before `id`.
+proof fn none_before(keys: Seq<Seq<u8>>, order: Seq<usize>, id: Seq<u8>, middle: int)
+    requires
+        in_order(keys, order),
+        0 <= middle < order.len(),
+        !lex_lt(keys[order[middle] as int], id),
+    ensures
+        forall|q: int| middle <= q < order.len() ==> !lex_lt(keys[#[trigger] order[q] as int], id),
+{
+    let at = keys[order[middle] as int];
+    assert forall|q: int| middle <= q < order.len() implies !lex_lt(
+        keys[#[trigger] order[q] as int],
+        id,
+    ) by {
+        if q > middle {
+            in_order_pair(keys, order, middle, q);
+            lex_lt_asymmetric(at, keys[order[q] as int]);
+            lex_lt_irreflexive(at);
+            not_after_transitive(id, at, keys[order[q] as int]);
+        }
+    }
+}
+
+/// Two runs of rows in order as one run in order, each row as many times.
+/// Of rows of the same ID, the left run's first: each of its rows is before
+/// each of the right run's.
+fn merge_rows(keys: &[&[u8]], left: &[usize], right: &[usize]) -> (merged: Vec<usize>)
+    requires
+        in_order(slice_views(keys@), left@),
+        in_order(slice_views(keys@), right@),
+        forall|p: int| 0 <= p < left@.len() ==> #[trigger] left@[p] < keys@.len(),
+        forall|q: int| 0 <= q < right@.len() ==> #[trigger] right@[q] < keys@.len(),
+        forall|p: int, q: int|
+            0 <= p < left@.len() && 0 <= q < right@.len() ==> #[trigger] left@[p]
+                < #[trigger] right@[q],
+    ensures
+        in_order(slice_views(keys@), merged@),
+        merged@.to_multiset() == left@.to_multiset().add(right@.to_multiset()),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms;
+
+    let ghost ks = slice_views(keys@);
+    let ghost l = left@;
+    let ghost r = right@;
+    let mut merged: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    proof {
+        assert(l.take(0) =~= Seq::<usize>::empty());
+        assert(r.take(0) =~= Seq::<usize>::empty());
+        assert(merged@.to_multiset() =~= l.take(0).to_multiset().add(r.take(0).to_multiset()));
+    }
+    while i < left.len() || j < right.len()
+        invariant
+            i <= l.len(),
+            j <= r.len(),
+            ks == slice_views(keys@),
+            l == left@,
+            r == right@,
+            in_order(ks, l),
+            in_order(ks, r),
+            forall|p: int| 0 <= p < l.len() ==> #[trigger] l[p] < keys@.len(),
+            forall|q: int| 0 <= q < r.len() ==> #[trigger] r[q] < keys@.len(),
+            forall|p: int, q: int|
+                0 <= p < l.len() && 0 <= q < r.len() ==> #[trigger] l[p] < #[trigger] r[q],
+            in_order(ks, merged@),
+            merged@.to_multiset() == l.take(i as int).to_multiset().add(
+                r.take(j as int).to_multiset(),
+            ),
+            0 < merged@.len() && i < l.len() ==> goes_before(
+                ks,
+                merged@.last() as int,
+                l[i as int] as int,
+            ),
+            0 < merged@.len() && j < r.len() ==> goes_before(
+                ks,
+                merged@.last() as int,
+                r[j as int] as int,
+            ),
+        decreases l.len() + r.len() - i - j,
+    {
+        let ghost before = merged@;
+        // The left one first among rows of the same ID.
+        let from_left = if i == left.len() {
+            false
+        } else if j == right.len() {
+            true
+        } else {
+            !matches!(compare(keys[right[j]], keys[left[i]]), Order::Less)
+        };
+        if from_left {
+            merged.push(left[i]);
+            proof {
+                assert(merged@ =~= before.push(l[i as int]));
+                assert(l.take(i + 1) =~= l.take(i as int).push(l[i as int]));
+                vstd::seq_lib::to_multiset_build(before, l[i as int]);
+                vstd::seq_lib::to_multiset_build(l.take(i as int), l[i as int]);
+                assert(merged@.to_multiset() =~= l.take(i + 1).to_multiset().add(
+                    r.take(j as int).to_multiset(),
+                ));
+                if i + 1 < l.len() {
+                    assert(goes_before(ks, l[i as int] as int, l[i + 1] as int));
+                }
+                if j < r.len() {
+                    assert(l[i as int] < r[j as int]);
+                    assert(ks[l[i as int] as int] == keys@[l[i as int] as int]@);
+                    assert(ks[r[j as int] as int] == keys@[r[j as int] as int]@);
+                }
+            }
+            i += 1;
+        } else {
+            merged.push(right[j]);
+            proof {
+                assert(merged@ =~= before.push(r[j as int]));
+                assert(r.take(j + 1) =~= r.take(j as int).push(r[j as int]));
+                vstd::seq_lib::to_multiset_build(before, r[j as int]);
+                vstd::seq_lib::to_multiset_build(r.take(j as int), r[j as int]);
+                assert(merged@.to_multiset() =~= l.take(i as int).to_multiset().add(
+                    r.take(j + 1).to_multiset(),
+                ));
+                if j + 1 < r.len() {
+                    assert(goes_before(ks, r[j as int] as int, r[j + 1] as int));
+                }
+                if i < l.len() {
+                    assert(ks[l[i as int] as int] == keys@[l[i as int] as int]@);
+                    assert(ks[r[j as int] as int] == keys@[r[j as int] as int]@);
+                }
+            }
+            j += 1;
+        }
+    }
+    proof {
+        assert(l.take(l.len() as int) =~= l);
+        assert(r.take(r.len() as int) =~= r);
+    }
+    merged
+}
+
+/// The rows `start` to `end` of `keys` as [`sorted_rows`] orders them: a
+/// merge sort, O(n log n) comparisons.
+fn sort_rows(keys: &[&[u8]], start: usize, end: usize) -> (order: Vec<usize>)
+    requires
+        start <= end <= keys@.len(),
+    ensures
+        sorted_rows(slice_views(keys@), order@, start as int, end as int),
+    decreases end - start,
+{
+    if end - start <= 1 {
+        let mut order: Vec<usize> = Vec::new();
+        if start < end {
+            order.push(start);
+        }
+        assert(order@ =~= span(start as int, end as int));
+        return order;
+    }
+    let middle = start + (end - start) / 2;
+    let left = sort_rows(keys, start, middle);
+    let right = sort_rows(keys, middle, end);
+    proof {
+        assert forall|p: int| 0 <= p < left@.len() implies #[trigger] left@[p] < middle by {
+            in_span(left@, start as int, middle as int, p);
+        }
+        assert forall|q: int| 0 <= q < right@.len() implies middle <= #[trigger] right@[q] < end by {
+            in_span(right@, middle as int, end as int, q);
+        }
+        let front = span(start as int, middle as int);
+        let back = span(middle as int, end as int);
+        assert(span(start as int, end as int) =~= front + back);
+        vstd::seq_lib::lemma_multiset_commutative(front, back);
+    }
+    merge_rows(keys, left.as_slice(), right.as_slice())
+}
+
+/// Where a binary search for `id` in `order` ends, at `low`: if a row of
+/// `keys` is of `id`, the row at `low` is, and it is the first such row.
+proof fn lower_bound(keys: Seq<Seq<u8>>, order: Seq<usize>, id: Seq<u8>, low: int)
+    requires
+        keys.len() <= usize::MAX,
+        sorted_rows(keys, order, 0, keys.len() as int),
+        0 <= low <= order.len(),
+        forall|q: int| 0 <= q < low ==> lex_lt(keys[#[trigger] order[q] as int], id),
+        forall|q: int| low <= q < order.len() ==> !lex_lt(keys[#[trigger] order[q] as int], id),
+    ensures
+        forall|row: int|
+            0 <= row < keys.len() && #[trigger] keys[row] == id ==> {
+                &&& low < order.len()
+                &&& keys[order[low] as int] == id
+                &&& order[low] <= row
+            },
+{
+    lex_lt_irreflexive(id);
+    assert forall|row: int| 0 <= row < keys.len() && #[trigger] keys[row] == id implies {
+        &&& low < order.len()
+        &&& keys[order[low] as int] == id
+        &&& order[low] <= row
+    } by {
+        let q = in_span_somewhere(order, 0, keys.len() as int, row);
+        if q > low {
+            in_order_pair(keys, order, low, q);
+        }
+    }
+}
+
+/// The first row of `keys` whose ID is `id`, or `None`: a binary search of
+/// `order`, O(log n) comparisons.
+fn find_first(keys: &[&[u8]], order: &[usize], id: &[u8]) -> (found: Option<usize>)
+    requires
+        sorted_rows(slice_views(keys@), order@, 0, keys@.len() as int),
+    ensures
+        match found {
+            Some(row) => {
+                &&& row < keys@.len()
+                &&& keys@[row as int]@ == id@
+                &&& forall|k: int| 0 <= k < row ==> (#[trigger] keys@[k])@ != id@
+            },
+            None => forall|k: int| 0 <= k < keys@.len() ==> (#[trigger] keys@[k])@ != id@,
+        },
+{
+    let ghost ks = slice_views(keys@);
+    let mut low: usize = 0;
+    let mut high: usize = order.len();
+    proof {
+        sorted_rows_bounds(ks, order@);
+    }
+    while low < high
+        invariant
+            low <= high <= order@.len(),
+            ks == slice_views(keys@),
+            order@.len() == keys@.len(),
+            forall|q: int| 0 <= q < order@.len() ==> #[trigger] order@[q] < keys@.len(),
+            sorted_rows(ks, order@, 0, keys@.len() as int),
+            forall|q: int| 0 <= q < low ==> lex_lt(ks[#[trigger] order@[q] as int], id@),
+            forall|q: int| high <= q < order@.len() ==> !lex_lt(ks[#[trigger] order@[q] as int], id@),
+        decreases high - low,
+    {
+        let middle = low + (high - low) / 2;
+        let row = order[middle];
+        assert(ks[row as int] == keys@[row as int]@);
+        if matches!(compare(keys[row], id), Order::Less) {
+            proof {
+                all_before(ks, order@, id@, middle as int);
+            }
+            low = middle + 1;
+        } else {
+            proof {
+                lex_lt_asymmetric(id@, ks[row as int]);
+                lex_lt_irreflexive(id@);
+                none_before(ks, order@, id@, middle as int);
+            }
+            high = middle;
+        }
+    }
+    proof {
+        lower_bound(ks, order@, id@, low as int);
+        assert forall|k: int| 0 <= k < keys@.len() && (#[trigger] keys@[k])@ == id@ implies {
+            &&& low < order@.len()
+            &&& ks[order@[low as int] as int] == id@
+            &&& order@[low as int] <= k
+        } by {
+            assert(ks[k] == keys@[k]@);
+        }
+    }
+    if low == order.len() {
+        return None;
+    }
+    let row = order[low];
+    assert(ks[row as int] == keys@[row as int]@);
+    if !equal(keys[row], id) {
+        return None;
+    }
+    Some(row)
 }
 
 } // verus!
