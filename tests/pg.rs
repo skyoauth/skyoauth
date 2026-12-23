@@ -40,9 +40,10 @@
 //! is a helper module of the A22, A48 and A49 tests over real mutual TLS
 //! (`security::a22_tls`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a48_tls`,
-//! `security::a49_tls`) and of the A05
-//! tests of the write routes (`security::a05_wire`, on the stage of
-//! `security::a22_tls_write_refusals`, in process and over TLS): the admin
+//! `security::a49_tls`) and of the A05 and A54
+//! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
+//! on the stage of `security::a22_tls_write_refusals`, in process and over
+//! TLS): the admin
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
@@ -330,6 +331,8 @@ mod security {
     mod a53;
     #[path = "a54.rs"]
     mod a54;
+    #[path = "a54_wire.rs"]
+    mod a54_wire;
     #[path = "a65.rs"]
     mod a65;
     #[path = "consume_fixture.rs"]
