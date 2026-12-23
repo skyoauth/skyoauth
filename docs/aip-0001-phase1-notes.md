@@ -201,6 +201,11 @@ check (document an outside directory or check early). Temporary branch
   admin_http_role_timeouts (300 ms statement_timeout), fix in TEST's cleanup
   PR. CODING docs: s7-admin-listener.md:619 then needs updating.
 
+- 19:2x: #483 lead review ready (no P1/P2). Step-5 inputs: proof now relies on
+  vstd multiset axioms; whole-approval time (first lock to commit, interleaved
+  input) still unmeasured; earlier steps dominate lock time at 726/1024.
+  Merge order: #484, then #483 after one main merge.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
