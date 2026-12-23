@@ -117,8 +117,9 @@ authoritative prefix table is `service/src/ids.rs`, not this one:
   human provider `credential_ref` MUST resolve only within the owning tenant's
   `secret_namespace`, so a reference cannot name a secret provisioned for
   another tenant. The audit sink configuration is instance deployment
-  configuration, not a tenant secret namespace (IR-053). Its form is a
-  DNS-1123 label: a lowercase prefix, `-`, and 26 lowercase Crockford
+  configuration, not a tenant secret namespace (IR-053). A newly generated
+  value is a DNS-1123 label (an existing value, of whatever form, is kept
+  by reads and updates): a lowercase prefix, `-`, and 26 lowercase Crockford
   base32 characters of 128 random bits, so the value can name a Kubernetes
   namespace or Secret prefix; it is opaque and never parsed. The slice
   that adds the generator and serves `POST /admin/v1/tenants` (S10a-6)
