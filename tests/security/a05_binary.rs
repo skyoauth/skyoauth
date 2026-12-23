@@ -158,10 +158,13 @@ fn version_text(keys: Vec<Value>, provenance: Value) -> String {
     .to_string()
 }
 
-/// The control's body: the public Ed25519 and P-256 keys, the public
-/// halves of the refused private keys.
+/// The control's body: the public Ed25519, P-256 and RSA keys, the keys the
+/// refused uploads add a private or reference member to.
 fn control_text() -> String {
-    version_text(vec![ed25519(), p256()], json!({"supplied_by": "a05"}))
+    version_text(
+        vec![ed25519(), p256(), rsa()],
+        json!({"supplied_by": "a05"}),
+    )
 }
 
 /// The refused uploads, each valid but for its one fault: what it is and
@@ -250,8 +253,9 @@ fn create_version(tenancy: &Tenancy, body: &str, acknowledged: bool, more: &[&st
 /// once (exit 0, `--json` the version as its read serves it, revision 1),
 /// with it on pending and then applied by `SECOND`'s approve; either way the
 /// version's own table and the audit chain change (and the operation's
-/// table with the gate on), and its stored key set is the two public keys,
-/// with no private member. The version.
+/// table with the gate on), and its stored key set is the three public keys,
+/// each found by its `kid` with its public members, and no private member.
+/// The version.
 async fn keyset_control(tenancy: &Tenancy, gate: Gate, what: &str) -> Value {
     let stage = &tenancy.stage;
     let before = ledger(&stage.pool).await;
@@ -298,13 +302,19 @@ async fn keyset_control(tenancy: &Tenancy, gate: Gate, what: &str) -> Value {
             .unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_no_private_member(&stored, what);
-    let xs: Vec<&Value> = stored["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|key| &key["x"])
-        .collect();
-    assert_eq!(xs, [&json!(ED25519_X), &json!(P256_X)], "{what}: {stored}");
+    let keys = stored["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 3, "{what}: {stored}");
+    for (sent, members) in [
+        (ed25519(), &["x"][..]),
+        (p256(), &["x", "y"]),
+        (rsa(), &["n", "e"]),
+    ] {
+        let key = keys.iter().find(|key| key["kid"] == sent["kid"]);
+        let key = key.unwrap_or_else(|| panic!("{what}: {stored}"));
+        for member in members {
+            assert_eq!(key[member], sent[member], "{what}: {member} of {key}");
+        }
+    }
     version
 }
 
@@ -334,8 +344,8 @@ async fn keyset_uploads(gate: Gate) {
 
 /// The keyset version create through the binary with the gate off. The
 /// control, before and after the refusals: `ten_a`'s `trust_admin` uploads
-/// the public Ed25519 and P-256 keys, applied at once (exit 0), its stored
-/// key set those two public keys. Each refused, exit 1 `refused by the
+/// the public Ed25519, P-256 and RSA keys, applied at once (exit 0), its
+/// stored key set those three public keys. Each refused, exit 1 `refused by the
 /// server: invalid_request` with no hint, the ledger and the versions read
 /// unchanged: a key with a private member (`OKP` `d`, `EC` `d`, `RSA` `d`,
 /// `p`, `q`, `dp`, `dq`, `qi`, `oth`, an `oct` `k`); the Ed25519 key with

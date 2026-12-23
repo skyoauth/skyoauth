@@ -25,7 +25,9 @@
 //!   `principal_binding_workload_principal_id_fkey`,
 //!   `service_grant_actor_principal_id_fkey`,
 //!   `service_grant_target_service_id_fkey`,
-//!   `service_grant_binding_binding_id_fkey`), and nothing written. B's own
+//!   `service_grant_binding_binding_id_fkey`), and nothing written. The
+//!   same create with A's own service as target is applied as a delegation.
+//!   B's own
 //!   `trust_admin` applies the same writes at each object's revision, the
 //!   control; A's objects are untouched
 //!   (`a49_neg_other_tenants_service_binding_or_grant_id_is_not_found_as_a_missing_one`).
@@ -36,8 +38,8 @@ use skyoauth_service::{
     admin,
     ids::{IdGenerator, IdKind, test_support::SequentialIds},
     persistence::registry::{
-        self, ActivationState, BindingProfile, JsonObject, PrincipalBindingChanges, PrincipalPatch,
-        ServiceGrantChanges, ServiceIdentityChanges, Status,
+        self, ActivationState, BindingProfile, GrantMode, JsonObject, PrincipalBindingChanges,
+        PrincipalPatch, ServiceGrantChanges, ServiceIdentityChanges, Status,
     },
 };
 
@@ -311,6 +313,17 @@ async fn a49_neg_other_tenants_service_binding_or_grant_id_is_not_found_as_a_mis
             .unwrap(),
         b.grant.row
     );
+    // The same create with A's own service as its target is applied, as a
+    // delegation to it: the target alone was what the two refusals above
+    // turned on.
+    let mine = a.service.principal.row.id.as_str();
+    let new = s.grant_input(OTHER_NAME, workload, Some(mine), &[a_binding]);
+    let grant = applied(s.grant(a_key, a_tenant, &new, true).await);
+    let read = registry::get_service_grant(&f.pool, a_tenant, &grant.row.id).await;
+    let read = read.unwrap();
+    assert_eq!(read, grant.row);
+    assert_eq!(read.target_service_id.as_deref(), Some(mine));
+    assert_eq!(read.mode, GrantMode::Delegation);
 
     // The control: B's own trust_admin applies the writes A was refused,
     // each at the object's revision.
@@ -376,7 +389,16 @@ async fn a49_neg_other_tenants_service_binding_or_grant_id_is_not_found_as_a_mis
         admin::delete_principal_binding(tx, &request, (tenant, &theirs.binding, 3), true).await
     });
     assert_eq!(applied(row.await).event.object_id, theirs.binding);
+    let read = registry::get_service_grant(&f.pool, f.b(), &theirs.grant).await;
+    not_found(read, "B's deleted grant");
+    let read = registry::get_principal_binding(&f.pool, f.b(), &theirs.binding).await;
+    not_found(read, "B's deleted binding");
     // A's objects are untouched by all of it.
+    let service = &a.service.principal.row.id;
+    let read = registry::get_principal(&f.pool, f.a(), service).await;
+    assert_eq!(read.unwrap(), a.service.principal.row);
+    let read = registry::get_service_identity(&f.pool, f.a(), service).await;
+    assert_eq!(read.unwrap(), a.service.identity.row);
     let read = registry::get_principal_binding(&f.pool, f.a(), a_binding).await;
     assert_eq!(read.unwrap(), a.binding.row);
     let read = registry::get_service_grant(&f.pool, f.a(), &a.grant.row.id).await;
