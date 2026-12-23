@@ -75,12 +75,14 @@
 //! 202's, still pending: neither consumed nor revoked, D14), the sources'
 //! read unchanged throughout.
 //!
-//! A refusal cannot pass for another cause: every request is sent by the
-//! credential, on the route, with the body that the paired control, sent
-//! right after it in the same state, is accepted with but for the
-//! `replay_mode` (the first change refusal's pair is the stored row
-//! itself), and the code is compared exactly, so a 401, 403, 404, 409
-//! `conflict` or 422 fails.
+//! A refusal is guarded against other causes: each is sent by the
+//! credential, on the route, that its control is then accepted with, no
+//! write applied in between, and the code is compared exactly, so a 401,
+//! 403, 404, 409 `conflict` or 422 fails. A create's control is the same
+//! body but `reusable`. The three changes share one control, the rename
+//! with `reusable`: it differs from the refused rename in `replay_mode`
+//! alone; the change of `replay_mode` alone and the one with a disable
+//! have no control of their own.
 //!
 //! **Not covered.** The registry's reasons (the wire carries codes only:
 //! one 400 `invalid_request`, or one 409 `not_approvable`, is any check the
