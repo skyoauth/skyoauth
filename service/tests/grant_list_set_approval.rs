@@ -37,7 +37,10 @@ mod common;
 use std::{
     collections::BTreeMap,
     fmt::Debug,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -55,7 +58,7 @@ use skyoauth_service::{
         AdminHttpError, AdminState, admin_router, from_admin_write, from_approval,
         test_support::with_admin_peer,
     },
-    ids::{IdGenerator, test_support::SequentialIds},
+    ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{
         Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, DigestEnvelope,
@@ -2193,6 +2196,54 @@ async fn refused_by_the_bound(
     assert_eq!(snapshot(pool).await, before);
 }
 
+/// The IDs of `inner`, counted.
+struct CountingIds<'a> {
+    inner: &'a SequentialIds,
+    calls: AtomicUsize,
+}
+
+impl IdGenerator for CountingIds<'_> {
+    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.new_id(kind)
+    }
+}
+
+/// A list addition measures the stored `resource_constraints` as the row
+/// reads them. SQL can store what no write of the service does: a large
+/// number with a fraction, read back as `1e+18`, which `jsonb` would turn
+/// into the longer integer. Converted a second time these constraints would
+/// pass the limit; as read they do not, and the addition is queued and
+/// approved.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_list_addition_measures_the_stored_constraints_as_they_are_read() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(60);
+    let router = router(&pool);
+    for add in [
+        Add::Binding("grt_off", "bnd_off"),
+        Add::Audience("grt_off2", "rs_3"),
+    ] {
+        sqlx::query(
+            "UPDATE service_grant SET revision = revision + 1, resource_constraints = \
+             (SELECT jsonb_build_object('n', jsonb_agg(1000000000000000000.0::numeric)) \
+              FROM generate_series(1, 60000)) WHERE id = $1",
+        )
+        .bind(add.grant())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let queued = pending(&pool, &ids, add).await;
+        let body = served(&router, &queued.id).await;
+        let (status, answer) = approved_over_http(&router, &body).await;
+        assert_eq!(status, StatusCode::OK, "{add:?}");
+        assert!(answer.len() < LIMIT, "{}", answer.len());
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// The bound of each list addition, whose plan carries the whole stored
 /// grant: an addition whose operation renders exactly at the limit is
 /// queued and served at that length, and its approve answers the grant
@@ -2203,8 +2254,9 @@ async fn refused_by_the_bound(
 /// `resource_constraints` alone past it): the request measures the grant
 /// with the new member at the next revision. For these kinds the operation
 /// carries the whole grant, escaped once more as the plan's text, so it is
-/// always longer than the answer and its bound is reached first: the
-/// answer's own check cannot be told apart here.
+/// always longer than the answer: the answer's own check is told apart by
+/// its refusing before any ID is generated, where the operation's bound is
+/// reached after the operation's and the event's.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_list_addition_at_the_operation_bound_is_queued_and_one_byte_more_is_refused() {
@@ -2224,11 +2276,16 @@ async fn a_list_addition_at_the_operation_bound_is_queued_and_one_byte_more_is_r
         revoke(&pool, true, KEY_TRUST_A, &probe.id).await.unwrap();
         let largest = 1_000 + LIMIT - length;
 
-        for pad in [largest + 1, LIMIT + 1] {
+        for (pad, generated) in [(largest + 1, 2), (LIMIT + 1, 0)] {
             set_constraints(&pool, id, pad).await;
             let before = snapshot(&pool).await;
-            let result = submit(&pool, KEY_TRUST_A, &ids, add, true).await;
+            let counting = CountingIds {
+                inner: &ids,
+                calls: AtomicUsize::new(0),
+            };
+            let result = submit(&pool, KEY_TRUST_A, &counting, add, true).await;
             refused_by_the_bound(&pool, result, &before).await;
+            assert_eq!(counting.calls.load(Ordering::SeqCst), generated, "{add:?}");
         }
 
         set_constraints(&pool, id, largest).await;

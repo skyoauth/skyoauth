@@ -458,7 +458,8 @@ A queued grant create or update is bounded a second time, by the grant its
 approve will answer, under the same limit and refused the same way: an
 update's plan holds neither of the grant's two lists, which the answer does.
 `resource_constraints` is measured as `jsonb` reads it back, in which a
-number may be longer than it was written.
+number may be longer than it was written. A list addition leaves the stored
+constraints, so it measures them as read.
 
 A binding create's plan carries its trust source's `proof_bounds` as the text
 PostgreSQL prints, with exponents written out. A stored source whose bounds

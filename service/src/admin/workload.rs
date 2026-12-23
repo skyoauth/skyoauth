@@ -1996,21 +1996,34 @@ fn updated_grant(before: &ServiceGrant, changes: &ServiceGrantChanges) -> NewSer
     }
 }
 
-/// The size bound on the answer of the approve of a queued grant write
-/// (`check_grant_answer_size`), which leaves `grant` at `revision`: its
-/// `resource_constraints` measured as the row will read them back, through
-/// `jsonb` (`read_back_jsonb`).
+/// The size bound on the answer of the approve of a queued grant create or
+/// update ([`check_answer_at`]), which writes `resource_constraints`: they
+/// are measured as the row will read them back, through `jsonb`
+/// (`read_back_jsonb`).
 async fn check_grant_answer(
     transaction: &mut Transaction<'_, Postgres>,
     grant: &NewServiceGrant,
+    revision: i64,
+) -> Result<(), AdminWriteError> {
+    let resource_constraints =
+        registry::read_back_jsonb(&mut **transaction, &grant.resource_constraints).await?;
+    check_answer_at(grant, &resource_constraints, revision)
+}
+
+/// The size bound on the answer of the approve of a queued grant write
+/// (`check_grant_answer_size`), which leaves `grant` at `revision` with
+/// `resource_constraints` as the row reads them. A list addition leaves the
+/// stored ones, so passes them as read: converting a stored value through
+/// `jsonb` again could measure it longer than the row answers.
+fn check_answer_at(
+    grant: &NewServiceGrant,
+    resource_constraints: &JsonObject,
     revision: i64,
 ) -> Result<(), AdminWriteError> {
     let valid_until = grant
         .valid_until
         .map(|at| microseconds_since_epoch(at).ok_or_else(time_out_of_range))
         .transpose()?;
-    let resource_constraints =
-        registry::read_back_jsonb(&mut **transaction, &grant.resource_constraints).await?;
     check_grant_answer_size(&RenderedGrant {
         id: &grant.id,
         tenant_id: &grant.tenant_id,
@@ -2020,7 +2033,7 @@ async fn check_grant_answer(
         mode: grant.mode.as_str(),
         scopes: &grant.scopes,
         default_scopes: grant.default_scopes.as_deref(),
-        resource_constraints: &resource_constraints,
+        resource_constraints,
         max_ttl: grant.max_ttl,
         valid_until,
         status: grant.status.as_str(),
@@ -2625,7 +2638,7 @@ pub async fn add_service_grant_binding(
                 let mut after = stored_grant(&before);
                 after.allowed_binding_ids.push(binding.id.clone());
                 let revision = expected_revision.saturating_add(1);
-                check_grant_answer(transaction, &after, revision).await?;
+                check_answer_at(&after, &after.resource_constraints, revision)?;
                 let kind = (OperationKind::ServiceGrantBindingAdd, Some(tenant_id));
                 let pending = request_pending(
                     transaction,
@@ -2654,7 +2667,7 @@ pub async fn add_service_grant_binding(
 
 /// The grant `before` as stored, as the input of a create: every member,
 /// both lists included. A list addition's request measures its answer on
-/// it ([`check_grant_answer`]), with the added member.
+/// it ([`check_answer_at`]), with the added member.
 fn stored_grant(before: &ServiceGrant) -> NewServiceGrant {
     NewServiceGrant {
         id: before.id.clone(),
@@ -2904,7 +2917,7 @@ pub async fn add_service_grant_resource_server(
                     .resource_server_ids
                     .push(assignment.resource_server_id.clone());
                 let revision = expected_revision.saturating_add(1);
-                check_grant_answer(transaction, &after, revision).await?;
+                check_answer_at(&after, &after.resource_constraints, revision)?;
                 let kind = (OperationKind::ServiceGrantAudienceAdd, Some(tenant_id));
                 let pending = request_pending(
                     transaction,
