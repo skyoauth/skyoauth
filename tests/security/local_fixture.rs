@@ -3,9 +3,10 @@
 //! Unix socket in a private directory, on a test's database, for the A32
 //! tests over that socket (`security::a32_local`, with the library's
 //! client, and the `security::a32_binary*` modules, with the built
-//! `skyoauth-operator`, through `security::binary_local_fixture`);
-//! a helper module of the `pg` target, not a scenario (no test, no name
-//! matching `a\d\d_`).
+//! `skyoauth-operator`, through `security::binary_local_fixture`) and the
+//! A48 chain with the built operator (`security::a48_chain`, which runs the
+//! binary's `status` and `bootstrap` at [`Server::path`]); a helper module of
+//! the `pg` target, not a scenario (no test, no name matching `a\d\d_`).
 //!
 //! **A copy, not a move.** [`TestClock`], [`TempDir`], [`Server`] (but its
 //! `counted` client) and [`call`] are copied from the socket-server fixture
@@ -176,12 +177,13 @@ impl Server {
         CheckedSocketPath::new(&self.path, self.expectations)
     }
 
-    /// The socket's path.
+    /// The socket's path, the built operator's `--socket`.
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The UID the socket is owned by: this process's, the service's.
+    /// The UID the socket is owned by: this process's, the service's, the
+    /// built operator's `--service-uid`.
     pub(crate) fn service_uid(&self) -> u32 {
         self.expectations.owner_uid
     }

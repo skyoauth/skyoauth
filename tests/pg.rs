@@ -44,7 +44,7 @@
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
 //! `security::a48_tls`,
-//! `security::a49_tls`) and of the A05 and A54
+//! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
 //! TLS): the admin
@@ -54,10 +54,13 @@
 //! connection, and the comparison of a TLS answer with the oneshot one.
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
 //! a helper module of the A32 tests over the real local socket
-//! (`security::a32_local`, `security::binary_local_fixture`): the service's
-//! `LocalTransport` served on a Unix socket in a private directory on a
-//! test's database, the `skyoauth-operator` library's checked `LocalClient`
-//! of it and the key and raw-exchange helpers both use; a copy, not a
+//! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
+//! chain with the built operator (`security::a48_chain`, whose stage,
+//! `security::a48_chain_fixture`, `security::a48_chain_policy` shares, both
+//! needing `SKYOAUTH_OPERATOR_BIN`): the service's `LocalTransport` served
+//! on a Unix socket in a private directory on a test's database, the
+//! `skyoauth-operator` library's checked `LocalClient` of it and the key and
+//! raw-exchange helpers of the A32 modules; a copy, not a
 //! move, of the socket-server fixture of `harness::local_client_round_trip`.
 //! `security::binary_local_fixture` (the same targets) is the stage of the
 //! A32 tests with the built `skyoauth-operator` (`security::a32_binary`,
@@ -419,6 +422,38 @@ mod security {
     mod a43_admin;
     #[path = "a48.rs"]
     mod a48;
+    // The A48 chain with the built operator over the socket and the admin
+    // listener: the same targets as `security::local_fixture`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a48_chain.rs"]
+    mod a48_chain;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a48_chain_fixture.rs"]
+    mod a48_chain_fixture;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a48_chain_policy.rs"]
+    mod a48_chain_policy;
     #[path = "a48_tls.rs"]
     mod a48_tls;
     #[path = "a49.rs"]
