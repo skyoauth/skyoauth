@@ -178,9 +178,11 @@
 //!   only `security_admin` may make (IR-070, API-147). That scoped tenant
 //!   admins cannot self-assign or shadow another audience is T14.1's own
 //!   tenant-admin clause, enforced by T13.2's scoped roles at the T13.8
-//!   endpoints (API-147), not a registry rule. An assignment's tenant and
-//!   resource server and a resource server's audience cannot be changed by
-//!   any registry update (their change types have no such field), so
+//!   endpoints (API-147), not a registry rule; its partial tests at the
+//!   audited library writers are in [`super::a43_admin`]. An assignment's
+//!   tenant and resource server and a resource server's audience cannot be
+//!   changed by any registry update (their change types have no such
+//!   field), so
 //!   re-pointing one has no API to test; the immutability guards behind
 //!   them are the service tests'.
 //!
@@ -192,8 +194,9 @@
 //!   rule per migrations README "What 0003 adds"; T14.1).
 //! - The tenant-admin negative at the endpoint: T14.1 (its tenant-admin
 //!   clause), enforced by T13.2's scoped roles at the T13.8 endpoints
-//!   (API-147). A43's harness is PG and RB, with no operator endpoint, so
-//!   that negative cannot be finished in A43 as its row stands. It is
+//!   (API-147); [`super::a43_admin`] covers only the library writers.
+//!   A43's harness is PG and RB, with no operator endpoint, so that
+//!   negative cannot be finished in A43 as its row stands. It is
 //!   unowned until the maintainer rules between widening A43's harness (a
 //!   tasks-row change) and crediting it to A22 M1a.
 //!

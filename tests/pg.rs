@@ -32,7 +32,8 @@
 //! and A49 wire tests and of `demo::m1a_6` and `demo::m1a_4`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
-//! of the A48 and A65 tests, of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
+//! of the A48 and A65 tests, of the A43 tests of the admin writers
+//! (`security::a43_admin`), of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
 //! which reads the audit head only) with their helpers, of the A32 tests over
 //! the local socket (`security::a32_local`) and of
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
@@ -330,6 +331,8 @@ mod security {
     mod a38;
     #[path = "a43.rs"]
     mod a43;
+    #[path = "a43_admin.rs"]
+    mod a43_admin;
     #[path = "a48.rs"]
     mod a48;
     #[path = "a48_tls.rs"]

@@ -1277,6 +1277,11 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a43::a43_neg_concurrent_registrations_have_one_winner_per_key",
   "nextest:skyoauth-scenarios/pg/security::a43::a43_neg_reference_outside_own_assignment_is_one_refusal",
   "nextest:skyoauth-scenarios/pg/security::a43::a43_neg_reference_through_a_disabled_assignment_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_pos_instance_and_tenant_admins_write_their_own_audience_records",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_grant_audience_add_needs_its_tenants_trust_admin",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_change_an_assignment",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_register_or_shadow_an_audience",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_self_assign_an_audience",
 ]
 
 [[scenario.stage]]
