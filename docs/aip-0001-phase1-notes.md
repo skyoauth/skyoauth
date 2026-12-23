@@ -179,6 +179,10 @@ check (document an outside directory or check early). Temporary branch
   approved, needed before step 6. Also: approval.rs `locked.revision + 1`
   unchecked at i64::MAX (small service fix).
 
+- 2026-12-23 17:36: merged #475 #478 #477 #476 #479 #481 (A22, A32 M1a closed;
+  A04/A43/A48/A65 partial). #480 (pilot, 6dd74dd) awaiting CI; then core
+  count_of PR, then checked_add fix. A05/A49 commit pending from TEST.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
