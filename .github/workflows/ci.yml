@@ -812,6 +812,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Self-test the gate's runner and vstd count
+        run: node --test scripts/ci/verus-gate.test.mjs
+
       - name: Run the proof gate
         run: bash scripts/ci/verus-gate.sh
 

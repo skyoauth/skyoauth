@@ -39,7 +39,7 @@ an ordinary `cargo check` of the same tree):
   6. Verus: exit status 0 (otherwise its outputs are incomplete and only
      the source checks run besides). Its stdout is the `verification
      results::` line of each dependency it verified (vstd; --expect-vstd
-     requires exactly one) and then exactly one JSON document, the crate's,
+     requires exactly one, with a positive count) and then exactly one JSON document, the crate's,
      with exactly the keys read below. It reports the pinned version and
      commit, success with 0 errors over the entire crate, `verified` at
      least --floor (the crate's count, not vstd's), and `func-details`
@@ -296,7 +296,7 @@ MODULE_KEYS = {"module", "time", "time-micros", "rlimit", "function-breakdown"}
 ENTRY_KEYS = {"function", "def-path", "mode:", "time", "time-micros", "rlimit", "success"}
 DETAIL_KEYS = {"obligation_proof_notes", "failed_proof_notes"}
 DETAIL_CRATES = {CRATE, "vstd", "core", "alloc", "std"}
-DEP_LINE = re.compile(r"verification results:: [0-9]+ verified, 0 errors")
+DEP_LINE = re.compile(r"verification results:: ([0-9]+) verified, 0 errors")
 
 
 def schema(what, obj, keys):
@@ -323,6 +323,10 @@ def read_verus(path, args):
             problem(f"unknown Verus output before the JSON document: {line!r}")
     if args.expect_vstd and len(deps) != 1:
         problem(f"expected one dependency (vstd) verified in this run, found {len(deps)} result lines")
+    elif args.expect_vstd:
+        m = DEP_LINE.fullmatch(deps[0])
+        if m and int(m.group(1)) == 0:
+            problem("vstd was verified with a count of 0: nothing shows that it was verified")
     text = "\n".join(lines[start:])
     try:
         doc, end = json.JSONDecoder().raw_decode(text)

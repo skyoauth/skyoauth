@@ -42,7 +42,8 @@
 #      cargo-verus is called by path, so no cargo alias can stand in for it.
 #      `cargo verus verify` cannot pass --no-cheating to vstd (it refuses
 #      `--is-vstd` with it), so the flags go to the root crate alone.
-#   3. The body lister over an ordinary `cargo check` of the same crate.
+#   3. The body lister over an ordinary `cargo check` of the same crate,
+#      which must succeed.
 #   4. `check.py proof` over both outputs: every built body is verified,
 #      under its name and from the same span; the trusted items equal
 #      core/trusted-items.txt; the source files and the source rule; the
@@ -158,7 +159,7 @@ check() { # STAGE ARGS...: check.py, isolated, outside the tree
 
 # Steps 1 to 4 on TREE, outputs in OUT. Prints check.py's lines; returns its status.
 run_tree() { # TREE OUT TARGET [--expect-vstd]
-  local tree=$1 out=$2 target=$3 status=0
+  local tree=$1 out=$2 target=$3 status=0 built=0 checked=0
   shift 3
   rm -rf "$out" # check.py must never read an earlier run's outputs
   mkdir -p "$out/vir"
@@ -173,10 +174,18 @@ run_tree() { # TREE OUT TARGET [--expect-vstd]
   (cd "$tree" && BODY_LISTER_CRATE=skyoauth_core BODY_LISTER_OUT=$out/lister.tsv \
     RUSTC_WORKSPACE_WRAPPER=$lister LD_LIBRARY_PATH=$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
     CARGO_TARGET_DIR=$work/lister-check cargo check --locked -p skyoauth-core --lib) \
-    >"$out/lister.log" 2>&1 || say "the body lister's build failed: see $out/lister.log"
+    >"$out/lister.log" 2>&1 || built=$?
   check proof --tree "$tree" --verus-status "$status" --verus-out "$out/verus.out" \
     --vir "$out/vir/crate.vir" --lister "$out/lister.tsv" --floor "$VERIFIED_FLOOR" \
-    --verus-version "$VERUS_VERSION" --verus-commit "$VERUS_COMMIT" "$@"
+    --verus-version "$VERUS_VERSION" --verus-commit "$VERUS_COMMIT" "$@" || checked=$?
+  # The lister writes its records before the build ends, so they can be
+  # complete although the ordinary build failed.
+  if [ "$built" != 0 ]; then
+    cat "$out/lister.log"
+    say "the body lister's build failed with status $built"
+    return 1
+  fi
+  return "$checked"
 }
 
 proof() {
