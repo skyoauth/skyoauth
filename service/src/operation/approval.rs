@@ -870,6 +870,14 @@ async fn approve_steps(
     if now >= expires_at {
         return Err(ApprovalError::NotApprovable(NotApprovableReason::Expired));
     }
+    // The operation's next revision, after the expiry as the core's
+    // `RevisionOverflow` and before the first append: an operation at
+    // `i64::MAX` has none, a data-integrity error (no write leaves one
+    // there), and the savepoint rollback undoes the write.
+    let new_revision = locked
+        .revision
+        .checked_add(1)
+        .ok_or(ApprovalError::PlanIntegrity)?;
     // Step 7: the audit head last.
     append_audit_event(
         transaction,
@@ -881,7 +889,7 @@ async fn approve_steps(
             action: APPROVE_ACTION.into(),
             object_id: locked.id.clone(),
             previous_revision: Some(locked.revision),
-            new_revision: Some(locked.revision + 1),
+            new_revision: Some(new_revision),
             outcome: OUTCOME_SUCCESS.into(),
         },
     )
@@ -1836,6 +1844,13 @@ async fn revoke_steps(
         .await?
         .ok_or(ApprovalError::NotFound)?;
     check_open(&locked)?;
+    // The operation's next revision, before the first append: an operation
+    // at `i64::MAX` has none, a data-integrity error (no write leaves one
+    // there), and nothing is written.
+    let new_revision = locked
+        .revision
+        .checked_add(1)
+        .ok_or(ApprovalError::PlanIntegrity)?;
     let (kind, action, outcome) = match revoke.revocation {
         Revocation::Cancel => (CANCEL_KIND, CANCEL_ACTION, OUTCOME_CANCELLED),
         Revocation::Reject => (REJECT_KIND, REJECT_ACTION, OUTCOME_REJECTED),
@@ -1851,7 +1866,7 @@ async fn revoke_steps(
             action: action.into(),
             object_id: locked.id.clone(),
             previous_revision: Some(locked.revision),
-            new_revision: Some(locked.revision + 1),
+            new_revision: Some(new_revision),
             outcome: OUTCOME_SUCCESS.into(),
         },
     )

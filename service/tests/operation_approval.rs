@@ -872,6 +872,52 @@ async fn rewrite_plan(pool: &PgPool, id: &str, plan: Value) -> Result<(), sqlx::
     written
 }
 
+/// `tgenabled` of `administrative_operation_revision`: `A` (fires always)
+/// as `0005` leaves it.
+async fn revision_guard(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT tgenabled::text FROM pg_trigger \
+         WHERE tgrelid = 'administrative_operation'::regclass \
+         AND tgname = 'administrative_operation_revision'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Sets the revision of the operation `id` to `revision`, past the revision
+/// guard, as [`rewrite_plan`] writes past the immutability guard: in one
+/// transaction the guard is disabled, the revision written and the guard
+/// enabled `ALWAYS` again. No write of the service leaves an operation at
+/// such a revision.
+async fn set_revision(pool: &PgPool, id: &str, revision: i64) {
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "ALTER TABLE administrative_operation \
+         DISABLE TRIGGER administrative_operation_revision",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    let done = sqlx::query("UPDATE administrative_operation SET revision = $2 WHERE id = $1")
+        .bind(id)
+        .bind(revision)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{id}");
+    sqlx::query(
+        "ALTER TABLE administrative_operation \
+         ENABLE ALWAYS TRIGGER administrative_operation_revision",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(revision_guard(pool).await, "A");
+    assert_eq!(operation(pool, id).await.revision, revision);
+}
+
 /// The SQLSTATE of a database error.
 fn sqlstate(err: &sqlx::Error) -> Option<String> {
     err.as_database_error()
@@ -1736,6 +1782,73 @@ async fn a_plan_written_past_its_guard_is_plan_integrity() {
     .unwrap();
     assert!(policy(&pool).await.widening_second_approver);
     assert_eq!(operation(&pool, "op_a").await.outcome, "applied");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An operation at revision `i64::MAX` (set past the revision guard) has
+/// no next revision: its approve, cancel and reject are each
+/// `PlanIntegrity` and write nothing (no event, no operation, no policy
+/// change). The approve's is decided after the clock sample and the
+/// expiry, as the core's `RevisionOverflow`: past the expiry it is
+/// `NotApprovable(Expired)`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_operation_at_the_largest_revision_is_plan_integrity() {
+    let (db, pool) = seeded().await;
+    let op_1 = pending(&pool, "key_req", "op_1", 1, true).await;
+    pending(&pool, "key_req", "op_2", 1, true).await;
+    let prepared_1 = prepare(&pool, "key_sec1", "op_1").await.unwrap();
+    for op in ["op_1", "op_2"] {
+        set_revision(&pool, op, i64::MAX).await;
+    }
+
+    let before = snapshot(&pool).await;
+    let written_before = written(&pool).await;
+    let clock = TestClock::new(at(10));
+    refused(
+        approve(
+            &pool,
+            "key_sec1",
+            INSTANCE,
+            &prepared_1,
+            &echo(&op_1),
+            &*clock,
+        )
+        .await,
+        "PlanIntegrity",
+    );
+    assert_eq!(clock.samples(), 1);
+    let late = TestClock::new(expiry());
+    refused(
+        approve(
+            &pool,
+            "key_sec1",
+            INSTANCE,
+            &prepared_1,
+            &echo(&op_1),
+            &*late,
+        )
+        .await,
+        "NotApprovable(Expired)",
+    );
+    refused(
+        cancel(&pool, "key_req", INSTANCE, "op_2").await,
+        "PlanIntegrity",
+    );
+    refused(
+        reject(&pool, "key_sec2", INSTANCE, "op_2").await,
+        "PlanIntegrity",
+    );
+    assert_eq!(written(&pool).await, written_before);
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(operation(&pool, "op_1").await.revision, i64::MAX);
+    assert_eq!(operation(&pool, "op_2").await.revision, i64::MAX);
+    let unchanged = policy(&pool).await;
+    assert_eq!(
+        (unchanged.revision, unchanged.widening_second_approver),
+        (1, false)
+    );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

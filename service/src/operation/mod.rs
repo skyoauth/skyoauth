@@ -280,7 +280,10 @@
 //!    [`NotApprovableReason::Expired`], and the savepoint rollback undoes
 //!    the write, so nothing is written. Every lock wait comes before the
 //!    sample; only the append's own waits (the tenant row
-//!    `FOR KEY SHARE` and the audit head) come after it (Limits);
+//!    `FOR KEY SHARE` and the audit head) come after it (Limits). Then the
+//!    operation's next revision: an operation at `i64::MAX` has none, which
+//!    is [`ApprovalError::PlanIntegrity`] (no write leaves one there), and
+//!    the same rollback undoes the write;
 //! 7. through `append_audit_event`: `administrative_operation.approve`
 //!    (the approver as actor, the pending operation as `object_id`, its
 //!    revision and the next), the `approve` operation (the approver, the
@@ -300,7 +303,9 @@
 //! the approve), the actor's rows `FOR SHARE`
 //! ([`authorize_operator_locked`]), the operation row `FOR NO KEY UPDATE`
 //! (consumed or already revoked is [`ApprovalError::NotApprovable`]; an
-//! expired operation may still be revoked), then the audit head: the event
+//! expired operation may still be revoked; one at revision `i64::MAX`,
+//! which has no next revision, is [`ApprovalError::PlanIntegrity`] and
+//! nothing is written), then the audit head: the event
 //! (`administrative_operation.cancel` or `.reject`, the actor, the pending
 //! operation as `object_id`, its revision and the next), the revoking
 //! operation (kind `cancel` or `reject`, its digest and expected revision
@@ -880,8 +885,10 @@ pub enum ApprovalError {
     /// The requester's identity is disabled, its submitting credential is
     /// disabled or revoked, or it no longer holds the kind's role (Q5; D21).
     RequesterNotAuthorized,
-    /// The stored operation does not recompute to its digest, or its plan
-    /// is not the kind's: a data-integrity error, not a client error.
+    /// The stored operation does not recompute to its digest, its plan is
+    /// not the kind's, or it is at revision `i64::MAX`, so an approve, a
+    /// cancel or a reject has no next revision for it: a data-integrity
+    /// error, not a client error.
     PlanIntegrity,
     /// There is no instance security policy row (D18).
     PolicyUnavailable,

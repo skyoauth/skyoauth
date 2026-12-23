@@ -124,11 +124,11 @@ pub enum Refusal {
     /// or another number of objects: the registry's `StaleRevision`.
     StaleRevision,
     /// The operation is at the largest revision, so the approve event and
-    /// the consume have no next one. The service has no such error: its
-    /// `revision + 1` overflows after the clock sample (a panic in a debug
-    /// build; in a release build, the approve event, the first write of its
-    /// step 7, carries the wrapped revision and fails `audit_event`'s check
-    /// that `new_revision >= 1`), and nothing commits.
+    /// the consume have no next one. The service has no error of its own
+    /// for it: it checks the next revision after the clock sample and its
+    /// expiry check, before the first append of its step 7, and refuses
+    /// with its `PlanIntegrity`; its savepoint's rollback undoes its write,
+    /// so nothing is written.
     RevisionOverflow,
 }
 
