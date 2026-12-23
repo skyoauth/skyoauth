@@ -74,7 +74,7 @@ use vstd::prelude::*;
 use crate::bytes::{Order, compare, equal};
 // Specification items, which only the verifier sees.
 #[cfg(verus_keep_ghost)]
-use crate::bytes::{lex_lt, lex_lt_irreflexive, lex_lt_transitive};
+use crate::bytes::{lex_lt, lex_lt_irreflexive, lex_lt_total, lex_lt_transitive};
 #[cfg(verus_keep_ghost)]
 use crate::opaque::views;
 use crate::opaque::{
@@ -1831,138 +1831,330 @@ fn same_activation(a: &ActivationState, b: &ActivationState) -> (same: bool)
     }
 }
 
-/// Whether `list` is ascending byte-wise, repeats allowed.
-fn check_ascending<Kind>(list: &[Opaque<Kind>]) -> (sorted: bool)
-    ensures
-        sorted == ascending(views(list@)),
-{
-    let ghost all = views(list@);
-    if list.is_empty() {
-        return true;
-    }
-    let mut at: usize = 1;
-    while at < list.len()
-        invariant
-            1 <= at <= list@.len(),
-            all == views(list@),
-            forall|i: int| 0 < i < at && i < all.len() ==> !lex_lt(#[trigger] all[i], all[i - 1]),
-        decreases list@.len() - at,
-    {
-        let before = list[at - 1].bytes.as_slice();
-        let item = list[at].bytes.as_slice();
-        assert(all[at - 1] == before@);
-        assert(all[at as int] == item@);
-        if let Order::Greater = compare(before, item) {
-            return false;
-        }
-        proof {
-            lex_lt_asymmetric(before@, item@);
-        }
-        at += 1;
-    }
-    true
+/// "Not after" byte-wise, as the relation `vstd`'s lemmas on sorted
+/// sequences take.
+spec fn not_after() -> spec_fn(Seq<u8>, Seq<u8>) -> bool {
+    |a: Seq<u8>, b: Seq<u8>| !lex_lt(b, a)
 }
 
-/// How many times `list` holds `item`.
-fn count_of<Kind>(list: &[Opaque<Kind>], item: &[u8]) -> (n: usize)
-    ensures
-        n as nat == count(views(list@), item@),
-{
-    let ghost all = views(list@);
-    let mut n: usize = 0;
-    let mut at: usize = 0;
-    while at < list.len()
-        invariant
-            at <= list@.len(),
-            all == views(list@),
-            n <= at,
-            n as nat == count(all.take(at as int), item@),
-        decreases list@.len() - at,
-    {
-        assert(all.take(at + 1).drop_last() =~= all.take(at as int));
-        assert(all[at as int] == list@[at as int].bytes@);
-        if equal(list[at].bytes.as_slice(), item) {
-            n += 1;
-        }
-        at += 1;
-    }
-    assert(all.take(all.len() as int) =~= all);
-    n
-}
-
-proof fn count_absent(list: Seq<Seq<u8>>, item: Seq<u8>)
+/// "Not after" is transitive.
+proof fn not_after_transitive(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
     requires
-        !list.contains(item),
+        !lex_lt(b, a),
+        !lex_lt(c, b),
     ensures
-        count(list, item) == 0,
+        !lex_lt(c, a),
+{
+    lex_lt_total(b, c);
+    if lex_lt(c, a) && lex_lt(b, c) {
+        lex_lt_transitive(b, c, a);
+    }
+}
+
+/// "Not after" is a total order.
+proof fn not_after_total()
+    ensures
+        vstd::relations::total_ordering(not_after()),
+{
+    let le = not_after();
+    assert forall|a: Seq<u8>| #[trigger] le(a, a) by {
+        lex_lt_irreflexive(a);
+    }
+    assert forall|a: Seq<u8>, b: Seq<u8>|
+        #[trigger] le(a, b) && #[trigger] le(b, a) implies a == b by {
+        lex_lt_total(a, b);
+    }
+    assert forall|a: Seq<u8>, b: Seq<u8>, c: Seq<u8>|
+        #[trigger] le(a, b) && #[trigger] le(b, c) implies le(a, c) by {
+        not_after_transitive(a, b, c);
+    }
+    assert forall|a: Seq<u8>, b: Seq<u8>| #[trigger] le(a, b) || #[trigger] le(b, a) by {
+        lex_lt_asymmetric(a, b);
+    }
+}
+
+/// In an ascending list, no string is before an earlier one.
+proof fn ascending_pair(list: Seq<Seq<u8>>, i: int, j: int)
+    requires
+        ascending(list),
+        0 <= i <= j < list.len(),
+    ensures
+        !lex_lt(list[j], list[i]),
+    decreases j - i,
+{
+    if i == j {
+        lex_lt_irreflexive(list[i]);
+    } else {
+        ascending_pair(list, i, j - 1);
+        assert(!lex_lt(list[j], list[j - 1]));
+        not_after_transitive(list[i], list[j - 1], list[j]);
+    }
+}
+
+/// An ascending list is sorted by "not after", as `vstd` states sorted.
+proof fn ascending_sorted_by(list: Seq<Seq<u8>>)
+    requires
+        ascending(list),
+    ensures
+        vstd::relations::sorted_by(list, not_after()),
+{
+    let le = not_after();
+    assert forall|i: int, j: int| 0 <= i < j < list.len() implies #[trigger] le(list[i], list[j]) by {
+        ascending_pair(list, i, j);
+    }
+}
+
+/// How many times `list` holds `item` is `item`'s count in `list`'s
+/// multiset.
+proof fn count_in_multiset(list: Seq<Seq<u8>>, item: Seq<u8>)
+    ensures
+        count(list, item) == list.to_multiset().count(item),
     decreases list.len(),
 {
+    broadcast use vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms;
+
     if list.len() > 0 {
-        assert(list.last() == list[list.len() - 1]);
-        assert(!list.drop_last().contains(item)) by {
-            if list.drop_last().contains(item) {
-                let k = choose|k: int| 0 <= k < list.drop_last().len() && list.drop_last()[k] == item;
-                assert(list[k] == item);
-            }
-        }
-        count_absent(list.drop_last(), item);
+        count_in_multiset(list.drop_last(), item);
+        assert(list.drop_last().push(list.last()) =~= list);
     }
 }
 
+/// Lists that hold each string as many times have the same multiset.
+proof fn same_counts(a: Seq<Seq<u8>>, b: Seq<Seq<u8>>)
+    requires
+        forall|item: Seq<u8>| #[trigger] count(a, item) == count(b, item),
+    ensures
+        a.to_multiset() == b.to_multiset(),
+{
+    assert forall|item: Seq<u8>|
+        #[trigger] a.to_multiset().count(item) == b.to_multiset().count(item) by {
+        count_in_multiset(a, item);
+        count_in_multiset(b, item);
+        assert(count(a, item) == count(b, item));
+    }
+    assert(a.to_multiset() =~= b.to_multiset());
+}
+
+/// The byte-sorted copy of `planned` is unique: `written`, if it is one,
+/// is `sorted`, any ascending list of `planned`'s strings, each as many
+/// times.
+proof fn sorted_copy_unique(written: Seq<Seq<u8>>, planned: Seq<Seq<u8>>, sorted: Seq<Seq<u8>>)
+    requires
+        sorted_copy(written, planned),
+        ascending(sorted),
+        sorted.to_multiset() == planned.to_multiset(),
+    ensures
+        written == sorted,
+{
+    same_counts(written, planned);
+    not_after_total();
+    ascending_sorted_by(written);
+    ascending_sorted_by(sorted);
+    vstd::seq_lib::lemma_sorted_unique(written, sorted, not_after());
+}
+
+/// The strings of a list of byte slices.
+spec fn slice_views(list: Seq<&[u8]>) -> Seq<Seq<u8>> {
+    Seq::new(list.len(), |i: int| list[i]@)
+}
+
+/// The strings of two ascending lists in one ascending list, each as many
+/// times as in both together.
+fn merge<'a>(left: &[&'a [u8]], right: &[&'a [u8]]) -> (merged: Vec<&'a [u8]>)
+    requires
+        ascending(slice_views(left@)),
+        ascending(slice_views(right@)),
+    ensures
+        ascending(slice_views(merged@)),
+        slice_views(merged@).to_multiset() == slice_views(left@).to_multiset().add(
+            slice_views(right@).to_multiset(),
+        ),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms;
+
+    let ghost l = slice_views(left@);
+    let ghost r = slice_views(right@);
+    let mut merged: Vec<&'a [u8]> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    proof {
+        assert(l.take(0) =~= Seq::<Seq<u8>>::empty());
+        assert(r.take(0) =~= Seq::<Seq<u8>>::empty());
+        assert(slice_views(merged@) =~= Seq::<Seq<u8>>::empty());
+        assert(slice_views(merged@).to_multiset() =~= l.take(0).to_multiset().add(
+            r.take(0).to_multiset(),
+        ));
+    }
+    while i < left.len() || j < right.len()
+        invariant
+            i <= left@.len(),
+            j <= right@.len(),
+            l == slice_views(left@),
+            r == slice_views(right@),
+            ascending(l),
+            ascending(r),
+            ascending(slice_views(merged@)),
+            slice_views(merged@).to_multiset() == l.take(i as int).to_multiset().add(
+                r.take(j as int).to_multiset(),
+            ),
+            0 < merged@.len() && i < left@.len() ==> !lex_lt(
+                l[i as int],
+                slice_views(merged@).last(),
+            ),
+            0 < merged@.len() && j < right@.len() ==> !lex_lt(
+                r[j as int],
+                slice_views(merged@).last(),
+            ),
+        decreases left@.len() + right@.len() - i - j,
+    {
+        let ghost before = slice_views(merged@);
+        // The left one first among equal strings.
+        let from_left = if i == left.len() {
+            false
+        } else if j == right.len() {
+            true
+        } else {
+            !matches!(compare(right[j], left[i]), Order::Less)
+        };
+        if from_left {
+            merged.push(left[i]);
+            proof {
+                assert(slice_views(merged@) =~= before.push(l[i as int]));
+                assert(l.take(i + 1) =~= l.take(i as int).push(l[i as int]));
+                vstd::seq_lib::to_multiset_build(before, l[i as int]);
+                vstd::seq_lib::to_multiset_build(l.take(i as int), l[i as int]);
+                assert(slice_views(merged@).to_multiset() =~= l.take(i + 1).to_multiset().add(
+                    r.take(j as int).to_multiset(),
+                ));
+                if i + 1 < l.len() {
+                    assert(!lex_lt(l[i + 1], l[i as int]));
+                }
+                if j < r.len() {
+                    lex_lt_irreflexive(l[i as int]);
+                    lex_lt_asymmetric(l[i as int], r[j as int]);
+                }
+            }
+            i += 1;
+        } else {
+            merged.push(right[j]);
+            proof {
+                assert(slice_views(merged@) =~= before.push(r[j as int]));
+                assert(r.take(j + 1) =~= r.take(j as int).push(r[j as int]));
+                vstd::seq_lib::to_multiset_build(before, r[j as int]);
+                vstd::seq_lib::to_multiset_build(r.take(j as int), r[j as int]);
+                assert(slice_views(merged@).to_multiset() =~= l.take(i as int).to_multiset().add(
+                    r.take(j + 1).to_multiset(),
+                ));
+                if j + 1 < r.len() {
+                    assert(!lex_lt(r[j + 1], r[j as int]));
+                }
+                if i < l.len() {
+                    lex_lt_asymmetric(r[j as int], l[i as int]);
+                }
+            }
+            j += 1;
+        }
+    }
+    proof {
+        assert(l.take(l.len() as int) =~= l);
+        assert(r.take(r.len() as int) =~= r);
+    }
+    merged
+}
+
+/// The strings of `list` from `start` to `end` in ascending byte order,
+/// each as many times: a merge sort, O(n log n) comparisons.
+fn sort_views<'a, Kind>(
+    list: &'a [Opaque<Kind>],
+    start: usize,
+    end: usize,
+) -> (sorted: Vec<&'a [u8]>)
+    requires
+        start <= end <= list@.len(),
+    ensures
+        ascending(slice_views(sorted@)),
+        slice_views(sorted@).to_multiset() == views(
+            list@.subrange(start as int, end as int),
+        ).to_multiset(),
+    decreases end - start,
+{
+    if end - start <= 1 {
+        let mut sorted: Vec<&'a [u8]> = Vec::new();
+        if start < end {
+            sorted.push(list[start].bytes.as_slice());
+        }
+        assert(slice_views(sorted@) =~= views(list@.subrange(start as int, end as int)));
+        return sorted;
+    }
+    let middle = start + (end - start) / 2;
+    let left = sort_views(list, start, middle);
+    let right = sort_views(list, middle, end);
+    proof {
+        let front = list@.subrange(start as int, middle as int);
+        let back = list@.subrange(middle as int, end as int);
+        assert(views(list@.subrange(start as int, end as int)) =~= views(front) + views(back));
+        vstd::seq_lib::lemma_multiset_commutative(views(front), views(back));
+    }
+    merge(left.as_slice(), right.as_slice())
+}
+
+/// Whether `written` is the byte-sorted copy of `planned`: `planned`
+/// sorted (O(n log n) comparisons), then compared with `written` string by
+/// string. The sorted copy is unique, so `written` is it exactly when it is
+/// equal to the sorted `planned`.
 fn check_sorted_copy<Kind>(written: &[Opaque<Kind>], planned: &[Opaque<Kind>]) -> (same: bool)
     ensures
         same == sorted_copy(views(written@), views(planned@)),
 {
     let ghost w = views(written@);
     let ghost p = views(planned@);
-    if !check_ascending(written) {
+    if written.len() != planned.len() {
+        proof {
+            if sorted_copy(w, p) {
+                same_counts(w, p);
+                vstd::seq_lib::to_multiset_len(w);
+                vstd::seq_lib::to_multiset_len(p);
+            }
+        }
         return false;
+    }
+    let sorted_planned = sort_views(planned, 0, planned.len());
+    let sorted = sorted_planned.as_slice();
+    let ghost s = slice_views(sorted@);
+    proof {
+        assert(planned@.subrange(0, planned@.len() as int) =~= planned@);
+        vstd::seq_lib::to_multiset_len(s);
+        vstd::seq_lib::to_multiset_len(p);
     }
     let mut at: usize = 0;
     while at < written.len()
         invariant
             at <= written@.len(),
+            written@.len() == sorted@.len(),
             w == views(written@),
             p == views(planned@),
-            forall|k: int| 0 <= k < at ==> count(w, #[trigger] w[k]) == count(p, w[k]),
+            s == slice_views(sorted@),
+            ascending(s),
+            s.to_multiset() == p.to_multiset(),
+            forall|k: int| 0 <= k < at ==> w[k] == s[k],
         decreases written@.len() - at,
     {
-        let item = written[at].bytes.as_slice();
-        assert(w[at as int] == item@);
-        if count_of(written, item) != count_of(planned, item) {
-            return false;
-        }
-        at += 1;
-    }
-    let mut at: usize = 0;
-    while at < planned.len()
-        invariant
-            at <= planned@.len(),
-            w == views(written@),
-            p == views(planned@),
-            forall|k: int| 0 <= k < written@.len() ==> count(w, #[trigger] w[k]) == count(p, w[k]),
-            forall|k: int| 0 <= k < at ==> count(w, #[trigger] p[k]) == count(p, p[k]),
-        decreases planned@.len() - at,
-    {
-        let item = planned[at].bytes.as_slice();
-        assert(p[at as int] == item@);
-        if count_of(written, item) != count_of(planned, item) {
+        assert(w[at as int] == written@[at as int].bytes@);
+        if !equal(written[at].bytes.as_slice(), sorted[at]) {
+            proof {
+                if sorted_copy(w, p) {
+                    sorted_copy_unique(w, p, s);
+                }
+            }
             return false;
         }
         at += 1;
     }
     proof {
+        assert(w =~= s);
         assert forall|item: Seq<u8>| #[trigger] count(w, item) == count(p, item) by {
-            if w.contains(item) {
-                let k = choose|k: int| 0 <= k < w.len() && w[k] == item;
-                assert(count(w, w[k]) == count(p, w[k]));
-            } else if p.contains(item) {
-                let k = choose|k: int| 0 <= k < p.len() && p[k] == item;
-                assert(count(w, p[k]) == count(p, p[k]));
-            } else {
-                count_absent(w, item);
-                count_absent(p, item);
-            }
+            count_in_multiset(w, item);
+            count_in_multiset(p, item);
         }
     }
     true
