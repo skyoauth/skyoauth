@@ -29,16 +29,19 @@
 //! bootstraps the instance, or adopts one the test bootstrapped, and writes
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
-//! and A49 wire tests and of `demo::m1a_6` and `demo::m1a_4`: the wire error catalogue
+//! and A49 wire tests, of `security::a32_binary_forged` and of `demo::m1a_6` and
+//! `demo::m1a_4`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
-//! of the A48 and A65 tests, of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
+//! of the A48 and A65 tests, of the A43 tests of the admin writers
+//! (`security::a43_admin`), of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
 //! which reads the audit head only) with their helpers, of the A32 tests over
-//! the local socket (`security::a32_local`) and of
+//! the local socket (`security::a32_local`, `security::binary_local_fixture`
+//! and the `security::a32_binary*` modules) and of
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. `security::tls_fixture`
-//! is a helper module of the A22, A48 and A49 tests over real mutual TLS
-//! (`security::a22_tls`, `security::a22_tls_writes`,
+//! is a helper module of the A22, A32, A48 and A49 tests over real mutual TLS
+//! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
 //! `security::a48_tls`,
 //! `security::a49_tls`) and of the A05 and A54
@@ -51,10 +54,16 @@
 //! connection, and the comparison of a TLS answer with the oneshot one.
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
 //! a helper module of the A32 tests over the real local socket
-//! (`security::a32_local`): the service's `LocalTransport` served on a Unix
-//! socket in a private directory on a test's database, and the
-//! `skyoauth-operator` library's checked `LocalClient` of it; a copy, not a
+//! (`security::a32_local`, `security::binary_local_fixture`): the service's
+//! `LocalTransport` served on a Unix socket in a private directory on a
+//! test's database, the `skyoauth-operator` library's checked `LocalClient`
+//! of it and the key and raw-exchange helpers both use; a copy, not a
 //! move, of the socket-server fixture of `harness::local_client_round_trip`.
+//! `security::binary_local_fixture` (the same targets) is the stage of the
+//! A32 tests with the built `skyoauth-operator` (`security::a32_binary`,
+//! `_bootstrap`, `_recovery` and `_forged`): the transport and the admin
+//! listener on one database, the operator's workstation for the local
+//! commands and the stored-state checks.
 //! `security::binary_tenant_fixture` (the same targets) is the stage of the
 //! A22 tests of a tenant's writes with the built `skyoauth-operator`
 //! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
@@ -346,6 +355,48 @@ mod security {
     mod a29;
     #[path = "a32.rs"]
     mod a32;
+    // Run the built operator binary against the local transport and the
+    // admin listener: the same targets as `harness::local_client_round_trip`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_binary.rs"]
+    mod a32_binary;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_binary_bootstrap.rs"]
+    mod a32_binary_bootstrap;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_binary_forged.rs"]
+    mod a32_binary_forged;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_binary_recovery.rs"]
+    mod a32_binary_recovery;
     // Binds the service's local transport on a socket: the same targets as
     // `harness::local_client_round_trip`, below.
     #[cfg(all(
@@ -364,6 +415,8 @@ mod security {
     mod a38;
     #[path = "a43.rs"]
     mod a43;
+    #[path = "a43_admin.rs"]
+    mod a43_admin;
     #[path = "a48.rs"]
     mod a48;
     #[path = "a48_tls.rs"]
@@ -384,6 +437,17 @@ mod security {
     mod a54_wire;
     #[path = "a65.rs"]
     mod a65;
+    // The stage of the `a32_binary*` modules: the same targets.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "binary_local_fixture.rs"]
+    mod binary_local_fixture;
     // The stage of the `a22_binary_writes*` and `a22_binary_egress` modules:
     // the same targets.
     #[cfg(all(
