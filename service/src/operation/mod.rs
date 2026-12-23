@@ -416,6 +416,8 @@ pub(crate) mod egress_plan;
 pub(crate) mod grant_plan;
 pub(crate) mod keyset_plan;
 pub(crate) mod operator_plan;
+#[cfg(test)]
+mod pilot;
 mod read;
 pub(crate) mod source_plan;
 mod toggle;

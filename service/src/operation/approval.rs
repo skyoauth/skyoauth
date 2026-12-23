@@ -1884,6 +1884,71 @@ async fn revoke_steps(
     Ok(())
 }
 
+/// What the core pilot ([`super::pilot`], test builds only) shares with the
+/// approve of a grant create: the statements and checks of its steps 2 and
+/// 4 that read the operation, and the parts of a [`PreparedApproval`] it
+/// compares. Each forwards to the private item it names, unchanged.
+#[cfg(test)]
+pub(super) mod pilot_shared {
+    use super::{
+        ApprovalError, ApprovalScope, AuthorizedOperator, CreateGrantPlan, JsonObject,
+        OperationKind, OperatorRequest, Payload, PgExecutor, PreparedApproval, RequestDigest,
+        SystemTime,
+    };
+    use crate::persistence::registry::AdministrativeOperation;
+
+    /// The `kind` of an approval's operation row.
+    pub(in crate::operation) const APPROVE_KIND: &str = super::APPROVE_KIND;
+    /// The action of an approval's event.
+    pub(in crate::operation) const APPROVE_ACTION: &str = super::APPROVE_ACTION;
+
+    /// The operation's header, read without a lock, and the approver's
+    /// checks of step 2 on it (scope, self-approval, kind): the tenant, the
+    /// requester and the kind.
+    pub(in crate::operation) async fn checked_header<'e>(
+        executor: impl PgExecutor<'e>,
+        id: &str,
+        scope: ApprovalScope<'_>,
+        approver: &AuthorizedOperator,
+    ) -> Result<(Option<String>, String, OperationKind), ApprovalError> {
+        let header = super::read_header(executor, id).await?;
+        let (kind, _, _) = header.check_approver(scope, approver)?;
+        Ok((header.tenant_id, header.actor_id, kind))
+    }
+
+    /// Step 2's read of the plan once the approver is authorized.
+    pub(in crate::operation) async fn read_plan<'e>(
+        executor: impl PgExecutor<'e>,
+        id: &str,
+    ) -> Result<(Vec<u8>, JsonObject), ApprovalError> {
+        super::read_plan(executor, id).await
+    }
+
+    /// The approver's request: instance `security_admin`.
+    pub(in crate::operation) fn approver_request(public_identity: &str) -> OperatorRequest<'_> {
+        super::approver_request(public_identity)
+    }
+
+    /// The digest recomputed from the stored row.
+    pub(in crate::operation) fn recompute(
+        row: &AdministrativeOperation,
+        expires_at: SystemTime,
+    ) -> Result<RequestDigest, ApprovalError> {
+        super::recompute(row, expires_at)
+    }
+
+    /// The digest and the grant create plan the preparation read, or `None`
+    /// for another kind.
+    pub(in crate::operation) fn grant_create(
+        prepared: &PreparedApproval,
+    ) -> Option<(&RequestDigest, &CreateGrantPlan)> {
+        match &prepared.payload {
+            Payload::ServiceGrantCreate(plan) => Some((&prepared.request_digest, plan)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
