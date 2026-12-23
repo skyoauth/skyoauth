@@ -1349,6 +1349,7 @@ async fn approve_grant_create(
         target_service_id: plan.target_service_id.as_deref(),
         allowed_binding_ids: &plan.allowed_binding_ids,
         resource_server_ids: &plan.resource_server_ids,
+        scopes: Some(&new.scopes),
     };
     let references = check_grant_references(transaction, &names, true)
         .await

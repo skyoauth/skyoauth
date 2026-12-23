@@ -541,9 +541,10 @@ async fn check_stored_room(
 const TENANT_DISABLED: &str = "SELECT status <> 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
 
 /// The assignment rows of [`check_grant_references`]' step 1: the
-/// resource server and status of each assignment of `$2` in the tenant
-/// `$1`, `FOR SHARE`, in the `0005` order.
-const GRANT_ASSIGNMENTS: &str = "SELECT resource_server_id, status FROM audience_tenant_assignment \
+/// resource server, status and `allowed_scopes` of each assignment of `$2`
+/// in the tenant `$1`, `FOR SHARE`, in the `0005` order.
+const GRANT_ASSIGNMENTS: &str = "SELECT resource_server_id, status, allowed_scopes \
+     FROM audience_tenant_assignment \
      WHERE tenant_id = $1 AND resource_server_id = ANY($2) \
      ORDER BY id COLLATE \"C\" FOR SHARE";
 
@@ -1901,6 +1902,7 @@ pub async fn create_service_grant(
                     target_service_id: new.target_service_id.as_deref(),
                     allowed_binding_ids: &new.allowed_binding_ids,
                     resource_server_ids: &new.resource_server_ids,
+                    scopes: None,
                 };
                 let references = check_grant_references(transaction, &names, false).await?;
                 let id = request.ids.new_id(IdKind::ServiceGrant)?;
@@ -1957,6 +1959,9 @@ pub(crate) struct GrantNames<'a> {
     pub(crate) target_service_id: Option<&'a str>,
     pub(crate) allowed_binding_ids: &'a [String],
     pub(crate) resource_server_ids: &'a [String],
+    /// The grant's `scopes`, which the approve checks against the
+    /// assignments' `allowed_scopes`; `None` at the request.
+    pub(crate) scopes: Option<&'a [String]>,
 }
 
 /// The stored objects a grant create names, as [`check_grant_references`]
@@ -2092,7 +2097,9 @@ fn check_answer_at(
 ///    (`service_grant_resource_server_assignment_active`). The mode is the
 ///    order's intent, not a guard: the approve reads them again and the
 ///    insert's `0010` guard locks them again, so a weaker mode changes when
-///    an assignment disable waits, not the outcome (no test pins it);
+///    an assignment disable waits, not the outcome (no test pins it). At
+///    the approve, then, a scope of the grant in no assignment's
+///    `allowed_scopes` is the check `service_grant_scope_assigned`;
 /// 2. the actor, without a lock: no workload principal of the tenant is the
 ///    foreign key `service_grant_actor_principal_id_fkey`; the target, a
 ///    service identity of the tenant (`service_grant_target_service_id_fkey`
@@ -2115,15 +2122,15 @@ pub(crate) async fn check_grant_references(
     approve: bool,
 ) -> Result<GrantReferences, AdminWriteError> {
     let tenant_id = names.tenant_id;
-    let assignments: Vec<(String, String)> = sqlx::query_as(GRANT_ASSIGNMENTS)
+    let assignments: Vec<(String, String, Json<Vec<String>>)> = sqlx::query_as(GRANT_ASSIGNMENTS)
         .bind(tenant_id)
         .bind(names.resource_server_ids)
         .fetch_all(&mut **transaction)
         .await?;
     for server_id in names.resource_server_ids {
-        match assignments.iter().find(|(id, _)| id == server_id) {
+        match assignments.iter().find(|(id, _, _)| id == server_id) {
             None => return Err(foreign_key("service_grant_resource_server_assignment_fkey")),
-            Some((_, status)) if status != Status::Enabled.as_str() => {
+            Some((_, status, _)) if status != Status::Enabled.as_str() => {
                 return Err(RegistryError::Invariant {
                     kind: InvariantKind::AssignmentActive,
                     constraint: Some("service_grant_resource_server_assignment_active"),
@@ -2132,6 +2139,18 @@ pub(crate) async fn check_grant_references(
             }
             Some(_) => {}
         }
+    }
+    let unassigned = names.scopes.unwrap_or_default().iter().any(|scope| {
+        !assignments
+            .iter()
+            .any(|(_, _, Json(allowed))| allowed.contains(scope))
+    });
+    if unassigned {
+        return Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: Some("service_grant_scope_assigned"),
+        }
+        .into());
     }
     match registry::get_principal(&mut **transaction, tenant_id, names.actor_principal_id).await {
         Ok(actor) if actor.kind == PrincipalKind::Workload => {}

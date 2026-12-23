@@ -18,7 +18,9 @@
 //! cannot be decoded; the policy's arms (the gate off,
 //! `single_actor_mode`); a pending request refused in a disabled tenant,
 //! and a pending create refused by its own reads (a binding of another
-//! actor, a disabled assignment), each queuing nothing; a pending create's
+//! actor, a disabled assignment), each queuing nothing; the approve's
+//! refusal of a grant scope that no assignment of its audiences allows,
+//! and the order of that refusal among the approve's reads; a pending create's
 //! hold on the bindings it names; and the lock order through the real request and approve: the tenant
 //! row `FOR SHARE` once, before the domain rows, so that a request, an
 //! approve, a binding delete and a tenant status write wait for each other
@@ -1930,6 +1932,199 @@ async fn a_pending_create_refuses_a_foreign_binding_or_a_disabled_assignment() {
         assert_eq!(snapshot(&pool).await, before, "{expected}");
     }
     assert_eq!(operations(&pool).await, 0);
+    db.drop([pool]).await;
+}
+
+/// The approve's refusal of a grant scope that no assignment of the
+/// grant's audiences allows.
+const UNASSIGNED: &str = "Grant(Registry(Invariant { kind: Check, \
+     constraint: Some(\"service_grant_scope_assigned\") }))";
+
+/// [`direct`] with `scopes` on the audiences `servers`.
+fn scoped(name: &str, scopes: &[&str], servers: &[&str]) -> Write {
+    Write::Create(GrantCreate {
+        scopes: strings(scopes),
+        resource_server_ids: strings(servers),
+        ..direct(name)
+    })
+}
+
+/// Sets the `allowed_scopes` of the assignment `id` to `scopes`, as an
+/// assignment write would.
+async fn allow(pool: &PgPool, id: &str, scopes: &[&str]) {
+    let set = format!("allowed_scopes = '{}'", json!(scopes));
+    moved(pool, "audience_tenant_assignment", id, &set).await;
+}
+
+/// A queued create naming a scope that no assignment of its audiences
+/// allows (`deploy:write`; both assignments allow `read` alone) is refused
+/// at the approve, 409 `not_approvable`: nothing is written and it stays
+/// pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_scope_in_no_assignment_is_refused_at_the_approve() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(41);
+    let write = scoped("grant-u", &["read", "deploy:write"], &["rs_1", "rs_3"]);
+    let queued = pending(&pool, &ids, &write).await;
+    let prepared = prepare(&pool, KEY_SEC2, &queued.id).await.unwrap();
+    let grants = grant_rows(&pool).await;
+    assert_refused_and_pending(
+        &pool,
+        &[(&queued, &prepared)],
+        UNASSIGNED,
+        (409, "not_approvable"),
+    )
+    .await;
+    assert_eq!(grant_rows(&pool).await, grants);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A scope that only one of the grant's two assignments allows is enough:
+/// the approve applies the grant.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_scope_allowed_by_one_of_two_assignments_is_approved() {
+    let (db, pool) = seeded().await;
+    allow(&pool, "ata_1", &["read", "deploy:write"]).await;
+    let ids = SequentialIds::with_seed(42);
+    let write = scoped("grant-one", &["read", "deploy:write"], &["rs_1", "rs_3"]);
+    let queued = pending(&pool, &ids, &write).await;
+    let row = applied_grant(prepare_and_approve(&pool, &queued).await);
+    assert_eq!(row.scopes, strings(&["read", "deploy:write"]));
+    assert_eq!(operation(&pool, &queued.id).await.outcome, "applied");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The grant's scopes may be split across its assignments, each scope
+/// allowed by a different one: the approve applies the grant.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn scopes_split_across_the_assignments_are_approved() {
+    let (db, pool) = seeded().await;
+    allow(&pool, "ata_1", &["deploy:write"]).await;
+    let ids = SequentialIds::with_seed(43);
+    let write = scoped("grant-split", &["read", "deploy:write"], &["rs_1", "rs_3"]);
+    let queued = pending(&pool, &ids, &write).await;
+    let row = applied_grant(prepare_and_approve(&pool, &queued).await);
+    assert_eq!(row.scopes, strings(&["read", "deploy:write"]));
+    assert_eq!(operation(&pool, &queued.id).await.outcome, "applied");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An assignment whose `allowed_scopes` were narrowed after the request
+/// no longer allows a scope of the grant: the approve is refused, nothing
+/// is written and it stays pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_assignment_narrowed_after_the_request_refuses_the_approve() {
+    let (db, pool) = seeded().await;
+    allow(&pool, "ata_1", &["read", "deploy:write"]).await;
+    let ids = SequentialIds::with_seed(44);
+    let write = scoped("grant-narrowed", &["read", "deploy:write"], &["rs_1"]);
+    let queued = pending(&pool, &ids, &write).await;
+    let prepared = prepare(&pool, KEY_SEC2, &queued.id).await.unwrap();
+    allow(&pool, "ata_1", &["read"]).await;
+    assert_refused_and_pending(
+        &pool,
+        &[(&queued, &prepared)],
+        UNASSIGNED,
+        (409, "not_approvable"),
+    )
+    .await;
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The order of the approve's refusals around the scope check: a missing
+/// assignment, then a disabled one, before it; it before an actor that is
+/// no workload principal (a plan naming `svc_1` as the actor, which no
+/// request writes). Each is fixed in turn to reach the next; nothing is
+/// written and the operation stays pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_scope_check_follows_the_assignments_and_precedes_the_actor() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(45);
+    let write = scoped("grant-order", &["read", "deploy:write"], &["rs_1", "rs_3"]);
+    let queued = pending(&pool, &ids, &write).await;
+    let mut plan = operation(&pool, &queued.id).await.immutable_plan;
+    plan["actor_principal_id"] = json!("svc_1");
+    let echoed = rewrite_plan(&pool, &queued.id, plan).await;
+    let prepared = prepare(&pool, KEY_SEC2, &queued.id).await.unwrap();
+    let refused_with = async |expected: &str| {
+        let before = snapshot(&pool).await;
+        let result = approve(&pool, KEY_SEC2, &prepared, &echoed, 10).await;
+        let err = result.as_ref().unwrap_err();
+        assert_eq!(wire(&from_approval(err)), (409, "not_approvable"));
+        refused(result, expected);
+        assert_eq!(operation(&pool, &queued.id).await.outcome, "pending");
+        assert_eq!(snapshot(&pool).await, before, "{expected}");
+    };
+
+    // `ata_3` deleted, past its guard.
+    let mut transaction = pool.begin().await.unwrap();
+    for statement in [
+        "ALTER TABLE audience_tenant_assignment \
+         DISABLE TRIGGER audience_tenant_assignment_no_delete",
+        "DELETE FROM audience_tenant_assignment WHERE id = 'ata_3'",
+        "ALTER TABLE audience_tenant_assignment \
+         ENABLE ALWAYS TRIGGER audience_tenant_assignment_no_delete",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+    refused_with(
+        "Grant(Registry(Invariant { kind: ForeignKey, \
+         constraint: Some(\"service_grant_resource_server_assignment_fkey\") }))",
+    )
+    .await;
+
+    // `ata_3` again, disabled.
+    registry::test_support::create_audience_tenant_assignment(
+        &pool,
+        &NewAudienceTenantAssignment {
+            id: "ata_3".into(),
+            resource_server_id: "rs_3".into(),
+            tenant_id: "ten_a".into(),
+            allowed_profiles: vec![Profile::Wif],
+            allowed_scopes: strings(&["read"]),
+            constraint_versions: vec![],
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    refused_with(
+        "Grant(Registry(Invariant { kind: AssignmentActive, \
+         constraint: Some(\"service_grant_resource_server_assignment_active\") }))",
+    )
+    .await;
+
+    // Enabled, it still allows `read` alone.
+    moved(
+        &pool,
+        "audience_tenant_assignment",
+        "ata_3",
+        "status = 'enabled'",
+    )
+    .await;
+    refused_with(UNASSIGNED).await;
+
+    // Allowing `deploy:write` leaves the actor's refusal.
+    allow(&pool, "ata_3", &["read", "deploy:write"]).await;
+    refused_with(
+        "Grant(Registry(Invariant { kind: ForeignKey, \
+         constraint: Some(\"service_grant_actor_principal_id_fkey\") }))",
+    )
+    .await;
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
 
