@@ -148,25 +148,15 @@ fn toggle<'a>(on: &'a str, revision: &'a str, more: &[&'a str]) -> Vec<&'a str> 
     flags
 }
 
-/// The `(action, actor, outcome)` of each event appended after `after`.
-async fn events(tenancy: &Tenancy, after: i64) -> Vec<(String, String, String)> {
-    appended(&tenancy.stage, after)
-        .await
-        .into_iter()
-        .map(|(action, actor, _, outcome)| (action, actor, outcome))
-        .collect()
-}
-
-/// `adm_<OTHER>`'s one `instance_security_policy.update` event,
-/// `success_single_actor`.
-fn single_actor_event() -> Vec<(String, String, String)> {
-    let (action, actor, _, outcome) = event_of(
+/// `adm_<OTHER>`'s one `instance_security_policy.update` event on the
+/// instance, `success_single_actor`.
+fn single_actor_event() -> [(String, String, String, String); 1] {
+    [event_of(
         "instance_security_policy.update",
         OTHER,
-        "",
+        INSTANCE_ID,
         "success_single_actor",
-    );
-    vec![(action, actor, outcome)]
+    )]
 }
 
 /// The tables a toggle applied at once changes.
@@ -177,6 +167,34 @@ fn applied_tables() -> [String; 3] {
         "instance_security_policy",
     ]
     .map(str::to_owned)
+}
+
+/// `run`, made with `--verbose`, is `remote COMMAND` refused `forbidden` at
+/// its own request: the instance read answered 200, then the command's
+/// request answered 403 (the step lines, `operator`'s `Step`), and apart
+/// from the step lines the output is the refusal's.
+#[track_caller]
+fn assert_refused_at_the_request(run: Run, command: &str, who: &str) {
+    const STEP: &str = "skyoauth-operator: step: ";
+    let (steps, rest): (Vec<&str>, Vec<&str>) = run
+        .stderr
+        .split_inclusive('\n')
+        .partition(|line| line.starts_with(STEP));
+    let steps: Vec<&str> = steps
+        .iter()
+        .map(|line| line[STEP.len()..].trim_end())
+        .skip_while(|step| *step != "instance read")
+        .collect();
+    assert_eq!(
+        steps,
+        ["instance read", "response 200", "request", "response 403"],
+        "{who}: {run:?}"
+    );
+    let without = Run {
+        stderr: rest.concat(),
+        ..run
+    };
+    assert_eq!(without, refused(command, "forbidden"), "{who}");
 }
 
 /// Exit 0, `stdout`, nothing on standard error.
@@ -250,7 +268,7 @@ async fn a22_pos_the_binary_toggle_applies_at_once_under_single_actor_mode_and_i
         changed_tables(&before, &ledger(&stage.pool).await),
         applied_tables()
     );
-    assert_eq!(events(&tenancy, before.head).await, single_actor_event());
+    assert_eq!(appended(stage, before.head).await, single_actor_event());
 
     let before = ledger(&stage.pool).await;
     let run = tenancy.other.run(&UPDATE, &toggle("false", "2", &[]));
@@ -269,7 +287,7 @@ async fn a22_pos_the_binary_toggle_applies_at_once_under_single_actor_mode_and_i
         changed_tables(&before, &ledger(&stage.pool).await),
         applied_tables()
     );
-    assert_eq!(events(&tenancy, before.head).await, single_actor_event());
+    assert_eq!(appended(stage, before.head).await, single_actor_event());
 
     mirror(&tenancy, false, 2).await;
     let (_, mirrored) = policy(&tenancy).await;
@@ -344,7 +362,8 @@ async fn a22_neg_the_binary_toggle_at_a_stale_revision_is_refused_in_either_mode
 /// instance `auditor`'s ...)"): `ten_a`'s `trust_admin` (`REQUESTER`, whose
 /// instance read succeeds: any binding counts) and an instance `auditor`
 /// (`OTHER`, rebound), each `get` and `update` exit 1 `forbidden`, nothing
-/// on standard output, with the mode off and again under
+/// on standard output, the `--verbose` steps showing the instance read
+/// answered 200 and the command's own request 403, with the mode off and again under
 /// `single_actor_mode`, which lets one actor act only if it holds
 /// `security_admin`; the ledger unchanged across both. The controls:
 /// `SECOND`'s `get --json` prints the policy as read, and its toggle under
@@ -360,18 +379,10 @@ async fn a22_neg_the_binary_policy_get_and_update_without_the_instance_security_
             ("the trust_admin", &tenancy.requester),
             ("the auditor", &tenancy.other),
         ] {
-            let run = workstation.run(&GET, &[]);
-            assert_eq!(
-                run,
-                refused("instance-security-policy get", "forbidden"),
-                "{who}"
-            );
-            let run = workstation.run(&UPDATE, &toggle("true", "1", &[]));
-            assert_eq!(
-                run,
-                refused("instance-security-policy update", "forbidden"),
-                "{who}"
-            );
+            let run = workstation.run(&GET, &["--verbose"]);
+            assert_refused_at_the_request(run, "instance-security-policy get", who);
+            let run = workstation.run(&UPDATE, &toggle("true", "1", &["--verbose"]));
+            assert_refused_at_the_request(run, "instance-security-policy update", who);
         }
     };
     let before = ledger(&stage.pool).await;
