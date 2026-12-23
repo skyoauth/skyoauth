@@ -117,8 +117,11 @@
 //!   `scenarios-pg`, and the envoy-k3s legs
 //!   (`scenarios-envoy-k3s/x86_64` and the nightly real kubelet rotation,
 //!   `scenarios-envoy-k3s-nightly`).
-//! - **Endpoints.** No admin endpoint writes a trust source yet (T13.8);
-//!   the gated functions here are the library that one will call.
+//! - **Endpoints.** The served trust source routes and the tenant's
+//!   approve route, which call the gated functions here, are
+//!   [`super::a54_wire`]'s: the same `single_use` writes and `reusable`
+//!   controls on the wire, where the check is a code (400
+//!   `invalid_request`, at the approve 409 `not_approvable`), not a name.
 //! - **The second approver's own refusals** (self-approval, an expired or
 //!   cancelled operation, a moved target): the service tests'
 //!   (`service/tests/source_approval.rs`).

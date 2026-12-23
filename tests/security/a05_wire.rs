@@ -56,6 +56,11 @@
 //! `invalid_request` every refused key or destination; [`super::a05`]
 //! pins the reasons. The operator client (`skyoauth-operator`).
 //!
+//! [`Leg`], [`assert_refused`], [`source_applied`], [`seed_entries`] and the
+//! trust source bodies and requests ([`oidc_body`], [`k8s_body`],
+//! [`source_create`], [`source_change`]) are also the A54 write route tests'
+//! (`security::a54_wire`).
+//!
 //! **A05 partial: no claim.** Registered (by the test session) on A05's
 //! planned M1a stage, these count for nothing until it says otherwise.
 
@@ -84,7 +89,7 @@ use crate::harness::admin_tls::Request;
 
 /// How a request reaches the admin router.
 #[derive(Debug, Clone, Copy)]
-enum Leg {
+pub(super) enum Leg {
     /// The router in process, with the sender's identity as the verified
     /// peer (`Stage::oneshot`).
     Router,
@@ -126,7 +131,7 @@ impl Leg {
     }
 
     /// `case` sent by `leaf`, alone.
-    async fn send(self, stage: &Stage, leaf: &'static str, case: &Case) -> Answer {
+    pub(super) async fn send(self, stage: &Stage, leaf: &'static str, case: &Case) -> Answer {
         let answer = match self {
             Leg::Router => {
                 let peer = stage.identity(leaf);
@@ -142,7 +147,7 @@ impl Leg {
     }
 
     /// `GET uri` by `leaf`: 200, its JSON, with no private member.
-    async fn read(self, stage: &Stage, leaf: &'static str, uri: &str) -> Value {
+    pub(super) async fn read(self, stage: &Stage, leaf: &'static str, uri: &str) -> Value {
         let answer = match self {
             Leg::Router => get_with(&stage.router, Some(&stage.identity(leaf)), uri, &[]).await,
             Leg::Tls => stage
@@ -197,13 +202,13 @@ fn assert_no_private_member_in(answer: &Answer, what: &str) {
 // Refusals and controls
 
 /// One refused request of a table: what it is, the request, its code.
-struct Refusal {
+pub(super) struct Refusal {
     what: String,
     case: Case,
     code: &'static str,
 }
 
-fn refusal(what: impl Into<String>, case: Case, code: &'static str) -> Refusal {
+pub(super) fn refusal(what: impl Into<String>, case: Case, code: &'static str) -> Refusal {
     Refusal {
         what: what.into(),
         case,
@@ -214,7 +219,7 @@ fn refusal(what: impl Into<String>, case: Case, code: &'static str) -> Refusal {
 /// `leaf`'s `refusal` over `leg` is the catalogue's error of its code and
 /// writes nothing: the ledger after it is the one before, and `GET read`,
 /// sent after it (over TLS on its connection), answers as before it.
-async fn assert_refused(
+pub(super) async fn assert_refused(
     stage: &Stage,
     leg: Leg,
     leaf: &'static str,
@@ -357,14 +362,14 @@ const DISABLED_DISCOVERY: &str = "https://disabled-issuer.example/.well-known/op
 /// The enabled `jwks` entry [`seed_entries`] adds.
 const JWKS_ONLY: &str = "https://jwks-issuer.example/.well-known/openid-configuration";
 /// The enabled `token_review` entry [`seed_entries`] adds.
-const TOKEN_REVIEW: &str = "https://k8s.a05.example:6443/";
+pub(super) const TOKEN_REVIEW: &str = "https://k8s.a05.example:6443/";
 /// Canonical destinations no entry lists.
 const UNLISTED: &str = "https://unlisted-issuer.example/.well-known/openid-configuration";
 const UNLISTED_TOKEN_REVIEW: &str = "https://k8s-unlisted.a05.example:6443/";
 
 /// The egress entries of the trust source tests, by the registry's bare
 /// writer, as the stage writes `egr_x`.
-async fn seed_entries(stage: &Stage) {
+pub(super) async fn seed_entries(stage: &Stage) {
     for (id, purpose, destination, status) in [
         (
             "egr_second",
@@ -743,7 +748,7 @@ async fn a05_neg_keyset_upload_with_a_private_member_or_key_reference_is_refused
 
 /// An acknowledged create of an enabled `oidc_discovery` source `name` on
 /// `discovery_url`: `a49_wire`'s `source_writes` create body, renamed.
-fn oidc_body(name: &str, discovery_url: &str) -> Value {
+pub(super) fn oidc_body(name: &str, discovery_url: &str) -> Value {
     let [(_, _, create), _] = source_writes("ten_a", "");
     let mut body: Value = serde_json::from_str(&create).unwrap();
     assert_eq!(body["acknowledge_widening"], true);
@@ -754,7 +759,7 @@ fn oidc_body(name: &str, discovery_url: &str) -> Value {
 
 /// An acknowledged create of a `kubernetes_token_review` source `name` on
 /// `endpoint` (the kind's members as the service tests set them).
-fn k8s_body(name: &str, endpoint: &str) -> Value {
+pub(super) fn k8s_body(name: &str, endpoint: &str) -> Value {
     let mut body = oidc_body(name, UNLISTED);
     for (member, value) in [
         ("kind", json!("kubernetes_token_review")),
@@ -774,17 +779,17 @@ fn k8s_body(name: &str, endpoint: &str) -> Value {
     body
 }
 
-fn sources_uri() -> String {
+pub(super) fn sources_uri() -> String {
     TRUST_SOURCES.replace("{tenant}", "ten_a")
 }
 
-fn source_uri(id: &str) -> String {
+pub(super) fn source_uri(id: &str) -> String {
     TRUST_SOURCE
         .replace("{tenant}", "ten_a")
         .replace("{source}", id)
 }
 
-fn source_create(body: &Value) -> Case {
+pub(super) fn source_create(body: &Value) -> Case {
     post(TRUST_SOURCES, sources_uri(), body)
 }
 
@@ -824,7 +829,7 @@ fn update_body(stored: &Value, changes: &[(&str, Value)], acknowledged: bool) ->
     body
 }
 
-fn source_change(stored: &Value, changes: &[(&str, Value)], acknowledged: bool) -> Case {
+pub(super) fn source_change(stored: &Value, changes: &[(&str, Value)], acknowledged: bool) -> Case {
     let id = stored["id"].as_str().unwrap();
     patch(
         TRUST_SOURCE,
@@ -836,7 +841,7 @@ fn source_change(stored: &Value, changes: &[(&str, Value)], acknowledged: bool) 
 /// `ten_a`'s `trust_admin`'s `case` applies with `status`, changing one
 /// source (`added` new rows) and the audit events: the source, read back as
 /// answered.
-async fn source_applied(
+pub(super) async fn source_applied(
     stage: &Stage,
     leg: Leg,
     case: &Case,
