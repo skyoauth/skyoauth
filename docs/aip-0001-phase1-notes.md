@@ -105,6 +105,8 @@ full gate about 7 min locally). Re-attack: the 11 classes closed; two new P1s
 proofs of concept and sign off. Threat model to write down: the gate does not
 defend against a change that also edits the gate, `.cargo/`, CI or build
 tooling; lead review does. PoCs: lead scratchpad (not durable).
+Both fixed at c8c7173 (17 negative tests, verified); signed off scoped, TEST
+asked to open the PR. Hosted-runner time to be read from that PR's CI.
 
 ## Step 3 design (CODING, approved 2026-12-23)
 
