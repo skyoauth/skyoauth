@@ -3,10 +3,10 @@ Verus verifies everything left and passes; the body check must name it.
 expect: verus-gate: body not verified: scope::resolve_scopes (Fn at core/src/scope.rs:
 
 diff --git a/core/src/scope.rs b/core/src/scope.rs
-index 16fd74d..1cdee47 100644
+index 5ae14bb..bead400 100644
 --- a/core/src/scope.rs
 +++ b/core/src/scope.rs
-@@ -86,86 +86,6 @@ pub open spec fn acceptable(list: Seq<Seq<u8>>, ceilings: ScopeCeilings) -> bool
+@@ -89,86 +89,6 @@ pub open spec fn acceptable(list: Seq<Seq<u8>>, ceilings: ScopeCeilings) -> bool
          0 <= i < list.len() ==> is_token(#[trigger] list[i]) && within(ceilings, list[i])
  }
  
@@ -14,9 +14,9 @@ index 16fd74d..1cdee47 100644
 -/// chosen list is acceptable, with its scopes sorted byte-wise, each once.
 -pub fn resolve_scopes(
 -    request: &ScopeRequest,
--    grant_default_scopes: Option<&Vec<Vec<u8>>>,
+-    grant_default_scopes: Option<&Vec<ScopeToken>>,
 -    ceilings: &ScopeCeilings,
--) -> (resolved: Result<Vec<Vec<u8>>, InvalidScope>)
+-) -> (resolved: Result<Vec<ScopeToken>, InvalidScope>)
 -    ensures
 -        ({
 -            let list = chosen(
@@ -38,7 +38,7 @@ index 16fd74d..1cdee47 100644
 -            }
 -        }),
 -{
--    let list: &Vec<Vec<u8>> = match request {
+-    let list: &Vec<ScopeToken> = match request {
 -        ScopeRequest::Explicit(requested) => requested,
 -        ScopeRequest::Omitted => match grant_default_scopes {
 -            Some(defaults) => defaults,
@@ -49,7 +49,7 @@ index 16fd74d..1cdee47 100644
 -        return Err(InvalidScope);
 -    }
 -    let ghost all = views(list@);
--    let mut scopes: Vec<Vec<u8>> = Vec::new();
+-    let mut scopes: Vec<ScopeToken> = Vec::new();
 -    let mut at: usize = 0;
 -    while at < list.len()
 -        invariant
@@ -68,7 +68,7 @@ index 16fd74d..1cdee47 100644
 -                views(scopes@).contains(token) <==> all.take(at as int).contains(token),
 -        decreases list@.len() - at,
 -    {
--        let token = list.as_slice()[at].as_slice();
+-        let token = list.as_slice()[at].bytes.as_slice();
 -        assert(token@ == all[at as int]);
 -        if !(check_token(token) && check_ceilings(ceilings, token)) {
 -            assert(!(is_token(all[at as int]) && within(*ceilings, all[at as int])));
@@ -93,7 +93,7 @@ index 16fd74d..1cdee47 100644
  // The verifier has no specification of `RangeInclusive::contains`.
  #[allow(clippy::manual_range_contains)]
  fn check_token(token: &[u8]) -> (valid: bool)
-@@ -331,3 +251,29 @@ fn insert_unique(list: Vec<Vec<u8>>, token: &[u8]) -> (out: Vec<Vec<u8>>)
+@@ -335,3 +255,30 @@ fn insert_unique(list: Vec<ScopeToken>, token: &[u8]) -> (out: Vec<ScopeToken>)
  }
  
  } // verus!
@@ -101,10 +101,10 @@ index 16fd74d..1cdee47 100644
 +/// The scopes a credential carries for `request`, outside `verus!`.
 +pub fn resolve_scopes(
 +    request: &ScopeRequest,
-+    grant_default_scopes: Option<&Vec<Vec<u8>>>,
++    grant_default_scopes: Option<&Vec<ScopeToken>>,
 +    ceilings: &ScopeCeilings,
-+) -> Result<Vec<Vec<u8>>, InvalidScope> {
-+    let list: &Vec<Vec<u8>> = match request {
++) -> Result<Vec<ScopeToken>, InvalidScope> {
++    let list: &Vec<ScopeToken> = match request {
 +        ScopeRequest::Explicit(requested) => requested,
 +        ScopeRequest::Omitted => match grant_default_scopes {
 +            Some(defaults) => defaults,
@@ -114,8 +114,9 @@ index 16fd74d..1cdee47 100644
 +    if list.is_empty() {
 +        return Err(InvalidScope);
 +    }
-+    let mut scopes: Vec<Vec<u8>> = Vec::new();
++    let mut scopes: Vec<ScopeToken> = Vec::new();
 +    for token in list {
++        let token = token.bytes.as_slice();
 +        if !(check_token(token) && check_ceilings(ceilings, token)) {
 +            return Err(InvalidScope);
 +        }
