@@ -2,8 +2,6 @@
 //! specifications beside the code; these cases check that the specifications
 //! say what the requirements do.
 
-use std::collections::BTreeSet;
-
 use crate::binding::{Binding, Claim, select_binding};
 use crate::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
 use crate::scope::{ScopeCeilings, ScopeRequest, resolve_scopes};
@@ -211,9 +209,9 @@ const PROFILES: [(Profile, &str); 3] = [
     (Profile::GenericProduction, "generic_production"),
 ];
 
-/// The claim names the database check of `profile` requires, read from
-/// migration `0008`.
-fn database_claims(migration: &str, profile: &str) -> BTreeSet<Vec<u8>> {
+/// The claim names the database check of `profile` requires, in the order of
+/// its `?&` array in migration `0008`, which is the declared order.
+fn database_claims(migration: &str, profile: &str) -> Vec<Vec<u8>> {
     let start = migration
         .find(&format!("profile <> '{profile}'"))
         .expect("the profile has a check");
@@ -244,7 +242,7 @@ fn the_required_claims_are_those_migration_0008_checks() {
     );
     let migration = std::fs::read_to_string(path).expect("migration 0008 is readable");
     for (profile, name) in PROFILES {
-        let required: BTreeSet<Vec<u8>> = required_claims(&profile)
+        let required: Vec<Vec<u8>> = required_claims(&profile)
             .into_iter()
             .map(<[u8]>::to_vec)
             .collect();

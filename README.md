@@ -56,11 +56,14 @@ run the verifier yet. To verify it, install the Verus release
 Rust and Z3 versions, and run:
 
 ```bash
-cargo verus focus -p skyoauth-core -- --no-cheating -V check-api-safety
+cargo verus verify --locked -p skyoauth-core
+cargo verus focus --locked -p skyoauth-core -- --no-cheating -V check-api-safety
 ```
 
-A rerun over unchanged sources verifies nothing and still exits 0: check for
-the `verification results::` line.
+The first command verifies the crate and `vstd`. The second checks the crate
+again with no assumed proofs and a total public API; it does not verify
+`vstd`. A rerun over unchanged sources verifies nothing and still exits 0:
+check for the `verification results::` lines.
 
 ### Database migrations
 
