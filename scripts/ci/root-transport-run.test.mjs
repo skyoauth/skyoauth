@@ -2485,7 +2485,7 @@ describe('the workspace\'s Rust sources', () => {
     assert.ok(targets.some((x) => x.id === 'skyoauth-service::bin/skyoauth-service'));
     assert.ok(targets.filter((x) => x.kind === 'test' && x.id.startsWith('skyoauth-service::')).length > 30);
     // Only operator and scenarios declare their test targets.
-    assert.deepEqual(targets.filter((x) => x.kind === 'test' && !x.id.startsWith('skyoauth-service::')).map((x) => x.id), ['skyoauth-scenarios::pg', 'skyoauth-operator::operator']);
+    assert.deepEqual(targets.filter((x) => x.kind === 'test' && !x.id.startsWith('skyoauth-service::')).map((x) => x.id), ['skyoauth-scenarios::hermetic', 'skyoauth-scenarios::pg', 'skyoauth-operator::operator']);
     const files = workspaceFiles();
     assert.deepEqual(rustFiles().filter((f) => !files.has(f)), Object.keys(NOT_IN_A_TARGET).sort());
     t.diagnostic(`${targets.length} test targets (${targets.map((x) => x.id).join(', ')}), ${files.size} files`);
@@ -3433,7 +3433,7 @@ describe('the workspace\'s Rust sources', () => {
     const ids = workspaceTargets().map((x) => `${x.id} ${x.kind} ${x.root}`);
     const op = 'operator/Cargo.toml';
     const scen = 'tests/Cargo.toml';
-    withSources({ [op]: edited(op, '[[bin]]\n', '[[bin]] # the operator binary: test = false\n'), [scen]: edited(scen, '[[test]]\n', '[[test]]   # the pg target\n') }, () =>
+    withSources({ [op]: edited(op, '[[bin]]\n', '[[bin]] # the operator binary: test = false\n'), [scen]: edited(scen, '[[test]]\nname = "pg"\n', '[[test]]   # the pg target\nname = "pg"\n') }, () =>
       assert.deepEqual(workspaceTargets().map((x) => `${x.id} ${x.kind} ${x.root}`), ids),
     );
     withSources({ [op]: `${read(op)}\n[lib] # a library target\npath = "src/other.rs"\n` }, () => assert.throws(() => workspaceTargets(), /\[lib\]: a table the target discovery does not read/));

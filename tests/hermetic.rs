@@ -1,0 +1,21 @@
+//! Target `hermetic`: conformance scenario tests of execution environment
+//! `hermetic` (docs/testing/conformance-layout.md §1.1): no network, no
+//! database, in-process code, fixtures and fixed inputs only. Run by the
+//! `scenarios-hermetic` CI job, on x86_64 and on aarch64, as
+//! `cargo nextest run -p skyoauth-scenarios --test hermetic`.
+//!
+//! No test here reads `SKYOAUTH_IT_DATABASE_URL`, opens a socket or reads
+//! the process environment: a test that needs a database belongs to the
+//! `pg` target. Modules come from the layer directories, so a test's full
+//! name is module-qualified, for example
+//! `security::a65_hermetic::a65_neg_a_malformed_setting_is_refused_naming_only_the_variable`,
+//! and its registry test ID is `nextest:skyoauth-scenarios/hermetic/<that
+//! name>` (layout §3). Some modules hold partial tests, registered on a
+//! planned stage and counting for nothing; the stages' `tests` in the
+//! registry (`tests/conformance/scenarios.toml`) are the source, and each
+//! module's docs say what its tests cover.
+
+mod security {
+    #[path = "a65_hermetic.rs"]
+    mod a65_hermetic;
+}

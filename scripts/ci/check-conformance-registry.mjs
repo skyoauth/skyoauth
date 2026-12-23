@@ -56,7 +56,7 @@
 // the history up front and makes its absence an error, waivers or not.
 //
 //   node scripts/ci/check-conformance-registry.mjs [--root DIR] [--require-history]
-//        --nextest-list FILE... [--libtest-list PKG/TARGET=FILE...]
+//        [--job JOB] --nextest-list FILE... [--libtest-list PKG/TARGET=FILE...]
 //
 // With a test list, the check also runs the resolution part of layout §3 (a
 // code job runs it, since the list needs a build; scenarios-pg in ci.yml).
@@ -88,6 +88,20 @@
 //   list      Each list is well-formed (a mismatching filter-match has a
 //             string reason) and lists at least one test or a skipped
 //             binary; no nextest binary is listed twice.
+//
+// --job JOB is the per-job mode (layout §6 "Still open", item 8): the lists
+// are JOB's own, built on its runners, and the check resolves against them
+// the stage tests that JOB produces (TEST_JOBS) for a stage with a leg of
+// JOB, and only those. Each list is
+// checked on its own, so lists of the same binary from several runners (one
+// per architecture or OS) may be given together, and every one of them must
+// hold each of JOB's stage tests: a test of JOB whose package or target a
+// list lacks is an error, never skipped. A list may hold only binaries that
+// JOB produces (rule list). The stage tests of other jobs are not resolved in
+// this mode, and a note says how many: the run without --job (scenarios-pg,
+// whose list holds every scenario target) resolves them.
+// Every other rule (same-job, pos-neg, orphans, and the static part) is the
+// same as without --job.
 //
 // The test-ID, resolution and list messages quote each test ID, binary and
 // package name as a JSON string, and formatError escapes any control
@@ -169,7 +183,7 @@ import {
 // Keep it that way: no top-level statement of either module may read an
 // import from the other (check-conformance-registry.test.mjs loads each
 // module first in a fresh process to pin this).
-import { jobOf, runnerOf, testId, testInfo } from './report-conformance.mjs';
+import { jobOf, runnerOf, TEST_JOBS, testId, testInfo } from './report-conformance.mjs';
 
 export const WAIVERS = 'tests/conformance/waivers.toml';
 export const FIXTURES = 'tests/conformance/fixtures';
@@ -598,48 +612,61 @@ export function parseLibtestList(text, pkg, target) {
 
 const LIBTEST_SPEC = /^([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)=(.+)$/s;
 
-// Reads the lists of `specs` ([{ kind: 'nextest' | 'libtest', file, text,
-// pkg, target }]) into one listing, reporting list errors. Returns null when
-// no list could be read.
-function readLists(specs, report) {
-  const binaries = new Map();
-  const notes = [];
-  let ok = 0;
-  for (const spec of specs) {
-    let got;
-    try {
-      got = spec.kind === 'nextest' ? parseNextestList(spec.text) : parseLibtestList(spec.text, spec.pkg, spec.target);
-    } catch (ex) {
-      if (!(ex instanceof ListError)) throw ex;
-      report.error(spec.file, null, 'list', `${spec.kind === 'nextest' ? 'nextest' : 'libtest'} list: ${escapeUnsafe(ex.message)}`);
-      continue;
-    }
-    // A list whose binaries were all skipped is not empty: the stage tests in
-    // them fail to resolve, each with the binary's status.
-    const count = [...got.values()].reduce((n, b) => n + b.tests.size, 0);
-    if (!count && ![...got.values()].some((b) => b.status !== 'listed')) {
-      report.error(spec.file, null, 'list', 'the test list lists no tests: was it built from the right packages and targets?');
-      continue;
-    }
-    ok++;
-    for (const [id, b] of got) {
-      if (binaries.has(id)) report.error(spec.file, null, 'list', `binary ${q(id)} is also in ${binaries.get(id).source}; give each binary in one list only`);
-      else binaries.set(id, { ...b, source: spec.file });
-    }
-    if (spec.kind === 'libtest') notes.push(`resolution: the libtest list ${spec.file} cannot show #[ignore], so its tests are not checked for it (CI uses --nextest-list)`);
+// Reads the list of `spec` ({ kind: 'nextest' | 'libtest', file, text, pkg,
+// target }), reporting its list errors: its binaries, each with its source,
+// or null when it cannot be read or lists nothing.
+function readList(spec, report) {
+  let got;
+  try {
+    got = spec.kind === 'nextest' ? parseNextestList(spec.text) : parseLibtestList(spec.text, spec.pkg, spec.target);
+  } catch (ex) {
+    if (!(ex instanceof ListError)) throw ex;
+    report.error(spec.file, null, 'list', `${spec.kind === 'nextest' ? 'nextest' : 'libtest'} list: ${escapeUnsafe(ex.message)}`);
+    return null;
   }
-  for (const n of notes) report.note(n);
-  return ok ? binaries : null;
+  // A list whose binaries were all skipped is not empty: the stage tests in
+  // them fail to resolve, each with the binary's status.
+  const count = [...got.values()].reduce((n, b) => n + b.tests.size, 0);
+  if (!count && ![...got.values()].some((b) => b.status !== 'listed')) {
+    report.error(spec.file, null, 'list', 'the test list lists no tests: was it built from the right packages and targets?');
+    return null;
+  }
+  return new Map([...got].map(([id, b]) => [id, { ...b, source: spec.file }]));
 }
 
-// The rules resolve, same-job, pos-neg and orphans (header). `stages` holds
-// { e, s, planned, err } for each implemented stage, and each planned stage
-// that lists tests, with valid columns, where err(rule, msg) reports against
-// the stage; `registered` holds every test ID of every stage. Returns the
-// number of listed tests.
-function checkResolution(binaries, stages, registered, report) {
-  const packages = [...new Set([...binaries.values()].map((b) => b.pkg))].sort();
-  const lookup = (info) => {
+// Reads the lists of `specs` into listings ([{ file, binaries }]), reporting
+// list errors: one listing merged from every list (a binary in one list
+// only; its file is null), or, `apart` (the per-job mode), one listing per
+// list. Returns null when no list could be read.
+function readLists(specs, report, apart = false) {
+  const merged = new Map();
+  const listings = [];
+  for (const spec of specs) {
+    const got = readList(spec, report);
+    if (!got) continue;
+    listings.push({ file: spec.file, binaries: got });
+    for (const [id, b] of apart ? [] : got) {
+      if (merged.has(id)) report.error(spec.file, null, 'list', `binary ${q(id)} is also in ${merged.get(id).source}; give each binary in one list only`);
+      else merged.set(id, b);
+    }
+    if (spec.kind === 'libtest') report.note(`resolution: the libtest list ${spec.file} cannot show #[ignore], so its tests are not checked for it (CI uses --nextest-list)`);
+  }
+  if (!listings.length) return null;
+  return apart ? listings : [{ file: null, binaries: merged }];
+}
+
+// The rules resolve, same-job, pos-neg and orphans (header). `listings` are
+// readLists' listings; `stages` holds { e, s, planned, err } for each
+// implemented stage, and each planned stage that lists tests, with valid
+// columns, where err(rule, msg) reports against the stage; `registered` holds
+// every test ID of every stage. With `forJob` (the per-job mode) only the
+// stage tests that job produces are resolved, against every listing, and each
+// listing may hold only binaries of that job. Returns { listed, mine,
+// others }: the number of listed tests, and of stage tests resolved and left
+// to other jobs (per-job mode only).
+function checkResolution(listings, stages, registered, report, forJob = null) {
+  const lookup = (binaries, info) => {
+    const packages = [...new Set([...binaries.values()].map((b) => b.pkg))].sort();
     const id = info.target === '' ? info.pkg : `${info.pkg}::${info.target}`;
     const b = binaries.get(id);
     if (!b) {
@@ -655,6 +682,8 @@ function checkResolution(binaries, stages, registered, report) {
     if (t.filter !== null) return `it is filtered out of the list of ${q(id)} (${q(t.filter)}), so its job does not run it`;
     return null;
   };
+  const mine = new Set();
+  const others = new Set();
   for (const { e, s, planned, err } of stages) {
     const jobs = [...new Set(s.legs.filter(isText).map(jobOf))];
     // A planned stage's partial tests need not cover its legs, so only the
@@ -681,8 +710,17 @@ function checkResolution(binaries, stages, registered, report) {
         err('resolve', `${q(t)}: ${info.runner} test IDs are provisional (layout §6 "Still open", item 5); the tests-exist check cannot resolve them yet`);
         continue;
       }
-      const why = lookup(info);
-      if (why) err('resolve', `${q(t)}: ${why}`);
+      // As the reporter pairs a test with a leg: the job produces the test and
+      // has a leg of this stage.
+      if (forJob !== null && !(info.jobs.includes(forJob) && jobs.includes(forJob))) {
+        others.add(t);
+        continue;
+      }
+      mine.add(t);
+      for (const { file, binaries } of listings) {
+        const why = lookup(binaries, info);
+        if (why) err('resolve', `${q(t)}: ${forJob === null ? '' : `in ${file}: `}${why}`);
+      }
     }
     for (const job of planned ? [] : jobs) {
       for (const pol of ['pos', 'neg']) {
@@ -691,14 +729,21 @@ function checkResolution(binaries, stages, registered, report) {
     }
   }
   let listed = 0;
-  for (const [bin, b] of binaries) {
-    for (const name of b.tests.keys()) {
-      listed++;
-      const id = testId('nextest', bin, name);
-      if (testInfo(id)?.like && !registered.has(id)) report.error(b.source, null, 'orphans', `${q(id)} is a listed scenario-named test (a\\d\\d_) that no stage lists in its tests`);
+  for (const { binaries } of listings) {
+    for (const [bin, b] of binaries) {
+      // The jobs that produce the binary's tests, read as a test of it.
+      const producedBy = testInfo(testId('nextest', bin, 'x'))?.jobs ?? [];
+      if (forJob !== null && !producedBy.includes(forJob)) {
+        report.error(b.source, null, 'list', `binary ${q(bin)} is produced by ${producedBy.length ? `job ${producedBy.join(', ')}` : 'no job'} (TEST_JOBS), not by job ${forJob}; a --job list holds only that job's binaries`);
+      }
+      for (const name of b.tests.keys()) {
+        listed++;
+        const id = testId('nextest', bin, name);
+        if (testInfo(id)?.like && !registered.has(id)) report.error(b.source, null, 'orphans', `${q(id)} is a listed scenario-named test (a\\d\\d_) that no stage lists in its tests`);
+      }
     }
   }
-  return listed;
+  return { listed, mine: mine.size, others: others.size };
 }
 
 // ---------------------------------------------------------------------------
@@ -711,8 +756,9 @@ const readMaybe = (root, rel) => (existsSync(join(root, rel)) ? readFileSync(joi
 // checks a copy of the merge-base's files against the repository's).
 // `lists`, when given, are the test lists of the resolution part:
 // [{ kind: 'nextest', file, text }] or [{ kind: 'libtest', file, text, pkg,
-// target }], where `file` names the list in errors.
-export function checkRegistry(root, { requireHistory = false, hist: given = null, lists = null } = {}) {
+// target }], where `file` names the list in errors. `job`, when given with
+// `lists`, selects the per-job mode (header): the lists are that job's own.
+export function checkRegistry(root, { requireHistory = false, hist: given = null, lists = null, job = null } = {}) {
   const report = new Report();
   const done = (summary = null) => ({ errors: report.errors, notes: report.notes, summary });
   // CI asks for the history whether or not a waiver needs it, so a checkout
@@ -913,9 +959,13 @@ export function checkRegistry(root, { requireHistory = false, hist: given = null
   const waivers = wdoc ? checkWaivers(wdoc, locate(waiverText), stagesByTest, root, requireHistory, hist, report) : 0;
   const summary = `${scenarios.length} scenarios, ${contracts.length} contracts, ${subs.length} subcases, ${fixtures} fixtures, ${waivers} waivers`;
   if (!lists) return done(summary);
-  const binaries = readLists(lists, report);
-  if (!binaries) return done(summary);
-  const listed = checkResolution(binaries, resolved, new Set(stagesByTest.keys()), report);
+  const listings = readLists(lists, report, job !== null);
+  if (!listings) return done(summary);
+  const { listed, mine, others } = checkResolution(listings, resolved, new Set(stagesByTest.keys()), report, job);
+  if (job !== null) {
+    if (others) report.note(`resolution: ${others} stage tests of other jobs than ${job} are not resolved by its lists (the all-jobs run of scenarios-pg resolves them)`);
+    return done(`${summary}; resolution for job ${job}: ${mine} stage tests against each of ${listings.length} lists (${listed} listed tests)`);
+  }
   const tests = (xs) => xs.reduce((n, x) => n + x.s.tests.length, 0);
   const impl = resolved.filter((x) => !x.planned);
   const part = resolved.filter((x) => x.planned);
@@ -1083,17 +1133,19 @@ function runGatePr(root, log, logErr) {
   return 0;
 }
 
-export const USAGE = 'usage: check-conformance-registry.mjs [--root DIR] [--require-history] [--gate-pr] [--nextest-list FILE]... [--libtest-list PKG/TARGET=FILE]...';
+export const USAGE = 'usage: check-conformance-registry.mjs [--root DIR] [--require-history] [--gate-pr] [--job JOB] [--nextest-list FILE]... [--libtest-list PKG/TARGET=FILE]...';
 
 export function run(argv, log = console.log, logErr = console.error) {
   let root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
   let requireHistory = false;
   let gatePr = false;
+  let job = null;
   const specs = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--require-history') requireHistory = true;
     else if (argv[i] === '--gate-pr') gatePr = true;
     else if (argv[i] === '--root' && argv[i + 1]) root = resolve(argv[++i]);
+    else if (argv[i] === '--job' && job === null && argv[i + 1]) job = argv[++i];
     else if (argv[i] === '--nextest-list' && argv[i + 1]) specs.push({ kind: 'nextest', file: argv[++i] });
     else if (argv[i] === '--libtest-list' && LIBTEST_SPEC.test(argv[i + 1] ?? '')) {
       const [, pkg, target, file] = LIBTEST_SPEC.exec(argv[++i]);
@@ -1109,6 +1161,15 @@ export function run(argv, log = console.log, logErr = console.error) {
     logErr(`${USAGE}\n--gate-pr takes no test list`);
     return 2;
   }
+  // --job names a job that produces tests (TEST_JOBS) and needs its lists.
+  if (job !== null && !TEST_JOBS.some((x) => x[3].includes(job))) {
+    logErr(`${USAGE}\n--job ${job}: not a job that produces tests (TEST_JOBS in report-conformance.mjs)`);
+    return 2;
+  }
+  if (job !== null && (gatePr || !specs.length)) {
+    logErr(`${USAGE}\n--job takes at least one test list, and not --gate-pr`);
+    return 2;
+  }
   // --gate-pr always needs the history; --require-history adds nothing to it.
   if (gatePr) return runGatePr(root, log, logErr);
   // A list that cannot be read is a usage error; one that is read but
@@ -1121,7 +1182,7 @@ export function run(argv, log = console.log, logErr = console.error) {
       return 2;
     }
   }
-  const { errors, notes, summary } = checkRegistry(root, { requireHistory, lists: specs.length ? specs : null });
+  const { errors, notes, summary } = checkRegistry(root, { requireHistory, lists: specs.length ? specs : null, job });
   for (const n of notes) log(`note: ${n}`);
   for (const e of errors) logErr(formatError(e));
   if (errors.length) {

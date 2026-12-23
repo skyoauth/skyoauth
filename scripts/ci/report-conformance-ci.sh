@@ -13,10 +13,14 @@
 #   DOWNLOADS            one line `<job>=<artifact name>` per leg job of
 #                        the workflow: the leg artifact that job uploaded,
 #                        as the job itself named it in its `junit-artifact`
-#                        output, or nothing after `=` when it uploaded none
+#                        output, or nothing after `=` when it uploaded none;
+#                        a matrix leg job instead has one line
+#                        `<leg string>=<artifact name>` per leg, from its
+#                        output for that leg
 #   DOWNLOAD_DIR         where the workflow downloaded each named artifact
-#                        by its name: DOWNLOAD_DIR/<job>/, which then holds
-#                        the artifact's files directly
+#                        by its name: DOWNLOAD_DIR/<job>/ (DOWNLOAD_DIR/<leg
+#                        id>/ for a leg line), which then holds the
+#                        artifact's files directly
 #   ARTIFACTS            the artifacts directory this script builds for the
 #                        reporter: ARTIFACTS/GITHUB_RUN_ID/<artifact name>/
 #                        and ARTIFACTS/GITHUB_RUN_ID/run.json; it must not
@@ -51,11 +55,12 @@
 # run.json or any other entry is an input error, as is a `leg` that is not
 # one line naming a leg string whose leg id is the one in the name and
 # whose job (the leg string up to its `/`) is the job of that DOWNLOADS
-# line. Checked without following links; the two files are then moved (not
-# copied) to ARTIFACTS/GITHUB_RUN_ID/<artifact name>/, and only then is
-# run.json written. A leg job that uploaded nothing (an empty name) gets a
-# warning and its legs are not run. The workflow runs this script only when
-# every download succeeded.
+# line (on a leg line: the leg string itself); a job has one job line or
+# leg lines, never both. Checked without following links; the two files
+# are then moved (not copied) to ARTIFACTS/GITHUB_RUN_ID/<artifact name>/,
+# and only then is run.json written. A leg job that uploaded nothing (an
+# empty name) gets a warning and its legs (that leg, on a leg line) are not
+# run. The workflow runs this script only when every download succeeded.
 #
 # Exit status: informational, so only a reporter error fails the job.
 #   reporter 0  no implemented stage has a failed pair (stages that are not
@@ -134,26 +139,59 @@ if [ -L "$download_dir" ]; then usage "$download_dir is a symbolic link"; fi
 # authored (ci.yml writes DOWNLOADS) and printed as is only once checked
 # below; a message rejecting one prints it through shown().
 jobs=' '
+legjobs=' '
+dirs=' '
 listed=
 while IFS= read -r line; do
     [ -n "$line" ] || continue
     job=${line%%=*}
     name=${line#*=}
     [ "$job" != "$line" ] || usage "DOWNLOADS line '$(shown "$line")' is not <job>=<artifact name>"
+    # A leg line (a matrix leg job): <job>/<leg suffix>=<artifact name>.
+    want=
+    case $job in
+        */*)
+            want=$job
+            job=${want%%/*}
+            if ! printf '%s\n' "$want" | LC_ALL=C grep -Eqx '[a-z0-9-]+/[a-z0-9_]+'; then
+                usage "DOWNLOADS line '$(shown "$line")': '$(shown "$want")' is not a job id (a-z, 0-9 and -) or a leg string <job>/<suffix>"
+            fi
+            case $jobs in
+                *" $job "*) usage "DOWNLOADS names job $job and its leg $want" ;;
+            esac
+            legjobs="$legjobs$job "
+            ;;
+    esac
     case $job in
         '' | *[!a-z0-9-]*) usage "DOWNLOADS line '$(shown "$line")': '$(shown "$job")' is not a job id (a-z, 0-9 and -)" ;;
     esac
-    case $jobs in
-        *" $job "*) usage "DOWNLOADS names job $job twice" ;;
+    if [ -z "$want" ]; then
+        case $jobs in
+            *" $job "*) usage "DOWNLOADS names job $job twice" ;;
+        esac
+        case $legjobs in
+            *" $job "*) usage "DOWNLOADS names job $job and legs of it" ;;
+        esac
+        jobs="$jobs$job "
+        dir=$job
+    else
+        dir=$(printf '%s' "$want" | tr / -)
+    fi
+    case $dirs in
+        *" $dir "*) usage "DOWNLOADS names the download $dir twice" ;;
     esac
-    jobs="$jobs$job "
-    stage=$download_dir/$job
+    dirs="$dirs$dir "
+    stage=$download_dir/$dir
     if [ -z "$name" ]; then
         if [ -e "$stage" ] || [ -L "$stage" ]; then
-            usage "$stage exists, but job $job named no leg artifact"
+            usage "$stage exists, but job $job named no leg artifact${want:+ for leg $want}"
         fi
-        echo "::warning title=Conformance report::Job $job uploaded no leg artifact in this run (it stopped before its upload, or did not run), so its legs are not run here."
-        listed="$listed- \`$job\`: no leg artifact
+        if [ -n "$want" ]; then
+            echo "::warning title=Conformance report::Job $job uploaded no leg artifact for leg $want in this run (it stopped before its upload, or did not run), so that leg is not run here."
+        else
+            echo "::warning title=Conformance report::Job $job uploaded no leg artifact in this run (it stopped before its upload, or did not run), so its legs are not run here."
+        fi
+        listed="$listed- \`${want:-$job}\`: no leg artifact
 "
         continue
     fi
@@ -192,18 +230,21 @@ while IFS= read -r line; do
     # artifact would report that job's results as this job's download.
     leg_job=${leg%%/*}
     [ "$leg_job" = "$job" ] || usage "$name/leg names leg $leg of job $leg_job, but DOWNLOADS names $name for job $job"
+    if [ -n "$want" ] && [ "$leg" != "$want" ]; then
+        usage "$name/leg names leg $leg, but DOWNLOADS names $name for leg $want"
+    fi
     mkdir "$run_dir/$name" || usage "cannot create $run_dir/$name"
     mv -- "$stage/leg" "$run_dir/$name/leg" || usage "cannot move $name/leg"
     if [ -e "$stage/junit.xml" ]; then
         mv -- "$stage/junit.xml" "$run_dir/$name/junit.xml" || usage "cannot move $name/junit.xml"
     fi
     rmdir -- "$stage" || usage "cannot remove $stage after moving its files"
-    listed="$listed- \`$job\`: \`$name\`
+    listed="$listed- \`${want:-$job}\`: \`$name\`
 "
 done <<EOF
 $downloads
 EOF
-[ "$jobs" != ' ' ] || usage "DOWNLOADS names no leg job"
+[ "$dirs" != ' ' ] || usage "DOWNLOADS names no leg job"
 # Nothing else was downloaded: every job's directory is gone.
 if [ -d "$download_dir" ]; then
     for entry in "$download_dir"/* "$download_dir"/.[!.]* "$download_dir"/..?*; do
