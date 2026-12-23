@@ -58,14 +58,16 @@
 //!   operator that is not B's `trust_admin`: B's `client_admin`,
 //!   `provider_admin` and `auditor`, A's `trust_admin`, the instance
 //!   `security_admin` (no tenant role), the instance `auditor` and the
-//!   unknown key; and B's `trust_admin` on A's grant under `ten_a`, adding
-//!   `rs_a`. Each is `Unauthorized`, acknowledged as widening or not (the
+//!   unknown key; and B's `trust_admin`, and the operator with every role
+//!   of B, on A's grant under `ten_a`, adding `rs_a2` (an audience A is
+//!   assigned, not yet on the grant). Each is `Unauthorized`, acknowledged as widening or not (the
 //!   authorization comes before the flag), and writes nothing. B's
 //!   `trust_admin` adding A's audience, or the unassigned one, to B's own
 //!   grant is refused by the assignment key,
 //!   `Invariant { ForeignKey, service_grant_resource_server_assignment_fkey }`,
 //!   compared by variant, kind and constraint, and writes nothing; B's
-//!   `trust_admin` adding `rs_b2` applies, the control
+//!   `trust_admin` adding `rs_b2` applies, and A's adding `rs_a2`, the
+//!   controls
 //!   (`a43_neg_grant_audience_add_needs_its_tenants_trust_admin`).
 //! - **Positive.** Each writer applied by its own role reads back as
 //!   written, appends one audit event of its action, actor and object at
@@ -140,6 +142,8 @@ const TEN_B: &str = "ten_b";
 /// A's audience: assigned to A only.
 const RS_A: &str = "rs_a";
 const AUD_A: &str = "https://api-a.a43.example";
+/// A's second audience: assigned to A, on no grant.
+const RS_A2: &str = "rs_a2";
 /// B's audience on B's grant in the fixture.
 const RS_B: &str = "rs_b";
 /// B's second audience: assigned to B, on no grant.
@@ -461,6 +465,7 @@ async fn fixture() -> Fixture {
     }
     for (id, audience) in [
         (RS_A, AUD_A),
+        (RS_A2, "https://api-a2.a43.example"),
         (RS_B, "https://api-b.a43.example"),
         (RS_B2, "https://api-b2.a43.example"),
         (RS_FREE, AUD_FREE),
@@ -484,6 +489,7 @@ async fn fixture() -> Fixture {
     for (id, resource_server_id, tenant_id) in [
         (ASSIGNMENT_A, RS_A, TEN_A),
         (ASSIGNMENT_B, RS_B, TEN_B),
+        ("ata_a2", RS_A2, TEN_A),
         ("ata_b2", RS_B2, TEN_B),
     ] {
         let create = assignment_create(resource_server_id, tenant_id);
@@ -747,9 +753,10 @@ async fn a43_neg_grant_audience_add_needs_its_tenants_trust_admin() {
     for op in NOT_TRUST_ADMIN_OF_B {
         attempts.push((op, (TEN_B, GRANT_B), RS_B2));
     }
-    // B's trust_admin, and the operator with every role of B, in A.
+    // B's trust_admin, and the operator with every role of B, in A: an add
+    // that A's own trust_admin can make (the control below).
     for op in [Op::TrustB, Op::AllRolesB] {
-        attempts.push((op, (TEN_A, GRANT_A), RS_A));
+        attempts.push((op, (TEN_A, GRANT_A), RS_A2));
     }
     for (op, target, resource_server_id) in attempts {
         for acknowledge in [true, false] {
@@ -789,6 +796,13 @@ async fn a43_neg_grant_audience_add_needs_its_tenants_trust_admin() {
         panic!("the control went pending: {applied:?}");
     };
     assert_eq!(applied.row.resource_server_ids, strings(&[RS_B, RS_B2]));
+    let applied = add_grant_audience(&f, Op::TrustA, (TEN_A, GRANT_A), RS_A2, true)
+        .await
+        .unwrap();
+    let Gated::Applied(applied) = applied else {
+        panic!("A's control went pending: {applied:?}");
+    };
+    assert_eq!(applied.row.resource_server_ids, strings(&[RS_A, RS_A2]));
     f.drop().await;
 }
 
