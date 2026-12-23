@@ -51,7 +51,8 @@
 //! [`super::a48_chain_policy`].
 //!
 //! **Not covered here.** The service binary itself does not run: the
-//! start is the library calls `serve()` makes, in its order, so the
+//! start is library calls that `serve()` makes, the mirror before anything
+//! is served, so the
 //! deployment's variables (`SKYOAUTH_SINGLE_ACTOR_MODE`, the sink's) are not
 //! read here, the audit sink task that `serve()` spawns is not run, and the
 //! mirror's IDs are `SequentialIds`, not the server's `RandomIds` (the variables' reading is the service's own tests'). The
@@ -130,25 +131,33 @@ const BIND: [&str; 2] = ["operator-roles", "create"];
 // ---------------------------------------------------------------------------
 // The tests
 
-/// `run`, made with `--verbose`: the step names from the instance read on
+/// The connection's setup steps, in their order, before the instance read
 /// (the proposal's "Output and redaction").
-fn steps(run: &Run) -> Vec<&str> {
-    run.stderr
-        .lines()
-        .filter_map(|line| line.strip_prefix("skyoauth-operator: step: "))
-        .skip_while(|step| *step != "instance read")
-        .collect()
-}
+const SETUP_STEPS: [&str; 4] = ["resolve", "connect", "handshake", "checks"];
 
 /// `run`, made with `--verbose`, is `command`'s exit 1 `forbidden` after
 /// exactly the steps `expected`.
+/// The setup steps are skipped only as the first connection's prefix, so a
+/// request before the instance read is in the sequence compared, and the
+/// rest of the run is the refusal alone.
 fn assert_forbidden_at(run: &Run, command: &str, expected: &[&str]) {
-    assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
-    assert_eq!(steps(run), expected, "{command}: {run:?}");
-    assert!(
-        run.stderr.ends_with(&refused(command, "forbidden").stderr),
-        "{command}: {run:?}"
-    );
+    const STEP: &str = "skyoauth-operator: step: ";
+    let (steps, rest): (Vec<&str>, Vec<&str>) = run
+        .stderr
+        .split_inclusive('\n')
+        .partition(|line| line.starts_with(STEP));
+    let steps: Vec<&str> = steps
+        .iter()
+        .map(|line| line[STEP.len()..].trim_end())
+        .collect();
+    assert_eq!(steps.get(..4), Some(&SETUP_STEPS[..]), "{command}: {run:?}");
+    assert_eq!(&steps[4..], expected, "{command}: {run:?}");
+    let rest = Run {
+        code: run.code,
+        stdout: run.stdout.clone(),
+        stderr: rest.concat(),
+    };
+    assert_eq!(rest, refused(command, "forbidden"), "{command}: {run:?}");
 }
 
 /// The steps of a refusal at the instance identity read.
@@ -204,8 +213,12 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
     let first_admin = bootstrap.admin_id.as_str();
     let body = chain.raw(FIRST, INSTANCE_SECURITY_POLICY).await;
     assert_eq!(
-        first.run(&GET, &["--json"]).stdout,
-        with_result(&body, "ok")
+        first.run(&GET, &["--json"]),
+        Run {
+            code: 0,
+            stdout: with_result(&body, "ok"),
+            stderr: String::new()
+        }
     );
     let policy: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
