@@ -2883,6 +2883,20 @@ mod tests {
             ),
         ] {
             let holder = holding(pool, &format!("SELECT FROM {lock} FOR NO KEY UPDATE")).await;
+            // The stage alone waits: the insert's guard triggers lock some of
+            // these rows too, so a whole approval would still time out were
+            // the stage's read to take no lock.
+            let echo_ = echo(op);
+            let request = pilot_request(prepared, &echo_);
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::raw_sql(SHORT_WAIT)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            let attempt = open_attempt(&mut transaction).await.unwrap();
+            let waited = error(stage(&mut transaction, &attempt, &request).await);
+            assert!(waited.contains("55P03"), "{lock}: {waited}");
+            transaction.rollback().await.unwrap();
             let compared = compare(pool, SHORT_WAIT, KEY_SEC2, prepared, &echo(op), at(10)).await;
             for outcome in [&compared.service, &compared.pilot] {
                 let waited = outcome.result.as_ref().err();
@@ -2892,6 +2906,11 @@ mod tests {
                 );
             }
             holder.rollback().await.unwrap();
+            let mut transaction = pool.begin().await.unwrap();
+            let attempt = open_attempt(&mut transaction).await.unwrap();
+            let staged = stage(&mut transaction, &attempt, &request).await;
+            assert_eq!(error(staged), "Ok", "{lock}");
+            transaction.rollback().await.unwrap();
             let compared = compare(pool, SHORT_WAIT, KEY_SEC2, prepared, &echo(op), at(10)).await;
             assert_eq!(compared.same(), "Ok", "{lock}");
         }
@@ -3474,6 +3493,31 @@ mod tests {
         db.drop().await;
     }
 
+    /// The comparisons read the reviewed plan's own members, not the grant
+    /// converted for the insert: with the converted grant's scopes changed
+    /// after the stage, the written row is unlike the plan, and the core
+    /// refuses it.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_converted_grant_unlike_the_plan_is_refused() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(22);
+        let (pending, prepared) = pending(pool, &ids, &direct("grant-converted")).await;
+        let echo = echo(&pending);
+        let request = pilot_request(&prepared, &echo);
+        let mut transaction = pool.begin().await.unwrap();
+        let attempt = open_attempt(&mut transaction).await.unwrap();
+        let mut staged = stage(&mut transaction, &attempt, &request).await.unwrap();
+        staged.new.scopes.push("pilot:unreviewed".to_owned());
+        let written = write(&mut transaction, &attempt, staged, &Fixed(at(10)))
+            .await
+            .unwrap();
+        assert_eq!(error(finish(written)), "Refused(PlanIntegrity)");
+        transaction.rollback().await.unwrap();
+        db.drop().await;
+    }
+
     /// The pilot's three `jsonb` comparisons of the row it writes after
     /// `setup` (SQL), and what the core then decides, in a transaction
     /// rolled back.
@@ -3797,9 +3841,10 @@ mod tests {
         format!("{prefix}{n:0>width$}")
     }
 
-    /// The most members both lists of a queued create can have when every
-    /// ID is 255 bytes long ([`long_id`]) and every other text as short as
-    /// the registry takes it (`the_longest_lists_that_queue` checks it).
+    /// The most members both lists of a queued create can have with
+    /// `the_longest_lists_that_queue`'s fixture, which checks it: every ID
+    /// 255 bytes long ([`long_id`]) and the other texts short, though not
+    /// the shortest the registry takes, so other rows may queue a few more.
     const QUEUED: usize = 726;
 
     /// The longest lists a create queues with, both of [`QUEUED`] members,
