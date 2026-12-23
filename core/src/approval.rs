@@ -1,0 +1,1464 @@
+//! The approval of a pending `service_grant_create` (AIP-0001, "Grant
+//! approval on the existing service"): the three decisions of the approval
+//! transaction, over the facts the service read under its locks.
+//!
+//! 1. [`check_operation`]: the locked operation, before anything about the
+//!    tenant is read. The approver must not be the requester (compared byte
+//!    for byte, first, as the operator lock refuses it before the operation
+//!    row); the operation must be open; its stored digest must be 32 bytes and
+//!    equal to the digest recomputed from the row (which needs its expiry);
+//!    then the approver's echo and the prepared approval must name that digest
+//!    and the locked expected revision; then the locked plan must parse and be
+//!    the prepared one; and the expected revision of a create is 0.
+//! 2. [`check_grant_create`]: the dependencies, read after the operation, in
+//!    the service's lock order: the operation's tenant (and a plan that
+//!    converts to the grant to insert), the assignments of the plan's
+//!    resource servers in plan order, the actor, the target service and its
+//!    principal, the bindings, and then the stored objects the plan carries:
+//!    every ID and revision before any content, so a moved object takes
+//!    precedence over unequal content elsewhere.
+//! 3. [`finish_approval`]: the inserted row and the clock sample taken after
+//!    the write. The row must be the planned grant at revision 1, with both
+//!    lists the byte-sorted copies of the plan's (repeats kept) and the three
+//!    `jsonb` comparisons true; then the sample must be before the
+//!    operation's expiry.
+//!
+//! Each decision consumes the previous one's private result, which callers
+//! cannot construct:
+//!
+//! ```compile_fail,E0451
+//! use skyoauth_core::approval::{CheckedOperation, Reviewed};
+//! fn forge(reviewed: Reviewed) -> CheckedOperation {
+//!     CheckedOperation { reviewed, tenant_id: None }
+//! }
+//! ```
+//!
+//! nor use twice:
+//!
+//! ```compile_fail,E0382
+//! use skyoauth_core::approval::{CheckedOperation, Dependencies, check_grant_create};
+//! fn twice(checked: CheckedOperation, first: Dependencies, second: Dependencies) {
+//!     let _ = check_grant_create(checked, first);
+//!     let _ = check_grant_create(checked, second);
+//! }
+//! ```
+//!
+//! The core takes no JSON: whether a stored object is the plan's, and whether
+//! the row's `scopes`, `default_scopes` and `resource_constraints` are, arrive
+//! as the service's comparisons. A tenant's ID cannot stand for a grant's:
+//!
+//! ```compile_fail,E0308
+//! use skyoauth_core::opaque::{GrantId, TenantId};
+//! let _: GrantId = TenantId::new(Vec::new());
+//! ```
+
+use vstd::prelude::*;
+
+use crate::bytes::{Order, compare, equal};
+// Specification items, which only the verifier sees.
+#[cfg(verus_keep_ghost)]
+use crate::bytes::lex_lt;
+#[cfg(verus_keep_ghost)]
+use crate::opaque::views;
+use crate::opaque::{
+    AdminId, BindingId, BindingKind, Digest, GrantId, GrantName, Microseconds, Opaque, OperationId,
+    PrincipalId, PrincipalKind, ResourceServerId, ResourceServerKind, Revision, TenantId,
+};
+
+verus! {
+
+/// Why an approval is refused, each the service's error of today.
+pub enum Refusal {
+    /// The approver is the requester: `SelfApproval`.
+    SelfApproval,
+    /// The operation is consumed: `NotApprovable(Consumed)`.
+    Consumed,
+    /// The operation is revoked: `NotApprovable(Revoked)`.
+    Revoked,
+    /// The clock sample after the write is not before the operation's
+    /// expiry: `NotApprovable(Expired)`.
+    Expired,
+    /// The stored operation, its plan or the write's result is not what was
+    /// reviewed: `PlanIntegrity`.
+    PlanIntegrity,
+    /// The approver's echo or the prepared approval names another digest or
+    /// expected revision: `EchoMismatch`.
+    EchoMismatch,
+    /// The operation's tenant does not exist: the registry's `NotFound`.
+    TenantNotFound,
+    /// The operation's tenant is disabled: `TenantDisabled`.
+    TenantDisabled,
+    /// A resource server has no assignment to the tenant: the foreign key
+    /// `service_grant_resource_server_assignment_fkey`.
+    AssignmentMissing,
+    /// A resource server's assignment is disabled: `AssignmentActive`
+    /// (`service_grant_resource_server_assignment_active`).
+    AssignmentDisabled,
+    /// The actor is no workload principal of the tenant: the foreign key
+    /// `service_grant_actor_principal_id_fkey`.
+    ActorNotWorkload,
+    /// The target service, or its principal, is not in the tenant: the
+    /// foreign key `service_grant_target_service_id_fkey`.
+    TargetServiceMissing,
+    /// A binding is missing, or not the actor's: the foreign key
+    /// `service_grant_binding_binding_id_fkey`.
+    BindingNotActors,
+    /// A stored object the plan carries has moved: another ID or revision,
+    /// or another number of objects: the registry's `StaleRevision`.
+    StaleRevision,
+}
+
+/// `service_grant.mode`.
+pub enum GrantMode {
+    Direct,
+    Delegation,
+    Impersonation,
+}
+
+/// `service_grant.status`.
+pub enum Status {
+    Enabled,
+    Disabled,
+}
+
+/// `service_grant.activation_state`.
+pub enum ActivationState {
+    NotRequired,
+    RequiresReapproval,
+}
+
+/// The ID and revision of a stored object, as the plan carries it.
+pub struct ObjectKey<Kind> {
+    pub id: Opaque<Kind>,
+    pub revision: Revision,
+}
+
+/// The reviewed plan of a `service_grant_create`, but its JSON members.
+pub struct GrantCreatePlan {
+    pub grant_id: GrantId,
+    pub name: GrantName,
+    pub actor_principal_id: PrincipalId,
+    pub target_service_id: Option<PrincipalId>,
+    pub mode: GrantMode,
+    pub max_ttl: i32,
+    pub valid_until: Option<Microseconds>,
+    pub status: Status,
+    pub activation_state: ActivationState,
+    /// In the reviewed order, repeats included.
+    pub allowed_binding_ids: Vec<BindingId>,
+    /// In the reviewed order, repeats included.
+    pub resource_server_ids: Vec<ResourceServerId>,
+    /// The stored bindings the plan carries, in its order.
+    pub bindings: Vec<ObjectKey<BindingKind>>,
+    /// The stored resource servers the plan carries, in its order.
+    pub resource_servers: Vec<ObjectKey<ResourceServerKind>>,
+    /// The stored service principal the plan carries.
+    pub service_principal: Option<ObjectKey<PrincipalKind>>,
+    /// Whether the plan converts to the grant to insert (`to_new`).
+    pub insertable: bool,
+}
+
+/// The locked operation and what the approval compares with it.
+pub struct OperationFacts {
+    pub operation_id: OperationId,
+    pub tenant_id: Option<TenantId>,
+    /// The approver, as the operator lock authorized them.
+    pub approver: AdminId,
+    /// The requester, as the operator lock authorized them.
+    pub requester: AdminId,
+    pub consumed: bool,
+    pub revoked: bool,
+    /// The stored digest, of any length.
+    pub stored_digest: Digest,
+    /// The digest recomputed from the locked row; `None` when the row has
+    /// no canonical form.
+    pub recomputed_digest: Option<Digest>,
+    pub echoed_digest: Digest,
+    pub prepared_digest: Digest,
+    /// The locked row's expected revision.
+    pub expected_revision: Revision,
+    pub echoed_expected_revision: Revision,
+    /// The locked row's expiry; `None` when it has none, or one outside the
+    /// microsecond range.
+    pub expires_at: Option<Microseconds>,
+    /// The locked plan; `None` when it does not parse as a create's.
+    pub plan: Option<GrantCreatePlan>,
+    /// Whether the locked plan is the prepared approval's.
+    pub plan_equals_prepared: bool,
+}
+
+/// The operation's tenant row.
+pub enum TenantState {
+    Missing,
+    Disabled,
+    Enabled,
+}
+
+/// An assignment row of a resource server to the tenant.
+pub struct Assignment {
+    pub resource_server_id: ResourceServerId,
+    pub enabled: bool,
+}
+
+/// A stored object as read under its lock.
+pub struct ObjectRead<Kind> {
+    pub id: Opaque<Kind>,
+    pub revision: Revision,
+    /// Whether the object is, member for member, the plan's object at its
+    /// position (bindings, then resource servers, then the service
+    /// principal).
+    pub as_planned: bool,
+}
+
+/// A binding row as read under its lock.
+pub struct BindingRead {
+    pub id: BindingId,
+    pub workload_principal_id: PrincipalId,
+    pub revision: Revision,
+    /// As in [`ObjectRead`].
+    pub as_planned: bool,
+}
+
+/// The tenant and grant dependencies, read after the operation.
+pub struct Dependencies {
+    pub tenant: TenantState,
+    /// The assignments of the plan's resource servers in the tenant.
+    pub assignments: Vec<Assignment>,
+    /// Whether the actor is a workload principal of the tenant.
+    pub actor_is_workload: bool,
+    /// Whether the target service identity exists in the tenant; read only
+    /// when the plan has a target.
+    pub target_service_exists: bool,
+    /// The target's principal, if found; read only when the plan has a
+    /// target.
+    pub service_principal: Option<ObjectRead<PrincipalKind>>,
+    /// The bindings of the plan's `allowed_binding_ids`, as read.
+    pub bindings: Vec<BindingRead>,
+    /// The resource servers of the plan's `resource_server_ids`, as read.
+    pub resource_servers: Vec<ObjectRead<ResourceServerKind>>,
+}
+
+/// The grant row the insert returned, but its JSON members.
+pub struct WrittenGrant {
+    pub id: GrantId,
+    pub tenant_id: TenantId,
+    pub name: GrantName,
+    pub actor_principal_id: PrincipalId,
+    pub target_service_id: Option<PrincipalId>,
+    pub mode: GrantMode,
+    pub max_ttl: i32,
+    pub valid_until: Option<Microseconds>,
+    pub status: Status,
+    pub activation_state: ActivationState,
+    pub allowed_binding_ids: Vec<BindingId>,
+    pub resource_server_ids: Vec<ResourceServerId>,
+    pub revision: Revision,
+}
+
+/// The service's comparisons of the row's `jsonb` columns with the plan's
+/// values, in the same transaction.
+pub struct JsonEqual {
+    pub scopes: bool,
+    pub default_scopes: bool,
+    pub resource_constraints: bool,
+}
+
+/// What was reviewed, carried from one decision to the next.
+pub struct Reviewed {
+    pub operation_id: OperationId,
+    pub approver: AdminId,
+    pub requester: AdminId,
+    /// The verified stored digest.
+    pub digest: Digest,
+    pub expires_at: Microseconds,
+    pub plan: GrantCreatePlan,
+}
+
+/// An operation [`check_operation`] accepted.
+pub struct CheckedOperation {
+    reviewed: Reviewed,
+    tenant_id: Option<TenantId>,
+}
+
+/// The insert [`check_grant_create`] allows: the plan's grant in the tenant.
+pub struct StagedChange {
+    reviewed: Reviewed,
+    tenant_id: TenantId,
+}
+
+/// One record of the approval's audit, in [`CommitIntent::steps`].
+pub enum AuditStep {
+    /// The operation's `approve` event, by the approver.
+    ApproveEvent,
+    /// The linked approval operation, by the approver, with the operation's
+    /// digest and expected revision.
+    ApprovalOperation,
+    /// The grant's `service_grant.create` event, by the requester.
+    GrantCreateEvent,
+    /// The consumption of the operation, with outcome `applied`.
+    ConsumeApplied,
+}
+
+/// What [`finish_approval`] allows to be recorded and committed, all at one
+/// time.
+pub struct CommitIntent {
+    reviewed: Reviewed,
+    tenant_id: TenantId,
+    at: Microseconds,
+    steps: Vec<AuditStep>,
+}
+
+impl CheckedOperation {
+    pub closed spec fn spec_reviewed(self) -> Reviewed {
+        self.reviewed
+    }
+
+    pub closed spec fn spec_tenant_id(self) -> Option<TenantId> {
+        self.tenant_id
+    }
+
+    pub fn reviewed(&self) -> (reviewed: &Reviewed)
+        ensures
+            *reviewed == self.spec_reviewed(),
+    {
+        &self.reviewed
+    }
+
+    pub fn tenant_id(&self) -> (tenant_id: &Option<TenantId>)
+        ensures
+            *tenant_id == self.spec_tenant_id(),
+    {
+        &self.tenant_id
+    }
+}
+
+impl StagedChange {
+    pub closed spec fn spec_reviewed(self) -> Reviewed {
+        self.reviewed
+    }
+
+    pub closed spec fn spec_tenant_id(self) -> TenantId {
+        self.tenant_id
+    }
+
+    pub fn reviewed(&self) -> (reviewed: &Reviewed)
+        ensures
+            *reviewed == self.spec_reviewed(),
+    {
+        &self.reviewed
+    }
+
+    pub fn tenant_id(&self) -> (tenant_id: &TenantId)
+        ensures
+            *tenant_id == self.spec_tenant_id(),
+    {
+        &self.tenant_id
+    }
+}
+
+impl CommitIntent {
+    pub closed spec fn spec_reviewed(self) -> Reviewed {
+        self.reviewed
+    }
+
+    pub closed spec fn spec_tenant_id(self) -> TenantId {
+        self.tenant_id
+    }
+
+    pub closed spec fn spec_at(self) -> Microseconds {
+        self.at
+    }
+
+    pub closed spec fn spec_steps(self) -> Seq<AuditStep> {
+        self.steps@
+    }
+
+    pub fn reviewed(&self) -> (reviewed: &Reviewed)
+        ensures
+            *reviewed == self.spec_reviewed(),
+    {
+        &self.reviewed
+    }
+
+    pub fn tenant_id(&self) -> (tenant_id: &TenantId)
+        ensures
+            *tenant_id == self.spec_tenant_id(),
+    {
+        &self.tenant_id
+    }
+
+    /// The one time of every step.
+    pub fn at(&self) -> (at: &Microseconds)
+        ensures
+            *at == self.spec_at(),
+    {
+        &self.at
+    }
+
+    /// The records, in the order they are written.
+    pub fn steps(&self) -> (steps: &[AuditStep])
+        ensures
+            steps@ == self.spec_steps(),
+    {
+        self.steps.as_slice()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// check_operation
+// ---------------------------------------------------------------------------
+/// The stored digest is 32 bytes and the one recomputed from the row, which
+/// needs its expiry.
+pub open spec fn digest_verified(facts: OperationFacts) -> bool {
+    &&& facts.stored_digest.bytes@.len() == 32
+    &&& facts.expires_at is Some
+    &&& match facts.recomputed_digest {
+        Some(recomputed) => recomputed.bytes@ == facts.stored_digest.bytes@,
+        None => false,
+    }
+}
+
+/// The echo and the prepared approval name the stored digest, and the echo
+/// the locked expected revision.
+pub open spec fn echo_matches(facts: OperationFacts) -> bool {
+    &&& facts.echoed_digest.bytes@ == facts.stored_digest.bytes@
+    &&& facts.echoed_expected_revision == facts.expected_revision
+    &&& facts.prepared_digest.bytes@ == facts.stored_digest.bytes@
+}
+
+/// The refusal of the operation, in precedence order, or none.
+pub open spec fn operation_refusal(facts: OperationFacts) -> Option<Refusal> {
+    if facts.approver.bytes@ == facts.requester.bytes@ {
+        Some(Refusal::SelfApproval)
+    } else if facts.consumed {
+        Some(Refusal::Consumed)
+    } else if facts.revoked {
+        Some(Refusal::Revoked)
+    } else if !digest_verified(facts) {
+        Some(Refusal::PlanIntegrity)
+    } else if !echo_matches(facts) {
+        Some(Refusal::EchoMismatch)
+    } else if facts.plan is None || !facts.plan_equals_prepared {
+        Some(Refusal::PlanIntegrity)
+    } else if facts.expected_revision.0 != 0 {
+        Some(Refusal::PlanIntegrity)
+    } else {
+        None
+    }
+}
+
+/// Accepts the locked operation exactly when `operation_refusal` is none,
+/// carrying its identities, digest, expiry and plan unchanged; otherwise
+/// returns that refusal. The first refusal is an approver who is the
+/// requester.
+pub fn check_operation(facts: OperationFacts) -> (checked: Result<CheckedOperation, Refusal>)
+    ensures
+        match checked {
+            Ok(checked) => {
+                &&& operation_refusal(facts) is None
+                &&& checked.spec_reviewed() == Reviewed {
+                    operation_id: facts.operation_id,
+                    approver: facts.approver,
+                    requester: facts.requester,
+                    digest: facts.stored_digest,
+                    expires_at: facts.expires_at->0,
+                    plan: facts.plan->0,
+                }
+                &&& checked.spec_tenant_id() == facts.tenant_id
+            },
+            Err(refusal) => operation_refusal(facts) == Some(refusal),
+        },
+{
+    // A distinct approver first, as the operator lock refuses it before the
+    // operation row is read.
+    if equal(facts.approver.bytes.as_slice(), facts.requester.bytes.as_slice()) {
+        return Err(Refusal::SelfApproval);
+    }
+    if facts.consumed {
+        return Err(Refusal::Consumed);
+    }
+    if facts.revoked {
+        return Err(Refusal::Revoked);
+    }
+    let stored = facts.stored_digest.bytes.as_slice();
+    let verified = stored.len() == 32 && facts.expires_at.is_some() && match &facts.recomputed_digest {
+        Some(recomputed) => equal(recomputed.bytes.as_slice(), stored),
+        None => false,
+    };
+    if !verified {
+        return Err(Refusal::PlanIntegrity);
+    }
+    if !(equal(facts.echoed_digest.bytes.as_slice(), stored)
+        && facts.echoed_expected_revision.0 == facts.expected_revision.0 && equal(
+        facts.prepared_digest.bytes.as_slice(),
+        stored,
+    )) {
+        return Err(Refusal::EchoMismatch);
+    }
+    if facts.plan.is_none() || !facts.plan_equals_prepared {
+        return Err(Refusal::PlanIntegrity);
+    }
+    if facts.expected_revision.0 != 0 {
+        return Err(Refusal::PlanIntegrity);
+    }
+    // Bound to other names: `verus!` writes a shorthand field pattern out in
+    // full, which rustc's `non_shorthand_field_patterns` reports.
+    let OperationFacts {
+        operation_id: operation,
+        tenant_id: tenant,
+        approver: approver_id,
+        requester: requester_id,
+        consumed: _,
+        revoked: _,
+        stored_digest: verified_digest,
+        recomputed_digest: _,
+        echoed_digest: _,
+        prepared_digest: _,
+        expected_revision: _,
+        echoed_expected_revision: _,
+        expires_at: expiry,
+        plan: locked_plan,
+        plan_equals_prepared: _,
+    } = facts;
+    match (expiry, locked_plan) {
+        (Some(expires_at), Some(plan)) => Ok(
+            CheckedOperation {
+                reviewed: Reviewed {
+                    operation_id: operation,
+                    approver: approver_id,
+                    requester: requester_id,
+                    digest: verified_digest,
+                    expires_at,
+                    plan,
+                },
+                tenant_id: tenant,
+            },
+        ),
+        // Both are `Some`: checked above.
+        _ => Err(Refusal::PlanIntegrity),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// check_grant_create
+// ---------------------------------------------------------------------------
+/// Whether the first assignment of `id` from `at` on is enabled; `None` when
+/// there is none.
+pub open spec fn first_assignment(rows: Seq<Assignment>, id: Seq<u8>, at: int) -> Option<bool>
+    decreases rows.len() - at,
+{
+    if at < 0 || at >= rows.len() {
+        None
+    } else if rows[at].resource_server_id.bytes@ == id {
+        Some(rows[at].enabled)
+    } else {
+        first_assignment(rows, id, at + 1)
+    }
+}
+
+/// The refusal of the first resource server from `at` on, in plan order,
+/// whose assignment is missing or disabled.
+pub open spec fn assignment_refusal(
+    ids: Seq<ResourceServerId>,
+    rows: Seq<Assignment>,
+    at: int,
+) -> Option<Refusal>
+    decreases ids.len() - at,
+{
+    if at < 0 || at >= ids.len() {
+        None
+    } else {
+        match first_assignment(rows, ids[at].bytes@, 0) {
+            None => Some(Refusal::AssignmentMissing),
+            Some(false) => Some(Refusal::AssignmentDisabled),
+            Some(true) => assignment_refusal(ids, rows, at + 1),
+        }
+    }
+}
+
+/// The principal of the first binding row of `id` from `at` on; `None` when
+/// there is none.
+pub open spec fn first_holder(rows: Seq<BindingRead>, id: Seq<u8>, at: int) -> Option<Seq<u8>>
+    decreases rows.len() - at,
+{
+    if at < 0 || at >= rows.len() {
+        None
+    } else if rows[at].id.bytes@ == id {
+        Some(rows[at].workload_principal_id.bytes@)
+    } else {
+        first_holder(rows, id, at + 1)
+    }
+}
+
+/// Every binding the plan allows is found, and is the actor's.
+pub open spec fn bindings_held(ids: Seq<BindingId>, rows: Seq<BindingRead>, actor: Seq<u8>) -> bool {
+    forall|k: int| 0 <= k < ids.len() ==> first_holder(rows, #[trigger] ids[k].bytes@, 0) == Some(actor)
+}
+
+/// The ID and revision of a stored object the plan carries.
+pub open spec fn planned_key<Kind>(object: ObjectKey<Kind>) -> (Seq<u8>, i64) {
+    (object.id.bytes@, object.revision.0)
+}
+
+/// The ID and revision of a stored object as read.
+pub open spec fn read_key<Kind>(object: ObjectRead<Kind>) -> (Seq<u8>, i64) {
+    (object.id.bytes@, object.revision.0)
+}
+
+/// The ID and revision of a binding row as read.
+pub open spec fn binding_key(row: BindingRead) -> (Seq<u8>, i64) {
+    (row.id.bytes@, row.revision.0)
+}
+
+/// [`planned_key`] of each object.
+pub open spec fn planned_keys_of<Kind>(objects: Seq<ObjectKey<Kind>>) -> Seq<(Seq<u8>, i64)> {
+    objects.map_values(|object: ObjectKey<Kind>| planned_key(object))
+}
+
+/// [`read_key`] of each object.
+pub open spec fn read_keys_of<Kind>(objects: Seq<ObjectRead<Kind>>) -> Seq<(Seq<u8>, i64)> {
+    objects.map_values(|object: ObjectRead<Kind>| read_key(object))
+}
+
+/// Whether each object is as planned.
+pub open spec fn read_flags_of<Kind>(objects: Seq<ObjectRead<Kind>>) -> Seq<bool> {
+    objects.map_values(|object: ObjectRead<Kind>| object.as_planned)
+}
+
+/// [`binding_key`] of each row.
+pub open spec fn binding_keys_of(rows: Seq<BindingRead>) -> Seq<(Seq<u8>, i64)> {
+    rows.map_values(|row: BindingRead| binding_key(row))
+}
+
+/// Whether each row is as planned.
+pub open spec fn binding_flags_of(rows: Seq<BindingRead>) -> Seq<bool> {
+    rows.map_values(|row: BindingRead| row.as_planned)
+}
+
+/// The stored objects the plan carries: bindings, resource servers, service
+/// principal.
+pub open spec fn planned_keys(plan: GrantCreatePlan) -> Seq<(Seq<u8>, i64)> {
+    planned_keys_of(plan.bindings@) + planned_keys_of(plan.resource_servers@)
+        + match plan.service_principal {
+        Some(object) => seq![planned_key(object)],
+        None => Seq::empty(),
+    }
+}
+
+/// The service principal read: only for a plan with a target.
+pub open spec fn principal_read(plan: GrantCreatePlan, deps: Dependencies) -> Option<
+    ObjectRead<PrincipalKind>,
+> {
+    if plan.target_service_id is Some {
+        deps.service_principal
+    } else {
+        None
+    }
+}
+
+/// The stored objects read, in the order of [`planned_keys`].
+pub open spec fn read_keys(plan: GrantCreatePlan, deps: Dependencies) -> Seq<(Seq<u8>, i64)> {
+    binding_keys_of(deps.bindings@) + read_keys_of(deps.resource_servers@) + match principal_read(
+        plan,
+        deps,
+    ) {
+        Some(object) => seq![read_key(object)],
+        None => Seq::empty(),
+    }
+}
+
+/// Whether each object read is the plan's, in the order of [`read_keys`].
+pub open spec fn read_as_planned(plan: GrantCreatePlan, deps: Dependencies) -> Seq<bool> {
+    binding_flags_of(deps.bindings@) + read_flags_of(deps.resource_servers@) + match principal_read(
+        plan,
+        deps,
+    ) {
+        Some(object) => seq![object.as_planned],
+        None => Seq::empty(),
+    }
+}
+
+/// Every ID and revision first, then every content.
+pub open spec fn objects_refusal(plan: GrantCreatePlan, deps: Dependencies) -> Option<Refusal> {
+    if read_keys(plan, deps) != planned_keys(plan) {
+        Some(Refusal::StaleRevision)
+    } else if read_as_planned(plan, deps).contains(false) {
+        Some(Refusal::PlanIntegrity)
+    } else {
+        None
+    }
+}
+
+/// The refusal of the dependencies, in precedence order, or none.
+pub open spec fn grant_create_refusal(
+    tenant_id: Option<TenantId>,
+    plan: GrantCreatePlan,
+    deps: Dependencies,
+) -> Option<Refusal> {
+    if tenant_id is None || !plan.insertable {
+        Some(Refusal::PlanIntegrity)
+    } else if deps.tenant is Missing {
+        Some(Refusal::TenantNotFound)
+    } else if deps.tenant is Disabled {
+        Some(Refusal::TenantDisabled)
+    } else if assignment_refusal(plan.resource_server_ids@, deps.assignments@, 0) is Some {
+        assignment_refusal(plan.resource_server_ids@, deps.assignments@, 0)
+    } else if !deps.actor_is_workload {
+        Some(Refusal::ActorNotWorkload)
+    } else if plan.target_service_id is Some && (!deps.target_service_exists
+        || deps.service_principal is None) {
+        Some(Refusal::TargetServiceMissing)
+    } else if !bindings_held(
+        plan.allowed_binding_ids@,
+        deps.bindings@,
+        plan.actor_principal_id.bytes@,
+    ) {
+        Some(Refusal::BindingNotActors)
+    } else {
+        objects_refusal(plan, deps)
+    }
+}
+
+/// Stages the plan's insert exactly when `grant_create_refusal` is none,
+/// with what was reviewed unchanged and the operation's tenant; otherwise
+/// returns that refusal.
+pub fn check_grant_create(checked: CheckedOperation, deps: Dependencies) -> (staged: Result<
+    StagedChange,
+    Refusal,
+>)
+    ensures
+        match staged {
+            Ok(staged) => {
+                &&& grant_create_refusal(
+                    checked.spec_tenant_id(),
+                    checked.spec_reviewed().plan,
+                    deps,
+                ) is None
+                &&& staged.spec_reviewed() == checked.spec_reviewed()
+                &&& checked.spec_tenant_id() == Some(staged.spec_tenant_id())
+            },
+            Err(refusal) => grant_create_refusal(
+                checked.spec_tenant_id(),
+                checked.spec_reviewed().plan,
+                deps,
+            ) == Some(refusal),
+        },
+{
+    let CheckedOperation { reviewed: kept, tenant_id: tenant } = checked;
+    let tenant_id = match tenant {
+        Some(tenant_id) => tenant_id,
+        None => return Err(Refusal::PlanIntegrity),
+    };
+    let plan = &kept.plan;
+    if !plan.insertable {
+        return Err(Refusal::PlanIntegrity);
+    }
+    match deps.tenant {
+        TenantState::Missing => return Err(Refusal::TenantNotFound),
+        TenantState::Disabled => return Err(Refusal::TenantDisabled),
+        TenantState::Enabled => {},
+    }
+    if let Some(refusal) = check_assignments(
+        plan.resource_server_ids.as_slice(),
+        deps.assignments.as_slice(),
+    ) {
+        return Err(refusal);
+    }
+    if !deps.actor_is_workload {
+        return Err(Refusal::ActorNotWorkload);
+    }
+    if plan.target_service_id.is_some() && (!deps.target_service_exists
+        || deps.service_principal.is_none()) {
+        return Err(Refusal::TargetServiceMissing);
+    }
+    if !check_bindings(
+        plan.allowed_binding_ids.as_slice(),
+        deps.bindings.as_slice(),
+        plan.actor_principal_id.bytes.as_slice(),
+    ) {
+        return Err(Refusal::BindingNotActors);
+    }
+    if let Some(refusal) = check_objects(plan, &deps) {
+        return Err(refusal);
+    }
+    Ok(StagedChange { reviewed: kept, tenant_id })
+}
+
+fn find_assignment(rows: &[Assignment], id: &[u8]) -> (found: Option<bool>)
+    ensures
+        found == first_assignment(rows@, id@, 0),
+{
+    let mut at: usize = 0;
+    while at < rows.len()
+        invariant
+            at <= rows@.len(),
+            first_assignment(rows@, id@, 0) == first_assignment(rows@, id@, at as int),
+        decreases rows@.len() - at,
+    {
+        if equal(rows[at].resource_server_id.bytes.as_slice(), id) {
+            return Some(rows[at].enabled);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn check_assignments(ids: &[ResourceServerId], rows: &[Assignment]) -> (refusal: Option<Refusal>)
+    ensures
+        refusal == assignment_refusal(ids@, rows@, 0),
+{
+    let mut at: usize = 0;
+    while at < ids.len()
+        invariant
+            at <= ids@.len(),
+            assignment_refusal(ids@, rows@, 0) == assignment_refusal(ids@, rows@, at as int),
+        decreases ids@.len() - at,
+    {
+        match find_assignment(rows, ids[at].bytes.as_slice()) {
+            None => return Some(Refusal::AssignmentMissing),
+            Some(false) => return Some(Refusal::AssignmentDisabled),
+            Some(true) => {},
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The index of the first binding row of `id`.
+fn find_binding(rows: &[BindingRead], id: &[u8]) -> (found: Option<usize>)
+    ensures
+        match found {
+            Some(at) => at < rows@.len() && first_holder(rows@, id@, 0) == Some(
+                rows@[at as int].workload_principal_id.bytes@,
+            ),
+            None => first_holder(rows@, id@, 0) is None,
+        },
+{
+    let mut at: usize = 0;
+    while at < rows.len()
+        invariant
+            at <= rows@.len(),
+            first_holder(rows@, id@, 0) == first_holder(rows@, id@, at as int),
+        decreases rows@.len() - at,
+    {
+        if equal(rows[at].id.bytes.as_slice(), id) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn check_bindings(ids: &[BindingId], rows: &[BindingRead], actor: &[u8]) -> (held: bool)
+    ensures
+        held == bindings_held(ids@, rows@, actor@),
+{
+    let mut at: usize = 0;
+    while at < ids.len()
+        invariant
+            at <= ids@.len(),
+            forall|k: int|
+                0 <= k < at ==> first_holder(rows@, #[trigger] ids@[k].bytes@, 0) == Some(actor@),
+        decreases ids@.len() - at,
+    {
+        let held = match find_binding(rows, ids[at].bytes.as_slice()) {
+            Some(row) => equal(rows[row].workload_principal_id.bytes.as_slice(), actor),
+            None => false,
+        };
+        if !held {
+            assert(first_holder(rows@, ids@[at as int].bytes@, 0) != Some(actor@));
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// An ID and revision, as compared.
+struct Key {
+    id: Vec<u8>,
+    revision: i64,
+}
+
+spec fn key_views(keys: Seq<Key>) -> Seq<(Seq<u8>, i64)> {
+    keys.map_values(|key: Key| (key.id@, key.revision))
+}
+
+/// `keys` with the key of `id` and `revision` last.
+fn push_key(keys: &mut Vec<Key>, id: &[u8], revision: i64)
+    ensures
+        key_views(final(keys)@) == key_views(old(keys)@).push((id@, revision)),
+{
+    keys.push(Key { id: vstd::slice::slice_to_vec(id), revision });
+    assert(key_views(keys@) =~= key_views(old(keys)@).push((id@, revision)));
+}
+
+fn push_planned<Kind>(keys: &mut Vec<Key>, objects: &[ObjectKey<Kind>])
+    ensures
+        key_views(final(keys)@) == key_views(old(keys)@) + planned_keys_of(objects@),
+{
+    let ghost start = key_views(keys@);
+    let mut at: usize = 0;
+    while at < objects.len()
+        invariant
+            at <= objects@.len(),
+            start == key_views(old(keys)@),
+            key_views(keys@) == start + planned_keys_of(objects@.take(at as int)),
+        decreases objects@.len() - at,
+    {
+        let object = &objects[at];
+        push_key(keys, object.id.bytes.as_slice(), object.revision.0);
+        proof {
+            let done = objects@.take(at as int);
+            assert(objects@.take(at + 1) =~= done.push(objects@[at as int]));
+            assert(planned_keys_of(objects@.take(at + 1)) =~= planned_keys_of(done).push(
+                planned_key(objects@[at as int]),
+            ));
+            assert(key_views(keys@) =~= start + planned_keys_of(objects@.take(at + 1)));
+        }
+        at += 1;
+    }
+    assert(objects@.take(objects@.len() as int) =~= objects@);
+}
+
+fn push_read<Kind>(keys: &mut Vec<Key>, flags: &mut Vec<bool>, objects: &[ObjectRead<Kind>])
+    ensures
+        key_views(final(keys)@) == key_views(old(keys)@) + read_keys_of(objects@),
+        final(flags)@ == old(flags)@ + read_flags_of(objects@),
+{
+    let ghost start = key_views(keys@);
+    let ghost start_flags = flags@;
+    let mut at: usize = 0;
+    while at < objects.len()
+        invariant
+            at <= objects@.len(),
+            start == key_views(old(keys)@),
+            start_flags == old(flags)@,
+            key_views(keys@) == start + read_keys_of(objects@.take(at as int)),
+            flags@ == start_flags + read_flags_of(objects@.take(at as int)),
+        decreases objects@.len() - at,
+    {
+        let object = &objects[at];
+        push_key(keys, object.id.bytes.as_slice(), object.revision.0);
+        flags.push(object.as_planned);
+        proof {
+            let done = objects@.take(at as int);
+            assert(objects@.take(at + 1) =~= done.push(objects@[at as int]));
+            assert(read_keys_of(objects@.take(at + 1)) =~= read_keys_of(done).push(
+                read_key(objects@[at as int]),
+            ));
+            assert(read_flags_of(objects@.take(at + 1)) =~= read_flags_of(done).push(
+                objects@[at as int].as_planned,
+            ));
+            assert(key_views(keys@) =~= start + read_keys_of(objects@.take(at + 1)));
+            assert(flags@ =~= start_flags + read_flags_of(objects@.take(at + 1)));
+        }
+        at += 1;
+    }
+    assert(objects@.take(objects@.len() as int) =~= objects@);
+}
+
+fn push_bindings(keys: &mut Vec<Key>, flags: &mut Vec<bool>, rows: &[BindingRead])
+    ensures
+        key_views(final(keys)@) == key_views(old(keys)@) + binding_keys_of(rows@),
+        final(flags)@ == old(flags)@ + binding_flags_of(rows@),
+{
+    let ghost start = key_views(keys@);
+    let ghost start_flags = flags@;
+    let mut at: usize = 0;
+    while at < rows.len()
+        invariant
+            at <= rows@.len(),
+            start == key_views(old(keys)@),
+            start_flags == old(flags)@,
+            key_views(keys@) == start + binding_keys_of(rows@.take(at as int)),
+            flags@ == start_flags + binding_flags_of(rows@.take(at as int)),
+        decreases rows@.len() - at,
+    {
+        let row = &rows[at];
+        push_key(keys, row.id.bytes.as_slice(), row.revision.0);
+        flags.push(row.as_planned);
+        proof {
+            let done = rows@.take(at as int);
+            assert(rows@.take(at + 1) =~= done.push(rows@[at as int]));
+            assert(binding_keys_of(rows@.take(at + 1)) =~= binding_keys_of(done).push(
+                binding_key(rows@[at as int]),
+            ));
+            assert(binding_flags_of(rows@.take(at + 1)) =~= binding_flags_of(done).push(
+                rows@[at as int].as_planned,
+            ));
+            assert(key_views(keys@) =~= start + binding_keys_of(rows@.take(at + 1)));
+            assert(flags@ =~= start_flags + binding_flags_of(rows@.take(at + 1)));
+        }
+        at += 1;
+    }
+    assert(rows@.take(rows@.len() as int) =~= rows@);
+}
+
+fn same_keys(a: &[Key], b: &[Key]) -> (same: bool)
+    ensures
+        same == (key_views(a@) == key_views(b@)),
+{
+    if a.len() != b.len() {
+        assert(key_views(a@).len() != key_views(b@).len());
+        return false;
+    }
+    let mut at: usize = 0;
+    while at < a.len()
+        invariant
+            a@.len() == b@.len(),
+            at <= a@.len(),
+            forall|i: int| 0 <= i < at ==> #[trigger] key_views(a@)[i] == key_views(b@)[i],
+        decreases a@.len() - at,
+    {
+        if !(equal(a[at].id.as_slice(), b[at].id.as_slice()) && a[at].revision == b[at].revision) {
+            assert(key_views(a@)[at as int] != key_views(b@)[at as int]);
+            return false;
+        }
+        at += 1;
+    }
+    assert(key_views(a@) =~= key_views(b@));
+    true
+}
+
+fn all_true(flags: &[bool]) -> (all: bool)
+    ensures
+        all == !flags@.contains(false),
+{
+    let mut at: usize = 0;
+    while at < flags.len()
+        invariant
+            at <= flags@.len(),
+            forall|i: int| 0 <= i < at ==> #[trigger] flags@[i],
+        decreases flags@.len() - at,
+    {
+        if !flags[at] {
+            assert(flags@[at as int] == false);
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+fn check_objects(plan: &GrantCreatePlan, deps: &Dependencies) -> (refusal: Option<Refusal>)
+    ensures
+        refusal == objects_refusal(*plan, *deps),
+{
+    let mut read: Vec<Key> = Vec::new();
+    let mut flags: Vec<bool> = Vec::new();
+    assert(key_views(read@) =~= Seq::empty());
+    push_bindings(&mut read, &mut flags, deps.bindings.as_slice());
+    push_read(&mut read, &mut flags, deps.resource_servers.as_slice());
+    assert(key_views(read@) =~= binding_keys_of(deps.bindings@) + read_keys_of(
+        deps.resource_servers@,
+    ));
+    assert(flags@ =~= binding_flags_of(deps.bindings@) + read_flags_of(deps.resource_servers@));
+    // Verus takes no `let` chain.
+    if let (true, Some(object)) = (plan.target_service_id.is_some(), &deps.service_principal) {
+        push_key(&mut read, object.id.bytes.as_slice(), object.revision.0);
+        flags.push(object.as_planned);
+    }
+    assert(key_views(read@) =~= read_keys(*plan, *deps));
+    assert(flags@ =~= read_as_planned(*plan, *deps));
+    let mut planned: Vec<Key> = Vec::new();
+    assert(key_views(planned@) =~= Seq::empty());
+    push_planned(&mut planned, plan.bindings.as_slice());
+    push_planned(&mut planned, plan.resource_servers.as_slice());
+    assert(key_views(planned@) =~= planned_keys_of(plan.bindings@) + planned_keys_of(
+        plan.resource_servers@,
+    ));
+    if let Some(object) = &plan.service_principal {
+        push_key(&mut planned, object.id.bytes.as_slice(), object.revision.0);
+    }
+    assert(key_views(planned@) =~= planned_keys(*plan));
+    if !same_keys(read.as_slice(), planned.as_slice()) {
+        return Some(Refusal::StaleRevision);
+    }
+    if !all_true(flags.as_slice()) {
+        return Some(Refusal::PlanIntegrity);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// finish_approval
+// ---------------------------------------------------------------------------
+/// The proof that the byte-wise order is asymmetric, irreflexivity included.
+proof fn lex_lt_asymmetric(a: Seq<u8>, b: Seq<u8>)
+    ensures
+        lex_lt(a, b) ==> !lex_lt(b, a),
+    decreases a.len(),
+{
+    if a.len() > 0 && b.len() > 0 && a[0] == b[0] {
+        lex_lt_asymmetric(a.skip(1), b.skip(1));
+    }
+}
+
+/// How many times `list` holds `item`.
+pub open spec fn count(list: Seq<Seq<u8>>, item: Seq<u8>) -> nat
+    decreases list.len(),
+{
+    if list.len() == 0 {
+        0
+    } else {
+        count(list.drop_last(), item) + if list.last() == item {
+            1nat
+        } else {
+            0nat
+        }
+    }
+}
+
+/// Ascending byte-wise, repeats allowed.
+pub open spec fn ascending(list: Seq<Seq<u8>>) -> bool {
+    forall|i: int| 0 < i < list.len() ==> !lex_lt(#[trigger] list[i], list[i - 1])
+}
+
+/// `written` is the byte-sorted copy of `planned`: ascending, with each
+/// string as many times, so repeats are kept.
+pub open spec fn sorted_copy(written: Seq<Seq<u8>>, planned: Seq<Seq<u8>>) -> bool {
+    &&& ascending(written)
+    &&& forall|item: Seq<u8>| #[trigger] count(written, item) == count(planned, item)
+}
+
+/// Whether two optional IDs are the same bytes, or both absent.
+pub open spec fn same_option<Kind>(a: Option<Opaque<Kind>>, b: Option<Opaque<Kind>>) -> bool {
+    match a {
+        Some(a) => match b {
+            Some(b) => a.bytes@ == b.bytes@,
+            None => false,
+        },
+        None => b is None,
+    }
+}
+
+/// The row is the planned grant in the tenant at revision 1, its JSON
+/// members as the service compared them.
+pub open spec fn written_as_planned(
+    row: WrittenGrant,
+    tenant_id: TenantId,
+    plan: GrantCreatePlan,
+    json: JsonEqual,
+) -> bool {
+    &&& row.id.bytes@ == plan.grant_id.bytes@
+    &&& row.tenant_id.bytes@ == tenant_id.bytes@
+    &&& row.revision.0 == 1
+    &&& row.name.bytes@ == plan.name.bytes@
+    &&& row.actor_principal_id.bytes@ == plan.actor_principal_id.bytes@
+    &&& same_option(row.target_service_id, plan.target_service_id)
+    &&& row.mode == plan.mode
+    &&& row.max_ttl == plan.max_ttl
+    &&& row.valid_until == plan.valid_until
+    &&& row.status == plan.status
+    &&& row.activation_state == plan.activation_state
+    &&& sorted_copy(views(row.allowed_binding_ids@), views(plan.allowed_binding_ids@))
+    &&& sorted_copy(views(row.resource_server_ids@), views(plan.resource_server_ids@))
+    &&& json.scopes
+    &&& json.default_scopes
+    &&& json.resource_constraints
+}
+
+/// The refusal after the write, in precedence order, or none.
+pub open spec fn finish_refusal(
+    reviewed: Reviewed,
+    tenant_id: TenantId,
+    row: WrittenGrant,
+    json: JsonEqual,
+    now: Microseconds,
+) -> Option<Refusal> {
+    if !written_as_planned(row, tenant_id, reviewed.plan, json) {
+        Some(Refusal::PlanIntegrity)
+    } else if now.0 >= reviewed.expires_at.0 {
+        Some(Refusal::Expired)
+    } else {
+        None
+    }
+}
+
+/// The records of an approval, in order.
+pub open spec fn approval_steps() -> Seq<AuditStep> {
+    seq![
+        AuditStep::ApproveEvent,
+        AuditStep::ApprovalOperation,
+        AuditStep::GrantCreateEvent,
+        AuditStep::ConsumeApplied,
+    ]
+}
+
+/// Allows the commit exactly when `finish_refusal` is none, with what was
+/// reviewed, the tenant, the one time `now` and `approval_steps`;
+/// otherwise returns that refusal, and the caller rolls back.
+// `vec!` is not among the macros the proof gate allows.
+#[allow(clippy::vec_init_then_push)]
+pub fn finish_approval(
+    staged: StagedChange,
+    row: &WrittenGrant,
+    json: JsonEqual,
+    now: Microseconds,
+) -> (intent: Result<CommitIntent, Refusal>)
+    ensures
+        match intent {
+            Ok(intent) => {
+                &&& finish_refusal(
+                    staged.spec_reviewed(),
+                    staged.spec_tenant_id(),
+                    *row,
+                    json,
+                    now,
+                ) is None
+                &&& intent.spec_reviewed() == staged.spec_reviewed()
+                &&& intent.spec_tenant_id() == staged.spec_tenant_id()
+                &&& intent.spec_at() == now
+                &&& intent.spec_steps() == approval_steps()
+            },
+            Err(refusal) => finish_refusal(
+                staged.spec_reviewed(),
+                staged.spec_tenant_id(),
+                *row,
+                json,
+                now,
+            ) == Some(refusal),
+        },
+{
+    let StagedChange { reviewed: kept, tenant_id: tenant } = staged;
+    if !check_written(row, &tenant, &kept.plan, &json) {
+        return Err(Refusal::PlanIntegrity);
+    }
+    if now.0 >= kept.expires_at.0 {
+        return Err(Refusal::Expired);
+    }
+    let mut steps: Vec<AuditStep> = Vec::new();
+    steps.push(AuditStep::ApproveEvent);
+    steps.push(AuditStep::ApprovalOperation);
+    steps.push(AuditStep::GrantCreateEvent);
+    steps.push(AuditStep::ConsumeApplied);
+    assert(steps@ =~= approval_steps());
+    Ok(CommitIntent { reviewed: kept, tenant_id: tenant, at: now, steps })
+}
+
+fn check_written(
+    row: &WrittenGrant,
+    tenant_id: &TenantId,
+    plan: &GrantCreatePlan,
+    json: &JsonEqual,
+) -> (same: bool)
+    ensures
+        same == written_as_planned(*row, *tenant_id, *plan, *json),
+{
+    equal(row.id.bytes.as_slice(), plan.grant_id.bytes.as_slice()) && equal(
+        row.tenant_id.bytes.as_slice(),
+        tenant_id.bytes.as_slice(),
+    ) && row.revision.0 == 1 && equal(row.name.bytes.as_slice(), plan.name.bytes.as_slice())
+        && equal(
+        row.actor_principal_id.bytes.as_slice(),
+        plan.actor_principal_id.bytes.as_slice(),
+    ) && check_same_option(&row.target_service_id, &plan.target_service_id) && same_mode(
+        &row.mode,
+        &plan.mode,
+    ) && row.max_ttl == plan.max_ttl && same_time(&row.valid_until, &plan.valid_until)
+        && same_status(&row.status, &plan.status) && same_activation(
+        &row.activation_state,
+        &plan.activation_state,
+    ) && check_sorted_copy(
+        row.allowed_binding_ids.as_slice(),
+        plan.allowed_binding_ids.as_slice(),
+    ) && check_sorted_copy(row.resource_server_ids.as_slice(), plan.resource_server_ids.as_slice())
+        && json.scopes && json.default_scopes && json.resource_constraints
+}
+
+fn check_same_option<Kind>(a: &Option<Opaque<Kind>>, b: &Option<Opaque<Kind>>) -> (same: bool)
+    ensures
+        same == same_option(*a, *b),
+{
+    match a {
+        Some(a) => match b {
+            Some(b) => equal(a.bytes.as_slice(), b.bytes.as_slice()),
+            None => false,
+        },
+        None => b.is_none(),
+    }
+}
+
+fn same_time(a: &Option<Microseconds>, b: &Option<Microseconds>) -> (same: bool)
+    ensures
+        same == (*a == *b),
+{
+    match a {
+        Some(a) => match b {
+            Some(b) => a.0 == b.0,
+            None => false,
+        },
+        None => b.is_none(),
+    }
+}
+
+fn same_mode(a: &GrantMode, b: &GrantMode) -> (same: bool)
+    ensures
+        same == (*a == *b),
+{
+    match a {
+        GrantMode::Direct => matches!(b, GrantMode::Direct),
+        GrantMode::Delegation => matches!(b, GrantMode::Delegation),
+        GrantMode::Impersonation => matches!(b, GrantMode::Impersonation),
+    }
+}
+
+fn same_status(a: &Status, b: &Status) -> (same: bool)
+    ensures
+        same == (*a == *b),
+{
+    match a {
+        Status::Enabled => matches!(b, Status::Enabled),
+        Status::Disabled => matches!(b, Status::Disabled),
+    }
+}
+
+fn same_activation(a: &ActivationState, b: &ActivationState) -> (same: bool)
+    ensures
+        same == (*a == *b),
+{
+    match a {
+        ActivationState::NotRequired => matches!(b, ActivationState::NotRequired),
+        ActivationState::RequiresReapproval => matches!(b, ActivationState::RequiresReapproval),
+    }
+}
+
+/// Whether `list` is ascending byte-wise, repeats allowed.
+fn check_ascending<Kind>(list: &[Opaque<Kind>]) -> (sorted: bool)
+    ensures
+        sorted == ascending(views(list@)),
+{
+    let ghost all = views(list@);
+    if list.is_empty() {
+        return true;
+    }
+    let mut at: usize = 1;
+    while at < list.len()
+        invariant
+            1 <= at <= list@.len(),
+            all == views(list@),
+            forall|i: int| 0 < i < at && i < all.len() ==> !lex_lt(#[trigger] all[i], all[i - 1]),
+        decreases list@.len() - at,
+    {
+        let before = list[at - 1].bytes.as_slice();
+        let item = list[at].bytes.as_slice();
+        assert(all[at - 1] == before@);
+        assert(all[at as int] == item@);
+        if let Order::Greater = compare(before, item) {
+            return false;
+        }
+        proof {
+            lex_lt_asymmetric(before@, item@);
+        }
+        at += 1;
+    }
+    true
+}
+
+/// How many times `list` holds `item`.
+fn count_of<Kind>(list: &[Opaque<Kind>], item: &[u8]) -> (n: usize)
+    ensures
+        n as nat == count(views(list@), item@),
+{
+    let ghost all = views(list@);
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    while at < list.len()
+        invariant
+            at <= list@.len(),
+            all == views(list@),
+            n <= at,
+            n as nat == count(all.take(at as int), item@),
+        decreases list@.len() - at,
+    {
+        assert(all.take(at + 1).drop_last() =~= all.take(at as int));
+        assert(all[at as int] == list@[at as int].bytes@);
+        if equal(list[at].bytes.as_slice(), item) {
+            n += 1;
+        }
+        at += 1;
+    }
+    assert(all.take(all.len() as int) =~= all);
+    n
+}
+
+proof fn count_absent(list: Seq<Seq<u8>>, item: Seq<u8>)
+    requires
+        !list.contains(item),
+    ensures
+        count(list, item) == 0,
+    decreases list.len(),
+{
+    if list.len() > 0 {
+        assert(list.last() == list[list.len() - 1]);
+        assert(!list.drop_last().contains(item)) by {
+            if list.drop_last().contains(item) {
+                let k = choose|k: int| 0 <= k < list.drop_last().len() && list.drop_last()[k] == item;
+                assert(list[k] == item);
+            }
+        }
+        count_absent(list.drop_last(), item);
+    }
+}
+
+fn check_sorted_copy<Kind>(written: &[Opaque<Kind>], planned: &[Opaque<Kind>]) -> (same: bool)
+    ensures
+        same == sorted_copy(views(written@), views(planned@)),
+{
+    let ghost w = views(written@);
+    let ghost p = views(planned@);
+    if !check_ascending(written) {
+        return false;
+    }
+    let mut at: usize = 0;
+    while at < written.len()
+        invariant
+            at <= written@.len(),
+            w == views(written@),
+            p == views(planned@),
+            forall|k: int| 0 <= k < at ==> count(w, #[trigger] w[k]) == count(p, w[k]),
+        decreases written@.len() - at,
+    {
+        let item = written[at].bytes.as_slice();
+        assert(w[at as int] == item@);
+        if count_of(written, item) != count_of(planned, item) {
+            return false;
+        }
+        at += 1;
+    }
+    let mut at: usize = 0;
+    while at < planned.len()
+        invariant
+            at <= planned@.len(),
+            w == views(written@),
+            p == views(planned@),
+            forall|k: int| 0 <= k < written@.len() ==> count(w, #[trigger] w[k]) == count(p, w[k]),
+            forall|k: int| 0 <= k < at ==> count(w, #[trigger] p[k]) == count(p, p[k]),
+        decreases planned@.len() - at,
+    {
+        let item = planned[at].bytes.as_slice();
+        assert(p[at as int] == item@);
+        if count_of(written, item) != count_of(planned, item) {
+            return false;
+        }
+        at += 1;
+    }
+    proof {
+        assert forall|item: Seq<u8>| #[trigger] count(w, item) == count(p, item) by {
+            if w.contains(item) {
+                let k = choose|k: int| 0 <= k < w.len() && w[k] == item;
+                assert(count(w, w[k]) == count(p, w[k]));
+            } else if p.contains(item) {
+                let k = choose|k: int| 0 <= k < p.len() && p[k] == item;
+                assert(count(w, p[k]) == count(p, p[k]));
+            } else {
+                count_absent(w, item);
+                count_absent(p, item);
+            }
+        }
+    }
+    true
+}
+
+} // verus!
