@@ -76,6 +76,17 @@ outside the workspace, failing closed. Three negative tests (resolver outside
 verification, unreviewed trusted assumption, `cfg` twin). Floor on
 `verification-results.verified`; an unchanged rerun writes no JSON and exits 0.
 
+## Step 2 design (CODING, approved 2026-12-23)
+
+- PR A: newtypes `BindingId`, `ClaimName`, `ClaimValue`, `ScopeToken`,
+  `Revision`; `select_binding` returns `Option<&Binding>`.
+- PR B: `service/tests/core_differential.rs`, no database; `skyoauth-core` as a
+  path dev-dependency of `skyoauth-service`; fixtures and exhaustive bounded
+  enumeration; intended differences asserted.
+- "Proposed writes and audit intent" move to step 3's grant-approval design.
+- Verify in one command:
+  `cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety`.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
