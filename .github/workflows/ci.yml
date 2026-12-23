@@ -941,6 +941,107 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/check-release-features.test.mjs
 
+  # Conformance scenarios without a database or network: env `hermetic`,
+  # leg strings `scenarios-hermetic/x86_64` and `scenarios-hermetic/aarch64`
+  # (docs/testing/conformance-layout.md §1.1). The job runs the `hermetic`
+  # target of `skyoauth-scenarios` like `scenarios-pg` runs `pg` (nextest
+  # `ci` profile, an empty selection fails), uploads one leg artifact per
+  # leg and names each in an output of its own, as a matrix job must (§3
+  # "Leg artifacts"). Its resolution check reads this leg's list of the
+  # target alone, in the per-job mode (`--job`, §6 "Still open", item 8).
+  scenarios-hermetic:
+    name: Scenarios (hermetic, ${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    outputs:
+      junit-artifact-x86_64: ${{ matrix.arch == 'x86_64' && steps.junit.outputs.artifact-id && format('junit-scenarios-hermetic-x86_64-attempt-{0}', github.run_attempt) || '' }}
+      junit-artifact-aarch64: ${{ matrix.arch == 'aarch64' && steps.junit.outputs.artifact-id && format('junit-scenarios-hermetic-aarch64-attempt-{0}', github.run_attempt) || '' }}
+    env:
+      SKYOAUTH_CONFORMANCE_LEG: scenarios-hermetic/${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.151
+
+      - name: Run scenario tests
+        run: cargo nextest run --locked -p skyoauth-scenarios --test hermetic --profile ci
+
+      # Runs only after a passing test run. A missing or unreadable report,
+      # or one with no test, is an error: the leg would have no evidence.
+      - name: Report scenario count
+        run: |
+          junit=target/nextest/ci/junit.xml
+          if [ ! -f "$junit" ]; then
+            echo "::error::no JUnit report found at $junit"
+            exit 1
+          fi
+          count="$(sed -n 's/.*<testsuites[^>]* tests="\([0-9]*\)".*/\1/p' "$junit" | head -n 1)"
+          if [ -z "$count" ]; then
+            echo "::error::cannot read the test count from $junit"
+            exit 1
+          fi
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no scenario test ran on $SKYOAUTH_CONFORMANCE_LEG"
+            exit 1
+          fi
+          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the leg
+        if: always()
+        run: |
+          mkdir -p target/nextest/ci
+          printf '%s\n' "$SKYOAUTH_CONFORMANCE_LEG" > target/nextest/ci/leg
+
+      - name: Upload JUnit report
+        id: junit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-scenarios-hermetic-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/leg
+          if-no-files-found: warn
+
+      - uses: actions/setup-node@v7
+        if: success() || failure()
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/ci/package-lock.json
+
+      - name: Install check dependencies
+        if: success() || failure()
+        working-directory: scripts/ci
+        run: npm ci --ignore-scripts
+
+      - name: Check that the registered tests exist
+        if: success() || failure()
+        run: |
+          cargo nextest list --locked -p skyoauth-scenarios --test hermetic --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
+          node scripts/ci/check-conformance-registry.mjs --job scenarios-hermetic --nextest-list "$RUNNER_TEMP/nextest-list.json"
+
   # Conformance scenarios on PostgreSQL: env `pg`, leg string
   # `scenarios-pg/x86_64` (docs/testing/conformance-layout.md §1.1). Tests
   # reach the database through SKYOAUTH_IT_DATABASE_URL (§1.2); the
@@ -1151,12 +1252,12 @@ jobs:
       # check, so the list names, with -p, every package that TEST_JOBS in
       # scripts/ci/report-conformance.mjs names, from the PR that adds that
       # package to the workspace (the reporter self-test checks this). One
-      # list covers them all until a per-job mode exists (layout §6 "Still
-      # open", item 8). The check runs the static part too, so a static
-      # failure also fails this job; it runs whatever the tests did, after
-      # the leg artifact is uploaded (if: always()), so the leg keeps its
-      # artifact. smol-toml comes from the scripts/ci lockfile, installed
-      # without lifecycle scripts.
+      # list covers them all; the per-job mode (`--job`, layout §6 "Still
+      # open", item 8) of scenarios-hermetic does not replace it. The check
+      # runs the static part too, so a static failure also fails this job;
+      # it runs whatever the tests did, after the leg artifact is uploaded
+      # (if: always()), so the leg keeps its artifact. smol-toml comes from
+      # the scripts/ci lockfile, installed without lifecycle scripts.
       - uses: actions/setup-node@v7
         if: success() || failure()
         with:
@@ -1363,8 +1464,10 @@ jobs:
   # report and no "not run" summary. `needs` lists every job of this
   # workflow that uploads a leg artifact (`junit-<leg id>-attempt-N`), so all
   # of them have finished before the download; the PR that adds a leg job to
-  # ci.yml adds it here, with its `junit-artifact` output, a download step
-  # and a DOWNLOADS line (the reporter self-test checks all four). A leg of another
+  # ci.yml adds it here, with its `junit-artifact` output (for a matrix job,
+  # one `junit-artifact-<arch>` output per leg), a download step per output
+  # and a DOWNLOADS line per leg (the reporter self-test checks all four).
+  # A leg of another
   # workflow (the schedule-only live-wif-negative and nightly legs) runs in
   # another run and cannot be needed here. The reporter binds the registry to the
   # judged commit through the checkout's HEAD, so a pull request run checks
@@ -1374,6 +1477,7 @@ jobs:
     name: Conformance report (informational)
     needs:
       - changes
+      - scenarios-hermetic
       - scenarios-pg
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
@@ -1398,14 +1502,15 @@ jobs:
         working-directory: scripts/ci
         run: npm ci --ignore-scripts
 
-      # One download per leg job, by the name that job gave in its
-      # `junit-artifact` output: never a pattern (one match extracts flat,
+      # One download per leg, by the name its job gave in the leg's output
+      # (`junit-artifact`, or `junit-artifact-<arch>` for each leg of a
+      # matrix job): never a pattern (one match extracts flat,
       # several extract into one directory each) and never a name built
       # here (a re-run of this job alone has another run_attempt). A
       # download by name extracts the artifact's files directly into
       # `path`; report-conformance-ci.sh checks them and moves them to
-      # ARTIFACTS/<run_id>/<name>/. A leg job that uploaded nothing has an
-      # empty output: no download, and its legs are not run. A failed
+      # ARTIFACTS/<run_id>/<name>/. A leg that uploaded nothing has an
+      # empty output: no download, and it is not run. A failed
       # download fails the job before the report step, which has no `if:`.
       # Whether an artifact of an earlier attempt can be downloaded in a
       # re-run is not verified (layout §6 "Still open", item 6).
@@ -1416,10 +1521,26 @@ jobs:
           name: ${{ needs.scenarios-pg.outputs.junit-artifact }}
           path: ${{ runner.temp }}/conformance-download/scenarios-pg
 
+      - name: Download the scenarios-hermetic/x86_64 leg artifact
+        if: needs.scenarios-hermetic.outputs.junit-artifact-x86_64 != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.scenarios-hermetic.outputs.junit-artifact-x86_64 }}
+          path: ${{ runner.temp }}/conformance-download/scenarios-hermetic-x86_64
+
+      - name: Download the scenarios-hermetic/aarch64 leg artifact
+        if: needs.scenarios-hermetic.outputs.junit-artifact-aarch64 != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.scenarios-hermetic.outputs.junit-artifact-aarch64 }}
+          path: ${{ runner.temp }}/conformance-download/scenarios-hermetic-aarch64
+
       - name: Report
         env:
           DOWNLOAD_DIR: ${{ runner.temp }}/conformance-download
           DOWNLOADS: |
+            scenarios-hermetic/x86_64=${{ needs.scenarios-hermetic.outputs.junit-artifact-x86_64 }}
+            scenarios-hermetic/aarch64=${{ needs.scenarios-hermetic.outputs.junit-artifact-aarch64 }}
             scenarios-pg=${{ needs.scenarios-pg.outputs.junit-artifact }}
           ARTIFACTS: ${{ runner.temp }}/conformance-artifacts
           REPORT_JSON: ${{ runner.temp }}/conformance-report.json
@@ -1688,6 +1809,7 @@ jobs:
       - msrv
       - operator
       - release-features
+      - scenarios-hermetic
       - scenarios-pg
       - typescript
       - typescript-coverage

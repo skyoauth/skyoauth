@@ -77,6 +77,12 @@ serde_json = "1.0.154"
 # (`#[tokio::test(flavor = "multi_thread")]`).
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread"] }
 
+# Environment `hermetic` (layout §1.1): no database and no network. Run by
+# the `scenarios-hermetic` job, on x86_64 and aarch64.
+[[test]]
+name = "hermetic"
+path = "hermetic.rs"
+
 # Environment `pg` (layout §1.1): needs SKYOAUTH_IT_DATABASE_URL. Run by the
 # `scenarios-pg` job.
 [[test]]
