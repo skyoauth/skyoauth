@@ -36,21 +36,18 @@
 //!
 //! **A22 M1a.** Registered on A22's M1a stage (scope `operator`).
 
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use skyoauth_service::{
-    admin_http::KEYSET_VERSIONS,
-    jwk::{KNOWN_ALGORITHMS, validate_keyset},
-    persistence::registry::{self, NewTrustKeyset, NewTrustKeysetVersion, Status},
-};
+use skyoauth_service::admin_http::KEYSET_VERSIONS;
 
 use super::{
     a22_binary::{Run, refused},
     a22_tls_writes::Stage,
-    binary_tenant_fixture::{ED25519_X, KEYSET, REQUESTER, TENANT, untoggled, version_uri},
+    binary_tenant_fixture::{
+        ED25519_X, KEYSET, REQUESTER, TENANT, seed_keyset, seed_version, untoggled, version_uri,
+    },
     ledger::{assert_unchanged, ledger},
-    wire_fixture::at,
 };
 
 const FAMILY: &str = "keyset-versions";
@@ -74,54 +71,13 @@ fn id(n: usize) -> String {
     format!("kv_r{n:03}")
 }
 
-/// Writes the keyset `keyset` of `tenant`, enabled.
-async fn keyset(stage: &Stage, tenant: &str, keyset: &str) {
-    registry::test_support::create_trust_keyset(
-        &stage.pool,
-        &NewTrustKeyset {
-            id: keyset.into(),
-            tenant_id: tenant.into(),
-            name: format!("keyset-{keyset}"),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-}
-
-/// Writes the version `id` of `tenant`'s `keyset`: the one Ed25519 key as
-/// `kid` `id`; enabled from the bootstrap for 30 days when `enabled`, else
-/// disabled with no expiry.
+/// Writes the version `id` of `tenant`'s `keyset` ([`seed_version`]): the
+/// one Ed25519 key as `kid` `id`; enabled from the bootstrap for 30 days
+/// when `enabled`, else disabled with no expiry.
 async fn version(stage: &Stage, tenant: &str, keyset: &str, id: &str, enabled: bool) {
     let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": id, "x": ED25519_X}]});
-    let keys = validate_keyset(&jwks, &KNOWN_ALGORITHMS).unwrap();
-    let Value::Object(provenance) = json!({"supplied_by": "a22", "n": id}) else {
-        unreachable!()
-    };
-    let (status, expires_at) = if enabled {
-        (
-            Status::Enabled,
-            Some(at(0) + Duration::from_secs(30 * 86_400)),
-        )
-    } else {
-        (Status::Disabled, None)
-    };
-    registry::test_support::create_trust_keyset_version(
-        &stage.pool,
-        &NewTrustKeysetVersion {
-            id: id.into(),
-            tenant_id: tenant.into(),
-            keyset_id: keyset.into(),
-            public_jwks: serde_json::from_str(keys.public_json()).unwrap(),
-            fingerprint: keys.fingerprint().as_str().into(),
-            effective_at: at(0),
-            expires_at,
-            status,
-            provenance,
-        },
-    )
-    .await
-    .unwrap();
+    let provenance = json!({"supplied_by": "a22", "n": id});
+    seed_version(stage, (tenant, keyset, id), &jwks, enabled, provenance).await;
 }
 
 /// `body` with `"result":"ok"` as its last member, and a new line: a
@@ -291,9 +247,9 @@ async fn a22_neg_the_binary_keyset_version_reads_off_their_scope_are_refused() {
     let tenancy = untoggled().await;
     let stage = &tenancy.stage;
     version(stage, TENANT, KEYSET, &id(0), true).await;
-    keyset(stage, TENANT, "ks_a2").await;
+    seed_keyset(stage, TENANT, "ks_a2").await;
     version(stage, TENANT, "ks_a2", "kv_a2", true).await;
-    keyset(stage, "ten_b", "ks_b1").await;
+    seed_keyset(stage, "ten_b", "ks_b1").await;
     version(stage, "ten_b", "ks_b1", "kv_b1", true).await;
     let list = |tenant: &'static str, keyset: &'static str| {
         vec!["--tenant", tenant, "--keyset", keyset, "--json"]

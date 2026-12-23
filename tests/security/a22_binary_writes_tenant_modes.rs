@@ -55,8 +55,8 @@ use super::{
     a22_binary_writes_policy::mirror,
     a22_tls_writes::Stage,
     binary_tenant_fixture::{
-        KEYSET, REQUESTER, TENANT, Tenancy, appended, event_of, plan, printed_json, rebind,
-        source_text, source_uri, tenancy, untoggled, version_text, version_uri,
+        KEYSET, REQUESTED, REQUESTER, TENANT, Tenancy, appended, event_of, plan, printed_json,
+        rebind, source_text, source_uri, tenancy, untoggled, version_text, version_uri,
     },
     ledger::{Ledger, assert_unchanged, changed_tables, ledger},
 };
@@ -306,19 +306,28 @@ async fn a22_neg_the_binary_approve_in_a_disabled_tenant_is_refused_until_it_is_
 /// `single_actor_mode` on the tenant's creates through the binary, with the
 /// gate on. With the mode on, the requester (`ten_a`'s `trust_admin`, no
 /// instance role) is not the one actor the mode allows: its trust source
-/// and keyset version creates are each pending (exit 0, 202). Given an
+/// and keyset version creates are each pending (exit 0, 202), and write
+/// only their operations and the audit tables (no source, no version). Given an
 /// enabled instance `security_admin` binding as well, its `--json`
 /// creates are applied at once: exit 0, each object printed as its read
 /// serves it at revision 1, its table and the audit tables changed, no
 /// operation, one event `success_single_actor` by the requester. With the
-/// mode off again (the gate still on) the same requester's creates are
-/// pending again.
+/// mode off again (the gate still on) the same requester, now also an
+/// instance `security_admin`, gets its creates pending again, with the same
+/// tables changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a22_pos_the_binary_creates_under_single_actor_mode_apply_only_for_a_security_admin() {
     let tenancy = tenancy().await;
     let stage = &tenancy.stage;
     let pending = async |name: &str| {
+        let before = ledger(&stage.pool).await;
         let [(_, source), (_, version)] = creates(&tenancy, &source_text(name), &[]);
+        let requested = ledger(&stage.pool).await;
+        assert_eq!(
+            changed_tables(&before, &requested),
+            REQUESTED,
+            "{name}: the pending creates wrote only their operations and events"
+        );
         tenancy
             .pending(&source, Some(TENANT), (REQUESTER, "trust_source_create", 0))
             .await;

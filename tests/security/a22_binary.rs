@@ -540,25 +540,112 @@ async fn levered() -> (Stage, Workstation, Workstation) {
     (stage, workstation, control)
 }
 
+/// The connection's setup steps, in their order, before the instance read
+/// (`docs/proposals/operator-cli-remote.md`, "Output and redaction":
+/// resolve, connect, handshake, checks, instance read, request, response).
+const SETUP_STEPS: [&str; 4] = ["resolve", "connect", "handshake", "checks"];
+
 /// `run`, made with `--verbose`, without its step lines (`skyoauth-operator:
 /// step: NAME`, the proposal's "Output and redaction": the step names and
-/// the HTTP status), and the steps from the instance read on.
+/// the HTTP status), and its steps after the first connection's setup
+/// ([`SETUP_STEPS`], skipped only as that prefix). Panics if a step other
+/// than the instance read comes first after the setup: no request or
+/// response may precede the identity read.
 pub(super) fn without_steps(run: Run) -> (Vec<String>, Run) {
     const STEP: &str = "skyoauth-operator: step: ";
     let (steps, rest): (Vec<&str>, Vec<&str>) = run
         .stderr
         .split_inclusive('\n')
         .partition(|line| line.starts_with(STEP));
-    let steps = steps
+    let steps: Vec<String> = steps
         .iter()
         .map(|line| line[STEP.len()..].trim_end().to_owned())
-        .skip_while(|step| step != "instance read")
         .collect();
+    let setup = steps
+        .iter()
+        .zip(SETUP_STEPS)
+        .take_while(|(step, expected)| step == expected)
+        .count();
+    let steps = steps[setup..].to_vec();
+    assert!(
+        steps.first().is_none_or(|step| step == "instance read"),
+        "a step before the instance read, after the setup {:?}: {steps:?}",
+        &SETUP_STEPS[..setup]
+    );
     let rest = Run {
         stderr: rest.concat(),
         ..run
     };
     (steps, rest)
+}
+
+/// [`without_steps`] skips the setup steps only as the first connection's
+/// prefix, keeps every step from the instance read on, and refuses a
+/// request or a response that comes before the instance read.
+#[test]
+fn without_steps_keeps_everything_after_the_setup_and_refuses_an_early_request() {
+    let run = |steps: &[&str]| Run {
+        code: 1,
+        stdout: String::new(),
+        stderr: steps
+            .iter()
+            .map(|step| format!("skyoauth-operator: step: {step}\n"))
+            .chain(["skyoauth-operator: refused\n".to_owned()])
+            .collect(),
+    };
+    let full = [
+        "resolve",
+        "connect",
+        "handshake",
+        "checks",
+        "instance read",
+        "response 200",
+        "request",
+        "response 403",
+    ];
+    let (steps, rest) = without_steps(run(&full));
+    assert_eq!(steps, full[4..]);
+    assert_eq!(rest.stderr, "skyoauth-operator: refused\n");
+    let (steps, _) = without_steps(run(&full[..3]));
+    assert!(steps.is_empty(), "{steps:?}");
+    for early in [
+        &[
+            "resolve",
+            "connect",
+            "handshake",
+            "checks",
+            "request",
+            "response 200",
+            "instance read",
+        ][..],
+        &[
+            "resolve",
+            "connect",
+            "handshake",
+            "checks",
+            "response 200",
+            "instance read",
+        ],
+        &[
+            "request",
+            "response 200",
+            "resolve",
+            "connect",
+            "handshake",
+            "checks",
+            "instance read",
+        ],
+        &[
+            "resolve",
+            "connect",
+            "handshake",
+            "request",
+            "instance read",
+        ],
+    ] {
+        let refused = std::panic::catch_unwind(|| without_steps(run(early)));
+        assert!(refused.is_err(), "{early:?} passed");
+    }
 }
 
 /// Each of [`LEVER_COMMANDS`] run by `workstation` with `--verbose` is exit 1

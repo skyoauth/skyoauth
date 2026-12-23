@@ -514,7 +514,12 @@ fn claim_headers(tls: &TlsFixture) -> Headers {
 
 /// No header, each of [`claim_headers`] alone, then all at once, labelled.
 fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
-    let claims = claim_headers(tls);
+    labelled_sets(claim_headers(tls))
+}
+
+/// No header (first, the control), each of `claims` alone, then all of
+/// them at once, labelled; also [`super::a22_tls_claims`]'s.
+pub(super) fn labelled_sets(claims: Headers) -> Vec<(String, Headers)> {
     let mut sets = vec![("no header".to_owned(), Vec::new())];
     for (name, value) in &claims {
         sets.push((format!("{name} alone"), vec![(*name, value.clone())]));

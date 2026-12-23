@@ -48,11 +48,16 @@
 //! header, and a tenant header; each alone, and all at once.
 //!
 //! **What is asserted**, from the contract (`docs/contracts/public-api.md`,
-//! API-157's last paragraph and the route table): a request whose peer
-//! names no usable credential is the 401 `unauthenticated` of a request
-//! with no peer, whatever its path, query or body; a usable credential
-//! without the route's role is 403 `forbidden`, and the instance identity
-//! read needs "a usable credential with any enabled role binding". Each
+//! API-157's last paragraph and the route table): a well-formed request on
+//! a registered route whose peer names no usable credential is the 401
+//! `unauthenticated` of a request with no peer (every request here is one:
+//! each `GET` without a query or a body, each write route's well-formed
+//! case of [`super::a22_tls_write_refusals`]); a verified peer's write whose
+//! bytes are malformed is the 400 of those bytes before any credential
+//! check, which [`super::a22_tls_write_refusals`] tests and this module does
+//! not send. A usable credential without the route's role is 403
+//! `forbidden`, and the instance identity read needs "a usable credential
+//! with any enabled role binding". Each
 //! answer over TLS is the catalogue's error, the oneshot answer of the same
 //! request and headers with the same verified peer (or none), and one
 //! answer, modulo `date`, across every route and every header set of its
@@ -87,7 +92,7 @@ use skyoauth_service::{
 
 use super::a22_tls_write_refusals::{
     ADMIN_JWT, AUDITOR, Case, EGRESS_DESTINATION, EGRESS_ID, Headers, REVOKED, ROLELESS, SEC,
-    Stage, TRUST_A, UNENROLLED, cases, percent_encoded, stage,
+    Stage, TRUST_A, UNENROLLED, cases, labelled_sets, percent_encoded, stage,
 };
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
@@ -135,13 +140,7 @@ fn claim_headers(tls: &TlsFixture) -> Headers {
 
 /// No header, each of [`claim_headers`] alone, then all at once, labelled.
 fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
-    let claims = claim_headers(tls);
-    let mut sets = vec![("no header".to_owned(), Vec::new())];
-    for (name, value) in &claims {
-        sets.push((format!("{name} alone"), vec![(*name, value.clone())]));
-    }
-    sets.push(("every header at once".to_owned(), claims));
-    sets
+    labelled_sets(claim_headers(tls))
 }
 
 /// Every `GET` route of the admin router: the service's read tables.

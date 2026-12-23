@@ -56,8 +56,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::TRUST_SOURCES,
-    jwk::{KNOWN_ALGORITHMS, validate_keyset},
-    persistence::registry::{self, NewTrustKeyset, NewTrustKeysetVersion, Status},
+    persistence::registry::{self, Status},
 };
 
 use super::{
@@ -66,8 +65,8 @@ use super::{
     a22_binary_writes::{approve, base64url, outcome, refusal, review},
     a22_tls_writes::Stage,
     binary_tenant_fixture::{
-        KEYSET, REQUESTER, TENANT, Tenancy, plan, source_text, source_uri, tenancy, untoggled,
-        version_uri,
+        KEYSET, REQUESTER, TENANT, Tenancy, plan, seed_keyset, seed_version, source_text,
+        source_uri, tenancy, untoggled, version_uri,
     },
     ledger::{assert_unchanged, ledger},
     wire_fixture::at,
@@ -234,45 +233,19 @@ async fn assert_approve_refused(
     assert_eq!(outcome(stage, id).await, "pending");
 }
 
-/// Writes the keyset `keyset` of `tenant`, enabled.
-async fn keyset(stage: &Stage, tenant: &str, keyset: &str) {
-    registry::test_support::create_trust_keyset(
-        &stage.pool,
-        &NewTrustKeyset {
-            id: keyset.into(),
-            tenant_id: tenant.into(),
-            name: format!("keyset-{keyset}"),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-}
-
-/// Writes, with the registry's bare writer and no check of the service's,
-/// the enabled version `id` of `ks_a1`: [`jwks`] `kid`, `seed`, valid from
-/// the bootstrap for 30 days.
+/// Writes, with the registry's bare writer and no check of the service's
+/// ([`seed_version`]), the enabled version `id` of `ks_a1`: [`jwks`] `kid`,
+/// `seed`, valid from the bootstrap for 30 days.
 async fn seeded(stage: &Stage, id: &str, kid: &str, seed: u8) {
-    let keys = validate_keyset(&jwks(kid, seed), &KNOWN_ALGORITHMS).unwrap();
-    let Value::Object(provenance) = json!({"supplied_by": "a22-seeded"}) else {
-        unreachable!()
-    };
-    registry::test_support::create_trust_keyset_version(
-        &stage.pool,
-        &NewTrustKeysetVersion {
-            id: id.into(),
-            tenant_id: TENANT.into(),
-            keyset_id: KEYSET.into(),
-            public_jwks: serde_json::from_str(keys.public_json()).unwrap(),
-            fingerprint: keys.fingerprint().as_str().into(),
-            effective_at: at(0),
-            expires_at: Some(at(30 * DAY)),
-            status: Status::Enabled,
-            provenance,
-        },
+    let provenance = json!({"supplied_by": "a22-seeded"});
+    seed_version(
+        stage,
+        (TENANT, KEYSET, id),
+        &jwks(kid, seed),
+        true,
+        provenance,
     )
-    .await
-    .unwrap();
+    .await;
 }
 
 /// The number of enabled versions of `ks_a1`.
@@ -304,7 +277,7 @@ async fn enabled_versions(stage: &Stage) -> i64 {
 async fn a22_neg_the_binary_trust_source_create_that_cannot_apply_is_a_conflict() {
     let tenancy = untoggled().await;
     let stage = &tenancy.stage;
-    keyset(stage, "ten_b", "ks_b1").await;
+    seed_keyset(stage, "ten_b", "ks_b1").await;
     let taken = applied(&create_source(&tenancy, &source_text("a22-taken"), true));
     let uploaded = applied(&create_source(
         &tenancy,
