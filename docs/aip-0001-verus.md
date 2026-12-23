@@ -583,15 +583,16 @@ until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
 
 2. **Compare old and new decisions off the write path.** Run the same in-memory
    facts through both implementations on fixtures and generated cases. Compare
-   selected IDs, revisions, scopes, rejection order, proposed writes and audit
-   intent. Resolve differences against the published contract. Execute each
-   database change only once.
+   selected IDs, revisions, scopes and rejection order. Resolve differences
+   against the published contract.
 
 3. **Exercise one grant approval in the harness.** Cover `service_grant_create`.
    Defer update and delete. Keep the existing [approval races][approval-races],
    stale dependency, failed audit and rollback tests. Require tests for actual
    response bytes and the 1 MiB limit wherever applicable. No proof of an abstract
-   size bound can certify the serializer by itself.
+   size bound can certify the serializer by itself. Compare the proposed writes
+   and audit intent with the current implementation's, and execute each
+   database change only once.
 
 4. **Make the proof part of the build.** Pin compatible Rust, Verus and solver
    versions. Verify the production sources and features. Review the Verus guidance
