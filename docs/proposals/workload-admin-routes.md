@@ -277,11 +277,13 @@ specific.
 
 A `{rs}` that does not exist is 404 `not_found` on every route under it,
 never a 409 or an empty page (**pick**): a list reads the server in its
-snapshot after the role check and before the page; a create's
-foreign-key refusal on the path's server (`Invariant` `ForeignKey` naming
-the child table's resource server key, which the library reaches only
-after it authorized the caller) is mapped to 404 by the route, rolling
-back; a child of another server is the parent rule's 404 above.
+snapshot after the role check and before the page; a write reads the
+server in its own transaction, after the role check and before it calls
+the library, so the 404 wins over the library's refusals (lead ruling,
+2026-12-23: mapping the foreign-key refusal is not enough, because the
+assignment create and the checker tenant add check the body's tenant
+first, and a disabled one is 409); a child of another server is the parent
+rule's 404 above.
 
 The tenant object is `{"id","name","secret_namespace","status",
 "created_at","revision","single_actor_mode","widening_second_approver"}`:
