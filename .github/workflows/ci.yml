@@ -1023,11 +1023,11 @@ jobs:
           node scripts/ci/check-conformance-registry.mjs --job scenarios-hermetic --nextest-list "$RUNNER_TEMP/nextest-list.json"
 
       # Runs only after a passing test run and check (no `if:`). It counts
-      # the report's testcases with the reporter's own JUnit reader
-      # (scripts/ci/junit-count.mjs), so a missing report, one the reporter
-      # cannot read (invalid or truncated XML) and one with no testcase,
-      # whatever its header counts, are errors: the leg would have no
-      # evidence.
+      # the scenario tests that ran with the reporter's own JUnit reader and
+      # test names (scripts/ci/junit-count.mjs), so a missing report, one the
+      # reporter cannot read (invalid or truncated XML) and one with no
+      # scenario test that ran, whatever its header counts, are errors: the
+      # leg would have no evidence.
       - name: Report scenario count
         run: |
           count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"
@@ -1248,11 +1248,11 @@ jobs:
           node scripts/ci/check-conformance-registry.mjs --nextest-list "$RUNNER_TEMP/nextest-list.json"
 
       # Runs only after a passing test run and check (no `if:`). It counts
-      # the report's testcases with the reporter's own JUnit reader
-      # (scripts/ci/junit-count.mjs), so a missing report, one the reporter
-      # cannot read (invalid or truncated XML) and one with no testcase,
-      # whatever its header counts, are errors: the leg would have no
-      # evidence.
+      # the scenario tests that ran with the reporter's own JUnit reader and
+      # test names (scripts/ci/junit-count.mjs), so a missing report, one the
+      # reporter cannot read (invalid or truncated XML) and one with no
+      # scenario test that ran, whatever its header counts, are errors: the
+      # leg would have no evidence.
       - name: Report scenario count
         run: |
           count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"

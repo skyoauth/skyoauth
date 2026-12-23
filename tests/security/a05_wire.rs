@@ -695,14 +695,17 @@ fn keyset_refusals() -> Vec<Refusal> {
 }
 
 fn control_version_body() -> Value {
-    version_body(vec![ed25519(), p256()], json!({"supplied_by": "a05"}))
+    version_body(
+        vec![ed25519(), p256(), rsa()],
+        json!({"supplied_by": "a05"}),
+    )
 }
 
-/// The control: `ten_a`'s `trust_admin` uploads the public Ed25519 and P-256
-/// keys (the public halves of the refusals' private keys), 201
-/// applied, one new version, its object exactly the contract's members (no
-/// key set) and read back as answered; its stored key set has no private
-/// member.
+/// The control: `ten_a`'s `trust_admin` uploads the public Ed25519, P-256
+/// and RSA keys (the keys the refusals add a private or reference member
+/// to), 201 applied, one new version, its object exactly the contract's
+/// members (no key set) and read back as answered; its stored key set is
+/// exactly those keys in byte-wise `kid` order, with no private member.
 async fn keyset_control(stage: &Stage, leg: Leg, what: &str) {
     let case = version_create(&control_version_body());
     let created = (StatusCode::CREATED, "trust_keyset_version", 1);
@@ -743,8 +746,11 @@ async fn keyset_control(stage: &Stage, leg: Leg, what: &str) {
             .unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_no_private_member(&stored, what);
-    assert_eq!(stored["keys"][0]["x"], ED25519_X, "{what}: {stored}");
-    assert_eq!(stored["keys"][1]["x"], P256_X, "{what}: {stored}");
+    assert_eq!(
+        stored["keys"],
+        json!([ed25519(), rsa(), p256()]),
+        "{what}: {stored}"
+    );
 }
 
 async fn keyset_create(leg: Leg) {
@@ -757,7 +763,7 @@ async fn keyset_create(leg: Leg) {
 }
 
 /// The keyset version create over the router. The control: a public-only
-/// Ed25519 (`OKP`) and P-256 (`EC`) set with a 30-day window, acknowledged, 201 applied, its
+/// Ed25519 (`OKP`), P-256 (`EC`) and RSA set with a 30-day window, acknowledged, 201 applied, its
 /// object without the key set and read back so, before and after. Each
 /// refused, 400 `invalid_request`, writing nothing (the contract: a refused
 /// upload or a private member in `provenance`): a key with a private

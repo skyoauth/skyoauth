@@ -49,7 +49,7 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{AdminState, DEFAULT_LOCK_TIMEOUT, admin_router, test_support::with_admin_peer},
     ids::test_support::SequentialIds,
     operation::Clock,
     persistence::{self, DatabaseConfig, PgPool},
@@ -79,6 +79,10 @@ const LONG: Duration = Duration::from_secs(60);
 /// succeed too (the create, and the request once the lock is released), so
 /// it has room for a slow statement on a loaded server: at 300 ms another
 /// test's forced checkpoint cancelled a listing that waited on no lock.
+///
+/// A request blocked on the lock must answer before
+/// [`DEFAULT_LOCK_TIMEOUT`] (5 s): a route that fell back to the default
+/// bounds would answer the same 503 at that time.
 const STATEMENT: Duration = Duration::from_secs(2);
 
 /// The server's clock: one hour after `T0`.
@@ -426,7 +430,7 @@ async fn a_stricter_role_statement_timeout_wins() {
         ],
         (LONG, Duration::from_secs(30)),
         STATEMENT,
-        Duration::from_secs(8),
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
@@ -442,7 +446,7 @@ async fn a_looser_role_statement_timeout_is_capped() {
         ],
         (LONG, STATEMENT),
         STATEMENT,
-        Duration::from_secs(8),
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
@@ -455,7 +459,7 @@ async fn a_role_without_statement_timeout_takes_the_configured_one() {
         &[("statement_timeout", "0", "0"), ("lock_timeout", "0", "0")],
         (LONG, STATEMENT),
         STATEMENT,
-        Duration::from_secs(8),
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
@@ -579,7 +583,7 @@ async fn a_stricter_role_statement_timeout_bounds_the_reads() {
         ],
         (LONG, Duration::from_secs(30)),
         STATEMENT,
-        Duration::from_secs(8),
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
@@ -597,7 +601,7 @@ async fn a_looser_role_statement_timeout_is_capped_on_the_reads() {
         ],
         (LONG, STATEMENT),
         STATEMENT,
-        Duration::from_secs(8),
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }

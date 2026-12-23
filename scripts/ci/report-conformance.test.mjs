@@ -1973,8 +1973,8 @@ describe('the conformance-report CI job', () => {
     assert.equal(step('scenarios-hermetic'), pg);
   });
 
-  // junit-count.mjs, which that step runs: the count of the testcases the
-  // reporter reads, never a header's count.
+  // junit-count.mjs, which that step runs: the count of the scenario tests
+  // that ran among the testcases the reporter reads, never a header's count.
   describe('junit-count.mjs', () => {
     const COUNTER = join(dirname(SCRIPT), 'junit-count.mjs');
     const dir = mkdtempSync(join(tmpdir(), 'junit-count-'));
@@ -1987,7 +1987,18 @@ describe('the conformance-report CI job', () => {
     const CASE = (n) => `<testcase name="security::a65_hermetic::a65_pos_${n}" classname="skyoauth-scenarios::hermetic" time="0.01"></testcase>`;
     const REPORT = `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="nextest-run" tests="2" failures="0" errors="0" uncounted="0" timestamp="2026-12-23T00:00:00Z" time="0.1">\n<testsuite name="skyoauth-scenarios::hermetic" tests="2" disabled="0" errors="0" failures="0">\n${CASE(1)}\n${CASE(2)}\n</testsuite>\n</testsuites>\n`;
 
-    test('it prints the number of testcases of a report the reporter reads', () => {
+    const OTHER = (name) => `<testcase name="${name}" classname="skyoauth-scenarios::pg"></testcase>`;
+    const SKIPPED = `<testcase name="security::a65::a65_neg_skipped" classname="skyoauth-scenarios::pg"><skipped/></testcase>`;
+    const HELPERS = [OTHER('demo::m1a_1::the_transcript_matches_its_golden'), OTHER('harness::ledger::it_reads'), OTHER('security::a65_helpers::a_parser_reads')];
+    const suite = (...cases) => `<testsuites tests="${cases.length}"><testsuite name="s">${cases.join('')}</testsuite></testsuites>\n`;
+
+    test('it counts only the scenario tests that ran', () => {
+      const r = count('mixed.xml', suite(CASE(1), ...HELPERS, SKIPPED, CASE(2)));
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, '2\n');
+    });
+
+    test('it prints the number of scenario tests of a report the reporter reads', () => {
       const r = count('ok.xml', REPORT);
       assert.equal(r.status, 0, r.stderr);
       assert.equal(r.stdout, '2\n');
@@ -1996,8 +2007,10 @@ describe('the conformance-report CI job', () => {
 
     for (const [what, name, body, reason] of [
       ['a missing report', 'missing.xml', undefined, /no JUnit report found at /],
-      ['a header that counts tests with no testcase', 'header.xml', '<?xml version="1.0"?>\n<testsuites tests="14"/>\n', / holds no testcase$/],
-      ['suites with no testcase', 'empty.xml', '<testsuites tests="14"><testsuite name="s" tests="14"></testsuite></testsuites>\n', / holds no testcase$/],
+      ['a header that counts tests with no testcase', 'header.xml', '<?xml version="1.0"?>\n<testsuites tests="14"/>\n', / holds no scenario test that ran \(0 testcase/],
+      ['suites with no testcase', 'empty.xml', '<testsuites tests="14"><testsuite name="s" tests="14"></testsuite></testsuites>\n', / holds no scenario test that ran \(0 testcase/],
+      ['helper, harness and demo tests only', 'helpers.xml', suite(...HELPERS), / holds no scenario test that ran \(3 testcase/],
+      ['skipped scenario tests only', 'skipped.xml', suite(SKIPPED), / holds no scenario test that ran \(1 testcase/],
       ['a report cut off after its header', 'truncated.xml', '<?xml version="1.0"?>\n<testsuites tests="14">\n', /: malformed JUnit: /],
       ['a report cut off inside a testcase', 'cut.xml', REPORT.slice(0, REPORT.indexOf(CASE(2)) + 20), /: malformed JUnit: /],
       ['text that is not XML', 'text.xml', '14 tests\n', /: malformed JUnit: /],
