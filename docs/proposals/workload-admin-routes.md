@@ -449,6 +449,18 @@ operation, no event): 400 `invalid_request` ([Conventions](#conventions-every-ne
 A write applied at once, single actor included, queues no operation and
 is not measured; its answer is the object, bounded as its row is.
 
+A queued grant create or update is bounded a second time, by the grant its
+approve will answer, under the same limit and refused the same way: an
+update's plan holds neither of the grant's two lists, which the answer does.
+`resource_constraints` is measured as `jsonb` reads it back, in which a
+number may be longer than it was written.
+
+A binding create's plan carries its trust source's `proof_bounds` as the text
+PostgreSQL prints, with exponents written out. A stored source whose bounds
+hold many large numbers such as `1e300` can therefore exceed the bound from a
+small body (25 KB compact, 1.09 MB printed), and every gated binding create on
+it is refused (400 `invalid_request`). It fails closed.
+
 ### The pending path
 
 The pending request of each new kind runs these steps in its savepoint,

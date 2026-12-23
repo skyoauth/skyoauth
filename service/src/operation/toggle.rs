@@ -164,11 +164,12 @@ impl RenderedOperation<'_> {
     }
 }
 
-/// The grant a `service_grant_update`'s approve will answer, as that answer
-/// renders it (`admin_http`'s grant body): its members, names and types, so
-/// its encoded length is that object's (an `admin_http` test compares the
-/// two). The update's plan omits the grant's two lists, which the answer
-/// holds, so the operation's size bound says nothing about them.
+/// The grant the approve of a queued `service_grant_create` or
+/// `service_grant_update` will answer, as that answer renders it
+/// (`admin_http`'s grant body): its members, names and types, so its encoded
+/// length is that object's (an `admin_http` test compares the two). An
+/// update's plan omits the grant's two lists, which the answer holds, so the
+/// operation's size bound says nothing about the answer's.
 #[derive(Debug, Serialize)]
 pub(crate) struct RenderedGrant<'a> {
     pub(crate) id: &'a str,
@@ -234,12 +235,13 @@ pub(crate) fn check_operation_size(operation: &RenderedOperation<'_>) -> Result<
     check_answer_size(operation.encoded_len())
 }
 
-/// The same bound on the grant a queued update's approve will answer, the
-/// margin covering the answer's members around it (`{"result":"applied",
-/// "operation_id":...,"object":...}`): an approve over the client's write
-/// cap would apply and then be unreadable. Checked at the request, before
-/// anything is written; the approve needs the grant at the requested
-/// revision, so the lists it answers are those measured.
+/// The same bound on the grant the approve of a queued grant create or
+/// update will answer, the margin covering the answer's members around it
+/// (`{"result":"applied","operation_id":...,"object":...}`): an approve over
+/// the client's write cap would apply and then be unreadable. Checked at the
+/// request, before anything is written. A create's lists are its plan's; an
+/// update's approve needs the grant at the requested revision, so the lists
+/// it answers are those measured.
 pub(crate) fn check_grant_answer_size(grant: &RenderedGrant<'_>) -> Result<(), RegistryError> {
     check_answer_size(grant.encoded_len())
 }
@@ -579,9 +581,9 @@ mod tests {
     /// the rendered operation (a `"` is `\"` in a text member's compact
     /// JSON, `\\\"` in the canonical text and `\\\\\\\"` rendered, against
     /// its own `\"` in the body), so a plan of the largest body (the
-    /// keyset version create's 128 KiB, or two 64 KiB trust source bodies,
-    /// an update's new members and its `prior`) stays under the bound with
-    /// room: no plan such a body accepted before the bound is refused now.
+    /// keyset version create's 128 KiB, or a trust source update's 64 KiB of
+    /// new members) stays under the bound with room, even counted twice: no
+    /// plan such a body accepted before the bound is refused now.
     #[test]
     fn a_plan_of_the_largest_body_stays_under_the_bound() {
         // 128 KiB of quotes, as a JSON text member holds them.

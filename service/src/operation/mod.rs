@@ -249,8 +249,10 @@
 //!    kind as a grant kind: no policy row, the tenant row `FOR SHARE`
 //!    first, then its domain rows in the `0005` order. A create: the
 //!    workload principal, then the trust source, each `FOR SHARE`, against
-//!    the plan's (another revision, or one missing, `StaleRevision`; the
-//!    same revision with other content [`ApprovalError::PlanIntegrity`]),
+//!    the plan's (another revision `StaleRevision`; one missing, or a
+//!    principal no longer a workload principal, the insert's foreign-key
+//!    refusal; the same revision with other content
+//!    [`ApprovalError::PlanIntegrity`]),
 //!    then the insert, whose predicate check, unique name and foreign keys
 //!    refuse a plan the stored state now refuses. An update: the binding
 //!    `FOR NO KEY UPDATE` at `expected_revision`, whose `changed` and
@@ -922,10 +924,11 @@ pub enum ApprovalError {
     /// refuses the direct write ([`crate::admin`], "D3 and the grant and
     /// binding writes"), or a stored object of its plan moved since the
     /// request: a binding, a trust source or a workload principal at another
-    /// revision or gone ([`RegistryError::StaleRevision`] inside), a missing
+    /// revision ([`RegistryError::StaleRevision`] inside), a missing
     /// binding ([`RegistryError::NotFound`]), a name or an ID already taken
-    /// ([`RegistryError::AlreadyExists`]), a source or a principal the
-    /// insert's foreign keys refuse ([`RegistryError::Invariant`]), a policy
+    /// ([`RegistryError::AlreadyExists`]), a create's source or principal
+    /// gone, or a principal no longer a workload principal, as the insert's
+    /// foreign keys refuse them ([`RegistryError::Invariant`]), a policy
     /// without a predicate its profile requires
     /// ([`RegistryError::RequiredPredicate`]), a delete's binding enabled
     /// since the request or now referenced ([`RegistryError::Guard`]), a

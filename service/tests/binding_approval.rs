@@ -505,6 +505,15 @@ async fn rename(pool: &PgPool, id: &'static str, name: &str) -> Write {
     )
 }
 
+/// The update of `id` removing `repository_id`, a predicate its profile
+/// requires, from its policy.
+async fn lacking_predicate(pool: &PgPool, id: &'static str) -> Write {
+    let stored = binding(pool, id).await.unwrap();
+    let mut changes = changes(&stored);
+    assert!(changes.claim_match_policy.remove("repository_id").is_some());
+    Write::Update(id, changes)
+}
+
 /// The update of `id` setting its status to `status`, from its stored
 /// members.
 async fn with_status(pool: &PgPool, id: &'static str, status: Status) -> Write {
@@ -1740,6 +1749,13 @@ async fn a_pending_request_in_a_disabled_tenant_queues_nothing() {
             (409, "conflict"),
         ),
         (Write::Create(lacking), "", (400, "invalid_request")),
+        // The pending update checks the predicates itself: it calls no
+        // registry writer.
+        (
+            lacking_predicate(&pool, "bnd_1").await,
+            "",
+            (400, "invalid_request"),
+        ),
     ];
     let writes = [
         Write::Create(create("binding-x0")),
