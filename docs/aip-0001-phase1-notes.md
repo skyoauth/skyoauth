@@ -78,7 +78,7 @@ verification, unreviewed trusted assumption, `cfg` twin). Floor on
 
 ## Step 2 design (CODING, approved 2026-12-23)
 
-- PR A: newtypes `BindingId`, `ClaimName`, `ClaimValue`, `ScopeToken`,
+- PR A (merged, #468, 599d69f): newtypes `BindingId`, `ClaimName`, `ClaimValue`, `ScopeToken`,
   `Revision`; `select_binding` returns `Option<&Binding>`.
 - PR B: `service/tests/core_differential.rs`, no database; `skyoauth-core` as a
   path dev-dependency of `skyoauth-service`; fixtures and exhaustive bounded
