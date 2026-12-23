@@ -106,7 +106,15 @@ proofs of concept and sign off. Threat model to write down: the gate does not
 defend against a change that also edits the gate, `.cargo/`, CI or build
 tooling; lead review does. PoCs: lead scratchpad (not durable).
 Both fixed at c8c7173 (17 negative tests, verified); signed off scoped, TEST
-asked to open the PR. Hosted-runner time to be read from that PR's CI.
+asked to open the PR.
+
+PR #471: hosted-runner time 6 min 16 s. vicaya: two P2s (failed ordinary build
+ignored; vstd "0 verified" accepted) and two P3s, being fixed on side branch
+`claude/verus-proof-gate-fix` for sign-off. vicaya's step 5 expansion criteria
+(issue comment on #471): at least 20% less active review time, proof upkeep
+within the time saved, p95 CI growth below the smaller of 10% and 2 minutes;
+make the job required before switching production callers; test a commit
+receipt from a different attempt with identical rows.
 
 ## Step 3 design (CODING, approved 2026-12-23)
 
