@@ -1024,3 +1024,207 @@ fn byte_order_is_not_text_order() {
         Some("PlanIntegrity")
     );
 }
+
+/// Whether `written` is `planned` sorted byte-wise, repeats kept: the
+/// check's specification, computed with the standard library's sort.
+fn is_sorted_copy(written: &[&str], planned: &[&str]) -> bool {
+    let mut sorted = planned.to_vec();
+    sorted.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    written == sorted.as_slice()
+}
+
+/// The refusal of a row whose bindings are `written` for a plan whose
+/// bindings are `planned`, with one resource server, or `None`; checked
+/// against [`is_sorted_copy`], and the same with the lists as the resource
+/// servers.
+fn bindings_finish(planned: &[&str], written: &[&str]) -> Option<&'static str> {
+    let server: &[&str] = &["rs_1"];
+    let binding: &[&str] = &["bnd_1"];
+    let refusal = lists_finish((planned, server), (written, server));
+    let expected = (!is_sorted_copy(written, planned)).then_some("PlanIntegrity");
+    assert_eq!(refusal, expected, "bindings {written:?} for {planned:?}");
+    let servers = lists_finish((binding, planned), (binding, written));
+    assert_eq!(
+        servers, expected,
+        "resource servers {written:?} for {planned:?}"
+    );
+    refusal
+}
+
+#[test]
+fn empty_lists_are_each_others_sorted_copy_only() {
+    assert_eq!(bindings_finish(&[], &[]), None);
+    assert_eq!(bindings_finish(&[], &["a"]), Some("PlanIntegrity"));
+    assert_eq!(bindings_finish(&["a"], &[]), Some("PlanIntegrity"));
+    assert_eq!(bindings_finish(&[""], &[""]), None);
+    assert_eq!(bindings_finish(&[""], &[]), Some("PlanIntegrity"));
+    assert_eq!(bindings_finish(&["", ""], &[""]), Some("PlanIntegrity"));
+}
+
+#[test]
+fn an_unsorted_written_list_is_refused() {
+    assert_eq!(bindings_finish(&["c", "a", "b"], &["a", "b", "c"]), None);
+    for written in [
+        &["a", "c", "b"][..],
+        &["b", "a", "c"],
+        &["c", "b", "a"],
+        &["c", "a", "b"],
+    ] {
+        assert_eq!(
+            bindings_finish(&["c", "a", "b"], written),
+            Some("PlanIntegrity"),
+            "{written:?}"
+        );
+    }
+}
+
+#[test]
+fn repeats_are_kept_each_as_many_times() {
+    assert_eq!(bindings_finish(&["a", "a", "a"], &["a", "a", "a"]), None);
+    assert_eq!(
+        bindings_finish(&["b", "a", "b", "a"], &["a", "a", "b", "b"]),
+        None
+    );
+    // As many strings, but other counts.
+    for written in [
+        &["a", "b", "b", "b"][..],
+        &["a", "a", "a", "b"],
+        &["a", "a", "b", "c"],
+    ] {
+        assert_eq!(
+            bindings_finish(&["b", "a", "b", "a"], written),
+            Some("PlanIntegrity"),
+            "{written:?}"
+        );
+    }
+    assert_eq!(
+        bindings_finish(&["a", "a", "b"], &["a", "b", "b"]),
+        Some("PlanIntegrity")
+    );
+}
+
+#[test]
+fn lists_of_other_lengths_are_refused() {
+    let planned: &[&str] = &["b", "a", "c"];
+    for written in [
+        &["a", "b"][..],
+        &["b", "c"],
+        &["a", "b", "c", "c"],
+        &["a", "a", "b", "c"],
+        &["a", "b", "c", "d"],
+    ] {
+        assert_eq!(
+            bindings_finish(planned, written),
+            Some("PlanIntegrity"),
+            "{written:?}"
+        );
+    }
+}
+
+#[test]
+fn a_prefix_sorts_first() {
+    assert_eq!(bindings_finish(&["ab", "a"], &["a", "ab"]), None);
+    assert_eq!(
+        bindings_finish(&["ab", "a"], &["ab", "a"]),
+        Some("PlanIntegrity")
+    );
+    assert_eq!(
+        bindings_finish(&["ab", "a"], &["a", "a"]),
+        Some("PlanIntegrity")
+    );
+    assert_eq!(
+        bindings_finish(&["ab", "a"], &["ab", "ab"]),
+        Some("PlanIntegrity")
+    );
+    assert_eq!(
+        bindings_finish(&["abc", "ab", "a", ""], &["", "a", "ab", "abc"]),
+        None
+    );
+    assert_eq!(
+        bindings_finish(&["abc", "ab", "a", ""], &["", "a", "abc", "ab"]),
+        Some("PlanIntegrity")
+    );
+}
+
+#[test]
+fn strings_with_long_shared_prefixes_compare_to_their_last_byte() {
+    let long = |last: char| format!("{}{last}", "x".repeat(254));
+    let (a, b, c) = (long('a'), long('b'), long('c'));
+    let prefix = "x".repeat(254);
+    let planned = [c.as_str(), a.as_str(), b.as_str(), prefix.as_str()];
+    assert_eq!(bindings_finish(&planned, &[&prefix, &a, &b, &c]), None);
+    assert_eq!(
+        bindings_finish(&planned, &[&prefix, &a, &c, &b]),
+        Some("PlanIntegrity")
+    );
+    assert_eq!(
+        bindings_finish(&planned, &[&a, &b, &c, &prefix]),
+        Some("PlanIntegrity")
+    );
+    assert_eq!(
+        bindings_finish(&planned, &[&prefix, &a, &b, &b]),
+        Some("PlanIntegrity")
+    );
+}
+
+/// A deterministic shuffle of `list` (xorshift, seeded with `seed`).
+fn shuffled<T>(mut list: Vec<T>, seed: u64) -> Vec<T> {
+    let mut state = seed | 1;
+    for i in (1..list.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = usize::try_from(state % (i as u64 + 1)).expect("an index");
+        list.swap(i, j);
+    }
+    list
+}
+
+/// Lists of several sizes, odd ones included, with repeats and IDs that
+/// share long prefixes: their sorted copy is accepted, and each change of
+/// it is refused.
+#[test]
+fn lists_of_several_sizes_against_their_changed_copies() {
+    for size in [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 127] {
+        let distinct = size / 2 + 1;
+        let ids: Vec<String> = (0..size)
+            .map(|n| format!("bnd_{:0>251}", (n * 7) % distinct))
+            .collect();
+        let planned: Vec<&str> = shuffled(ids.iter().map(String::as_str).collect(), size as u64);
+        let mut sorted = planned.clone();
+        sorted.sort_unstable();
+        assert_eq!(bindings_finish(&planned, &sorted), None, "size {size}");
+        let mut changed: Vec<Vec<&str>> = vec![
+            planned.iter().rev().copied().collect(),
+            sorted[1..].to_vec(),
+            sorted[..size - 1].to_vec(),
+            [&sorted[..], &sorted[size - 1..]].concat(),
+            [&sorted[..1], &sorted[..]].concat(),
+        ];
+        if let Some(at) = (1..size).find(|&at| sorted[at - 1] != sorted[at]) {
+            let mut swapped = sorted.clone();
+            swapped.swap(at - 1, at);
+            changed.push(swapped);
+            let mut repeated = sorted.clone();
+            repeated[at] = sorted[at - 1];
+            changed.push(repeated);
+        }
+        let other = format!("bnd_{:0>250}x", 0);
+        let mut replaced = sorted.clone();
+        replaced[size / 2] = &other;
+        replaced.sort_unstable();
+        changed.push(replaced);
+        for written in &changed {
+            // The reversed plan is accepted where it is the sorted copy.
+            bindings_finish(&planned, written);
+        }
+        // Every other change differs from the sorted copy.
+        for written in &changed[1..] {
+            assert_eq!(
+                bindings_finish(&planned, written),
+                Some("PlanIntegrity"),
+                "size {size}: {written:?}"
+            );
+        }
+    }
+}
