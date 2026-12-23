@@ -4,7 +4,8 @@
 //! its specification beside the executable code.
 //!
 //! The crate is pure: it reads nothing and writes nothing. IDs, claim names,
-//! claim values and scope tokens are byte strings, compared byte for byte.
+//! claim values and scope tokens are byte strings, each its own type
+//! ([`opaque`]), compared byte for byte.
 //! Every public function is total: none has a precondition, so an unverified
 //! caller cannot call one outside its specification.
 //!
@@ -13,6 +14,7 @@
 
 pub mod binding;
 pub mod bytes;
+pub mod opaque;
 pub mod predicate;
 pub mod scope;
 #[cfg(test)]
