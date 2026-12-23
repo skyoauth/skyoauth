@@ -15,7 +15,10 @@ allowed is listed; anything else is a problem.
 
 manifests (before any cargo command on the tree, so that nothing in it
 configures cargo or the compiler unchecked):
-  1. Every `.cargo/config` and `.cargo/config.toml` holds only `[alias]`.
+  1. The tree holds no symlink (cargo follows one that this check does
+     not walk into). Every `.cargo/config` and `.cargo/config.toml` holds
+     only `[alias]`, with the names in ALLOWED_ALIASES (an alias such as
+     `verus` would stand in for a cargo subcommand).
   2. No Cargo.toml has `[patch]`, `[replace]`, `cargo-features`,
      `trusted_crates` (Verus's unverified dependencies) or
      `[workspace.metadata.verus]`.
@@ -159,6 +162,8 @@ def tree_files(tree, match):
 
 # --- manifests ---------------------------------------------------------------
 
+# The reviewed cargo aliases.
+ALLOWED_ALIASES = {"coverage"}
 # The keys core/Cargo.toml may have, by table ("" is the top level).
 CORE_MANIFEST = {
     "": {"package", "dependencies", "lints"},
@@ -182,11 +187,19 @@ def find_key(obj, key, where=""):
 
 def stage_manifests(args):
     tree = args.tree
+    for d, dirs, files in os.walk(tree):
+        for name in sorted(dirs + files):
+            if os.path.islink(os.path.join(d, name)):
+                problem(f"symlink in the tree: {os.path.relpath(os.path.join(d, name), tree)}")
+    if problems:  # nothing is read through a link
+        return finish("")
     configs = list(tree_files(tree, lambda r: re.search(r"(^|/)\.cargo/config(\.toml)?$", r)))
     for path, rel in configs:
         doc = load_toml(path, rel)
         if doc is not None and set(doc) - {"alias"}:
             problem(f"cargo configuration other than [alias] in {rel}: {sorted(set(doc) - {'alias'})}")
+        for name in sorted(set((doc or {}).get("alias", {})) - ALLOWED_ALIASES):
+            problem(f"cargo alias not reviewed in {rel}: {name}")
     manifests = list(tree_files(tree, lambda r: os.path.basename(r) == "Cargo.toml"))
     if not any(rel == "Cargo.toml" for _, rel in manifests):
         problem("missing output: no Cargo.toml at the root of the tree")
@@ -698,9 +711,6 @@ KEYWORDS = {
     "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
     "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
     "true", "type", "unsafe", "use", "where", "while",
-    # Verus's clauses, which a negation may follow.
-    "requires", "ensures", "recommends", "invariant", "invariant_except_break", "decreases",
-    "returns", "implies", "via", "when",
 }
 ALLOWED_MACROS = {"verus", "seq", "matches"}
 LINT_LEVELS = {"allow", "expect", "warn", "deny", "forbid"}
@@ -812,8 +822,11 @@ def check_tokens(tokens, rel, trusted, ghosts):
         if t.kind == "ident" and nxt is not None and nxt.text == "!" \
                 and (t.raw or t.text not in KEYWORDS):
             after = tokens[i + 2] if i + 2 < len(tokens) else None
-            if after is None or after.text not in ("(", "[", "{") or t.text not in ALLOWED_MACROS \
-                    or (i and tokens[i - 1].text == "::"):
+            # A call has a bracket after `!`; only `macro_rules!` has a name there.
+            # Anything else is a negation, as after `ensures`.
+            call = after is not None and after.text in ("(", "[", "{")
+            if t.text == "macro_rules" or call and (
+                    t.text not in ALLOWED_MACROS or (i and tokens[i - 1].text == "::")):
                 problem(f"macro not allowed: {rel}:{t.line}: {t.text}!")
         elif t.kind == "ident" and not t.raw and t.text == "extern":
             problem(f"extern not allowed: {rel}:{t.line}")

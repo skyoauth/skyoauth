@@ -613,7 +613,11 @@ until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
    inherited `#[verus::trusted]` scopes, external specifications and assumptions,
    against the reviewed list. Fail on unreviewed changes. Test the gate by
    moving a resolver outside verification and by adding an unreviewed trusted
-   assumption. Each must fail independently. Keep the
+   assumption. Each must fail independently. The gate catches code of
+   `skyoauth-core` that is unverified, trusted without review, or built
+   differently from what Verus verified. It does not defend against a change
+   that also edits the gate, `.cargo/`, CI or the build tooling; review of
+   those changes controls that. Keep the
    [conformance registry][conformance-registry-rules] and mandatory execution
    legs intact.
 

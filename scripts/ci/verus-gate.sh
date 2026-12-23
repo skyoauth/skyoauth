@@ -3,6 +3,11 @@
 # and acceptance", item 4). The `verus-proof` job of .github/workflows/ci.yml
 # runs it with no argument; it runs the same way locally:
 #
+# Threat model: the gate catches code of skyoauth-core that is unverified,
+# trusted without review, or built differently from what Verus verified. It
+# does not defend against a change that also edits the gate, .cargo/, CI or
+# the build tooling; review of those changes controls that.
+#
 #   bash scripts/ci/verus-gate.sh            tools, then gate, in a new
 #                                            temporary directory
 #   bash scripts/ci/verus-gate.sh tools DIR  only build the tools into DIR,
@@ -25,15 +30,16 @@
 # a copy of the working tree (tracked and untracked, not ignored, files);
 # verus-gate/check.py's docstring lists its checks:
 #
-#   1. Before cargo reads the tree: `check.py manifests` (cargo
-#      configuration, [patch], trusted crates, core/Cargo.toml). Then
+#   1. The tree may hold no symlink. Before cargo reads it:
+#      `check.py manifests` (symlinks, cargo configuration, [patch], trusted crates, core/Cargo.toml). Then
 #      `cargo metadata --locked` and `check.py metadata` (a lib target
 #      alone, the dependency closure equal to CORE_DEPENDENCIES). If either
 #      fails, nothing is built.
 #   2. In a new, empty CARGO_TARGET_DIR, one run that verifies vstd and the
 #      crate, the crate with --no-cheating and -V check-api-safety:
-#        cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots \
+#        cargo-verus verify --locked -p skyoauth-core --fwd-verus-args-to roots \
 #          -- --no-cheating -V check-api-safety --output-json --time --log vir
+#      cargo-verus is called by path, so no cargo alias can stand in for it.
 #      `cargo verus verify` cannot pass --no-cheating to vstd (it refuses
 #      `--is-vstd` with it), so the flags go to the root crate alone.
 #   3. The body lister over an ordinary `cargo check` of the same crate.
@@ -52,7 +58,8 @@
 #
 # Python runs isolated (-I) and every command that is not about the tree
 # runs outside it, so that nothing in the tree is imported or configures
-# cargo before check.py has read it.
+# cargo before check.py has read it. The environment's compiler and cargo
+# settings are unset, and the gate's cargo has its own, new CARGO_HOME.
 #
 # Verus at the pinned commit: -V check-api-safety panics on a derived Clone
 # or PartialEq inside verus! (vir/src/safe_api.rs) and rejects calling a
@@ -67,6 +74,13 @@ repo=$(cd "$here/../.." && pwd)
 export RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN
 # Verus's diagnostics are matched as text (negative tests): no colour codes.
 export CARGO_TERM_COLOR=never
+# Nothing from the caller may change what is built or which tool builds it.
+for v in $(compgen -e); do
+  case $v in
+    CARGO | RUSTC | RUSTC_WRAPPER | RUSTC_WORKSPACE_WRAPPER | RUSTFLAGS | RUSTDOCFLAGS | \
+      CARGO_ENCODED_* | CARGO_BUILD_* | CARGO_TARGET_* | CARGO_PROFILE_* | CARGO_UNSTABLE_*) unset "$v" ;;
+  esac
+done
 
 say() { printf 'verus-gate: %s\n' "$*"; }
 die() { printf 'verus-gate: error: %s\n' "$*" >&2; exit 1; }
@@ -130,8 +144,11 @@ check_tools() { # DIR
 
 copy_tree() { # DEST: the working tree's tracked and untracked, not ignored, files
   mkdir -p "$1"
+  local links
+  links=$(cd "$repo" && git ls-files -s | sed -n 's/^120000 [^\t]*\t//p') || return 1
+  [ -z "$links" ] || { say "symlink in the repository: $links"; return 1; }
   (cd "$repo" && git ls-files -z --cached --others --exclude-standard --deduplicate |
-    while IFS= read -r -d '' f; do if [ -e "$f" ]; then printf '%s\0' "$f"; fi; done |
+    while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done |
     tar --null -T - -cf -) | tar -C "$1" -xf -
 }
 
@@ -150,7 +167,7 @@ run_tree() { # TREE OUT TARGET [--expect-vstd]
   (cd "$tree" && cargo metadata --locked --format-version 1) >"$out/metadata.json" 2>"$out/metadata.err" ||
     { cat "$out/metadata.err"; say "cargo metadata failed"; return 1; }
   check metadata --tree "$tree" --metadata "$out/metadata.json" --dependencies "$CORE_DEPENDENCIES" || return 1
-  (cd "$tree" && CARGO_TARGET_DIR=$target cargo verus verify --locked -p skyoauth-core \
+  (cd "$tree" && CARGO_TARGET_DIR=$target "$bin/cargo-verus" verify --locked -p skyoauth-core \
     --fwd-verus-args-to roots -- --no-cheating -V check-api-safety \
     --output-json --time --log-dir "$out/vir" --log vir) >"$out/verus.out" 2>"$out/verus.err" || status=$?
   (cd "$tree" && BODY_LISTER_CRATE=skyoauth_core BODY_LISTER_OUT=$out/lister.tsv \
@@ -164,7 +181,7 @@ run_tree() { # TREE OUT TARGET [--expect-vstd]
 
 proof() {
   local status=0
-  copy_tree "$work/tree"
+  copy_tree "$work/tree" || return 1
   run_tree "$work/tree" "$work/out" "$work/target" --expect-vstd >"$work/out.txt" || status=$?
   cat "$work/out/verus.err" "$work/out.txt"
   return "$status"
@@ -176,7 +193,7 @@ negative() { # PATCH
   expect=$(sed -n 's/^expect: //p' "$1")
   [ "$(printf '%s\n' "$expect" | grep -c .)" = 1 ] || { say "negative test $name: needs one 'expect:' line"; return 1; }
   tree=$work/neg-$name/tree out=$work/neg-$name/out
-  copy_tree "$tree"
+  copy_tree "$tree" || return 1
   (cd "$tree" && git apply --check "$1" && git apply "$1") ||
     { say "negative test $name: the patch no longer applies"; return 1; }
   run_tree "$tree" "$out" "$work/target" >"$out.txt" || status=$?
@@ -198,6 +215,7 @@ gate() { # TOOLS
   sysroot=$(rustc --print sysroot)
   work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/verus-gate.XXXXXX")
   say "work directory: $work"
+  export CARGO_HOME=$work/cargo-home
   timed "building the body lister" env -C "$work" CARGO_TARGET_DIR="$work/lister-build" RUSTC_BOOTSTRAP=1 \
     cargo build --quiet --locked --manifest-path "$here/verus-gate/body-lister/Cargo.toml"
   lister=$work/lister-build/debug/body-lister
