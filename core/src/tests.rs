@@ -3,10 +3,29 @@
 //! say what the requirements do.
 
 use crate::binding::{Binding, Claim, select_binding};
+use crate::opaque::{BindingId, ClaimName, ClaimValue, Revision, ScopeToken};
 use crate::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
 use crate::scope::{ScopeCeilings, ScopeRequest, resolve_scopes};
 
-fn list(tokens: &[&str]) -> Vec<Vec<u8>> {
+fn list(tokens: &[&str]) -> Vec<ScopeToken> {
+    tokens
+        .iter()
+        .map(|token| ScopeToken::new(token.as_bytes().to_vec()))
+        .collect()
+}
+
+/// The resolved tokens as strings of bytes, or `None` when refused.
+fn resolved(
+    request: &ScopeRequest,
+    defaults: Option<&Vec<ScopeToken>>,
+    within: &ScopeCeilings,
+) -> Option<Vec<Vec<u8>>> {
+    resolve_scopes(request, defaults, within)
+        .ok()
+        .map(|scopes| scopes.into_iter().map(|scope| scope.bytes).collect())
+}
+
+fn strings(tokens: &[&str]) -> Vec<Vec<u8>> {
     tokens
         .iter()
         .map(|token| token.as_bytes().to_vec())
@@ -24,7 +43,7 @@ fn ceilings(tokens: &[&str]) -> ScopeCeilings {
 }
 
 fn explicit(tokens: &[&str], within: &ScopeCeilings) -> Option<Vec<Vec<u8>>> {
-    resolve_scopes(&ScopeRequest::Explicit(list(tokens)), None, within).ok()
+    resolved(&ScopeRequest::Explicit(list(tokens)), None, within)
 }
 
 #[test]
@@ -32,11 +51,11 @@ fn an_explicit_request_takes_exactly_its_list_sorted_without_repeats() {
     let within = ceilings(&["a", "aa", "b", "c"]);
     assert_eq!(
         explicit(&["b", "aa", "b", "a", "aa"], &within),
-        Some(list(&["a", "aa", "b"]))
+        Some(strings(&["a", "aa", "b"]))
     );
     assert_eq!(
         explicit(&["c", "b", "a"], &within),
-        Some(list(&["a", "b", "c"]))
+        Some(strings(&["a", "b", "c"]))
     );
 }
 
@@ -44,8 +63,8 @@ fn an_explicit_request_takes_exactly_its_list_sorted_without_repeats() {
 fn an_omitted_scope_takes_the_defaults_and_nothing_else() {
     let within = ceilings(&["read", "write"]);
     let defaults = list(&["read"]);
-    let resolved = resolve_scopes(&ScopeRequest::Omitted, Some(&defaults), &within);
-    assert_eq!(resolved.ok(), Some(list(&["read"])));
+    let answer = resolved(&ScopeRequest::Omitted, Some(&defaults), &within);
+    assert_eq!(answer, Some(strings(&["read"])));
     assert!(resolve_scopes(&ScopeRequest::Omitted, None, &within).is_err());
     assert!(resolve_scopes(&ScopeRequest::Omitted, Some(&Vec::new()), &within).is_err());
 }
@@ -60,12 +79,12 @@ fn an_empty_explicit_request_does_not_fall_back_to_the_defaults() {
 #[test]
 fn a_default_outside_a_ceiling_is_refused_not_trimmed() {
     let defaults = list(&["read", "write"]);
-    let resolved = resolve_scopes(
+    let answer = resolve_scopes(
         &ScopeRequest::Omitted,
         Some(&defaults),
         &ceilings(&["read"]),
     );
-    assert!(resolved.is_err());
+    assert!(answer.is_err());
 }
 
 #[test]
@@ -82,7 +101,7 @@ fn each_ceiling_refuses_on_its_own() {
         assert_eq!(explicit(&["read", "write"], &within), None, "ceiling {at}");
         assert_eq!(
             explicit(&["read"], &within),
-            Some(list(&["read"])),
+            Some(strings(&["read"])),
             "ceiling {at}"
         );
     }
@@ -99,45 +118,67 @@ fn a_target_service_with_no_scopes_refuses_everything() {
 #[test]
 fn a_token_byte_is_visible_ascii_but_quote_and_backslash() {
     for byte in 0..=u8::MAX {
-        let token = vec![byte];
+        let token = || vec![ScopeToken::new(vec![byte])];
         let within = ScopeCeilings {
-            resource_server: vec![token.clone()],
-            assignment: vec![token.clone()],
-            grant: vec![token.clone()],
+            resource_server: token(),
+            assignment: token(),
+            grant: token(),
             target_service: None,
         };
-        let resolved = resolve_scopes(&ScopeRequest::Explicit(vec![token]), None, &within);
+        let answer = resolve_scopes(&ScopeRequest::Explicit(token()), None, &within);
         let valid = byte.is_ascii_graphic() && byte != b'"' && byte != b'\\';
-        assert_eq!(resolved.is_ok(), valid, "byte {byte:#04x}");
+        assert_eq!(answer.is_ok(), valid, "byte {byte:#04x}");
     }
     assert_eq!(explicit(&[""], &ceilings(&[""])), None);
     assert_eq!(explicit(&["a b"], &ceilings(&["a b"])), None);
 }
 
+fn claim(name: &[u8], value: &[u8]) -> Claim {
+    Claim {
+        name: ClaimName::new(name.to_vec()),
+        value: ClaimValue::new(value.to_vec()),
+    }
+}
+
 fn claims(pairs: &[(&str, &str)]) -> Vec<Claim> {
     pairs
         .iter()
-        .map(|(name, value)| Claim {
-            name: name.as_bytes().to_vec(),
-            value: value.as_bytes().to_vec(),
-        })
+        .map(|(name, value)| claim(name.as_bytes(), value.as_bytes()))
         .collect()
 }
 
 fn binding(id: &str, policy: &[(&str, &str)]) -> Binding {
     Binding {
-        id: id.as_bytes().to_vec(),
+        id: BindingId::new(id.as_bytes().to_vec()),
         policy: claims(policy),
-        revision: 1,
+        revision: Revision(1),
     }
+}
+
+fn allowlist(ids: &[&str]) -> Vec<BindingId> {
+    ids.iter()
+        .map(|id| BindingId::new(id.as_bytes().to_vec()))
+        .collect()
 }
 
 /// The selected row's ID, `Some(None)` when none matches, and `None` for
 /// malformed input.
 fn select(allowed: &[&str], rows: &[Binding], evidence: &[Claim]) -> Option<Option<Vec<u8>>> {
-    select_binding(&list(allowed), rows, evidence)
+    select_binding(&allowlist(allowed), rows, evidence)
         .ok()
-        .map(|selected| selected.map(|at| rows[at].id.clone()))
+        .map(|selected| selected.map(|row| row.id.bytes.clone()))
+}
+
+#[test]
+fn the_selected_binding_is_the_row_itself() {
+    let evidence = claims(&[("sub", "job")]);
+    let rows = [
+        binding("b", &[("sub", "job")]),
+        binding("a", &[("sub", "job")]),
+    ];
+    let selected = select_binding(&allowlist(&["a", "b"]), &rows, &evidence);
+    let row = selected.ok().flatten().expect("a row matches");
+    assert!(std::ptr::eq(row, &rows[1]));
 }
 
 #[test]
@@ -265,32 +306,28 @@ fn unmet(profile: &Profile, policy: &[Claim]) -> Option<(&'static [u8], bool)> {
 fn each_required_claim_missing_or_empty_is_reported() {
     for (profile, name) in PROFILES {
         let required = required_claims(&profile);
-        let complete: Vec<Claim> = required
-            .iter()
-            .map(|claim| Claim {
-                name: claim.to_vec(),
-                value: b" ".to_vec(),
-            })
-            .collect();
+        let complete: Vec<Claim> = required.iter().map(|name| claim(name, b" ")).collect();
         assert_eq!(unmet(&profile, &complete), None, "{name}");
-        for (at, claim) in required.iter().enumerate() {
+        for (at, unmet_claim) in required.iter().enumerate() {
             let mut missing = claims(&[("actor", "x")]);
             let mut empty = Vec::new();
             for (index, other) in complete.iter().enumerate() {
                 let value = if index < at { "x" } else { "" };
-                empty.push(Claim {
-                    name: other.name.clone(),
-                    value: value.as_bytes().to_vec(),
-                });
+                empty.push(claim(&other.name.bytes, value.as_bytes()));
                 if index != at {
-                    missing.push(Claim {
-                        name: other.name.clone(),
-                        value: other.value.clone(),
-                    });
+                    missing.push(claim(&other.name.bytes, &other.value.bytes));
                 }
             }
-            assert_eq!(unmet(&profile, &missing), Some((*claim, false)), "{name}");
-            assert_eq!(unmet(&profile, &empty), Some((*claim, true)), "{name}");
+            assert_eq!(
+                unmet(&profile, &missing),
+                Some((*unmet_claim, false)),
+                "{name}"
+            );
+            assert_eq!(
+                unmet(&profile, &empty),
+                Some((*unmet_claim, true)),
+                "{name}"
+            );
         }
     }
 }

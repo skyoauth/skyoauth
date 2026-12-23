@@ -11,10 +11,13 @@
 
 use vstd::prelude::*;
 
-use crate::bytes::{Order, compare, contains};
+use crate::bytes::{Order, compare};
 // Specification items, which only the verifier sees.
 #[cfg(verus_keep_ghost)]
-use crate::bytes::{lex_lt, lex_lt_transitive, strictly_sorted, views};
+use crate::bytes::{lex_lt, lex_lt_transitive, strictly_sorted};
+#[cfg(verus_keep_ghost)]
+use crate::opaque::views;
+use crate::opaque::{ScopeToken, contains};
 
 verus! {
 
@@ -24,20 +27,20 @@ pub enum ScopeRequest {
     Omitted,
     /// The tokens of the `scope` parameter, in request order, repeats
     /// included.
-    Explicit(Vec<Vec<u8>>),
+    Explicit(Vec<ScopeToken>),
 }
 
 /// The ceilings every scope must lie in (IR-062).
 pub struct ScopeCeilings {
     /// The requested audience's resource server scopes.
-    pub resource_server: Vec<Vec<u8>>,
+    pub resource_server: Vec<ScopeToken>,
     /// The tenant's assignment for it.
-    pub assignment: Vec<Vec<u8>>,
+    pub assignment: Vec<ScopeToken>,
     /// The grant's scopes.
-    pub grant: Vec<Vec<u8>>,
+    pub grant: Vec<ScopeToken>,
     /// The target service's scopes: `Some` for a delegation or
     /// impersonation grant, `None` for a direct one.
-    pub target_service: Option<Vec<Vec<u8>>>,
+    pub target_service: Option<Vec<ScopeToken>>,
 }
 
 /// No scopes resolve.
@@ -66,7 +69,7 @@ pub open spec fn within(ceilings: ScopeCeilings, token: Seq<u8>) -> bool {
 
 /// The list the request chooses: the explicit one, else the grant's
 /// defaults, else none.
-pub open spec fn chosen(request: ScopeRequest, defaults: Option<Seq<Vec<u8>>>) -> Option<
+pub open spec fn chosen(request: ScopeRequest, defaults: Option<Seq<ScopeToken>>) -> Option<
     Seq<Seq<u8>>,
 > {
     match request {
@@ -90,9 +93,9 @@ pub open spec fn acceptable(list: Seq<Seq<u8>>, ceilings: ScopeCeilings) -> bool
 /// chosen list is acceptable, with its scopes sorted byte-wise, each once.
 pub fn resolve_scopes(
     request: &ScopeRequest,
-    grant_default_scopes: Option<&Vec<Vec<u8>>>,
+    grant_default_scopes: Option<&Vec<ScopeToken>>,
     ceilings: &ScopeCeilings,
-) -> (resolved: Result<Vec<Vec<u8>>, InvalidScope>)
+) -> (resolved: Result<Vec<ScopeToken>, InvalidScope>)
     ensures
         ({
             let list = chosen(
@@ -114,7 +117,7 @@ pub fn resolve_scopes(
             }
         }),
 {
-    let list: &Vec<Vec<u8>> = match request {
+    let list: &Vec<ScopeToken> = match request {
         ScopeRequest::Explicit(requested) => requested,
         ScopeRequest::Omitted => match grant_default_scopes {
             Some(defaults) => defaults,
@@ -125,7 +128,7 @@ pub fn resolve_scopes(
         return Err(InvalidScope);
     }
     let ghost all = views(list@);
-    let mut scopes: Vec<Vec<u8>> = Vec::new();
+    let mut scopes: Vec<ScopeToken> = Vec::new();
     let mut at: usize = 0;
     while at < list.len()
         invariant
@@ -144,7 +147,7 @@ pub fn resolve_scopes(
                 views(scopes@).contains(token) <==> all.take(at as int).contains(token),
         decreases list@.len() - at,
     {
-        let token = list.as_slice()[at].as_slice();
+        let token = list.as_slice()[at].bytes.as_slice();
         assert(token@ == all[at as int]);
         if !(check_token(token) && check_ceilings(ceilings, token)) {
             assert(!(is_token(all[at as int]) && within(*ceilings, all[at as int])));
@@ -206,7 +209,7 @@ fn check_ceilings(ceilings: &ScopeCeilings, token: &[u8]) -> (inside: bool)
 }
 
 /// `list` with `token` in its place, unless it is there already.
-fn insert_unique(list: Vec<Vec<u8>>, token: &[u8]) -> (out: Vec<Vec<u8>>)
+fn insert_unique(list: Vec<ScopeToken>, token: &[u8]) -> (out: Vec<ScopeToken>)
     requires
         strictly_sorted(views(list@)),
     ensures
@@ -222,32 +225,32 @@ fn insert_unique(list: Vec<Vec<u8>>, token: &[u8]) -> (out: Vec<Vec<u8>>)
     // `-V check-api-safety` refuses.
     let ghost old_views = views(list@);
     let mut head = list;
-    let mut tail: Vec<Vec<u8>> = Vec::new();
+    let mut tail: Vec<ScopeToken> = Vec::new();
     while !head.is_empty()
         invariant
             head@.len() + tail@.len() == old_views.len(),
             strictly_sorted(old_views),
             !old_views.contains(token@),
-            forall|i: int| 0 <= i < head@.len() ==> (#[trigger] head@[i])@ == old_views[i],
+            forall|i: int| 0 <= i < head@.len() ==> (#[trigger] head@[i]).bytes@ == old_views[i],
             forall|j: int|
-                0 <= j < tail@.len() ==> (#[trigger] tail@[j])@ == old_views[old_views.len() - 1
-                    - j],
+                0 <= j < tail@.len() ==> (#[trigger] tail@[j]).bytes@ == old_views[old_views.len()
+                    - 1 - j],
             forall|i: int|
                 head@.len() <= i < old_views.len() ==> lex_lt(token@, #[trigger] old_views[i]),
         ensures
             head@.len() + tail@.len() == old_views.len(),
-            forall|i: int| 0 <= i < head@.len() ==> (#[trigger] head@[i])@ == old_views[i],
+            forall|i: int| 0 <= i < head@.len() ==> (#[trigger] head@[i]).bytes@ == old_views[i],
             forall|j: int|
-                0 <= j < tail@.len() ==> (#[trigger] tail@[j])@ == old_views[old_views.len() - 1
-                    - j],
+                0 <= j < tail@.len() ==> (#[trigger] tail@[j]).bytes@ == old_views[old_views.len()
+                    - 1 - j],
             forall|i: int|
                 head@.len() <= i < old_views.len() ==> lex_lt(token@, #[trigger] old_views[i]),
             forall|i: int| 0 <= i < head@.len() ==> lex_lt(#[trigger] old_views[i], token@),
         decreases head@.len(),
     {
         let last = head.len() - 1;
-        assert(head@[last as int]@ == old_views[last as int]);
-        match compare(head.as_slice()[last].as_slice(), token) {
+        assert(head@[last as int].bytes@ == old_views[last as int]);
+        match compare(head.as_slice()[last].bytes.as_slice(), token) {
             Order::Greater => {
                 if let Some(item) = head.pop() {
                     tail.push(item);
@@ -275,13 +278,14 @@ fn insert_unique(list: Vec<Vec<u8>>, token: &[u8]) -> (out: Vec<Vec<u8>>)
     }
     let ghost at = head@.len() as int;
     let ghost target = old_views.insert(at, token@);
-    head.push(vstd::slice::slice_to_vec(token));
+    head.push(ScopeToken::new(vstd::slice::slice_to_vec(token)));
     while !tail.is_empty()
         invariant
             head@.len() + tail@.len() == target.len(),
-            forall|i: int| 0 <= i < head@.len() ==> (#[trigger] head@[i])@ == target[i],
+            forall|i: int| 0 <= i < head@.len() ==> (#[trigger] head@[i]).bytes@ == target[i],
             forall|j: int|
-                0 <= j < tail@.len() ==> (#[trigger] tail@[j])@ == target[target.len() - 1 - j],
+                0 <= j < tail@.len() ==> (#[trigger] tail@[j]).bytes@ == target[target.len() - 1
+                    - j],
         decreases tail@.len(),
     {
         if let Some(item) = tail.pop() {

@@ -1,14 +1,8 @@
-//! Byte strings: equality, the byte-wise (lexicographic) order, and
-//! membership in a list of them.
+//! Byte strings: equality and the byte-wise (lexicographic) order.
 
 use vstd::prelude::*;
 
 verus! {
-
-/// The strings of a list.
-pub open spec fn views(list: Seq<Vec<u8>>) -> Seq<Seq<u8>> {
-    list.map_values(|item: Vec<u8>| item@)
-}
 
 /// Whether `a` sorts before `b` byte-wise: at the first differing byte, or
 /// as a proper prefix.
@@ -124,62 +118,6 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
         same == (a@ == b@),
 {
     matches!(compare(a, b), Order::Equal)
-}
-
-/// Whether `list` holds `item`.
-pub fn contains(list: &[Vec<u8>], item: &[u8]) -> (found: bool)
-    ensures
-        found == views(list@).contains(item@),
-{
-    let mut at: usize = 0;
-    while at < list.len()
-        invariant
-            at <= list@.len(),
-            forall|i: int| 0 <= i < at ==> #[trigger] views(list@)[i] != item@,
-        decreases list@.len() - at,
-    {
-        if equal(list[at].as_slice(), item) {
-            assert(views(list@)[at as int] == item@);
-            return true;
-        }
-        at += 1;
-    }
-    false
-}
-
-/// Whether no string is twice in `list`.
-pub fn all_distinct(list: &[Vec<u8>]) -> (distinct: bool)
-    ensures
-        distinct == views(list@).no_duplicates(),
-{
-    let mut at: usize = 0;
-    while at < list.len()
-        invariant
-            at <= list@.len(),
-            forall|i: int, j: int|
-                0 <= i < j < list@.len() && i < at ==> #[trigger] views(list@)[i]
-                    != #[trigger] views(list@)[j],
-        decreases list@.len() - at,
-    {
-        let mut other: usize = at + 1;
-        while other < list.len()
-            invariant
-                at < list@.len(),
-                at < other <= list@.len(),
-                forall|j: int| at < j < other ==> views(list@)[at as int] != #[trigger] views(
-                    list@,
-                )[j],
-            decreases list@.len() - other,
-        {
-            if equal(list[at].as_slice(), list[other].as_slice()) {
-                assert(views(list@)[at as int] == views(list@)[other as int]);
-                return false;
-            }
-            other += 1;
-        }
-        at += 1;
-    }
-    true
 }
 
 } // verus!
