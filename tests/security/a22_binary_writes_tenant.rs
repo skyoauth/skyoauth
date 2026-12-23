@@ -16,7 +16,10 @@
 //! [`OTHER`] (`client_p256`) are instance `security_admin`s. `OTHER`'s
 //! binary requests `widening_second_approver` on and `SECOND`'s binary
 //! approves it, so every widening tenant write is pending
-//! (`service/src/trust/write.rs`, the mode table). **Every operation is the
+//! (`service/src/trust/write.rs`, the mode table); [`untoggled`] is the
+//! same stage with the gate left off, as bootstrapped (the writes applied
+//! at once of [`super::a22_binary_writes_direct`] and the policy's of
+//! [`super::a22_binary_writes_policy`]). **Every operation is the
 //! service's own**: each is requested through the binary
 //! (`remote trust-sources create|update`, `remote keyset-versions
 //! create|enable`, `remote instance-security-policy update`) and nothing is
@@ -80,11 +83,11 @@ use super::{
 use crate::harness::admin_tls::{Request, credential_identity};
 
 /// `ten_a`'s `trust_admin`, the requester of every tenant write.
-const REQUESTER: &str = FIRST;
+pub(super) const REQUESTER: &str = FIRST;
 /// The instance `security_admin` that turns the gate on, under `client_ca`.
 pub(super) const OTHER: &str = "client_p256";
-const TENANT: &str = "ten_a";
-const KEYSET: &str = "ks_a1";
+pub(super) const TENANT: &str = "ten_a";
+pub(super) const KEYSET: &str = "ks_a1";
 /// The destination of the enabled `oidc_discovery` egress entry.
 pub(super) const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 /// The public Ed25519 key of the keyset versions (`security::a05_wire`'s).
@@ -113,6 +116,14 @@ pub(super) struct Tenancy {
 
 /// See the module docs: the stage, then the gate on through the binaries.
 pub(super) async fn tenancy() -> Tenancy {
+    let tenancy = untoggled().await;
+    tenancy.toggle(true, 1).await;
+    tenancy
+}
+
+/// The stage of [`tenancy`] with the gate as bootstrapped: off, the policy
+/// at revision 1.
+pub(super) async fn untoggled() -> Tenancy {
     let stage = stage().await;
     for tenant in ["ten_a", "ten_b"] {
         registry::test_support::create_tenant(
@@ -155,21 +166,19 @@ pub(super) async fn tenancy() -> Tenancy {
     let sec = AdminRole::SecurityAdmin;
     stage.enroll(SECOND, CLIENT_CA_2_REF, sec).await;
     stage.enroll(OTHER, CLIENT_CA_REF, sec).await;
-    let tenancy = Tenancy {
+    Tenancy {
         requester: workstation(&stage, REQUESTER),
         approver: workstation(&stage, SECOND),
         other: workstation(&stage, OTHER),
         stage,
         bodies: PrivateDir::new(),
         files: Cell::new(0),
-    };
-    tenancy.toggle(true, 1).await;
-    tenancy
+    }
 }
 
 impl Tenancy {
     /// A new `--body` file holding `text`: its path.
-    fn body(&self, text: &str) -> String {
+    pub(super) fn body(&self, text: &str) -> String {
         assert!(text.is_ascii(), "{text}");
         let n = self.files.get();
         self.files.set(n + 1);
@@ -178,7 +187,7 @@ impl Tenancy {
     }
 
     /// The raw body of `GET uri` as `leaf` reads it (200).
-    async fn raw(&self, leaf: &'static str, uri: &str) -> String {
+    pub(super) async fn raw(&self, leaf: &'static str, uri: &str) -> String {
         let answer = self.stage.once(leaf, Request::get(uri)).await;
         assert_ok(&answer, uri);
         String::from_utf8(answer.body.to_vec()).unwrap()
@@ -273,7 +282,7 @@ impl Tenancy {
     /// `revision` (acknowledged when off), pending, and `SECOND`'s approves
     /// it ([`Tenancy::approved`]): the policy applied has the gate `on` at
     /// `revision` plus one.
-    async fn toggle(&self, on: bool, revision: i64) {
+    pub(super) async fn toggle(&self, on: bool, revision: i64) {
         let (value, revision_text) = (on.to_string(), revision.to_string());
         let mut more = vec![
             "--widening-second-approver",
@@ -317,7 +326,7 @@ impl Tenancy {
 
     /// The trust source `name`, created by `REQUESTER` and approved by
     /// `SECOND` through the binaries, at revision 1.
-    async fn source(&self, name: &str) -> Value {
+    pub(super) async fn source(&self, name: &str) -> Value {
         let operation = self.create_pending(&self.requester, REQUESTER, name).await;
         let id = plan(&operation)["id"].as_str().unwrap().to_owned();
         let source = self
@@ -365,13 +374,13 @@ pub(super) fn plan(operation: &Value) -> Value {
     serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap()
 }
 
-fn source_uri(id: &str) -> String {
+pub(super) fn source_uri(id: &str) -> String {
     TRUST_SOURCE
         .replace("{tenant}", TENANT)
         .replace("{source}", id)
 }
 
-fn version_uri(id: &str) -> String {
+pub(super) fn version_uri(id: &str) -> String {
     KEYSET_VERSION
         .replace("{tenant}", TENANT)
         .replace("{keyset}", KEYSET)
@@ -380,7 +389,7 @@ fn version_uri(id: &str) -> String {
 
 /// The create body of an enabled `oidc_discovery` source `name` (the
 /// members of `security::a49_wire`'s `source_writes`).
-fn source_text(name: &str) -> String {
+pub(super) fn source_text(name: &str) -> String {
     json!({
         "name": name,
         "kind": "oidc_discovery",
@@ -406,7 +415,7 @@ fn source_text(name: &str) -> String {
 /// The full replacement of `stored` (a source as read: its fifteen mutable
 /// members, `security::a05_wire`'s `MUTABLE`) with the name `name`, without
 /// `expected_revision` (the flag gives it).
-fn update_text(stored: &Value, name: &str) -> String {
+pub(super) fn update_text(stored: &Value, name: &str) -> String {
     let mut body = json!({});
     for member in [
         "name",
@@ -433,7 +442,7 @@ fn update_text(stored: &Value, name: &str) -> String {
 
 /// A keyset version create body: a disabled version of the one Ed25519 key,
 /// valid for 30 days from the bootstrap.
-fn version_text() -> String {
+pub(super) fn version_text() -> String {
     let micros = |seconds: u64| {
         let since = at(seconds).duration_since(std::time::UNIX_EPOCH).unwrap();
         i64::try_from(since.as_micros()).unwrap()
@@ -468,7 +477,7 @@ pub(super) fn printed_json(body: &str) -> String {
 
 /// The audit events appended after the sequence `after`: `(action, actor,
 /// object, outcome)`, in order.
-async fn appended(stage: &Stage, after: i64) -> Vec<(String, String, String, String)> {
+pub(super) async fn appended(stage: &Stage, after: i64) -> Vec<(String, String, String, String)> {
     sqlx::query_as(
         "SELECT action, actor, object_id, outcome FROM audit_event WHERE sequence > $1 \
          ORDER BY sequence",
@@ -480,14 +489,25 @@ async fn appended(stage: &Stage, after: i64) -> Vec<(String, String, String, Str
 }
 
 fn event(action: &str, leaf: &str, object: &str) -> (String, String, String, String) {
+    event_of(action, leaf, object, "success")
+}
+
+/// The event of `action` by `adm_<leaf>` on `object` with `outcome`, as
+/// [`appended`] reads it.
+pub(super) fn event_of(
+    action: &str,
+    leaf: &str,
+    object: &str,
+    outcome: &str,
+) -> (String, String, String, String) {
     let actor = AuditActor::Operator(format!("adm_{leaf}")).canonical_json();
     let (action, object) = (action.to_owned(), object.to_owned());
-    (action, actor, object, "success".to_owned())
+    (action, actor, object, outcome.to_owned())
 }
 
 /// Gives `adm_<leaf>` the binding `rb_<leaf>_<suffix>` of `role` (on
 /// `tenant`); with `only`, its first binding is disabled first.
-async fn rebind(stage: &Stage, leaf: &str, role: AdminRole, tenant: &str, only: bool) {
+pub(super) async fn rebind(stage: &Stage, leaf: &str, role: AdminRole, tenant: &str, only: bool) {
     if only {
         let changes = AdminRoleBindingChanges {
             status: Status::Disabled,
