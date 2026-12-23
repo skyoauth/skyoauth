@@ -49,7 +49,10 @@ SKYOAUTH_IT_DATABASE_URL=postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_
 
 `core/` (`skyoauth-core`) holds scope resolution, binding selection and the
 required predicates, verified with Verus
-([AIP-0001](docs/aip-0001-verus.md)). No production caller uses it yet.
+([AIP-0001](docs/aip-0001-verus.md)). It also holds the decisions that approve
+a pending `service_grant_create`: a distinct approver and an open, verified
+operation, each dependency step in the service's lock order, and the written
+row and its audit records to commit. No production caller uses it yet.
 Ordinary `cargo` builds and tests it without the verifier. The CI job
 `verus-proof` runs the proof gate, which also runs locally (Linux x86_64,
 7 to 17 minutes on 4 cores, most of it building Verus and the proof):
