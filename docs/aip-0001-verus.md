@@ -258,12 +258,24 @@ with an active same-tenant assignment. Require its ID in the grant’s
 Test a tenant assigned A and B requesting B when only A appears in the grant
 or the delegated service’s set. Each omission must deny issuance.
 
+Preserve [ERR-024][exchange-errors]. Check request shape first. For otherwise
+valid requests, test an unknown audience, one unassigned to the tenant and
+one outside the grant. With a valid source, grant, binding and proof, require
+identical `invalid_target` responses. Repeat with an invalid proof and require
+identical `invalid_grant` responses. Report audience and scope errors only
+after the source, grant, binding and proof checks pass.
+
+For `uploaded_jwks`, bind the [verifying version][key-version] to the
+evidence. Carry its tenant, keyset and version IDs, revision, fingerprint,
+`effective_at` and optional `expires_at` through both exchange paths.
+[Version status changes independently][version-update] of the source.
+
 ```text
 decide_exchange(request, verified_evidence, authority, now, output_jti, replay_facts)
     -> Refusal | Reusable(Candidate) | NeedsConsumption(Pending)
-finish_reusable(candidate, current_authority, final_now)
+finish_reusable(candidate, current_authority, snapshot, final_now)
     -> Refusal | IssuancePermit
-finish_consumption(pending, committed_receipt, current_authority, final_now)
+finish_consumption(pending, committed_receipt, current_authority, snapshot, final_now)
     -> Refusal | IssuancePermit
 ```
 
@@ -332,11 +344,25 @@ in a common order. Verify writer progress on each supported database version.
 
 Lock the relevant authority rows in the service’s established order, including
 the parent rows whose revisions guard membership changes. Reload all decision
-dependencies under those locks. Sample `final_now` after all lock waits.
-Both finalizers require the same identities and revision vector, recheck the
+dependencies under those locks. For uploaded keys, [lock the parent keyset
+before reading the verifying version][version-lock] in a new statement.
+Protect both through signing.
+
+In that transaction, persist or resolve the immutable [`PolicyRevision`][policy-row]
+for the decision. Read back the snapshot by its ID and protect it against
+invalidation through signing. The adapter guarantees the ID names that row.
+Both finalizers require a non-invalidated record matching the exact
+tenant, profile, resource server, typed dependency revisions, binding, grant,
+effective scopes and effective constraints, with no human policy. Bind that
+row’s ID into the permit as [`skyoauth_policy_revision`][policy-claim].
+Refuse a missing or mismatched record. Roll back staged writes on refusal.
+
+Sample `final_now` after all waits, including snapshot persistence. Both
+finalizers require the same identities and revision vector, recheck the
 eligibility and audience rules above and reject any expired proof, grant or
-proposed token.
-Keep the original expiry. Never extend it to compensate for a wait.
+proposed token. For uploaded keys, require the enabled parent and the same
+enabled version with all evidence fields unchanged, effective by `final_now`
+and unexpired at that instant. Keep the original token expiry.
 
 Under those locks, immediately consume the private permit to sign the fixed
 claims once. No permit may escape the transaction. Withhold the token on
@@ -351,6 +377,15 @@ insert is waiting, disable the grant on the first and commit. Let the insert
 succeed and commit. Require no permit, signature or token. Repeat with no
 disable and advance the clock past expiry during the wait. Include a positive
 control with unchanged authority and time remaining.
+
+Repeat while keeping the source revision fixed. Expire or disable the
+verifying version during the wait. Neither case may yield a permit. Adding
+an unrelated version while the original remains eligible must still succeed.
+
+Test two allowed scope subsets with identical dependency revisions. Require
+distinct snapshot IDs and check each signed claim against the stored scopes.
+Swapping the IDs before lookup must fail both decisions. Roll back a new
+snapshot after signing and verify that no token reaches the caller.
 
 Test writer progress separately. Keep exchanges on one grant overlapping
 across replicas. Queue a disable while signers hold the locks, then start
@@ -611,6 +646,12 @@ until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
 [replay-mode]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/adr/ADR-016-replay-constraints.md#L63-L84
 [consume-wait]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/assertion.rs#L34-L47
 [disable-rule]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L777
+[exchange-errors]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/errors-retry.md#L131-L155
+[policy-row]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L372-L374
+[policy-claim]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/token-profiles.md#L131-L136
+[key-version]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/trust.rs#L249-L264
+[version-lock]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/trust/keyset.rs#L1660-L1668
+[version-update]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/trust.rs#L544-L562
 [reader-overlap]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/recovery.rs#L505-L510
 [write-bounds]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/public-api.md#L615-L629
 [verus-coverage]: https://github.com/verus-lang/verus/blob/7c69201dc9760da87be2306d74fc2f281a4fbf50/source/docs/guide/src/verus-guarantees.md
