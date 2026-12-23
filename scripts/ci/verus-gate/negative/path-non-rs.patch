@@ -1,0 +1,37 @@
+Negative test of the Verus proof gate: a module read from a file that is not core/src/**/*.rs.
+The source rule must read every file the compiler reads; notes.md holds a cfg inside a body.
+expect: verus-gate: source file not a regular core/src/**/*.rs file: core/src/notes.md
+
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 7d8ac7d..2b3794f 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -17,5 +17,7 @@ pub mod bytes;
+ pub mod opaque;
+ pub mod predicate;
+ pub mod scope;
++#[path = "notes.md"]
++pub mod notes;
+ #[cfg(test)]
+ mod tests;
+diff --git a/core/src/notes.md b/core/src/notes.md
+new file mode 100644
+index 0000000..daba4be
+--- /dev/null
++++ b/core/src/notes.md
+@@ -0,0 +1,15 @@
++use vstd::prelude::*;
++
++verus! {
++
++/// `x`.
++pub fn same(x: bool) -> (r: bool)
++    ensures
++        r == x,
++{
++    #[cfg(not(verus_keep_ghost))]
++    return true;
++    x
++}
++
++} // verus!

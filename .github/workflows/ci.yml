@@ -791,6 +791,33 @@ jobs:
       - name: Check
         run: cargo check --locked --workspace --all-targets --all-features
 
+  # The Verus proof gate of skyoauth-core (docs/aip-0001-verus.md,
+  # "Migration and acceptance", item 4): scripts/ci/verus-gate.sh builds the
+  # pinned Rust, Z3 and Verus (scripts/ci/verus-pins.env) with no cache,
+  # verifies the crate and vstd, checks that every executable body is
+  # verified and that the trusted items are the reviewed ones, and runs its
+  # negative tests. The step only calls the script, which runs the same way
+  # locally. Not in `ci-passed`: a failure turns the run red but does not
+  # block a merge, until the job is made a required check.
+  verus-proof:
+    name: Verus proof gate (x86_64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Self-test the gate's runner and vstd count
+        run: node --test scripts/ci/verus-gate.test.mjs
+
+      - name: Run the proof gate
+        run: bash scripts/ci/verus-gate.sh
+
   # The tests of `skyoauth-operator` on Linux (conformance layout §1.1,
   # environment `native-3os`: the leg operator/ubuntu, the only leg in the
   # first release). The macOS and Windows legs are deferred with those

@@ -7,3 +7,6 @@ tests/conformance/** text=auto eol=lf
 scripts/ci/** text=auto eol=lf
 tests/demo/** text=auto eol=lf
 scripts/demo/** text=auto eol=lf
+# The negative tests of the Verus proof gate are patches: a blank context
+# line in them is a single space.
+scripts/ci/verus-gate/negative/*.patch -whitespace

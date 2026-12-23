@@ -50,20 +50,35 @@ SKYOAUTH_IT_DATABASE_URL=postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_
 `core/` (`skyoauth-core`) holds scope resolution, binding selection and the
 required predicates, verified with Verus
 ([AIP-0001](docs/aip-0001-verus.md)). No production caller uses it yet.
-Ordinary `cargo` builds and tests it without the verifier, and CI does not
-run the verifier yet. To verify it, install the Verus release
-`0.2026.12.20.7c69201`, which the crate's `vstd` pin belongs to, with its
-Rust and Z3 versions, and run:
+Ordinary `cargo` builds and tests it without the verifier. The CI job
+`verus-proof` runs the proof gate, which also runs locally (Linux x86_64,
+7 to 17 minutes on 4 cores, most of it building Verus and the proof):
+
+```bash
+bash scripts/ci/verus-gate.sh
+```
+
+It builds Verus `0.2026.12.20.7c69201` (which the crate's `vstd` pin
+belongs to) from source with its Rust and Z3 versions
+(`scripts/ci/verus-pins.env`), verifies `vstd` and the crate, the crate with
+no assumed proofs and a total public API (`--no-cheating -V
+check-api-safety`), and checks that every executable body of the ordinary
+build is verified and that the trusted items are those in
+`core/trusted-items.txt`; then it runs its negative tests. Before it builds
+anything it checks that the crate is a lib alone, without build script or
+features, whose dependencies are the pinned ones. The crate's sources may
+use only the attributes, macros and imports that
+`scripts/ci/verus-gate/check.py` allows: no cfg but on the ghost imports
+listed in `core/ghost-imports.txt`. With Verus installed, the proof alone
+is:
 
 ```bash
 cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety
 ```
 
-It verifies `vstd` and the crate, and checks the crate with no assumed proofs
-and a total public API: the flags after `--` reach the crate alone, since Verus
-refuses to build `vstd` with `--no-cheating`. A rerun over unchanged sources
-verifies nothing and still exits 0: check for the `verification results::`
-lines.
+The flags after `--` reach the crate alone, since Verus refuses to build
+`vstd` with `--no-cheating`. A rerun over unchanged sources verifies nothing and still exits 0: check for
+the `verification results::` lines.
 
 ### Database migrations
 

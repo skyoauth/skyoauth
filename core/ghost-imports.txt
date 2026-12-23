@@ -1,0 +1,13 @@
+# The reviewed ghost imports of skyoauth-core: the names a module imports
+# under `#[cfg(verus_keep_ghost)]`, which only the verifier sees. The Verus
+# proof gate (scripts/ci/verus-gate.sh, scripts/ci/verus-gate/check.py)
+# requires each to be a spec or proof function of the crate, defined in no
+# namespace of the ordinary build, and this list to name exactly the
+# current ones. One per line:
+#
+#   PATH REASON
+crate::binding::names spec: the claim names of a policy
+crate::bytes::lex_lt spec: the byte-wise order
+crate::bytes::lex_lt_transitive proof: the order is transitive
+crate::bytes::strictly_sorted spec: strictly ascending byte-wise
+crate::opaque::views spec: the bytes of each string of a list
