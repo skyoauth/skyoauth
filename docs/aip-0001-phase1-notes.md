@@ -64,6 +64,18 @@ sign-off applies.
 - Two negative tests by patch on a copy (resolver outside `verus!`; unreviewed
   `assume_specification`), each asserting its message.
 
+## Step 4 body-comparison spike (TEST, on #466, 2026-12-23)
+
+Feasible; no weaker fallback needed. `--output-json --time` lists verified
+bodies; a small `rustc_private` driver lists the ordinary build's bodies with
+matching names. Verus alone passes a resolver marked `external`. Lead ruling:
+driver and name match; span check paired by name (catches `cfg` twins); source
+rule for `verus_keep_ghost`, `verus_keep_ghost_body`, `verus_only`; anonymous
+const bodies fail unless reviewed. Driver without crates.io dependencies,
+outside the workspace, failing closed. Three negative tests (resolver outside
+verification, unreviewed trusted assumption, `cfg` twin). Floor on
+`verification-results.verified`; an unchanged rerun writes no JSON and exits 0.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
