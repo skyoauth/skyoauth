@@ -183,7 +183,9 @@ Preserve the
 ```text
 check_operation(locked_operators, locked_operation, prepared_plan, echo)
     -> Refusal | CheckedOperation
-check_grant_create(checked_operation, locked_dependencies)
+begin_grant_create(checked_operation), then one check per dependency read,
+    in lock order: tenant, assignments, actor, target, principal, bindings,
+    stored objects
     -> Refusal | StagedChange
 finish_approval(staged_change, actual_write, json_equal, sampled_time)
     -> Rollback | CommitIntent

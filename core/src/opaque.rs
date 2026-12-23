@@ -42,6 +42,9 @@ impl<Kind> Opaque<Kind> {
     }
 }
 
+/// The kind of [`AdminId`].
+pub struct AdminKind;
+
 /// The kind of [`BindingId`].
 pub struct BindingKind;
 
@@ -51,8 +54,32 @@ pub struct ClaimNameKind;
 /// The kind of [`ClaimValue`].
 pub struct ClaimValueKind;
 
+/// The kind of [`Digest`].
+pub struct DigestKind;
+
+/// The kind of [`GrantId`].
+pub struct GrantKind;
+
+/// The kind of [`GrantName`].
+pub struct GrantNameKind;
+
+/// The kind of [`OperationId`].
+pub struct OperationIdKind;
+
+/// The kind of [`PrincipalId`].
+pub struct PrincipalKind;
+
+/// The kind of [`ResourceServerId`].
+pub struct ResourceServerKind;
+
 /// The kind of [`ScopeToken`].
 pub struct ScopeKind;
+
+/// The kind of [`TenantId`].
+pub struct TenantKind;
+
+/// An operator's (an administrator's) ID.
+pub type AdminId = Opaque<AdminKind>;
 
 /// A principal binding's ID.
 pub type BindingId = Opaque<BindingKind>;
@@ -63,11 +90,36 @@ pub type ClaimName = Opaque<ClaimNameKind>;
 /// The value of a claim.
 pub type ClaimValue = Opaque<ClaimValueKind>;
 
+/// A pending operation's request digest, as stored, echoed or recomputed.
+pub type Digest = Opaque<DigestKind>;
+
+/// A service grant's ID.
+pub type GrantId = Opaque<GrantKind>;
+
+/// A service grant's name.
+pub type GrantName = Opaque<GrantNameKind>;
+
+/// An administrative operation's ID.
+pub type OperationId = Opaque<OperationIdKind>;
+
+/// A principal's ID: a workload, or the principal of a service identity,
+/// which has the identity's ID.
+pub type PrincipalId = Opaque<PrincipalKind>;
+
+/// A resource server's ID.
+pub type ResourceServerId = Opaque<ResourceServerKind>;
+
 /// A scope as a request or a ceiling gives it. Resolution checks the grammar.
 pub type ScopeToken = Opaque<ScopeKind>;
 
+/// A tenant's ID.
+pub type TenantId = Opaque<TenantKind>;
+
 /// The revision of a stored object.
 pub struct Revision(pub i64);
+
+/// A time, in whole microseconds since the Unix epoch.
+pub struct Microseconds(pub i64);
 
 /// The strings of a list.
 pub open spec fn views<Kind>(list: Seq<Opaque<Kind>>) -> Seq<Seq<u8>> {
