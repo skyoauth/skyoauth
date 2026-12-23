@@ -56,7 +56,10 @@
 //! grant kinds (`service_grant_create`, `service_grant_update`,
 //! `service_grant_delete`; S3c-3a of
 //! `docs/proposals/workload-admin-routes.md`, tenant operations of a
-//! tenant `trust_admin`); any
+//! tenant `trust_admin`) and the three principal binding kinds
+//! (`principal_binding_create`, `principal_binding_update`,
+//! `principal_binding_delete`; S3c-3b, tenant operations of a tenant
+//! `trust_admin` too); any
 //! other stored kind is [`NotApprovableReason::WrongKind`] (inferred).
 //! `0005` stores the kind as an open, bounded name, so a kind needs no
 //! migration (`service/migrations/README.md`).
@@ -242,7 +245,23 @@
 //!    delete's guards on it (a grant enabled since is `Guard`; its enable
 //!    moved the revision, so `StaleRevision` comes first), then the
 //!    delete. Its refusal is the direct write's error in
-//!    [`ApprovalError::Grant`], and the operation stays pending. Each
+//!    [`ApprovalError::Grant`], and the operation stays pending. A binding
+//!    kind as a grant kind: no policy row, the tenant row `FOR SHARE`
+//!    first, then its domain rows in the `0005` order. A create: the
+//!    workload principal, then the trust source, each `FOR SHARE`, against
+//!    the plan's (another revision `StaleRevision`; one missing, or a
+//!    principal no longer a workload principal, the insert's foreign-key
+//!    refusal; the same revision with other content
+//!    [`ApprovalError::PlanIntegrity`]),
+//!    then the insert, whose predicate check, unique name and foreign keys
+//!    refuse a plan the stored state now refuses. An update: the binding
+//!    `FOR NO KEY UPDATE` at `expected_revision`, whose `changed` and
+//!    `prior` must be the plan's, then the compare-and-set. A delete: the
+//!    binding `FOR UPDATE` at `expected_revision`, which must be the
+//!    plan's, then its guard (enabled since: `Guard`), then its references
+//!    read again, a reference that appeared since the request being
+//!    `Guard`, then the delete. Its refusal is the direct write's error in
+//!    [`ApprovalError::Binding`], and the operation stays pending. Each
 //!    returns the row and its domain event, unstamped (an enrollment two
 //!    rows and two events);
 //! 6. **the clock** (D28): the injected [`Clock`] is sampled once, after
@@ -381,6 +400,7 @@
 //! [`RegistryError::Retry`]: crate::persistence::registry::RegistryError::Retry
 
 mod approval;
+pub(crate) mod binding_plan;
 mod digest;
 pub(crate) mod egress_plan;
 pub(crate) mod grant_plan;
@@ -406,14 +426,18 @@ pub use digest::{
 pub(crate) use digest::{from_microseconds, microseconds_since_epoch};
 pub use read::{OperationReadError, OperationRecord};
 pub(crate) use read::{list_operations_in, read_operation_in};
-pub use toggle::submit_widening_toggle;
+pub use toggle::{MAX_OPERATION_BYTES, OPERATION_ANSWER_MARGIN, submit_widening_toggle};
+// The operation reads' test compares its length with theirs.
+#[cfg(test)]
+pub(crate) use toggle::RenderedOperation;
 pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
+pub(crate) use toggle::{RenderedGrant, check_grant_answer_size};
 
 use crate::admin::AdminWriteError;
 use crate::persistence::registry::{
     AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AuditActor, EgressAllowlistEntry,
-    InstanceSecurityPolicy, NewAuditEvent, OperatorScope, RegistryError, ServiceGrant,
-    TrustKeysetVersion, TrustSource,
+    InstanceSecurityPolicy, NewAuditEvent, OperatorScope, PrincipalBinding, RegistryError,
+    ServiceGrant, TrustKeysetVersion, TrustSource,
 };
 use crate::trust::{
     KeysetWriteError, SourceWriteError,
@@ -493,6 +517,14 @@ pub enum OperationKind {
     ServiceGrantUpdate,
     /// A service grant delete ([`crate::admin::delete_service_grant`]).
     ServiceGrantDelete,
+    /// A principal binding create, enabled or disabled
+    /// ([`crate::admin::create_principal_binding`]).
+    PrincipalBindingCreate,
+    /// A principal binding update that is not disable-only, an enable of an
+    /// enabled binding included ([`crate::admin::update_principal_binding`]).
+    PrincipalBindingUpdate,
+    /// A principal binding delete ([`crate::admin::delete_principal_binding`]).
+    PrincipalBindingDelete,
 }
 
 impl OperationKind {
@@ -512,6 +544,9 @@ impl OperationKind {
         Self::ServiceGrantCreate,
         Self::ServiceGrantUpdate,
         Self::ServiceGrantDelete,
+        Self::PrincipalBindingCreate,
+        Self::PrincipalBindingUpdate,
+        Self::PrincipalBindingDelete,
     ];
 
     /// The `kind` column's value.
@@ -531,6 +566,9 @@ impl OperationKind {
             Self::ServiceGrantCreate => "service_grant_create",
             Self::ServiceGrantUpdate => "service_grant_update",
             Self::ServiceGrantDelete => "service_grant_delete",
+            Self::PrincipalBindingCreate => "principal_binding_create",
+            Self::PrincipalBindingUpdate => "principal_binding_update",
+            Self::PrincipalBindingDelete => "principal_binding_delete",
         }
     }
 
@@ -546,8 +584,8 @@ impl OperationKind {
     /// instance operation of instance `security_admin`, a tenant role
     /// binding's included (R9: the operator tables are instance authority;
     /// the binding's tenant is in its plan), and so is an egress write (the
-    /// allowlist is instance-global, IR-152). A grant write is a tenant
-    /// operation of the tenant's `trust_admin`, as a trust write.
+    /// allowlist is instance-global, IR-152). A grant or a binding write is
+    /// a tenant operation of the tenant's `trust_admin`, as a trust write.
     fn requester_role(self, tenant_id: Option<&str>) -> Option<(OperatorScope<'_>, AdminRole)> {
         match (self, tenant_id) {
             (
@@ -567,7 +605,10 @@ impl OperationKind {
                 | Self::TrustSourceUpdate
                 | Self::ServiceGrantCreate
                 | Self::ServiceGrantUpdate
-                | Self::ServiceGrantDelete,
+                | Self::ServiceGrantDelete
+                | Self::PrincipalBindingCreate
+                | Self::PrincipalBindingUpdate
+                | Self::PrincipalBindingDelete,
                 Some(tenant_id),
             ) => Some((OperatorScope::Tenant(tenant_id), AdminRole::TrustAdmin)),
             (
@@ -587,7 +628,10 @@ impl OperationKind {
                 | Self::TrustSourceUpdate
                 | Self::ServiceGrantCreate
                 | Self::ServiceGrantUpdate
-                | Self::ServiceGrantDelete,
+                | Self::ServiceGrantDelete
+                | Self::PrincipalBindingCreate
+                | Self::PrincipalBindingUpdate
+                | Self::PrincipalBindingDelete,
                 None,
             ) => None,
         }
@@ -764,6 +808,9 @@ pub enum Applied {
     /// A service grant created or updated, or, for a delete, the grant as
     /// it was before it was deleted.
     ServiceGrant(ServiceGrant),
+    /// A principal binding created or updated, or, for a delete, the
+    /// binding as it was before it was deleted.
+    PrincipalBinding(PrincipalBinding),
 }
 
 /// Why an operation cannot be approved, cancelled or rejected.
@@ -873,6 +920,22 @@ pub enum ApprovalError {
     /// Its own variant, as [`Self::Egress`] is. The operation stays pending
     /// (D14).
     Grant(AdminWriteError),
+    /// The binding write of an approved binding kind refused it, as it
+    /// refuses the direct write ([`crate::admin`], "D3 and the grant and
+    /// binding writes"), or a stored object of its plan moved since the
+    /// request: a binding, a trust source or a workload principal at another
+    /// revision ([`RegistryError::StaleRevision`] inside), a missing
+    /// binding ([`RegistryError::NotFound`]), a name or an ID already taken
+    /// ([`RegistryError::AlreadyExists`]), a create's source or principal
+    /// gone, or a principal no longer a workload principal, as the insert's
+    /// foreign keys refuse them ([`RegistryError::Invariant`]), a policy
+    /// without a predicate its profile requires
+    /// ([`RegistryError::RequiredPredicate`]), a delete's binding enabled
+    /// since the request or now referenced ([`RegistryError::Guard`]), a
+    /// tenant disabled since the request
+    /// ([`AdminWriteError::TenantDisabled`]). Its own variant, as
+    /// [`Self::Grant`] is. The operation stays pending (D14).
+    Binding(AdminWriteError),
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or a database refusal.
     Registry(RegistryError),
@@ -941,6 +1004,14 @@ impl fmt::Display for ApprovalError {
                 "the approved service grant write was refused: service grant write failed: {err}"
             ),
             Self::Grant(err) => write!(f, "the approved service grant write was refused: {err}"),
+            Self::Binding(AdminWriteError::Registry(err)) => write!(
+                f,
+                "the approved principal binding write was refused: \
+                 principal binding write failed: {err}"
+            ),
+            Self::Binding(err) => {
+                write!(f, "the approved principal binding write was refused: {err}")
+            }
             Self::Registry(err) => write!(f, "operation write failed: {err}"),
         }
     }
@@ -965,6 +1036,7 @@ impl fmt::Debug for ApprovalError {
             Self::Operator(err) => f.debug_tuple("Operator").field(err).finish(),
             Self::Egress(err) => f.debug_tuple("Egress").field(err).finish(),
             Self::Grant(err) => f.debug_tuple("Grant").field(err).finish(),
+            Self::Binding(err) => f.debug_tuple("Binding").field(err).finish(),
             Self::Registry(err) => f.debug_tuple("Registry").field(err).finish(),
         }
     }
@@ -980,7 +1052,8 @@ impl std::error::Error for ApprovalError {
             // `IdentityError`.
             Self::Operator(AdminWriteError::Registry(err))
             | Self::Egress(AdminWriteError::Registry(err))
-            | Self::Grant(AdminWriteError::Registry(err)) => Some(err),
+            | Self::Grant(AdminWriteError::Registry(err))
+            | Self::Binding(AdminWriteError::Registry(err)) => Some(err),
             _ => None,
         }
     }
@@ -1074,6 +1147,19 @@ mod tests {
             (OperationKind::ServiceGrantCreate, "service_grant_create"),
             (OperationKind::ServiceGrantUpdate, "service_grant_update"),
             (OperationKind::ServiceGrantDelete, "service_grant_delete"),
+            // The binding kinds, as the grant kinds (S3c-3b).
+            (
+                OperationKind::PrincipalBindingCreate,
+                "principal_binding_create",
+            ),
+            (
+                OperationKind::PrincipalBindingUpdate,
+                "principal_binding_update",
+            ),
+            (
+                OperationKind::PrincipalBindingDelete,
+                "principal_binding_delete",
+            ),
         ] {
             assert_eq!(kind.as_str(), name);
             assert_eq!(OperationKind::from_name(name), Some(kind));
@@ -1116,13 +1202,18 @@ mod tests {
             );
             assert_eq!(kind.requester_role(Some("ten_a")), None);
         }
-        assert_eq!(OperationKind::ALL.len(), 14);
+        assert_eq!(OperationKind::ALL.len(), 17);
         for name in [
             // S3c-3a's next kinds, not built yet.
             "service_grant_binding_add",
             "service_grant_audience_add",
             "service_grant_enable",
             "Service_grant_create",
+            // No binding enable or disable kind: an enable is an update, a
+            // disable is never gated.
+            "principal_binding_enable",
+            "principal_binding_disable",
+            "principal_binding_create ",
             "trust_keyset_version_disable",
             "trust_keyset_version_update",
             "trust_source_disable",
@@ -1358,6 +1449,33 @@ mod tests {
         );
         assert!(!err.to_string().contains("operator"), "{err}");
         assert!(!err.to_string().contains("egress"), "{err}");
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// A refused binding write prints its own prefix with the admin error's
+    /// fixed text, and its source is the registry error inside it only.
+    #[test]
+    fn a_refused_binding_write_prints_the_binding_error() {
+        let err = ApprovalError::Binding(AdminWriteError::TenantDisabled);
+        assert_eq!(format!("{err:?}"), "Binding(TenantDisabled)");
+        assert!(
+            err.to_string()
+                .starts_with("the approved principal binding write was refused: "),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_none());
+        let err = ApprovalError::Binding(AdminWriteError::Registry(RegistryError::Guard));
+        assert_eq!(format!("{err:?}"), "Binding(Registry(Guard))");
+        assert!(
+            err.to_string().starts_with(
+                "the approved principal binding write was refused: \
+                 principal binding write failed: "
+            ),
+            "{err}"
+        );
+        for other in ["operator", "egress", "grant"] {
+            assert!(!err.to_string().contains(other), "{err}");
+        }
         assert!(std::error::Error::source(&err).is_some());
     }
 

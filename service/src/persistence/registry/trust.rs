@@ -893,6 +893,26 @@ pub(crate) async fn read_trust_source_text<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// [`read_trust_source_text`], the row locked `FOR SHARE`: the trust
+/// source a pending binding create names, at its approve, which compares
+/// it with its plan.
+pub(crate) async fn lock_trust_source_text_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<TrustSourceText, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        source_text_columns!(),
+        " FROM trust_source WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the trust sources of `tenant_id` by ID.
 pub async fn list_trust_sources<'e>(
     executor: impl PgExecutor<'e>,

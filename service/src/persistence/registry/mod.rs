@@ -534,6 +534,7 @@ pub use grant::{
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
+pub(crate) use grant::read_back_jsonb;
 pub(crate) use grant::{
     add_service_grant_binding, add_service_grant_resource_server,
     add_service_identity_resource_server, create_principal_binding, create_service_grant,
@@ -644,9 +645,11 @@ pub(crate) use trust::{
     list_trust_keyset_version_summaries,
 };
 // Crate-private: the admin API's trust source reads (and the short disable,
-// `TrustSourceText`) read with them.
+// `TrustSourceText`) read with them; a pending binding create's plan
+// carries its source as they read it, and its approve locks it.
 pub(crate) use trust::{
-    TrustSourcePage, TrustSourceText, list_trust_source_page, read_trust_source_text,
+    TrustSourcePage, TrustSourceText, list_trust_source_page, lock_trust_source_text_shared,
+    read_trust_source_text,
 };
 
 use sqlx::{FromRow, Row, postgres::PgRow};

@@ -6,7 +6,7 @@
 use sqlx::{PgExecutor, types::Json};
 
 use super::{
-    NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
+    JsonObject, NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
     PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant, ServiceGrantChanges,
     ServiceIdentity, ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
     tenant_compare_and_set, tenant_list_page, updated, validate_claim_match_policy,
@@ -686,6 +686,21 @@ pub(crate) async fn update_service_grant<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+/// `object` as a `jsonb` column gives it back, decoded as the rows' `jsonb`
+/// members are: PostgreSQL prints a number in full, so a `1e18` written as
+/// a float is read as the integer of 19 digits, and renders longer than it
+/// was submitted. It reads no table.
+pub(crate) async fn read_back_jsonb<'e>(
+    executor: impl PgExecutor<'e>,
+    object: &JsonObject,
+) -> Result<JsonObject, RegistryError> {
+    let Json(read) = sqlx::query_scalar::<_, Json<JsonObject>>("SELECT $1::jsonb")
+        .bind(Json(object))
+        .fetch_one(executor)
+        .await?;
+    Ok(read)
 }
 
 /// Hard-deletes the grant of `tenant_id` at `expected_revision` with its

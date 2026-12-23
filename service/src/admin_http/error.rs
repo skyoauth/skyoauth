@@ -568,11 +568,37 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
                 ..
             },
         )) => code(ErrorCode::NotApprovable),
+        // The binding kinds (S3c-3b), as the grant kinds: a binding, a trust
+        // source or a workload principal of the plan that moved since the
+        // request (`StaleRevision`) or is gone (`NotFound`, or the insert's
+        // `ForeignKey`), a name or an ID already taken (`AlreadyExists`), a
+        // delete's binding enabled since the request or referenced since
+        // (`Guard`), a value a `0004` check refuses (`Check`, `NotNull`),
+        // and a policy without a predicate its profile requires
+        // (`RequiredPredicate`, which a direct write gives as 400: the
+        // approver submitted none of it). A disabled tenant stays
+        // `tenant_disabled` and a `Retry` the retryable 503.
+        ApprovalError::Binding(AdminWriteError::Registry(
+            RegistryError::NotFound
+            | RegistryError::StaleRevision
+            | RegistryError::AlreadyExists { .. }
+            | RegistryError::Guard
+            | RegistryError::RequiredPredicate { .. }
+            | RegistryError::Invariant {
+                kind:
+                    InvariantKind::ForeignKey
+                    | InvariantKind::AssignmentActive
+                    | InvariantKind::Check
+                    | InvariantKind::NotNull,
+                ..
+            },
+        )) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
         | ApprovalError::Operator(AdminWriteError::Registry(err))
         | ApprovalError::Egress(AdminWriteError::Registry(err))
         | ApprovalError::Grant(AdminWriteError::Registry(err))
+        | ApprovalError::Binding(AdminWriteError::Registry(err))
         | ApprovalError::Registry(err) => from_applied_registry(err),
         ApprovalError::Operator(
             err @ (AdminWriteError::Unauthorized
@@ -591,6 +617,24 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
         ApprovalError::Grant(
+            err @ (AdminWriteError::Unauthorized
+            | AdminWriteError::UnsupportedIsolation
+            | AdminWriteError::PrincipalKindNotAllowed
+            | AdminWriteError::TenantDisabled
+            | AdminWriteError::LastSecurityAdmin
+            | AdminWriteError::InvalidDestination
+            | AdminWriteError::InvalidStoredDestination
+            | AdminWriteError::InvalidTrustAnchorRef
+            | AdminWriteError::AlgorithmRefused
+            | AdminWriteError::WideningNotAcknowledged
+            | AdminWriteError::PolicyUnavailable
+            | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::ListSetTooLarge
+            | AdminWriteError::ListSetFull
+            | AdminWriteError::PublicKey(_)
+            | AdminWriteError::Id(_)),
+        )
+        | ApprovalError::Binding(
             err @ (AdminWriteError::Unauthorized
             | AdminWriteError::UnsupportedIsolation
             | AdminWriteError::PrincipalKindNotAllowed
@@ -1307,7 +1351,47 @@ mod tests {
                 expected,
             ));
         }
-        check(from_approval, rows, 17);
+        // A binding write's (S3c-3b): as a grant write's, and a policy
+        // without a predicate its profile requires is 409 `not_approvable`
+        // too, not the direct write's 400.
+        rows.extend(
+            admin_write_rows()
+                .into_iter()
+                .map(|(err, expected)| (ApprovalError::Binding(err), expected)),
+        );
+        for (err, expected) in registry_rows() {
+            let expected = match &err {
+                RegistryError::NotFound
+                | RegistryError::StaleRevision
+                | RegistryError::AlreadyExists { .. }
+                | RegistryError::Guard
+                | RegistryError::RequiredPredicate { .. }
+                | RegistryError::Invariant {
+                    kind:
+                        InvariantKind::ForeignKey
+                        | InvariantKind::AssignmentActive
+                        | InvariantKind::Check
+                        | InvariantKind::NotNull,
+                    ..
+                } => NOT_APPROVABLE,
+                _ => stored(&err, expected),
+            };
+            rows.push((
+                ApprovalError::Binding(AdminWriteError::Registry(err)),
+                expected,
+            ));
+        }
+        check(from_approval, rows, 18);
+        let binding = |err| ApprovalError::Binding(AdminWriteError::Registry(err));
+        for code in ["40001", "40P01"] {
+            assert_eq!(seen(from_approval(&binding(database(code, None)))), RETRY);
+        }
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Binding(
+                AdminWriteError::TenantDisabled
+            ))),
+            TENANT_DISABLED
+        );
         let grant = |err| ApprovalError::Grant(AdminWriteError::Registry(err));
         for code in ["40001", "40P01"] {
             assert_eq!(seen(from_approval(&grant(database(code, None)))), RETRY);
