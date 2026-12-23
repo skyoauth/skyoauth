@@ -2,7 +2,8 @@
 //! leave as it was, shared by the A22 wire and TLS tests
 //! (`security::a22_wire`, `security::a22_tls`), the A49 wire and TLS tests
 //! (`security::a49_wire`, `security::a49_tls`), the A48 and A65 tests
-//! (`security::a48`, `security::a65`), the demo journeys `demo::m1a_1` to
+//! (`security::a48`, `security::a65`), the A43 tests of the admin writers
+//! (`security::a43_admin`), the demo journeys `demo::m1a_1` to
 //! `demo::m1a_6` (and `demo::m1a_9`, which reads the audit head only) with
 //! their helpers (`demo::helpers`), the A32 tests over the local socket
 //! (`security::a32_local`), and the local client round trip
