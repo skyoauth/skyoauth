@@ -319,9 +319,9 @@ one refuses it as an unknown member (**pick**: unlike the egress status
 body, which takes the member and ignores it on a disable, a route that
 only narrows has no such member, so a client cannot send a flag that
 means nothing). A `PATCH` that may be either takes it, and a
-disable-only one ignores it. A list-set
-answer is the parent object at its new revision (one more than
-`expected_revision`). The service create answers the service identity
+disable-only one ignores it. An applied
+list-set write answers the parent object at its new revision (one more
+than `expected_revision`); a pending one is as API-163 says. The service create answers the service identity
 (its ID is the principal's); the principal is read at
 `.../principals/{id}` (**pick**). A principals list lists workload and
 service principals; a human principal is 404 to a `trust_admin`'s read

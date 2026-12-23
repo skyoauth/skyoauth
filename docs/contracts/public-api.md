@@ -827,8 +827,12 @@ codes and their statuses are the admin wire error catalogue's,
     409 included. A `tenant_id` naming another object's tenant (an
     assignment's, a checker's set member) is a body member.
   - *The gate.* A route the rows call gated takes the optional
-    `acknowledge_widening`: without it, 422 `widening_not_acknowledged`,
-    gate on or off; with it, 201 or 200 applied when
+    `acknowledge_widening`. Some refusals of the stored row come before the
+    gate, acknowledged or not: a moved revision is 409 `stale_revision`,
+    and a delete of an enabled or impersonation object 409 `conflict`. A
+    request that reaches the gate without the member is 422
+    `widening_not_acknowledged`, gate on or off; with it, 201 or 200
+    applied when
     `widening_second_approver` is off, or under `single_actor_mode` when the
     requesting tenant `trust_admin` also holds instance `security_admin`,
     and otherwise 202 with a tenant operation (API-159, IR-052). A route
