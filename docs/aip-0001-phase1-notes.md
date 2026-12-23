@@ -100,7 +100,11 @@ trusted. A negative test per class. Lesson for step 5: the gate costs more
 than the pilot code; count it.
 
 TEST's fixes: branch `claude/verus-proof-gate` at 58b87e6 (15 negative tests,
-full gate about 7 min locally); re-attack in progress.
+full gate about 7 min locally). Re-attack: the 11 classes closed; two new P1s
+(a `[alias] verus` shim, a symlinked `.cargo`) to fix, then verify those two
+proofs of concept and sign off. Threat model to write down: the gate does not
+defend against a change that also edits the gate, `.cargo/`, CI or build
+tooling; lead review does. PoCs: lead scratchpad (not durable).
 
 ## Step 3 design (CODING, approved 2026-12-23)
 
