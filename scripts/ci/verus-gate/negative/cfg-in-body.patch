@@ -1,6 +1,6 @@
 Negative test of the Verus proof gate: a verus cfg inside a body.
 Name and span stay the same, so only the source rule can see it.
-expect: verus-gate: attribute not allowed: core/src/bytes.rs:120: #[cfg(not(verus_keep_ghost))]
+expect: verus-gate: attribute not allowed: core/src/bytes.rs:N: #[cfg(not(verus_keep_ghost))]
 diff --git a/core/src/bytes.rs b/core/src/bytes.rs
 index 4a3bc1b..2249126 100644
 --- a/core/src/bytes.rs

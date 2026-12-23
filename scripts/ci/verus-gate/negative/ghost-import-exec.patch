@@ -1,6 +1,6 @@
 Negative test of the Verus proof gate: a ghost import of an exec function.
 Only a spec or proof function, which exec code cannot call, may be imported for Verus alone.
-expect: verus-gate: ghost import is not a spec or proof function of the crate: crate::bytes::compare at core/src/predicate.rs:15 (VIR: Exec)
+expect: verus-gate: ghost import is not a spec or proof function of the crate: crate::bytes::compare at core/src/predicate.rs:N (VIR: Exec)
 
 diff --git a/core/src/predicate.rs b/core/src/predicate.rs
 index 239990d..85394d4 100644

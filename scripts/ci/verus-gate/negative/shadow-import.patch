@@ -1,7 +1,7 @@
 Negative test of the Verus proof gate: a ghost import that shadows a glob import.
 Verus resolves `equal` in predicate.rs to bytes::equal, the ordinary build to the glob's
 bytes::fast::equal, which is verified too but returns true.
-expect: verus-gate: glob import not allowed (only a private `use vstd::prelude::*;`): core/src/predicate.rs:15: use crate::bytes::fast::*;
+expect: verus-gate: glob import not allowed (only a private `use vstd::prelude::*;`): core/src/predicate.rs:N: use crate::bytes::fast::*;
 
 diff --git a/core/src/bytes.rs b/core/src/bytes.rs
 index 4a3bc1b..f635a9b 100644

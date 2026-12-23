@@ -54,8 +54,13 @@
 #      patch applied (a patch that no longer applies fails the gate), steps
 #      1 to 4 again (reusing step 2's target directory, so vstd is not
 #      verified again), which must fail, with the text of the patch's one
-#      `expect:` header line in Verus's stderr or check.py's output. The
-#      unmodified copy is step 2's.
+#      `expect:` header line in Verus's stderr or check.py's output, where
+#      every `.rs:LINE` reads `.rs:N` (an unrelated edit moves the lines).
+#      The unmodified copy is step 2's.
+#
+# The temporary directories the script creates are removed when it passes and
+# kept, with their paths printed, when it fails. A DIR given to `tools` or
+# `gate` is never removed.
 #
 # Python runs isolated (-I) and every command that is not about the tree
 # runs outside it, so that nothing in the tree is imported or configures
@@ -92,6 +97,21 @@ timed() { # LABEL COMMAND...: runs COMMAND, reports its wall time, returns its s
   say "$label took $((SECONDS - start)) s"
   return "$status"
 }
+
+temps=() # the temporary directories this run created
+cleanup() {
+  local status=$?
+  [ ${#temps[@]} -gt 0 ] || return 0
+  if [ "$status" = 0 ]; then
+    rm -rf "${temps[@]}"
+  else
+    say "kept for diagnostics: ${temps[*]}"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || die "Linux x86_64 only (the pinned Z3 wheel)"
 
@@ -206,7 +226,8 @@ negative() { # PATCH
   (cd "$tree" && git apply --check "$1" && git apply "$1") ||
     { say "negative test $name: the patch no longer applies"; return 1; }
   run_tree "$tree" "$out" "$work/target" >"$out.txt" || status=$?
-  if [ "$status" != 0 ] && grep -Fq -- "$expect" "$out/verus.err" "$out.txt"; then
+  if [ "$status" != 0 ] &&
+    sed -E 's/(\.rs:)[0-9]+/\1N/g' "$out/verus.err" "$out.txt" | grep -F -- "$expect" >/dev/null; then
     say "negative test $name: failed as expected: $expect"
     return 0
   fi
@@ -223,6 +244,7 @@ gate() { # TOOLS
   export PATH="$bin:$PATH" VERUS_Z3_PATH="$tools_dir/z3/bin/z3"
   sysroot=$(rustc --print sysroot)
   work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/verus-gate.XXXXXX")
+  temps+=("$work")
   say "work directory: $work"
   export CARGO_HOME=$work/cargo-home
   timed "building the body lister" env -C "$work" CARGO_TARGET_DIR="$work/lister-build" RUSTC_BOOTSTRAP=1 \
@@ -241,6 +263,7 @@ case "${1-}" in
   "")
     [ $# = 0 ] || die "usage: $0 [tools DIR | gate DIR]"
     t=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/verus-tools.XXXXXX")
+    temps+=("$t")
     tools "$t"
     gate "$t"
     ;;
