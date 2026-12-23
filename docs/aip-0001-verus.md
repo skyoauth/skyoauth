@@ -39,9 +39,9 @@ set still return `SecondApproverRequired` at this snapshot. The
 **The operator tests have expanded.** [PR #423][pr-423], [PR #461][pr-461] and
 [PR #462][pr-462] added 21 [A22 cases][a22-cases] using the built operator against
 the real listener for decisions, tenant writes and egress allowlist changes. The
-[operator stage is now implemented][a22-status], with these tests as its
-evidence. Keep the separate [drift checks][drift-checks] for destination length
-and keyset time bounds.
+[operator stage remains planned][a22-status]. Keep these partial tests and the
+separate [drift checks][drift-checks] for destination length and keyset time
+bounds.
 
 **Workload identity federation (WIF) is partially implemented.** The
 [conformance registry][conformance-registry] marks the M1a stages for consumption

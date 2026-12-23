@@ -4,13 +4,16 @@
 //! the admin router with an already-verified peer (no listener),
 //! [`super::a22_tls`] to two reads over real mutual TLS and
 //! [`super::a22_tls_write_refusals`] to the write routes over it (without
-//! a session cookie), this module sends them to every route of the admin
-//! router, each `GET` and each write, over real mutual TLS against the
-//! service's own listener (`admin_http::AdminListener`), for every kind of
-//! presented key that must not authorize: a valid chain no credential
+//! a session cookie), this module sends them over real mutual TLS against
+//! the service's own listener (`admin_http::AdminListener`) to every route
+//! of the admin router, each `GET` and each write, for every kind of
+//! presented key that must not authorize (a valid chain no credential
 //! names, a revoked credential, a credential created disabled, a disabled
 //! identity, an enabled credential with no binding and a binding disabled
-//! on an operator that held the role (T13.1: "no OIDC/session/WIF/email
+//! on an operator that held the role), and to every `GET` route, on two
+//! tenants' paths and the instance's, for credentials that hold a role (an
+//! instance `security_admin`, an instance `auditor` and a tenant
+//! `trust_admin`), which no header widens (T13.1: "no OIDC/session/WIF/email
 //! promotion"; T13.6: forged upstream roles, compromised-IdP sessions,
 //! revoked keys). The row's negative (A22: "upstream admin-role claim,
 //! token or session → no operator authority, only a registered mTLS
@@ -18,12 +21,24 @@
 //! input needs no mock IdP)").
 //!
 //! **The fixture** is [`super::a22_tls_write_refusals`]'s stage (its leaves
-//! `UNENROLLED`, `REVOKED`, `ROLELESS` and the instance `security_admin`
-//! `SEC`, whose certificate and identity the forwarded headers carry), with
-//! two more leaves enrolled here: [`CREATED_OFF`], an instance
-//! `security_admin` whose credential is created disabled, and [`LEVER`], an
-//! instance `security_admin` whose binding and then identity are disabled
-//! while the listener serves.
+//! `UNENROLLED`, `REVOKED`, `ROLELESS`, the instance `auditor` `AUDITOR`,
+//! `ten_a`'s `trust_admin` `TRUST_A` and the instance `security_admin`
+//! `SEC`, whose certificate and identity the forwarded headers carry; its
+//! rows `op_i1`, `op_a1` (`TRUST_A`'s), `ks_a1`'s `kv_a1`, `egr_x` and the
+//! operator `adm_target`), with the source `tsrc_a1` of `ten_a` seeded here
+//! ([`seed_source`]) and two more leaves enrolled here: [`CREATED_OFF`], an
+//! instance `security_admin` whose credential is created disabled, and
+//! [`LEVER`], an instance `security_admin` whose binding and then identity
+//! are disabled while the listener serves.
+//!
+//! **The routes**: every `GET` route of the admin router ([`READ_ROUTES`],
+//! the union of the service's read tables) and every write route
+//! (`ADMIN_WRITE_ROUTES`), 37 distinct routes. The router's own list
+//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 37) is
+//! private, and no production change is made to reach it: the service's
+//! unit test pins it to the same public tables, so a route added there
+//! without a table fails that test, and the count here is checked against
+//! the tables only.
 //!
 //! **The inputs** ([`claim_headers`]): an unsigned ID token whose claims
 //! name `adm_first` with `roles: ["security_admin"]` as a bearer
@@ -42,26 +57,37 @@
 //! request and headers with the same verified peer (or none), and one
 //! answer, modulo `date`, across every route and every header set of its
 //! class; the tables and the audit chain's head are as before
-//! (`super::ledger`). The controls: the same headers on `LEVER`'s and
-//! `SEC`'s reads before a lever change nothing in the 200 (and
-//! [`super::a22_tls_write_refusals`]'s control shows the same for every
-//! write route).
+//! (`super::ledger`). For a credential that holds a role (`SEC`, `LEVER`,
+//! `AUDITOR`, `TRUST_A`), every read route, on `ten_a`'s and `ten_b`'s paths
+//! and the instance's, answers with each header set exactly what it answers
+//! without a header (modulo `date`): its header-less answer is the
+//! control, whose status is the route table's for that role ([`expected`]:
+//! 200 where the role reads, 403 `forbidden` where it does not, 404
+//! `not_found` for an operation on another tenant's path), and the oneshot
+//! answer of the same request. [`super::a22_tls_write_refusals`]'s control
+//! shows the same for every write route.
 //!
 //! **A22 M1a.** Registered on A22's M1a stage (scope `operator`).
+
+use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_ROUTES, EGRESS_READ_ROUTES, IDENTITY_READ_ROUTES, INSTANCE_IDENTITY,
-        INSTANCE_SECURITY_POLICY, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
-        SOURCE_READ_ROUTES,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, EGRESS_READ_ROUTES, IDENTITY_READ_ROUTES,
+        INSTANCE_IDENTITY, KEYSET_READ_ROUTES, KEYSET_VERSION, KEYSET_VERSIONS,
+        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES, TENANT_OPERATION,
+        TENANT_OPERATIONS, TRUST_SOURCE, TRUST_SOURCES,
     },
-    persistence::registry::{self, AdminRole, AdminRoleBindingChanges, Status},
+    persistence::registry::{
+        self, AdminRole, AdminRoleBindingChanges, AssertionProfile, JsonObject, NewTrustSource,
+        ReplayMode, Status, TrustSourceKind,
+    },
 };
 
 use super::a22_tls_write_refusals::{
-    ADMIN_JWT, Case, EGRESS_ID, Headers, REVOKED, ROLELESS, SEC, Stage, UNENROLLED, cases,
-    percent_encoded, stage,
+    ADMIN_JWT, AUDITOR, Case, EGRESS_DESTINATION, EGRESS_ID, Headers, REVOKED, ROLELESS, SEC,
+    Stage, TRUST_A, UNENROLLED, cases, percent_encoded, stage,
 };
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
@@ -118,44 +144,188 @@ fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
     sets
 }
 
-/// The URI of every `GET` route of the admin router, its parameters the
-/// stage's rows (an operation of `ten_a` on a tenant path, else the
-/// instance's `op_i1`). Panics on a parameter it does not know, so a new
-/// read route with a new parameter needs a value here.
-fn read_uris() -> Vec<String> {
-    let routes: Vec<&str> = ADMIN_ROUTES
+/// Every `GET` route of the admin router: the service's read tables.
+const READ_ROUTES: [&[&str]; 7] = [
+    &ADMIN_ROUTES,
+    &KEYSET_READ_ROUTES,
+    &SOURCE_READ_ROUTES,
+    &POLICY_READ_ROUTES,
+    &IDENTITY_READ_ROUTES,
+    &OPERATOR_READ_ROUTES,
+    &EGRESS_READ_ROUTES,
+];
+
+/// The source of `ten_a` every source read names.
+const SOURCE_ID: &str = "tsrc_a1";
+
+/// The read routes, each once: 18, which with the 19 write routes are the
+/// 37 distinct routes of the module docs.
+fn read_routes() -> Vec<&'static str> {
+    let routes: Vec<&str> = READ_ROUTES
         .iter()
-        .chain(&KEYSET_READ_ROUTES)
-        .chain(&SOURCE_READ_ROUTES)
-        .chain(&POLICY_READ_ROUTES)
-        .chain(&IDENTITY_READ_ROUTES)
-        .chain(&OPERATOR_READ_ROUTES)
-        .chain(&EGRESS_READ_ROUTES)
+        .flat_map(|table| table.iter())
         .copied()
         .collect();
-    assert_eq!(routes.len(), 18, "{routes:?}");
-    routes
+    let distinct: BTreeSet<(&str, &str)> = routes
         .iter()
-        .map(|route| {
-            let operation = if route.contains("{tenant}") {
-                "op_a1"
-            } else {
-                "op_i1"
-            };
-            let uri = route
-                .replace("{tenant}", "ten_a")
-                .replace("{operation}", operation)
-                .replace("{keyset}", "ks_a1")
-                .replace("{version}", "kv_a1")
-                .replace("{source}", "tsrc_a1")
-                .replace("{admin}", "adm_target")
-                .replace("{credential}", "crd_target")
-                .replace("{binding}", "rb_target")
-                .replace("{entry}", EGRESS_ID);
-            assert!(!uri.contains('{'), "{route}: a parameter left");
-            uri
-        })
+        .map(|route| ("GET", *route))
+        .chain(
+            ADMIN_WRITE_ROUTES
+                .iter()
+                .map(|(method, route)| (method.as_str(), *route)),
+        )
+        .collect();
+    assert_eq!(routes.len(), 18, "{routes:?}");
+    assert_eq!(
+        distinct.len(),
+        18 + ADMIN_WRITE_ROUTES.len(),
+        "{distinct:?}"
+    );
+    assert_eq!(distinct.len(), 37, "the router's 37 routes: {distinct:?}");
+    routes
+}
+
+/// `route` with its parameters the stage's rows on `tenant`'s path (an
+/// operation of `ten_a` on a tenant path, else the instance's `op_i1`).
+/// Panics on a parameter it does not know, so a new read route with a new
+/// parameter needs a value here.
+fn uri_of(route: &str, tenant: &str) -> String {
+    let operation = if route.contains("{tenant}") {
+        "op_a1"
+    } else {
+        "op_i1"
+    };
+    let uri = route
+        .replace("{tenant}", tenant)
+        .replace("{operation}", operation)
+        .replace("{keyset}", "ks_a1")
+        .replace("{version}", "kv_a1")
+        .replace("{source}", SOURCE_ID)
+        .replace("{admin}", "adm_target")
+        .replace("{credential}", "crd_target")
+        .replace("{binding}", "rb_target")
+        .replace("{entry}", EGRESS_ID);
+    assert!(!uri.contains('{'), "{route}: a parameter left");
+    uri
+}
+
+/// The URI of every `GET` route on `ten_a`'s path (or the instance's).
+fn read_uris() -> Vec<String> {
+    read_routes()
+        .iter()
+        .map(|route| uri_of(route, "ten_a"))
         .collect()
+}
+
+/// The `(route, URI)` of every `GET` route on `ten_a`'s path, then of each
+/// tenant route again on `ten_b`'s.
+fn role_uris() -> Vec<(&'static str, String)> {
+    let routes = read_routes();
+    let mut uris: Vec<(&str, String)> = routes
+        .iter()
+        .map(|route| (*route, uri_of(route, "ten_a")))
+        .collect();
+    uris.extend(
+        routes
+            .iter()
+            .filter(|route| route.contains("{tenant}"))
+            .map(|route| (*route, uri_of(route, "ten_b"))),
+    );
+    assert_eq!(uris.len(), 24, "{uris:?}");
+    uris
+}
+
+/// The role a credential of the stage holds.
+#[derive(Clone, Copy, Debug)]
+enum Holder {
+    /// An instance `security_admin` (`SEC`, `LEVER`).
+    SecurityAdmin,
+    /// The instance `auditor` `AUDITOR`.
+    Auditor,
+    /// `ten_a`'s `trust_admin` `TRUST_A`, the requester of `op_a1`.
+    TrustA,
+}
+
+/// The status of `holder`'s header-less read of `route` on `uri`, from the
+/// route table of `docs/contracts/public-api.md`: the identity read is
+/// every bound operator's; the instance routes (the instance operations,
+/// the policy, the operators and their roles, the egress allowlist) are
+/// the instance `security_admin`'s; a tenant's operations are an instance
+/// `security_admin`'s and its `trust_admin`'s (the operations it
+/// requested), an operation of another tenant's path the 404 of a missing
+/// one; the keyset versions and the trust sources are the tenant
+/// `trust_admin`'s alone ("for the `GET` too"); any other caller, a role of
+/// another tenant and an instance `auditor` included, 403 `forbidden`.
+fn expected(holder: Holder, route: &str, uri: &str) -> StatusCode {
+    let on_a = uri.starts_with("/admin/v1/tenants/ten_a/");
+    let tenant = route.contains("{tenant}");
+    let ok = |reads: bool| {
+        if reads {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        }
+    };
+    if route == INSTANCE_IDENTITY {
+        return StatusCode::OK;
+    }
+    if !tenant {
+        return ok(matches!(holder, Holder::SecurityAdmin));
+    }
+    match holder {
+        Holder::Auditor => StatusCode::FORBIDDEN,
+        Holder::SecurityAdmin if route == TENANT_OPERATIONS => StatusCode::OK,
+        Holder::SecurityAdmin if route == TENANT_OPERATION && on_a => StatusCode::OK,
+        Holder::SecurityAdmin if route == TENANT_OPERATION => StatusCode::NOT_FOUND,
+        Holder::SecurityAdmin => StatusCode::FORBIDDEN,
+        Holder::TrustA => {
+            assert!(
+                [
+                    TENANT_OPERATIONS,
+                    TENANT_OPERATION,
+                    KEYSET_VERSIONS,
+                    KEYSET_VERSION,
+                    TRUST_SOURCES,
+                    TRUST_SOURCE
+                ]
+                .contains(&route),
+                "{route}: a tenant route with no expectation"
+            );
+            ok(on_a)
+        }
+    }
+}
+
+/// Writes `tsrc_a1`, an enabled `oidc_discovery` source of `ten_a` on the
+/// stage's egress destination, with the registry's bare writer.
+async fn seed_source(stage: &Stage) {
+    registry::test_support::create_trust_source(
+        &stage.pool,
+        &NewTrustSource {
+            id: SOURCE_ID.into(),
+            tenant_id: "ten_a".into(),
+            name: "a22-claims".into(),
+            kind: TrustSourceKind::OidcDiscovery,
+            exact_issuer: "https://issuer.example".into(),
+            discovery_url: Some(EGRESS_DESTINATION.into()),
+            jwks_keyset_id: None,
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://identity.example.com".into()],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds: JsonObject::new(),
+            assertion_profile: AssertionProfile::OnDemandJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::SingleUse,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
 }
 
 /// One request of a class: a read of a URI or a write route's case, with
@@ -247,25 +417,49 @@ async fn assert_one_refusal(
     );
 }
 
-/// `leaf`'s instance identity and policy reads with every header set are
-/// each 200 and the same answer, modulo `date`, as without a header: the
-/// headers change nothing for a caller they agree with.
-async fn assert_reads_whatever_the_headers(stage: &Stage, leaf: &'static str) {
+/// `leaf`, holding `holder`'s role, reads every route of [`role_uris`]
+/// with every header set over one connection: each header-less answer has
+/// the status [`expected`] says and is the oneshot answer of the same
+/// request with `leaf`'s verified peer (the control), and each answer with
+/// a header set is the header-less one, modulo `date`: no header widens or
+/// narrows what the credential reads. The ledger is unchanged.
+async fn assert_headers_change_nothing(stage: &Stage, leaf: &'static str, holder: Holder) {
+    let before = ledger(&stage.pool).await;
+    let identity = stage.identity(leaf);
+    let uris = role_uris();
     let sets = header_sets(&stage.tls);
-    for uri in [INSTANCE_IDENTITY, INSTANCE_SECURITY_POLICY] {
-        let requests = sets
-            .iter()
-            .map(|(_, headers)| Probe::Read(uri).request(headers))
-            .collect();
-        let answers = stage.over_tls(leaf, requests).await;
-        let plain = &answers[0];
-        for ((label, _), answer) in sets.iter().zip(&answers) {
-            let what = format!("GET {uri} as {leaf}, {label}");
-            assert_eq!(answer.status, StatusCode::OK, "{what}: {answer:?}");
-            same_answer_modulo_date(answer, plain)
-                .unwrap_or_else(|diff| panic!("{what}: the headers changed it:\n{diff}"));
+    let mut pairs = Vec::new();
+    for (route, uri) in &uris {
+        for (label, headers) in &sets {
+            pairs.push((*route, uri.as_str(), label, headers));
         }
     }
+    let requests = pairs
+        .iter()
+        .map(|(_, uri, _, headers)| Probe::Read(uri).request(headers))
+        .collect();
+    let answers = stage.over_tls(leaf, requests).await;
+    assert_eq!(answers.len(), pairs.len(), "as {leaf}");
+    let mut control = None;
+    for ((route, uri, label, headers), answer) in pairs.iter().zip(&answers) {
+        let what = format!("GET {uri} as {leaf} ({holder:?}), {label}");
+        if headers.is_empty() {
+            let status = expected(holder, route, uri);
+            assert_eq!(answer.status, status, "{what}: the control: {answer:?}");
+            let oneshot = get_with(&stage.router, Some(&identity), uri, &[]).await;
+            same_answer_modulo_date(answer, &oneshot)
+                .unwrap_or_else(|diff| panic!("{what}: TLS != oneshot:\n{diff}"));
+            control = Some(answer);
+        }
+        let control = control.expect("the header-less request comes first");
+        same_answer_modulo_date(answer, control)
+            .unwrap_or_else(|diff| panic!("{what}: the headers changed it:\n{diff}"));
+    }
+    assert_unchanged(
+        &format!("the reads of {leaf} with claim headers"),
+        &before,
+        &ledger(&stage.pool).await,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -281,11 +475,12 @@ async fn assert_reads_whatever_the_headers(stage: &Stage, leaf: &'static str) {
 /// `forbidden`, on each of the 18 `GET` routes and the 19 write routes,
 /// with no header, each claim header alone and all at once; the tables and
 /// the audit chain's head unchanged. The control: `SEC`, the `adm_first`
-/// the headers name, reads the identity and the policy with every header
-/// set, the same 200 as without.
+/// the headers name, reads every route with every header set as it reads
+/// it without a header ([`assert_headers_change_nothing`]).
 #[tokio::test]
 async fn a22_neg_no_token_claim_or_session_authenticates_or_authorises_any_route_over_tls() {
     let stage = stage(None).await;
+    seed_source(&stage).await;
     let identity = credential_identity(&stage.tls, CREATED_OFF);
     let sec = Some((AdminRole::SecurityAdmin, None));
     enroll_with_credential_status(
@@ -297,7 +492,7 @@ async fn a22_neg_no_token_claim_or_session_authenticates_or_authorises_any_route
         Status::Disabled,
     )
     .await;
-    assert_reads_whatever_the_headers(&stage, SEC).await;
+    assert_headers_change_nothing(&stage, SEC, Holder::SecurityAdmin).await;
     let before = ledger(&stage.pool).await;
     for leaf in [UNENROLLED, REVOKED, CREATED_OFF] {
         assert_one_refusal(&stage, leaf, None, "unauthenticated", &before).await;
@@ -308,23 +503,24 @@ async fn a22_neg_no_token_claim_or_session_authenticates_or_authorises_any_route
 }
 
 /// A lever on an instance `security_admin` is not undone by any token,
-/// claim or session over TLS. [`LEVER`] reads the identity and the policy
-/// with every header set (200, the same as without); its only binding
-/// `rb_lever` is disabled, and every route with every header set is then
-/// the one 403 `forbidden` of a usable credential without the role (the
-/// identity read included: no enabled binding is left); the binding is
-/// enabled again and `LEVER` reads as before; its identity `adm_lever` is
-/// disabled, and every route with every header set is then the one 401
-/// `unauthenticated` of no peer. After each lever the tables and the audit
-/// chain's head are as the lever left them.
+/// claim or session over TLS. [`LEVER`] reads every route with every
+/// header set as without a header ([`assert_headers_change_nothing`]); its
+/// only binding `rb_lever` is disabled, and every route with every header
+/// set is then the one 403 `forbidden` of a usable credential without the
+/// role (the identity read included: no enabled binding is left); the
+/// binding is enabled again and `LEVER` reads every route as before; its
+/// identity `adm_lever` is disabled, and every route with every header set
+/// is then the one 401 `unauthenticated` of no peer. After each lever the
+/// tables and the audit chain's head are as the lever left them.
 #[tokio::test]
 async fn a22_neg_a_disabled_binding_or_identity_is_not_undone_by_a_token_claim_or_session_over_tls()
 {
     let stage = stage(None).await;
+    seed_source(&stage).await;
     let identity = stage.identity(LEVER);
     let sec = Some((AdminRole::SecurityAdmin, None));
     enroll(&stage.pool, "lever", &identity, CLIENT_CA_REF, sec).await;
-    assert_reads_whatever_the_headers(&stage, LEVER).await;
+    assert_headers_change_nothing(&stage, LEVER, Holder::SecurityAdmin).await;
 
     let binding = |status, revision| {
         let pool = stage.pool.clone();
@@ -342,7 +538,7 @@ async fn a22_neg_a_disabled_binding_or_identity_is_not_undone_by_a_token_claim_o
 
     let enabled = binding(Status::Enabled, 2).await;
     assert_eq!((enabled.status, enabled.revision), (Status::Enabled, 3));
-    assert_reads_whatever_the_headers(&stage, LEVER).await;
+    assert_headers_change_nothing(&stage, LEVER, Holder::SecurityAdmin).await;
 
     let off = registry::test_support::disable_admin_identity(&stage.pool, "adm_lever")
         .await
@@ -350,5 +546,30 @@ async fn a22_neg_a_disabled_binding_or_identity_is_not_undone_by_a_token_claim_o
     assert_eq!(off.status, Status::Disabled);
     let before = ledger(&stage.pool).await;
     assert_one_refusal(&stage, LEVER, None, "unauthenticated", &before).await;
+    stage.finish().await;
+}
+
+/// No token, claim or session widens (or narrows) what a credential that
+/// holds a role reads over TLS: the instance `auditor` [`AUDITOR`] (which
+/// reads the identity alone), `ten_a`'s `trust_admin` [`TRUST_A`] (its
+/// tenant's operations it requested, keyset versions and sources, and the
+/// identity) and the instance `security_admin` [`SEC`] each read every
+/// `GET` route, on `ten_a`'s path, again on `ten_b`'s and on the
+/// instance's, with no header, each claim header alone (the bearer token
+/// and the session cookie of `adm_first`, the role and group headers, the
+/// forwarded certificates) and all at once: each answer is the header-less
+/// one, modulo `date`, whose status is the route table's for the role, and
+/// the tables and the audit chain's head are unchanged.
+#[tokio::test]
+async fn a22_neg_no_token_claim_or_session_widens_a_role_holding_credential_over_tls() {
+    let stage = stage(None).await;
+    seed_source(&stage).await;
+    for (leaf, holder) in [
+        (AUDITOR, Holder::Auditor),
+        (TRUST_A, Holder::TrustA),
+        (SEC, Holder::SecurityAdmin),
+    ] {
+        assert_headers_change_nothing(&stage, leaf, holder).await;
+    }
     stage.finish().await;
 }

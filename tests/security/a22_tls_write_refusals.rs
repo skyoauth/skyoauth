@@ -107,7 +107,7 @@ pub(super) const SEC: &str = "client_ed25519";
 /// `adm_trust_a`: `ten_a`'s `trust_admin`, requester of `op_a1`.
 pub(super) const TRUST_A: &str = "client_p256";
 /// `adm_aud_i`: an instance `auditor`.
-const AUDITOR: &str = "client_rsa_ca_ed25519";
+pub(super) const AUDITOR: &str = "client_rsa_ca_ed25519";
 /// `adm_roleless`: an enabled identity and credential, no binding.
 pub(super) const ROLELESS: &str = "client_ca2_ed25519";
 /// `adm_revoked`: an instance `security_admin` whose credential
