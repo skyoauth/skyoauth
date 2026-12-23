@@ -238,6 +238,10 @@ check (document an outside directory or check early). Temporary branch
   1 P2 (assignment FOR SHARE is load-bearing, untested) + 4 P3. Core review
   running. Docs PR #487 open (wait vicaya).
 
+- 22:5x: core review 27m18 (6 P3, ready). Step 5 report:
+  docs/aip-0001-step5-report.md (recommend not expanding). Awaiting the
+  owner's decision (OWNER_ITEMS.md). #487 merged (105d349).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
