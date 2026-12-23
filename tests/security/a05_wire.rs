@@ -56,8 +56,8 @@
 //! `invalid_request` every refused key or destination; [`super::a05`]
 //! pins the reasons. The operator client (`skyoauth-operator`).
 //!
-//! [`Leg`], [`assert_refused`], [`source_applied`], [`seed_entries`] and the
-//! trust source bodies and requests ([`oidc_body`], [`k8s_body`],
+//! [`Leg`], [`assert_refused`], [`source_applied`], [`seed_entries`], [`rows`]
+//! and the trust source bodies and requests ([`oidc_body`], [`k8s_body`],
 //! [`source_create`], [`source_change`]) are also the A54 write route tests'
 //! (`security::a54_wire`).
 //!
@@ -254,7 +254,7 @@ async fn assert_all_refused(
 }
 
 /// The rows of `table` in `ledger`.
-fn rows(ledger: &Ledger, table: &str) -> i64 {
+pub(super) fn rows(ledger: &Ledger, table: &str) -> i64 {
     ledger
         .tables
         .iter()

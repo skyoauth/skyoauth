@@ -67,8 +67,9 @@
 //! (the request pre-validates only the plainly typed checks; the replay
 //! check stays approve-time): 202 with a pending operation of the write's
 //! kind by `adm_trust_a`, whose plan is this `single_use` write (an update's
-//! at the stored revision; that request changes only
-//! `administrative_operation` and the audit chain, and no source), then the
+//! at the stored revision, its `changed` exactly the submitted members at
+//! their values; that request adds one operation and one audit event, and
+//! changes no source), then the
 //! approve 409 `not_approvable`, which writes nothing (no audit event; the
 //! operation, read back, is the 202's, still pending: neither consumed nor
 //! revoked, D14), the sources' read unchanged throughout. A refusal moved to
@@ -105,12 +106,12 @@ use skyoauth_service::{
 };
 
 use super::a05_wire::{
-    Leg, TOKEN_REVIEW, assert_refused, k8s_body, oidc_body, refusal, seed_entries, source_applied,
-    source_change, source_create, source_uri, sources_uri,
+    Leg, TOKEN_REVIEW, assert_refused, k8s_body, oidc_body, refusal, rows, seed_entries,
+    source_applied, source_change, source_create, source_uri, sources_uri,
 };
 use super::a22_tls_write_refusals::{Case, EGRESS_DESTINATION, SEC, Stage, TRUST_A, stage};
 use super::a22_tls_writes::{assert_pending, assert_pending_of};
-use super::ledger::{assert_unchanged, changed_tables, ledger};
+use super::ledger::{Ledger, assert_unchanged, changed_tables, ledger};
 use super::tls_fixture::{CLIENT_CA_REF, enroll};
 use super::wire_fixture::{Answer, assert_wire_error, get_with, key, wire_error, write_with};
 
@@ -379,6 +380,22 @@ const REQUESTED: [&str; 3] = [
     "audit_event",
 ];
 
+/// From `before` to `after` one request went pending: it changed only the
+/// [`REQUESTED`] tables, added one operation and one audit event, and moved
+/// the chain by one.
+#[track_caller]
+fn assert_requested(before: &Ledger, after: &Ledger, what: &str) {
+    assert_eq!(changed_tables(before, after), REQUESTED, "{what}");
+    for table in ["administrative_operation", "audit_event"] {
+        assert_eq!(
+            rows(after, table),
+            rows(before, table) + 1,
+            "{what}: {table}"
+        );
+    }
+    assert_eq!(after.head, before.head + 1, "{what}: the audit chain");
+}
+
 /// `adm_trust_a`'s `case` over `leg`, the gate on, goes pending as `kind`
 /// (writing only the operation and its event, and no source: `read` answers
 /// as before), and `adm_first`'s approve then applies it: 200
@@ -398,7 +415,7 @@ async fn approved(
     let before = ledger(&stage.pool).await;
     let operation = assert_source_pending(&leg.send(stage, TRUST_A, case).await, kind, &what);
     let requested = ledger(&stage.pool).await;
-    assert_eq!(changed_tables(&before, &requested), REQUESTED, "{what}");
+    assert_requested(&before, &requested, &what);
     assert_eq!(
         leg.read(stage, TRUST_A, read).await,
         read_before,
@@ -442,17 +459,18 @@ async fn approved(
 }
 
 /// What a refused gated write is of: the create of a source of this body,
-/// or a change of this stored source.
+/// or these changes of this stored source.
 #[derive(Debug, Clone, Copy)]
 enum Write<'a> {
     Create(&'a Value),
-    Update(&'a Value),
+    Update(&'a Value, &'a [(&'static str, Value)]),
 }
 
 /// The pending `operation` is the `single_use` `write` itself, so that its
 /// approve's 409 is not a stale revision or another queued write: its plan
 /// holds `single_use`, and names the create's source, or the changed source
-/// at its stored revision with `replay_mode` among the changes.
+/// at its stored revision with exactly the submitted members as `changed`,
+/// each at its submitted value.
 #[track_caller]
 fn assert_plans_single_use(operation: &Value, write: Write<'_>, what: &str) {
     let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
@@ -462,10 +480,14 @@ fn assert_plans_single_use(operation: &Value, write: Write<'_>, what: &str) {
             assert_eq!(plan["tenant_id"], "ten_a", "{what}: {plan}");
             assert_eq!(plan["name"], body["name"], "{what}: {plan}");
         }
-        Write::Update(stored) => {
+        Write::Update(stored, changes) => {
             assert_eq!(plan["source_id"], stored["id"], "{what}: {plan}");
-            let changed = plan["changed"].as_array().unwrap();
-            assert!(changed.contains(&json!("replay_mode")), "{what}: {plan}");
+            let mut changed: Vec<&str> = changes.iter().map(|(member, _)| *member).collect();
+            changed.sort_unstable();
+            assert_eq!(plan["changed"], json!(changed), "{what}: {plan}");
+            for (member, value) in changes {
+                assert_eq!(&plan[*member], value, "{what}: {member}: {plan}");
+            }
             assert_eq!(
                 operation["expected_revision"], stored["revision"],
                 "{what}: the operation is at the stored revision"
@@ -490,14 +512,14 @@ async fn refused_at_the_approval(
     let what = format!("{what} ({leg:?})");
     let kind = match write {
         Write::Create(_) => "trust_source_create",
-        Write::Update(_) => "trust_source_update",
+        Write::Update(..) => "trust_source_update",
     };
     let read_before = leg.read(stage, TRUST_A, read).await;
     let before = ledger(&stage.pool).await;
     let operation = assert_source_pending(&leg.send(stage, TRUST_A, case).await, kind, &what);
     assert_plans_single_use(&operation, write, &what);
     let requested = ledger(&stage.pool).await;
-    assert_eq!(changed_tables(&before, &requested), REQUESTED, "{what}");
+    assert_requested(&before, &requested, &what);
     assert_eq!(
         leg.read(stage, TRUST_A, read).await,
         read_before,
@@ -544,10 +566,10 @@ async fn gate_on(leg: Leg) {
 
         let read = source_uri(stored["id"].as_str().unwrap());
         let update = ("trust_source_update", read.as_str());
-        let single_use = (Write::Update(&stored), read.as_str());
         for (change, changes) in single_use_changes(&stored) {
             let what = format!("{shape:?}: the change to {change}");
             let case = source_change(&stored, &changes, true);
+            let single_use = (Write::Update(&stored, &changes), read.as_str());
             refused_at_the_approval(&stage, leg, &case, single_use, &what).await;
         }
 
@@ -570,9 +592,9 @@ async fn gate_on(leg: Leg) {
 /// full replace with `single_use` (alone, with a rename, with a disable),
 /// go pending (202) and are refused at the approval by a distinct instance
 /// `security_admin` (409 `not_approvable`, the operation left pending), the
-/// approve writing nothing and consuming no operation; the same create `reusable`, and
-/// the rename `reusable`, go pending and are applied by that approval (the
-/// rename at revision 2).
+/// approve writing nothing and consuming no operation; the same create
+/// `reusable`, and the rename `reusable`, go pending and are applied by that
+/// approval (the rename at revision 2).
 #[tokio::test]
 async fn a54_neg_single_use_source_write_is_refused_through_the_second_approver_over_the_router() {
     gate_on(Leg::Router).await;
