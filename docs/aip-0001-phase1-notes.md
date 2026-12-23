@@ -167,6 +167,12 @@ check (document an outside directory or check early). Temporary branch
 - #472: delta review passed at 6b4cd71; one more push (vicaya's proved write
   order, digest test, reuse) then verdict.
 
+- 2026-12-23: #472 (step 3 PR A) merged bb4046d; floor now 97. PR B started
+  by CODING with obligations: one savepoint/attempt, rollback/retry and
+  two-connection tests, fact provenance, 1,024-member timing, persisted audit
+  order incl. approval.audit_id == approve_event_id, foreign commit receipt.
+- A32 M1a signed off (ebdd995), PR pending. #475, #476 held for TEST fixes.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
