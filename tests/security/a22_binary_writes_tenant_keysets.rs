@@ -23,11 +23,12 @@
 //!
 //! **What is not claimed.** The exits 5 and 6 of the writes and decisions
 //! are the operator's own tests' (`operator/tests/cli/`); a real listener
-//! does not give them. The keyset create's conflicts are not here.
+//! does not give them. The keyset create's conflicts are
+//! [`super::a22_binary_writes_conflicts`]'s, and its reads
+//! [`super::a22_binary_keyset_reads`]'s.
 //!
-//! **A22 partial: no claim.** Like the other A22 tests, these are
-//! registered on A22's planned M1a stage and count for nothing until it
-//! says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use serde_json::{Value, json};
 

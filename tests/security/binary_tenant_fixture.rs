@@ -60,7 +60,7 @@ pub(super) const KEYSET: &str = "ks_a1";
 /// The destination of the enabled `oidc_discovery` egress entry.
 pub(super) const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 /// The public Ed25519 key of the keyset versions (`security::a05_wire`'s).
-const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+pub(super) const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 
 /// The widening hint after a `widening_not_acknowledged` refusal.
 const WIDENING_HINT: &str =

@@ -52,9 +52,8 @@
 //! written outside the service; `single_actor_mode` and a destination the
 //! rule refuses (400) are not here.
 //!
-//! **A22 partial: no claim.** Like the other A22 tests, these are
-//! registered on A22's planned M1a stage and count for nothing until it
-//! says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use std::{collections::BTreeSet, fmt::Write as _, ops::Range};
 
@@ -68,7 +67,9 @@ use super::{
     a22_binary::{Run, Workstation, refused},
     a22_binary_writes::{approve, outcome, refusal, review, workstation},
     a22_tls_writes::{FIRST, SECOND, Stage, assert_ok, stage},
-    binary_tenant_fixture::{DISCOVERY, OTHER, plan, printed_json, tenancy, unacknowledged},
+    binary_tenant_fixture::{
+        DISCOVERY, OTHER, REQUESTED, plan, printed_json, tenancy, unacknowledged,
+    },
     ledger::{assert_unchanged, changed_tables, ledger},
     tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
 };
@@ -86,12 +87,6 @@ const PAGE: usize = 100;
 
 /// The tables an applied entry write changes.
 const WRITTEN: [&str; 3] = ["audit_chain_head", "audit_event", "egress_allowlist_entry"];
-/// The tables a pending request changes: its operation and its event.
-const REQUESTED: [&str; 3] = [
-    "administrative_operation",
-    "audit_chain_head",
-    "audit_event",
-];
 /// The tables the approval of an egress operation changes.
 const APPROVED: [&str; 4] = [
     "administrative_operation",

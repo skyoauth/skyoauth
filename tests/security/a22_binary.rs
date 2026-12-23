@@ -24,9 +24,12 @@
 //! The fixture's good certificates are valid from 2026-01-01 to
 //! 2126-01-01, and the binary reads the system clock.
 //!
-//! **A22 partial: no claim.** Like the TLS tests, these are registered on
-//! A22's planned M1a stage and count for nothing until it says otherwise.
-//! Reads only: the write commands are not tested here.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence. The write commands
+//! are the other `a22_binary*` modules'; this one has the reads and the
+//! refusals at the instance read (an unenrolled chain, a revoked
+//! credential, a disabled identity, a disabled role binding, another
+//! instance ID), and the handshake's.
 //!
 //! **No request count.** No test counts the requests the listener saw
 //! during a refused handshake: `ServedListener` has no counter (a
@@ -40,15 +43,16 @@ use std::{collections::BTreeSet, ffi::OsString, fs, os::unix::fs::PermissionsExt
 
 use serde_json::{Value, json};
 use skyoauth_service::persistence::registry::{
-    self, AdminRole, AssertionProfile, EgressPurpose, JsonObject, NewEgressAllowlistEntry,
-    NewTenant, NewTrustSource, ReplayMode, Status, TrustSourceKind,
+    self, AdminRole, AdminRoleBindingChanges, AssertionProfile, EgressPurpose, JsonObject,
+    NewAdminRoleBinding, NewEgressAllowlistEntry, NewTenant, NewTrustSource, ReplayMode, Status,
+    TrustSourceKind,
 };
 
 use super::{
     a22_tls::{INSTANCE_ID, READS, Stage, stage},
     ledger::{assert_unchanged, ledger},
-    tls_fixture::{CLIENT_CA_REF, PrivateDir},
-    wire_fixture::{SeededOperation, seed_operation},
+    tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF, PrivateDir},
+    wire_fixture::{SeededOperation, at, seed_operation},
 };
 use crate::harness::{
     admin_tls::Fixture,
@@ -495,5 +499,186 @@ async fn a22_neg_the_binary_of_a_tenant_trust_admin_on_another_tenant_is_forbidd
         assert_eq!(run, refused("trust-sources get", "forbidden"), "{tenant}");
     }
     assert_unchanged("the refused reads", &before, &ledger(&stage.pool).await);
+    stage.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// The levers: a revoked credential, a disabled identity, a disabled binding
+
+/// The commands every lever test runs: the two operation reads and a write,
+/// the gate's toggle on at the bootstrapped revision 1 (gated: with a
+/// usable instance `security_admin` it is a 202 pending, public-api API-156).
+const LEVER_COMMANDS: [(&[&str], &[&str]); 3] = [
+    (&["operations", "list"], &[]),
+    (&["operations", "get"], &["--operation", "op_i1"]),
+    (
+        &["instance-security-policy", "update"],
+        &[
+            "--widening-second-approver",
+            "true",
+            "--expected-revision",
+            "1",
+        ],
+    ),
+];
+
+/// The stage with `client_ed25519` (the lever's operator) and
+/// `client_ca2_ed25519` (the control, under the other CA) enrolled as
+/// instance `security_admin`s, and their workstations; `client_ed25519`'s
+/// two reads succeed first through the binary (exit 0).
+async fn levered() -> (Stage, Workstation, Workstation) {
+    let (stage, workstation) = enrolled().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    let control = Workstation::new(&stage, "client_ca2_ed25519");
+    for (words, more) in &LEVER_COMMANDS[..2] {
+        let run = workstation.run(words, more);
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    }
+    (stage, workstation, control)
+}
+
+/// `run`, made with `--verbose`, without its step lines (`skyoauth-operator:
+/// step: NAME`, the proposal's "Output and redaction": the step names and
+/// the HTTP status), and the steps from the instance read on.
+pub(super) fn without_steps(run: Run) -> (Vec<String>, Run) {
+    const STEP: &str = "skyoauth-operator: step: ";
+    let (steps, rest): (Vec<&str>, Vec<&str>) = run
+        .stderr
+        .split_inclusive('\n')
+        .partition(|line| line.starts_with(STEP));
+    let steps = steps
+        .iter()
+        .map(|line| line[STEP.len()..].trim_end().to_owned())
+        .skip_while(|step| step != "instance read")
+        .collect();
+    let rest = Run {
+        stderr: rest.concat(),
+        ..run
+    };
+    (steps, rest)
+}
+
+/// Each of [`LEVER_COMMANDS`] run by `workstation` with `--verbose` is exit 1
+/// refused `code`, nothing on standard output, at the step `steps` say,
+/// with the ledger unchanged; then the control's toggle is the 202 pending
+/// (exit 0), so the write refused was a well-formed one.
+async fn assert_levered(
+    stage: &Stage,
+    workstation: &Workstation,
+    control: &Workstation,
+    code: &str,
+    steps: &[&str],
+) {
+    let before = ledger(&stage.pool).await;
+    for (words, more) in LEVER_COMMANDS {
+        let more = [more, &["--verbose"]].concat();
+        let (seen, run) = without_steps(workstation.run(words, &more));
+        let command = words.join(" ");
+        assert_eq!(seen, steps, "{command}: {run:?}");
+        assert_eq!(run, refused(&command, code), "{command}");
+    }
+    assert_unchanged("the levered commands", &before, &ledger(&stage.pool).await);
+    let (words, more) = LEVER_COMMANDS[2];
+    let run = control.run(words, more);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(
+        run.stdout.starts_with("result: pending, not applied"),
+        "{run:?}"
+    );
+}
+
+/// The steps of a command whose instance read is answered `status`.
+const fn at_the_instance_read(status: &str) -> [&str; 2] {
+    ["instance read", status]
+}
+
+/// A revoked credential is the server's 401 through the binary: after
+/// `client_ed25519`'s reads (exit 0), its credential `crd_client_ed25519`
+/// is revoked (its identity and instance `security_admin` binding stay
+/// enabled), and the two reads and the toggle are each exit 1
+/// `unauthenticated` at the instance read (`--verbose`: the instance read,
+/// then `response 401`; the write is never sent), nothing on standard
+/// output, the ledger unchanged (public-api API-157: a peer naming no
+/// usable credential is the 401 of no peer). The control,
+/// `client_ca2_ed25519`, requests the same toggle (pending, exit 0).
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_a_revoked_credential_is_refused_unauthenticated() {
+    let (stage, workstation, control) = levered().await;
+    let revoked =
+        registry::test_support::revoke_admin_credential(&stage.pool, "crd_client_ed25519", at(2))
+            .await
+            .unwrap();
+    assert_eq!(revoked.status, Status::Disabled);
+    assert!(revoked.revoked_at.is_some());
+    let steps = at_the_instance_read("response 401");
+    assert_levered(&stage, &workstation, &control, "unauthenticated", &steps).await;
+    stage.finish().await;
+}
+
+/// A disabled admin identity is the server's 401 through the binary: after
+/// `client_ed25519`'s reads, its identity `adm_client_ed25519` is disabled
+/// (its credential and binding stay enabled), and the two reads and the
+/// toggle are each exit 1 `unauthenticated` at the instance read, as for a
+/// revoked credential, with the ledger unchanged and the control's toggle
+/// pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_of_a_disabled_identity_is_refused_unauthenticated() {
+    let (stage, workstation, control) = levered().await;
+    let disabled =
+        registry::test_support::disable_admin_identity(&stage.pool, "adm_client_ed25519")
+            .await
+            .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let steps = at_the_instance_read("response 401");
+    assert_levered(&stage, &workstation, &control, "unauthenticated", &steps).await;
+    stage.finish().await;
+}
+
+/// A disabled role binding is the server's 403 through the binary, where the
+/// refusal falls by what the operator still holds. After `client_ed25519`'s
+/// reads, its only binding `rb_client_ed25519` (instance `security_admin`)
+/// is disabled: the instance read needs a usable credential with any
+/// enabled binding (public-api, `/admin/v1/instance-identity`), so the two
+/// reads and the toggle are each exit 1 `forbidden` at the instance read
+/// (`response 403`). It is then given an enabled instance `auditor` binding:
+/// the instance read is answered 200, and each command's own request is the
+/// 403 `forbidden` (the operation reads and the policy are an instance
+/// `security_admin`'s). Each with nothing on standard output, the ledger
+/// unchanged and the control's toggle pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_a_disabled_role_binding_is_refused_forbidden() {
+    let (stage, workstation, control) = levered().await;
+    let changes = AdminRoleBindingChanges {
+        status: Status::Disabled,
+    };
+    let binding = registry::test_support::update_admin_role_binding(
+        &stage.pool,
+        "rb_client_ed25519",
+        1,
+        &changes,
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+    let steps = at_the_instance_read("response 403");
+    assert_levered(&stage, &workstation, &control, "forbidden", &steps).await;
+
+    registry::test_support::create_admin_role_binding(
+        &stage.pool,
+        &NewAdminRoleBinding {
+            id: "rb_client_ed25519_auditor".into(),
+            admin_id: "adm_client_ed25519".into(),
+            role: AdminRole::Auditor,
+            tenant_id: None,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let steps = ["instance read", "response 200", "request", "response 403"];
+    assert_levered(&stage, &workstation, &control, "forbidden", &steps).await;
     stage.finish().await;
 }
