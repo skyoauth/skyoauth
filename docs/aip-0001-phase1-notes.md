@@ -15,7 +15,7 @@ the lead to drive it to completion. M1a work continues in parallel.
 | Step | Work | Session | State |
 | --- | --- | --- | --- |
 | 0 | Spike: a pinned Verus, Z3 and Rust that verify one function here and build under the workspace's ordinary toolchain | coding | done 2026-12-23 |
-| 1 | `skyoauth-core`: scope resolution, binding matching, required predicates, with specifications and tests; no production caller changes | coding | in progress |
+| 1 | `skyoauth-core`: scope resolution, binding matching, required predicates, with specifications and tests; no production caller changes | coding | merged 2026-12-23, #466 (ac51c8b) |
 | 2 | Old and new decisions compared on the same facts, off the write path | test | waits for 1 |
 | 3 | `service_grant_create` approval exercised in a test harness | coding, test | waits for 2 |
 | 4 | The proof is part of the build: pins, `--no-cheating`, `-V check-safe-api`, every executable body matched to a verified one, trusted-item list, two negative tests of the gate | test (protected CI) | design can start after 0 |
