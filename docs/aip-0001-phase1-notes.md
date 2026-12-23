@@ -116,6 +116,12 @@ within the time saved, p95 CI growth below the smaller of 10% and 2 minutes;
 make the job required before switching production callers; test a commit
 receipt from a different attempt with identical rows.
 
+Carried to the next change of the gate (vicaya, #471): `ensures !(x)` is
+rejected as a macro `ensures!` (fails closed); the vstd count-1 test control
+uses an invalid root report; `tools DIR` inside the checkout trips the symlink
+check (document an outside directory or check early). Temporary branch
+`claude/verus-proof-gate-fix` can be deleted (TEST's delete was cut off).
+
 ## Step 3 design (CODING, approved 2026-12-23)
 
 - PR A: `core/src/approval.rs` (`check_operation`, `check_grant_create`,
