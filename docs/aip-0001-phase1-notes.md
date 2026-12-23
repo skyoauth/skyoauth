@@ -213,6 +213,14 @@ check (document an outside directory or check early). Temporary branch
 - 19:41: merged #484 (e2b5d6f) and #483 (65bb92c). Open: #485 (TEST
   cleanup), CODING's lookups core PR. Then the step-5 report.
 
+- 20:4x: merged #486 (c5d0706, lookups; floor 117). Step 5 experiment started
+  by CODING: same new scope refusal on two throwaway branches
+  (claude/step5-scope-change-service / -core, never merged). Then lead: one
+  review agent per branch with identical briefs, record durations; write the
+  report with the criteria from #471 (>=20% less active review time, proof
+  upkeep within time saved, p95 CI growth < min(10%, 2 min)). Limitation to
+  state: agent review time is a proxy for human review time.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
