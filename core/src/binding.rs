@@ -13,26 +13,29 @@
 
 use vstd::prelude::*;
 
-use crate::bytes::{Order, all_distinct, compare, contains, equal};
+use crate::bytes::{Order, compare, equal};
 // Specification items, which only the verifier sees.
 #[cfg(verus_keep_ghost)]
-use crate::bytes::{lex_lt, lex_lt_transitive, views};
+use crate::bytes::{lex_lt, lex_lt_transitive};
+#[cfg(verus_keep_ghost)]
+use crate::opaque::views;
+use crate::opaque::{BindingId, ClaimName, ClaimValue, Revision, all_distinct, contains};
 
 verus! {
 
 /// A claim name and its value: a predicate of a policy, or a claim of the
 /// evidence.
 pub struct Claim {
-    pub name: Vec<u8>,
-    pub value: Vec<u8>,
+    pub name: ClaimName,
+    pub value: ClaimValue,
 }
 
 /// An eligible binding row.
 pub struct Binding {
-    pub id: Vec<u8>,
+    pub id: BindingId,
     /// The `claim_match_policy`: ANDed exact predicates.
     pub policy: Vec<Claim>,
-    pub revision: i64,
+    pub revision: Revision,
 }
 
 /// The input is not one the decision is defined on.
@@ -40,23 +43,24 @@ pub struct MalformedInput;
 
 /// The claim names of a list.
 pub open spec fn names(claims: Seq<Claim>) -> Seq<Seq<u8>> {
-    claims.map_values(|claim: Claim| claim.name@)
+    claims.map_values(|claim: Claim| claim.name.bytes@)
 }
 
 /// The IDs of the rows.
 pub open spec fn ids(rows: Seq<Binding>) -> Seq<Seq<u8>> {
-    rows.map_values(|row: Binding| row.id@)
+    rows.map_values(|row: Binding| row.id.bytes@)
 }
 
 /// The inputs the decision is defined on.
 pub open spec fn well_formed(
-    allowed: Seq<Vec<u8>>,
+    allowed: Seq<BindingId>,
     rows: Seq<Binding>,
     evidence: Seq<Claim>,
 ) -> bool {
     &&& views(allowed).no_duplicates()
     &&& ids(rows).no_duplicates()
-    &&& forall|i: int| 0 <= i < rows.len() ==> views(allowed).contains(#[trigger] rows[i].id@)
+    &&& forall|i: int|
+        0 <= i < rows.len() ==> views(allowed).contains(#[trigger] rows[i].id.bytes@)
     &&& names(evidence).no_duplicates()
     &&& forall|i: int| 0 <= i < rows.len() ==> names(#[trigger] rows[i].policy@).no_duplicates()
 }
@@ -64,8 +68,8 @@ pub open spec fn well_formed(
 /// Whether the evidence has `claim` with exactly its value.
 pub open spec fn has_claim(evidence: Seq<Claim>, claim: Claim) -> bool {
     exists|j: int|
-        0 <= j < evidence.len() && (#[trigger] evidence[j]).name@ == claim.name@ && evidence[j].value@
-            == claim.value@
+        0 <= j < evidence.len() && (#[trigger] evidence[j]).name.bytes@ == claim.name.bytes@
+            && evidence[j].value.bytes@ == claim.value.bytes@
 }
 
 /// Whether the row matches: a nonempty policy, each predicate met.
@@ -75,13 +79,14 @@ pub open spec fn matches(row: Binding, evidence: Seq<Claim>) -> bool {
         0 <= i < row.policy@.len() ==> has_claim(evidence, #[trigger] row.policy@[i])
 }
 
-/// The index in `rows` of the selected binding: the matching row with the
-/// least ID, or none exactly when no row matches.
-pub fn select_binding(
-    allowed: &[Vec<u8>],
-    rows: &[Binding],
+/// The selected binding, borrowed from `rows`: the matching row with the
+/// least ID, or none exactly when no row matches. IDs are unique in a
+/// well-formed input, so the value names one row.
+pub fn select_binding<'a>(
+    allowed: &[BindingId],
+    rows: &'a [Binding],
     evidence: &[Claim],
-) -> (selected: Result<Option<usize>, MalformedInput>)
+) -> (selected: Result<Option<&'a Binding>, MalformedInput>)
     ensures
         match selected {
             Err(_) => !well_formed(allowed@, rows@, evidence@),
@@ -90,13 +95,19 @@ pub fn select_binding(
                 &&& forall|i: int|
                     0 <= i < rows@.len() ==> !matches(#[trigger] rows@[i], evidence@)
             },
-            Ok(Some(chosen)) => {
+            Ok(Some(row)) => {
                 &&& well_formed(allowed@, rows@, evidence@)
-                &&& chosen < rows@.len()
-                &&& matches(rows@[chosen as int], evidence@)
-                &&& forall|i: int|
-                    0 <= i < rows@.len() && i != chosen && matches(#[trigger] rows@[i], evidence@)
-                        ==> lex_lt(rows@[chosen as int].id@, rows@[i].id@)
+                &&& exists|chosen: int|
+                    {
+                        &&& 0 <= chosen < rows@.len()
+                        &&& *row == #[trigger] rows@[chosen]
+                        &&& matches(rows@[chosen], evidence@)
+                        &&& forall|i: int|
+                            0 <= i < rows@.len() && i != chosen && matches(
+                                #[trigger] rows@[i],
+                                evidence@,
+                            ) ==> lex_lt(rows@[chosen].id.bytes@, rows@[i].id.bytes@)
+                    }
             },
         },
 {
@@ -116,7 +127,7 @@ pub fn select_binding(
                     &&& matches(rows@[chosen as int], evidence@)
                     &&& forall|i: int|
                         0 <= i < at && i != chosen && matches(#[trigger] rows@[i], evidence@)
-                            ==> lex_lt(rows@[chosen as int].id@, rows@[i].id@)
+                            ==> lex_lt(rows@[chosen as int].id.bytes@, rows@[i].id.bytes@)
                 },
             },
         decreases rows@.len() - at,
@@ -128,22 +139,25 @@ pub fn select_binding(
                 },
                 Some(chosen) => {
                     proof {
-                        assert(ids(rows@)[chosen as int] == rows@[chosen as int].id@);
-                        assert(ids(rows@)[at as int] == rows@[at as int].id@);
+                        assert(ids(rows@)[chosen as int] == rows@[chosen as int].id.bytes@);
+                        assert(ids(rows@)[at as int] == rows@[at as int].id.bytes@);
                     }
-                    match compare(rows[at].id.as_slice(), rows[chosen].id.as_slice()) {
+                    match compare(rows[at].id.bytes.as_slice(), rows[chosen].id.bytes.as_slice()) {
                         Order::Less => {
                             proof {
                                 assert forall|i: int|
                                     0 <= i < at && matches(
                                         #[trigger] rows@[i],
                                         evidence@,
-                                    ) implies lex_lt(rows@[at as int].id@, rows@[i].id@) by {
+                                    ) implies lex_lt(
+                                        rows@[at as int].id.bytes@,
+                                        rows@[i].id.bytes@,
+                                    ) by {
                                     if i != chosen {
                                         lex_lt_transitive(
-                                            rows@[at as int].id@,
-                                            rows@[chosen as int].id@,
-                                            rows@[i].id@,
+                                            rows@[at as int].id.bytes@,
+                                            rows@[chosen as int].id.bytes@,
+                                            rows@[i].id.bytes@,
                                         );
                                     }
                                 }
@@ -160,17 +174,20 @@ pub fn select_binding(
         }
         at += 1;
     }
-    Ok(selected)
+    match selected {
+        Some(chosen) => Ok(Some(&rows[chosen])),
+        None => Ok(None),
+    }
 }
 
-fn check_input(allowed: &[Vec<u8>], rows: &[Binding], evidence: &[Claim]) -> (valid: bool)
+fn check_input(allowed: &[BindingId], rows: &[Binding], evidence: &[Claim]) -> (valid: bool)
     ensures
         valid == well_formed(allowed@, rows@, evidence@),
 {
     if !all_distinct(allowed) || !distinct_names(evidence) {
         return false;
     }
-    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut seen: Vec<BindingId> = Vec::new();
     let mut at: usize = 0;
     while at < rows.len()
         invariant
@@ -179,11 +196,12 @@ fn check_input(allowed: &[Vec<u8>], rows: &[Binding], evidence: &[Claim]) -> (va
             names(evidence@).no_duplicates(),
             views(seen@) == ids(rows@).take(at as int),
             views(seen@).no_duplicates(),
-            forall|i: int| 0 <= i < at ==> views(allowed@).contains(#[trigger] rows@[i].id@),
+            forall|i: int|
+                0 <= i < at ==> views(allowed@).contains(#[trigger] rows@[i].id.bytes@),
             forall|i: int| 0 <= i < at ==> names(#[trigger] rows@[i].policy@).no_duplicates(),
         decreases rows@.len() - at,
     {
-        let id = rows[at].id.as_slice();
+        let id = rows[at].id.bytes.as_slice();
         assert(ids(rows@)[at as int] == id@);
         if contains(seen.as_slice(), id) {
             proof {
@@ -196,7 +214,7 @@ fn check_input(allowed: &[Vec<u8>], rows: &[Binding], evidence: &[Claim]) -> (va
             return false;
         }
         let ghost before = views(seen@);
-        seen.push(vstd::slice::slice_to_vec(id));
+        seen.push(BindingId::new(vstd::slice::slice_to_vec(id)));
         proof {
             assert(views(seen@) =~= before.push(id@));
             assert(views(seen@) =~= ids(rows@).take(at + 1));
@@ -229,7 +247,7 @@ pub(crate) fn distinct_names(claims: &[Claim]) -> (distinct: bool)
                     at < j < other ==> names(claims@)[at as int] != #[trigger] names(claims@)[j],
             decreases claims@.len() - other,
         {
-            if equal(claims[at].name.as_slice(), claims[other].name.as_slice()) {
+            if equal(claims[at].name.bytes.as_slice(), claims[other].name.bytes.as_slice()) {
                 assert(names(claims@)[at as int] == names(claims@)[other as int]);
                 return false;
             }
@@ -249,13 +267,13 @@ fn check_claim(evidence: &[Claim], claim: &Claim) -> (found: bool)
         invariant
             at <= evidence@.len(),
             forall|j: int|
-                0 <= j < at ==> !((#[trigger] evidence@[j]).name@ == claim.name@
-                    && evidence@[j].value@ == claim.value@),
+                0 <= j < at ==> !((#[trigger] evidence@[j]).name.bytes@ == claim.name.bytes@
+                    && evidence@[j].value.bytes@ == claim.value.bytes@),
         decreases evidence@.len() - at,
     {
-        if equal(evidence[at].name.as_slice(), claim.name.as_slice()) && equal(
-            evidence[at].value.as_slice(),
-            claim.value.as_slice(),
+        if equal(evidence[at].name.bytes.as_slice(), claim.name.bytes.as_slice()) && equal(
+            evidence[at].value.bytes.as_slice(),
+            claim.value.bytes.as_slice(),
         ) {
             return true;
         }

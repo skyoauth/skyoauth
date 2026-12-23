@@ -60,12 +60,13 @@ pub open spec fn required(profile: Profile) -> Seq<Seq<u8>> {
 /// Whether `policy` names `claim` with a nonempty value.
 pub open spec fn met(policy: Seq<Claim>, claim: Seq<u8>) -> bool {
     exists|j: int|
-        0 <= j < policy.len() && (#[trigger] policy[j]).name@ == claim && policy[j].value@.len() > 0
+        0 <= j < policy.len() && (#[trigger] policy[j]).name.bytes@ == claim
+            && policy[j].value.bytes@.len() > 0
 }
 
 /// Whether `policy` names `claim`.
 pub open spec fn named(policy: Seq<Claim>, claim: Seq<u8>) -> bool {
-    exists|j: int| 0 <= j < policy.len() && (#[trigger] policy[j]).name@ == claim
+    exists|j: int| 0 <= j < policy.len() && (#[trigger] policy[j]).name.bytes@ == claim
 }
 
 /// Succeeds exactly when every required claim is met, and otherwise reports
@@ -119,12 +120,12 @@ pub fn check_required(profile: &Profile, policy: &[Claim]) -> (checked: Result<(
         assert(claim@ == required(*profile)[at as int]);
         match find(policy, claim) {
             Some(found) => {
-                if policy[found].value.is_empty() {
+                if policy[found].value.bytes.is_empty() {
                     proof {
                         assert(names(policy@)[found as int] == claim@);
                         assert forall|j: int|
-                            0 <= j < policy@.len() && (#[trigger] policy@[j]).name@
-                                == claim@ implies policy@[j].value@.len() == 0 by {
+                            0 <= j < policy@.len() && (#[trigger] policy@[j]).name.bytes@
+                                == claim@ implies policy@[j].value.bytes@.len() == 0 by {
                             assert(names(policy@)[j] == claim@);
                         }
                     }
@@ -172,7 +173,7 @@ pub fn required_claims(profile: &Profile) -> (claims: Vec<&'static [u8]>)
 fn find(policy: &[Claim], claim: &[u8]) -> (found: Option<usize>)
     ensures
         match found {
-            Some(at) => at < policy@.len() && policy@[at as int].name@ == claim@,
+            Some(at) => at < policy@.len() && policy@[at as int].name.bytes@ == claim@,
             None => !named(policy@, claim@),
         },
 {
@@ -180,10 +181,10 @@ fn find(policy: &[Claim], claim: &[u8]) -> (found: Option<usize>)
     while at < policy.len()
         invariant
             at <= policy@.len(),
-            forall|j: int| 0 <= j < at ==> (#[trigger] policy@[j]).name@ != claim@,
+            forall|j: int| 0 <= j < at ==> (#[trigger] policy@[j]).name.bytes@ != claim@,
         decreases policy@.len() - at,
     {
-        if equal(policy[at].name.as_slice(), claim) {
+        if equal(policy[at].name.bytes.as_slice(), claim) {
             return Some(at);
         }
         at += 1;
