@@ -91,8 +91,9 @@
 //!   listed first, and the parent, source, binding, grant and the other
 //!   tenant keep every column and revision
 //!   (`a04_pos_a_gated_version_create_waits_for_a_second_approver`). The
-//!   gated create and enable through the served routes, and the approve of
-//!   a create that now conflicts (`not_approvable`), are
+//!   gated create and enable through the served routes, the request-time
+//!   refusal of a conflicting one before it goes pending, and the approve
+//!   of a create that now conflicts (`not_approvable`), are
 //!   `security::a04_binary`'s and `security::a04_binary_refusals`'s; the
 //!   gated re-enable and the flow's other refusals have service tests only
 //!   (`service/tests/keyset_approval.rs`), which are no conformance
@@ -320,13 +321,13 @@
 //! - **Covered, partial, not claimed, elsewhere:** the audited trust_admin
 //!   keyset endpoints for rotation and disable (T13.8 provisioning, T13.2
 //!   roles), writing the version and its audit event atomically, with the
-//!   expected revision (T11.6; IR-052), and the server's widening
-//!   detection with its explicit flag for a new or enabled version (ADR-008
-//!   item 12; OQ-ADR008-3; IR-054). The registry writes no event and does
-//!   not tell widening from narrowing; the served routes
-//!   (`admin_http::keysets`) do both, and `security::a04_binary` and
-//!   `security::a04_binary_refusals` drive them with the built operator
-//!   binary; these tests do not.
+//!   expected revision (T11.6; IR-052). The registry writes no event; the
+//!   served routes (`admin_http::keysets`) do, and `security::a04_binary`
+//!   and `security::a04_binary_refusals` drive them with the built operator
+//!   binary; these tests do not. The server's widening detection (ADR-008
+//!   item 12; OQ-ADR008-3; IR-054) shows there only as the outcome of an
+//!   acknowledged create or enable and of a disable: no A04 test sends an
+//!   unacknowledged write.
 //!
 //! Open owner question, not claimed either: that the rotation is
 //! independent of human-provider changes (T11.6's last clause). Human

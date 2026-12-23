@@ -174,9 +174,9 @@ async fn refuses_conflicts(gate: Gate) {
         })
         .await;
 
-    // Controls: outside the old window, and the old kid's own key inside
-    // it.
-    let disjoint = rotation.created(&other_key((T2 + 1, Some(T3)))).await;
+    // Controls: from the old window's end on (its expiry is exclusive), and
+    // the old kid's own key inside it.
+    let disjoint = rotation.created(&other_key((T2, Some(T3)))).await;
     let same = Upload::new(
         &[(1, "a04-old")],
         (T1, Some(T2)),

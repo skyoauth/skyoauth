@@ -303,17 +303,21 @@ pub(super) struct Lineage {
 }
 
 /// A version seeded with the registry's bare writer: an enabled version of
-/// one key, open-ended from `T0`.
-fn seeded_version(tenant: &str, keyset: &str, id: &str, seed: u8) -> NewTrustKeysetVersion {
-    let kid = format!("{id}-key");
+/// one key, open-ended from `T0`, stored as the contract's projection with
+/// its fingerprint.
+fn seeded_version(
+    tenant: &str,
+    keyset: &str,
+    id: &str,
+    (seed, kid): (u8, &'static str),
+) -> NewTrustKeysetVersion {
+    let upload = Upload::new(&[(seed, kid)], (T0, None), "enabled", "seeded.jwks.json");
     NewTrustKeysetVersion {
         id: id.into(),
         tenant_id: tenant.into(),
         keyset_id: keyset.into(),
-        public_jwks: object(json!({"keys": [
-            {"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": public_x(seed)},
-        ]})),
-        fingerprint: format!("a04-seeded-{id}"),
+        public_jwks: object(serde_json::from_str(&upload.projection_text()).unwrap()),
+        fingerprint: fingerprint(&upload),
         effective_at: at(T0),
         expires_at: None,
         status: Status::Enabled,
@@ -339,11 +343,16 @@ pub(super) async fn rotation(gate: Gate) -> Rotation {
             .await
             .unwrap();
     }
-    for (tenant, keyset, id, seed) in [
-        (TENANT, OTHER_KEYSET, OTHER_VERSION, 90),
-        (FOREIGN_TENANT, FOREIGN_KEYSET, FOREIGN_VERSION, 91),
+    for (tenant, keyset, id, key) in [
+        (TENANT, OTHER_KEYSET, OTHER_VERSION, (90, "a04-other-key")),
+        (
+            FOREIGN_TENANT,
+            FOREIGN_KEYSET,
+            FOREIGN_VERSION,
+            (91, "a04-foreign-key"),
+        ),
     ] {
-        let new = seeded_version(tenant, keyset, id, seed);
+        let new = seeded_version(tenant, keyset, id, key);
         registry::test_support::create_trust_keyset_version(pool, &new)
             .await
             .unwrap();
