@@ -242,6 +242,10 @@ check (document an outside directory or check early). Temporary branch
   docs/aip-0001-step5-report.md (recommend not expanding). Awaiting the
   owner's decision (OWNER_ITEMS.md). #487 merged (105d349).
 
+- 23:28: #488 (S10-0 workload contract) merged a650f91; M1a resumed, CODING on
+  S10a-1. OQ-WR-10: vicaya also favours no second approver in M1a, with a
+  test of a direct assignment enable beside a pending grant audience add.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
