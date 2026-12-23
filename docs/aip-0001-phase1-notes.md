@@ -158,7 +158,10 @@ check (document an outside directory or check early). Temporary branch
   the verified floor (98 to 97); an enum placed before a module's last impl
   renumbers hidden impls and breaks the gate's body comparison.
 - PRs open: #475 (A22 close; P2 fixes pending on a side branch), #476 (A48
-  partial). In review: A32 (e65e7db), A43 partial (6548cf2).
+  partial), A43 partial signed off (6548cf2). A32 (e65e7db) fixes with TEST.
+  Carried: a43_admin.rs cross-tenant probe should use a second assigned
+  audience; its module doc should name the all-roles operator.
+
 - A22 (PR #475) and A32 (`claude/close-a32-m1a`) stage-closing
   branches in lead review before TEST opens PRs.
 - #472: delta review passed at 6b4cd71; one more push (vicaya's proved write
