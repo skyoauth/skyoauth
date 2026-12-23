@@ -40,7 +40,7 @@ use skyoauth_service::{
         ServiceCreate,
     },
     ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
-    operation::Gated,
+    operation::{Gated, OperationKind},
     persistence::{
         self, PgPool,
         registry::{
@@ -493,6 +493,15 @@ impl Write {
         }
     }
 
+    /// The operation kind of an addition, which a removal has not.
+    fn kind(self) -> OperationKind {
+        match self {
+            Self::AddBinding => OperationKind::ServiceGrantBindingAdd,
+            Self::AddAudience => OperationKind::ServiceGrantAudienceAdd,
+            Self::RemoveBinding | Self::RemoveAudience => panic!("{self:?} is never gated"),
+        }
+    }
+
     fn member(self) -> &'static str {
         match self {
             Self::AddBinding => "bnd_3",
@@ -519,15 +528,15 @@ async fn grant(pool: &PgPool, id: &str) -> ServiceGrant {
 
 /// `write` of `member` (its own when `None`) on the grant `grant_id` of
 /// `tenant` by `key` at `expected`, with `acknowledge` (ignored by a
-/// removal).
-async fn call_on(
+/// removal), applied or pending (a removal is always applied).
+async fn call_gated(
     transaction: &mut Transaction<'_, Postgres>,
     ids: &dyn IdGenerator,
     (write, key, tenant, grant_id): (Write, &str, &str, &str),
     member: Option<&str>,
     expected: i64,
     acknowledge: bool,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
     let request = request(key, ids);
     let r = &request;
     let target = (tenant, grant_id, expected);
@@ -538,7 +547,7 @@ async fn call_on(
         }
         Write::RemoveBinding => admin::remove_service_grant_binding(transaction, r, target, member)
             .await
-            .map(rendered),
+            .map(|done| Gated::Applied(rendered(done))),
         Write::AddAudience => {
             admin::add_service_grant_resource_server(transaction, r, target, member, acknowledge)
                 .await
@@ -546,9 +555,27 @@ async fn call_on(
         Write::RemoveAudience => {
             admin::remove_service_grant_resource_server(transaction, r, target, member)
                 .await
-                .map(rendered)
+                .map(|done| Gated::Applied(rendered(done)))
         }
     }
+}
+
+/// [`call_gated`] for a write that must apply: a pending one fails the
+/// test (every test here but the gate's runs with the gate off or as the
+/// single actor).
+async fn call_on(
+    transaction: &mut Transaction<'_, Postgres>,
+    ids: &dyn IdGenerator,
+    args: (Write, &str, &str, &str),
+    member: Option<&str>,
+    expected: i64,
+    acknowledge: bool,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    let result = call_gated(transaction, ids, args, member, expected, acknowledge).await;
+    result.map(|gated| match gated {
+        Gated::Applied(done) => done,
+        Gated::Pending(pending) => panic!("{:?} went pending: {pending:?}", args.0),
+    })
 }
 
 /// A removal's answer as an addition's: every grant these tests store
@@ -589,6 +616,34 @@ async fn run_on(
     let result = call_on(&mut transaction, ids, args, member, expected, acknowledge).await;
     transaction.commit().await.unwrap();
     result
+}
+
+/// [`call_gated`] of `write`'s member on `grt_1` of `ten_a` by `key` at
+/// its current revision, committed either way.
+async fn run_gated(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    (write, key): (Write, &str),
+    acknowledge: bool,
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
+    let expected = grant(pool, "grt_1").await.revision;
+    let mut transaction = pool.begin().await.unwrap();
+    let args = (write, key, "ten_a", "grt_1");
+    let result = call_gated(&mut transaction, ids, args, None, expected, acknowledge).await;
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// That `result` is a pending operation of `kind`.
+#[track_caller]
+fn assert_pending_kind(
+    result: Result<Gated<Audited<ServiceGrant>>, AdminWriteError>,
+    kind: OperationKind,
+) {
+    match result {
+        Ok(Gated::Pending(pending)) => assert_eq!(pending.kind, kind),
+        other => panic!("expected a pending {kind:?}, got {other:?}"),
+    }
 }
 
 /// `write` of its member on `grt_1` by `key`, committed either way.
@@ -1997,19 +2052,23 @@ async fn a_create_takes_at_most_1024_members_a_set() {
 }
 
 /// The gate: gate off, an addition without `acknowledge_widening` is
-/// `WideningNotAcknowledged`. Gate on, an addition is
-/// `SecondApproverRequired` acknowledged (by either `trust_admin`) and
-/// `WideningNotAcknowledged` not; single-actor, it applies only for the
-/// `trust_admin` who also holds instance `security_admin`, with
-/// `success_single_actor`. Before bootstrap (no policy row) it is
-/// `PolicyUnavailable`. Each refusal writes nothing and takes no ID. A
-/// removal takes no gate step: it applies with `success` in every mode,
-/// unacknowledged.
+/// `WideningNotAcknowledged`. Gate on, an addition acknowledged (by either
+/// `trust_admin`) goes pending as its kind, `service_grant_binding_add` or
+/// `service_grant_audience_add`, and leaves the grant and its lists as
+/// they were (`service/tests/grant_list_set_approval.rs` tests the pending
+/// path); unacknowledged it is `WideningNotAcknowledged`. Single-actor, it
+/// applies only for the `trust_admin` who also holds instance
+/// `security_admin`, with `success_single_actor`, and goes pending for
+/// the other. Before bootstrap (no policy row) it is `PolicyUnavailable`.
+/// Each refusal writes nothing and takes no ID. A removal takes no gate
+/// step: it applies with `success` in every mode, unacknowledged.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_list_addition_is_gated_and_a_removal_is_not() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(43);
+    // The IDs of the pending operations and their events.
+    let pending_ids = SequentialIds::with_seed(44);
     let before = snapshot(&pool).await;
     let additions = [Write::AddBinding, Write::AddAudience];
     for write in additions {
@@ -2020,27 +2079,29 @@ async fn a_list_addition_is_gated_and_a_removal_is_not() {
     }
     assert_eq!(snapshot(&pool).await, before);
     set_policy(&pool, true, false).await;
-    let gated = snapshot(&pool).await;
+    let grant_rows = |rows: Vec<String>| -> Vec<String> {
+        rows.into_iter()
+            .filter(|row| row.starts_with("service_grant"))
+            .collect()
+    };
+    let gated = grant_rows(snapshot(&pool).await);
     for write in additions {
         for key in [KEY_TRUST_A, KEY_BOTH_A] {
-            refused(
-                run(&pool, &ids, (write, key), ACK).await,
-                "SecondApproverRequired",
-            );
+            let result = run_gated(&pool, &pending_ids, (write, key), ACK).await;
+            assert_pending_kind(result, write.kind());
             refused(
                 run(&pool, &ids, (write, key), false).await,
                 "WideningNotAcknowledged",
             );
         }
     }
-    assert_eq!(snapshot(&pool).await, gated);
+    assert_eq!(grant_rows(snapshot(&pool).await), gated);
     set_policy(&pool, true, true).await;
     for write in additions {
-        refused(
-            run(&pool, &ids, (write, KEY_TRUST_A), ACK).await,
-            "SecondApproverRequired",
-        );
+        let result = run_gated(&pool, &pending_ids, (write, KEY_TRUST_A), ACK).await;
+        assert_pending_kind(result, write.kind());
     }
+    assert_eq!(grant_rows(snapshot(&pool).await), gated);
     no_id_taken(&ids, 43);
     for write in additions {
         let done = run(&pool, &ids, (write, KEY_BOTH_A), ACK)
@@ -2118,8 +2179,9 @@ async fn a_list_addition_holds_the_policy_row() {
 }
 
 /// In a disabled tenant an addition is `TenantDisabled` (it widens the
-/// grant), after the gate (gate on, it is `SecondApproverRequired`), and
-/// writes nothing; a removal applies (it narrows).
+/// grant), applied at once or pending alike (the tenant step follows the
+/// gate on both paths, so the gate's own refusals come first), and writes
+/// nothing; a removal applies (it narrows).
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_disabled_tenant_takes_only_removals() {
@@ -2136,8 +2198,12 @@ async fn a_disabled_tenant_takes_only_removals() {
     set_policy(&pool, true, false).await;
     for write in [Write::AddBinding, Write::AddAudience] {
         refused(
-            run(&pool, &ids, (write, KEY_TRUST_A), ACK).await,
-            "SecondApproverRequired",
+            run_gated(&pool, &ids, (write, KEY_TRUST_A), ACK).await,
+            "TenantDisabled",
+        );
+        refused(
+            run(&pool, &ids, (write, KEY_TRUST_A), false).await,
+            "WideningNotAcknowledged",
         );
     }
     set_policy(&pool, false, false).await;

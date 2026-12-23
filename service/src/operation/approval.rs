@@ -23,8 +23,9 @@ use super::{
     digest::{from_microseconds, microseconds_since_epoch},
     egress_plan::EgressEntryPlan,
     grant_plan::{
-        CreateGrantPlan, DeleteGrantPlan, UpdateGrantPlan, binding_object, grant_object,
-        principal_object, prior_members, resource_server_object,
+        AudienceAddPlan, BindingAddPlan, CreateGrantPlan, DeleteGrantPlan, UpdateGrantPlan,
+        assignment_object, binding_object, grant_object, principal_object, prior_members,
+        resource_server_object,
     },
     keyset_plan::{CreatePlan, EnablePlan},
     operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan},
@@ -41,10 +42,12 @@ use crate::admin::operator::{
     lock_role_binding,
 };
 use crate::admin::workload::{
-    BindingLock, GrantLock, GrantNames, apply_grant_create, apply_grant_delete, apply_grant_update,
-    apply_principal_binding_create, apply_principal_binding_delete, apply_principal_binding_update,
-    check_binding_deletable, check_binding_references, check_deletable, check_grant_references,
-    check_tenant, check_unreferenced, grant_changes, lock_binding, lock_grant,
+    BindingLock, GrantLock, GrantNames, apply_grant_audience_add, apply_grant_binding_add,
+    apply_grant_create, apply_grant_delete, apply_grant_update, apply_principal_binding_create,
+    apply_principal_binding_delete, apply_principal_binding_update, check_binding_deletable,
+    check_binding_references, check_deletable, check_grant_references, check_tenant,
+    check_unreferenced, grant_changes, lock_added_assignment, lock_added_binding, lock_binding,
+    lock_grant,
 };
 use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED};
 use crate::jwk::{Algorithm, ValidatedKeyset};
@@ -115,6 +118,8 @@ enum Payload {
     ServiceGrantCreate(CreateGrantPlan),
     ServiceGrantUpdate(UpdateGrantPlan),
     ServiceGrantDelete(DeleteGrantPlan),
+    ServiceGrantBindingAdd(BindingAddPlan),
+    ServiceGrantAudienceAdd(AudienceAddPlan),
     PrincipalBindingCreate(CreateBindingPlan),
     PrincipalBindingUpdate(UpdateBindingPlan),
     PrincipalBindingDelete(DeleteBindingPlan),
@@ -164,6 +169,12 @@ impl Payload {
             OperationKind::ServiceGrantDelete => {
                 DeleteGrantPlan::from_plan(plan).map(Self::ServiceGrantDelete)
             }
+            OperationKind::ServiceGrantBindingAdd => {
+                BindingAddPlan::from_plan(plan).map(Self::ServiceGrantBindingAdd)
+            }
+            OperationKind::ServiceGrantAudienceAdd => {
+                AudienceAddPlan::from_plan(plan).map(Self::ServiceGrantAudienceAdd)
+            }
             OperationKind::PrincipalBindingCreate => {
                 CreateBindingPlan::from_plan(plan).map(Self::PrincipalBindingCreate)
             }
@@ -192,6 +203,8 @@ impl Payload {
             Self::ServiceGrantCreate(_) => OperationKind::ServiceGrantCreate,
             Self::ServiceGrantUpdate(_) => OperationKind::ServiceGrantUpdate,
             Self::ServiceGrantDelete(_) => OperationKind::ServiceGrantDelete,
+            Self::ServiceGrantBindingAdd(_) => OperationKind::ServiceGrantBindingAdd,
+            Self::ServiceGrantAudienceAdd(_) => OperationKind::ServiceGrantAudienceAdd,
             Self::PrincipalBindingCreate(_) => OperationKind::PrincipalBindingCreate,
             Self::PrincipalBindingUpdate(_) => OperationKind::PrincipalBindingUpdate,
             Self::PrincipalBindingDelete(_) => OperationKind::PrincipalBindingDelete,
@@ -532,6 +545,8 @@ impl ApprovalRead {
             | Payload::ServiceGrantCreate(_)
             | Payload::ServiceGrantUpdate(_)
             | Payload::ServiceGrantDelete(_)
+            | Payload::ServiceGrantBindingAdd(_)
+            | Payload::ServiceGrantAudienceAdd(_)
             | Payload::PrincipalBindingCreate(_)
             | Payload::PrincipalBindingUpdate(_)
             | Payload::PrincipalBindingDelete(_) => None,
@@ -822,6 +837,16 @@ async fn approve_steps(
         Payload::ServiceGrantDelete(plan) => {
             let (applied, event) =
                 approve_grant_delete(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantBindingAdd(plan) => {
+            let (applied, event) =
+                approve_grant_binding_add(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantAudienceAdd(plan) => {
+            let (applied, event) =
+                approve_grant_audience_add(transaction, &locked, &requester, &plan).await?;
             (applied, event, None)
         }
         Payload::PrincipalBindingCreate(plan) => {
@@ -1433,6 +1458,119 @@ async fn approve_grant_delete(
         .await
         .map_err(ApprovalError::Grant)?;
     Ok((Applied::ServiceGrant(before), event))
+}
+
+/// Step 5 of a `service_grant_binding_add`'s approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path"): the
+/// operation's tenant row `FOR SHARE` ([`AdminWriteError::TenantDisabled`]
+/// for a tenant disabled since the request); then the binding `FOR SHARE`
+/// ([`lock_added_binding`], the request's lock; `principal_binding` before
+/// `service_grant`, the `0005` order) against the plan's
+/// ([`check_stored_objects`]): a binding at another revision, or none of
+/// that ID in the tenant any more (the binding delete refuses a binding an
+/// open `service_grant_binding_add` names, so only a database changed
+/// outside the service lacks it), is
+/// [`RegistryError::StaleRevision`], one at the plan's revision with other
+/// content [`ApprovalError::PlanIntegrity`]; then the grant
+/// `FOR NO KEY UPDATE` at the operation's `expected_revision`
+/// ([`lock_grant`], the compare-and-set's mode), a missing grant being
+/// [`RegistryError::NotFound`] and another revision
+/// [`RegistryError::StaleRevision`], read strictly, which must be the
+/// plan's grant ([`ApprovalError::PlanIntegrity`] otherwise: the revision
+/// pins it); then the list statement at `expected_revision`
+/// ([`apply_grant_binding_add`]). The binding and the grant being the
+/// plan's, the statement's unique key, foreign key and `0009` guard refuse
+/// only a plan the service did not write (the binding listed, another
+/// actor's, or an impersonation grant). A refusal is in
+/// [`ApprovalError::Grant`].
+async fn approve_grant_binding_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &BindingAddPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let binding = lock_added_binding(transaction, tenant_id, &plan.binding_id)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let read = [binding.as_ref().map(binding_object)];
+    check_stored_objects(&read, &[&plan.binding], ApprovalError::Grant)?;
+    let target = (tenant_id, plan.grant_id.as_str(), locked.expected_revision);
+    let before = lock_grant(transaction, target, GrantLock::NoKeyUpdate)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if grant_object(&before).as_ref() != Some(&plan.grant) {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let (row, event) = apply_grant_binding_add(
+        transaction,
+        requester,
+        (&before, locked.expected_revision),
+        &plan.binding_id,
+    )
+    .await
+    .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(row), event))
+}
+
+/// Step 5 of a `service_grant_audience_add`'s approve, as
+/// [`approve_grant_binding_add`]'s with the assignment in the binding's
+/// place: the operation's tenant row `FOR SHARE`
+/// ([`AdminWriteError::TenantDisabled`]); then the assignment of the plan's
+/// resource server to the tenant `FOR SHARE` ([`lock_added_assignment`],
+/// the mode of the `0010` guard; `audience_tenant_assignment` before
+/// `service_grant`) against the plan's ([`check_stored_objects`]): an
+/// assignment at another revision (disabled since the request, say), or
+/// none any more (the `0006` triggers refuse an assignment's delete, so
+/// only a database changed outside the service lacks it), is
+/// [`RegistryError::StaleRevision`], one at the plan's
+/// revision with other content [`ApprovalError::PlanIntegrity`]; then the
+/// grant `FOR NO KEY UPDATE` at `expected_revision` ([`lock_grant`]:
+/// `NotFound`, `StaleRevision`), which must be the plan's
+/// ([`ApprovalError::PlanIntegrity`] otherwise); then the list statement
+/// ([`apply_grant_audience_add`]), whose unique key, foreign key and
+/// `0010` and `0009` guards refuse only a plan the service did not write.
+/// A refusal is in [`ApprovalError::Grant`].
+async fn approve_grant_audience_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &AudienceAddPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let assignment = lock_added_assignment(transaction, tenant_id, &plan.resource_server_id)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let read = [assignment.as_ref().map(assignment_object)];
+    check_stored_objects(&read, &[&plan.assignment], ApprovalError::Grant)?;
+    let target = (tenant_id, plan.grant_id.as_str(), locked.expected_revision);
+    let before = lock_grant(transaction, target, GrantLock::NoKeyUpdate)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if grant_object(&before).as_ref() != Some(&plan.grant) {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let (row, event) = apply_grant_audience_add(
+        transaction,
+        requester,
+        (&before, locked.expected_revision),
+        &plan.resource_server_id,
+    )
+    .await
+    .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(row), event))
 }
 
 /// Step 5 of a `principal_binding_create`'s approve

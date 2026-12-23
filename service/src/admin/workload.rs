@@ -29,7 +29,7 @@ use sqlx::{Postgres, Transaction, types::Json};
 use super::operator::request_pending;
 use super::{
     AdminRequest, AdminWriteError, Audited, append_applied_event, check_identity_algorithm,
-    widening_mode, widening_outcome,
+    widening_mode,
 };
 use crate::algorithm_enforcement::{CHECKER_FLAGGED, warn_flagged};
 use crate::identity::canonical_public_identity_with_algorithm;
@@ -39,8 +39,9 @@ use crate::operation::binding_plan::{
     changed_members as binding_changed_members,
 };
 use crate::operation::grant_plan::{
-    CreateGrantPlan, CreateReferences, DeleteGrantPlan, GrantJsonEqual, PLAN_ALLOWED_BINDING_IDS,
-    PLAN_BINDING_ID, UpdateGrantPlan, changed_members, readable_in_plan,
+    AudienceAddPlan, BindingAddPlan, CreateGrantPlan, CreateReferences, DeleteGrantPlan,
+    GrantJsonEqual, PLAN_ALLOWED_BINDING_IDS, PLAN_BINDING_ID, UpdateGrantPlan, changed_members,
+    readable_in_plan,
 };
 use crate::operation::{
     Gated, OUTCOME_SUCCESS, OperationKind, RenderedGrant, Requester, UnstampedEvent,
@@ -160,15 +161,16 @@ const BINDING_DELETE: &str = "principal_binding.delete";
 /// holds it, and a `service_grant_binding_add` whose `binding_id` is it.
 /// The member names are the plan builder's own constants
 /// ([`PLAN_ALLOWED_BINDING_IDS`], [`PLAN_BINDING_ID`]), so a rename of a
-/// plan member renames the check's. `service_grant_binding_add` is the next
-/// slice's kind, named by that proposal; no
-/// [`OperationKind`] has it yet, so no such operation exists, but the check
-/// already reads it.
+/// plan member renames the check's, and the kinds are the
+/// [`OperationKind`]s' own names.
 const REFERENCING_GRANT_CREATE: (&str, &str) = (
     OperationKind::ServiceGrantCreate.as_str(),
     PLAN_ALLOWED_BINDING_IDS,
 );
-const REFERENCING_BINDING_ADD: (&str, &str) = ("service_grant_binding_add", PLAN_BINDING_ID);
+const REFERENCING_BINDING_ADD: (&str, &str) = (
+    OperationKind::ServiceGrantBindingAdd.as_str(),
+    PLAN_BINDING_ID,
+);
 
 /// The list-set bound (`docs/proposals/workload-admin-routes.md`,
 /// "Conventions every new route keeps", **pick**): a grant's bindings, a
@@ -371,16 +373,9 @@ struct Change<'a> {
     previous_revision: Option<i64>,
     /// `None` only for a delete: the row has no revision after it.
     new_revision: Option<i64>,
-    /// `success`, or for a gated grant or binding write the gate's outcome
-    /// (`success_widening`, `success_single_actor`).
+    /// `success`: a gated grant or binding write appends its event, with the
+    /// gate's outcome, through [`append_applied_event`] instead.
     outcome: &'static str,
-}
-
-impl Change<'_> {
-    /// The same event with the outcome a gated write's mode gave.
-    fn with_outcome(self, outcome: &'static str) -> Self {
-        Self { outcome, ..self }
-    }
 }
 
 /// Steps 1 and 2 of an instance write: `READ COMMITTED`, then an instance
@@ -2001,21 +1996,34 @@ fn updated_grant(before: &ServiceGrant, changes: &ServiceGrantChanges) -> NewSer
     }
 }
 
-/// The size bound on the answer of the approve of a queued grant write
-/// (`check_grant_answer_size`), which leaves `grant` at `revision`: its
-/// `resource_constraints` measured as the row will read them back, through
-/// `jsonb` (`read_back_jsonb`).
+/// The size bound on the answer of the approve of a queued grant create or
+/// update ([`check_answer_at`]), which writes `resource_constraints`: they
+/// are measured as the row will read them back, through `jsonb`
+/// (`read_back_jsonb`).
 async fn check_grant_answer(
     transaction: &mut Transaction<'_, Postgres>,
     grant: &NewServiceGrant,
+    revision: i64,
+) -> Result<(), AdminWriteError> {
+    let resource_constraints =
+        registry::read_back_jsonb(&mut **transaction, &grant.resource_constraints).await?;
+    check_answer_at(grant, &resource_constraints, revision)
+}
+
+/// The size bound on the answer of the approve of a queued grant write
+/// (`check_grant_answer_size`), which leaves `grant` at `revision` with
+/// `resource_constraints` as the row reads them. A list addition leaves the
+/// stored ones, so passes them as read: converting a stored value through
+/// `jsonb` again could measure it longer than the row answers.
+fn check_answer_at(
+    grant: &NewServiceGrant,
+    resource_constraints: &JsonObject,
     revision: i64,
 ) -> Result<(), AdminWriteError> {
     let valid_until = grant
         .valid_until
         .map(|at| microseconds_since_epoch(at).ok_or_else(time_out_of_range))
         .transpose()?;
-    let resource_constraints =
-        registry::read_back_jsonb(&mut **transaction, &grant.resource_constraints).await?;
     check_grant_answer_size(&RenderedGrant {
         id: &grant.id,
         tenant_id: &grant.tenant_id,
@@ -2025,7 +2033,7 @@ async fn check_grant_answer(
         mode: grant.mode.as_str(),
         scopes: &grant.scopes,
         default_scopes: grant.default_scopes.as_deref(),
-        resource_constraints: &resource_constraints,
+        resource_constraints,
         max_ttl: grant.max_ttl,
         valid_until,
         status: grant.status.as_str(),
@@ -2552,67 +2560,231 @@ fn check_list_grant(before: &ServiceGrant, expected_revision: i64) -> Result<(),
 
 /// Adds the binding `binding_id` to the allowed bindings of the grant
 /// `grant_id` of `tenant_id` at `expected_revision`, and appends
-/// `service_grant.update` in the tenant; the returned row is the grant at
+/// `service_grant.update` in the tenant; the applied row is the grant at
 /// its new revision (one more than `expected_revision`).
 ///
 /// A widening write (D3: "adding an allowed binding to a grant"; the kind
-/// `service_grant_binding_add` of `docs/proposals/workload-admin-routes.md`
-/// is S3c-3a's), gated as [`update_service_grant`] is: after the stored
-/// grant's checks ([`RegistryError::NotFound`],
-/// [`RegistryError::StaleRevision`], an impersonation grant's
-/// [`RegistryError::Guard`]) and the list-set bound (a grant that already
-/// has [`MAX_LIST_SET_MEMBERS`] bindings is [`AdminWriteError::ListSetFull`]),
-/// all before the gate, it takes `acknowledge_widening`, the policy row
-/// `FOR SHARE` and the mode, so it applies only with
-/// `widening_second_approver` off (outcome `success_widening`) or
-/// single-actor with a requester who also holds instance `security_admin`
-/// (`success_single_actor`), and is
-/// [`AdminWriteError::SecondApproverRequired`] otherwise, writing nothing.
-/// Then the tenant must exist and be enabled. The registry writer and the
-/// database check the rest: a binding of the grant's tenant and actor
+/// `service_grant_binding_add` of `docs/proposals/workload-admin-routes.md`),
+/// gated as [`update_service_grant`] is: after the stored grant's checks
+/// ([`RegistryError::NotFound`], [`RegistryError::StaleRevision`], an
+/// impersonation grant's [`RegistryError::Guard`]) and the list-set bound (a
+/// grant that already has [`MAX_LIST_SET_MEMBERS`] bindings is
+/// [`AdminWriteError::ListSetFull`]), all before the gate, it takes
+/// `acknowledge_widening`, the policy row `FOR SHARE` and the mode. Then the
+/// tenant must exist and be enabled, applied or pending. Applied (outcome
+/// `success_widening` with `widening_second_approver` off,
+/// `success_single_actor` single-actor with a requester who also holds
+/// instance `security_admin`): the registry writer and the database check
+/// the rest, an ID of at most 255 bytes
+/// (`service_grant_binding_binding_id_octet_length_check`, the
+/// [`InvariantKind::Check`] refusal), a binding not listed yet
+/// (`service_grant_binding_pkey`, [`RegistryError::AlreadyExists`]) and of
+/// the grant's tenant and actor
 /// (`service_grant_binding_binding_id_fkey`: another tenant's, another
-/// actor's or none is [`RegistryError::Invariant`]), not listed yet
-/// (`service_grant_binding_pkey`, [`RegistryError::AlreadyExists`]). The
-/// binding's status is not checked (a disabled binding authorizes nothing).
-/// The stored grant and the answer are read strictly
-/// ([`registry::get_service_grant`]): a stored `resource_constraints` that
-/// does not decode refuses the addition, unlike the removals.
+/// actor's or none is [`RegistryError::Invariant`]), in that order (the
+/// row's checks and its unique key are checked as the row is inserted, the
+/// foreign key at the end of the statement). The binding's status is not checked (a disabled
+/// binding authorizes nothing). The stored grant and the answer are read
+/// strictly ([`registry::get_service_grant`]): a stored
+/// `resource_constraints` that does not decode refuses the addition, unlike
+/// the removals.
+///
+/// Pending, after the tenant row: the same refusals as reads, in the same
+/// order (an ID over the column's 255 bytes, `check_member_length`; a
+/// binding listed in the stored grant; then the binding locked
+/// `FOR SHARE`, the lock order's step for the bindings an addition names,
+/// `lock_added_binding`: none, or another actor's, is the foreign key's
+/// [`RegistryError::Invariant`]); then a `service_grant_binding_add`
+/// operation of the tenant at `expected_revision`, whose plan holds the
+/// grant's ID, the binding's ID, the stored grant and the stored binding
+/// with its revision (`BindingAddPlan`). An addition whose approve would
+/// answer the grant (with the binding, at the next revision, its
+/// `resource_constraints` as `jsonb` reads it back) over the operation size
+/// bound is the registry's check refusal ([`RegistryError::Invariant`] with
+/// [`InvariantKind::Check`] and no constraint) before anything is written.
 pub async fn add_service_grant_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, grant_id, expected_revision): (&str, &str, i64),
     binding_id: &str,
     acknowledge_widening: bool,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         let target = (tenant_id, grant_id, expected_revision);
         let before = stored_list_grant(transaction, target).await?;
         check_room(before.allowed_binding_ids.len())?;
-        let outcome =
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
-        let revision = registry::add_service_grant_binding(
-            &mut **transaction,
-            tenant_id,
-            grant_id,
-            expected_revision,
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                check_member_length(
+                    binding_id,
+                    "service_grant_binding_binding_id_octet_length_check",
+                )?;
+                if before.allowed_binding_ids.iter().any(|id| id == binding_id) {
+                    return Err(RegistryError::AlreadyExists {
+                        constraint: "service_grant_binding_pkey",
+                    }
+                    .into());
+                }
+                let binding = lock_added_binding(transaction, tenant_id, binding_id)
+                    .await?
+                    .filter(|binding| binding.workload_principal_id == before.actor_principal_id)
+                    .ok_or_else(|| foreign_key("service_grant_binding_binding_id_fkey"))?;
+                let plan = BindingAddPlan::new(&gated.requester.credential_id, &before, &binding)
+                    .ok_or_else(time_out_of_range)?;
+                let mut after = stored_grant(&before);
+                after.allowed_binding_ids.push(binding.id.clone());
+                let revision = expected_revision.saturating_add(1);
+                check_answer_at(&after, &after.resource_constraints, revision)?;
+                let kind = (OperationKind::ServiceGrantBindingAdd, Some(tenant_id));
+                let pending = request_pending(
+                    transaction,
+                    request,
+                    &gated.requester,
+                    kind,
+                    expected_revision,
+                    plan.to_plan(),
+                )
+                .await?;
+                return Ok(Gated::Pending(pending));
+            }
+        };
+        let (row, event) = apply_grant_binding_add(
+            transaction,
+            &gated.requester,
+            (&before, expected_revision),
             binding_id,
         )
         .await?;
-        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
-        let change = changed(
-            GRANT.update,
-            Some(tenant_id),
-            &row.id,
-            expected_revision,
-            revision,
-        );
-        let change = change.with_outcome(outcome);
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row, event })
+        let event = append_applied_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
+}
+
+/// The grant `before` as stored, as the input of a create: every member,
+/// both lists included. A list addition's request measures its answer on
+/// it ([`check_answer_at`]), with the added member.
+fn stored_grant(before: &ServiceGrant) -> NewServiceGrant {
+    NewServiceGrant {
+        id: before.id.clone(),
+        tenant_id: before.tenant_id.clone(),
+        name: before.name.clone(),
+        actor_principal_id: before.actor_principal_id.clone(),
+        target_service_id: before.target_service_id.clone(),
+        mode: before.mode,
+        scopes: before.scopes.clone(),
+        default_scopes: before.default_scopes.clone(),
+        resource_constraints: before.resource_constraints.clone(),
+        max_ttl: before.max_ttl,
+        valid_until: before.valid_until,
+        status: before.status,
+        activation_state: before.activation_state,
+        allowed_binding_ids: before.allowed_binding_ids.clone(),
+        resource_server_ids: before.resource_server_ids.clone(),
+    }
+}
+
+/// The binding `binding_id` of `tenant_id` `FOR SHARE`, read strictly, or
+/// none when the tenant has no such binding: the lock a pending binding
+/// addition's request takes after the tenant row (so that a binding delete
+/// waits for it, or it for the delete), and its approve again, after the
+/// tenant row and before the grant (`principal_binding` before
+/// `service_grant`, the `0005` order).
+pub(crate) async fn lock_added_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    binding_id: &str,
+) -> Result<Option<PrincipalBinding>, AdminWriteError> {
+    let ids = [binding_id.to_owned()];
+    let bindings =
+        registry::lock_principal_bindings_shared(&mut **transaction, tenant_id, &ids).await?;
+    Ok(bindings.into_iter().next())
+}
+
+/// The assignment of `resource_server_id` to `tenant_id` `FOR SHARE` (the
+/// mode of the `0010` guard), read strictly, or none when the tenant has no
+/// such assignment: the lock a pending audience addition's request takes
+/// after the tenant row, and its approve again, after the tenant row and
+/// before the grant (`audience_tenant_assignment` before `service_grant`,
+/// the `0005` order).
+pub(crate) async fn lock_added_assignment(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    resource_server_id: &str,
+) -> Result<Option<AudienceTenantAssignment>, AdminWriteError> {
+    Ok(registry::lock_audience_tenant_assignment_shared(
+        &mut **transaction,
+        tenant_id,
+        resource_server_id,
+    )
+    .await?)
+}
+
+/// The list statement of a grant binding addition, applied at once or at
+/// the approve of a `service_grant_binding_add`: `binding_id` added to the
+/// grant `before` at `expected_revision` by the registry's compare-and-set,
+/// the grant read again strictly ([`registry::get_service_grant`]), and its
+/// `service_grant.update` event, unstamped. Authorizes, gates and appends
+/// nothing: the direct write and the approve do.
+pub(crate) async fn apply_grant_binding_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    (before, expected_revision): (&ServiceGrant, i64),
+    binding_id: &str,
+) -> Result<(ServiceGrant, UnstampedEvent), AdminWriteError> {
+    let revision = registry::add_service_grant_binding(
+        &mut **transaction,
+        &before.tenant_id,
+        &before.id,
+        expected_revision,
+        binding_id,
+    )
+    .await?;
+    let row =
+        registry::get_service_grant(&mut **transaction, &before.tenant_id, &before.id).await?;
+    let event = grant_event(
+        requester,
+        GRANT.update,
+        &row,
+        Some(expected_revision),
+        Some(revision),
+    );
+    Ok((row, event))
+}
+
+/// The list statement of a grant audience addition, applied at once or at
+/// the approve of a `service_grant_audience_add`, as
+/// [`apply_grant_binding_add`]: `resource_server_id` added to the grant
+/// `before` at `expected_revision`, the grant read again strictly, and its
+/// `service_grant.update` event, unstamped.
+pub(crate) async fn apply_grant_audience_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    (before, expected_revision): (&ServiceGrant, i64),
+    resource_server_id: &str,
+) -> Result<(ServiceGrant, UnstampedEvent), AdminWriteError> {
+    let revision = registry::add_service_grant_resource_server(
+        &mut **transaction,
+        &before.tenant_id,
+        &before.id,
+        expected_revision,
+        resource_server_id,
+    )
+    .await?;
+    let row =
+        registry::get_service_grant(&mut **transaction, &before.tenant_id, &before.id).await?;
+    let event = grant_event(
+        requester,
+        GRANT.update,
+        &row,
+        Some(expected_revision),
+        Some(revision),
+    );
+    Ok((row, event))
 }
 
 /// Removes the binding `binding_id` from the allowed bindings of the grant
@@ -2672,58 +2844,143 @@ pub async fn remove_service_grant_binding(
 
 /// Adds the audience `resource_server_id` to the grant `grant_id` of
 /// `tenant_id` at `expected_revision`, and appends `service_grant.update`
-/// in the tenant; the returned row is the grant at its new revision.
+/// in the tenant; the applied row is the grant at its new revision.
 ///
 /// A widening write gated as a grant update (R1, the user, 2026-12-04; the
-/// kind `service_grant_audience_add` is S3c-3a's), with the steps, the
-/// order and the outcomes of [`add_service_grant_binding`]: the stored
-/// grant's checks and the list-set bound (a grant that already has
-/// [`MAX_LIST_SET_MEMBERS`] audiences is [`AdminWriteError::ListSetFull`])
-/// before the gate, then the gate, then an enabled tenant, the grant read
-/// strictly as there. The registry
-/// writer and the database check the rest: an audience assigned to the
-/// tenant (`service_grant_resource_server_assignment_fkey`,
+/// kind `service_grant_audience_add`), with the steps, the order and the
+/// outcomes of [`add_service_grant_binding`]: the stored grant's checks and
+/// the list-set bound (a grant that already has [`MAX_LIST_SET_MEMBERS`]
+/// audiences is [`AdminWriteError::ListSetFull`]) before the gate, then the
+/// gate, then an enabled tenant, the grant read strictly as there. Applied,
+/// the registry writer and the database check the rest, in this order: an
+/// ID of at most 255 bytes
+/// (`service_grant_resource_server_server_id_octet_length_check`), not
+/// listed yet (`service_grant_resource_server_pkey`,
+/// [`RegistryError::AlreadyExists`], also when its assignment has been
+/// disabled since), an audience assigned to the tenant
+/// (`service_grant_resource_server_assignment_fkey`,
 /// [`RegistryError::Invariant`]) by an enabled assignment (the `0010`
 /// guard, [`RegistryError::Invariant`] with
 /// `service_grant_resource_server_assignment_active`, which locks the
-/// assignment `FOR SHARE` until the transaction ends), not listed yet
-/// (`service_grant_resource_server_pkey`, [`RegistryError::AlreadyExists`]).
+/// assignment `FOR SHARE` until the transaction ends).
+///
+/// Pending, after the tenant row: the same refusals as reads, in the same
+/// order (an ID over 255 bytes; an audience listed in the stored grant;
+/// then the assignment locked
+/// `FOR SHARE`, `lock_added_assignment`: none is the foreign key's
+/// [`RegistryError::Invariant`], a disabled one the `0010` guard's); then a
+/// `service_grant_audience_add` operation of the tenant at
+/// `expected_revision`, whose plan holds the grant's ID, the resource
+/// server's ID, the stored grant and the stored assignment with its
+/// revision (`AudienceAddPlan`), bounded by the grant its approve would
+/// answer as [`add_service_grant_binding`]'s is.
 pub async fn add_service_grant_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, grant_id, expected_revision): (&str, &str, i64),
     resource_server_id: &str,
     acknowledge_widening: bool,
-) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+) -> Result<Gated<Audited<ServiceGrant>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         let target = (tenant_id, grant_id, expected_revision);
         let before = stored_list_grant(transaction, target).await?;
         check_room(before.resource_server_ids.len())?;
-        let outcome =
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
-        let revision = registry::add_service_grant_resource_server(
-            &mut **transaction,
-            tenant_id,
-            grant_id,
-            expected_revision,
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                check_member_length(
+                    resource_server_id,
+                    "service_grant_resource_server_server_id_octet_length_check",
+                )?;
+                if before
+                    .resource_server_ids
+                    .iter()
+                    .any(|id| id == resource_server_id)
+                {
+                    return Err(RegistryError::AlreadyExists {
+                        constraint: "service_grant_resource_server_pkey",
+                    }
+                    .into());
+                }
+                let assignment = lock_added_assignment(transaction, tenant_id, resource_server_id)
+                    .await?
+                    .ok_or_else(|| foreign_key("service_grant_resource_server_assignment_fkey"))?;
+                check_assignment_active(&assignment)?;
+                let plan =
+                    AudienceAddPlan::new(&gated.requester.credential_id, &before, &assignment)
+                        .ok_or_else(time_out_of_range)?;
+                let mut after = stored_grant(&before);
+                after
+                    .resource_server_ids
+                    .push(assignment.resource_server_id.clone());
+                let revision = expected_revision.saturating_add(1);
+                check_answer_at(&after, &after.resource_constraints, revision)?;
+                let kind = (OperationKind::ServiceGrantAudienceAdd, Some(tenant_id));
+                let pending = request_pending(
+                    transaction,
+                    request,
+                    &gated.requester,
+                    kind,
+                    expected_revision,
+                    plan.to_plan(),
+                )
+                .await?;
+                return Ok(Gated::Pending(pending));
+            }
+        };
+        let (row, event) = apply_grant_audience_add(
+            transaction,
+            &gated.requester,
+            (&before, expected_revision),
             resource_server_id,
         )
         .await?;
-        let row = registry::get_service_grant(&mut **transaction, tenant_id, grant_id).await?;
-        let change = changed(
-            GRANT.update,
-            Some(tenant_id),
-            &row.id,
-            expected_revision,
-            revision,
-        );
-        let change = change.with_outcome(outcome);
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row, event })
+        let event = append_applied_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
+}
+
+/// The `0004` length check of a list row's member column, as a read: the
+/// pending request of a list addition refuses a member ID over 255 bytes
+/// as the direct write's insert does, with the registry's
+/// [`InvariantKind::Check`] naming `constraint` (400 `invalid_request`).
+/// The insert checks the row before its unique key and its foreign key, so
+/// this comes before the listed and the stored object's refusals; a
+/// member listed in a stored grant is never that long.
+fn check_member_length(member: &str, constraint: &'static str) -> Result<(), AdminWriteError> {
+    if member.len() <= MAX_MEMBER_ID_BYTES {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: Some(constraint),
+        }
+        .into())
+    }
+}
+
+/// The `0004` bound of a list row's member ID, in bytes.
+const MAX_MEMBER_ID_BYTES: usize = 255;
+
+/// The `0010` guard's refusal of a grant audience whose assignment is not
+/// enabled ([`InvariantKind::AssignmentActive`],
+/// `service_grant_resource_server_assignment_active`), as a read: the
+/// pending request of an audience addition (a grant create's reads,
+/// [`check_grant_references`], give the same refusal).
+fn check_assignment_active(assignment: &AudienceTenantAssignment) -> Result<(), AdminWriteError> {
+    if assignment.status == Status::Enabled {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::AssignmentActive,
+            constraint: Some("service_grant_resource_server_assignment_active"),
+        }
+        .into())
+    }
 }
 
 /// Removes the audience `resource_server_id` from the grant `grant_id` of

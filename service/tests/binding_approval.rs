@@ -19,7 +19,8 @@
 //! request refused in a disabled tenant, before its own reads and its
 //! predicate check, and a pending create refused by its own reads, each
 //! queuing nothing; the delete's references (a real pending
-//! `service_grant_create` naming the binding, at the request and between
+//! `service_grant_create` naming the binding, and a real pending
+//! `service_grant_binding_add` of it, each at the request and between
 //! the request and the approve; the delete's own operation and a pending
 //! update or delete of the same binding never count); and the lock order
 //! through the real request and approve: the tenant row `FOR SHARE` once,
@@ -63,10 +64,10 @@ use skyoauth_service::{
             self, ActivationState, AdminRole, AdministrativeOperation, AssertionProfile,
             AuditActor, BindingProfile, BootstrapRequest, ChainVerdict, GrantMode, JsonObject,
             NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAudienceTenantAssignment,
-            NewPrincipal, NewPrincipalBinding, NewResourceServer, NewTenant, NewTrustSource,
-            PrincipalBinding, PrincipalBindingChanges, PrincipalKind, Profile, RegistryError,
-            ReplayMode, Status, TrustSourceKind, bootstrap_instance, lock_administrative_operation,
-            verify_audit_chain,
+            NewPrincipal, NewPrincipalBinding, NewResourceServer, NewServiceGrant, NewTenant,
+            NewTrustSource, PrincipalBinding, PrincipalBindingChanges, PrincipalKind, Profile,
+            RegistryError, ReplayMode, Status, TrustSourceKind, bootstrap_instance,
+            lock_administrative_operation, verify_audit_chain,
         },
     },
 };
@@ -1668,6 +1669,113 @@ async fn a_pending_grant_create_holds_the_binding_against_its_delete() {
     )
     .await;
     revoke(&pool, true, KEY_TRUST_A, &grant).await.unwrap();
+    let row = applied_binding(approve(&pool, KEY_SEC2, &prepared, &echo(&delete), 10).await);
+    assert_eq!(row.id, "bnd_off");
+    assert_eq!(binding(&pool, "bnd_off").await, None);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The stored grant `grt_<n>` of `wld_1` in `ten_a` as [`grant_naming`]
+/// gives it, written in SQL through the test-support writer: the grant a
+/// binding addition adds to.
+async fn seed_grant(pool: &PgPool, n: u32, binding: &str) -> String {
+    let id = format!("grt_{n}");
+    let create = grant_naming(&format!("grant-{n}"), binding);
+    let grant = NewServiceGrant {
+        id: id.clone(),
+        tenant_id: "ten_a".into(),
+        name: create.name,
+        actor_principal_id: create.actor_principal_id,
+        target_service_id: create.target_service_id,
+        mode: create.mode,
+        scopes: create.scopes,
+        default_scopes: create.default_scopes,
+        resource_constraints: create.resource_constraints,
+        max_ttl: create.max_ttl,
+        valid_until: create.valid_until,
+        status: create.status,
+        activation_state: create.activation_state,
+        allowed_binding_ids: create.allowed_binding_ids,
+        resource_server_ids: create.resource_server_ids,
+    };
+    registry::test_support::create_service_grant(pool, &grant)
+        .await
+        .unwrap();
+    id
+}
+
+/// A pending `service_grant_binding_add` of `binding` to the grant
+/// `grant_id` at its stored revision, requested by [`KEY_TRUST_A`] through
+/// the real addition, acknowledged.
+async fn pending_binding_add(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    grant_id: &str,
+    binding: &str,
+) -> String {
+    let request = AdminRequest {
+        public_identity: KEY_TRUST_A,
+        ids,
+        now: at(5),
+    };
+    let revision = registry::get_service_grant(pool, "ten_a", grant_id)
+        .await
+        .unwrap()
+        .revision;
+    let mut transaction = pool.begin().await.unwrap();
+    let target = ("ten_a", grant_id, revision);
+    let result =
+        admin::add_service_grant_binding(&mut transaction, &request, target, binding, true).await;
+    transaction.commit().await.unwrap();
+    match result {
+        Ok(Gated::Pending(pending)) => {
+            assert_eq!(pending.kind, OperationKind::ServiceGrantBindingAdd);
+            pending.id
+        }
+        other => panic!("binding addition not pending: {other:?}"),
+    }
+}
+
+/// [`a_pending_grant_create_holds_the_binding_against_its_delete`] with a
+/// real pending `service_grant_binding_add` naming the binding (its plan's
+/// `binding_id`) in place of the grant create: it refuses the delete's
+/// request (`Guard`, 409 `conflict`, nothing queued); once it is
+/// cancelled the delete goes pending; an addition of the binding requested
+/// after the delete makes the delete's approve 409 `not_approvable`
+/// (`Guard` inside `Binding`), nothing written and the delete still
+/// pending; once that addition is cancelled too, the approve applies. An
+/// addition of another binding is no reference.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_binding_add_holds_the_binding_against_its_delete() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(11);
+    let grant = seed_grant(&pool, 1, "bnd_1").await;
+    // An addition of another binding names `bnd_off2`, not `bnd_off`.
+    pending_binding_add(&pool, &ids, &grant, "bnd_off2").await;
+    let add = pending_binding_add(&pool, &ids, &grant, "bnd_off").await;
+    let before = snapshot(&pool).await;
+    let result = submit(&pool, KEY_TRUST_A, &ids, &Write::Delete("bnd_off"), true).await;
+    assert_eq!(
+        wire(&from_admin_write(result.as_ref().unwrap_err())),
+        (409, "conflict")
+    );
+    refused(result, "Registry(Guard)");
+    assert_eq!(snapshot(&pool).await, before);
+    revoke(&pool, true, KEY_TRUST_A, &add).await.unwrap();
+
+    let delete = pending(&pool, &ids, &Write::Delete("bnd_off")).await;
+    let prepared = prepare(&pool, KEY_SEC2, &delete.id).await.unwrap();
+    let add = pending_binding_add(&pool, &ids, &grant, "bnd_off").await;
+    assert_refused_and_pending(
+        &pool,
+        &[(&delete, &prepared)],
+        "Binding(Registry(Guard))",
+        (409, "not_approvable"),
+    )
+    .await;
+    revoke(&pool, true, KEY_TRUST_A, &add).await.unwrap();
     let row = applied_binding(approve(&pool, KEY_SEC2, &prepared, &echo(&delete), 10).await);
     assert_eq!(row.id, "bnd_off");
     assert_eq!(binding(&pool, "bnd_off").await, None);

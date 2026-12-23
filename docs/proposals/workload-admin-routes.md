@@ -398,7 +398,12 @@ and `prior` (the stored values of the members `changed` names); a
 delete's object ID and the stored object (**pick**, for the reason
 below); an add's parent ID and member ID, with the parent grant's stored
 object and, for `service_grant_binding_add`, the binding's stored object
-and its revision; and a create's referenced objects, which the approver
+and its revision (`binding_id`, `PLAN_BINDING_ID`, the member the binding
+delete's reference check reads), for `service_grant_audience_add`
+(`resource_server_id`), the stored assignment of that resource server to
+the tenant and its revision (as built: `operation/grant_plan.rs`,
+`BindingAddPlan` and `AudienceAddPlan`; read strictly, never as a
+rendered row); and a create's referenced objects, which the approver
 cannot read either: `principal_binding_create` carries the stored trust
 source and the stored workload principal it names, and
 `service_grant_create` the stored bindings of `allowed_binding_ids`, the
@@ -453,7 +458,8 @@ A queued grant create or update is bounded a second time, by the grant its
 approve will answer, under the same limit and refused the same way: an
 update's plan holds neither of the grant's two lists, which the answer does.
 `resource_constraints` is measured as `jsonb` reads it back, in which a
-number may be longer than it was written.
+number may be longer than it was written. A list addition leaves the stored
+constraints, so it measures them as read.
 
 A binding create's plan carries its trust source's `proof_bounds` as the text
 PostgreSQL prints, with exponents written out. A stored source whose bounds
@@ -794,7 +800,7 @@ said; each adds partial tests.
 | S3c-0 | the two-connection test of [The pending path](#the-pending-path), "Locks", beside the README's lock tests | none |
 | S3c-1 | `service/tests/admin_principal_binding.rs` (new): every writer's authorization, tenant rule, revision, audit event, gate modes (a single-actor `trust_admin` without instance `security_admin`: `SecondApproverRequired`), delete guard, foreign key and each reference of the delete | A37 (a predicate removal through the audited write), A29 (crossed references), A48 |
 | S3c-2 | `service/tests/admin_grant_list_set.rs` (new): add and remove, the last binding at commit, the `0010` assignment rule, an impersonation grant's sets, the list-set bound, the gate modes | A25, A43, A48 |
-| S3c-3a, S3c-3b | `operation/mod.rs` unit (kinds, `ALL`, `requester_role`); each plan module's shape tests (a `resource_constraints` holding a fraction is stored as text and digests); `service/tests/grant_approval.rs` and `binding_approval.rs` (new): pending, approve, stale plans, a plan's stored object moved (`not_approvable`) or unequal at its revision (`PlanIntegrity`), tenant disabled at approve, self-approval, cancel, reject; for the binding delete, a reference that appears between the request and the approve (a pending `service_grant_binding_add` naming the binding, requested after the delete: the approve is 409 `not_approvable` and the operation stays pending; once that addition is cancelled the approve applies), and the delete's own operation never counted; the two-connection test of S3c-0 through the real request and approve | A48 |
+| S3c-3a, S3c-3b | `operation/mod.rs` unit (kinds, `ALL`, `requester_role`); each plan module's shape tests (a `resource_constraints` holding a fraction is stored as text and digests); `service/tests/grant_approval.rs` and `binding_approval.rs` (new): pending, approve, stale plans, a plan's stored object moved (`not_approvable`) or unequal at its revision (`PlanIntegrity`), tenant disabled at approve, self-approval, cancel, reject; for the binding delete, a reference that appears between the request and the approve (a pending `service_grant_binding_add` naming the binding, requested after the delete: the approve is 409 `not_approvable` and the operation stays pending; once that addition is cancelled the approve applies), and the delete's own operation never counted; the two-connection test of S3c-0 through the real request and approve; `service/tests/grant_list_set_approval.rs` (new, with the two list-addition kinds): the same for `service_grant_binding_add` and `service_grant_audience_add`, the request's refusals in the direct write's order, the tenant-first lock order at the request and the approve, and the operation and answer size bound at the request | A48 |
 | S10a-* | `service/tests/admin_http_<family>.rs` (new, one per family, as `admin_http_egress.rs`): every status of the tables above, the parent check, the page rule; `admin_http/error.rs` unit for new `ApprovalError` arms; `service/tests/admin_http_write_timeouts.rs` and `admin_http_writes.rs`, whose route lists are checked against `ADMIN_WRITE_ROUTES` | A22 (the refusals of every new route), A49 (cross-tenant reads), A48 (the chain over the wire) |
 | S10b-* | `operator/src/remote/*/tests.rs`, `operator/tests/remote/*` and `operator/tests/cli/remote_<family>*.rs`, as S9b | A22, A48 with the built binary |
 

@@ -320,10 +320,10 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // The gate is on and no grant or binding operation kind exists (the
-        // operator writes go pending since S5c, the egress create and enable
-        // since their kinds), so a grant or binding write cannot proceed in
-        // this state (a conflict with the instance policy).
+        // The gate is on and the write has no operation kind to go pending
+        // in (a conflict with the instance policy). No write returns it since
+        // every gated write has its kind (the grant list additions last,
+        // S3c-3a).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
         // The list-set bound (`docs/proposals/workload-admin-routes.md`,
         // "Conventions every new route keeps"): a create's input over it is

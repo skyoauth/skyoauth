@@ -1,6 +1,7 @@
-//! The plans of the three grant kinds (`docs/proposals/workload-admin-routes.md`,
-//! "Plans"): what a pending `service_grant_create`, `service_grant_update`
-//! or `service_grant_delete` stores, written by [`crate::admin`]'s gated
+//! The plans of the five grant kinds (`docs/proposals/workload-admin-routes.md`,
+//! "Plans"): what a pending `service_grant_create`, `service_grant_update`,
+//! `service_grant_delete`, `service_grant_binding_add` or
+//! `service_grant_audience_add` stores, written by [`crate::admin`]'s gated
 //! grant writes from typed input and the stored rows, and read back by the
 //! approve. Each plan holds exactly its members, with their JSON types; a
 //! stored plan of any other shape is [`super::ApprovalError::PlanIntegrity`]
@@ -14,11 +15,14 @@
 //! `resource_server_ids` and the service principal `target_service_id`
 //! names (`null` for a direct grant); an update the stored values of the
 //! members it changes (`prior`, beside `changed`); a delete the stored
-//! grant. A stored object is the object as its read renders it (members
-//! named as the registry's fields, times as integer microseconds since the
-//! Unix epoch, enumerations by their stored names), but for its free-form
-//! JSON: a grant's `resource_constraints`, in the new members, in `prior`
-//! and in a stored grant, and a resource server's `constraint_versions` are
+//! grant; a list addition the stored grant and the stored object it adds
+//! (a binding addition the binding, an audience addition the assignment of
+//! the resource server to the tenant). A stored object is the object as
+//! its read renders it (members named as the registry's fields, times as
+//! integer microseconds since the Unix epoch, enumerations by their stored
+//! names), but for its free-form JSON: a grant's `resource_constraints`,
+//! in the new members, in `prior` and in a stored grant, and the
+//! `constraint_versions` of a resource server and of an assignment are
 //! stored as their JSON text (a JSON string, `serde_json`'s compact form,
 //! members sorted byte-wise), as a source plan stores `proof_bounds`
 //! ([`super::source_plan`]): the canonical digest accepts no number but an
@@ -27,7 +31,8 @@
 //! is integer microseconds or `null`.
 //!
 //! The expected revision is the envelope's (`expected_revision`: 0 for a
-//! create, the grant's for an update or a delete), not a member. The
+//! create, the grant's for an update, a delete or a list addition), not a
+//! member: a list addition's stored grant carries it as its `revision`. The
 //! tenant is the operation's, not a member either; the stored objects of a
 //! tenant name it. Whether the stored objects still are what the plan
 //! carries is the approve's check: another revision is a moved object (409
@@ -50,16 +55,16 @@ use super::digest::{from_microseconds, microseconds_since_epoch};
 // The ID rule of the operator plans: non-empty, at most the `0005` bound.
 use super::operator_plan::id;
 use crate::persistence::registry::{
-    ActivationState, EARLIEST_MICROSECONDS, GrantMode, JsonObject, LATEST_MICROSECONDS,
-    NewServiceGrant, Principal, PrincipalBinding, ResourceServer, ServiceGrant,
-    ServiceGrantChanges, Status, floor_to_microsecond,
+    ActivationState, AudienceTenantAssignment, EARLIEST_MICROSECONDS, GrantMode, JsonObject,
+    LATEST_MICROSECONDS, NewServiceGrant, Principal, PrincipalBinding, ResourceServer,
+    ServiceGrant, ServiceGrantChanges, Status, floor_to_microsecond,
 };
 
 /// The member of a `service_grant_create` plan that lists the bindings the
 /// grant allows, an array of binding IDs.
 pub(crate) const PLAN_ALLOWED_BINDING_IDS: &str = "allowed_binding_ids";
 
-/// The member of a `service_grant_binding_add` plan (S3c-3a's next kind)
+/// The member of a `service_grant_binding_add` plan ([`BindingAddPlan`])
 /// that names the binding it adds. The plans of the three binding kinds
 /// ([`super::binding_plan`]) name the binding they write by it too; the
 /// reference check reads it only in a `service_grant_binding_add`'s plan,
@@ -97,6 +102,10 @@ const ALLOWED_PROFILES: &str = "allowed_profiles";
 const CONSTRAINT_VERSIONS: &str = "constraint_versions";
 const KIND: &str = "kind";
 const CREATED_AT: &str = "created_at";
+const BINDING: &str = "binding";
+const RESOURCE_SERVER_ID: &str = "resource_server_id";
+const ASSIGNMENT: &str = "assignment";
+const ALLOWED_SCOPES: &str = "allowed_scopes";
 
 /// The eight mutable members of a grant ([`ServiceGrantChanges`]), sorted
 /// byte-wise: the names an update plan's `changed` may hold.
@@ -289,6 +298,62 @@ fn read_resource_server(object: &JsonObject) -> Option<ResourceServer> {
         revision: read_revision(object.get(REVISION)?)?,
     };
     (resource_server_object(&server) == *object).then_some(server)
+}
+
+/// The stored audience tenant assignment as a plan carries it,
+/// `constraint_versions` as its JSON text, as [`resource_server_object`]
+/// writes a resource server's.
+pub(crate) fn assignment_object(assignment: &AudienceTenantAssignment) -> JsonObject {
+    let profiles = assignment
+        .allowed_profiles
+        .iter()
+        .map(|profile| Value::String(profile.as_str().into()))
+        .collect();
+    JsonObject::from_iter([
+        (ID.into(), Value::String(assignment.id.clone())),
+        (
+            RESOURCE_SERVER_ID.into(),
+            Value::String(assignment.resource_server_id.clone()),
+        ),
+        (
+            TENANT_ID.into(),
+            Value::String(assignment.tenant_id.clone()),
+        ),
+        (ALLOWED_PROFILES.into(), Value::Array(profiles)),
+        (ALLOWED_SCOPES.into(), texts(&assignment.allowed_scopes)),
+        (
+            CONSTRAINT_VERSIONS.into(),
+            Value::String(Value::Array(assignment.constraint_versions.clone()).to_string()),
+        ),
+        (
+            STATUS.into(),
+            Value::String(assignment.status.as_str().into()),
+        ),
+        (REVISION.into(), Value::from(assignment.revision)),
+    ])
+}
+
+/// A stored assignment of a plan, or `None` when `object` is not exactly
+/// what [`assignment_object`] renders.
+fn read_assignment(object: &JsonObject) -> Option<AudienceTenantAssignment> {
+    let text = |name: &str| object.get(name)?.as_str().map(str::to_owned);
+    let allowed_profiles = read_texts(object.get(ALLOWED_PROFILES)?)?
+        .iter()
+        .map(|profile| profile.parse().ok())
+        .collect::<Option<_>>()?;
+    let constraint_versions =
+        serde_json::from_str(object.get(CONSTRAINT_VERSIONS)?.as_str()?).ok()?;
+    let assignment = AudienceTenantAssignment {
+        id: text(ID)?,
+        resource_server_id: text(RESOURCE_SERVER_ID)?,
+        tenant_id: text(TENANT_ID)?,
+        allowed_profiles,
+        allowed_scopes: read_texts(object.get(ALLOWED_SCOPES)?)?,
+        constraint_versions,
+        status: text(STATUS)?.parse().ok()?,
+        revision: read_revision(object.get(REVISION)?)?,
+    };
+    (assignment_object(&assignment) == *object).then_some(assignment)
 }
 
 /// The stored principal as a plan carries it, or `None` when its
@@ -960,6 +1025,158 @@ impl DeleteGrantPlan {
             requester_credential_id: plan.get(PLAN_REQUESTER_CREDENTIAL_ID)?.as_str()?.into(),
             grant_id,
             grant: grant.clone(),
+        })
+    }
+}
+
+/// The plan of a `service_grant_binding_add`: the requester's credential,
+/// the grant's ID, the binding's ID ([`PLAN_BINDING_ID`]), the stored grant
+/// ([`grant_object`], at the operation's `expected_revision`) and the
+/// stored binding ([`binding_object`], with its revision), five members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindingAddPlan {
+    pub(crate) requester_credential_id: String,
+    pub(crate) grant_id: String,
+    pub(crate) binding_id: String,
+    pub(crate) grant: JsonObject,
+    pub(crate) binding: JsonObject,
+}
+
+impl BindingAddPlan {
+    /// The plan of the addition of the stored `binding` to the stored grant
+    /// `grant` by the credential `requester_credential_id`; `None` when the
+    /// grant's `valid_until` is outside the `0007` range (a row the
+    /// registry reads never is).
+    pub(crate) fn new(
+        requester_credential_id: &str,
+        grant: &ServiceGrant,
+        binding: &PrincipalBinding,
+    ) -> Option<Self> {
+        Some(Self {
+            requester_credential_id: requester_credential_id.into(),
+            grant_id: grant.id.clone(),
+            binding_id: binding.id.clone(),
+            grant: grant_object(grant)?,
+            binding: binding_object(binding),
+        })
+    }
+
+    pub(crate) fn to_plan(&self) -> JsonObject {
+        JsonObject::from_iter([
+            (
+                PLAN_REQUESTER_CREDENTIAL_ID.into(),
+                Value::String(self.requester_credential_id.clone()),
+            ),
+            (GRANT_ID.into(), Value::String(self.grant_id.clone())),
+            (
+                PLAN_BINDING_ID.into(),
+                Value::String(self.binding_id.clone()),
+            ),
+            (GRANT.into(), Value::Object(self.grant.clone())),
+            (BINDING.into(), Value::Object(self.binding.clone())),
+        ])
+    }
+
+    /// The plan of a stored binding addition, or `None` when it is not
+    /// exactly the five members with their types: the grant a rendered
+    /// grant whose ID is `grant_id`, the binding a rendered binding whose ID
+    /// is `binding_id`.
+    pub(crate) fn from_plan(plan: &JsonObject) -> Option<Self> {
+        if plan.len() != 5 {
+            return None;
+        }
+        let grant_id = id(plan, GRANT_ID)?;
+        let binding_id = id(plan, PLAN_BINDING_ID)?;
+        let grant = read_object(plan.get(GRANT)?)?;
+        let binding = read_object(plan.get(BINDING)?)?;
+        if read_grant(grant)?.id != grant_id || read_binding(binding)?.id != binding_id {
+            return None;
+        }
+        Some(Self {
+            requester_credential_id: plan.get(PLAN_REQUESTER_CREDENTIAL_ID)?.as_str()?.into(),
+            grant_id,
+            binding_id,
+            grant: grant.clone(),
+            binding: binding.clone(),
+        })
+    }
+}
+
+/// The plan of a `service_grant_audience_add`: the requester's credential,
+/// the grant's ID, the resource server's ID, the stored grant
+/// ([`grant_object`], at the operation's `expected_revision`) and the
+/// stored assignment of that resource server to the grant's tenant
+/// ([`assignment_object`], with its revision), five members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AudienceAddPlan {
+    pub(crate) requester_credential_id: String,
+    pub(crate) grant_id: String,
+    pub(crate) resource_server_id: String,
+    pub(crate) grant: JsonObject,
+    pub(crate) assignment: JsonObject,
+}
+
+impl AudienceAddPlan {
+    /// The plan of the addition of the audience of the stored `assignment`
+    /// to the stored grant `grant` by the credential
+    /// `requester_credential_id`; `None` when the grant's `valid_until` is
+    /// outside the `0007` range (a row the registry reads never is).
+    pub(crate) fn new(
+        requester_credential_id: &str,
+        grant: &ServiceGrant,
+        assignment: &AudienceTenantAssignment,
+    ) -> Option<Self> {
+        Some(Self {
+            requester_credential_id: requester_credential_id.into(),
+            grant_id: grant.id.clone(),
+            resource_server_id: assignment.resource_server_id.clone(),
+            grant: grant_object(grant)?,
+            assignment: assignment_object(assignment),
+        })
+    }
+
+    pub(crate) fn to_plan(&self) -> JsonObject {
+        JsonObject::from_iter([
+            (
+                PLAN_REQUESTER_CREDENTIAL_ID.into(),
+                Value::String(self.requester_credential_id.clone()),
+            ),
+            (GRANT_ID.into(), Value::String(self.grant_id.clone())),
+            (
+                RESOURCE_SERVER_ID.into(),
+                Value::String(self.resource_server_id.clone()),
+            ),
+            (GRANT.into(), Value::Object(self.grant.clone())),
+            (ASSIGNMENT.into(), Value::Object(self.assignment.clone())),
+        ])
+    }
+
+    /// The plan of a stored audience addition, or `None` when it is not
+    /// exactly the five members with their types: the grant a rendered
+    /// grant whose ID is `grant_id`, the assignment a rendered assignment
+    /// of `resource_server_id` to the grant's tenant.
+    pub(crate) fn from_plan(plan: &JsonObject) -> Option<Self> {
+        if plan.len() != 5 {
+            return None;
+        }
+        let grant_id = id(plan, GRANT_ID)?;
+        let resource_server_id = id(plan, RESOURCE_SERVER_ID)?;
+        let grant = read_object(plan.get(GRANT)?)?;
+        let assignment = read_object(plan.get(ASSIGNMENT)?)?;
+        let stored_grant = read_grant(grant)?;
+        let stored_assignment = read_assignment(assignment)?;
+        if stored_grant.id != grant_id
+            || stored_assignment.resource_server_id != resource_server_id
+            || stored_assignment.tenant_id != stored_grant.tenant_id
+        {
+            return None;
+        }
+        Some(Self {
+            requester_credential_id: plan.get(PLAN_REQUESTER_CREDENTIAL_ID)?.as_str()?.into(),
+            grant_id,
+            resource_server_id,
+            grant: grant.clone(),
+            assignment: assignment.clone(),
         })
     }
 }
@@ -1656,5 +1873,211 @@ mod tests {
             edit(&mut plan);
             assert_eq!(DeleteGrantPlan::from_plan(&plan), None, "edit {n}");
         }
+    }
+
+    fn assignment(resource_server_id: &str) -> AudienceTenantAssignment {
+        AudienceTenantAssignment {
+            id: format!("ata_{resource_server_id}"),
+            resource_server_id: resource_server_id.into(),
+            tenant_id: "ten_a".into(),
+            allowed_profiles: vec![Profile::Wif],
+            allowed_scopes: strings(&["read"]),
+            constraint_versions: vec![json!({"weight": 0.5, "version": 1})],
+            status: Status::Enabled,
+            revision: 6,
+        }
+    }
+
+    /// A binding addition's plan holds its five members: the grant's and
+    /// the binding's IDs, the stored grant (both lists, its revision,
+    /// `resource_constraints` as text) and the stored binding with its
+    /// revision. It digests, though the constraints hold fractions, and
+    /// reads back to itself.
+    #[test]
+    fn a_binding_add_plan_holds_the_grant_and_the_binding() {
+        let plan = BindingAddPlan::new("crd_1", &stored_grant(), &binding("bnd_2")).unwrap();
+        let text = plan.to_plan();
+        assert_eq!(
+            names(&text),
+            [
+                "binding",
+                "binding_id",
+                "grant",
+                "grant_id",
+                "requester_credential_id",
+            ]
+        );
+        assert_eq!(
+            (&text["grant_id"], &text[PLAN_BINDING_ID]),
+            (&json!("grt_1"), &json!("bnd_2"))
+        );
+        assert_eq!(
+            Value::Object(grant_object(&stored_grant()).unwrap()),
+            text["grant"]
+        );
+        assert_eq!(text["grant"]["allowed_binding_ids"], json!(["bnd_1"]));
+        assert_eq!(text["grant"]["revision"], json!(5));
+        assert_eq!(
+            text["grant"]["resource_constraints"],
+            json!(r#"{"a":[1,2.25,"x"],"z":{"ratio":1.5}}"#)
+        );
+        assert_eq!(
+            text["binding"],
+            Value::Object(binding_object(&binding("bnd_2")))
+        );
+        assert_eq!(text["binding"]["revision"], json!(2));
+        canonical_plan(&text).unwrap();
+        assert_eq!(BindingAddPlan::from_plan(&text), Some(plan));
+    }
+
+    /// A stored binding addition plan of any other shape is refused: a
+    /// member missing or extra, an ID that is not the stored object's, a
+    /// stored object not exactly as rendered.
+    #[test]
+    fn a_binding_add_plan_of_another_shape_is_refused() {
+        let good = BindingAddPlan::new("crd_1", &stored_grant(), &binding("bnd_2"))
+            .unwrap()
+            .to_plan();
+        let edits: Vec<PlanEdit> = vec![
+            Box::new(|plan| {
+                plan.remove("binding");
+            }),
+            Box::new(|plan| {
+                plan.insert("extra".into(), json!(1));
+            }),
+            Box::new(|plan| {
+                plan.insert("binding_id".into(), json!("bnd_1"));
+            }),
+            Box::new(|plan| {
+                plan.insert("binding_id".into(), json!(""));
+            }),
+            Box::new(|plan| {
+                plan.insert("grant_id".into(), json!("grt_2"));
+            }),
+            Box::new(|plan| {
+                plan.insert("requester_credential_id".into(), json!(1));
+            }),
+            Box::new(|plan| {
+                plan["binding"]["revision"] = json!("2");
+            }),
+            Box::new(|plan| {
+                plan["binding"]["extra"] = json!(1);
+            }),
+            Box::new(|plan| {
+                plan["grant"]["resource_constraints"] = json!({});
+            }),
+            Box::new(|plan| {
+                plan["grant"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("resource_server_ids");
+            }),
+            Box::new(|plan| {
+                plan.insert("grant".into(), json!([]));
+            }),
+        ];
+        for (n, edit) in edits.iter().enumerate() {
+            let mut plan = good.clone();
+            edit(&mut plan);
+            assert_eq!(BindingAddPlan::from_plan(&plan), None, "edit {n}");
+        }
+    }
+
+    /// An audience addition's plan holds its five members: the grant's and
+    /// the resource server's IDs, the stored grant and the stored
+    /// assignment with its revision, its `constraint_versions` as compact
+    /// text (members sorted byte-wise), so a fraction there digests. It
+    /// reads back to itself.
+    #[test]
+    fn an_audience_add_plan_holds_the_grant_and_the_assignment() {
+        let plan = AudienceAddPlan::new("crd_1", &stored_grant(), &assignment("rs_2")).unwrap();
+        let text = plan.to_plan();
+        assert_eq!(
+            names(&text),
+            [
+                "assignment",
+                "grant",
+                "grant_id",
+                "requester_credential_id",
+                "resource_server_id",
+            ]
+        );
+        assert_eq!(
+            (&text["grant_id"], &text["resource_server_id"]),
+            (&json!("grt_1"), &json!("rs_2"))
+        );
+        assert_eq!(
+            Value::Object(grant_object(&stored_grant()).unwrap()),
+            text["grant"]
+        );
+        assert_eq!(
+            text["assignment"],
+            json!({
+                "id": "ata_rs_2",
+                "resource_server_id": "rs_2",
+                "tenant_id": "ten_a",
+                "allowed_profiles": ["wif"],
+                "allowed_scopes": ["read"],
+                "constraint_versions": r#"[{"version":1,"weight":0.5}]"#,
+                "status": "enabled",
+                "revision": 6,
+            })
+        );
+        canonical_plan(&text).unwrap();
+        assert_eq!(AudienceAddPlan::from_plan(&text), Some(plan));
+    }
+
+    /// A stored audience addition plan of any other shape is refused, an
+    /// assignment of another resource server or another tenant included,
+    /// and an assignment reads back only as rendered.
+    #[test]
+    fn an_audience_add_plan_of_another_shape_is_refused() {
+        let good = AudienceAddPlan::new("crd_1", &stored_grant(), &assignment("rs_2"))
+            .unwrap()
+            .to_plan();
+        let edits: Vec<PlanEdit> = vec![
+            Box::new(|plan| {
+                plan.remove("assignment");
+            }),
+            Box::new(|plan| {
+                plan.insert("extra".into(), json!(1));
+            }),
+            Box::new(|plan| {
+                plan.insert("resource_server_id".into(), json!("rs_1"));
+            }),
+            Box::new(|plan| {
+                plan.insert("grant_id".into(), json!("grt_2"));
+            }),
+            Box::new(|plan| {
+                plan["assignment"]["tenant_id"] = json!("ten_b");
+            }),
+            Box::new(|plan| {
+                plan["assignment"]["revision"] = json!(0);
+            }),
+            Box::new(|plan| {
+                plan["assignment"]["status"] = json!("paused");
+            }),
+            Box::new(|plan| {
+                plan["assignment"]["constraint_versions"] = json!([]);
+            }),
+            // The same versions written another way.
+            Box::new(|plan| {
+                plan["assignment"]["constraint_versions"] =
+                    json!(r#"[{"weight": 0.5, "version": 1}]"#);
+            }),
+            Box::new(|plan| {
+                plan["grant"]["extra"] = json!(1);
+            }),
+        ];
+        for (n, edit) in edits.iter().enumerate() {
+            let mut plan = good.clone();
+            edit(&mut plan);
+            assert_eq!(AudienceAddPlan::from_plan(&plan), None, "edit {n}");
+        }
+        let rendered = assignment_object(&assignment("rs_2"));
+        assert_eq!(read_assignment(&rendered), Some(assignment("rs_2")));
+        let mut extra = rendered;
+        extra.insert("extra".into(), json!(1));
+        assert_eq!(read_assignment(&extra), None);
     }
 }
