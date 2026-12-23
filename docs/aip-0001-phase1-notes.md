@@ -132,6 +132,16 @@ check (document an outside directory or check early). Temporary branch
   mismatches (step 6 decides the wire mapping).
 - Keep line counts and times for step 5.
 
+## Status 2026-12-23 12:05
+
+- Step 4 gate merged: #471 (37623bc); job `verus-proof` not required (owner
+  decides). Hosted runner about 6 min.
+- Step 3 PR A: #472 (branch `claude/core-grant-approval`, 243277b), in review;
+  CODING to merge main, run the gate, raise VERIFIED_FLOOR (lead sign-off).
+  PR B (`operation/pilot.rs`, `cfg(test)`) follows.
+- S3c-3a-2 merged: #470 (b28a0b6); stale `check_grant_answer` wording in the
+  tasks checklist goes in CODING's next tasks.md change.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
