@@ -185,8 +185,9 @@ impl ListQuery {
 }
 
 /// The query, or 400 `invalid_request`. The operator lists (`operators`),
-/// the keyset versions read (`keysets`) and the trust sources list
-/// (`sources`) take the same query.
+/// the keyset versions read (`keysets`), the trust sources list
+/// (`sources`) and the resource server list (`resource_servers`) take the
+/// same query.
 pub(super) fn list_query(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<ListQuery, AdminHttpError> {
