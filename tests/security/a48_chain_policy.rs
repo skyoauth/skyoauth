@@ -68,7 +68,7 @@ fn hex(bytes: &[u8]) -> String {
 /// The probes at `revision` of a row whose mode is `mode` and whose digest
 /// is `digest`: each names `single_actor_mode`, `audit_sink_config_digest`
 /// or `audit_sink_validated_at` (the stored value or another one), with a
-/// well-formed toggle or without one, acknowledged or not, at the current
+/// well-formed toggle, acknowledged or not, at the current
 /// revision, so that the member alone can refuse it.
 fn probes(revision: i64, mode: bool, digest: Option<[u8; 32]>) -> Vec<Value> {
     let stored_digest = digest.map(|digest| hex(&digest));
@@ -77,7 +77,8 @@ fn probes(revision: i64, mode: bool, digest: Option<[u8; 32]>) -> Vec<Value> {
                "single_actor_mode": !mode}),
         json!({"widening_second_approver": true, "expected_revision": revision,
                "single_actor_mode": mode}),
-        json!({"single_actor_mode": !mode, "expected_revision": revision}),
+        json!({"widening_second_approver": true, "single_actor_mode": !mode,
+               "expected_revision": revision}),
         json!({"widening_second_approver": false, "expected_revision": revision,
                "acknowledge_widening": true, "single_actor_mode": !mode}),
         json!({"widening_second_approver": true, "expected_revision": revision,
@@ -90,8 +91,9 @@ fn probes(revision: i64, mode: bool, digest: Option<[u8; 32]>) -> Vec<Value> {
                "audit_sink_validated_at": null}),
         json!({"widening_second_approver": true, "expected_revision": revision,
                "audit_sink_validated_at": VALIDATED_AT}),
-        json!({"audit_sink_config_digest": hex(&OTHER_SINK),
-               "audit_sink_validated_at": VALIDATED_AT, "expected_revision": revision}),
+        json!({"widening_second_approver": true, "expected_revision": revision,
+               "audit_sink_config_digest": hex(&OTHER_SINK),
+               "audit_sink_validated_at": VALIDATED_AT}),
         json!({"widening_second_approver": true, "expected_revision": revision,
                "single_actor_mode": !mode, "audit_sink_config_digest": null,
                "audit_sink_validated_at": null}),
@@ -146,7 +148,14 @@ async fn a48_neg_an_online_write_of_single_actor_mode_or_the_audit_sink_fields_i
         flags.extend([flag, "false"]);
         let run = first.run(&UPDATE, &flags);
         assert_eq!((run.code, run.stdout.as_str()), (2, ""), "{flag}: {run:?}");
-        assert!(!run.stderr.is_empty(), "{flag}: {run:?}");
+        assert_eq!(
+            run.stderr,
+            format!(
+                "skyoauth-operator: remote instance-security-policy update has no flag {flag}\n\
+                 Run `skyoauth-operator --help` for the usage.\n"
+            ),
+            "{flag}"
+        );
     }
     assert_unchanged("the binary's unknown flags", &before, &chain.ledger().await);
 

@@ -51,8 +51,8 @@
 //! **Not covered here.** The service binary itself does not run: the
 //! start is the library calls `serve()` makes, in its order, so the
 //! deployment's variables (`SKYOAUTH_SINGLE_ACTOR_MODE`, the sink's) are not
-//! read here and the mirror's IDs are `SequentialIds`, not the server's
-//! `RandomIds` (the variables' reading is the service's own tests'). The
+//! read here, the audit sink task that `serve()` spawns is not run, and the
+//! mirror's IDs are `SequentialIds`, not the server's `RandomIds` (the variables' reading is the service's own tests'). The
 //! socket's clock is fixed at the wire tests' bootstrap time and the
 //! listener's an hour later (`wire_fixture::FixedClock`); the operator
 //! binary reads the system clock for the certificates only. The human
@@ -114,6 +114,8 @@ pub(super) const SECOND: &str = "client_ca2_ed25519";
 /// An operator enrolled and bound as an instance `auditor`, under
 /// `client_ca`.
 const AUDITOR: &str = "client_p256";
+/// A key no step enrolls: the one the auditor tries to enroll.
+const THIRD: &str = "client_rsa_ca_p256";
 
 /// The connections of the listener's pool, at least the listener's floor.
 const SERVED_CONNECTIONS: u32 = 4;
@@ -673,8 +675,8 @@ const BIND: [&str; 2] = ["operator-roles", "create"];
 /// (`remote operators enroll`, applied at once: public-api, "201 ... when
 /// `widening_second_approver` is off"), its operator and credential
 /// stored; `SECOND`, authenticated without a role, is `forbidden` to read
-/// the policy, to bind itself and to enroll (each step without its role,
-/// writing nothing); `FIRST` binds it `security_admin` (applied at once),
+/// the policy, to bind itself and to enroll (refused at the identity read,
+/// so those requests are never sent; writing nothing); `FIRST` binds it `security_admin` (applied at once),
 /// which the registry then authorizes. `FIRST`'s toggle on is pending
 /// (API-156: a distinct second `security_admin` approver), its own
 /// approve `forbidden` and writing nothing, and `SECOND`'s approve applies
@@ -685,8 +687,10 @@ const BIND: [&str; 2] = ["operator-roles", "create"];
 /// `instance_security_policy.update`. With the gate on, `FIRST`'s
 /// enrollment of [`AUDITOR`]'s key and its `auditor` binding are pending
 /// operations (`operator_enroll`, `operator_role_binding_create`) that
-/// `SECOND` approves; the `auditor` is `forbidden` to toggle and to
-/// approve; `FIRST`'s toggle off needs `--acknowledge-widening` (exit 1
+/// `SECOND` approves; the bound `auditor` is `forbidden` to read the
+/// policy, to bind and to enroll (each request sent and refused), to toggle
+/// and to approve (refused at the operation read, before its approve is
+/// sent); `FIRST`'s toggle off needs `--acknowledge-widening` (exit 1
 /// `widening_not_acknowledged` without it, nothing written), is pending
 /// with it, and `SECOND` applies it at revision 3.
 #[tokio::test(flavor = "multi_thread")]
@@ -855,8 +859,33 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
         None
     );
 
-    // The toggle off: the auditor refused, then acknowledged and approved.
+    // The bound auditor passes the identity read, so each step's own request
+    // is sent and refused, nothing written.
     let auditor = chain.workstation(AUDITOR);
+    let before = chain.ledger().await;
+    let third_key = chain.key_file(THIRD);
+    let binding_of_second = binding(&second_admin, "auditor", &["--verbose"]);
+    let enrollment_of_third = enrollment(&third_key, CLIENT_CA_REF, &["--verbose"]);
+    for (words, more) in [
+        (GET, vec!["--verbose"]),
+        (BIND, binding_of_second),
+        (ENROLL, enrollment_of_third),
+    ] {
+        let command = words.join(" ");
+        let run = auditor.run(&words, &more);
+        assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
+        assert!(
+            run.stderr.contains("skyoauth-operator: step: request\n"),
+            "{command}: {run:?}"
+        );
+        assert!(
+            run.stderr.ends_with(&refused(&command, "forbidden").stderr),
+            "{command}: {run:?}"
+        );
+    }
+    assert_unchanged("the auditor's requests", &before, &chain.ledger().await);
+
+    // The toggle off: the auditor refused, then acknowledged and approved.
     let before = chain.ledger().await;
     let run = auditor.run(&UPDATE, &toggle("false", "2", &["--acknowledge-widening"]));
     assert_eq!(run, refused("instance-security-policy update", "forbidden"));
