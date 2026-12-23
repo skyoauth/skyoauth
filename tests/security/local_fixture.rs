@@ -1,7 +1,9 @@
 //! The service's real deployment-local transport
 //! (`skyoauth_service::local_transport`, [`LocalTransport`]) served on a
 //! Unix socket in a private directory, on a test's database, for the A32
-//! tests over that socket (`security::a32_local`); a helper module of the
+//! tests over that socket (`security::a32_local`) and the A48 chain with
+//! the built operator (`security::a48_chain`, which runs the binary's
+//! `status` and `bootstrap` at [`Server::path`]); a helper module of the
 //! `pg` target, not a scenario (no test, no name matching `a\d\d_`).
 //!
 //! **A copy, not a move.** [`TestClock`], [`TempDir`], [`Server`] (but its
@@ -137,6 +139,18 @@ impl Server {
     /// before every connect.
     pub(crate) fn connector(&self) -> CheckedSocketPath {
         CheckedSocketPath::new(&self.path, self.expectations)
+    }
+
+    /// The socket's path, the built operator's `--socket`
+    /// (`security::a48_chain`).
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The UID the socket's directory belongs to, the built operator's
+    /// `--service-uid` (`security::a48_chain`).
+    pub(crate) fn owner_uid(&self) -> u32 {
+        self.expectations.owner_uid
     }
 
     /// Stops the transport and joins its task.
