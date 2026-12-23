@@ -1952,6 +1952,21 @@ describe('the conformance-report CI job', () => {
     for (const u of uploads) assert.ok(line.includes(`\`${inAttempt(u.name, 'N')}\``), `the layout names ${inAttempt(u.name, 'N')}`);
   });
 
+  // A scenario leg is evidence only if its report holds a test: each job
+  // checks that itself, since this report is informational.
+  test('every ci.yml scenarios job checks its own JUnit report for a test count, by the same step', () => {
+    const jobs = workflowJobs(ciText());
+    const step = (job) => {
+      const found = stepNamed(jobs.get(job), /^ {6}- name: Report scenario count$/m);
+      assert.equal(found.length, 1, `${job}: one "Report scenario count" step`);
+      return found[0].split('\n').filter((l) => l.startsWith('        ') || l.startsWith('      - ')).join('\n');
+    };
+    const pg = step('scenarios-pg');
+    assert.match(pg, /no JUnit report found[\s\S]*exit 1[\s\S]*-eq 0[\s\S]*exit 1/);
+    assert.doesNotMatch(pg, /^ {8}(if|continue-on-error):/m, 'runs after a passing test run, and fails the job');
+    assert.equal(step('scenarios-hermetic'), pg);
+  });
+
   test('it needs every ci.yml job that uploads a leg artifact and downloads each by the name that job gives, never by a pattern', () => {
     const text = ciText();
     const jobs = workflowJobs(text);
@@ -2389,6 +2404,10 @@ describe('the conformance-report CI job', () => {
     assert.deepEqual(ok.left, []);
     assert.deepEqual(ok.tree, ['100/', `100/${art(ARM)}/`, `100/${art(ARM)}/junit.xml`, `100/${art(ARM)}/leg`, `100/${art(X86)}/`, `100/${art(X86)}/junit.xml`, `100/${art(X86)}/leg`, `100/${PG_ARTIFACT}/`, `100/${PG_ARTIFACT}/junit.xml`, `100/${PG_ARTIFACT}/leg`, '100/run.json'].sort());
     assert.match(ok.summary, /^> - `scenarios-hermetic\/x86_64`: `junit-scenarios-hermetic-x86_64-attempt-1`\n> - `scenarios-hermetic\/aarch64`: `junit-scenarios-hermetic-aarch64-attempt-1`\n> - `scenarios-pg`: /m);
+    // Leg lines alone name leg jobs too: no plain job line is needed.
+    const legsOnly = stubbed(0, {}, [legDl(X86), legDl(ARM)]);
+    assert.equal(legsOnly.status, 0, legsOnly.out + legsOnly.err);
+    assert.ok(legsOnly.args, 'the reporter ran on leg lines alone');
     // A leg that uploaded nothing: a warning for that leg; the other is read.
     const one = stubbed(0, {}, [legDl(X86), { leg: ARM, name: '' }, ...pgDownload()]);
     assert.equal(one.status, 0, one.out + one.err);

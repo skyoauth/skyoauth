@@ -121,8 +121,10 @@ fn setting(text: &str) -> AlgorithmPolicy {
     read(Some(text.into())).unwrap_or_else(|err| panic!("{text:?}: {err}"))
 }
 
-/// The refusal of the setting `value`, which must name the variable and
-/// neither its Display nor its Debug the value.
+/// The refusal of the setting `value`, which must name the variable and be
+/// one of the refusals that carry nothing of any value: each is a rule's
+/// name alone, so neither its Display nor its Debug can show a part of
+/// `value`, whatever its syntax.
 #[track_caller]
 fn refused_setting(value: OsString) -> ConfigError {
     let shown = format!("{value:?}");
@@ -135,11 +137,22 @@ fn refused_setting(value: OsString) -> ConfigError {
         display.starts_with("SKYOAUTH_SIGNATURE_ALGORITHMS "),
         "{shown}: {display}"
     );
-    if let Some(text) = value.to_str().filter(|text| text.contains('=')) {
-        for out in [&display, &format!("{err:?}")] {
-            assert!(!out.contains(text.trim()), "{shown} is echoed: {out}");
-        }
-    }
+    let rules = [
+        PolicyTextError::Syntax,
+        PolicyTextError::UnknownKey,
+        PolicyTextError::UnknownState,
+        PolicyTextError::RepeatedKey,
+    ];
+    let fixed = rules
+        .map(ConfigError::SignatureAlgorithms)
+        .into_iter()
+        .chain(
+            [NothingUsable::Identities, NothingUsable::Everything].map(ConfigError::NothingUsable),
+        );
+    assert!(
+        fixed.into_iter().any(|fixed| fixed == err),
+        "{shown}: {err:?}"
+    );
     err
 }
 

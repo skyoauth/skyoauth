@@ -91,7 +91,8 @@
 //
 // --job JOB is the per-job mode (layout §6 "Still open", item 8): the lists
 // are JOB's own, built on its runners, and the check resolves against them
-// the stage tests that JOB produces (TEST_JOBS), and only those. Each list is
+// the stage tests that JOB produces (TEST_JOBS) for a stage with a leg of
+// JOB, and only those. Each list is
 // checked on its own, so lists of the same binary from several runners (one
 // per architecture or OS) may be given together, and every one of them must
 // hold each of JOB's stage tests: a test of JOB whose package or target a
@@ -709,7 +710,9 @@ function checkResolution(listings, stages, registered, report, forJob = null) {
         err('resolve', `${q(t)}: ${info.runner} test IDs are provisional (layout §6 "Still open", item 5); the tests-exist check cannot resolve them yet`);
         continue;
       }
-      if (forJob !== null && !info.jobs.includes(forJob)) {
+      // As the reporter pairs a test with a leg: the job produces the test and
+      // has a leg of this stage.
+      if (forJob !== null && !(info.jobs.includes(forJob) && jobs.includes(forJob))) {
         others.add(t);
         continue;
       }

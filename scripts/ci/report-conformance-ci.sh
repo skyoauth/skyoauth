@@ -244,7 +244,7 @@ while IFS= read -r line; do
 done <<EOF
 $downloads
 EOF
-[ "$jobs" != ' ' ] || usage "DOWNLOADS names no leg job"
+[ "$dirs" != ' ' ] || usage "DOWNLOADS names no leg job"
 # Nothing else was downloaded: every job's directory is gone.
 if [ -d "$download_dir" ]; then
     for entry in "$download_dir"/* "$download_dir"/.[!.]* "$download_dir"/..?*; do

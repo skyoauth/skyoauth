@@ -1997,6 +1997,18 @@ describe('resolution part', () => {
       expectOnly(res, 'orphans', /^x86_64\.json: error \[orphans\] "nextest:skyoauth-scenarios\/hermetic\/security::a65_hermetic::a65_neg_unregistered" is a listed/);
     });
 
+    test('a test of a shared target is asked only of the jobs of its stage\'s legs', () => {
+      // A01 M2 has a live-wif-push leg and no live-wif-negative one; both
+      // jobs run the live target.
+      const LIVE = 'skyoauth-scenarios::live';
+      const id = ID('security::a01::a01_pos_live', 'skyoauth-scenarios/live');
+      const listed = st('A01', 'M2', 'tests = []', `tests = ${JSON.stringify([id])}`);
+      const empty = list((d) => (d['rust-suites'] = { [LIVE]: suite(LIVE, ['support::an_unrelated_test']) }));
+      const run = (job) => check(fixture({ [SCENARIOS]: edits(a29(), listed) }), { job, lists: [{ kind: 'nextest', file: 'live.json', text: empty }] });
+      expectOk(run('live-wif-negative'));
+      expectOnly(run('live-wif-push'), 'resolve', /a01_pos_live": in live\.json: it is not in the test list/);
+    });
+
     test('the pg job in this mode resolves its own tests and leaves the hermetic ones to their job', () => {
       const res = perJob('scenarios-pg', list((d) => (d['rust-suites'][PG].testcases = { ...d['rust-suites'][PG].testcases, ...suite(PG, ['security::a65::a65_pos_pg']).testcases })));
       expectErrors(res, ['list'], ['list', /^x86_64\.json: error \[list\] binary "skyoauth-scenarios" is produced by no job \(TEST_JOBS\), not by job scenarios-pg/]);
