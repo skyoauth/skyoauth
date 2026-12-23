@@ -316,17 +316,30 @@ one microsecond. The latter must yield no permit.
 
 The [insert can block][consume-wait]. After confirmed consumption, start a
 fresh, bounded transaction for issuance. Reusable exchanges enter this same
-step without an insert. Lock the relevant authority rows against conflicting
-writes in the service’s established order, including the parent rows whose
-revisions guard membership changes. Reload the complete decision dependencies
-under those locks. Sample `final_now` after all lock waits. Both finalizers
-require the same identities and revision vector, recheck the eligibility and
-audience rules above and reject any expired proof, grant or proposed token.
+step without an insert.
+
+For [A21][disable-rule], continuous exchange traffic must not delay a
+disable indefinitely. [Overlapping `FOR SHARE` locks][reader-overlap]
+can starve a writer. Once a conflicting authority write queues, later exchanges
+on any replica must wait behind it or fail closed. Bound the time already
+admitted exchanges can hold locks, including signing, so they drain within
+the writer’s lock budget.
+
+One option is to take transaction-level advisory locks before the authority
+row locks, shared for issuance and exclusive for every conflicting write.
+All paths must use the same keys for overlapping authority and acquire them
+in a common order. Verify writer progress on each supported database version.
+
+Lock the relevant authority rows in the service’s established order, including
+the parent rows whose revisions guard membership changes. Reload all decision
+dependencies under those locks. Sample `final_now` after all lock waits.
+Both finalizers require the same identities and revision vector, recheck the
+eligibility and audience rules above and reject any expired proof, grant or
+proposed token.
 Keep the original expiry. Never extend it to compensate for a wait.
 
-For [A21][disable-rule], serialize issuance with revocation. Consume the
-private permit immediately under those locks for a single signature on the
-fixed claims. No permit may escape the transaction. Withhold the token on
+Under those locks, immediately consume the private permit to sign the fixed
+claims once. No permit may escape the transaction. Withhold the token on
 timeout, loss of serialization or ambiguous commit. Release the response only
 after confirmed success. The adapter owns locking, time and signer behavior.
 The core proves the decision over the supplied facts. A committed consumption
@@ -338,6 +351,13 @@ insert is waiting, disable the grant on the first and commit. Let the insert
 succeed and commit. Require no permit, signature or token. Repeat with no
 disable and advance the clock past expiry during the wait. Include a positive
 control with unchanged authority and time remaining.
+
+Test writer progress separately. Keep exchanges on one grant overlapping
+across replicas. Queue a disable while signers hold the locks, then start
+more exchanges and let the original signers finish. Require the disable to
+commit on its first attempt within the [default admin timeouts][write-bounds]
+without stopping traffic. No later arrival may sign ahead of the waiting
+disable, and no exchange may sign under the revoked grant after commit.
 
 Verus cannot establish that a caller actually committed. Replay, failure and
 ambiguity withhold issuance. A crash after consumption can burn the proof. Keep
@@ -591,6 +611,8 @@ until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
 [replay-mode]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/adr/ADR-016-replay-constraints.md#L63-L84
 [consume-wait]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/assertion.rs#L34-L47
 [disable-rule]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L777
+[reader-overlap]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/recovery.rs#L505-L510
+[write-bounds]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/public-api.md#L615-L629
 [verus-coverage]: https://github.com/verus-lang/verus/blob/7c69201dc9760da87be2306d74fc2f281a4fbf50/source/docs/guide/src/verus-guarantees.md
 [milestone-dependencies]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L829-L844
 [pr-452]: https://github.com/skyoauth/skyoauth/pull/452
