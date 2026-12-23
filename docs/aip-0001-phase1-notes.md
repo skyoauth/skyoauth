@@ -197,6 +197,10 @@ check (document an outside directory or check early). Temporary branch
 - 18:55: #482 merged (a5ce898). TEST's M1a list done; carried cleanups sent.
   #483 needs one plain merge of main after review.
 
+- 19:11: #484 (overflow fix) waiting on one rerun: known timing flake in
+  admin_http_role_timeouts (300 ms statement_timeout), fix in TEST's cleanup
+  PR. CODING docs: s7-admin-listener.md:619 then needs updating.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
