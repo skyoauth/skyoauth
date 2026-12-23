@@ -542,8 +542,11 @@ const TENANT_DISABLED: &str = "SELECT status <> 'enabled' FROM tenant WHERE id =
 
 /// The assignment rows of [`check_grant_references`]' step 1: the
 /// resource server and status of each assignment of `$2` in the tenant
-/// `$1`, `FOR SHARE`, in the `0005` order.
-const GRANT_ASSIGNMENTS: &str = "SELECT resource_server_id, status FROM audience_tenant_assignment \
+/// `$1`, `FOR SHARE`, in the `0005` order. The third column, its
+/// `allowed_scopes`, is for the core pilot (`crate::operation::pilot`);
+/// [`check_grant_references`] reads the first two.
+const GRANT_ASSIGNMENTS: &str = "SELECT resource_server_id, status, allowed_scopes \
+     FROM audience_tenant_assignment \
      WHERE tenant_id = $1 AND resource_server_id = ANY($2) \
      ORDER BY id COLLATE \"C\" FOR SHARE";
 

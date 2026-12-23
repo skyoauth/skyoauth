@@ -71,10 +71,16 @@ fn binding(text: &str, holder: &str, revision: i64) -> BindingRead {
     }
 }
 
+/// An assignment that allows the scopes of [`plan`].
 fn assignment(text: &str, enabled: bool) -> Assignment {
+    allowing(text, enabled, &["read", "deploy:write"])
+}
+
+fn allowing(text: &str, enabled: bool, scopes: &[&str]) -> Assignment {
     Assignment {
         resource_server_id: id(text),
         enabled,
+        allowed_scopes: ids(scopes),
     }
 }
 
@@ -104,6 +110,7 @@ fn plan() -> GrantCreatePlan {
         valid_until: Some(Microseconds(2_000_000)),
         status: Status::Enabled,
         activation_state: ActivationState::NotRequired,
+        scopes: ids(&["read", "deploy:write"]),
         allowed_binding_ids: ids(&["bnd_2", "bnd_1"]),
         resource_server_ids: ids(&["rs_2", "rs_1"]),
         bindings: vec![key("bnd_1", 1), key("bnd_2", 3)],
@@ -189,6 +196,7 @@ fn name(refusal: &Refusal) -> &'static str {
         Refusal::TenantDisabled => "TenantDisabled",
         Refusal::AssignmentMissing => "AssignmentMissing",
         Refusal::AssignmentDisabled => "AssignmentDisabled",
+        Refusal::ScopeNotAssigned => "ScopeNotAssigned",
         Refusal::ActorNotWorkload => "ActorNotWorkload",
         Refusal::TargetServiceMissing => "TargetServiceMissing",
         Refusal::BindingNotActors => "BindingNotActors",
@@ -668,6 +676,87 @@ fn repeated_members_reach_the_insert() {
     assert_eq!(refusal, None);
 }
 
+/// A scope of the grant that no assignment allows is refused at the
+/// assignments' step: nothing is staged, so nothing can be written.
+#[test]
+fn a_scope_in_no_assignment_is_refused() {
+    let refusal = create_refusal(|f, _| plan_of(f).scopes = ids(&["read", "admin"]));
+    assert_eq!(refusal, Some("ScopeNotAssigned"));
+}
+
+#[test]
+fn a_scope_allowed_by_one_of_two_assignments_is_approved() {
+    let refusal = create_refusal(|_, d| {
+        d.assignments = vec![
+            allowing("rs_1", true, &["read"]),
+            allowing("rs_2", true, &["read", "deploy:write"]),
+        ];
+    });
+    assert_eq!(refusal, None);
+}
+
+#[test]
+fn scopes_split_across_the_assignments_are_approved() {
+    let refusal = create_refusal(|_, d| {
+        d.assignments = vec![
+            allowing("rs_1", true, &["deploy:write"]),
+            allowing("rs_2", true, &["read"]),
+        ];
+    });
+    assert_eq!(refusal, None);
+}
+
+/// The plan was queued while `rs_2`'s assignment allowed `deploy:write`;
+/// the assignment read at the approval no longer does.
+#[test]
+fn an_assignment_narrowed_after_queueing_is_refused() {
+    let queued = || {
+        vec![
+            allowing("rs_1", true, &["read"]),
+            allowing("rs_2", true, &["read", "deploy:write"]),
+        ]
+    };
+    assert_eq!(create_refusal(|_, d| d.assignments = queued()), None);
+    let refusal = create_refusal(|_, d| {
+        d.assignments = queued();
+        d.assignments[1].allowed_scopes = ids(&["read"]);
+    });
+    assert_eq!(refusal, Some("ScopeNotAssigned"));
+}
+
+#[test]
+fn a_missing_or_disabled_assignment_before_a_scope_before_the_actor() {
+    let cases: [(&str, CreateChange, &str); 3] = [
+        (
+            "a missing assignment before a scope",
+            |f, d| {
+                plan_of(f).scopes = ids(&["read", "admin"]);
+                d.assignments.truncate(1);
+            },
+            "AssignmentMissing",
+        ),
+        (
+            "a disabled assignment before a scope",
+            |f, d| {
+                plan_of(f).scopes = ids(&["read", "admin"]);
+                d.assignments[1].enabled = false;
+            },
+            "AssignmentDisabled",
+        ),
+        (
+            "a scope before the actor",
+            |f, d| {
+                plan_of(f).scopes = ids(&["read", "admin"]);
+                d.actor_is_workload = false;
+            },
+            "ScopeNotAssigned",
+        ),
+    ];
+    for (what, change, expected) in cases {
+        assert_eq!(create_refusal(change), Some(expected), "{what}");
+    }
+}
+
 #[test]
 fn the_planned_row_commits_at_the_one_time_in_order() {
     let intent = finished(plan(), &row(), json(), EXPIRES_AT - 1)
@@ -941,7 +1030,9 @@ fn distinct_sorted<'a>(list: &[&'a str]) -> Vec<&'a str> {
 /// present, or `None`.
 fn lists_finish(planned: (&[&str], &[&str]), written: (&[&str], &[&str])) -> Option<&'static str> {
     let (bindings, servers) = (distinct_sorted(planned.0), distinct_sorted(planned.1));
+    // No scopes, which a plan without resource servers could not have.
     let plan = GrantCreatePlan {
+        scopes: Vec::new(),
         allowed_binding_ids: ids(planned.0),
         resource_server_ids: ids(planned.1),
         bindings: bindings.iter().map(|text| key(text, 1)).collect(),
@@ -1232,9 +1323,11 @@ fn lists_of_several_sizes_against_their_changed_copies() {
 /// The refusal of [`check_assignments`] for a plan with the resource
 /// servers `servers` and the assignment rows `rows`, or `None`; checked
 /// against the specification's reading, the first row of each ID in row
-/// order and the first failing resource server in plan order.
+/// order and the first failing resource server in plan order. The plan has
+/// no scopes: the rows are found, not their scopes.
 fn assignments_refusal(servers: &[&str], rows: &[(&str, bool)]) -> Option<&'static str> {
     let plan = GrantCreatePlan {
+        scopes: Vec::new(),
         resource_server_ids: ids(servers),
         ..plan()
     };

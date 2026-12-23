@@ -55,11 +55,11 @@
 //! | | `approver` | the approver's `admin_id` as [`authorize_approval_locked`] returned it |
 //! | | `echoed_digest`, `echoed_expected_revision` | the caller's [`ApprovalEcho`] |
 //! | | `prepared_digest` | the [`PreparedApproval`]'s digest |
-//! | | `plan` | the locked row's plan through [`CreateGrantPlan::from_plan`] (for an operation of kind `service_grant_create` only), its IDs and stored objects' keys from the parsed plan, `name`, `max_ttl`, `valid_until`, `status` and `activation_state` from the locked plan's members, `insertable` whether [`converted`] (the attempt's one [`CreateGrantPlan::to_new`] of the locked plan, whose grant [`write`] inserts) is a grant |
+//! | | `plan` | the locked row's plan through [`CreateGrantPlan::from_plan`] (for an operation of kind `service_grant_create` only), its IDs and stored objects' keys from the parsed plan, `name`, `max_ttl`, `valid_until`, `status`, `activation_state` and `scopes` from the locked plan's members, `insertable` whether [`converted`] (the attempt's one [`CreateGrantPlan::to_new`] of the locked plan, whose grant [`write`] inserts) is a grant |
 //! | | `plan_equals_prepared` | the parsed locked plan `==` the prepared one |
 //! | [`begin_grant_create`] | (none) | what [`check_operation`] kept |
 //! | [`check_tenant`] | [`TenantState`] | the service's tenant statement, `FOR SHARE` (`check_tenant`'s), on the staged tenant |
-//! | [`check_assignments`] | [`Assignment`]s | the service's assignment statement, `FOR SHARE`, on the plan's resource servers (`check_grant_references`' step 1) |
+//! | [`check_assignments`] | [`Assignment`]s | the service's assignment statement, `FOR SHARE`, on the plan's resource servers (`check_grant_references`' step 1), with each row's `allowed_scopes` (a column the service does not read) |
 //! | [`check_actor`] | `actor_is_workload` | [`get_principal`] of the plan's actor, without a lock: found and of kind `workload` |
 //! | [`check_target`] | `exists` | the service's existence statement of the plan's target, without a lock (not run for a plan without a target) |
 //! | [`check_principal`] | the principal's [`ObjectRead`] | [`lock_principal_shared`] of the target (`FOR SHARE`); `as_planned` is [`principal_object`] of the row `==` the plan's `service_principal` |
@@ -93,6 +93,11 @@
 //!
 //! - an operation whose stored expected revision is not 0 is
 //!   `PlanIntegrity` in the core; the service applies it;
+//! - a scope of the grant in the allowed scopes of no assignment of the
+//!   plan's resource servers (as the locked rows hold them, so narrowed
+//!   after the request included) is `ScopeNotAssigned` in the core, after
+//!   the assignments are found and enabled and before the actor, reported
+//!   as the check `service_grant_scope_assigned`; the service applies it;
 //! - after the insert, the core compares the written row with the reviewed
 //!   plan (every member, both lists as byte-sorted copies with repeats
 //!   kept, the three `jsonb` comparisons), first, and refuses a row unlike
@@ -255,6 +260,7 @@ pub(super) fn refusal_name(refusal: &Refusal) -> &'static str {
         Refusal::TenantDisabled => "TenantDisabled",
         Refusal::AssignmentMissing => "AssignmentMissing",
         Refusal::AssignmentDisabled => "AssignmentDisabled",
+        Refusal::ScopeNotAssigned => "ScopeNotAssigned",
         Refusal::ActorNotWorkload => "ActorNotWorkload",
         Refusal::TargetServiceMissing => "TargetServiceMissing",
         Refusal::BindingNotActors => "BindingNotActors",
@@ -274,7 +280,9 @@ fn foreign_key(constraint: &'static str) -> ApprovalError {
 /// The service's error for each refusal of the core (each refusal's docs
 /// name it). `RevisionOverflow`, which the service has no error of its own
 /// for, is `PlanIntegrity`, the service's refusal of it (see the module
-/// docs).
+/// docs). `ScopeNotAssigned`, a check the service does not make, is the
+/// check `service_grant_scope_assigned`, wrapped as the other refusals of
+/// the grant's references.
 pub(super) fn service_error(refusal: &Refusal) -> ApprovalError {
     match refusal {
         Refusal::SelfApproval => ApprovalError::SelfApproval,
@@ -292,6 +300,12 @@ pub(super) fn service_error(refusal: &Refusal) -> ApprovalError {
             ApprovalError::Grant(AdminWriteError::Registry(RegistryError::Invariant {
                 kind: InvariantKind::AssignmentActive,
                 constraint: Some("service_grant_resource_server_assignment_active"),
+            }))
+        }
+        Refusal::ScopeNotAssigned => {
+            ApprovalError::Grant(AdminWriteError::Registry(RegistryError::Invariant {
+                kind: InvariantKind::Check,
+                constraint: Some("service_grant_scope_assigned"),
             }))
         }
         Refusal::ActorNotWorkload => foreign_key("service_grant_actor_principal_id_fkey"),
@@ -392,6 +406,12 @@ fn core_plan(
         valid_until,
         status: core_status(status),
         activation_state: core_activation(activation_state),
+        scopes: raw
+            .get("scopes")?
+            .as_array()?
+            .iter()
+            .map(|scope| scope.as_str().map(opaque))
+            .collect::<Option<_>>()?,
         allowed_binding_ids: plan
             .allowed_binding_ids
             .iter()
@@ -699,17 +719,19 @@ pub(super) async fn stage(
         Some(false) => TenantState::Enabled,
     };
     let step = check_tenant(step, tenant_state).map_err(PilotError::Refused)?;
-    let rows: Vec<(String, String)> = sqlx::query_as(workload_shared::GRANT_ASSIGNMENTS)
-        .bind(&tenant)
-        .bind(&plan.resource_server_ids)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(grant_error)?;
+    let rows: Vec<(String, String, Json<Vec<String>>)> =
+        sqlx::query_as(workload_shared::GRANT_ASSIGNMENTS)
+            .bind(&tenant)
+            .bind(&plan.resource_server_ids)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(grant_error)?;
     let assignments: Vec<Assignment> = rows
         .iter()
-        .map(|(server, status)| Assignment {
+        .map(|(server, status, Json(allowed_scopes))| Assignment {
             resource_server_id: opaque(server),
             enabled: status == Status::Enabled.as_str(),
+            allowed_scopes: allowed_scopes.iter().map(|scope| opaque(scope)).collect(),
         })
         .collect();
     let step = check_assignments(step, &assignments).map_err(PilotError::Refused)?;
@@ -1800,6 +1822,14 @@ mod tests {
             assert_eq!(self.pilot.own, own);
             assert_eq!(difference(&self.before, &self.pilot_after), None);
         }
+
+        /// The pilot refused, with `own`, leaving nothing; the service's
+        /// answer is not compared.
+        #[track_caller]
+        fn refused_by_the_pilot(&self, own: &str) {
+            assert_eq!(self.pilot.own, own);
+            assert_eq!(difference(&self.before, &self.pilot_after), None);
+        }
     }
 
     async fn compare(
@@ -2392,6 +2422,160 @@ mod tests {
         db.drop().await;
     }
 
+    /// `allowed_scopes` of the assignment `id` set to `scopes` (a JSON
+    /// array), at its next revision, as SQL.
+    fn allowed(id: &str, scopes: &str) -> String {
+        format!(
+            "UPDATE audience_tenant_assignment SET allowed_scopes = '{scopes}', \
+             revision = revision + 1 WHERE id = '{id}';"
+        )
+    }
+
+    /// Runs `sql` and commits it.
+    async fn committed(pool: &PgPool, sql: &str) {
+        sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// The pilot's `ScopeNotAssigned` in the service's error.
+    const SCOPE_NOT_ASSIGNED: &str = "Grant(Registry(Invariant { kind: Check, \
+         constraint: Some(\"service_grant_scope_assigned\") }))";
+
+    /// A grant scope (`admin`) in the allowed scopes of neither assignment
+    /// (`ata_1`, `ata_3`): the pilot refuses it with `ScopeNotAssigned`,
+    /// the check `service_grant_scope_assigned` in the service's error, and
+    /// writes nothing. (The service does not check it.)
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_scope_in_no_assignment_is_refused_at_approve() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(24);
+        let new = GrantCreate {
+            scopes: strings(&["read", "admin"]),
+            ..direct("grant-admin")
+        };
+        let (pending, prepared) = pending(pool, &ids, &new).await;
+        let compared = compare(pool, "", KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
+        compared.refused_by_the_pilot("Refused(ScopeNotAssigned)");
+        assert_eq!(compared.pilot.result, Err(SCOPE_NOT_ASSIGNED.to_owned()));
+        db.drop().await;
+    }
+
+    /// `deploy:write` in the allowed scopes of `ata_1` only (`ata_3`
+    /// allows `read`): both sides approve, with the same rows.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_scope_allowed_by_one_of_two_assignments_is_approved() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        committed(pool, &allowed("ata_3", r#"["read"]"#)).await;
+        let ids = SequentialIds::with_seed(25);
+        let (pending, prepared) = pending(pool, &ids, &direct("grant-one")).await;
+        let compared = compare(pool, "", KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
+        assert_eq!(compared.same(), "Ok");
+        db.drop().await;
+    }
+
+    /// `read` allowed by `ata_1` only and `deploy:write` by `ata_3` only:
+    /// both sides approve, with the same rows.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn scopes_split_across_the_assignments_are_approved() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let split = allowed("ata_1", r#"["read"]"#) + &allowed("ata_3", r#"["deploy:write"]"#);
+        committed(pool, &split).await;
+        let ids = SequentialIds::with_seed(26);
+        let (pending, prepared) = pending(pool, &ids, &direct("grant-split")).await;
+        let compared = compare(pool, "", KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
+        assert_eq!(compared.same(), "Ok");
+        db.drop().await;
+    }
+
+    /// A grant on `rs_1` alone, queued while `ata_1` allows `read` and
+    /// `deploy:write`, approves; with `ata_1` narrowed to `read` after the
+    /// request, the pilot refuses it with `ScopeNotAssigned` and writes
+    /// nothing.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn an_assignment_narrowed_after_queueing_is_refused_at_approve() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(27);
+        let new = GrantCreate {
+            resource_server_ids: strings(&["rs_1"]),
+            ..direct("grant-narrowed")
+        };
+        let (pending, prepared) = pending(pool, &ids, &new).await;
+        let compared = compare(pool, "", KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
+        assert_eq!(compared.same(), "Ok");
+        let setup = allowed("ata_1", r#"["read"]"#);
+        let compared = compare(pool, &setup, KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
+        compared.refused_by_the_pilot("Refused(ScopeNotAssigned)");
+        assert_eq!(compared.pilot.result, Err(SCOPE_NOT_ASSIGNED.to_owned()));
+        db.drop().await;
+    }
+
+    /// With a grant scope (`admin`) no assignment allows: a missing and a
+    /// disabled assignment are refused first, as without it; the scope is
+    /// refused before an actor that is no workload (`wld_2` deleted).
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_assignments_then_the_scope_then_the_actor() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(28);
+        let admin = GrantCreate {
+            scopes: strings(&["read", "admin"]),
+            ..direct("grant-order")
+        };
+        let (admin_op, admin_prepared) = pending(pool, &ids, &admin).await;
+        let actor2 = GrantCreate {
+            actor_principal_id: "wld_2".into(),
+            allowed_binding_ids: strings(&["bnd_w2"]),
+            scopes: strings(&["read", "admin"]),
+            ..direct("grant-order-2")
+        };
+        let (actor2_op, actor2_prepared) = pending(pool, &ids, &actor2).await;
+        let cases: [(&str, &PendingOperation, &PreparedApproval, String, &str); 3] = [
+            (
+                "missing assignment",
+                &admin_op,
+                &admin_prepared,
+                deleted(&[("audience_tenant_assignment", "id = 'ata_3'")]),
+                "Refused(AssignmentMissing)",
+            ),
+            (
+                "disabled assignment",
+                &admin_op,
+                &admin_prepared,
+                "UPDATE audience_tenant_assignment SET status = 'disabled', \
+                 revision = revision + 1 WHERE id = 'ata_3'"
+                    .into(),
+                "Refused(AssignmentDisabled)",
+            ),
+            (
+                "actor no workload",
+                &actor2_op,
+                &actor2_prepared,
+                deleted(&[
+                    ("principal_binding", "id = 'bnd_w2'"),
+                    ("principal", "id = 'wld_2'"),
+                ]),
+                "Refused(ScopeNotAssigned)",
+            ),
+        ];
+        for (name, pending, prepared, setup, own) in &cases {
+            let compared = compare(pool, setup, KEY_SEC2, prepared, &echo(pending), at(10)).await;
+            assert_eq!(compared.pilot.own, *own, "{name}");
+            compared.refused_by_the_pilot(own);
+        }
+        db.drop().await;
+    }
+
     /// The expiry, on the one clock sample after the insert, floored to the
     /// microsecond: one microsecond before it (with sub-microsecond
     /// digits) applies on both sides; at it, both refuse `Expired`.
@@ -2538,9 +2722,9 @@ mod tests {
     }
 
     /// The core's decisions up to the service principal, with an enabled
-    /// tenant (or `tenant`), every resource server of `servers` assigned,
-    /// a workload actor and an existing target: the refusal's name, or
-    /// `passed`.
+    /// tenant (or `tenant`), every resource server of `servers` assigned
+    /// (allowing the seed's scopes), a workload actor and an existing
+    /// target: the refusal's name, or `passed`.
     fn through_principal(
         facts: OperationFacts,
         tenant: TenantState,
@@ -2552,6 +2736,7 @@ mod tests {
             .map(|id| Assignment {
                 resource_server_id: opaque(id),
                 enabled: true,
+                allowed_scopes: vec![opaque("read"), opaque("deploy:write")],
             })
             .collect();
         let principal = principal.map(|(id, revision)| ObjectRead::<CorePrincipalKind> {
@@ -3951,6 +4136,7 @@ mod tests {
                 valid_until: None,
                 status: CoreStatus::Enabled,
                 activation_state: CoreActivation::NotRequired,
+                scopes: Vec::new(),
                 allowed_binding_ids: bindings.iter().map(|id| opaque(id)).collect(),
                 resource_server_ids: servers.iter().map(|id| opaque(id)).collect(),
                 bindings: bindings
@@ -3993,6 +4179,7 @@ mod tests {
                 .map(|id| Assignment {
                     resource_server_id: opaque(id),
                     enabled: true,
+                    allowed_scopes: Vec::new(),
                 })
                 .collect();
             let reads: Vec<BindingRead> = bindings

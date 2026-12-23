@@ -14,8 +14,9 @@
 //!    service's lock steps, each taking only what that step read and
 //!    refusing before the next one locks anything: [`begin_grant_create`]
 //!    (an operation with a tenant, and a plan that converts to the grant to
-//!    insert), [`check_tenant`], [`check_assignments`] (in plan order),
-//!    [`check_actor`], [`check_target`], [`check_principal`],
+//!    insert), [`check_tenant`], [`check_assignments`] (in plan order, then
+//!    every scope of the grant in the allowed scopes of at least one of
+//!    those assignments), [`check_actor`], [`check_target`], [`check_principal`],
 //!    [`check_bindings`], and [`check_stored_objects`]: the resource servers
 //!    read, then every stored object the plan carries, every ID and revision
 //!    before any content, so a moved object takes precedence over unequal
@@ -79,7 +80,8 @@ use crate::bytes::{lex_lt, lex_lt_irreflexive, lex_lt_total, lex_lt_transitive};
 use crate::opaque::views;
 use crate::opaque::{
     AdminId, BindingId, BindingKind, Digest, GrantId, GrantName, Microseconds, Opaque, OperationId,
-    PrincipalId, PrincipalKind, ResourceServerId, ResourceServerKind, Revision, TenantId,
+    PrincipalId, PrincipalKind, ResourceServerId, ResourceServerKind, Revision, ScopeToken,
+    TenantId,
 };
 
 verus! {
@@ -111,6 +113,10 @@ pub enum Refusal {
     /// A resource server's assignment is disabled: `AssignmentActive`
     /// (`service_grant_resource_server_assignment_active`).
     AssignmentDisabled,
+    /// A scope of the grant is in the allowed scopes of no assignment of
+    /// the plan's resource servers. The service has no such check: the
+    /// pilot reports it as the check `service_grant_scope_assigned`.
+    ScopeNotAssigned,
     /// The actor is no workload principal of the tenant: the foreign key
     /// `service_grant_actor_principal_id_fkey`.
     ActorNotWorkload,
@@ -168,6 +174,8 @@ pub struct GrantCreatePlan {
     pub valid_until: Option<Microseconds>,
     pub status: Status,
     pub activation_state: ActivationState,
+    /// The grant's `scopes`, in the reviewed order, repeats included.
+    pub scopes: Vec<ScopeToken>,
     /// In the reviewed order, repeats included.
     pub allowed_binding_ids: Vec<BindingId>,
     /// In the reviewed order, repeats included.
@@ -224,6 +232,8 @@ pub enum TenantState {
 pub struct Assignment {
     pub resource_server_id: ResourceServerId,
     pub enabled: bool,
+    /// The assignment's `allowed_scopes`.
+    pub allowed_scopes: Vec<ScopeToken>,
 }
 
 /// A stored object as read under its lock.
@@ -703,6 +713,53 @@ pub open spec fn assignment_refusal(
     }
 }
 
+/// Row `r` is the first assignment row of `id`, the one
+/// [`first_assignment`] reads.
+pub open spec fn first_row(rows: Seq<Assignment>, id: Seq<u8>, r: int) -> bool {
+    &&& 0 <= r < rows.len()
+    &&& rows[r].resource_server_id.bytes@ == id
+    &&& forall|j: int| 0 <= j < r ==> (#[trigger] rows[j]).resource_server_id.bytes@ != id
+}
+
+/// The assignment (the first row) of at least one of the resource servers
+/// `ids` allows `scope`.
+pub open spec fn scope_assigned(
+    ids: Seq<ResourceServerId>,
+    rows: Seq<Assignment>,
+    scope: Seq<u8>,
+) -> bool {
+    exists|k: int, r: int|
+        0 <= k < ids.len() && #[trigger] first_row(rows, ids[k].bytes@, r) && views(
+            rows[r].allowed_scopes@,
+        ).contains(scope)
+}
+
+/// Every scope of `scopes` is allowed by the assignment of at least one of
+/// the resource servers `ids`.
+pub open spec fn scopes_assigned(
+    scopes: Seq<ScopeToken>,
+    ids: Seq<ResourceServerId>,
+    rows: Seq<Assignment>,
+) -> bool {
+    forall|i: int| 0 <= i < scopes.len() ==> scope_assigned(ids, rows, #[trigger] scopes[i].bytes@)
+}
+
+/// The refusal of the assignment rows: the first resource server, in plan
+/// order, whose assignment is missing or disabled; then a scope of the
+/// grant that no assignment of the plan's resource servers allows.
+pub open spec fn assignments_refusal(plan: GrantCreatePlan, rows: Seq<Assignment>) -> Option<
+    Refusal,
+> {
+    match assignment_refusal(plan.resource_server_ids@, rows, 0) {
+        Some(refusal) => Some(refusal),
+        None => if scopes_assigned(plan.scopes@, plan.resource_server_ids@, rows) {
+            None
+        } else {
+            Some(Refusal::ScopeNotAssigned)
+        },
+    }
+}
+
 /// The principal of the first binding row of `id` from `at` on; `None` when
 /// there is none.
 pub open spec fn first_holder(rows: Seq<BindingRead>, id: Seq<u8>, at: int) -> Option<Seq<u8>>
@@ -920,8 +977,10 @@ pub fn check_tenant(step: CreateStep<TenantNext>, tenant: TenantState) -> (next:
 
 /// The assignment rows of the plan's resource servers in the tenant, read
 /// `FOR SHARE` in one statement (the service's `check_grant_references`):
-/// passes exactly when `assignment_refusal`, in plan order, is none,
-/// carrying the rest; otherwise returns that refusal.
+/// passes exactly when `assignments_refusal` is none, carrying the rest;
+/// otherwise returns that refusal. It passes only when every resource
+/// server's assignment is found and enabled and every scope of the grant is
+/// in the allowed scopes of at least one of those assignments.
 pub fn check_assignments(step: CreateStep<AssignmentsNext>, assignments: &[Assignment]) -> (next:
     Result<CreateStep<ActorNext>, Refusal>)
     ensures
@@ -932,13 +991,16 @@ pub fn check_assignments(step: CreateStep<AssignmentsNext>, assignments: &[Assig
                     assignments@,
                     0,
                 ) is None
+                &&& scopes_assigned(
+                    step.spec_reviewed().plan.scopes@,
+                    step.spec_reviewed().plan.resource_server_ids@,
+                    assignments@,
+                )
                 &&& carried(next, step)
             },
-            Err(refusal) => assignment_refusal(
-                step.spec_reviewed().plan.resource_server_ids@,
-                assignments@,
-                0,
-            ) == Some(refusal),
+            Err(refusal) => assignments_refusal(step.spec_reviewed().plan, assignments@) == Some(
+                refusal,
+            ),
         },
 {
     if let Some(refusal) = scan_assignments(
@@ -946,6 +1008,13 @@ pub fn check_assignments(step: CreateStep<AssignmentsNext>, assignments: &[Assig
         assignments,
     ) {
         return Err(refusal);
+    }
+    if !scopes_are_assigned(
+        step.reviewed.plan.scopes.as_slice(),
+        step.reviewed.plan.resource_server_ids.as_slice(),
+        assignments,
+    ) {
+        return Err(Refusal::ScopeNotAssigned);
     }
     Ok(advance(step))
 }
@@ -1243,6 +1312,264 @@ fn scan_assignments(ids: &[ResourceServerId], rows: &[Assignment]) -> (refusal: 
         at += 1;
     }
     None
+}
+
+/// Row `r` is the assignment (the first row) of one of the resource
+/// servers `ids`.
+spec fn named(ids: Seq<ResourceServerId>, rows: Seq<Assignment>, r: int) -> bool {
+    exists|k: int| 0 <= k < ids.len() && #[trigger] first_row(rows, ids[k].bytes@, r)
+}
+
+/// Row `r` is named, and its allowed scopes hold `scope`.
+spec fn named_allows(
+    ids: Seq<ResourceServerId>,
+    rows: Seq<Assignment>,
+    r: int,
+    scope: Seq<u8>,
+) -> bool {
+    &&& named(ids, rows, r)
+    &&& views(rows[r].allowed_scopes@).contains(scope)
+}
+
+/// Some named row allows `scope`.
+spec fn some_named_allows(
+    ids: Seq<ResourceServerId>,
+    rows: Seq<Assignment>,
+    scope: Seq<u8>,
+) -> bool {
+    exists|r: int| #[trigger] named_allows(ids, rows, r, scope)
+}
+
+/// The bytes of each string of `list`, in its order.
+fn opaque_keys<Kind>(list: &[Opaque<Kind>]) -> (keys: Vec<&[u8]>)
+    ensures
+        keys@.len() == list@.len(),
+        forall|k: int| 0 <= k < list@.len() ==> keys@[k]@ == (#[trigger] list@[k]).bytes@,
+{
+    let mut keys: Vec<&[u8]> = Vec::new();
+    let mut at: usize = 0;
+    while at < list.len()
+        invariant
+            at <= list@.len(),
+            keys@.len() == at,
+            forall|k: int| 0 <= k < at ==> keys@[k]@ == (#[trigger] list@[k]).bytes@,
+        decreases list@.len() - at,
+    {
+        keys.push(list[at].bytes.as_slice());
+        at += 1;
+    }
+    keys
+}
+
+/// `tokens` with the bytes of each of `scopes` after them, in order.
+fn push_scopes<'a>(tokens: &mut Vec<&'a [u8]>, scopes: &'a [ScopeToken])
+    ensures
+        slice_views(final(tokens)@) == slice_views(old(tokens)@) + views(scopes@),
+{
+    let ghost start = slice_views(tokens@);
+    let mut at: usize = 0;
+    proof {
+        assert(slice_views(tokens@) =~= start + views(scopes@.take(0)));
+    }
+    while at < scopes.len()
+        invariant
+            at <= scopes@.len(),
+            start == slice_views(old(tokens)@),
+            slice_views(tokens@) == start + views(scopes@.take(at as int)),
+        decreases scopes@.len() - at,
+    {
+        let ghost prior = tokens@;
+        tokens.push(scopes[at].bytes.as_slice());
+        proof {
+            assert(slice_views(tokens@) =~= slice_views(prior).push(scopes@[at as int].bytes@));
+            assert(scopes@.take(at + 1) =~= scopes@.take(at as int).push(scopes@[at as int]));
+            assert(views(scopes@.take(at + 1)) =~= views(scopes@.take(at as int)).push(
+                scopes@[at as int].bytes@,
+            ));
+            assert(slice_views(tokens@) =~= start + views(scopes@.take(at + 1)));
+        }
+        at += 1;
+    }
+    assert(scopes@.take(scopes@.len() as int) =~= scopes@);
+}
+
+/// The allowed scopes of each named row, once for each row however often
+/// the plan names its resource server: each is a named row's, and each of
+/// a named row's is there. The rows and the IDs sorted once, then two
+/// binary searches for each row; O((n + m) log (n + m) + s) comparisons
+/// for n resource servers, m rows and s allowed scopes.
+fn named_scopes<'a>(ids: &[ResourceServerId], rows: &'a [Assignment]) -> (tokens: Vec<&'a [u8]>)
+    ensures
+        forall|i: int|
+            0 <= i < tokens@.len() ==> #[trigger] some_named_allows(ids@, rows@, tokens@[i]@),
+        forall|r: int, scope: Seq<u8>| #[trigger]
+            named_allows(ids@, rows@, r, scope) ==> slice_views(tokens@).contains(scope),
+{
+    let keys = assignment_ids(rows);
+    let order = sort_rows(keys.as_slice(), 0, keys.len());
+    let plan = opaque_keys(ids);
+    let plan_order = sort_rows(plan.as_slice(), 0, plan.len());
+    let mut tokens: Vec<&'a [u8]> = Vec::new();
+    let mut at: usize = 0;
+    while at < rows.len()
+        invariant
+            at <= rows@.len(),
+            keys@.len() == rows@.len(),
+            forall|k: int|
+                0 <= k < rows@.len() ==> keys@[k]@ == (#[trigger] rows@[k]).resource_server_id.bytes@,
+            sorted_rows(slice_views(keys@), order@, 0, keys@.len() as int),
+            plan@.len() == ids@.len(),
+            forall|k: int| 0 <= k < ids@.len() ==> plan@[k]@ == (#[trigger] ids@[k]).bytes@,
+            sorted_rows(slice_views(plan@), plan_order@, 0, plan@.len() as int),
+            forall|i: int|
+                0 <= i < tokens@.len() ==> #[trigger] some_named_allows(ids@, rows@, tokens@[i]@),
+            forall|r: int, scope: Seq<u8>|
+                r < at && #[trigger] named_allows(ids@, rows@, r, scope) ==> slice_views(
+                    tokens@,
+                ).contains(scope),
+        decreases rows@.len() - at,
+    {
+        let id = rows[at].resource_server_id.bytes.as_slice();
+        let found = find_first(keys.as_slice(), order.as_slice(), id);
+        let listed = find_first(plan.as_slice(), plan_order.as_slice(), id);
+        let is_named = match (found, listed) {
+            (Some(row), Some(_)) => row == at,
+            _ => false,
+        };
+        proof {
+            if is_named {
+                let k = listed->0 as int;
+                assert(ids@[k].bytes@ == id@);
+                assert forall|j: int| 0 <= j < at implies (
+                #[trigger] rows@[j]).resource_server_id.bytes@ != id@ by {
+                    assert(keys@[j]@ == rows@[j].resource_server_id.bytes@);
+                }
+                assert(first_row(rows@, ids@[k].bytes@, at as int));
+                assert(named(ids@, rows@, at as int));
+            } else if named(ids@, rows@, at as int) {
+                let k = choose|k: int|
+                    0 <= k < ids@.len() && #[trigger] first_row(rows@, ids@[k].bytes@, at as int);
+                assert(ids@[k].bytes@ == id@);
+                assert(keys@[at as int]@ == id@);
+                assert(plan@[k]@ == id@);
+                match found {
+                    Some(row) => {
+                        assert(keys@[row as int]@ == rows@[row as int].resource_server_id.bytes@);
+                    },
+                    None => {},
+                }
+                assert(false);
+            }
+        }
+        if is_named {
+            let ghost before = tokens@;
+            let ghost row = rows@[at as int];
+            push_scopes(&mut tokens, rows[at].allowed_scopes.as_slice());
+            proof {
+                let added = views(row.allowed_scopes@);
+                assert(slice_views(tokens@) == slice_views(before) + added);
+                assert(slice_views(tokens@).len() == tokens@.len());
+                assert(slice_views(before).len() == before.len());
+                assert forall|i: int| 0 <= i < tokens@.len() implies #[trigger] some_named_allows(
+                    ids@,
+                    rows@,
+                    tokens@[i]@,
+                ) by {
+                    assert(slice_views(tokens@)[i] == tokens@[i]@);
+                    if i < before.len() {
+                        assert(slice_views(before)[i] == before[i]@);
+                        assert(tokens@[i]@ == before[i]@);
+                    } else {
+                        let s = i - before.len();
+                        assert(slice_views(tokens@)[i] == added[s]);
+                        assert(added[s] == tokens@[i]@);
+                        assert(added.contains(tokens@[i]@));
+                        assert(named_allows(ids@, rows@, at as int, tokens@[i]@));
+                    }
+                }
+                assert forall|r: int, scope: Seq<u8>|
+                    r < at + 1 && #[trigger] named_allows(
+                        ids@,
+                        rows@,
+                        r,
+                        scope,
+                    ) implies slice_views(tokens@).contains(scope) by {
+                    if r < at {
+                        let j = choose|j: int|
+                            0 <= j < slice_views(before).len() && slice_views(before)[j] == scope;
+                        assert(slice_views(tokens@)[j] == scope);
+                    } else {
+                        let s = choose|s: int| 0 <= s < added.len() && added[s] == scope;
+                        assert(slice_views(tokens@)[before.len() + s] == scope);
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    tokens
+}
+
+/// [`scopes_assigned`]: the allowed scopes of the named rows gathered once
+/// ([`named_scopes`]) and sorted, then a binary search for each scope;
+/// O((n + m + s + t) log (n + m + s)) comparisons for n resource servers,
+/// m rows, s allowed scopes and t scopes.
+fn scopes_are_assigned(
+    scopes: &[ScopeToken],
+    ids: &[ResourceServerId],
+    rows: &[Assignment],
+) -> (assigned: bool)
+    ensures
+        assigned == scopes_assigned(scopes@, ids@, rows@),
+{
+    let tokens = named_scopes(ids, rows);
+    let order = sort_rows(tokens.as_slice(), 0, tokens.len());
+    let mut at: usize = 0;
+    while at < scopes.len()
+        invariant
+            at <= scopes@.len(),
+            forall|i: int|
+                0 <= i < tokens@.len() ==> #[trigger] some_named_allows(ids@, rows@, tokens@[i]@),
+            forall|r: int, scope: Seq<u8>| #[trigger]
+                named_allows(ids@, rows@, r, scope) ==> slice_views(tokens@).contains(scope),
+            sorted_rows(slice_views(tokens@), order@, 0, tokens@.len() as int),
+            forall|i: int|
+                0 <= i < at ==> scope_assigned(ids@, rows@, #[trigger] scopes@[i].bytes@),
+        decreases scopes@.len() - at,
+    {
+        let scope = scopes[at].bytes.as_slice();
+        assert(scope@ == scopes@[at as int].bytes@);
+        let found = find_first(tokens.as_slice(), order.as_slice(), scope);
+        proof {
+            match found {
+                None => {
+                    if scope_assigned(ids@, rows@, scope@) {
+                        let (k, r) = choose|k: int, r: int|
+                            0 <= k < ids@.len() && #[trigger] first_row(rows@, ids@[k].bytes@, r)
+                                && views(rows@[r].allowed_scopes@).contains(scope@);
+                        assert(named(ids@, rows@, r));
+                        assert(named_allows(ids@, rows@, r, scope@));
+                        let views_of = slice_views(tokens@);
+                        let j = choose|j: int| 0 <= j < views_of.len() && views_of[j] == scope@;
+                        assert(tokens@[j]@ == scope@);
+                    }
+                },
+                Some(j) => {
+                    let token = tokens@[j as int]@;
+                    assert(some_named_allows(ids@, rows@, token));
+                    let r = choose|r: int| #[trigger] named_allows(ids@, rows@, r, token);
+                    let k = choose|k: int|
+                        0 <= k < ids@.len() && #[trigger] first_row(rows@, ids@[k].bytes@, r);
+                    assert(scope_assigned(ids@, rows@, scope@));
+                },
+            }
+        }
+        if found.is_none() {
+            return false;
+        }
+        at += 1;
+    }
+    true
 }
 
 /// No row from `at` to `to` is of `id`, so the first one from `at` on is
