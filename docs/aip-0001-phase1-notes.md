@@ -206,6 +206,10 @@ check (document an outside directory or check early). Temporary branch
   input) still unmeasured; earlier steps dominate lock time at 726/1024.
   Merge order: #484, then #483 after one main merge.
 
+- 19:3x: TEST cleanup a8af448 signed off; PR to open. Carried: pg15 count
+  step; 200 ms flake risk in admin_http/write.rs serve-loop test.
+  CODING docs: s7-admin-listener.md:619.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
