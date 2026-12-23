@@ -36,12 +36,12 @@
 //! (an answer lost, a contradiction, a second connection to another
 //! server) are the operator's own tests' (`operator/tests/cli/`); a real
 //! listener does not give them. A tenant disabled before the approve
-//! (`tenant_disabled`), `single_actor_mode` and the trust source create's
-//! egress refusals are not here.
+//! (`tenant_disabled`) and `single_actor_mode` are
+//! [`super::a22_binary_writes_tenant_modes`]'s, the trust source create's
+//! conflicts and egress refusals [`super::a22_binary_writes_conflicts`]'s.
 //!
-//! **A22 partial: no claim.** Like the other A22 tests, these are
-//! registered on A22's planned M1a stage and count for nothing until it
-//! says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use serde_json::{Value, json};
 use skyoauth_service::{
