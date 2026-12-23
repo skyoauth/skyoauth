@@ -1228,3 +1228,314 @@ fn lists_of_several_sizes_against_their_changed_copies() {
         }
     }
 }
+
+/// The refusal of [`check_assignments`] for a plan with the resource
+/// servers `servers` and the assignment rows `rows`, or `None`; checked
+/// against the specification's reading, the first row of each ID in row
+/// order and the first failing resource server in plan order.
+fn assignments_refusal(servers: &[&str], rows: &[(&str, bool)]) -> Option<&'static str> {
+    let plan = GrantCreatePlan {
+        resource_server_ids: ids(servers),
+        ..plan()
+    };
+    let checked = checked(facts_with(plan)).unwrap_or_else(|refusal| panic!("refused: {refusal}"));
+    let assignments: Vec<Assignment> = rows
+        .iter()
+        .map(|(text, enabled)| assignment(text, *enabled))
+        .collect();
+    let refusal = begin_grant_create(checked)
+        .and_then(|step| check_tenant(step, TenantState::Enabled))
+        .and_then(|step| check_assignments(step, &assignments))
+        .err()
+        .map(|refusal| name(&refusal));
+    let expected =
+        servers.iter().find_map(
+            |server| match rows.iter().find(|(text, _)| text == server) {
+                None => Some("AssignmentMissing"),
+                Some((_, false)) => Some("AssignmentDisabled"),
+                Some((_, true)) => None,
+            },
+        );
+    assert_eq!(refusal, expected, "servers {servers:?}, rows {rows:?}");
+    refusal
+}
+
+/// The refusal of [`check_bindings`] for a plan that allows the bindings
+/// `allowed`, of the actor `wl_1`, and the binding rows `rows` (ID,
+/// principal), or `None`; checked against the specification's reading, the
+/// first row of each ID in row order.
+fn bindings_refusal(allowed: &[&str], rows: &[(&str, &str)]) -> Option<&'static str> {
+    let plan = GrantCreatePlan {
+        allowed_binding_ids: ids(allowed),
+        ..plan()
+    };
+    let checked = checked(facts_with(plan)).unwrap_or_else(|refusal| panic!("refused: {refusal}"));
+    let expected = allowed.iter().all(|allowed| {
+        rows.iter()
+            .find(|(text, _)| text == allowed)
+            .is_some_and(|(_, holder)| *holder == "wl_1")
+    });
+    let described = format!("allowed {allowed:?}, rows {rows:?}");
+    let rows: Vec<BindingRead> = rows
+        .iter()
+        .map(|(text, holder)| binding(text, holder, 1))
+        .collect();
+    let refusal = begin_grant_create(checked)
+        .and_then(|step| check_tenant(step, TenantState::Enabled))
+        .and_then(|step| check_assignments(step, &deps().assignments))
+        .and_then(|step| check_actor(step, true))
+        .and_then(|step| check_target(step, true))
+        .and_then(|step| check_principal(step, Some(read("svc_1", 4))))
+        .and_then(|step| check_bindings(step, rows))
+        .err()
+        .map(|refusal| name(&refusal));
+    assert_eq!(
+        refusal,
+        (!expected).then_some("BindingNotActors"),
+        "{described}"
+    );
+    refusal
+}
+
+#[test]
+fn the_first_assignment_row_of_a_repeated_id_decides() {
+    assert_eq!(
+        assignments_refusal(&["rs_1"], &[("rs_1", true), ("rs_1", false)]),
+        None
+    );
+    assert_eq!(
+        assignments_refusal(&["rs_1"], &[("rs_1", false), ("rs_1", true)]),
+        Some("AssignmentDisabled")
+    );
+    // Among other rows, before and after them, and repeated more than twice.
+    let others = [("rs_0", true), ("rs_2", true), ("rs_3", true)];
+    for (first, then) in [(true, false), (false, true)] {
+        for at in 0..=others.len() {
+            for copies in 1..4 {
+                let mut rows = others.to_vec();
+                let later = std::iter::repeat_n(("rs_1", then), copies);
+                rows.splice(at..at, std::iter::once(("rs_1", first)).chain(later));
+                let expected = (!first).then_some("AssignmentDisabled");
+                assert_eq!(assignments_refusal(&["rs_1", "rs_2"], &rows), expected);
+                assert_eq!(assignments_refusal(&["rs_2", "rs_1"], &rows), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_binding_row_of_a_repeated_id_decides() {
+    assert_eq!(
+        bindings_refusal(&["bnd_1"], &[("bnd_1", "wl_1"), ("bnd_1", "wl_9")]),
+        None
+    );
+    assert_eq!(
+        bindings_refusal(&["bnd_1"], &[("bnd_1", "wl_9"), ("bnd_1", "wl_1")]),
+        Some("BindingNotActors")
+    );
+    let others = [("bnd_0", "wl_1"), ("bnd_2", "wl_1"), ("bnd_3", "wl_1")];
+    for (first, then) in [("wl_1", "wl_9"), ("wl_9", "wl_1")] {
+        for at in 0..=others.len() {
+            for copies in 1..4 {
+                let mut rows = others.to_vec();
+                let later = std::iter::repeat_n(("bnd_1", then), copies);
+                rows.splice(at..at, std::iter::once(("bnd_1", first)).chain(later));
+                let expected = (first != "wl_1").then_some("BindingNotActors");
+                assert_eq!(bindings_refusal(&["bnd_1", "bnd_2"], &rows), expected);
+                assert_eq!(bindings_refusal(&["bnd_2", "bnd_1"], &rows), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_in_any_order_are_found() {
+    let texts = ["c", "a", "ab", "", "B", "b", "ba"];
+    let mut rows: Vec<&str> = texts.to_vec();
+    for _ in 0..rows.len() {
+        rows.rotate_left(1);
+        for order in [rows.clone(), rows.iter().rev().copied().collect()] {
+            let assignments: Vec<(&str, bool)> = order.iter().map(|text| (*text, true)).collect();
+            let bindings: Vec<(&str, &str)> = order.iter().map(|text| (*text, "wl_1")).collect();
+            assert_eq!(assignments_refusal(&texts, &assignments), None);
+            assert_eq!(bindings_refusal(&texts, &bindings), None);
+        }
+    }
+}
+
+/// A missing ID that sorts before every row, between two rows (also as a
+/// prefix of one, and with one as its prefix), or after every row.
+#[test]
+fn a_missing_id_is_found_missing_wherever_it_sorts() {
+    let present = ["b", "bb", "d"];
+    let assignments: Vec<(&str, bool)> = present.iter().map(|text| (*text, true)).collect();
+    let bindings: Vec<(&str, &str)> = present.iter().map(|text| (*text, "wl_1")).collect();
+    for missing in ["", "a", "ba", "bc", "c", "da", "e"] {
+        for plan in [
+            vec![missing, "b", "bb", "d"],
+            vec!["b", missing, "d"],
+            vec!["d", "bb", missing],
+            vec![missing],
+        ] {
+            assert_eq!(
+                assignments_refusal(&plan, &assignments),
+                Some("AssignmentMissing"),
+                "{plan:?}"
+            );
+            assert_eq!(
+                bindings_refusal(&plan, &bindings),
+                Some("BindingNotActors"),
+                "{plan:?}"
+            );
+        }
+    }
+    // The first, middle and last row of the sorted rows, each left out.
+    for at in 0..present.len() {
+        let mut rows = assignments.clone();
+        rows.remove(at);
+        let mut held = bindings.clone();
+        held.remove(at);
+        assert_eq!(
+            assignments_refusal(&present, &rows),
+            Some("AssignmentMissing")
+        );
+        assert_eq!(bindings_refusal(&present, &held), Some("BindingNotActors"));
+    }
+}
+
+#[test]
+fn empty_lists_of_ids_and_rows() {
+    assert_eq!(assignments_refusal(&[], &[]), None);
+    assert_eq!(assignments_refusal(&[], &[("rs_1", false)]), None);
+    assert_eq!(
+        assignments_refusal(&["rs_1"], &[]),
+        Some("AssignmentMissing")
+    );
+    assert_eq!(assignments_refusal(&[""], &[("", true)]), None);
+    assert_eq!(bindings_refusal(&[], &[]), None);
+    assert_eq!(bindings_refusal(&[], &[("bnd_1", "wl_9")]), None);
+    assert_eq!(bindings_refusal(&["bnd_1"], &[]), Some("BindingNotActors"));
+    assert_eq!(bindings_refusal(&[""], &[("", "wl_1")]), None);
+}
+
+/// The first failing resource server in plan order decides, not the first
+/// in row or byte order.
+#[test]
+fn the_first_failing_resource_server_in_plan_order_is_refused() {
+    let rows = [
+        ("rs_4", true),
+        ("rs_3", false),
+        ("rs_2", true),
+        ("rs_1", false),
+    ];
+    for (plan, expected) in [
+        (&["rs_2", "rs_3", "rs_5", "rs_1"][..], "AssignmentDisabled"),
+        (&["rs_2", "rs_5", "rs_3", "rs_1"], "AssignmentMissing"),
+        (&["rs_4", "rs_1", "rs_0", "rs_3"], "AssignmentDisabled"),
+        (&["rs_4", "rs_0", "rs_1", "rs_5"], "AssignmentMissing"),
+        (&["rs_9", "rs_3"], "AssignmentMissing"),
+        (&["rs_3", "rs_9"], "AssignmentDisabled"),
+        (&["rs_4", "rs_2", "rs_4"], ""),
+    ] {
+        let expected = (!expected.is_empty()).then_some(expected);
+        assert_eq!(assignments_refusal(plan, &rows), expected, "{plan:?}");
+    }
+}
+
+/// Every list of up to three rows over a few IDs, repeats and prefixes
+/// included, against every plan of up to two IDs, one of them missing.
+#[test]
+fn small_lists_against_the_specification() {
+    let texts = ["", "a", "ab", "b"];
+    let choices: Vec<(&str, bool)> = texts
+        .iter()
+        .flat_map(|text| [(*text, true), (*text, false)])
+        .collect();
+    let mut lists: Vec<Vec<(&str, bool)>> = vec![Vec::new()];
+    for length in 1..=3 {
+        let shorter: Vec<Vec<(&str, bool)>> = lists
+            .iter()
+            .filter(|list| list.len() == length - 1)
+            .cloned()
+            .collect();
+        for list in shorter {
+            for choice in &choices {
+                let mut longer = list.clone();
+                longer.push(*choice);
+                lists.push(longer);
+            }
+        }
+    }
+    let plan_ids = ["", "a", "ab", "b", "aa"];
+    let mut plans: Vec<Vec<&str>> = vec![Vec::new()];
+    for first in plan_ids {
+        plans.push(vec![first]);
+        for second in plan_ids {
+            plans.push(vec![first, second]);
+        }
+    }
+    for rows in &lists {
+        let held: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(text, enabled)| (*text, if *enabled { "wl_1" } else { "wl_2" }))
+            .collect();
+        for plan in &plans {
+            assignments_refusal(plan, rows);
+            bindings_refusal(plan, &held);
+        }
+    }
+}
+
+/// Lists long enough for the sort to recurse many levels, shuffled, with
+/// repeated IDs whose first row is not like the later ones, IDs with long
+/// shared prefixes and a missing ID in each position of the plan.
+#[test]
+fn many_rows_against_the_specification() {
+    let mut disabled_first = 0;
+    for size in [9, 16, 33, 100, 257, 726] {
+        let distinct = size * 3 / 4;
+        let texts: Vec<String> = (0..distinct)
+            .map(|n| format!("x{:0>254}", n * 7 % distinct))
+            .collect();
+        let mut rows: Vec<(&str, bool)> = (0..size)
+            .map(|n| (texts[n % distinct].as_str(), n < distinct || n % 2 == 0))
+            .collect();
+        rows = shuffled(rows, size as u64);
+        let plan: Vec<&str> = shuffled(texts.iter().map(String::as_str).collect(), size as u64 + 1);
+        let first_enabled = |text: &str| {
+            rows.iter()
+                .find(|(row, _)| *row == text)
+                .is_some_and(|(_, enabled)| *enabled)
+        };
+        let enabled: Vec<&str> = plan.iter().copied().filter(|t| first_enabled(t)).collect();
+        disabled_first += plan.len() - enabled.len();
+        assert_eq!(assignments_refusal(&enabled, &rows), None, "size {size}");
+        // Checked against the specification's reading inside.
+        assignments_refusal(&plan, &rows);
+        let held: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(text, enabled)| (*text, if *enabled { "wl_1" } else { "wl_9" }))
+            .collect();
+        assert_eq!(bindings_refusal(&enabled, &held), None, "size {size}");
+        bindings_refusal(&plan, &held);
+        let missing = format!("x{:0>253}y", 0);
+        for at in [0, enabled.len() / 2, enabled.len()] {
+            let mut with_missing = enabled.clone();
+            with_missing.insert(at, &missing);
+            assert_eq!(
+                assignments_refusal(&with_missing, &rows),
+                Some("AssignmentMissing"),
+                "size {size}, at {at}"
+            );
+            assert_eq!(
+                bindings_refusal(&with_missing, &held),
+                Some("BindingNotActors"),
+                "size {size}, at {at}"
+            );
+        }
+    }
+    assert!(
+        disabled_first > 0,
+        "some repeated ID's first row is disabled"
+    );
+}
