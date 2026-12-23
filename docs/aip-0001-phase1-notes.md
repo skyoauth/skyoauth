@@ -139,6 +139,12 @@ check (document an outside directory or check early). Temporary branch
 - Step 3 PR A: #472 (branch `claude/core-grant-approval`, 243277b), in review;
   CODING to merge main, run the gate, raise VERIFIED_FLOOR (lead sign-off).
   PR B (`operation/pilot.rs`, `cfg(test)`) follows.
+- #472 review (lead agent + vicaya): no P1; to fix in PR A: staged
+  `check_grant_create` mirroring the lock steps, typed audit steps (actor,
+  object, revision, time), test gaps, floor. PR B must test the adapter
+  obligations (fact provenance, savepoint-scoped adapter, rollback/retry,
+  list-check cost at 1,024). Step 5 input: the refusal chains restate the
+  code, so precedence rests on tests and review, not on the proof.
 - S3c-3a-2 merged: #470 (b28a0b6); stale `check_grant_answer` wording in the
   tasks checklist goes in CODING's next tasks.md change.
 
