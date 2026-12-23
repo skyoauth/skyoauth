@@ -1,7 +1,9 @@
 //! The authorization decisions of SkyOAuth that are verified with Verus
 //! (`docs/aip-0001-verus.md`, "The first three proof obligations"): scope
 //! resolution, binding selection and required predicates. Each module keeps
-//! its specification beside the executable code.
+//! its specification beside the executable code. [`approval`] holds the
+//! decisions of the pilot's grant approval ("Grant approval on the existing
+//! service").
 //!
 //! The crate is pure: it reads nothing and writes nothing. IDs, claim names,
 //! claim values and scope tokens are byte strings, each its own type
@@ -12,6 +14,7 @@
 //! No production caller uses it yet.
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod binding;
 pub mod bytes;
 pub mod opaque;
