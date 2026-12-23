@@ -110,10 +110,10 @@ below.
 
 | Subsystem | Property to prove in executable Rust | Evidence still required outside the core |
 | --- | --- | --- |
-| Matching and scopes | Match the supplied eligible rows exactly. Select the lowest matching binding ID in byte order. Return the exact sorted, unique requested or default scope set, or refuse the whole set. | Source authentication, duplicate handling, completeness of eligible rows, tenant joins and current status. |
+| Matching and scopes | Check unique binding IDs and membership in the selected grant. Select the lowest matching ID in byte order. Return the exact sorted, unique requested or default scope set, or refuse the whole set. | Source authentication, duplicate claim detection, completeness of eligible rows, tenant, actor and source joins, and current status. |
 | Administrative writes | Check the caller’s scoped role, target, revision, operation kind, widening rules, acknowledgement and allowed direct or pending path. Preserve unrelated fields and the 1,024-member limit on each list set. | Credential authentication, query isolation, row locks, SQL constraints and concurrent writers. |
 | Second approval | Bind the operation, reviewed plan, supplied digest, actor identities and dependencies. Require a distinct approver for pending approvals. Allow only valid terminal transitions. | Digest computation and encoding, credential revocation, time sampling, durable consumption and rollback. |
-| Recovery and replay | Describe the permitted replacement, revocations and audit records. Require a matching successful consumption result before releasing a single-use decision. | Real signature verification, key custody, database uniqueness across replicas, outage behavior and restore. |
+| Recovery and replay | Describe the permitted replacement, revocations and audit records. Require a committed receipt matching the attempt and every consumption row, including retention times. | Signature verification, key custody, fresh output IDs, clock and rotation state, durable commit, database uniqueness across replicas, outage behavior and restore. |
 | Operator | Check typed receipts against the command, scope, revision and expected result. Preserve an unknown outcome when success is ambiguous. | CLI flags, byte-level compatibility, mTLS, timeouts, redaction, server identity and interrupted writes. |
 | Human identity and migration | Advance the proper epoch, preserve unaffected authority and prevent reuse of consumed state. | Actual provider protocol, browser behavior, deployment enforcement and a migration rehearsal with unchanged clients. |
 
@@ -136,13 +136,16 @@ dependency must never pull the service or SQL into the operator.
   `[read]`. The current [resolver][resolver] tolerates repeats within a list.
   OQ-IR-11 remains open for the wire contract.
 
-- **Binding selection (T12.3, A25, A50).** Over the supplied eligible rows with
-  unique IDs, a match requires a nonempty policy with every named claim present
-  and byte-equal to the configured value. Return the original row with the least
-  ID in byte order among matches, or no row exactly when none match. Match
-  independently of input order. Never combine permissions. The adapter must supply
-  all and only the selected grant’s eligible rows and reject duplicate claim names
-  before building a map.
+- **Binding selection (T12.3, A25, A50).** Pass the grant’s `allowed_binding_ids`
+  and eligible rows together. Before matching, the core rejects duplicate IDs in
+  either input and any row outside the allowlist. Eligible IDs can be a strict
+  subset. Keep the [tenant, actor, source and status checks][eligibility] and
+  completeness of that subset with SQL, covered by A25 and A50. The adapter
+  rejects duplicate claim names before building a map. A match requires a
+  nonempty policy with every named claim present and byte-equal to its configured
+  value. Return the original matching row with the least ID in byte order, or no
+  row exactly when none match. Input order cannot affect the result. Never
+  combine permissions.
 
 - **Required predicates (T12.2, A37).** For the selected template, return the
   first missing or empty required value in the [declared order][declared-order],
@@ -191,11 +194,21 @@ finish_approval(staged_change, actual_write, sampled_time)
   revisions unchanged, unequal contents mean `PlanIntegrity`.
 
 - Stage only the named insert. Keep the staged change private to this transaction.
-  Check the returned row, identity and revision against the proposed change.
-  Sample the clock once, floor to microseconds and require `now < expires_at`.
-  Failure rolls back the savepoint even if the caller later commits the outer
-  transaction. Expiry at this sample is the policy boundary. The proof cannot
-  bound time spent waiting for audit or commit.
+  Preserve the [reviewed order][plan-lists] of `allowed_binding_ids` and
+  `resource_server_ids` for the digest and insert, including repetitions so the
+  existing duplicate errors survive. For a successful insert, compare the
+  [returned lists][grant-insert] with byte-sorted copies of the reviewed lists,
+  without deduplication. Require the planned grant ID, tenant, revision 1 and
+  exact values for every other stored field. Apply no sorting to scope arrays.
+  Test both lists in reverse order. A plan with `[bnd_2, bnd_1]` must accept
+  `[bnd_1, bnd_2]` and roll back on `[bnd_1, bnd_3]`. Verify that a repeated
+  member still fails the insert.
+
+- Sample the clock once after the write, floor to microseconds and require
+  `now < expires_at`. A result mismatch or expiry rolls back the savepoint
+  even if the caller later commits the outer transaction. Expiry at this sample
+  is the policy boundary. The proof cannot bound time spent waiting for audit
+  or commit.
 
 - Use that same time for the approval event (approver), the domain event
   (requester) and consumption. Insert the linked approval operation between the
@@ -216,7 +229,7 @@ the enabled tenant and grant, principal status, audience assignment, binding,
 profile, restrictions and lifetime before issuance.
 
 ```text
-decide_exchange(request, verified_evidence, authority, now)
+decide_exchange(request, verified_evidence, authority, now, output_jti, replay_facts)
     -> Refusal | Reusable(IssuancePermit) | NeedsConsumption(Pending)
 finish_consumption(pending, committed_receipt)
     -> Refusal | IssuancePermit
@@ -226,25 +239,46 @@ The core decides the exact tenant, actor, subject, audience, binding, scopes,
 restrictions, revision vector and expiry under the
 [300-second maximum][300-second-maximum]. Direct exchange uses the workload as
 `sub`. Delegation uses the preapproved service as `sub` and the workload as `act`.
-Reusable evidence needs a fresh decision and output `jti` on every exchange.
+
+The service allocates a fresh `output_jti` for each attempt. The core binds it
+unchanged to the output claims in either path, including through `Pending` to
+the final permit. Freshness across calls is the generator’s responsibility.
+Test two exchanges of the same reusable proof with the clock frozen. Both must
+reevaluate policy, and the two signed tokens must have distinct output IDs.
 
 Only an eligible on-demand proof with a verified `jti` can use single-use mode.
 Projected Kubernetes tokens and TokenReview sources cannot. The signer takes a
 private, single-use permit with fixed claims and no HTTP override.
 
-Bind `Pending` to the exact claims, attempt and replay keys. The adapter computes
-the digest for the tenant, source, exact issuer and verified `jti` across
-applicable key versions, independent of the grant. The [registry][registry]
-enforces uniqueness across replicas and
-[inserts a set atomically during rotation][consume-set].
+For single use, `replay_facts` supplies skew, current and retiring key versions,
+drain deadlines and each version’s adapter-computed digest of the tenant, source,
+exact issuer and verified **input** `jti`. Changing the grant or output ID cannot
+change this replay identity. The core binds `Pending` to the claims, attempt
+(`output_jti`) and exact [consumption rows][row-fields]. Each row carries the
+tenant, source, digest, key version, `consumed_at` and `retain_until`. Use the
+same whole-microsecond `now` for consumption across versions. Apply the
+[rotation rules][drain] with checked time arithmetic.
 
-The adapter must create a receipt for that attempt only after confirmed commit of
-the entire set. Require an exact match on the attempt and key set, then consume
-the pending value and receipt together to issue one permit. Verus cannot establish
-that a caller actually committed. Replay, failure and ambiguity withhold issuance.
-A crash after consumption can burn the proof. Keep the database tests and require
-issuance tests across grants, rollback, rotation, restart, restore and replica
-races. Backend resource authorization stays with the application.
+- For the current version, set `retain_until = proof_exp + skew` using the
+  verified input proof’s expiry.
+- For each retiring version, include a row if and only if
+  `consumed_at < drain_until`. Set its deadline to
+  `min(proof_exp + skew, drain_until)`. Every deadline must exceed `consumed_at`.
+
+The [registry][registry] enforces uniqueness across replicas and
+[inserts the set atomically][consume-set]. The adapter constructs a receipt
+only after `Consumed` and confirmed commit, using the attempt and rows actually
+submitted. Compare the attempt and every field of every row with `Pending`,
+independent of row order. Reject missing, extra or repeated rows. Consume both
+values to issue one permit. Extend the [rotation fixture][rotation-test] with a
+positive case and a receipt with identical keys but one deadline shortened by
+one microsecond. The latter must yield no permit.
+
+Verus cannot establish that a caller actually committed. Replay, failure and
+ambiguity withhold issuance. A crash after consumption can burn the proof. Keep
+the database tests and require issuance tests across grants, rollback, rotation,
+restart, restore and replica races. Backend resource authorization stays with
+the application.
 
 ## Engineering budget for current behavior
 
@@ -435,19 +469,20 @@ rollout.
    intact.
 
 5. **Decide whether to expand.** Keep a map from requirement to theorem,
-   assumptions and retained boundary tests. In a trial branch, change one scope
-   rule and measure proof edits, CI time, reviewer effort and remaining test
-   volume. Require a clean comparison with the existing policy, passing boundary
-   tests and a reviewed list of assumptions before switching production callers.
+   assumptions and retained boundary tests. Apply the same scope rule change to
+   the refactor-only and verified branches. Compare review time, proof edits,
+   end-to-end PR CI latency and test volume on equivalent runners. Before
+   switching production callers, require zero unexplained decision differences,
+   a reviewed list of assumptions and passing boundary, race and rollback tests.
    If the pilot needs trusted policy predicates or large duplicated models, narrow
    the verified surface. Proceed to M2 with the proven pieces. Keep further
    extraction independent of exchange delivery.
 
 ## Questions for external review
 
-1. Should the core take the selector’s eligible rows as given or accept a larger
-   set and prove the tenant, actor, source and membership filters too? Either
-   choice depends on completeness of the database read.
+1. Is checking unique IDs and grant membership enough for the pilot, or should
+   the core also prove the tenant, actor, source and status filters over a larger
+   set? Either choice depends on completeness of the database read.
 
 2. Can the proposed write result and consumption receipt bind the decision to one
    attempt without duplicating SQL or moving time and transaction handling into
@@ -482,6 +517,12 @@ rollout.
 [grant-database-tests]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/tests/grant_approval.rs#L1-L33
 [exchange]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L569-L577
 [registry-selector]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/selection.rs#L5-L50
+[eligibility]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/selection.rs#L128-L142
+[plan-lists]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/operation/grant_plan.rs#L578-L599
+[grant-insert]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/grant.rs#L553-L596
+[row-fields]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/assertion.rs#L86-L106
+[drain]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/migrations/README.md#L1475-L1498
+[rotation-test]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/tests/registry_assertion.rs#L374-L393
 [300-second-maximum]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L558-L564
 [registry]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/assertion.rs#L1-L41
 [consume-set]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/assertion.rs#L167-L200
