@@ -3,10 +3,11 @@
 //! elevation or replay, audited independent restoration (tasks §8; T13.4,
 //! T13.5, T13.6).
 //!
-//! **A32 partial: the bootstrap and recovery registry slice only; A32 M1a
-//! stays planned (scope "full row").** These tests are registered on A32's
-//! planned M1a stage, so they are no evidence for it: the reporter lists
-//! their results as not counted, and they are no claim. They run through
+//! **A32 M1a, `implemented` (scope "full row"): the bootstrap and recovery
+//! registry slice.** These tests are part of A32's M1a stage, with
+//! `security::a32_local` (the served socket, the library's client) and
+//! the `security::a32_binary*` modules (the built `skyoauth-operator` binary as the
+//! client of the socket and of the admin listener). They run through
 //! the typed registry API (`skyoauth_service::persistence::registry`:
 //! [`bootstrap_instance`], [`issue_recovery_challenge`],
 //! [`preview_recovery_response`], [`restore_operator`],
@@ -253,29 +254,26 @@
 //! bootstrap is open; they are not tested here
 //! (`service/tests/registry_bootstrap.rs` tests them).
 //!
-//! **Missing, so not a claim.** A32 M1a needs its row end to end; these
-//! tests reach only the registry functions in the middle of it. Not built
-//! yet, with the owner of each part:
+//! **Not here, and where it is.** These tests reach only the registry
+//! functions in the middle of the row:
 //!
-//! - The deployment-local bootstrap command and its Unix socket, owned by
-//!   the service UID with mode 0600 (T13.4, OQ-TM-9), and the service
-//!   binary's recovery subcommand behind them (design §7.2, ADR-013 item 7;
-//!   T13.3 builds it), which carries the plan to the issue, `M` to the
+//! - The deployment-local transport (T13.3) on its Unix socket, mode 0600
+//!   (T13.4, OQ-TM-9), which carries the plan to the issue, `M` to the
 //!   workstation and the signed response back to the restore, with `now`
-//!   from its own clock: with the restore's own check of the signature,
-//!   which is tested here, the "local verifier" harness component of the
-//!   row. Nothing here goes through a command or the binary: the tests
-//!   call the registry functions in its place and sign `M` themselves, with
-//!   fixed test keys, in the workstation's place. The served socket is
-//!   `security::a32_local`'s (partial, no claim), driven by the library's
-//!   client, not the binary.
-//! - The restart and configuration-omission half of "durably closes" (T13.4)
-//!   beyond a fresh pool: no service starts or restarts here, and no
-//!   configuration is read; a new pool on the same database is all that is
-//!   tested.
+//!   from its own clock: `security::a32_local` drives it with the
+//!   library's client and the `security::a32_binary*` modules with the binary. Here the
+//!   tests call the registry functions in its place and sign `M`
+//!   themselves, with fixed test keys, in the workstation's place.
+//! - The restart and configuration half of "durably closes" (T13.4):
+//!   beyond a fresh pool here, `security::a32_local` and
+//!   `security::a32_binary_bootstrap` use a new transport over a fresh pool, and a
+//!   restart of the service process is the service test
+//!   `bootstrap_stays_closed_across_a_restart`
+//!   (`service/tests/serve_local_socket.rs`); no configuration is read.
 //! - The OP harness component, `skyoauth-operator` (T13.10), as the client
 //!   whose key the bootstrap enrolls and that presents it afterwards, and
-//!   that presents the replacement's key after a restoration.
+//!   that presents the replacement's key after a restoration:
+//!   the `security::a32_binary*` modules.
 //! - The signed offline recovery tooling: the portable workstation that
 //!   parses and re-encodes `C` before it displays and signs `M` with the
 //!   offline recovery key (ADR-013 item 8), with its SoftHSM2,
@@ -283,13 +281,11 @@
 //!   operating systems, which belong to A64. A48 owns the full chain with
 //!   no SQL through the OP client and the local verifier. Both are
 //!   integration rows, not these tests.
-//! - The forged IdP admin negative on the wire: an upstream admin-role
-//!   claim or session from the OIDC harness component (the mock human IdP)
-//!   must not reach an operator through the OP harness component, as for
-//!   A22's upstream admin-role claim. For A32 the real claim is an
-//!   architecture property, that no IdP-reachable path calls
-//!   `bootstrap_instance` or `restore_operator`, which is not a registry
-//!   test.
+//! - The forged IdP admin negative: forged token-shaped input at the admin
+//!   listener and the socket, which bootstraps and restores nothing, is
+//!   `security::a32_binary_forged`'s; that no IdP-reachable path calls
+//!   `bootstrap_instance` or `restore_operator` stays an architecture
+//!   property, not a registry test.
 //! - Adopting a policy row written before bootstrap and its
 //!   `InstanceIdMismatch`: they stay with the service tests
 //!   (`service/tests/registry_bootstrap.rs`). A policy row can be written
