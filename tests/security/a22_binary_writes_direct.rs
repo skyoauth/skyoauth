@@ -44,12 +44,13 @@
 //! [`super::a22_binary_writes_tenant`]'s and
 //! [`super::a22_binary_writes_tenant_keysets`]'s; the exits 5 and 6 and a body the
 //! client refuses for its syntax are the operator's own tests'
-//! (`operator/tests/cli/`); a create's `conflict`, the trust source create's
-//! egress refusals and a disabled tenant are not here.
+//! (`operator/tests/cli/`); a create's `conflict` and the trust source
+//! create's egress refusals are [`super::a22_binary_writes_conflicts`]'s, a
+//! disabled tenant and `single_actor_mode`
+//! [`super::a22_binary_writes_tenant_modes`]'s.
 //!
-//! **A22 partial: no claim.** Like the other A22 tests, these are
-//! registered on A22's planned M1a stage and count for nothing until it
-//! says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use serde_json::{Value, json};
 use skyoauth_service::admin_http::{INSTANCE_SECURITY_POLICY, KEYSET_VERSIONS};
