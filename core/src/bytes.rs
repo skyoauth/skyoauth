@@ -50,6 +50,26 @@ pub proof fn lex_lt_transitive(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
     }
 }
 
+/// The order is total: of two different strings, one is before the other.
+pub proof fn lex_lt_total(a: Seq<u8>, b: Seq<u8>)
+    ensures
+        a == b || lex_lt(a, b) || lex_lt(b, a),
+    decreases a.len(),
+{
+    if a.len() == 0 && b.len() == 0 {
+        assert(a =~= b);
+    } else if a.len() > 0 && b.len() > 0 && a[0] == b[0] {
+        lex_lt_total(a.skip(1), b.skip(1));
+        if a.skip(1) == b.skip(1) {
+            assert forall|i: int| 0 < i < a.len() implies a[i] == b[i] by {
+                assert(a.skip(1)[i - 1] == a[i]);
+                assert(b.skip(1)[i - 1] == b[i]);
+            }
+            assert(a =~= b);
+        }
+    }
+}
+
 /// How two strings compare byte-wise.
 pub enum Order {
     Less,
