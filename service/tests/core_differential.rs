@@ -153,16 +153,17 @@ fn scopes_agree_over_every_short_list() {
     assert!(outcomes.resolved > 0 && outcomes.refused > 0);
 }
 
-/// Every choice of the four ceilings over two tokens, the target service
-/// absent too, so each ceiling refuses on its own.
+/// Every choice of the four ceilings over two tokens that differ only in
+/// case, the target service absent too, so each ceiling refuses on its own
+/// and none takes one token for the other.
 #[test]
 fn scopes_agree_over_every_ceiling_choice() {
-    let subsets: [Vec<&str>; 4] = [vec![], vec!["a"], vec!["b"], vec!["b", "a"]];
+    let subsets: [Vec<&str>; 4] = [vec![], vec!["a"], vec!["A"], vec!["a", "A"]];
     let targets: Vec<Option<Vec<&str>>> = std::iter::once(None)
         .chain(subsets.iter().cloned().map(Some))
         .collect();
     let lists: Vec<Option<Vec<&str>>> = std::iter::once(None)
-        .chain(sequences(&["a", "b"], 2).into_iter().map(Some))
+        .chain(sequences(&["a", "A"], 2).into_iter().map(Some))
         .collect();
     let mut outcomes = Outcomes::default();
     for resource_server in &subsets {
@@ -369,14 +370,12 @@ fn the_core_alone_refuses_repeats_and_unlisted_rows() {
     assert_eq!(old_select(&twice, &evidence), Selected(Some(0)));
     assert_eq!(core_select(&["a"], &twice, &evidence), None);
 
-    // A claim named twice, in the evidence or in a policy: the service's
-    // maps keep the last value.
+    // A claim named twice, in the evidence or in a policy. The service's
+    // maps cannot hold it (its verifier is to reject it first), so only the
+    // core is given the pair.
     let repeated: Claims = vec![("sub", "y"), ("sub", "x")];
-    assert_eq!(old_select(&one, &repeated), Selected(Some(0)));
     assert_eq!(core_select(&["a"], &one, &repeated), None);
-    let doubled = [("a", repeated)];
-    assert_eq!(old_select(&doubled, &evidence), Selected(Some(0)));
-    assert_eq!(core_select(&["a"], &doubled, &evidence), None);
+    assert_eq!(core_select(&["a"], &[("a", repeated)], &evidence), None);
 }
 
 // Required predicates.
@@ -397,7 +396,7 @@ const PROFILES: [(BindingProfile, core_predicate::Profile); 3] = [
 ];
 
 /// An unmet claim and whether it is empty, not missing.
-type Unmet = Option<(Vec<u8>, bool)>;
+type Unmet = Option<(&'static [u8], PredicateProblem)>;
 
 #[track_caller]
 fn check(
@@ -406,17 +405,19 @@ fn check(
 ) -> Unmet {
     let old = match validate_claim_match_policy(*old_profile, &map(policy)) {
         Ok(()) => None,
-        Err(RegistryError::RequiredPredicate { claim, problem }) => Some((
-            claim.as_bytes().to_vec(),
-            problem == PredicateProblem::Empty,
-        )),
+        Err(RegistryError::RequiredPredicate { claim, problem }) => {
+            Some((claim.as_bytes(), problem))
+        }
         Err(other) => panic!("{other:?}"),
     };
     let new = match core_predicate::check_required(new_profile, &claim_list(policy)) {
         Ok(()) => None,
         Err(core_predicate::PolicyError::Unmet { claim, problem }) => Some((
-            claim.to_vec(),
-            matches!(problem, core_predicate::Problem::Empty),
+            claim,
+            match problem {
+                core_predicate::Problem::Missing => PredicateProblem::Missing,
+                core_predicate::Problem::Empty => PredicateProblem::Empty,
+            },
         )),
         Err(core_predicate::PolicyError::Malformed) => panic!("{policy:?} is well formed"),
     };
@@ -449,8 +450,8 @@ fn required_predicates_agree_over_every_combination() {
                 policy.extend(extra);
                 match check(profile, &policy) {
                     None => met += 1,
-                    Some((_, false)) => missing += 1,
-                    Some((_, true)) => empty += 1,
+                    Some((_, PredicateProblem::Missing)) => missing += 1,
+                    Some((_, PredicateProblem::Empty)) => empty += 1,
                 }
                 policy.reverse();
                 check(profile, &policy);
@@ -471,7 +472,7 @@ fn a_near_claim_name_meets_nothing() {
     for name in ["Sub", "sub ", "su", ""] {
         assert_eq!(
             check(&PROFILES[2], &[(name, "v")]),
-            Some((b"sub".to_vec(), false))
+            Some((&b"sub"[..], PredicateProblem::Missing))
         );
     }
 }
@@ -479,11 +480,10 @@ fn a_near_claim_name_meets_nothing() {
 /// A policy naming a claim twice reaches only the core, which refuses it.
 #[test]
 fn the_core_alone_refuses_a_repeated_claim_name() {
-    let policy = [("sub", ""), ("sub", "v")];
-    let (old_profile, new_profile) = &PROFILES[2];
-    assert!(validate_claim_match_policy(*old_profile, &map(&policy)).is_ok());
+    // With the claim once, both pass it.
+    assert_eq!(check(&PROFILES[2], &[("sub", "v")]), None);
     assert!(matches!(
-        core_predicate::check_required(new_profile, &claim_list(&policy)),
+        core_predicate::check_required(&PROFILES[2].1, &claim_list(&[("sub", ""), ("sub", "v")])),
         Err(core_predicate::PolicyError::Malformed)
     ));
 }
