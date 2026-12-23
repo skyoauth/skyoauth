@@ -418,8 +418,8 @@ pub(super) enum AppliedObject {
     OperatorRoleBinding(RoleBindingObject),
     /// An `egress_allowlist_entry_create`'s or `_enable`'s entry.
     EgressAllowlistEntry(EgressEntryObject),
-    /// A `service_grant_create`'s or `_update`'s grant, or a
-    /// `service_grant_delete`'s as it was.
+    /// A `service_grant_create`'s, `_update`'s, `_binding_add`'s or
+    /// `_audience_add`'s grant, or a `service_grant_delete`'s as it was.
     ServiceGrant(Box<ServiceGrantObject>),
     /// A `principal_binding_create`'s or `_update`'s binding, or a
     /// `principal_binding_delete`'s as it was.

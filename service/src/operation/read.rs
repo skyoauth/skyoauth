@@ -72,7 +72,8 @@
 //! binding's included) or an egress kind (`egress_allowlist_entry_create`,
 //! `egress_allowlist_entry_enable`) on the instance path, a trust keyset,
 //! source, service grant (`service_grant_create`, `service_grant_update`,
-//! `service_grant_delete`) or principal binding kind
+//! `service_grant_delete`, `service_grant_binding_add`,
+//! `service_grant_audience_add`) or principal binding kind
 //! (`principal_binding_create`, `principal_binding_update`,
 //! `principal_binding_delete`) on its tenant's path. An operation of another
 //! tenant, of the other scope, of another kind (an `approve`, `cancel` or
@@ -543,6 +544,8 @@ mod tests {
                 "service_grant_create",
                 "service_grant_update",
                 "service_grant_delete",
+                "service_grant_binding_add",
+                "service_grant_audience_add",
                 "principal_binding_create",
                 "principal_binding_update",
                 "principal_binding_delete",

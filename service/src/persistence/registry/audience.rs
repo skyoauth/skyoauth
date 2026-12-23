@@ -228,6 +228,27 @@ pub async fn get_audience_tenant_assignment<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// The assignment of `resource_server_id` to `tenant_id` (one at most: the
+/// pair is unique, `0003`), `FOR SHARE`, the mode of the `0010` guard, read
+/// strictly; none when no such assignment exists. The request and the
+/// approve of a pending `service_grant_audience_add`, whose plan carries it.
+pub(crate) async fn lock_audience_tenant_assignment_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    resource_server_id: &str,
+) -> Result<Option<AudienceTenantAssignment>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        assignment_columns!(),
+        " FROM audience_tenant_assignment WHERE tenant_id = $1 AND resource_server_id = $2 \
+         FOR SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(resource_server_id)
+    .fetch_optional(executor)
+    .await?)
+}
+
 /// Reads an assignment by ID as [`get_audience_tenant_assignment`] does,
 /// but its `constraint_versions` rendered from its text ([`Rendered`]), so
 /// a stored value that cannot be rendered fails no read.

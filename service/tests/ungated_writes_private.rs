@@ -921,12 +921,16 @@ admin/workload.rs | use super::operator::request_pending; | request_pending | 1
 admin/workload.rs | use super::{ | append_applied_event | 1
 admin/workload.rs | pub async fn update_service_identity( | append_event | 1
 admin/workload.rs | pub async fn update_service_identity( | update_service_identity | 2
-admin/workload.rs | pub async fn add_service_grant_binding( | add_service_grant_binding | 2
-admin/workload.rs | pub async fn add_service_grant_binding( | append_event | 1
+admin/workload.rs | pub async fn add_service_grant_binding( | add_service_grant_binding | 1
+admin/workload.rs | pub async fn add_service_grant_binding( | append_applied_event | 1
+admin/workload.rs | pub async fn add_service_grant_binding( | request_pending | 1
+admin/workload.rs | pub(crate) async fn apply_grant_binding_add( | add_service_grant_binding | 1
 admin/workload.rs | pub async fn remove_service_grant_binding( | append_event | 1
 admin/workload.rs | pub async fn remove_service_grant_binding( | remove_service_grant_binding | 2
-admin/workload.rs | pub async fn add_service_grant_resource_server( | add_service_grant_resource_server | 2
-admin/workload.rs | pub async fn add_service_grant_resource_server( | append_event | 1
+admin/workload.rs | pub async fn add_service_grant_resource_server( | add_service_grant_resource_server | 1
+admin/workload.rs | pub async fn add_service_grant_resource_server( | append_applied_event | 1
+admin/workload.rs | pub async fn add_service_grant_resource_server( | request_pending | 1
+admin/workload.rs | pub(crate) async fn apply_grant_audience_add( | add_service_grant_resource_server | 1
 admin/workload.rs | pub async fn remove_service_grant_resource_server( | append_event | 1
 admin/workload.rs | pub async fn remove_service_grant_resource_server( | remove_service_grant_resource_server | 2
 admin/workload.rs | use crate::persistence::registry::{ | append_audit_event | 1

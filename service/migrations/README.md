@@ -1595,8 +1595,9 @@ The database does not enforce these rules; the service must:
   `trust_source_update`, `trust_keyset_version_create`,
   `trust_keyset_version_enable`, and `operator_role_binding_create` and
   `operator_role_binding_enable` of a tenant binding;
-  `service_grant_create`, `service_grant_update` and
-  `service_grant_delete` (S3c-3a); `principal_binding_create`,
+  `service_grant_create`, `service_grant_update`, `service_grant_delete`,
+  `service_grant_binding_add` and `service_grant_audience_add` (S3c-3a);
+  `principal_binding_create`,
   `principal_binding_update` and `principal_binding_delete` (S3c-3b); the
   grant and binding writes of `crate::admin`, and the operation kinds the
   later S3c slices add) takes its locks in this order, at its request,
@@ -1698,14 +1699,18 @@ The database does not enforce these rules; the service must:
        at the expected revision before the plan's `changed` and `prior` are
        compared, then its compare-and-set; at the approve of a
        `service_grant_delete`, the target `FOR UPDATE` at the expected
-       revision before the plan's grant is compared, then the delete. These
-       two approve modes are the order's intent (each the mode its write
+       revision before the plan's grant is compared, then the delete; at
+       the approve of a `service_grant_binding_add` or
+       `service_grant_audience_add`, after its binding or assignment above,
+       the target `FOR NO KEY UPDATE` at the expected revision before the
+       plan's grant is compared, then its list statement's compare-and-set.
+       These approve modes are the order's intent (each the mode its write
        takes next), not a guard: the compare-and-set or the delete at the
        expected revision refuses a grant moved after the read whatever the
        mode, so the outcome is the same under a weaker one, and the tests
-       pin only that the grant row follows the tenant row. A pending update
-       or delete request locks no grant row (it reads the stored row
-       without a lock);
+       pin only that the grant row follows the tenant row. A pending
+       update, delete or list addition request locks no grant row (it
+       reads the stored row without a lock);
      - `trust_keyset` `FOR NO KEY UPDATE` (a keyset kind), then the
        `trust_keyset_version` row by an enable's compare-and-set;
      - `trust_source` `FOR NO KEY UPDATE` (a source update; `FOR UPDATE`
@@ -1807,6 +1812,21 @@ The database does not enforce these rules; the service must:
   `a_binding_write_takes_the_tenant_row_before_its_domain_rows` (a
   binding create, update and delete, applied at once and pending, wait for
   an uncommitted tenant disable holding no domain row).
+  `service/tests/grant_list_set_approval.rs` does the same for the grant
+  list additions:
+  `a_pending_binding_addition_and_a_binding_delete_wait_instead_of_deadlocking`
+  (a pending binding addition's request and a binding delete, in both
+  orders: the delete finds the operation that names the binding, or the
+  request finds the binding gone),
+  `an_approve_of_a_list_addition_takes_the_tenant_row_before_its_domain_rows`
+  (a held approve of a binding addition holds the tenant and its binding
+  `FOR SHARE` and makes a binding delete and a tenant status write wait,
+  and each then proceeds or is refused; one of an audience addition holds
+  its assignment `FOR SHARE`; an approve of each kind waits for an
+  uncommitted tenant disable holding no domain row, then is refused), and
+  `a_list_addition_request_takes_the_tenant_row_before_its_domain_rows`
+  (a binding and an audience addition, pending and applied at once, wait
+  for an uncommitted tenant disable holding no domain row).
 
 - `0005` makes two `0002` tables foreign-key targets, so a bare `TRUNCATE`
   of them now fails with `0A000` (a table referenced in a foreign key) before
