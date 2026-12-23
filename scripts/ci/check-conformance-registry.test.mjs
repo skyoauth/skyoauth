@@ -1947,6 +1947,77 @@ describe('resolution part', () => {
     assert.equal(twice.errors.length, 2, dump(twice));
   });
 
+  describe('the per-job mode (--job)', () => {
+    const HERMETIC = 'skyoauth-scenarios::hermetic';
+    const H = (name) => ID(`security::a65_hermetic::${name}`, 'skyoauth-scenarios/hermetic');
+    const H_POS = H('a65_pos_h');
+    const H_NEG = H('a65_neg_h');
+    const PG_A65 = ID('security::a65::a65_pos_pg');
+    // A65 M1a (legs scenarios-hermetic/x86_64, scenarios-hermetic/aarch64
+    // and scenarios-pg/x86_64) lists two hermetic tests and one pg test, and
+    // A29 M1a is implemented with its 25 pg tests.
+    const a65 = (tests = [H_POS, H_NEG, PG_A65]) => st('A65', 'M1a', 'tests = []', `tests = ${JSON.stringify(tests)}`);
+    const scenarios = edits(a29(), a65());
+    // A list of the hermetic binary alone, as `cargo nextest list --test
+    // hermetic` gives it; `more` adds suites.
+    const hermetic = (names = [H_POS, H_NEG], more = {}) =>
+      list((d) => (d['rust-suites'] = { [HERMETIC]: suite(HERMETIC, names.map((t) => t.slice(ID('', 'skyoauth-scenarios/hermetic').length))), ...more }));
+    const perJob = (job, ...texts) => check(fixture({ [SCENARIOS]: scenarios }), { job, lists: texts.map((text, i) => ({ kind: 'nextest', file: `${['x86_64', 'aarch64', 'third'][i]}.json`, text })) });
+
+    test('the same binary from two runners: each list resolves the job\'s tests; other jobs\' tests are counted in a note', () => {
+      const res = perJob('scenarios-hermetic', hermetic(), hermetic());
+      expectOk(res);
+      assert.deepEqual(res.notes, ['resolution: 26 stage tests of other jobs than scenarios-hermetic are not resolved by its lists (the all-jobs run of scenarios-pg resolves them)']);
+      assert.equal(res.summary, '65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution for job scenarios-hermetic: 2 stage tests against each of 2 lists (4 listed tests)');
+    });
+
+    test('the positive control: without --job the same two lists are one binary twice, and the pg tests do not resolve', () => {
+      const res = check(fixture({ [SCENARIOS]: scenarios }), { lists: [{ kind: 'nextest', file: 'x86_64.json', text: hermetic() }, { kind: 'nextest', file: 'aarch64.json', text: hermetic() }] });
+      expectErrors(res, ['list', 'resolve'], ['list', /^aarch64\.json: error \[list\] binary "skyoauth-scenarios::hermetic" is also in x86_64\.json/], ['resolve', /"nextest:skyoauth-scenarios\/pg\/security::a65::a65_pos_pg": its target "pg" of "skyoauth-scenarios" is not in the test list/]);
+    });
+
+    test('a test of the job missing from one list is an error naming that list only', () => {
+      const res = perJob('scenarios-hermetic', hermetic(), hermetic([H_POS]));
+      expectOnly(res, 'resolve', /error \[resolve\] A65 M1a \(planned stage, partial test\): "nextest:skyoauth-scenarios\/hermetic\/security::a65_hermetic::a65_neg_h": in aarch64\.json: it is not in the test list of "skyoauth-scenarios::hermetic" \(aarch64\.json\)$/);
+    });
+
+    test('a list without the job\'s binary: its tests are errors, not skipped', () => {
+      const pgOnly = list((d) => delete d['rust-suites']['skyoauth-scenarios']);
+      const res = perJob('scenarios-hermetic', hermetic(), pgOnly);
+      expectErrors(res, ['resolve', 'list'], ['resolve', /a65_pos_h": in aarch64\.json: its target "hermetic" of "skyoauth-scenarios" is not in the test list \(listed targets of "skyoauth-scenarios": "pg"\)$/], ['resolve', /a65_neg_h": in aarch64\.json: its target "hermetic"/]);
+    });
+
+    test('a list holding a binary of another job is a list error', () => {
+      const res = perJob('scenarios-hermetic', hermetic([H_POS, H_NEG], { [PG]: suite(PG, NAMES) }));
+      expectOnly(res, 'list', /^x86_64\.json: error \[list\] binary "skyoauth-scenarios::pg" is produced by job scenarios-pg \(TEST_JOBS\), not by job scenarios-hermetic; a --job list holds only that job's binaries$/);
+    });
+
+    test('an orphan in a job\'s list is still an error', () => {
+      const res = perJob('scenarios-hermetic', hermetic([H_POS, H_NEG, H('a65_neg_unregistered')]));
+      expectOnly(res, 'orphans', /^x86_64\.json: error \[orphans\] "nextest:skyoauth-scenarios\/hermetic\/security::a65_hermetic::a65_neg_unregistered" is a listed/);
+    });
+
+    test('a test of a shared target is asked only of the jobs of its stage\'s legs', () => {
+      // A01 M2 has a live-wif-push leg and no live-wif-negative one; both
+      // jobs run the live target.
+      const LIVE = 'skyoauth-scenarios::live';
+      const id = ID('security::a01::a01_pos_live', 'skyoauth-scenarios/live');
+      const listed = st('A01', 'M2', 'tests = []', `tests = ${JSON.stringify([id])}`);
+      const empty = list((d) => (d['rust-suites'] = { [LIVE]: suite(LIVE, ['support::an_unrelated_test']) }));
+      const run = (job) => check(fixture({ [SCENARIOS]: edits(a29(), listed) }), { job, lists: [{ kind: 'nextest', file: 'live.json', text: empty }] });
+      expectOk(run('live-wif-negative'));
+      expectOnly(run('live-wif-push'), 'resolve', /a01_pos_live": in live\.json: it is not in the test list/);
+    });
+
+    test('the pg job in this mode resolves its own tests and leaves the hermetic ones to their job', () => {
+      const res = perJob('scenarios-pg', list((d) => (d['rust-suites'][PG].testcases = { ...d['rust-suites'][PG].testcases, ...suite(PG, ['security::a65::a65_pos_pg']).testcases })));
+      expectErrors(res, ['list'], ['list', /^x86_64\.json: error \[list\] binary "skyoauth-scenarios" is produced by no job \(TEST_JOBS\), not by job scenarios-pg/]);
+      assert.equal(res.errors.length, 1, dump(res));
+      assert.match(res.summary ?? '', /resolution for job scenarios-pg: 26 stage tests against each of 1 lists/);
+      assert.deepEqual(res.notes, ['resolution: 2 stage tests of other jobs than scenarios-pg are not resolved by its lists (the all-jobs run of scenarios-pg resolves them)']);
+    });
+  });
+
   describe('the libtest fallback (--libtest-list)', () => {
     const libtest = (text, scenarios = a29()) => check(fixture({ [SCENARIOS]: scenarios }), { lists: [{ kind: 'libtest', file: 'pg.txt', text, pkg: 'skyoauth-scenarios', target: 'pg' }] });
     const GOLDEN_TEXT = readFileSync(GOLDEN_LIBTEST, 'utf8');
@@ -2057,7 +2128,34 @@ describe('resolution part', () => {
       assert.equal(r.stdout, '');
     });
 
-    for (const args of [['--nextest-list'], ['--libtest-list'], ['--libtest-list', 'pg.txt'], ['--libtest-list', 'skyoauth-scenarios=pg.txt'], ['--libtest-list', 'skyoauth-scenarios/pg='], ['--gate-pr', '--nextest-list', 'l.json']]) {
+    test('--job JOB --nextest-list: exit 0 with the per-job summary, 1 when a list lacks a test of the job', () => {
+      const H = (name) => `nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::${name}`;
+      const root = fixture({ [SCENARIOS]: st('A65', 'M1a', 'tests = []', `tests = ${JSON.stringify([H('a65_pos_h'), H('a65_neg_h')])}`) });
+      const hermetic = (names) => file('h.json', list((d) => (d['rust-suites'] = { 'skyoauth-scenarios::hermetic': suite('skyoauth-scenarios::hermetic', names) })));
+      const both = hermetic(['security::a65_hermetic::a65_pos_h', 'security::a65_hermetic::a65_neg_h']);
+      const ok = cli('--root', root, '--job', 'scenarios-hermetic', '--nextest-list', both, '--nextest-list', both);
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.equal(ok.stdout, 'check-conformance-registry: OK (65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution for job scenarios-hermetic: 2 stage tests against each of 2 lists (4 listed tests))\n');
+      const one = hermetic(['security::a65_hermetic::a65_pos_h']);
+      const bad = cli('--root', root, '--job', 'scenarios-hermetic', '--nextest-list', one);
+      assert.equal(bad.status, 1);
+      assert.match(bad.stderr, /error \[resolve\] A65 M1a \(planned stage, partial test\): "nextest:skyoauth-scenarios\/hermetic\/security::a65_hermetic::a65_neg_h": in \S+h\.json: it is not in the test list/);
+    });
+
+    for (const [args, why] of [
+      [['--job', 'scenarios-hermetic'], /--job takes at least one test list, and not --gate-pr$/],
+      [['--job', 'scenarios-hermetic', '--gate-pr'], /--job takes at least one test list, and not --gate-pr$/],
+      [['--job', 'ci-passed', '--nextest-list', 'l.json'], /--job ci-passed: not a job that produces tests \(TEST_JOBS in report-conformance\.mjs\)$/],
+    ]) {
+      test(`usage error exits 2: ${args.join(' ')}`, () => {
+        const r = cli(...args);
+        assert.equal(r.status, 2);
+        assert.ok(r.stderr.startsWith(`${USAGE}\n`), r.stderr);
+        assert.match(r.stderr.trimEnd(), why);
+      });
+    }
+
+    for (const args of [['--nextest-list'], ['--libtest-list'], ['--libtest-list', 'pg.txt'], ['--libtest-list', 'skyoauth-scenarios=pg.txt'], ['--libtest-list', 'skyoauth-scenarios/pg='], ['--gate-pr', '--nextest-list', 'l.json'], ['--job'], ['--job', 'scenarios-pg', '--job', 'scenarios-hermetic', '--nextest-list', 'l.json']]) {
       test(`usage error exits 2: ${args.join(' ')}`, () => {
         const r = cli(...args);
         assert.equal(r.status, 2);

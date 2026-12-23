@@ -8,7 +8,8 @@
 //! the `rust` job's tests: its targets need their environment and fail
 //! loudly without it.
 //! A `#[test]` or doctest in this library would run in no CI job: the
-//! `rust` job excludes the package and `scenarios-pg` runs only `--test pg`.
+//! `rust` job excludes the package, and `scenarios-hermetic` and
+//! `scenarios-pg` run only `--test hermetic` and `--test pg`.
 
 pub mod pg;
 pub mod rep;
