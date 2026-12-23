@@ -42,9 +42,8 @@
 //! and the wire tests'; the audit sink's mirrored members are not set here
 //! (no sink is configured: both stay `null`).
 //!
-//! **A22 partial: no claim.** Like the other A22 tests, these are
-//! registered on A22's planned M1a stage and count for nothing until it
-//! says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use std::time::{Duration, SystemTime};
 
@@ -99,7 +98,7 @@ const BOUND: Duration = Duration::from_secs(30);
 /// `SequentialIds` of `seed` (one seed per call): it finds the
 /// bootstrapped row, changes the mode, keeps the revision and the
 /// instance ID.
-async fn mirror(tenancy: &Tenancy, single_actor_mode: bool, seed: u64) {
+pub(super) async fn mirror(tenancy: &Tenancy, single_actor_mode: bool, seed: u64) {
     let deployment = Deployment {
         single_actor_mode,
         sink: MirroredSink::Absent,

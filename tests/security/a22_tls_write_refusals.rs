@@ -53,9 +53,8 @@
 //! [`stage`], its [`Stage`] and [`Case`] are also the A05 write route
 //! tests' (`security::a05_wire`).
 //!
-//! **A22 partial: no claim.** Like the wire tests, these are registered (by
-//! the test session) on A22's planned M1a stage and count for nothing until
-//! it says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -108,14 +107,14 @@ pub(super) const SEC: &str = "client_ed25519";
 /// `adm_trust_a`: `ten_a`'s `trust_admin`, requester of `op_a1`.
 pub(super) const TRUST_A: &str = "client_p256";
 /// `adm_aud_i`: an instance `auditor`.
-const AUDITOR: &str = "client_rsa_ca_ed25519";
+pub(super) const AUDITOR: &str = "client_rsa_ca_ed25519";
 /// `adm_roleless`: an enabled identity and credential, no binding.
-const ROLELESS: &str = "client_ca2_ed25519";
+pub(super) const ROLELESS: &str = "client_ca2_ed25519";
 /// `adm_revoked`: an instance `security_admin` whose credential
 /// `crd_revoked` is revoked (its identity and binding stay enabled).
-const REVOKED: &str = "client_cross_leaf";
+pub(super) const REVOKED: &str = "client_cross_leaf";
 /// A valid chain whose identity no credential names.
-const UNENROLLED: &str = "client_p384_ca_p256";
+pub(super) const UNENROLLED: &str = "client_p384_ca_p256";
 
 /// The trust anchors: one reference whose bundle holds every CA the leaves
 /// chain to (`a49_tls`'s).
@@ -162,7 +161,7 @@ pub(super) struct Stage {
     /// `None` only between [`Stage::drained_ledger`] and its restart.
     listener: Option<ServedListener>,
     pub(super) router: axum::Router,
-    tls: TlsFixture,
+    pub(super) tls: TlsFixture,
     /// The `request_digest`s of `op_i1` and `op_a1`, as their reads return
     /// them.
     digests: (String, String),
@@ -345,7 +344,7 @@ impl Stage {
 // The cases
 
 /// Extra request headers, by name.
-type Headers = Vec<(&'static str, String)>;
+pub(super) type Headers = Vec<(&'static str, String)>;
 
 /// One well-formed request of a write route.
 #[derive(Debug, Clone)]
@@ -459,7 +458,7 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
 
 /// The case of every route of `ADMIN_WRITE_ROUTES`, in its order, the
 /// tenant routes on `tenant`'s path.
-fn cases(stage: &Stage, tenant: &str) -> Vec<Case> {
+pub(super) fn cases(stage: &Stage, tenant: &str) -> Vec<Case> {
     let cases: Vec<Case> = ADMIN_WRITE_ROUTES
         .iter()
         .map(|(method, route)| case_of(method, route, tenant, &stage.digests))
@@ -474,11 +473,11 @@ fn cases(stage: &Stage, tenant: &str) -> Vec<Case> {
 /// An unsigned ID-token-shaped JWT (`alg: none`) whose claims name the
 /// admin `adm_first` as a `security_admin` (the wire tests' token, as
 /// `a22_tls` has it).
-const ADMIN_JWT: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZG1fZmlyc3QiLCJlbWFpbCI6ImFkbWluQGV4YW1wbGUudGVzdCIsImVtYWlsX3ZlcmlmaWVkIjp0cnVlLCJyb2xlcyI6WyJzZWN1cml0eV9hZG1pbiJdLCJza3lvYXV0aF9hZG1pbiI6dHJ1ZX0.";
+pub(super) const ADMIN_JWT: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZG1fZmlyc3QiLCJlbWFpbCI6ImFkbWluQGV4YW1wbGUudGVzdCIsImVtYWlsX3ZlcmlmaWVkIjp0cnVlLCJyb2xlcyI6WyJzZWN1cml0eV9hZG1pbiJdLCJza3lvYXV0aF9hZG1pbiI6dHJ1ZX0.";
 
 /// `text` percent-encoded as Envoy's `X-Forwarded-Client-Cert` and nginx's
 /// `$ssl_client_escaped_cert` carry a PEM.
-fn percent_encoded(text: &str) -> String {
+pub(super) fn percent_encoded(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
@@ -515,7 +514,12 @@ fn claim_headers(tls: &TlsFixture) -> Headers {
 
 /// No header, each of [`claim_headers`] alone, then all at once, labelled.
 fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
-    let claims = claim_headers(tls);
+    labelled_sets(claim_headers(tls))
+}
+
+/// No header (first, the control), each of `claims` alone, then all of
+/// them at once, labelled; also [`super::a22_tls_claims`]'s.
+pub(super) fn labelled_sets(claims: Headers) -> Vec<(String, Headers)> {
     let mut sets = vec![("no header".to_owned(), Vec::new())];
     for (name, value) in &claims {
         sets.push((format!("{name} alone"), vec![(*name, value.clone())]));
