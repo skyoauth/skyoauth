@@ -87,6 +87,18 @@ verification, unreviewed trusted assumption, `cfg` twin). Floor on
 - Verify in one command:
   `cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety`.
 
+## Step 4 review (e21d746, 2026-12-23): not signed off
+
+The gate ran and failed closed, but 11 bypasses got past it. Lead ruling:
+allow-lists, not deny-patterns. Required: no glob imports but
+`vstd::prelude::*`; imports under `cfg(verus_keep_ghost)` only spec or proof
+names; no other `cfg`, `env!`, `include!`, `#[path]` or features in core;
+scan the compiler's source-map files, all `core/src/**/*.rs`; check
+`cargo metadata` (lib only, no build script, pinned dependency closure, no
+patch or trusted crates); `python3 -I`; non-termination attribute counted as
+trusted. A negative test per class. Lesson for step 5: the gate costs more
+than the pilot code; count it.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
