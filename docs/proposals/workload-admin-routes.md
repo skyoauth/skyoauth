@@ -240,8 +240,9 @@ API-157).
 ## Routes
 
 Paths follow OQ-API-11's sibling reading (public-api §7.1). Single-object
-paths (`/{id}`) and the list-set paths are not yet contract rows: the
-contract PR S10-0 adds them (see [Slice plan](#slice-plan)). "Gate"
+paths (`/{id}`) and the list-set paths are contract rows since the
+contract PR S10-0 (public-api §7.1 and API-163; see
+[Slice plan](#slice-plan)). "Gate"
 says: **direct** (never pending), **gated** (422 without
 `acknowledge_widening`; 201 or 200 applied with the toggle off, or with
 it on under `single_actor_mode` when the tenant's `trust_admin` who
@@ -276,11 +277,13 @@ specific.
 
 A `{rs}` that does not exist is 404 `not_found` on every route under it,
 never a 409 or an empty page (**pick**): a list reads the server in its
-snapshot after the role check and before the page; a create's
-foreign-key refusal on the path's server (`Invariant` `ForeignKey` naming
-the child table's resource server key, which the library reaches only
-after it authorized the caller) is mapped to 404 by the route, rolling
-back; a child of another server is the parent rule's 404 above.
+snapshot after the role check and before the page; a write reads the
+server in its own transaction, after the role check and before it calls
+the library, so the 404 wins over the library's refusals (lead ruling,
+2026-12-23: mapping the foreign-key refusal is not enough, because the
+assignment create and the checker tenant add check the body's tenant
+first, and a disabled one is 409); a child of another server is the parent
+rule's 404 above.
 
 The tenant object is `{"id","name","secret_namespace","status",
 "created_at","revision","single_actor_mode","widening_second_approver"}`:
@@ -316,9 +319,9 @@ one refuses it as an unknown member (**pick**: unlike the egress status
 body, which takes the member and ignores it on a disable, a route that
 only narrows has no such member, so a client cannot send a flag that
 means nothing). A `PATCH` that may be either takes it, and a
-disable-only one ignores it. A list-set
-answer is the parent object at its new revision (one more than
-`expected_revision`). The service create answers the service identity
+disable-only one ignores it. An applied
+list-set write answers the parent object at its new revision (one more
+than `expected_revision`); a pending one is as API-163 says. The service create answers the service identity
 (its ID is the principal's); the principal is read at
 `.../principals/{id}` (**pick**). A principals list lists workload and
 service principals; a human principal is 404 to a `trust_admin`'s read
