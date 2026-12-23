@@ -187,6 +187,9 @@ check (document an outside directory or check early). Temporary branch
   step-5 numbers), then checked_add. After it: step 5 measurement report to
   the user. #482 (A05/A49 partial) in CI.
 
+- 18:20: #482 at ae1ba02 (signed off; external-review gaps fixed), CI running.
+  Carried to TEST: shared fixtures between a05_wire and a05_binary.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
