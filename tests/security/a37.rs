@@ -37,11 +37,15 @@
 //!   `principal_binding.update` event of outcome `success_widening` and no
 //!   operation (`a37_pos_optional_predicate_removal_with_widening_approval_applies`);
 //!   with the gate on it is a pending `principal_binding_update` that writes
-//!   no binding, whose plan shows the removed predicate, and applies once a
+//!   no binding (the fixture sets `single_actor_mode = false`; with it on,
+//!   a requester who also holds instance `security_admin` applies at once,
+//!   IR-052, as `the_mode_follows_the_policy_and_the_requesters_roles` in
+//!   `service/tests/binding_approval.rs` shows), whose plan shows the removed predicate, and applies once a
 //!   distinct instance `security_admin` approves it
 //!   (`a37_pos_gated_optional_predicate_removal_applies_once_a_second_security_admin_approves`).
-//!   In both, the grant's binding matches a token of another repository
-//!   only after the removal: the removal widened it.
+//!   In both, the grant's binding matches a token of the renamed repository
+//!   (another `repository`, the same `repository_id`) only after the
+//!   removal: the removal widened it.
 //! - **Negative.** For every profile and every required claim, enabled or
 //!   disabled: a create without it
 //!   (`a37_neg_required_predicate_missing_refused`) or with it empty
@@ -89,7 +93,8 @@
 //! the widening flag and the expected revision and is recorded in the
 //! atomic audit record, and is rejected without the flag; with
 //! `widening_second_approver` on it waits for a distinct `security_admin`
-//! (IR-052, IR-054). **The server does not detect a removal as such.** D3
+//! unless `single_actor_mode` lets a requester who holds that role apply
+//! it (IR-052, IR-054; the fixture leaves the mode off). **The server does not detect a removal as such.** D3
 //! (tasks §13, "D3 widening rule") classifies every binding update that is
 //! not disable-only as widening, so `admin::update_principal_binding`
 //! gates a removal because it gates every such update (a rename, a
@@ -101,7 +106,7 @@
 //! lifetime) and docs/proposals/workload-admin-routes.md ("The pending
 //! path" and "Plans"); the plan's member names (`binding_id`, `changed`,
 //! `prior`, `requester_credential_id`) follow those sections, and the
-//! approve operation's kind `approve` is **inferred** from the flow.
+//! approve operation's kind `approve` is IR-054's.
 //!
 //! **Not covered.** The served binding routes
 //! (`/admin/v1/tenants/{tenant}/bindings`, S10a-8 of
@@ -161,19 +166,18 @@ use skyoauth_service::{
         PgPool,
         registry::{
             self, ActivationState, AdminRole, AdministrativeOperation, AssertionProfile,
-            AuditActor, BindingProfile, ChainVerdict, GrantMode, InvariantKind, JsonObject,
-            MAX_PAGE_SIZE, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewPrincipal,
+            AuditActor, BindingProfile, GrantMode, InvariantKind, JsonObject, MAX_PAGE_SIZE,
+            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewPrincipal,
             NewPrincipalBinding, NewServiceGrant, NewTenant, NewTrustSource, Page,
             PrincipalBinding, PrincipalBindingChanges, PrincipalKind, RegistryError, ReplayMode,
             Status, TrustSourceKind, lock_administrative_operation, select_grant,
-            verify_audit_chain,
         },
     },
     policy::{Evidence, match_binding},
 };
 
 use super::egress_fixture::Egress;
-use super::ledger::{Fingerprint, fingerprint};
+use super::ledger::{Fingerprint, audit_head, fingerprint};
 
 const TENANT: &str = "ten_a";
 /// The workload principal every binding maps to.
@@ -1256,15 +1260,6 @@ fn event(
         outcome.into(),
         i64::try_from(micros).unwrap(),
     )
-}
-
-/// The sequence of the last event of an intact audit chain.
-async fn audit_head(pool: &PgPool) -> i64 {
-    let mut connection = pool.acquire().await.unwrap();
-    match verify_audit_chain(&mut connection).await.unwrap() {
-        ChainVerdict::Intact { last_sequence } => last_sequence,
-        broken => panic!("the audit chain is broken: {broken:?}"),
-    }
 }
 
 /// The events after the sequence `head`, in chain order. Read-only SQL:
