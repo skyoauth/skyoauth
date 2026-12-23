@@ -1,0 +1,27 @@
+Negative test of the Verus proof gate: a cfg twin.
+Verus verifies one body of bytes::equal, the ordinary build compiles another under the same name.
+The span check must name it (the source rule fails too).
+expect: verus-gate: span mismatch: bytes::equal is built from core/src/bytes.rs:
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 28e2535..8133d17 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -119,6 +119,7 @@ pub fn compare(a: &[u8], b: &[u8]) -> (order: Order)
+ }
+ 
+ /// Whether `a` and `b` are the same bytes.
++#[cfg(verus_keep_ghost)]
+ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+@@ -183,3 +184,9 @@ pub fn all_distinct(list: &[Vec<u8>]) -> (distinct: bool)
+ }
+ 
+ } // verus!
++
++/// A twin that only the ordinary build compiles, under the same name.
++#[cfg(not(verus_keep_ghost))]
++pub fn equal(a: &[u8], b: &[u8]) -> bool {
++    a.len() == b.len()
++}

@@ -1,0 +1,20 @@
+Negative test of the Verus proof gate: --no-cheating reaches the crate.
+An assume(false) proves anything; Verus must refuse it under --no-cheating.
+expect: error: `assume`/`admit` not allowed with `--no-cheating`
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 28e2535..822de40 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -123,7 +123,10 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+ {
+-    matches!(compare(a, b), Order::Equal)
++    proof {
++        assume(false);
++    }
++    false
+ }
+ 
+ /// Whether `list` holds `item`.

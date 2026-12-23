@@ -1,0 +1,17 @@
+Negative test of the Verus proof gate: a verus cfg inside a body.
+Name and span stay the same, so only the source rule can see it.
+expect: verus-gate: verus cfg outside the allowed form: core/src/bytes.rs:
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 28e2535..5fa2d55 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -123,6 +123,8 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+ {
++    #[cfg(not(verus_keep_ghost))]
++    return false;
+     matches!(compare(a, b), Order::Equal)
+ }
+ 

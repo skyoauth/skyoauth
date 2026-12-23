@@ -1,0 +1,20 @@
+Negative test of the Verus proof gate: an unreviewed trusted assumption.
+--no-cheating accepts it in a #[verus::trusted] scope; the trusted-item check must name it.
+expect: verus-gate: trusted item not reviewed: core::num::impl&%6::is_power_of_two assume_specification (
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 28e2535..a42c20d 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -182,4 +182,11 @@ pub fn all_distinct(list: &[Vec<u8>]) -> (distinct: bool)
+     true
+ }
+ 
++/// An assumption about the standard library, not reviewed.
++#[verus::trusted]
++pub assume_specification[ u8::is_power_of_two ](b: u8) -> (r: bool)
++    ensures
++        r == (b == 1 || b == 2 || b == 4 || b == 8 || b == 16 || b == 32 || b == 64 || b == 128),
++;
++
+ } // verus!

@@ -1,0 +1,13 @@
+# The body lister of the Verus proof gate (src/main.rs). Not a member of the
+# repository's workspace (the empty [workspace] below makes it its own), and
+# without dependencies: it links only to the compiler (rustc_private).
+[package]
+name = "body-lister"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata.rust-analyzer]
+rustc_private = true

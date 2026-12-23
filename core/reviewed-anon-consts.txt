@@ -1,0 +1,8 @@
+# The reviewed anonymous const bodies of skyoauth-core (array lengths, const
+# generic arguments): rustc evaluates them and Verus reports no query for
+# them, so the Verus proof gate (scripts/ci/verus-gate.sh) fails on each one
+# not listed here, and on an entry no longer built. One per line:
+#
+#   NAME REASON
+#
+# NAME is the body lister's name for it, e.g. `bytes::f::{constant#0}`.
