@@ -1,0 +1,56 @@
+# Phase 1 notes: AIP-0001 pilot (Verus-verified authorization core)
+
+Kept by the lead session so that work survives sandbox restarts. Not a contract:
+[aip-0001-verus.md](https://github.com/skyoauth/skyoauth/blob/main/docs/aip-0001-verus.md),
+the design, the task list and the contracts decide. Lives on branch
+`claude/nifty-pascal-9rnk7s`. Last updated 2026-12-23.
+
+## Mandate
+
+The owner approved AIP-0001 (PR #464, merged as 47896b7) on 2026-12-23 and asked
+the lead to drive it to completion. M1a work continues in parallel.
+
+## Plan (the proposal's six migration steps)
+
+| Step | Work | Session | State |
+| --- | --- | --- | --- |
+| 0 | Spike: a pinned Verus, Z3 and Rust that verify one function here and build under the workspace's ordinary toolchain | coding | assigned |
+| 1 | `skyoauth-core`: scope resolution, binding matching, required predicates, with specifications and tests; no production caller changes | coding | waits for 0 |
+| 2 | Old and new decisions compared on the same facts, off the write path | test | waits for 1 |
+| 3 | `service_grant_create` approval exercised in a test harness | coding, test | waits for 2 |
+| 4 | The proof is part of the build: pins, `--no-cheating`, `-V check-safe-api`, every executable body matched to a verified one, trusted-item list, two negative tests of the gate | test (protected CI) | design can start after 0 |
+| 5 | Measure proof lines, CI latency, review effort, test volume; recommend whether to expand | lead, then the owner | waits for 3 and 4 |
+| 6 | Switch production callers, remove superseded code | coding | only after 4 and 5 pass |
+
+One PR or more per step. The lead reviews and merges; the usual protected-path
+sign-off applies.
+
+## Rulings and picks for the pilot
+
+- New crates from crates.io published by the Verus project (`vstd` and its
+  `verus_builtin*` companions), pinned exactly, are approved for the pilot.
+- Review question 1: the pilot proves unique IDs and grant membership only;
+  tenant, actor, source and status filters stay in SQL under A25 and A50.
+- Review questions 2 and 3 are answered from steps 3 and 5.
+
+## Environment facts
+
+- GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
+  (repository not attached). Anonymous `git clone` works, crates.io and PyPI
+  (`z3-solver`) are reachable, so a source build is the route to try. GitHub
+  Actions runners can download releases.
+
+## Sessions
+
+- Coding: `session_01HFL8qUrY3nvHxm5mdej3dM`
+- Test: `session_01HFL8qV2u96zwiYp1uzLw9u`
+
+## Open alongside the pilot (M1a), as of 2026-12-23
+
+- #453 (S3c-3b): head 7e5f96d, vicaya's last P2 routed out; needs the opus review
+  (after the usage reset, 19:00 UTC) and a merge of main. Then S3c-3a-2, then the
+  S10a and S10b slices of `docs/proposals/workload-admin-routes.md`.
+- #463 (test): fix signed off, waits for the owner's push approval in the test
+  session. Then PR 5c.
+- #354: parked. Dependabot PRs: held (#454 and #456 break CI).
+- Waiting on the owner: alpha-tagging answer for T13.11, OQ-WR-10, OQ-WR-11.
