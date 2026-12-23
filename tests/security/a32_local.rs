@@ -5,10 +5,10 @@
 //! (`security::local_fixture`), and driven by the workstation's own client,
 //! `skyoauth_operator::local::LocalClient`, as a real caller drives it.
 //!
-//! **A32 partial: the served bootstrap and recovery over the socket only;
-//! A32 M1a stays planned (scope "full row").** These tests are registered
-//! on A32's planned M1a stage, so they are no evidence for it: the reporter
-//! lists their results as not counted, and they are no claim. They extend
+//! **A32 M1a, `implemented` (scope "full row"): the served bootstrap and
+//! recovery over the socket with the library's client.** These tests are
+//! part of A32's M1a stage, with `security::a32` and
+//! the `security::a32_binary*` modules (the built binary as the client). They extend
 //! the registry-level tests of `security::a32` to the transport that serves
 //! those registry calls, and assert only what crosses the socket: the reply
 //! or the refusal's code of the closed set (`conflict`, `not_restorable`,
@@ -70,27 +70,31 @@
 //!   typed request, so those go as the client's own request line with the
 //!   key's hexadecimal replaced, and the reply is read with its parser.
 //!
-//! **Missing, so not a claim.** As for `security::a32`: the service
-//! binary's bootstrap command and recovery subcommand (T13.3, T13.4), a
-//! restart of the service, the forged IdP admin, the offline workstation
-//! legs (A64) and the full chain (A48). A mutation of the registry's
+//! **Not here.** The `skyoauth-operator` binary as the client, the admin
+//! listener and the forged IdP admin input are the `security::a32_binary*`
+//! modules'; a
+//! restart of the service process is the service test
+//! `bootstrap_stays_closed_across_a_restart`
+//! (`service/tests/serve_local_socket.rs`); the offline workstation legs
+//! are A64's and the full chain A48's. A mutation of the registry's
 //! closure check or of its replay guard alone is not visible here, by
 //! design: the registry's second line (the closing keys of its step 2
 //! insert, a challenge's binding to the rotated epoch) refuses with the
 //! same wire code. `security::a32` tells those reasons apart.
 
 use std::{
-    io::{self, Read as _, Write as _},
-    net::Shutdown,
+    io,
     os::unix::net::UnixStream,
     sync::{Barrier, Mutex},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::security::{
     ledger::{Ledger, assert_unchanged, changed_tables, ledger},
-    local_fixture::{Server, T0, TestClock, call},
+    local_fixture::{
+        ED25519_SPKI_PREFIX, ROLES, Server, T0, TestClock, call, exchange, recovery_key, spki,
+    },
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use skyoauth_operator::{
@@ -101,8 +105,7 @@ use skyoauth_operator::{
         Timeouts, parse_reply,
     },
     recovery::{
-        Challenge, Expectations, RecoveryPublicKey, RecoverySigner as _, SoftwareSigner,
-        check_challenge, sign_challenge,
+        Challenge, Expectations, RecoveryPublicKey, SoftwareSigner, check_challenge, sign_challenge,
     },
 };
 use skyoauth_scenarios::pg::TestDb;
@@ -123,32 +126,10 @@ const SEED: [u8; 32] = [0x51; 32];
 /// The seed of the key a restore rotates to.
 const NEW_SEED: [u8; 32] = [0x52; 32];
 const ANCHOR: &str = "deployment/operator-ca";
-/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
-/// Every role: a revoked key authorizes none of them.
-const ROLES: [AdminRole; 5] = [
-    AdminRole::SecurityAdmin,
-    AdminRole::TrustAdmin,
-    AdminRole::ClientAdmin,
-    AdminRole::ProviderAdmin,
-    AdminRole::Auditor,
-];
-/// The read and write timeouts of a raw exchange.
-const RAW_WAIT: Duration = Duration::from_secs(30);
 
 /// The transport's time, fixed.
 fn now() -> SystemTime {
     UNIX_EPOCH + T0
-}
-
-/// The DER `SubjectPublicKeyInfo` of the operator key numbered `n`: the
-/// Ed25519 public key of the seed of 32 bytes `n`, a valid point.
-fn spki(n: u8) -> Vec<u8> {
-    let mut der = ED25519_SPKI_PREFIX.to_vec();
-    der.extend_from_slice(SigningKey::from_bytes(&[n; 32]).verifying_key().as_bytes());
-    der
 }
 
 /// The canonical public identity of operator key `n`, as the registry
@@ -163,13 +144,6 @@ fn recovery_seed(n: u8) -> [u8; 32] {
     let mut seed = [0xa3; 32];
     seed[31] = n;
     seed
-}
-
-/// The recovery public key of `seed`, as the workstation's signer reports
-/// it.
-fn recovery_key(seed: [u8; 32]) -> RecoveryPublicKey {
-    let mut seed = seed;
-    SoftwareSigner::from_seed(&mut seed).unwrap().public_key()
 }
 
 /// Instance ID number `n`, a lowercase hyphenated UUIDv7.
@@ -906,19 +880,6 @@ async fn a32_neg_a_replayed_restore_over_the_socket_is_not_restorable_and_writes
     server.stop().await;
     other_db.drop([other_pool]).await;
     db.drop([pool]).await;
-}
-
-/// Writes `line` on a connection of its own to `server` (its socket path
-/// checked), ends the write half and reads the reply to the end.
-fn exchange(server: &Server, line: &[u8]) -> Vec<u8> {
-    let mut stream = server.connector().connect().unwrap();
-    stream.set_read_timeout(Some(RAW_WAIT)).unwrap();
-    stream.set_write_timeout(Some(RAW_WAIT)).unwrap();
-    stream.write_all(line).unwrap();
-    stream.shutdown(Shutdown::Write).unwrap();
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).unwrap();
-    reply
 }
 
 /// The client's own request line of `request`, with its recovery key's
