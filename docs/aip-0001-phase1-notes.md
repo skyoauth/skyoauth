@@ -150,10 +150,14 @@ check (document an outside directory or check early). Temporary branch
 
 ## Other open follow-ups (not AIP)
 
-- A37 M1a (branch `claude/close-a37-m1a`): library-level "full row" accepted by
-  the lead; TEST fixing doc claims before the PR. Then CODING's next docs
-  change: stale lines `docs/proposals/workload-admin-routes.md` ~877 and
-  `second-approver-gated-writes.md` ~2657.
+- A37 M1a merged: #474 (f60e172). Carried: one "another repository" comment in
+  `tests/security/a37.rs` (~1442); stale lines
+  `docs/proposals/workload-admin-routes.md` ~877 and
+  `second-approver-gated-writes.md` ~2657 (CODING's next docs change).
+- A22 (`claude/close-a22-m1a`) and A32 (`claude/close-a32-m1a`) stage-closing
+  branches in lead review before TEST opens PRs.
+- #472: delta review passed at 6b4cd71; one more push (vicaya's proved write
+  order, digest test, reuse) then verdict.
 
 ## Environment facts
 
