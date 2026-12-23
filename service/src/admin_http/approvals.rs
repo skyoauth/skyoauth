@@ -84,6 +84,23 @@ pub(super) enum ApprovedBody {
     },
 }
 
+/// The bytes of an approve's 200 for the operation `operation_id` that
+/// applied `applied`, serialized as [`approve`] answers them (`None` where
+/// the route answers an error), for the core pilot
+/// (`crate::operation::pilot`, test builds only), which compares its
+/// result with the served one.
+#[cfg(test)]
+pub(crate) fn approved_body_bytes(
+    operation_id: &str,
+    applied: crate::operation::Applied,
+) -> Option<Vec<u8>> {
+    let body = ApprovedBody::Applied {
+        operation_id: operation_id.into(),
+        object: AppliedObject::try_from(applied).ok()?,
+    };
+    serde_json::to_vec(&body).ok()
+}
+
 /// A cancel's or a reject's 200: `{"id":"<the operation>","outcome":
 /// "cancelled"|"rejected"}`.
 #[derive(Debug, Serialize)]

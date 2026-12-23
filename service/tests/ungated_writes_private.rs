@@ -736,6 +736,13 @@ operation/approval.rs | async fn approve_steps( | consume_administrative_operati
 operation/approval.rs | async fn revoke_steps( | append_audit_event | 1
 operation/approval.rs | async fn revoke_steps( | insert_administrative_operation | 1
 operation/approval.rs | async fn revoke_steps( | revoke_administrative_operation | 1
+operation/pilot.rs | use crate::persistence::registry::{ | append_audit_event | 1
+operation/pilot.rs | use crate::persistence::registry::{ | consume_administrative_operation | 1
+operation/pilot.rs | use crate::persistence::registry::{ | insert_administrative_operation | 1
+operation/pilot.rs | pub(super) async fn record( | append_audit_event | 2
+operation/pilot.rs | pub(super) async fn record( | insert_administrative_operation | 1
+operation/pilot.rs | pub(super) async fn record( | consume_administrative_operation | 1
+operation/pilot.rs | mod tests { | create_service_grant | 1
 operation/toggle.rs | use crate::persistence::registry::{ | append_audit_event | 1
 operation/toggle.rs | use crate::persistence::registry::{ | insert_administrative_operation | 1
 operation/toggle.rs | pub(crate) async fn insert_pending<E: From<RegistryError>>( | append_audit_event | 1

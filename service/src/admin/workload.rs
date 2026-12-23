@@ -536,6 +536,44 @@ async fn check_stored_room(
     }
 }
 
+/// The tenant row of [`check_tenant`], `FOR SHARE`: whether it is not
+/// enabled, or no row.
+const TENANT_DISABLED: &str = "SELECT status <> 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
+
+/// The assignment rows of [`check_grant_references`]' step 1: the
+/// resource server and status of each assignment of `$2` in the tenant
+/// `$1`, `FOR SHARE`, in the `0005` order.
+const GRANT_ASSIGNMENTS: &str = "SELECT resource_server_id, status FROM audience_tenant_assignment \
+     WHERE tenant_id = $1 AND resource_server_id = ANY($2) \
+     ORDER BY id COLLATE \"C\" FOR SHARE";
+
+/// Whether the service identity `$2` of [`check_grant_references`]' step 2
+/// exists in the tenant `$1`, without a lock.
+const TARGET_EXISTS: &str =
+    "SELECT EXISTS (SELECT FROM service_identity WHERE tenant_id = $1 AND id = $2)";
+
+/// The three `jsonb` comparisons of [`grant_changes`]: whether the grant
+/// `$1` at revision `$2` in the tenant `$3` has the `scopes` `$4`, the
+/// `default_scopes` `$5` (two SQL `NULL`s are equal) and the
+/// `resource_constraints` `$6`, or no row.
+const GRANT_JSON_EQUAL: &str = "SELECT scopes = $4, default_scopes IS NOT DISTINCT FROM $5::jsonb, \
+     resource_constraints = $6 \
+     FROM service_grant WHERE id = $1 AND revision = $2 AND tenant_id = $3";
+
+/// The statements and the audit action the core pilot
+/// (`crate::operation::pilot`, test builds only) shares with
+/// [`check_tenant`], [`check_grant_references`], [`grant_changes`] and
+/// [`apply_grant_create`], so that it reads what the approve of a grant
+/// create reads.
+#[cfg(test)]
+pub(crate) mod pilot_shared {
+    pub(crate) const TENANT_DISABLED: &str = super::TENANT_DISABLED;
+    pub(crate) const GRANT_ASSIGNMENTS: &str = super::GRANT_ASSIGNMENTS;
+    pub(crate) const TARGET_EXISTS: &str = super::TARGET_EXISTS;
+    pub(crate) const GRANT_JSON_EQUAL: &str = super::GRANT_JSON_EQUAL;
+    pub(crate) const GRANT_CREATE_ACTION: &str = super::GRANT.create;
+}
+
 /// Step 3 of a write in a tenant: the write needs an eligible tenant, one
 /// that exists and is enabled, or any tenant when the write is `narrowing`
 /// (see the module docs, "Disabled tenants"). A tenant that does not exist
@@ -553,11 +591,10 @@ pub(crate) async fn check_tenant(
     tenant_id: &str,
     narrowing: bool,
 ) -> Result<(), AdminWriteError> {
-    let disabled: Option<bool> =
-        sqlx::query_scalar("SELECT status <> 'enabled' FROM tenant WHERE id = $1 FOR SHARE")
-            .bind(tenant_id)
-            .fetch_optional(&mut **transaction)
-            .await?;
+    let disabled: Option<bool> = sqlx::query_scalar(TENANT_DISABLED)
+        .bind(tenant_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
     match disabled {
         None => Err(RegistryError::NotFound.into()),
         Some(true) if !narrowing => Err(AdminWriteError::TenantDisabled),
@@ -723,19 +760,15 @@ pub(crate) async fn grant_changes(
     before: &ServiceGrant,
     changes: &ServiceGrantChanges,
 ) -> Result<(Vec<&'static str>, GrantJsonEqual), AdminWriteError> {
-    let same: Option<(bool, bool, bool)> = sqlx::query_as(
-        "SELECT scopes = $4, default_scopes IS NOT DISTINCT FROM $5::jsonb, \
-         resource_constraints = $6 \
-         FROM service_grant WHERE id = $1 AND revision = $2 AND tenant_id = $3",
-    )
-    .bind(id)
-    .bind(expected_revision)
-    .bind(tenant_id)
-    .bind(Json(&changes.scopes))
-    .bind(changes.default_scopes.as_ref().map(Json))
-    .bind(Json(&changes.resource_constraints))
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let same: Option<(bool, bool, bool)> = sqlx::query_as(GRANT_JSON_EQUAL)
+        .bind(id)
+        .bind(expected_revision)
+        .bind(tenant_id)
+        .bind(Json(&changes.scopes))
+        .bind(changes.default_scopes.as_ref().map(Json))
+        .bind(Json(&changes.resource_constraints))
+        .fetch_optional(&mut **transaction)
+        .await?;
     let (scopes, default_scopes, resource_constraints) =
         same.ok_or(AdminWriteError::from(RegistryError::StaleRevision))?;
     let json_equal = GrantJsonEqual {
@@ -2082,15 +2115,11 @@ pub(crate) async fn check_grant_references(
     approve: bool,
 ) -> Result<GrantReferences, AdminWriteError> {
     let tenant_id = names.tenant_id;
-    let assignments: Vec<(String, String)> = sqlx::query_as(
-        "SELECT resource_server_id, status FROM audience_tenant_assignment \
-         WHERE tenant_id = $1 AND resource_server_id = ANY($2) \
-         ORDER BY id COLLATE \"C\" FOR SHARE",
-    )
-    .bind(tenant_id)
-    .bind(names.resource_server_ids)
-    .fetch_all(&mut **transaction)
-    .await?;
+    let assignments: Vec<(String, String)> = sqlx::query_as(GRANT_ASSIGNMENTS)
+        .bind(tenant_id)
+        .bind(names.resource_server_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
     for server_id in names.resource_server_ids {
         match assignments.iter().find(|(id, _)| id == server_id) {
             None => return Err(foreign_key("service_grant_resource_server_assignment_fkey")),
@@ -2118,13 +2147,11 @@ pub(crate) async fn check_grant_references(
             // Its existence alone, by ID in the tenant: no member of the
             // identity is the plan's, so a stored `max_resource_constraints`
             // that no strict reader decodes refuses nothing here.
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM service_identity WHERE tenant_id = $1 AND id = $2)",
-            )
-            .bind(tenant_id)
-            .bind(target)
-            .fetch_one(&mut **transaction)
-            .await?;
+            let exists: bool = sqlx::query_scalar(TARGET_EXISTS)
+                .bind(tenant_id)
+                .bind(target)
+                .fetch_one(&mut **transaction)
+                .await?;
             if !exists {
                 return Err(foreign_key(TARGET));
             }
