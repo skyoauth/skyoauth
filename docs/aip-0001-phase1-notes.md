@@ -190,6 +190,10 @@ check (document an outside directory or check early). Temporary branch
 - 18:20: #482 at ae1ba02 (signed off; external-review gaps fixed), CI running.
   Carried to TEST: shared fixtures between a05_wire and a05_binary.
 
+- 18:48: #483 (list check n log n: 329.5 -> 0.97 ms at 726; floor 102) in
+  review + CI. Then: revision-overflow service fix; then a core PR for
+  check_assignments/check_bindings (21 ms each at 726), after #483.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
