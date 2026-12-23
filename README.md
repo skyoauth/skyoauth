@@ -45,6 +45,26 @@ SKYOAUTH_IT_DATABASE_URL=postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_
   cargo coverage -- --include-ignored
 ```
 
+### Verified core
+
+`core/` (`skyoauth-core`) holds scope resolution, binding selection and the
+required predicates, verified with Verus
+([AIP-0001](docs/aip-0001-verus.md)). No production caller uses it yet.
+Ordinary `cargo` builds and tests it without the verifier, and CI does not
+run the verifier yet. To verify it, install the Verus release
+`0.2026.12.20.7c69201`, which the crate's `vstd` pin belongs to, with its
+Rust and Z3 versions, and run:
+
+```bash
+cargo verus verify --locked -p skyoauth-core
+cargo verus focus --locked -p skyoauth-core -- --no-cheating -V check-api-safety
+```
+
+The first command verifies the crate and `vstd`. The second checks the crate
+again with no assumed proofs and a total public API; it does not verify
+`vstd`. A rerun over unchanged sources verifies nothing and still exits 0:
+check for the `verification results::` lines.
+
 ### Database migrations
 
 The server requires `SKYOAUTH_DATABASE_URL`, the runtime URL, and never
