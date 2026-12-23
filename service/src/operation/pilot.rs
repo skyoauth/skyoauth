@@ -3278,7 +3278,11 @@ mod tests {
             revision: Revision(1),
         };
         let mut times = Vec::new();
-        for _ in 0..21 {
+        // CI runs the ignored tests too, in a debug build, where the timing
+        // means nothing and each round takes seconds: one round there checks
+        // that the lists at the bound are still accepted.
+        let rounds = if cfg!(debug_assertions) { 1 } else { 21 };
+        for _ in 0..rounds {
             let (staged, row) = (staged(), written());
             let json = JsonEqual {
                 scopes: true,
