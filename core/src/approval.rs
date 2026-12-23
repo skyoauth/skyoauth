@@ -126,9 +126,9 @@ pub enum Refusal {
     /// The operation is at the largest revision, so the approve event and
     /// the consume have no next one. The service has no such error: its
     /// `revision + 1` overflows after the clock sample (a panic in a debug
-    /// build; in a release build, a wrapped revision in the approve event,
-    /// then the consume's `revision = revision + 1` fails out of the
-    /// `bigint` range), and nothing commits.
+    /// build; in a release build, the approve event, the first write of its
+    /// step 7, carries the wrapped revision and fails `audit_event`'s check
+    /// that `new_revision >= 1`), and nothing commits.
     RevisionOverflow,
 }
 
@@ -371,27 +371,13 @@ pub struct ConsumeApplied {
     pub at: Microseconds,
 }
 
-/// The records of the approval's commit, in [`CommitIntent::steps`], in the
-/// order of their fields, which is the order step 7 of the service's
-/// `approve_steps` writes them in. Every record is in the intent's tenant.
-/// The IDs the service generates (the events', the approval operation's) are
-/// not here.
-// One type for each record, not an enum: Verus makes a field that several
-// variants share an unverified accessor, which the proof gate refuses.
-pub struct AuditSteps {
-    pub approve_event: ApproveEvent,
-    pub approval_operation: ApprovalOperation,
-    pub grant_create_event: GrantCreateEvent,
-    pub consume_applied: ConsumeApplied,
-}
-
 /// What [`finish_approval`] allows to be recorded and committed, all at one
 /// time.
 pub struct CommitIntent {
     reviewed: Reviewed,
     tenant_id: TenantId,
     at: Microseconds,
-    steps: AuditSteps,
+    steps: Vec<AuditRecord>,
 }
 
 impl CheckedOperation {
@@ -488,8 +474,8 @@ impl CommitIntent {
         self.at
     }
 
-    pub closed spec fn spec_steps(self) -> AuditSteps {
-        self.steps
+    pub closed spec fn spec_steps(self) -> Seq<AuditRecord> {
+        self.steps@
     }
 
     pub fn reviewed(&self) -> (reviewed: &Reviewed)
@@ -514,13 +500,29 @@ impl CommitIntent {
         &self.at
     }
 
-    /// The records, in the order of their fields.
-    pub fn steps(&self) -> (steps: &AuditSteps)
+    /// The records, in the order they are written.
+    pub fn steps(&self) -> (steps: &[AuditRecord])
         ensures
-            *steps == self.spec_steps(),
+            steps@ == self.spec_steps(),
     {
-        &self.steps
+        self.steps.as_slice()
     }
+}
+
+/// One record of the approval's commit, in [`CommitIntent::steps`], which
+/// holds them in the order step 7 of the service's `approve_steps` writes
+/// them. Every record is in the intent's tenant. The IDs the service
+/// generates (the events', the approval operation's) are not here.
+// Each variant's field has its own name: Verus makes a field that several
+// variants share an unverified accessor, which the proof gate refuses. The
+// enum comes after this module's last `impl`: Verus adds an `impl` of its
+// field accessors after it, which would renumber every `impl` below it in
+// the proof gate's comparison.
+pub enum AuditRecord {
+    ApproveEvent { approve_event: ApproveEvent },
+    ApprovalOperation { approval_operation: ApprovalOperation },
+    GrantCreateEvent { grant_create_event: GrantCreateEvent },
+    ConsumeApplied { consume_applied: ConsumeApplied },
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +666,8 @@ pub fn check_operation(facts: OperationFacts) -> (checked: Result<CheckedOperati
 }
 
 // ---------------------------------------------------------------------------
-// check_grant_create
+// The grant create's dependency steps, begin_grant_create to
+// check_stored_objects
 // ---------------------------------------------------------------------------
 /// Whether the first assignment of `id` from `at` on is enabled; `None` when
 /// there is none.
@@ -1559,59 +1562,104 @@ pub open spec fn finish_refusal(
     }
 }
 
-/// `steps` are the records of the approval of `reviewed` at `now`, in the
-/// order they are written; every ID byte for byte, every other field
-/// exactly.
-pub open spec fn records_approval(
-    steps: AuditSteps,
+/// The approve event of `reviewed` at `now`: by the approver, on the
+/// operation, from its revision to the next one.
+pub open spec fn is_approve_event(
+    record: AuditRecord,
     reviewed: Reviewed,
     now: Microseconds,
 ) -> bool {
-    &&& steps.approve_event.actor.bytes@ == reviewed.approver.bytes@
-    &&& steps.approve_event.operation_id.bytes@ == reviewed.operation_id.bytes@
-    &&& steps.approve_event.previous_revision == Some(reviewed.revision)
-    &&& steps.approve_event.new_revision.0 == reviewed.revision.0 + 1
-    &&& steps.approve_event.at == now
-    &&& steps.approval_operation.actor.bytes@ == reviewed.approver.bytes@
-    &&& steps.approval_operation.approves.bytes@ == reviewed.operation_id.bytes@
-    &&& steps.approval_operation.digest.bytes@ == reviewed.digest.bytes@
-    &&& steps.approval_operation.expected_revision == reviewed.expected_revision
-    &&& steps.grant_create_event.actor.bytes@ == reviewed.requester.bytes@
-    &&& steps.grant_create_event.grant_id.bytes@ == reviewed.plan.grant_id.bytes@
-    &&& steps.grant_create_event.previous_revision is None
-    &&& steps.grant_create_event.new_revision.0 == 1
-    &&& steps.grant_create_event.at == now
-    &&& steps.consume_applied.operation_id.bytes@ == reviewed.operation_id.bytes@
-    &&& steps.consume_applied.at == now
+    match record {
+        AuditRecord::ApproveEvent { approve_event: event } => {
+            &&& event.actor.bytes@ == reviewed.approver.bytes@
+            &&& event.operation_id.bytes@ == reviewed.operation_id.bytes@
+            &&& event.previous_revision == Some(reviewed.revision)
+            &&& event.new_revision.0 == reviewed.revision.0 + 1
+            &&& event.at == now
+        },
+        _ => false,
+    }
 }
 
-/// A copy of `id`, byte by byte: under `-V check-api-safety` Verus at the
-/// pinned commit panics on a call of `Vec::clone`.
+/// The approval operation of `reviewed`: by the approver, linked to the
+/// operation, with its digest and expected revision.
+pub open spec fn is_approval_operation(record: AuditRecord, reviewed: Reviewed) -> bool {
+    match record {
+        AuditRecord::ApprovalOperation { approval_operation: operation } => {
+            &&& operation.actor.bytes@ == reviewed.approver.bytes@
+            &&& operation.approves.bytes@ == reviewed.operation_id.bytes@
+            &&& operation.digest.bytes@ == reviewed.digest.bytes@
+            &&& operation.expected_revision == reviewed.expected_revision
+        },
+        _ => false,
+    }
+}
+
+/// The grant create event of `reviewed` at `now`: by the requester, on the
+/// grant, from no revision to revision 1.
+pub open spec fn is_grant_create_event(
+    record: AuditRecord,
+    reviewed: Reviewed,
+    now: Microseconds,
+) -> bool {
+    match record {
+        AuditRecord::GrantCreateEvent { grant_create_event: event } => {
+            &&& event.actor.bytes@ == reviewed.requester.bytes@
+            &&& event.grant_id.bytes@ == reviewed.plan.grant_id.bytes@
+            &&& event.previous_revision is None
+            &&& event.new_revision.0 == 1
+            &&& event.at == now
+        },
+        _ => false,
+    }
+}
+
+/// The consumption of the operation of `reviewed` at `now`.
+pub open spec fn is_consume_applied(
+    record: AuditRecord,
+    reviewed: Reviewed,
+    now: Microseconds,
+) -> bool {
+    match record {
+        AuditRecord::ConsumeApplied { consume_applied: consume } => {
+            &&& consume.operation_id.bytes@ == reviewed.operation_id.bytes@
+            &&& consume.at == now
+        },
+        _ => false,
+    }
+}
+
+/// `steps` are the four records of the approval of `reviewed` at `now`, in
+/// the order they are written: the approve event, the approval operation,
+/// the grant create event, the consume; every ID byte for byte, every other
+/// field exactly.
+pub open spec fn records_approval(
+    steps: Seq<AuditRecord>,
+    reviewed: Reviewed,
+    now: Microseconds,
+) -> bool {
+    &&& steps.len() == 4
+    &&& is_approve_event(steps[0], reviewed, now)
+    &&& is_approval_operation(steps[1], reviewed)
+    &&& is_grant_create_event(steps[2], reviewed, now)
+    &&& is_consume_applied(steps[3], reviewed, now)
+}
+
+/// A copy of `id`. (Verus at the pinned commit panics on a call of
+/// `Vec::clone` under `-V check-api-safety`.)
 fn copy<Kind>(id: &Opaque<Kind>) -> (copy: Opaque<Kind>)
     ensures
         copy.bytes@ == id.bytes@,
 {
-    let source = id.bytes.as_slice();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut at: usize = 0;
-    while at < source.len()
-        invariant
-            at <= source@.len(),
-            bytes@ == source@.take(at as int),
-        decreases source@.len() - at,
-    {
-        bytes.push(source[at]);
-        at += 1;
-        assert(bytes@ =~= source@.take(at as int));
-    }
-    assert(source@.take(at as int) =~= source@);
-    Opaque::new(bytes)
+    Opaque::new(vstd::slice::slice_to_vec(id.bytes.as_slice()))
 }
 
 /// Allows the commit exactly when `finish_refusal` is none, with what was
 /// reviewed, the tenant, the one time `now` and the records
 /// `records_approval` pins; otherwise returns that refusal, and the caller
 /// rolls back. The next revision is computed only below `i64::MAX`.
+// `vec!` is not among the macros the proof gate allows.
+#[allow(clippy::vec_init_then_push)]
 pub fn finish_approval(
     staged: StagedChange,
     row: &WrittenGrant,
@@ -1652,32 +1700,47 @@ pub fn finish_approval(
     if kept.revision.0 == i64::MAX {
         return Err(Refusal::RevisionOverflow);
     }
-    let steps = AuditSteps {
-        approve_event: ApproveEvent {
-            actor: copy(&kept.approver),
-            operation_id: copy(&kept.operation_id),
-            previous_revision: Some(Revision(kept.revision.0)),
-            new_revision: Revision(kept.revision.0 + 1),
-            at: Microseconds(now.0),
+    let mut steps: Vec<AuditRecord> = Vec::new();
+    steps.push(
+        AuditRecord::ApproveEvent {
+            approve_event: ApproveEvent {
+                actor: copy(&kept.approver),
+                operation_id: copy(&kept.operation_id),
+                previous_revision: Some(Revision(kept.revision.0)),
+                new_revision: Revision(kept.revision.0 + 1),
+                at: Microseconds(now.0),
+            },
         },
-        approval_operation: ApprovalOperation {
-            actor: copy(&kept.approver),
-            approves: copy(&kept.operation_id),
-            digest: copy(&kept.digest),
-            expected_revision: Revision(kept.expected_revision.0),
+    );
+    steps.push(
+        AuditRecord::ApprovalOperation {
+            approval_operation: ApprovalOperation {
+                actor: copy(&kept.approver),
+                approves: copy(&kept.operation_id),
+                digest: copy(&kept.digest),
+                expected_revision: Revision(kept.expected_revision.0),
+            },
         },
-        grant_create_event: GrantCreateEvent {
-            actor: copy(&kept.requester),
-            grant_id: copy(&kept.plan.grant_id),
-            previous_revision: None,
-            new_revision: Revision(1),
-            at: Microseconds(now.0),
+    );
+    steps.push(
+        AuditRecord::GrantCreateEvent {
+            grant_create_event: GrantCreateEvent {
+                actor: copy(&kept.requester),
+                grant_id: copy(&kept.plan.grant_id),
+                previous_revision: None,
+                new_revision: Revision(1),
+                at: Microseconds(now.0),
+            },
         },
-        consume_applied: ConsumeApplied {
-            operation_id: copy(&kept.operation_id),
-            at: Microseconds(now.0),
+    );
+    steps.push(
+        AuditRecord::ConsumeApplied {
+            consume_applied: ConsumeApplied {
+                operation_id: copy(&kept.operation_id),
+                at: Microseconds(now.0),
+            },
         },
-    };
+    );
     Ok(CommitIntent { reviewed: kept, tenant_id: tenant, at: now, steps })
 }
 

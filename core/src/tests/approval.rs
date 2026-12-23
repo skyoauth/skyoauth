@@ -3,7 +3,7 @@
 //! against the reviewed ones.
 
 use crate::approval::{
-    ActivationState, ApprovalOperation, ApproveEvent, Assignment, AuditSteps, BindingRead,
+    ActivationState, ApprovalOperation, ApproveEvent, Assignment, AuditRecord, BindingRead,
     CheckedOperation, CommitIntent, ConsumeApplied, GrantCreateEvent, GrantCreatePlan, GrantMode,
     JsonEqual, ObjectKey, ObjectRead, OperationFacts, Refusal, StagedChange, Status, TenantState,
     WrittenGrant, begin_grant_create, check_actor, check_assignments, check_bindings,
@@ -82,6 +82,11 @@ fn digest(byte: u8, length: usize) -> Digest {
     Digest::new(vec![byte; length])
 }
 
+/// The operation's digest: 32 distinct bytes, so a reordered copy differs.
+fn reviewed_digest() -> Digest {
+    Digest::new((1..=32).collect())
+}
+
 const EXPIRES_AT: i64 = 1_000_000;
 
 /// The locked operation's own revision.
@@ -117,10 +122,10 @@ fn facts_with(plan: GrantCreatePlan) -> OperationFacts {
         requester: id("adm_1"),
         consumed: false,
         revoked: false,
-        stored_digest: digest(7, 32),
-        recomputed_digest: Some(digest(7, 32)),
-        echoed_digest: digest(7, 32),
-        prepared_digest: digest(7, 32),
+        stored_digest: reviewed_digest(),
+        recomputed_digest: Some(reviewed_digest()),
+        echoed_digest: reviewed_digest(),
+        prepared_digest: reviewed_digest(),
         expected_revision: Revision(0),
         echoed_expected_revision: Revision(0),
         expires_at: Some(Microseconds(EXPIRES_AT)),
@@ -252,7 +257,7 @@ fn an_open_operation_with_its_digest_and_plan_is_checked_unchanged() {
     assert_eq!(reviewed.revision.0, OPERATION_REVISION);
     assert_eq!(bytes(&reviewed.approver), b"adm_2");
     assert_eq!(bytes(&reviewed.requester), b"adm_1");
-    assert_eq!(bytes(&reviewed.digest), [7; 32]);
+    assert_eq!(reviewed.digest.bytes, reviewed_digest().bytes);
     assert_eq!(reviewed.expected_revision.0, 0);
     assert_eq!(reviewed.expires_at.0, EXPIRES_AT);
     assert_eq!(bytes(&reviewed.plan.grant_id), b"grt_1");
@@ -674,14 +679,19 @@ fn the_planned_row_commits_at_the_one_time_in_order() {
     assert_eq!(bytes(&reviewed.approver), b"adm_2");
     assert_eq!(bytes(&reviewed.requester), b"adm_1");
     assert_eq!(bytes(&reviewed.plan.grant_id), b"grt_1");
+    // The records in the order the core holds them.
+    let records: Vec<String> = intent.steps().iter().map(record).collect();
     assert_eq!(
-        records(intent.steps()),
+        records,
         [
-            "approve event by adm_2 on op_1 from Some(3) to 4 at 999999",
-            "approval operation by adm_2 approving op_1 with digest (32, Some(7), Some(7)) at \
-             expected revision 0",
-            "grant create event by adm_1 on grt_1 from None to 1 at 999999",
-            "consume applied of op_1 at 999999",
+            "approve event by adm_2 on op_1 from Some(3) to 4 at 999999".to_string(),
+            format!(
+                "approval operation by adm_2 approving op_1 with digest {:?} at expected \
+                 revision 0",
+                reviewed_digest().bytes
+            ),
+            "grant create event by adm_1 on grt_1 from None to 1 at 999999".to_string(),
+            "consume applied of op_1 at 999999".to_string(),
         ]
     );
 }
@@ -690,68 +700,62 @@ fn text<Kind>(opaque: &Opaque<Kind>) -> &str {
     std::str::from_utf8(bytes(opaque)).expect("a text ID")
 }
 
-/// The records in order, every field in words.
-fn records(steps: &AuditSteps) -> [String; 4] {
-    let AuditSteps {
-        approve_event:
-            ApproveEvent {
-                actor: approver,
-                operation_id: approved,
-                previous_revision: approve_from,
-                new_revision: approve_to,
-                at: approve_at,
-            },
-        approval_operation:
-            ApprovalOperation {
-                actor: linker,
-                approves,
-                digest,
-                expected_revision,
-            },
-        grant_create_event:
-            GrantCreateEvent {
-                actor: requester,
-                grant_id,
-                previous_revision: grant_from,
-                new_revision: grant_to,
-                at: grant_at,
-            },
-        consume_applied:
-            ConsumeApplied {
-                operation_id: consumed,
-                at: consume_at,
-            },
-    } = steps;
-    [
-        format!(
+/// A record, every field in words.
+fn record(step: &AuditRecord) -> String {
+    match step {
+        AuditRecord::ApproveEvent {
+            approve_event:
+                ApproveEvent {
+                    actor,
+                    operation_id,
+                    previous_revision,
+                    new_revision,
+                    at,
+                },
+        } => format!(
             "approve event by {} on {} from {:?} to {} at {}",
-            text(approver),
-            text(approved),
-            approve_from.as_ref().map(|revision| revision.0),
-            approve_to.0,
-            approve_at.0,
+            text(actor),
+            text(operation_id),
+            previous_revision.as_ref().map(|revision| revision.0),
+            new_revision.0,
+            at.0,
         ),
-        format!(
+        AuditRecord::ApprovalOperation {
+            approval_operation:
+                ApprovalOperation {
+                    actor,
+                    approves,
+                    digest,
+                    expected_revision,
+                },
+        } => format!(
             "approval operation by {} approving {} with digest {:?} at expected revision {}",
-            text(linker),
+            text(actor),
             text(approves),
-            (
-                digest.bytes.len(),
-                digest.bytes.iter().min(),
-                digest.bytes.iter().max()
-            ),
+            digest.bytes,
             expected_revision.0,
         ),
-        format!(
+        AuditRecord::GrantCreateEvent {
+            grant_create_event:
+                GrantCreateEvent {
+                    actor,
+                    grant_id,
+                    previous_revision,
+                    new_revision,
+                    at,
+                },
+        } => format!(
             "grant create event by {} on {} from {:?} to {} at {}",
-            text(requester),
+            text(actor),
             text(grant_id),
-            grant_from.as_ref().map(|revision| revision.0),
-            grant_to.0,
-            grant_at.0,
+            previous_revision.as_ref().map(|revision| revision.0),
+            new_revision.0,
+            at.0,
         ),
-        format!("consume applied of {} at {}", text(consumed), consume_at.0),
-    ]
+        AuditRecord::ConsumeApplied {
+            consume_applied: ConsumeApplied { operation_id, at },
+        } => format!("consume applied of {} at {}", text(operation_id), at.0),
+    }
 }
 
 /// The refusal at the operation revision `revision`, the row `change`
@@ -769,7 +773,15 @@ fn finish_at_revision(
     change(&mut row);
     let intent = finish_approval(staged, &row, json(), Microseconds(now))
         .map_err(|refusal| name(&refusal))?;
-    Ok(intent.steps().approve_event.new_revision.0)
+    match intent.steps() {
+        [
+            AuditRecord::ApproveEvent {
+                approve_event: ApproveEvent { new_revision, .. },
+            },
+            ..,
+        ] => Ok(new_revision.0),
+        _ => panic!("the first record is no approve event"),
+    }
 }
 
 #[test]
@@ -782,7 +794,8 @@ fn the_largest_operation_revision_has_no_next_one() {
         finish_at_revision(i64::MAX, EXPIRES_AT - 1, |_| {}),
         Err("RevisionOverflow")
     );
-    assert_eq!(finish_at_revision(-1, EXPIRES_AT - 1, |_| {}), Ok(0));
+    // The least revision the operation table allows (`revision >= 1`).
+    assert_eq!(finish_at_revision(1, EXPIRES_AT - 1, |_| {}), Ok(2));
 }
 
 #[test]
