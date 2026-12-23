@@ -221,6 +221,14 @@ check (document an outside directory or check early). Temporary branch
   upkeep within time saved, p95 CI growth < min(10%, 2 min)). Limitation to
   state: agent review time is a proxy for human review time.
 
+- Step-5 history (CODING, 2026-12-23): wall start->merge / agent run /
+  vicaya heads / lead rounds / Verus CI min on branch:
+  #466 1h49/-/3/1/-; #468 1h09/-/2/-/-; #469 0h32/-/2/1/-;
+  #471 4h02 (first commit)/-/2/-/12.2; #472 3h01 (build)/112m/3/2/12.2;
+  #480 3h32/125m/5/2/28.7; #483 1h38/32m/2/1/16.0; #486 1h05/25m/1/-/7.9.
+  "-" = not measured. No active-time figures; steps overlapped.
+  Lead review agents: #483 39 min, #486 27 min (run time).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
