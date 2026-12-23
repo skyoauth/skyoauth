@@ -9,8 +9,10 @@
 //! **A49 partial, as [`super::a49`] is: registered on A49's planned M1a
 //! stage, no evidence for it and no claim.**
 //!
-//! - **Negative, cross-tenant probe.** Every update, disable and delete
-//!   write of B's service principal, service identity, binding and grant,
+//! - **Negative, cross-tenant probe.** The ten update, disable and delete
+//!   writes of B's service principal, service identity, binding and grant
+//!   rows themselves (not the membership writes: a service identity's
+//!   resource servers, a grant's bindings and its resource servers),
 //!   by A's `trust_admin` under tenant A, at B's revision 1 and at 2, is the
 //!   `NotFound` of an ID that never existed (from a generator of another
 //!   seed), the same text throughout and never `StaleRevision`. Naming
@@ -63,8 +65,8 @@ impl Targets {
     }
 }
 
-/// Every update, disable and delete write of `targets` under `tenant` at
-/// `revision` by `key`, each refused with `expected`; their texts.
+/// The ten update, disable and delete writes of `targets`' rows (no
+/// membership write) under `tenant` at `revision` by `key`, each refused with `expected`; their texts.
 async fn probe(
     s: &Stage,
     key: &str,

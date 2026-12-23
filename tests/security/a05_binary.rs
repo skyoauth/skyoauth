@@ -32,8 +32,9 @@
 //!   is exit 1"; a refusal is exit 1, `skyoauth-operator: remote COMMAND:
 //!   refused by the server: CODE` on standard error and nothing on standard
 //!   output; `widening_not_acknowledged` adds its hint, and a 400 adds
-//!   nothing ("404, 400 ... add nothing"; PR 2b's "Messages" names no hint
-//!   for it).
+//!   nothing (PR 4b's messages: "404, 400 and an enable's `conflict` (its
+//!   stored destination refused) add nothing"; PR 2b's "Messages" names no
+//!   hint for a keyset write's 400).
 //!
 //! **Why a refusal is the intended guard's.** Each refused body differs from
 //! its route's control only in the member under test (the bad key or

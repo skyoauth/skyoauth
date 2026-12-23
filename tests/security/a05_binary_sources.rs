@@ -14,11 +14,11 @@
 //! disabled by the registry's bare writer.
 //!
 //! **The entries.** The stage's enabled `oidc_discovery` entry of
-//! [`DISCOVERY`], and four more seeded with the registry's bare writer as
-//! the stage seeds it ([`seed_entries`], `a05_wire`'s destinations): an
-//! enabled `oidc_discovery` entry of [`SECOND_DISCOVERY`], a disabled one
-//! of [`DISABLED_DISCOVERY`], an enabled `jwks` entry of [`JWKS_ONLY`] and
-//! an enabled `token_review` entry of [`TOKEN_REVIEW`]. The entries a test
+//! [`DISCOVERY`], and five more seeded with the registry's bare writer as
+//! the stage seeds it ([`stage`]): an enabled `oidc_discovery` entry of
+//! [`SECOND_DISCOVERY`], a disabled one of [`DISABLED_DISCOVERY`], an
+//! enabled `jwks` entry of [`JWKS_ONLY`] and enabled `token_review` entries
+//! of [`TOKEN_REVIEW`] and [`SECOND_TOKEN_REVIEW`]. The entries a test
 //! disables or enables again go through the binary (the egress allowlist
 //! entry's `PATCH`, by the instance `security_admin` `OTHER`).
 //!
@@ -93,8 +93,11 @@ use super::{
 const SOURCE_CONFLICT: &str = "if an earlier create may have committed, find it by its natural \
                                key (its name, in remote trust-sources list --tenant)";
 
-/// The entries [`seed_entries`] writes: ID, purpose, destination, status.
-const SEEDED: [(&str, EgressPurpose, &str, Status); 4] = [
+/// The second `token_review` destination, the TokenReview change control's.
+const SECOND_TOKEN_REVIEW: &str = "https://k8s-second.a05.example:6443/";
+
+/// The entries [`stage`] writes: ID, purpose, destination, status.
+const SEEDED: [(&str, EgressPurpose, &str, Status); 5] = [
     (
         "egr_second",
         EgressPurpose::OidcDiscovery,
@@ -112,6 +115,12 @@ const SEEDED: [(&str, EgressPurpose, &str, Status); 4] = [
         "egr_review",
         EgressPurpose::TokenReview,
         TOKEN_REVIEW,
+        Status::Enabled,
+    ),
+    (
+        "egr_review_second",
+        EgressPurpose::TokenReview,
+        SECOND_TOKEN_REVIEW,
         Status::Enabled,
     ),
 ];
@@ -458,12 +467,9 @@ async fn changes(gate: Gate) {
     let moved = [("discovery_url", json!(SECOND_DISCOVERY))];
     let what = format!("the move to the second oidc_discovery entry ({gate:?})");
     let moved = changed(&tenancy, gate, &stored, &moved, &what).await;
-    let back = [
-        ("token_review_endpoint", json!(TOKEN_REVIEW)),
-        ("name", json!("a05-k8s-2")),
-    ];
-    let what = format!("a rename of the kubernetes_token_review source ({gate:?})");
-    changed(&tenancy, gate, &review, &back, &what).await;
+    let second = [("token_review_endpoint", json!(SECOND_TOKEN_REVIEW))];
+    let what = format!("the move to the second token_review entry ({gate:?})");
+    changed(&tenancy, gate, &review, &second, &what).await;
 
     // The second entry disabled (never gated): a rename that leaves
     // discovery_url unchanged still applies, and so does a disable-only
@@ -503,7 +509,8 @@ async fn changes(gate: Gate) {
 /// a change to a listed destination without the flag, exit 1
 /// `widening_not_acknowledged` with its hint. The controls: the
 /// `discovery_url` moved to the second enabled `oidc_discovery` entry's
-/// destination and the TokenReview source renamed, each applied (exit 0).
+/// destination and the `token_review_endpoint` to the second enabled
+/// `token_review` entry's, each applied (exit 0).
 /// With that second entry then disabled through the binary, a rename that
 /// leaves `discovery_url` unchanged and a disable-only full replace each
 /// apply (IR-152: neither is "rejected for a missing entry").
