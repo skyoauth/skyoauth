@@ -1444,8 +1444,10 @@ jobs:
   # report and no "not run" summary. `needs` lists every job of this
   # workflow that uploads a leg artifact (`junit-<leg id>-attempt-N`), so all
   # of them have finished before the download; the PR that adds a leg job to
-  # ci.yml adds it here, with its `junit-artifact` output, a download step
-  # and a DOWNLOADS line (the reporter self-test checks all four). A leg of another
+  # ci.yml adds it here, with its `junit-artifact` output (for a matrix job,
+  # one `junit-artifact-<arch>` output per leg), a download step per output
+  # and a DOWNLOADS line per leg (the reporter self-test checks all four).
+  # A leg of another
   # workflow (the schedule-only live-wif-negative and nightly legs) runs in
   # another run and cannot be needed here. The reporter binds the registry to the
   # judged commit through the checkout's HEAD, so a pull request run checks
@@ -1480,14 +1482,15 @@ jobs:
         working-directory: scripts/ci
         run: npm ci --ignore-scripts
 
-      # One download per leg job, by the name that job gave in its
-      # `junit-artifact` output: never a pattern (one match extracts flat,
+      # One download per leg, by the name its job gave in the leg's output
+      # (`junit-artifact`, or `junit-artifact-<arch>` for each leg of a
+      # matrix job): never a pattern (one match extracts flat,
       # several extract into one directory each) and never a name built
       # here (a re-run of this job alone has another run_attempt). A
       # download by name extracts the artifact's files directly into
       # `path`; report-conformance-ci.sh checks them and moves them to
-      # ARTIFACTS/<run_id>/<name>/. A leg job that uploaded nothing has an
-      # empty output: no download, and its legs are not run. A failed
+      # ARTIFACTS/<run_id>/<name>/. A leg that uploaded nothing has an
+      # empty output: no download, and it is not run. A failed
       # download fails the job before the report step, which has no `if:`.
       # Whether an artifact of an earlier attempt can be downloaded in a
       # re-run is not verified (layout §6 "Still open", item 6).
