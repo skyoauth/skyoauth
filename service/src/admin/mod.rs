@@ -484,8 +484,12 @@
 //! addition does. A pending grant create takes, after the tenant row, its
 //! audiences' assignments `FOR SHARE`, then its bindings `FOR SHARE`, and
 //! reads its actor, its target's service principal and its resource
-//! servers without a lock; a pending update or delete takes no domain row
-//! after the tenant; each then appends the operation's event (the tenant
+//! servers without a lock; a pending binding create reads, after the
+//! tenant row, its workload principal and its trust source without a
+//! lock; a pending grant or binding update or delete takes no domain row
+//! after the tenant (a binding delete reads its references without a
+//! lock);
+//! each then appends the operation's event (the tenant
 //! `FOR KEY SHARE`, the audit head) and inserts the operation. The approve
 //! of each takes its locks in the same order ("Pending grant writes"). The
 //! tenant row stays the first domain row each takes, as
@@ -552,11 +556,13 @@
 //!   `success_single_actor`; otherwise the write is a pending operation.
 //!   A grant create, update or delete goes pending, as
 //!   `service_grant_create`, `service_grant_update` or
-//!   `service_grant_delete` (S3c-3a; see "Pending grant writes"). The
-//!   addition of a binding or an audience to a grant and a binding write
-//!   have no operation kind yet (the next part of S3c-3a and S3c-3b add
-//!   them), so each is [`AdminWriteError::SecondApproverRequired`]:
-//!   nothing written, no ID taken.
+//!   `service_grant_delete` (S3c-3a; see "Pending grant writes"); a
+//!   binding create, update or delete as `principal_binding_create`,
+//!   `principal_binding_update` or `principal_binding_delete` (S3c-3b; see
+//!   "Pending binding writes"). The addition of a binding or an audience
+//!   to a grant has no operation kind yet (the next part of S3c-3a adds
+//!   them), so it is [`AdminWriteError::SecondApproverRequired`]: nothing
+//!   written, no ID taken.
 //! - **Applied directly**, with outcome `success` and no gate step: a
 //!   disable-only grant or binding update, [`workload::disable_service_grant`]
 //!   and [`workload::disable_principal_binding`] (a soft disable is
@@ -616,7 +622,13 @@
 //! [`RegistryError::Guard`] (inferred: the stored state's refusal, as the
 //! `0006` guard's of an enabled binding). The binding's own audit events
 //! name it as their object and are no reference (inferred: its create
-//! event would otherwise forbid every delete).
+//! event would otherwise forbid every delete). A pending delete reads the
+//! same references after the tenant row without locking the binding, and
+//! a reference refuses the request (nothing queued); its approve locks the
+//! binding `FOR UPDATE` at the plan's revision and reads them again, a
+//! reference that appeared since being not approvable (S3c-3b). A pending
+//! update or delete of the same binding names it in no referencing member
+//! and is never a reference.
 //!
 //! **Pending grant writes** (S3c-3a of
 //! `docs/proposals/workload-admin-routes.md`, "The pending path"). A
@@ -641,6 +653,31 @@
 //! create and a disable-only update stay direct. The delete reads the
 //! stored grant strictly, applied or pending (see
 //! [`workload::delete_service_grant`]).
+//!
+//! **Pending binding writes** (S3c-3b of
+//! `docs/proposals/workload-admin-routes.md`). A pending binding create,
+//! update or delete runs the direct write's steps up to the gate, then the
+//! tenant row `FOR SHARE`, enabled; a create then reads its workload
+//! principal and its trust source without a lock (the foreign-key checks
+//! its insert would leave to the database, as values: a missing or
+//! non-workload principal or a missing source is the foreign key's
+//! refusal) and checks its claim-match policy; an update checks the new
+//! policy; a delete reads the binding's references (see "The binding
+//! delete's references"). Its plan (the crate-private `binding_plan`
+//! module of [`crate::operation`]) carries what an instance
+//! `security_admin`, who reads no source, principal or binding, approves:
+//! a create's members with the stored workload principal and trust source
+//! (each at its revision), an update's new mutable members with `changed`
+//! and `prior`, a delete's stored binding. The approve takes the tenant
+//! row, then a create's principal and source `FOR SHARE`, an update's
+//! binding `FOR NO KEY UPDATE`, a delete's binding `FOR UPDATE` at the
+//! plan's revision before its references; a stored object at another
+//! revision is not approvable, one equal in revision and unequal in
+//! content is a plan integrity failure. It applies the plan with the
+//! direct write's registry write and event (the crate-private
+//! `apply_principal_binding_create`, `apply_principal_binding_update` and
+//! `apply_principal_binding_delete`, shared by both paths). A disable-only
+//! update stays direct; an enable, and every other update, is gated.
 //!
 //! A pending grant or binding write creates an
 //! `administrative_operation` (a binding write from S3c-3b). It
@@ -760,11 +797,10 @@
 //!   `single_actor_mode` and sink columns; no egress mirror has landed,
 //!   and none would be these writers. Nothing here bumps a revision for
 //!   one.
-//! - A pending binding write, a pending addition of a binding or an
-//!   audience to a grant, and their approves
-//!   (`docs/proposals/workload-admin-routes.md`, S3c-3a's
-//!   `service_grant_binding_add` and `service_grant_audience_add`, and
-//!   S3c-3b): with the gate on and no single actor, each is
+//! - A pending addition of a binding or an audience to a grant, and its
+//!   approve (`docs/proposals/workload-admin-routes.md`, S3c-3a's
+//!   `service_grant_binding_add` and `service_grant_audience_add`): with
+//!   the gate on and no single actor, it is
 //!   [`AdminWriteError::SecondApproverRequired`]. The binding delete's
 //!   reference check already reads a `service_grant_binding_add`
 //!   operation's `binding_id`.
@@ -787,8 +823,9 @@ use sqlx::{Postgres, Transaction};
 
 use crate::algorithm_enforcement::{Refused, check_new_use};
 use crate::identity::IdentityError;
-use crate::ids::{IdError, IdGenerator};
-use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError};
+use crate::ids::{IdError, IdGenerator, IdKind};
+use crate::operation::UnstampedEvent;
+use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event};
 use crate::trust::write::{
     GatedWriteError, Mode, WriteError, lock_policy_shared, policy_mode, read_algorithm_policy,
 };
@@ -1137,6 +1174,20 @@ async fn widening_mode(
     }
     let policy = lock_policy_shared::<AdminWriteError>(transaction).await?;
     policy_mode::<AdminWriteError>(security_admin, policy.as_ref())
+}
+
+/// The last step of a write of this module applied at once (the operator,
+/// egress and workload writes alike): `event` with a generated ID, at the
+/// request's `now`, with `outcome` (`success`, or for a gated write the
+/// gate's outcome).
+async fn append_applied_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    event: UnstampedEvent,
+    outcome: &str,
+) -> Result<AuditEvent, AdminWriteError> {
+    let id = request.ids.new_id(IdKind::AuditEvent)?;
+    Ok(append_audit_event(transaction, &event.stamp(&id, request.now, outcome)).await?)
 }
 
 #[cfg(test)]

@@ -6,18 +6,19 @@
 //! missing one), the D3 widening rule (a create, an update that is not
 //! disable-only, an enable and a delete gated; a disable-only update and a
 //! disable applied directly), the acknowledgement, the policy row, the
-//! outcome, the gate's modes (a single-actor `trust_admin` without instance
-//! `security_admin` is `SecondApproverRequired`), the disabled-tenant rule,
+//! outcome, the gate's modes (with the gate on, a widening write goes
+//! pending, S3c-3b; a single-actor `trust_admin` with instance
+//! `security_admin` applies it at once), the disabled-tenant rule,
 //! the expected revision and a replayed write, the required predicates, the
 //! `0006` delete guard, the foreign keys, every reference the delete checks
 //! (a grant's binding row and the open operations that name the binding),
 //! the order of the checks, the audit event and the chain, the locks, the
 //! isolation level, and errors that quote no ID, key or name.
 //!
-//! The approve of a pending binding write is S3c-3b: what happens between
-//! a request and its approve (an operation that names the binding is
-//! counted here; an operation of the delete's own kind that names it is
-//! not) is covered only as far as the library expresses it now.
+//! The approve of a pending binding write, and what happens between a
+//! request and its approve, are `binding_approval.rs`'s (S3c-3b); here an
+//! operation that names the binding is counted, and an operation of the
+//! delete's own kind that names it is not.
 //!
 //! Every helper here commits the outer transaction even when the call
 //! returned an error, so each refusal also shows that the call's savepoint
@@ -42,8 +43,9 @@ use common::TestDb;
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin::{self, AdminRequest, AdminWriteError, BindingCreate},
+    admin::{self, AdminRequest, AdminWriteError, Audited, BindingCreate},
     ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
+    operation::{Gated, OperationKind},
     persistence::{
         self, PgPool,
         registry::{
@@ -530,6 +532,22 @@ impl Write {
         }
     }
 
+    /// The kind of its pending operation, `None` for a write never gated.
+    fn kind(self) -> Option<OperationKind> {
+        match self {
+            Self::Create | Self::CreateDisabled => Some(OperationKind::PrincipalBindingCreate),
+            Self::Update
+            | Self::PolicyUpdate
+            | Self::NoopUpdate
+            | Self::DisableAndPolicy
+            | Self::DisableAndRename
+            | Self::DisableAndProfile
+            | Self::Enable => Some(OperationKind::PrincipalBindingUpdate),
+            Self::Delete => Some(OperationKind::PrincipalBindingDelete),
+            Self::DisableOnly | Self::Disable => None,
+        }
+    }
+
     /// The ID kinds its success takes, in order.
     fn ids(self) -> &'static [IdKind] {
         match self {
@@ -581,17 +599,49 @@ fn binding_create(name: &str, status: Status) -> BindingCreate {
     }
 }
 
+/// The applied write's event; a pending one panics.
+#[track_caller]
+fn applied(
+    result: Result<Gated<AuditEvent>, AdminWriteError>,
+) -> Result<AuditEvent, AdminWriteError> {
+    result.map(|gated| match gated {
+        Gated::Applied(event) => event,
+        Gated::Pending(pending) => panic!("pending, not applied: {pending:?}"),
+    })
+}
+
+/// The event of an applied gated binding write, or its pending operation.
+fn gated_event(gated: Gated<Audited<PrincipalBinding>>) -> Gated<AuditEvent> {
+    match gated {
+        Gated::Applied(done) => Gated::Applied(done.event),
+        Gated::Pending(pending) => Gated::Pending(pending),
+    }
+}
+
+/// [`call_gated`], applied (a pending result panics).
+async fn call(
+    transaction: &mut Transaction<'_, Postgres>,
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    target: (Write, &str, &str, &str),
+    expected: i64,
+    acknowledge: bool,
+) -> Result<AuditEvent, AdminWriteError> {
+    applied(call_gated(transaction, pool, ids, target, expected, acknowledge).await)
+}
+
 /// `write` by `key` in `tenant` at `expected`, with `acknowledge`; the
 /// stored row it changes is read from `pool` first. `tag` makes a create's
-/// name unique. The write's event on success.
-async fn call(
+/// name unique. The write's event when it applied, or its pending
+/// operation.
+async fn call_gated(
     transaction: &mut Transaction<'_, Postgres>,
     pool: &PgPool,
     ids: &dyn IdGenerator,
     (write, key, tenant, tag): (Write, &str, &str, &str),
     expected: i64,
     acknowledge: bool,
-) -> Result<AuditEvent, AdminWriteError> {
+) -> Result<Gated<AuditEvent>, AdminWriteError> {
     let request = request(key, ids);
     let r = &request;
     let tx = transaction;
@@ -605,7 +655,7 @@ async fn call(
             let new = binding_create(&name, status);
             admin::create_principal_binding(tx, r, tenant, &new, acknowledge)
                 .await
-                .map(|done| done.event)
+                .map(gated_event)
         }
         Write::Update
         | Write::PolicyUpdate
@@ -650,30 +700,40 @@ async fn call(
                 acknowledge,
             )
             .await
-            .map(|done| done.event)
+            .map(gated_event)
         }
         Write::Disable => admin::disable_principal_binding(tx, r, tenant, "bnd_3", expected)
             .await
-            .map(|done| done.event),
+            .map(|done| Gated::Applied(done.event)),
         Write::Delete => {
             admin::delete_principal_binding(tx, r, (tenant, "bnd_off", expected), acknowledge)
                 .await
-                .map(|done| done.event)
+                .map(gated_event)
         }
     }
 }
 
+/// [`run_gated`], applied (a pending result panics).
+async fn run(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    target: (Write, &str, &str),
+    acknowledge: bool,
+) -> Result<AuditEvent, AdminWriteError> {
+    applied(run_gated(pool, ids, target, acknowledge).await)
+}
+
 /// `write` by `key` in `ten_a` at the target's current revision, with
 /// `acknowledge`, in a transaction committed either way.
-async fn run(
+async fn run_gated(
     pool: &PgPool,
     ids: &dyn IdGenerator,
     (write, key, tag): (Write, &str, &str),
     acknowledge: bool,
-) -> Result<AuditEvent, AdminWriteError> {
+) -> Result<Gated<AuditEvent>, AdminWriteError> {
     let expected = revision(pool, write).await;
     let mut transaction = pool.begin().await.unwrap();
-    let result = call(
+    let result = call_gated(
         &mut transaction,
         pool,
         ids,
@@ -696,9 +756,11 @@ async fn delete_in(
 ) -> Result<AuditEvent, AdminWriteError> {
     let expected = binding(pool, id).await.revision;
     let r = request(KEY_TRUST_A, ids);
-    admin::delete_principal_binding(transaction, &r, ("ten_a", id, expected), ACK)
-        .await
-        .map(|done| done.event)
+    applied(
+        admin::delete_principal_binding(transaction, &r, ("ten_a", id, expected), ACK)
+            .await
+            .map(gated_event),
+    )
 }
 
 /// A generator that gives the IDs of `inner` but fails its `fail_at`-th
@@ -1177,18 +1239,51 @@ async fn a_widening_binding_write_needs_the_acknowledgement() {
     db.drop([pool]).await;
 }
 
+/// The binding rows of a [`snapshot`]: what a pending request leaves as it
+/// was.
+fn binding_rows(rows: Vec<String>) -> Vec<String> {
+    rows.into_iter()
+        .filter(|row| row.starts_with("principal_binding"))
+        .collect()
+}
+
+/// A widening write that went pending: an operation of its kind, of
+/// `ten_a`, at the target's revision.
+async fn pending(pool: &PgPool, write: Write, result: Result<Gated<AuditEvent>, AdminWriteError>) {
+    let pending = match result {
+        Ok(Gated::Pending(pending)) => pending,
+        other => panic!("{write:?}: expected pending, got {other:?}"),
+    };
+    let tenant: Option<String> =
+        sqlx::query_scalar("SELECT tenant_id FROM administrative_operation WHERE id = $1")
+            .bind(&pending.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (
+            Some(pending.kind),
+            tenant.as_deref(),
+            pending.expected_revision
+        ),
+        (write.kind(), Some("ten_a"), revision(pool, write).await),
+        "{write:?}"
+    );
+}
+
 /// With `widening_second_approver` on and `single_actor_mode` off, every
-/// widening binding write is refused, acknowledged
-/// (`SecondApproverRequired`) or not (`WideningNotAcknowledged`), by a
-/// `trust_admin` with or without instance `security_admin`, writing nothing
-/// and taking no ID; the delete of an enabled binding is still the `0006`
-/// `Guard`. With `single_actor_mode` on too, a single-actor `trust_admin`
-/// without instance `security_admin` is still `SecondApproverRequired`,
-/// and one with it applies every widening write with
+/// widening binding write without the acknowledgement is
+/// `WideningNotAcknowledged`, by a `trust_admin` with or without instance
+/// `security_admin`, writing nothing and taking no ID; the delete of an
+/// enabled binding is still the `0006` `Guard`. Acknowledged, each goes
+/// pending (an operation of its kind in `ten_a`, by either `trust_admin`)
+/// and writes no binding row. With `single_actor_mode` on too, a
+/// single-actor `trust_admin` without instance `security_admin` still goes
+/// pending, and one with it applies every widening write with
 /// `success_single_actor` (Q4). The direct writes apply with `success`.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
-async fn with_the_gate_on_a_widening_binding_write_is_refused() {
+async fn with_the_gate_on_a_widening_binding_write_goes_pending() {
     let (db, pool) = seeded().await;
     set_policy(&pool, true, false).await;
     let ids = SequentialIds::with_seed(43);
@@ -1197,11 +1292,7 @@ async fn with_the_gate_on_a_widening_binding_write_is_refused() {
     for &write in &widening {
         for key in [KEY_TRUST_A, KEY_BOTH_A] {
             refused(
-                run(&pool, &ids, (write, key, "g"), ACK).await,
-                "SecondApproverRequired",
-            );
-            refused(
-                run(&pool, &ids, (write, key, "g"), false).await,
+                run_gated(&pool, &ids, (write, key, "g"), false).await,
                 "WideningNotAcknowledged",
             );
         }
@@ -1215,15 +1306,20 @@ async fn with_the_gate_on_a_widening_binding_write_is_refused() {
     tx.commit().await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
     no_id_taken(&ids, 43);
+    for &write in &widening {
+        for key in [KEY_TRUST_A, KEY_BOTH_A] {
+            let result = run_gated(&pool, &ids, (write, key, "g"), ACK).await;
+            pending(&pool, write, result).await;
+        }
+    }
+    assert_eq!(binding_rows(snapshot(&pool).await), binding_rows(before));
     set_policy(&pool, true, true).await;
     let before = snapshot(&pool).await;
     for &write in &widening {
-        refused(
-            run(&pool, &ids, (write, KEY_TRUST_A, "g"), ACK).await,
-            "SecondApproverRequired",
-        );
+        let result = run_gated(&pool, &ids, (write, KEY_TRUST_A, "g"), ACK).await;
+        pending(&pool, write, result).await;
     }
-    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(binding_rows(snapshot(&pool).await), binding_rows(before));
     for &write in &widening {
         let event = run(&pool, &ids, (write, KEY_BOTH_A, "s"), ACK)
             .await
@@ -1535,10 +1631,10 @@ async fn the_binding_delete_refuses_a_referenced_binding() {
 /// row and its revision, the `0006` guard of an enabled binding, the
 /// acknowledgement, the policy row and the mode, the tenant, then the
 /// references. So an unacknowledged delete in a disabled tenant is
-/// `WideningNotAcknowledged`, a referenced one with the gate on
-/// `SecondApproverRequired`, an enabled one unacknowledged `Guard`, a
-/// stale enabled one `StaleRevision`, and a referenced one in a disabled
-/// tenant `TenantDisabled`.
+/// `WideningNotAcknowledged`, a referenced one with the gate on the
+/// request's own reference `Guard` (no operation is queued), an enabled one
+/// unacknowledged `Guard`, a stale enabled one `StaleRevision`, and a
+/// referenced one in a disabled tenant `TenantDisabled`.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_binding_delete_checks_run_in_order() {
@@ -1551,7 +1647,7 @@ async fn the_binding_delete_checks_run_in_order() {
         let result =
             admin::delete_principal_binding(&mut tx, &r, ("ten_a", id, revision), acknowledge)
                 .await
-                .map(|done| done.event);
+                .map(gated_event);
         tx.commit().await.unwrap();
         result
     };
@@ -1563,10 +1659,7 @@ async fn the_binding_delete_checks_run_in_order() {
     refused(delete("bnd_ref", bnd_ref, ACK).await, "TenantDisabled");
     set_tenant(&pool, "ten_a", Status::Enabled).await;
     set_policy(&pool, true, false).await;
-    refused(
-        delete("bnd_ref", bnd_ref, ACK).await,
-        "SecondApproverRequired",
-    );
+    refused(delete("bnd_ref", bnd_ref, ACK).await, "Registry(Guard)");
     set_policy(&pool, false, false).await;
     refused(delete("bnd_ref", bnd_ref, ACK).await, "Registry(Guard)");
     let after = snapshot(&pool).await;
@@ -1829,53 +1922,58 @@ async fn binding_errors_omit_ids_keys_and_names() {
     let ids = SequentialIds::with_seed(0x5ec7);
     let generated = SequentialIds::with_seed(0x5ec7);
     let mut errors = Vec::new();
-    let mut collect = |result: Result<AuditEvent, AdminWriteError>| {
+    let mut collect = |result: Result<Gated<AuditEvent>, AdminWriteError>| {
         if let Err(err) = result {
             errors.push(err);
         }
     };
     for write in WRITES {
-        collect(run(&pool, &ids, (write, "key-marker-7f3a", "marker-7f3a"), ACK).await);
-        collect(run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), false).await);
+        collect(run_gated(&pool, &ids, (write, "key-marker-7f3a", "marker-7f3a"), ACK).await);
+        collect(run_gated(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), false).await);
     }
     set_tenant(&pool, "ten_a", Status::Disabled).await;
     for write in WRITES {
-        collect(run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK).await);
+        collect(run_gated(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK).await);
     }
     set_tenant(&pool, "ten_a", Status::Enabled).await;
-    set_policy(&pool, true, false).await;
-    for write in WRITES {
-        collect(run(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK).await);
-    }
-    set_policy(&pool, false, false).await;
     let r = request(KEY_TRUST_A, &ids);
-    let mut tx = pool.begin().await.unwrap();
-    for id in ["bnd-marker-7f3a", "bnd_1", "bnd_ref"] {
-        let revision = if id == "bnd_ref" { 2 } else { 1 };
-        collect(
-            admin::delete_principal_binding(&mut tx, &r, ("ten_a", id, revision), ACK)
-                .await
-                .map(|done| done.event),
-        );
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        if gate {
+            for write in WRITES {
+                collect(run_gated(&pool, &ids, (write, KEY_TRUST_A, "marker-7f3a"), ACK).await);
+            }
+        }
+        let mut tx = pool.begin().await.unwrap();
+        for id in ["bnd-marker-7f3a", "bnd_1", "bnd_ref"] {
+            let revision = if id == "bnd_ref" { 2 } else { 1 };
+            collect(
+                admin::delete_principal_binding(&mut tx, &r, ("ten_a", id, revision), ACK)
+                    .await
+                    .map(gated_event),
+            );
+        }
+        // The pending request reads the source and the principal as the
+        // applied create does: the same refusals, on either path.
+        for (source, workload) in [("src_b", "wld_1"), ("src_a", "wld_b")] {
+            let new = BindingCreate {
+                trust_source_id: source.into(),
+                workload_principal_id: workload.into(),
+                ..binding_create("binding-bnd_1", Status::Enabled)
+            };
+            collect(
+                admin::create_principal_binding(&mut tx, &r, "ten_a", &new, ACK)
+                    .await
+                    .map(gated_event),
+            );
+        }
+        tx.commit().await.unwrap();
     }
-    for (source, workload) in [("src_b", "wld_1"), ("src_a", "wld_b")] {
-        let new = BindingCreate {
-            trust_source_id: source.into(),
-            workload_principal_id: workload.into(),
-            ..binding_create("binding-bnd_1", Status::Enabled)
-        };
-        collect(
-            admin::create_principal_binding(&mut tx, &r, "ten_a", &new, ACK)
-                .await
-                .map(|done| done.event),
-        );
-    }
-    tx.commit().await.unwrap();
     for (n, failing) in [(1, IdError::SourceFailed), (2, IdError::Exhausted)] {
         let shared = SequentialIds::with_seed(0x5ec8);
         let ids = FailingIds::new(&shared, n, failing);
         collect(
-            run(
+            run_gated(
                 &pool,
                 &ids,
                 (Write::Create, KEY_TRUST_A, "marker-7f3a"),
@@ -1889,7 +1987,6 @@ async fn binding_errors_omit_ids_keys_and_names() {
         "Unauthorized",
         "WideningNotAcknowledged",
         "TenantDisabled",
-        "SecondApproverRequired",
         "Registry(NotFound)",
         "Registry(Guard)",
         "Id(SourceFailed)",

@@ -71,9 +71,10 @@
 //! `operator_role_binding_create`, `operator_role_binding_enable`, a tenant
 //! binding's included) or an egress kind (`egress_allowlist_entry_create`,
 //! `egress_allowlist_entry_enable`) on the instance path, a trust keyset,
-//! source or service grant kind (`service_grant_create`,
-//! `service_grant_update`, `service_grant_delete`)
-//! on its tenant's path. An operation of another
+//! source, service grant (`service_grant_create`, `service_grant_update`,
+//! `service_grant_delete`) or principal binding kind
+//! (`principal_binding_create`, `principal_binding_update`,
+//! `principal_binding_delete`) on its tenant's path. An operation of another
 //! tenant, of the other scope, of another kind (an `approve`, `cancel` or
 //! `reject` row, a recovery challenge), another `trust_admin`'s for a
 //! requester, and a missing one are the one [`OperationReadError::NotFound`]
@@ -542,6 +543,9 @@ mod tests {
                 "service_grant_create",
                 "service_grant_update",
                 "service_grant_delete",
+                "principal_binding_create",
+                "principal_binding_update",
+                "principal_binding_delete",
             ]
         );
     }

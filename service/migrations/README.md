@@ -1596,8 +1596,9 @@ The database does not enforce these rules; the service must:
   `trust_keyset_version_enable`, and `operator_role_binding_create` and
   `operator_role_binding_enable` of a tenant binding;
   `service_grant_create`, `service_grant_update` and
-  `service_grant_delete` (S3c-3a); the grant writes of
-  `crate::admin`, and the binding writes and the operation kinds the
+  `service_grant_delete` (S3c-3a); `principal_binding_create`,
+  `principal_binding_update` and `principal_binding_delete` (S3c-3b); the
+  grant and binding writes of `crate::admin`, and the operation kinds the
   later S3c slices add) takes its locks in this order, at its request,
   applied at
   once or pending, and at its approve; the narrowing writes of the same
@@ -1624,8 +1625,8 @@ The database does not enforce these rules; the service must:
   3. the `instance_security_policy` row `FOR SHARE`: at a request that
      takes the gate's policy step (a widening write, and every trust source
      update, a disable-only one included), and at an approve that reads the
-     signature algorithm policy (a keyset or source kind; a grant kind's
-     approve reads none). Read again later
+     signature algorithm policy (a keyset or source kind; a grant or
+     binding kind's approve reads none). Read again later
      in the same mode, it adds no lock. It is taken before every `0002` to
      `0004` domain row, so out of its place by name (it sorts after
      `audience_tenant_assignment` and `egress_allowlist_entry`): the first
@@ -1665,7 +1666,9 @@ The database does not enforce these rules; the service must:
      - `principal` `FOR SHARE`: at the approve of a `service_grant_create`
        with a target, the target's service principal, a stored object the
        plan carries (its request reads it without a lock; the actor is
-       read without a lock at both);
+       read without a lock at both); at the approve of a
+       `principal_binding_create`, its workload principal, a stored object
+       the plan carries (its request reads it without a lock);
      - `principal_binding` `FOR SHARE`: the bindings a pending grant create
        or binding add names, at its request and at its approve, so that a
        binding delete waits for it or it for the delete; `FOR UPDATE`: a
@@ -1674,7 +1677,16 @@ The database does not enforce these rules; the service must:
        at once and for an approve alike (so that a pending grant cannot add
        a reference between the count and the `DELETE`; `lock_unreferenced_binding`,
        "The binding delete" in the proposal), then the `DELETE`; an update's
-       target, by its compare-and-set;
+       target, by its compare-and-set (`FOR UPDATE`: its `SET` names the
+       unique key's `name`); at the approve of a
+       `principal_binding_update`, the target `FOR NO KEY UPDATE` at the
+       expected revision before the plan's `changed` and `prior` are
+       compared, then its compare-and-set; at the approve of a
+       `principal_binding_delete`, the target `FOR UPDATE` at the expected
+       revision before the plan's binding is compared and before the
+       references are counted again, then the `DELETE`. A pending binding
+       update or delete request locks no binding row (it reads the stored
+       row and, for a delete, the references without a lock);
      - `resource_server` `FOR SHARE`: at the approve of a
        `service_grant_create`, the resource servers of its audiences, stored
        objects the plan carries (its request reads them without a lock);
@@ -1702,7 +1714,10 @@ The database does not enforce these rules; the service must:
        TokenReview: the third exception to the order by name (after the
        policy row of item 3 and the tenant row of item 4), since an update
        reads the stored row before it knows which entry to lock ("Trust
-       source writes" under "Rust registry surface").
+       source writes" under "Rust registry surface"); `trust_source`
+       `FOR SHARE`: at the approve of a `principal_binding_create`, its
+       trust source, a stored object the plan carries (its request reads it
+       without a lock).
 
      Another row of these tables that a later slice locks (the stored
      objects an approve compares with its plan: tasks, "Workload routes:
@@ -1780,6 +1795,18 @@ The database does not enforce these rules; the service must:
   `a_direct_grant_write_takes_the_tenant_row_before_its_domain_rows` (a
   grant create, update and delete applied at once wait for an
   uncommitted tenant disable holding no domain row); no `40P01` occurs.
+  `service/tests/binding_approval.rs` does the same for the binding kinds:
+  `an_approve_takes_the_tenant_row_before_its_domain_rows` (a held approve
+  of a binding delete makes a grant create naming the binding and a
+  tenant status write wait, and each then proceeds or is refused; a held
+  approve of a create holds its workload principal and trust source
+  `FOR SHARE`, one of an update its binding; a held grant create request
+  naming the binding makes a delete's approve wait, which then finds the
+  reference; an approve of each binding kind waits for an uncommitted
+  tenant disable holding no domain row, then is refused), and
+  `a_binding_write_takes_the_tenant_row_before_its_domain_rows` (a
+  binding create, update and delete, applied at once and pending, wait for
+  an uncommitted tenant disable holding no domain row).
 
 - `0005` makes two `0002` tables foreign-key targets, so a bare `TRUNCATE`
   of them now fails with `0A000` (a table referenced in a foreign key) before

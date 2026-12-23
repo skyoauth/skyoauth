@@ -60,7 +60,10 @@ use crate::persistence::registry::{
 pub(crate) const PLAN_ALLOWED_BINDING_IDS: &str = "allowed_binding_ids";
 
 /// The member of a `service_grant_binding_add` plan (S3c-3a's next kind)
-/// that names the binding it adds.
+/// that names the binding it adds. The plans of the three binding kinds
+/// ([`super::binding_plan`]) name the binding they write by it too; the
+/// reference check reads it only in a `service_grant_binding_add`'s plan,
+/// by kind, so a binding's own pending update or delete is no reference.
 pub(crate) const PLAN_BINDING_ID: &str = "binding_id";
 
 const GRANT_ID: &str = "grant_id";
@@ -220,8 +223,9 @@ pub(crate) fn binding_object(binding: &PrincipalBinding) -> JsonObject {
 }
 
 /// A stored binding of a plan, or `None` when `object` is not exactly
-/// what [`binding_object`] renders.
-fn read_binding(object: &JsonObject) -> Option<PrincipalBinding> {
+/// what [`binding_object`] renders. A binding delete's plan
+/// ([`super::binding_plan`]) reads its binding with it too.
+pub(crate) fn read_binding(object: &JsonObject) -> Option<PrincipalBinding> {
     let text = |name: &str| object.get(name)?.as_str().map(str::to_owned);
     let claim_match_policy = read_object(object.get(CLAIM_MATCH_POLICY)?)?
         .iter()
@@ -309,8 +313,9 @@ pub(crate) fn principal_object(principal: &Principal) -> Option<JsonObject> {
 }
 
 /// A stored principal of a plan, or `None` when `object` is not exactly
-/// what [`principal_object`] renders.
-fn read_principal(object: &JsonObject) -> Option<Principal> {
+/// what [`principal_object`] renders. A binding create's plan
+/// ([`super::binding_plan`]) reads its workload principal with it too.
+pub(crate) fn read_principal(object: &JsonObject) -> Option<Principal> {
     let text = |name: &str| object.get(name)?.as_str().map(str::to_owned);
     let principal = Principal {
         id: text(ID)?,

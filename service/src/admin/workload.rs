@@ -28,17 +28,24 @@ use sqlx::{Postgres, Transaction, types::Json};
 
 use super::operator::request_pending;
 use super::{
-    AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_mode,
-    widening_outcome,
+    AdminRequest, AdminWriteError, Audited, append_applied_event, check_identity_algorithm,
+    widening_mode, widening_outcome,
 };
 use crate::algorithm_enforcement::{CHECKER_FLAGGED, warn_flagged};
 use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
+use crate::operation::binding_plan::{
+    CreateBindingPlan, DeleteBindingPlan, UpdateBindingPlan,
+    changed_members as binding_changed_members,
+};
 use crate::operation::grant_plan::{
     CreateGrantPlan, CreateReferences, DeleteGrantPlan, GrantJsonEqual, PLAN_ALLOWED_BINDING_IDS,
     PLAN_BINDING_ID, UpdateGrantPlan, changed_members, readable_in_plan,
 };
-use crate::operation::{Gated, OUTCOME_SUCCESS, OperationKind, Requester, UnstampedEvent};
+use crate::operation::{
+    Gated, OUTCOME_SUCCESS, OperationKind, RenderedGrant, Requester, UnstampedEvent,
+    check_grant_answer_size, microseconds_since_epoch,
+};
 use crate::persistence::registry::{
     self, ActivationState, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges,
     AuditActor, AuditEvent, BindingProfile, GrantMode, InvariantKind, JsonObject,
@@ -48,8 +55,8 @@ use crate::persistence::registry::{
     PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, RegistryError, Rendered,
     ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
     ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
-    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, append_audit_event,
-    authorize_operator_locked, validate_claim_match_policy,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustSourceText,
+    append_audit_event, authorize_operator_locked, validate_claim_match_policy,
 };
 use crate::trust::write::{
     GatedRequester, Mode, authorize_gated_identity, in_savepoint, require_read_committed,
@@ -1832,7 +1839,10 @@ pub async fn remove_service_identity_resource_server(
 /// the direct write's encode error ([`RegistryError::Other`]). A
 /// `resource_constraints` nested 128 levels or deeper is refused after the
 /// list-set bound, before the gate, applied or pending alike (the
-/// crate-private `check_plan_readable`).
+/// crate-private `check_plan_readable`). A pending create whose approve
+/// would answer the grant over the operation size bound, its
+/// `resource_constraints` as `jsonb` reads them back, is the registry's
+/// check refusal before anything is written.
 pub async fn create_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1874,6 +1884,7 @@ pub async fn create_service_grant(
                 };
                 let plan = CreateGrantPlan::new(&gated.requester.credential_id, &new, &stored)
                     .ok_or_else(time_out_of_range)?;
+                check_grant_answer(transaction, &new, 1).await?;
                 let kind = (OperationKind::ServiceGrantCreate, Some(tenant_id));
                 let plan = plan.to_plan();
                 let pending =
@@ -1883,7 +1894,7 @@ pub async fn create_service_grant(
         };
         let new = new_grant(request.ids.new_id(IdKind::ServiceGrant)?, tenant_id, new);
         let (row, event) = apply_grant_create(transaction, &gated.requester, &new).await?;
-        let event = append_applied(transaction, request, &gated.requester, &event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -1966,6 +1977,64 @@ fn check_plan_readable(resource_constraints: &JsonObject) -> Result<(), AdminWri
 /// encode gives it (`since_epoch` of the registry model).
 fn time_out_of_range() -> AdminWriteError {
     RegistryError::from(sqlx::Error::Encode("timestamp out of range".into())).into()
+}
+
+/// The grant an update of `before` to `changes` leaves: the new mutable
+/// members, and the rest, both lists included, as stored.
+fn updated_grant(before: &ServiceGrant, changes: &ServiceGrantChanges) -> NewServiceGrant {
+    NewServiceGrant {
+        id: before.id.clone(),
+        tenant_id: before.tenant_id.clone(),
+        name: changes.name.clone(),
+        actor_principal_id: before.actor_principal_id.clone(),
+        target_service_id: before.target_service_id.clone(),
+        mode: before.mode,
+        scopes: changes.scopes.clone(),
+        default_scopes: changes.default_scopes.clone(),
+        resource_constraints: changes.resource_constraints.clone(),
+        max_ttl: changes.max_ttl,
+        valid_until: changes.valid_until,
+        status: changes.status,
+        activation_state: changes.activation_state,
+        allowed_binding_ids: before.allowed_binding_ids.clone(),
+        resource_server_ids: before.resource_server_ids.clone(),
+    }
+}
+
+/// The size bound on the answer of the approve of a queued grant write
+/// (`check_grant_answer_size`), which leaves `grant` at `revision`: its
+/// `resource_constraints` measured as the row will read them back, through
+/// `jsonb` (`read_back_jsonb`).
+async fn check_grant_answer(
+    transaction: &mut Transaction<'_, Postgres>,
+    grant: &NewServiceGrant,
+    revision: i64,
+) -> Result<(), AdminWriteError> {
+    let valid_until = grant
+        .valid_until
+        .map(|at| microseconds_since_epoch(at).ok_or_else(time_out_of_range))
+        .transpose()?;
+    let resource_constraints =
+        registry::read_back_jsonb(&mut **transaction, &grant.resource_constraints).await?;
+    check_grant_answer_size(&RenderedGrant {
+        id: &grant.id,
+        tenant_id: &grant.tenant_id,
+        name: &grant.name,
+        actor_principal_id: &grant.actor_principal_id,
+        target_service_id: grant.target_service_id.as_deref(),
+        mode: grant.mode.as_str(),
+        scopes: &grant.scopes,
+        default_scopes: grant.default_scopes.as_deref(),
+        resource_constraints: &resource_constraints,
+        max_ttl: grant.max_ttl,
+        valid_until,
+        status: grant.status.as_str(),
+        activation_state: grant.activation_state.as_str(),
+        allowed_binding_ids: &grant.allowed_binding_ids,
+        resource_server_ids: &grant.resource_server_ids,
+        revision,
+    })?;
+    Ok(())
 }
 
 /// Steps 6 and 7 of a pending grant create
@@ -2175,26 +2244,6 @@ fn grant_event(
     }
 }
 
-/// Step 6 of a grant write applied at once: `event` with `outcome`, a
-/// generated ID and the request's time, last.
-async fn append_applied(
-    transaction: &mut Transaction<'_, Postgres>,
-    request: &AdminRequest<'_>,
-    requester: &Requester,
-    event: &UnstampedEvent,
-    outcome: &'static str,
-) -> Result<AuditEvent, AdminWriteError> {
-    let change = Change {
-        tenant_id: event.tenant_id.as_deref(),
-        action: event.action,
-        object_id: &event.object_id,
-        previous_revision: event.previous_revision,
-        new_revision: event.new_revision,
-        outcome,
-    };
-    append_event(transaction, request, requester, change).await
-}
-
 /// The grant `id` of `tenant_id` locked at `expected_revision`, at the
 /// approve of a `service_grant_update` (`lock` [`GrantLock::NoKeyUpdate`],
 /// the mode of the compare-and-set that follows) or a
@@ -2264,7 +2313,10 @@ pub(crate) enum GrantLock {
 /// registry's range is the direct write's encode error. A
 /// `resource_constraints` nested 128 levels or deeper is refused after the
 /// stored row's checks, before the classification and the gate (the
-/// crate-private `check_plan_readable`).
+/// crate-private `check_plan_readable`). An update whose approve would
+/// answer the grant, lists included and `resource_constraints` as `jsonb`
+/// reads them back, over the operation size bound is the registry's check
+/// refusal before anything is written.
 pub async fn update_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2293,6 +2345,9 @@ pub async fn update_service_grant(
                     let credential_id = &gated.requester.credential_id;
                     let plan = UpdateGrantPlan::new(credential_id, &before, changes, json_equal)
                         .ok_or_else(time_out_of_range)?;
+                    let after = updated_grant(&before, changes);
+                    let revision = expected_revision.saturating_add(1);
+                    check_grant_answer(transaction, &after, revision).await?;
                     let kind = (OperationKind::ServiceGrantUpdate, Some(tenant_id));
                     let plan = plan.to_plan();
                     let pending = request_pending(
@@ -2317,7 +2372,7 @@ pub async fn update_service_grant(
             &changed,
         )
         .await?;
-        let event = append_applied(transaction, request, &gated.requester, &event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -2433,7 +2488,7 @@ pub async fn delete_service_grant(
         };
         let event =
             apply_grant_delete(transaction, &gated.requester, &before, expected_revision).await?;
-        let event = append_applied(transaction, request, &gated.requester, &event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row: before, event }))
     })
     .await
@@ -2720,34 +2775,40 @@ pub async fn remove_service_grant_resource_server(
 
 /// Creates a binding of `tenant_id` with a generated ID
 /// ([`IdKind::PrincipalBinding`]) and appends `principal_binding.create` in
-/// the tenant.
+/// the tenant, or, when the gate says so, queues the create as a pending
+/// `principal_binding_create` (S3c-3b of
+/// `docs/proposals/workload-admin-routes.md`, "The pending path").
 ///
 /// A widening write (D3: "binding create"), enabled or disabled, as a grant
 /// create is: after the authorization, `acknowledge_widening`, then the
-/// policy row `FOR SHARE` and the mode, so it applies only with
+/// policy row `FOR SHARE` and the mode, so it applies at once only with
 /// `widening_second_approver` off (outcome `success_widening`) or
 /// single-actor with a requester who also holds instance `security_admin`
-/// (`success_single_actor`), and is
-/// [`AdminWriteError::SecondApproverRequired`] otherwise. Then the tenant
+/// (`success_single_actor`), and goes pending otherwise. Then the tenant
 /// must exist and be enabled, and the policy must hold every predicate its
 /// profile requires ([`RegistryError::RequiredPredicate`]), before any ID
-/// is generated. The database checks the rest: a source and a workload
-/// principal of the same tenant (`principal_binding_trust_source_id_fkey`,
+/// is generated. Applied at once, the database checks the rest: a source
+/// and a workload principal of the same tenant
+/// (`principal_binding_trust_source_id_fkey`,
 /// `principal_binding_workload_principal_id_fkey`, so another tenant's or a
 /// service principal is [`RegistryError::Invariant`]), a name not taken
 /// (`principal_binding_tenant_id_name_key`) and the `0004` and `0008`
-/// checks.
+/// checks. Pending, the request reads the workload principal and the trust
+/// source it names (the same refusals, by the same constraint names,
+/// before anything is written), and the plan (the crate-private
+/// `operation::binding_plan`) carries both, each with its revision, for the
+/// approver, who cannot read either; the name is the insert's check at the
+/// approve.
 pub async fn create_principal_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     tenant_id: &str,
     new: &BindingCreate,
     acknowledge_widening: bool,
-) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+) -> Result<Gated<Audited<PrincipalBinding>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
-        let outcome =
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
         validate_claim_match_policy(new.profile, &new.claim_match_policy)?;
         let new = NewPrincipalBinding {
@@ -2760,13 +2821,213 @@ pub async fn create_principal_binding(
             workload_principal_id: new.workload_principal_id.clone(),
             status: new.status,
         };
-        let row = registry::create_principal_binding(&mut **transaction, &new).await?;
-        let change =
-            created(&BINDING, Some(tenant_id), &row.id, row.revision).with_outcome(outcome);
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row, event })
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let names = (
+                    tenant_id,
+                    new.trust_source_id.as_str(),
+                    new.workload_principal_id.as_str(),
+                );
+                let (principal, source) =
+                    check_binding_references(transaction, names, false).await?;
+                let credential_id = &gated.requester.credential_id;
+                let plan = CreateBindingPlan::new(credential_id, &new, &source, &principal)
+                    .ok_or_else(time_out_of_range)?;
+                let kind = (OperationKind::PrincipalBindingCreate, Some(tenant_id));
+                let plan = plan.to_plan();
+                let pending =
+                    request_pending(transaction, request, &gated.requester, kind, 0, plan).await?;
+                return Ok(Gated::Pending(pending));
+            }
+        };
+        let (row, event) =
+            apply_principal_binding_create(transaction, &gated.requester, &new).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
+}
+
+/// The stored objects a binding create names, at a pending create's request
+/// (`approve` false: read without a lock) and at its approve (`approve`:
+/// each `FOR SHARE`), in the `0005` order of their tables: the workload
+/// principal `workload_principal_id` of `tenant_id`, then its trust source
+/// `trust_source_id`. A principal that is missing or not a workload
+/// principal, and a source that is missing, are the insert's foreign-key
+/// refusals ([`RegistryError::Invariant`] with
+/// `principal_binding_workload_principal_id_fkey` or
+/// `principal_binding_trust_source_id_fkey`), as a create applied at once
+/// gives them. The source is read as the source reads read it, its
+/// `proof_bounds` as the stored text (see the plan's module docs), so a
+/// stored value `serde_json` refuses refuses no create.
+pub(crate) async fn check_binding_references(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, trust_source_id, workload_principal_id): (&str, &str, &str),
+    approve: bool,
+) -> Result<(Principal, TrustSourceText), AdminWriteError> {
+    let principal = if approve {
+        registry::lock_principal_shared(&mut **transaction, tenant_id, workload_principal_id).await
+    } else {
+        registry::get_principal(&mut **transaction, tenant_id, workload_principal_id).await
+    };
+    let principal = match principal {
+        Ok(principal) if principal.kind == PrincipalKind::Workload => principal,
+        Ok(_) | Err(RegistryError::NotFound) => {
+            return Err(foreign_key("principal_binding_workload_principal_id_fkey"));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let source = if approve {
+        registry::lock_trust_source_text_shared(&mut **transaction, tenant_id, trust_source_id)
+            .await
+    } else {
+        registry::read_trust_source_text(&mut **transaction, tenant_id, trust_source_id).await
+    };
+    let source = match source {
+        Ok(source) => source,
+        Err(RegistryError::NotFound) => {
+            return Err(foreign_key("principal_binding_trust_source_id_fkey"));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok((principal, source))
+}
+
+/// The insert of a binding create, applied at once or at the approve of a
+/// `principal_binding_create`: `new`, and its event, unstamped.
+pub(crate) async fn apply_principal_binding_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    new: &NewPrincipalBinding,
+) -> Result<(PrincipalBinding, UnstampedEvent), AdminWriteError> {
+    let row = registry::create_principal_binding(&mut **transaction, new).await?;
+    let event = binding_event(requester, BINDING.create, &row, None, Some(row.revision));
+    Ok((row, event))
+}
+
+/// The compare-and-set of a binding update, applied at once or at the
+/// approve of a `principal_binding_update`: `changes` written to the binding
+/// `before` at `expected_revision`, and its event, unstamped:
+/// `principal_binding.enable` or `.disable` when only the status changes,
+/// else `principal_binding.update`. The registry writer checks the new
+/// policy's required predicates before its statement.
+pub(crate) async fn apply_principal_binding_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    (before, expected_revision): (&PrincipalBinding, i64),
+    changes: &PrincipalBindingChanges,
+) -> Result<(PrincipalBinding, UnstampedEvent), AdminWriteError> {
+    let row = registry::update_principal_binding(
+        &mut **transaction,
+        &before.tenant_id,
+        &before.id,
+        expected_revision,
+        changes,
+    )
+    .await?;
+    let status_only = status_only(&binding_changed_members(before, changes));
+    let action = BINDING.of_update(status_only, before.status, row.status);
+    let event = binding_event(
+        requester,
+        action,
+        &row,
+        Some(expected_revision),
+        Some(row.revision),
+    );
+    Ok((row, event))
+}
+
+/// The delete of a binding, applied at once or at the approve of a
+/// `principal_binding_delete`, of the binding `before` its caller locked
+/// and checked at `expected_revision`, and its event, unstamped, with no
+/// new revision.
+pub(crate) async fn apply_principal_binding_delete(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    before: &PrincipalBinding,
+    expected_revision: i64,
+) -> Result<UnstampedEvent, AdminWriteError> {
+    registry::delete_principal_binding(
+        &mut **transaction,
+        &before.tenant_id,
+        &before.id,
+        expected_revision,
+    )
+    .await?;
+    Ok(binding_event(
+        requester,
+        BINDING_DELETE,
+        before,
+        Some(expected_revision),
+        None,
+    ))
+}
+
+/// The event of a binding write on `binding`, in its tenant, by
+/// `requester`.
+fn binding_event(
+    requester: &Requester,
+    action: &'static str,
+    binding: &PrincipalBinding,
+    previous_revision: Option<i64>,
+    new_revision: Option<i64>,
+) -> UnstampedEvent {
+    UnstampedEvent {
+        tenant_id: Some(binding.tenant_id.clone()),
+        actor: AuditActor::Operator(requester.admin_id.clone()),
+        action,
+        object_id: binding.id.clone(),
+        previous_revision,
+        new_revision,
+    }
+}
+
+/// The guard of a binding delete on the stored row `binding`: only a
+/// disabled binding, an enabled one being the registry's
+/// [`RegistryError::Guard`] (the `0006` guard's refusal), checked before
+/// the gate at the request and on the locked row at the approve.
+pub(crate) fn check_binding_deletable(binding: &PrincipalBinding) -> Result<(), AdminWriteError> {
+    if binding.status == Status::Disabled {
+        Ok(())
+    } else {
+        Err(RegistryError::Guard.into())
+    }
+}
+
+/// How [`lock_binding`] locks a binding: `FOR NO KEY UPDATE` before a
+/// compare-and-set, `FOR UPDATE` before a delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingLock {
+    NoKeyUpdate,
+    Update,
+}
+
+/// The binding `id` of `tenant_id` locked at `expected_revision` with
+/// `lock`, after the tenant row, then read strictly: none is
+/// [`RegistryError::NotFound`], another revision
+/// [`RegistryError::StaleRevision`] (at an approve, the stale-plan refusals).
+pub(crate) async fn lock_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    lock: BindingLock,
+) -> Result<PrincipalBinding, AdminWriteError> {
+    let statement = match lock {
+        BindingLock::NoKeyUpdate => {
+            "SELECT revision FROM principal_binding WHERE tenant_id = $1 AND id = $2 \
+             FOR NO KEY UPDATE"
+        }
+        BindingLock::Update => {
+            "SELECT revision FROM principal_binding WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+        }
+    };
+    let revision: Option<i64> = sqlx::query_scalar(statement)
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    check_revision(revision.ok_or(RegistryError::NotFound)?, expected_revision)?;
+    Ok(registry::get_principal_binding(&mut **transaction, tenant_id, id).await?)
 }
 
 /// Replaces the mutable columns of the binding `id` of `tenant_id` at
@@ -2782,50 +3043,62 @@ pub async fn create_principal_binding(
 /// changes nothing included, is widening (D3: removing an optional
 /// predicate widens a binding, ADR-016 item 2) and takes the gate's steps
 /// as [`create_principal_binding`] does, after the stored row is read, and
-/// needs an enabled tenant. The new policy must hold every predicate the
-/// new profile requires: the registry writer checks it before its
-/// statement ([`RegistryError::RequiredPredicate`]). The policy is a map of
-/// strings, so its comparison in Rust is the stored `jsonb`'s.
+/// needs an enabled tenant: applied at once, or pending as a
+/// `principal_binding_update` whose plan carries the new members,
+/// `changed` and `prior`, the requested policy's required predicates
+/// checked at the request before anything is written. The new policy must
+/// hold every predicate the new profile requires: the registry writer
+/// checks it before its statement ([`RegistryError::RequiredPredicate`]).
+/// The policy is a map of strings, so its comparison in Rust is the stored
+/// `jsonb`'s.
 pub async fn update_principal_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     changes: &PrincipalBindingChanges,
     acknowledge_widening: bool,
-) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+) -> Result<Gated<Audited<PrincipalBinding>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         let before = registry::get_principal_binding(&mut **transaction, tenant_id, id).await?;
         check_revision(before.revision, expected_revision)?;
-        let status_only = changes.name == before.name
-            && changes.profile == before.profile
-            && changes.claim_match_policy == before.claim_match_policy;
-        let disable_only = status_only && changes.status == Status::Disabled;
+        let changed = binding_changed_members(&before, changes);
+        let disable_only = status_only(&changed) && changes.status == Status::Disabled;
         let outcome = if disable_only {
             OUTCOME_SUCCESS
         } else {
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?
+            match widening_mode(transaction, acknowledge_widening, gated.security_admin()).await? {
+                Mode::Apply(outcome) => outcome,
+                Mode::Pending => {
+                    check_tenant(transaction, tenant_id, false).await?;
+                    validate_claim_match_policy(changes.profile, &changes.claim_match_policy)?;
+                    let credential_id = &gated.requester.credential_id;
+                    let plan = UpdateBindingPlan::new(credential_id, &before, changes);
+                    let kind = (OperationKind::PrincipalBindingUpdate, Some(tenant_id));
+                    let plan = plan.to_plan();
+                    let pending = request_pending(
+                        transaction,
+                        request,
+                        &gated.requester,
+                        kind,
+                        expected_revision,
+                        plan,
+                    )
+                    .await?;
+                    return Ok(Gated::Pending(pending));
+                }
+            }
         };
         check_tenant(transaction, tenant_id, disable_only).await?;
-        let row = registry::update_principal_binding(
-            &mut **transaction,
-            tenant_id,
-            id,
-            expected_revision,
+        let (row, event) = apply_principal_binding_update(
+            transaction,
+            &gated.requester,
+            (&before, expected_revision),
             changes,
         )
         .await?;
-        let action = BINDING.of_update(status_only, before.status, row.status);
-        let change = changed(
-            action,
-            Some(tenant_id),
-            &row.id,
-            expected_revision,
-            row.revision,
-        );
-        let change = change.with_outcome(outcome);
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row, event })
+        let event = append_applied_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
 }
@@ -2887,51 +3160,84 @@ pub async fn disable_principal_binding(
 /// stored row before the gate, so it writes nothing whatever the mode. A
 /// widening write (D3: "DELETE of a disabled, unreferenced binding or
 /// grant"), gated as [`create_principal_binding`] is, and refused in a
-/// disabled tenant, as every write that is not disable-only. After the
-/// tenant row, the binding is locked `FOR UPDATE` at the expected revision
-/// and its references are read (`lock_unreferenced_binding`): a
-/// referenced binding is [`RegistryError::Guard`] too, writing nothing.
+/// disabled tenant, as every write that is not disable-only. Applied at
+/// once: after the tenant row, the binding is locked `FOR UPDATE` at the
+/// expected revision and its references are read
+/// (`lock_unreferenced_binding`): a referenced binding is
+/// [`RegistryError::Guard`] too, writing nothing. Pending: after the tenant
+/// row, its references are read without a lock, a referenced binding being
+/// the same refusal before anything is written, and the plan carries the
+/// stored binding; the approve takes the lock and reads them again.
 pub async fn delete_principal_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     acknowledge_widening: bool,
-) -> Result<Audited<PrincipalBinding>, AdminWriteError> {
+) -> Result<Gated<Audited<PrincipalBinding>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
         let before = registry::get_principal_binding(&mut **transaction, tenant_id, id).await?;
         check_revision(before.revision, expected_revision)?;
-        if before.status != Status::Disabled {
-            return Err(RegistryError::Guard.into());
-        }
-        let outcome =
-            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_binding_deletable(&before)?;
+        let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
-        lock_unreferenced_binding(transaction, (tenant_id, id, expected_revision)).await?;
-        registry::delete_principal_binding(&mut **transaction, tenant_id, id, expected_revision)
-            .await?;
-        let change = Change {
-            tenant_id: Some(tenant_id),
-            action: BINDING_DELETE,
-            object_id: &before.id,
-            previous_revision: Some(expected_revision),
-            new_revision: None,
-            outcome,
+        let target = (tenant_id, id, expected_revision);
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                check_unreferenced(transaction, tenant_id, id).await?;
+                let plan = DeleteBindingPlan::new(&gated.requester.credential_id, &before);
+                let kind = (OperationKind::PrincipalBindingDelete, Some(tenant_id));
+                let plan = plan.to_plan();
+                let pending = request_pending(
+                    transaction,
+                    request,
+                    &gated.requester,
+                    kind,
+                    expected_revision,
+                    plan,
+                )
+                .await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let event = append_event(transaction, request, &gated.requester, change).await?;
-        Ok(Audited { row: before, event })
+        let locked = lock_unreferenced_binding(transaction, target).await?;
+        let event = apply_principal_binding_delete(
+            transaction,
+            &gated.requester,
+            &locked,
+            expected_revision,
+        )
+        .await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row: before, event }))
     })
     .await
 }
 
 /// The reference check of a binding delete
 /// (`docs/proposals/workload-admin-routes.md`, "The binding delete"), for a
-/// delete applied at once and, from S3c-3b, the approve of a pending one:
-/// the binding `id` of `tenant_id` locked `FOR UPDATE` at
-/// `expected_revision` (none is [`RegistryError::NotFound`], another
-/// revision [`RegistryError::StaleRevision`]), then, in a statement of its
-/// own, so that its snapshot sees what committed while the lock waited
-/// (`READ COMMITTED`), whether anything references it:
+/// delete applied at once: the binding `id` of `tenant_id` locked
+/// `FOR UPDATE` at `expected_revision` ([`lock_binding`]: none is
+/// [`RegistryError::NotFound`], another revision
+/// [`RegistryError::StaleRevision`]), then its references
+/// ([`check_unreferenced`]). The approve of a pending delete takes the same
+/// lock and makes the same check, with its plan's comparison and the
+/// delete's guard between them. Returns the locked binding.
+pub(crate) async fn lock_unreferenced_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+) -> Result<PrincipalBinding, AdminWriteError> {
+    let target = (tenant_id, id, expected_revision);
+    let binding = lock_binding(transaction, target, BindingLock::Update).await?;
+    check_unreferenced(transaction, tenant_id, id).await?;
+    Ok(binding)
+}
+
+/// Whether anything references the binding `id` of `tenant_id`, in a
+/// statement of its own, so that after [`lock_binding`] its snapshot sees
+/// what committed while the lock waited (`READ COMMITTED`); at a pending
+/// delete's request, without a lock:
 ///
 /// - a grant's binding row (`service_grant_binding.binding_id`, the only
 ///   column of `0002` to `0012` that names a binding);
@@ -2940,30 +3246,24 @@ pub async fn delete_principal_binding(
 ///   D28, and its requester may still cancel it), of kind
 ///   `service_grant_create` whose plan's `allowed_binding_ids` holds the
 ///   binding, or `service_grant_binding_add` whose plan's `binding_id` is
-///   it. The delete's own operation is never a reference: its kind names no
-///   binding in a referencing member.
+///   it. The delete's own operation is never a reference, nor is a pending
+///   create, update or delete of the same binding: their kinds are not
+///   these two, whatever member names the binding (every binding plan
+///   names it by `binding_id`).
 ///
 /// A reference is [`RegistryError::Guard`], as the `0006` guard's refusal
 /// of an enabled binding is (inferred: the stored state refuses the delete,
 /// 409 `conflict` at a request; the approve maps it to `not_approvable`).
-/// The binding's own audit events, a pending update or delete of the same
-/// binding, are no reference. The lock is taken after the tenant row
-/// (S3c-0's order) and held until the transaction ends, so a request that
-/// would add a reference (which locks the binding `FOR SHARE`, S3c-3a) or
-/// a grant's binding row insert (whose foreign-key check locks it `FOR KEY
-/// SHARE`) waits for the delete, or the delete for it.
-pub(crate) async fn lock_unreferenced_binding(
+/// The binding's own audit events are no reference. The lock is taken after
+/// the tenant row (S3c-0's order) and held until the transaction ends, so a
+/// request that would add a reference (which locks the binding `FOR SHARE`,
+/// S3c-3a) or a grant's binding row insert (whose foreign-key check locks
+/// it `FOR KEY SHARE`) waits for the delete, or the delete for it.
+pub(crate) async fn check_unreferenced(
     transaction: &mut Transaction<'_, Postgres>,
-    (tenant_id, id, expected_revision): (&str, &str, i64),
+    tenant_id: &str,
+    id: &str,
 ) -> Result<(), AdminWriteError> {
-    let revision: Option<i64> = sqlx::query_scalar(
-        "SELECT revision FROM principal_binding WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-    )
-    .bind(tenant_id)
-    .bind(id)
-    .fetch_optional(&mut **transaction)
-    .await?;
-    check_revision(revision.ok_or(RegistryError::NotFound)?, expected_revision)?;
     let (create_kind, create_member) = REFERENCING_GRANT_CREATE;
     let (add_kind, add_member) = REFERENCING_BINDING_ADD;
     let referenced: bool = sqlx::query_scalar(

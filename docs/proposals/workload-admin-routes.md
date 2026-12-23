@@ -223,7 +223,13 @@ to API-162):
   expiry and the plan's canonical text (`service/src/operation/digest.rs`);
   a new kind changes only the plan. Tenant kinds are read, approved,
   cancelled and rejected on the tenant paths already served
-  (`/admin/v1/tenants/{tenant}/operations/...`).
+  (`/admin/v1/tenants/{tenant}/operations/...`). An operation whose
+  rendered form would leave less than the answer margin of the 1 MiB
+  caps is refused before it is queued, for every kind (S3c-3b; "Plans"
+  under [What is gated](#what-is-gated-and-why)): the registry's check
+  refusal (`Invariant { kind: Check, constraint: None }`), 400
+  `invalid_request`, nothing written, as a plan the approve could not
+  read back.
 
 Objects are built member by member from the row (`admin_http/objects.rs`),
 times as integer microseconds, enums by their stored names, `jsonb`
@@ -431,7 +437,29 @@ embeds a whole binding for each of up to 1,024 names (tasks, "Workload
 routes: per-PR checklist", item (1)). A check of the encoded operation
 and of its answer against those caps before it is queued is therefore a
 hard prerequisite of S3c-3b, which designs and lands it at the latest, and
-of S10a-9, which queues a grant create over HTTP.
+of S10a-9, which queues a grant create over HTTP. Done in S3c-3b: the
+shared `insert_pending` (`service/src/operation/toggle.rs`), which every
+pending request of every kind goes through, measures the operation as
+the operation read renders it (the envelope, and the plan's canonical
+text inside a JSON string, so its escaping counts) and refuses one over
+`MAX_OPERATION_BYTES` (1,048,576, the client's caps) less
+`OPERATION_ANSWER_MARGIN` (2,048: the 202, a page of that operation, and
+an outcome and a revision that grow) before it writes anything (no
+operation, no event): 400 `invalid_request` ([Conventions](#conventions-every-new-route-keeps)).
+A write applied at once, single actor included, queues no operation and
+is not measured; its answer is the object, bounded as its row is.
+
+A queued grant create or update is bounded a second time, by the grant its
+approve will answer, under the same limit and refused the same way: an
+update's plan holds neither of the grant's two lists, which the answer does.
+`resource_constraints` is measured as `jsonb` reads it back, in which a
+number may be longer than it was written.
+
+A binding create's plan carries its trust source's `proof_bounds` as the text
+PostgreSQL prints, with exponents written out. A stored source whose bounds
+hold many large numbers such as `1e300` can therefore exceed the bound from a
+small body (25 KB compact, 1.09 MB printed), and every gated binding create on
+it is refused (400 `invalid_request`). It fails closed.
 
 ### The pending path
 
