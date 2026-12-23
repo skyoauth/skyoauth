@@ -1,0 +1,23 @@
+[package]
+name = "skyoauth-core"
+description = "SkyOAuth authorization decisions, verified with Verus (AIP-0001 pilot)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Pinned exactly: the Verus release these crates belong to verifies this crate
+# (docs/aip-0001-verus.md).
+vstd = "=0.0.0-2026-12-20-0236"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(verus_keep_ghost)',
+  'cfg(verus_keep_ghost_body)',
+  'cfg(verus_only)',
+] }

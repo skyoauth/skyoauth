@@ -1,0 +1,17 @@
+//! The authorization decisions of SkyOAuth that are verified with Verus
+//! (`docs/aip-0001-verus.md`, "The first three proof obligations"): scope
+//! resolution, binding selection and required predicates. Each module keeps
+//! its specification beside the executable code.
+//!
+//! The crate is pure: it reads nothing and writes nothing. IDs, claim names,
+//! claim values and scope tokens are byte strings, compared byte for byte.
+//! Every public function is total: none has a precondition, so an unverified
+//! caller cannot call one outside its specification.
+//!
+//! No production caller uses it yet.
+#![forbid(unsafe_code)]
+
+pub mod binding;
+pub mod bytes;
+pub mod predicate;
+pub mod scope;
