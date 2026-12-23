@@ -4,9 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use skyoauth_core::binding::{Binding, Claim, select_binding};
-use skyoauth_core::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
-use skyoauth_core::scope::{ScopeCeilings, ScopeRequest, resolve_scopes};
+use crate::binding::{Binding, Claim, select_binding};
+use crate::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
+use crate::scope::{ScopeCeilings, ScopeRequest, resolve_scopes};
 
 fn list(tokens: &[&str]) -> Vec<Vec<u8>> {
     tokens

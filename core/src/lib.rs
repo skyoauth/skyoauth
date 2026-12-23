@@ -15,3 +15,5 @@ pub mod binding;
 pub mod bytes;
 pub mod predicate;
 pub mod scope;
+#[cfg(test)]
+mod tests;
