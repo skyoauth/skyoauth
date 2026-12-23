@@ -78,8 +78,6 @@ fn probes(revision: i64, mode: bool, digest: Option<[u8; 32]>) -> Vec<Value> {
                "single_actor_mode": !mode}),
         json!({"widening_second_approver": true, "expected_revision": revision,
                "single_actor_mode": mode}),
-        json!({"widening_second_approver": true, "single_actor_mode": !mode,
-               "expected_revision": revision}),
         json!({"widening_second_approver": false, "expected_revision": revision,
                "acknowledge_widening": true, "single_actor_mode": !mode}),
         json!({"widening_second_approver": true, "expected_revision": revision,

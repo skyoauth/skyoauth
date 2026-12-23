@@ -49,7 +49,7 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{AdminState, DEFAULT_LOCK_TIMEOUT, admin_router, test_support::with_admin_peer},
     ids::test_support::SequentialIds,
     operation::Clock,
     persistence::{self, DatabaseConfig, PgPool},
@@ -73,6 +73,17 @@ const HANG: Duration = Duration::from_secs(10);
 /// A bound no test reaches: the state's other bound while a test measures
 /// one.
 const LONG: Duration = Duration::from_secs(60);
+
+/// The `statement_timeout` under test (the role's or the state's). The
+/// server applies it to every statement, those of the requests that must
+/// succeed too (the create, and the request once the lock is released), so
+/// it has room for a slow statement on a loaded server: at 300 ms another
+/// test's forced checkpoint cancelled a listing that waited on no lock.
+///
+/// A request blocked on the lock must answer before
+/// [`DEFAULT_LOCK_TIMEOUT`] (5 s): a route that fell back to the default
+/// bounds would answer the same 503 at that time.
+const STATEMENT: Duration = Duration::from_secs(2);
 
 /// The server's clock: one hour after `T0`.
 struct FixedClock;
@@ -407,24 +418,24 @@ async fn a_role_without_lock_timeout_takes_the_configured_one() {
     .await;
 }
 
-/// A role `statement_timeout` of 300 ms beats the state's 30 s, cutting
+/// A role `statement_timeout` of 2 s beats the state's 30 s, cutting
 /// the lock wait (the state's `lock_timeout` at 60 s, the role's none).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_stricter_role_statement_timeout_wins() {
     the_disable_times_out(
         &[
-            ("statement_timeout", "300ms", "300ms"),
+            ("statement_timeout", "2s", "2s"),
             ("lock_timeout", "0", "0"),
         ],
         (LONG, Duration::from_secs(30)),
-        Duration::from_millis(300),
-        Duration::from_secs(2),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
 
-/// A role `statement_timeout` of 60 s is capped by the state's 300 ms.
+/// A role `statement_timeout` of 60 s is capped by the state's 2 s.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_looser_role_statement_timeout_is_capped() {
@@ -433,22 +444,22 @@ async fn a_looser_role_statement_timeout_is_capped() {
             ("statement_timeout", "60s", "1min"),
             ("lock_timeout", "0", "0"),
         ],
-        (LONG, Duration::from_millis(300)),
-        Duration::from_millis(300),
-        Duration::from_secs(5),
+        (LONG, STATEMENT),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
 
-/// A role `statement_timeout` of 0 (none) takes the state's 300 ms.
+/// A role `statement_timeout` of 0 (none) takes the state's 2 s.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_role_without_statement_timeout_takes_the_configured_one() {
     the_disable_times_out(
         &[("statement_timeout", "0", "0"), ("lock_timeout", "0", "0")],
-        (LONG, Duration::from_millis(300)),
-        Duration::from_millis(300),
-        Duration::from_secs(5),
+        (LONG, STATEMENT),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
@@ -559,7 +570,7 @@ async fn a_looser_role_lock_timeout_is_capped_on_the_reads() {
     .await;
 }
 
-/// A role `statement_timeout` of 300 ms beats the state's 30 s on a read,
+/// A role `statement_timeout` of 2 s beats the state's 30 s on a read,
 /// cutting the lock wait (the state's `lock_timeout` at 60 s, the role's
 /// none).
 #[tokio::test]
@@ -567,17 +578,17 @@ async fn a_looser_role_lock_timeout_is_capped_on_the_reads() {
 async fn a_stricter_role_statement_timeout_bounds_the_reads() {
     the_reads_time_out(
         &[
-            ("statement_timeout", "300ms", "300ms"),
+            ("statement_timeout", "2s", "2s"),
             ("lock_timeout", "0", "0"),
         ],
         (LONG, Duration::from_secs(30)),
-        Duration::from_millis(300),
-        Duration::from_secs(2),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
 
-/// A read that waits past the state's `statement_timeout` of 300 ms (the
+/// A read that waits past the state's `statement_timeout` of 2 s (the
 /// role's 60 s capped, the `lock_timeout` 60 s) is the 503 with
 /// `Retry-After: 1`.
 #[tokio::test]
@@ -588,9 +599,9 @@ async fn a_looser_role_statement_timeout_is_capped_on_the_reads() {
             ("statement_timeout", "60s", "1min"),
             ("lock_timeout", "0", "0"),
         ],
-        (LONG, Duration::from_millis(300)),
-        Duration::from_millis(300),
-        Duration::from_secs(5),
+        (LONG, STATEMENT),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }

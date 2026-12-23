@@ -9,7 +9,9 @@
 //! `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_3`, and the binding input of
 //! `demo::m1a_1` and `demo::m1a_2`, and the DER key of an operator's seed
 //! (`spki`). What one journey alone uses, or shows
-//! in text of its own, stays in that journey.
+//! in text of its own, stays in that journey. The committed transaction is
+//! also the A43 admin writer tests' (`security::a43_admin`), so both check
+//! the probe the same way.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -139,14 +141,14 @@ pub(super) fn request<'a>(
 /// error, so a refusal shows that the write's savepoint left nothing.
 ///
 /// Before the commit, [`usable`] runs a statement on the same transaction
-/// and fails the journey if the transaction is aborted. This pins the
+/// and fails the journey (or test) if the transaction is aborted. This pins the
 /// savepoint guarantee of `skyoauth_service::admin` ("Errors and
 /// rollback": an `Err` leaves the caller's transaction usable), which
 /// `trust::submit_create_source` gives the same way. Without it, a write
 /// that failed with no savepoint would abort the transaction, PostgreSQL
 /// would answer the `COMMIT` with a rollback, and the ledger would show
 /// nothing changed while a caller lost its earlier work.
-pub(super) async fn committed<T, E>(
+pub(crate) async fn committed<T, E>(
     pool: &PgPool,
     steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, E>,
 ) -> Result<T, E> {
@@ -162,7 +164,7 @@ pub(super) async fn committed<T, E>(
 /// Runs `SELECT 1` on `transaction`: an `Err` (SQLSTATE `25P02`) when an
 /// earlier statement failed outside a savepoint and aborted it
 /// (`demo::m1a_2::the_probe_finds_an_aborted_transaction`).
-pub(super) async fn usable(transaction: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+pub(crate) async fn usable(transaction: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1")
         .execute(&mut **transaction)
         .await

@@ -360,6 +360,8 @@ pub(crate) const ENTRIES: &[Entry] = &[
     entry("client_cross_leaf", Role::Client, "client_cross_ca"),
     entry("client_rsa_ca_ed25519", Role::Client, "client_ca_rsa"),
     entry("client_p384_ca_p256", Role::Client, "client_ca_p384"),
+    entry("client_rsa_ca_p256", Role::Client, "client_ca_rsa"),
+    entry("client_p384_ca_ed25519", Role::Client, "client_ca_p384"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1495,6 +1497,8 @@ fn the_credential_identity_is_the_leaf_keys_canonical_identity() {
         "client_cross_leaf",
         "client_rsa_ca_ed25519",
         "client_p384_ca_p256",
+        "client_rsa_ca_p256",
+        "client_p384_ca_ed25519",
     ];
     let mut identities = Vec::new();
     for name in enrolled {

@@ -114,8 +114,8 @@ pub(super) fn refusal(command: &str, code: &str) -> String {
 // The contract's digest
 
 /// The SHA-256 of `bytes`, by the hash of `rustls`'s crypto provider (not
-/// the operator's or the service's).
-fn sha256(bytes: &[u8]) -> Vec<u8> {
+/// the operator's or the service's); also `security::a04_binary`'s.
+pub(super) fn sha256(bytes: &[u8]) -> Vec<u8> {
     let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
     let hash = suite.tls13().unwrap().common.hash_provider;
     hash.hash(bytes).as_ref().to_vec()

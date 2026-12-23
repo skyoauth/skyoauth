@@ -39,7 +39,10 @@
 //! the local socket (`security::a32_local`, `security::binary_local_fixture`
 //! and the `security::a32_binary*` modules) and of
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
-//! head, which a refusal must leave as they were. `security::tls_fixture`
+//! head, which a refusal must leave as they were. `security::rsa_fixture`
+//! (the unpadded base64url encoder and the RSA JWK builder) is a helper
+//! module of the A65 tests, here and in the `hermetic` target.
+//! `security::tls_fixture`
 //! is a helper module of the A22, A32, A48 and A49 tests over real mutual TLS
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
@@ -177,7 +180,8 @@
 //! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
 //! "nothing written" line after a refusal, the bare-writer operator, an
 //! admin write's request, a committed transaction probed usable first, and
-//! a grant's and a binding's input);
+//! a grant's and a binding's input; the committed transaction is also
+//! `security::a43_admin`'s);
 //! it is a helper module, with no tests of its own. A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
@@ -569,6 +573,8 @@ mod security {
     ))]
     #[path = "local_fixture.rs"]
     mod local_fixture;
+    #[path = "rsa_fixture.rs"]
+    mod rsa_fixture;
     #[path = "selection_fixture.rs"]
     mod selection_fixture;
     #[path = "source_rows.rs"]
@@ -624,7 +630,7 @@ mod harness {
 
 mod demo {
     #[path = "helpers.rs"]
-    mod helpers;
+    pub(crate) mod helpers;
     #[path = "m1a_1.rs"]
     mod m1a_1;
     #[path = "m1a_2.rs"]

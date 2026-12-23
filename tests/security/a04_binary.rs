@@ -93,7 +93,7 @@ use skyoauth_service::{
 
 use super::{
     a22_binary::Run,
-    a22_binary_writes::base64url,
+    a22_binary_writes::{base64url, sha256},
     a22_tls_writes::SECOND,
     binary_tenant_fixture::{
         KEYSET, REQUESTED, REQUESTER, TENANT, Tenancy, appended, event_of, plan, printed_json,
@@ -135,14 +135,6 @@ fn public_x(seed: u8) -> String {
             .verifying_key()
             .to_bytes(),
     )
-}
-
-/// The SHA-256 of `bytes`, by the hash of `rustls`'s crypto provider (not
-/// the service's).
-fn sha256(bytes: &[u8]) -> Vec<u8> {
-    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
-    let hash = suite.tls13().unwrap().common.hash_provider;
-    hash.hash(bytes).as_ref().to_vec()
 }
 
 fn at(micros: i64) -> SystemTime {

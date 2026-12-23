@@ -1764,6 +1764,12 @@ const jobIf = (body) => {
 // The steps of a job body, each as its text from `- ` to the next step.
 const stepsOf = (body) => body.split(/^(?= {6}- )/m).filter((s) => s.startsWith('      - '));
 const stepNamed = (body, re) => stepsOf(body).filter((s) => re.test(s));
+// The steps of a scenario leg job after its upload, by kind: setup-node,
+// npm ci, the resolution check matching `check`, the scenario count; any
+// other step as its text.
+const COUNT_STEP = /^ {6}- name: Report scenario count$/m;
+const afterUpload = (check) => (x) =>
+  /uses: actions\/setup-node@/.test(x) ? 'node' : /npm ci --ignore-scripts/.test(x) ? 'npm' : check.test(x) ? 'check' : COUNT_STEP.test(x) ? 'count' : x;
 // The value of `key:` at `indent` spaces in a step or job text (values such
 // as `${{ runner.temp }}/x` hold spaces).
 const value = (text, key, indent = 10) => new RegExp(`^ {${indent}}${key}: *(.+?) *$`, 'm').exec(text ?? '')?.[1];
@@ -1828,15 +1834,12 @@ describe('the resolution check in scenarios-pg', () => {
     const tests = steps.findIndex((x) => /cargo nextest run /.test(x));
     assert.ok(tests >= 0 && upload > tests && check > upload, `steps: tests ${tests}, upload ${upload}, check ${check}`);
     assert.match(steps[upload], /^ {8}if: always\(\)$/m, 'the upload runs whatever the steps before it did');
-    // Everything after the upload belongs to the check: setup-node, npm ci and
-    // the check itself, each run whatever the tests did, none of them able to
-    // hide a failure.
+    // After the upload: setup-node, npm ci and the check itself, each run
+    // whatever the tests did, then the scenario count, which needs them; none
+    // of them able to hide a failure.
     const rest = steps.slice(upload + 1);
-    assert.deepEqual(
-      rest.map((x) => (/uses: actions\/setup-node@/.test(x) ? 'node' : /npm ci --ignore-scripts/.test(x) ? 'npm' : CHECK.test(x) ? 'check' : x)),
-      ['node', 'npm', 'check'],
-    );
-    for (const x of rest) {
+    assert.deepEqual(rest.map(afterUpload(CHECK)), ['node', 'npm', 'check', 'count']);
+    for (const x of rest.slice(0, 3)) {
       assert.match(x, /^ {8}if: success\(\) \|\| failure\(\)$/m, x);
       assert.doesNotMatch(x, /continue-on-error/);
     }
@@ -1874,11 +1877,8 @@ describe('the resolution check in scenarios-hermetic', () => {
     assert.match(steps[tests], /^ {8}run: cargo nextest run --locked -p skyoauth-scenarios --test hermetic --profile ci$/m);
     assert.match(steps[upload], /^ {8}if: always\(\)$/m);
     const rest = steps.slice(upload + 1);
-    assert.deepEqual(
-      rest.map((x) => (/uses: actions\/setup-node@/.test(x) ? 'node' : /npm ci --ignore-scripts/.test(x) ? 'npm' : CHECK.test(x) ? 'check' : x)),
-      ['node', 'npm', 'check'],
-    );
-    for (const x of rest) {
+    assert.deepEqual(rest.map(afterUpload(CHECK)), ['node', 'npm', 'check', 'count']);
+    for (const x of rest.slice(0, 3)) {
       assert.match(x, /^ {8}if: success\(\) \|\| failure\(\)$/m, x);
       assert.doesNotMatch(x, /continue-on-error/);
     }
@@ -1957,14 +1957,86 @@ describe('the conformance-report CI job', () => {
   test('every ci.yml scenarios job checks its own JUnit report for a test count, by the same step', () => {
     const jobs = workflowJobs(ciText());
     const step = (job) => {
-      const found = stepNamed(jobs.get(job), /^ {6}- name: Report scenario count$/m);
+      const found = stepNamed(jobs.get(job), COUNT_STEP);
       assert.equal(found.length, 1, `${job}: one "Report scenario count" step`);
       return found[0].split('\n').filter((l) => l.startsWith('        ') || l.startsWith('      - ')).join('\n');
     };
     const pg = step('scenarios-pg');
-    assert.match(pg, /no JUnit report found[\s\S]*exit 1[\s\S]*-eq 0[\s\S]*exit 1/);
-    assert.doesNotMatch(pg, /^ {8}(if|continue-on-error):/m, 'runs after a passing test run, and fails the job');
+    // The count is the reporter's reader's (junit-count.mjs, tested below),
+    // and a failure of it fails the step: bash -e, the assignment's status is
+    // the substitution's.
+    assert.deepEqual(blockOf(`${pg}\n`, 'run', 8), [
+      'count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"',
+      'echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"',
+    ]);
+    assert.doesNotMatch(pg, /^ {8}(if|continue-on-error|shell):/m, 'runs after a passing test run, and fails the job');
     assert.equal(step('scenarios-hermetic'), pg);
+  });
+
+  // junit-count.mjs, which that step runs: the count of the scenario tests
+  // that ran among the testcases the reporter reads, never a header's count.
+  describe('junit-count.mjs', () => {
+    const COUNTER = join(dirname(SCRIPT), 'junit-count.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'junit-count-'));
+    after(() => rmSync(dir, { recursive: true, force: true }));
+    const count = (name, body) => {
+      const file = join(dir, name);
+      if (body !== undefined) writeFileSync(file, body);
+      return spawnSync(process.execPath, [COUNTER, file], { encoding: 'utf8', env: withoutRunner(process.env) });
+    };
+    const CASE = (n) => `<testcase name="security::a65_hermetic::a65_pos_${n}" classname="skyoauth-scenarios::hermetic" time="0.01"></testcase>`;
+    const REPORT = `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="nextest-run" tests="2" failures="0" errors="0" uncounted="0" timestamp="2026-12-23T00:00:00Z" time="0.1">\n<testsuite name="skyoauth-scenarios::hermetic" tests="2" disabled="0" errors="0" failures="0">\n${CASE(1)}\n${CASE(2)}\n</testsuite>\n</testsuites>\n`;
+
+    const OTHER = (name) => `<testcase name="${name}" classname="skyoauth-scenarios::pg"></testcase>`;
+    const SKIPPED = `<testcase name="security::a65::a65_neg_skipped" classname="skyoauth-scenarios::pg"><skipped/></testcase>`;
+    const HELPERS = [OTHER('demo::m1a_1::the_transcript_matches_its_golden'), OTHER('harness::ledger::it_reads'), OTHER('security::a65_helpers::a_parser_reads')];
+    const suite = (...cases) => `<testsuites tests="${cases.length}"><testsuite name="s">${cases.join('')}</testsuite></testsuites>\n`;
+
+    test('it counts only the scenario tests that ran', () => {
+      const r = count('mixed.xml', suite(CASE(1), ...HELPERS, SKIPPED, CASE(2)));
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, '2\n');
+    });
+
+    test('it prints the number of scenario tests of a report the reporter reads', () => {
+      const r = count('ok.xml', REPORT);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, '2\n');
+      assert.equal(r.stderr, '');
+    });
+
+    for (const [what, name, body, reason] of [
+      ['a missing report', 'missing.xml', undefined, /no JUnit report found at /],
+      ['a header that counts tests with no testcase', 'header.xml', '<?xml version="1.0"?>\n<testsuites tests="14"/>\n', / holds no scenario test that ran \(0 testcase/],
+      ['suites with no testcase', 'empty.xml', '<testsuites tests="14"><testsuite name="s" tests="14"></testsuite></testsuites>\n', / holds no scenario test that ran \(0 testcase/],
+      ['helper, harness and demo tests only', 'helpers.xml', suite(...HELPERS), / holds no scenario test that ran \(3 testcase/],
+      ['skipped scenario tests only', 'skipped.xml', suite(SKIPPED), / holds no scenario test that ran \(1 testcase/],
+      ['a report cut off after its header', 'truncated.xml', '<?xml version="1.0"?>\n<testsuites tests="14">\n', /: malformed JUnit: /],
+      ['a report cut off inside a testcase', 'cut.xml', REPORT.slice(0, REPORT.indexOf(CASE(2)) + 20), /: malformed JUnit: /],
+      ['text that is not XML', 'text.xml', '14 tests\n', /: malformed JUnit: /],
+      ['another root element', 'root.xml', `<report>${CASE(1)}</report>\n`, /: malformed JUnit: the root element is <report>/],
+    ]) {
+      test(`it fails on ${what}, with an error annotation`, () => {
+        const r = count(name, body);
+        assert.equal(r.status, 1, `${r.stdout}${r.stderr}`);
+        assert.equal(r.stdout, '');
+        const lines = r.stderr.trimEnd().split('\n');
+        assert.equal(lines.length, 1, r.stderr);
+        assert.ok(lines[0].startsWith('::error::'), r.stderr);
+        assert.match(lines[0], reason);
+      });
+    }
+
+    test('it fails on a directory, and takes exactly one argument', () => {
+      const r = spawnSync(process.execPath, [COUNTER, dir], { encoding: 'utf8' });
+      assert.equal(r.status, 1, r.stderr);
+      assert.match(r.stderr, /^::error::.* is not a regular file\n$/);
+      for (const args of [[], [join(dir, 'ok.xml'), join(dir, 'ok.xml')]]) {
+        const u = spawnSync(process.execPath, [COUNTER, ...args], { encoding: 'utf8' });
+        assert.equal(u.status, 2, u.stderr);
+        assert.match(u.stderr, /^usage: /);
+      }
+    });
   });
 
   test('it needs every ci.yml job that uploads a leg artifact and downloads each by the name that job gives, never by a pattern', () => {

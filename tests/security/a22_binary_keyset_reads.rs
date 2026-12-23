@@ -45,7 +45,8 @@ use super::{
     a22_binary::{Run, refused},
     a22_tls_writes::Stage,
     binary_tenant_fixture::{
-        ED25519_X, KEYSET, REQUESTER, TENANT, seed_keyset, seed_version, untoggled, version_uri,
+        ED25519_X, KEYSET, REQUESTER, TENANT, printed_ok, seed_keyset, seed_version, untoggled,
+        version_uri,
     },
     ledger::{assert_unchanged, ledger},
 };
@@ -78,13 +79,6 @@ async fn version(stage: &Stage, tenant: &str, keyset: &str, id: &str, enabled: b
     let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": id, "x": ED25519_X}]});
     let provenance = json!({"supplied_by": "a22", "n": id});
     seed_version(stage, (tenant, keyset, id), &jwks, enabled, provenance).await;
-}
-
-/// `body` with `"result":"ok"` as its last member, and a new line: a
-/// `--json` read's output.
-fn printed_ok(body: &str) -> String {
-    let head = body.strip_suffix('}').unwrap_or_else(|| panic!("{body}"));
-    format!("{head},\"result\":\"ok\"}}\n")
 }
 
 /// The `NAME: value` lines of `version`'s members in the contract's order,

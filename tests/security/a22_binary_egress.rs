@@ -68,7 +68,7 @@ use super::{
     a22_binary_writes::{approve, outcome, refusal, review, workstation},
     a22_tls_writes::{FIRST, SECOND, Stage, assert_ok, stage},
     binary_tenant_fixture::{
-        DISCOVERY, OTHER, REQUESTED, plan, printed_json, tenancy, unacknowledged,
+        DISCOVERY, OTHER, REQUESTED, plan, printed_json, printed_ok, tenancy, unacknowledged,
     },
     ledger::{assert_unchanged, changed_tables, ledger},
     tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
@@ -168,12 +168,6 @@ async fn seed(stage: &Stage, range: Range<usize>) {
             .await
             .unwrap();
     }
-}
-
-/// A read's `--json` output: the answer's `body`, `"result":"ok"` last.
-fn printed_ok(body: &str) -> String {
-    let head = body.strip_suffix('}').unwrap_or_else(|| panic!("{body}"));
-    format!("{head},\"result\":\"ok\"}}\n")
 }
 
 /// The text output of `entry` (as read): one `NAME: value` line per member

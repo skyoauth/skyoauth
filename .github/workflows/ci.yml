@@ -987,26 +987,6 @@ jobs:
       - name: Run scenario tests
         run: cargo nextest run --locked -p skyoauth-scenarios --test hermetic --profile ci
 
-      # Runs only after a passing test run. A missing or unreadable report,
-      # or one with no test, is an error: the leg would have no evidence.
-      - name: Report scenario count
-        run: |
-          junit=target/nextest/ci/junit.xml
-          if [ ! -f "$junit" ]; then
-            echo "::error::no JUnit report found at $junit"
-            exit 1
-          fi
-          count="$(sed -n 's/.*<testsuites[^>]* tests="\([0-9]*\)".*/\1/p' "$junit" | head -n 1)"
-          if [ -z "$count" ]; then
-            echo "::error::cannot read the test count from $junit"
-            exit 1
-          fi
-          if [ "$count" -eq 0 ]; then
-            echo "::error::no scenario test ran on $SKYOAUTH_CONFORMANCE_LEG"
-            exit 1
-          fi
-          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
-
       - name: Record the leg
         if: always()
         run: |
@@ -1041,6 +1021,17 @@ jobs:
         run: |
           cargo nextest list --locked -p skyoauth-scenarios --test hermetic --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
           node scripts/ci/check-conformance-registry.mjs --job scenarios-hermetic --nextest-list "$RUNNER_TEMP/nextest-list.json"
+
+      # Runs only after a passing test run and check (no `if:`). It counts
+      # the scenario tests that ran with the reporter's own JUnit reader and
+      # test names (scripts/ci/junit-count.mjs), so a missing report, one the
+      # reporter cannot read (invalid or truncated XML) and one with no
+      # scenario test that ran, whatever its header counts, are errors: the
+      # leg would have no evidence.
+      - name: Report scenario count
+        run: |
+          count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"
+          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
 
   # Conformance scenarios on PostgreSQL: env `pg`, leg string
   # `scenarios-pg/x86_64` (docs/testing/conformance-layout.md §1.1). Tests
@@ -1199,26 +1190,6 @@ jobs:
       - name: Run scenario tests
         run: cargo nextest run --locked -p skyoauth-scenarios --test pg --profile ci
 
-      # Runs only after a passing test run. A missing or unreadable report,
-      # or one with no test, is an error: the leg would have no evidence.
-      - name: Report scenario count
-        run: |
-          junit=target/nextest/ci/junit.xml
-          if [ ! -f "$junit" ]; then
-            echo "::error::no JUnit report found at $junit"
-            exit 1
-          fi
-          count="$(sed -n 's/.*<testsuites[^>]* tests="\([0-9]*\)".*/\1/p' "$junit" | head -n 1)"
-          if [ -z "$count" ]; then
-            echo "::error::cannot read the test count from $junit"
-            exit 1
-          fi
-          if [ "$count" -eq 0 ]; then
-            echo "::error::no scenario test ran on $SKYOAUTH_CONFORMANCE_LEG"
-            exit 1
-          fi
-          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
-
       # The artifact carries the leg string in `leg` next to the JUnit file,
       # and its name carries the attempt (§3: every attempt is kept). An
       # artifact without a `leg` file needs an entry in NOT_CONFORMANCE in
@@ -1275,6 +1246,17 @@ jobs:
         run: |
           cargo nextest list --locked -p skyoauth-operator -p skyoauth-scenarios --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
           node scripts/ci/check-conformance-registry.mjs --nextest-list "$RUNNER_TEMP/nextest-list.json"
+
+      # Runs only after a passing test run and check (no `if:`). It counts
+      # the scenario tests that ran with the reporter's own JUnit reader and
+      # test names (scripts/ci/junit-count.mjs), so a missing report, one the
+      # reporter cannot read (invalid or truncated XML) and one with no
+      # scenario test that ran, whatever its header counts, are errors: the
+      # leg would have no evidence.
+      - name: Report scenario count
+        run: |
+          count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"
+          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
 
   # The conformance scenarios on PostgreSQL 15, the minimum major version
   # (docs/testing/conformance-layout.md section 4): the same `pg` target as

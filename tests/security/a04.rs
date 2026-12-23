@@ -95,8 +95,12 @@
 //!   refusal of a conflicting one before it goes pending, and the approve
 //!   of a create that now conflicts (`not_approvable`), are
 //!   `security::a04_binary`'s and `security::a04_binary_refusals`'s; the
-//!   gated re-enable and the flow's other refusals have service tests only
-//!   (`service/tests/keyset_approval.rs`), which are no conformance
+//!   approve of a compatible create refused because eight versions are
+//!   then enabled (the cap checked at approval time) is A22's
+//!   (`security::a22_binary_writes_conflicts`,
+//!   `a22_neg_the_binary_approve_of_an_incompatible_keyset_version_create_is_not_approvable`);
+//!   the gated re-enable and the flow's other refusals have service tests
+//!   only (`service/tests/keyset_approval.rs`), which are no conformance
 //!   evidence.
 //!
 //! The live kid and upload tests below run as `adm_trust_a` in `ten_a`
@@ -329,8 +333,13 @@
 //!   (`service/tests/trust_keyset_version.rs`), not by the served tests,
 //!   which show both persisted on success. The server's widening detection (ADR-008
 //!   item 12; OQ-ADR008-3; IR-054) shows there only as the outcome of an
-//!   acknowledged create or enable and of a disable: no A04 test sends an
-//!   unacknowledged write.
+//!   acknowledged create or enable and of a disable. No A04 test sends an
+//!   otherwise valid create or enable without the acknowledgement: the
+//!   only creates sent without it are `security::a04_binary_refusals`'s
+//!   invalid windows, sent with and without the flag and refused for the
+//!   window alike; a valid create refused for the missing acknowledgement
+//!   (`widening_not_acknowledged`) is A22's
+//!   (`security::a22_binary_writes_tenant_keysets`).
 //!
 //! Open owner question, not claimed either: that the rotation is
 //! independent of human-provider changes (T11.6's last clause). Human

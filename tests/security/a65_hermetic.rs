@@ -65,6 +65,8 @@ use skyoauth_service::{
     trust::{KeysetWriteError, validate_upload},
 };
 
+use super::rsa_fixture::rsa;
+
 /// The six keys in the canonical text's order, byte-wise by name (proposal
 /// section 3, "The row": so `rsa` before `rsa2048`).
 const KEYS: [&str; 6] = ["ed25519", "p256", "p384", "p521", "rsa", "rsa2048"];
@@ -512,32 +514,6 @@ fn a65_neg_a_stored_text_that_is_not_canonical_reads_as_no_policy() {
 // ---------------------------------------------------------------------------
 // Keyset keys: the RSA size and the verdict
 
-/// The base64url text (no padding) of `bytes`.
-fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            let index = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap();
-            out.push(char::from(ALPHABET[index]));
-        }
-    }
-    out
-}
-
-/// An RSA JWK `kid` with `alg` whose odd modulus has exactly `bits` bits
-/// (its first octet holds the top bit), `e` 65537.
-fn rsa(kid: &str, alg: &str, bits: usize) -> Value {
-    let mut n = vec![0xa5_u8; bits.div_ceil(8)];
-    n[0] = 1 << ((bits - 1) % 8);
-    *n.last_mut().unwrap() |= 1;
-    json!({"kty": "RSA", "kid": kid, "alg": alg, "n": b64(&n), "e": "AQAB"})
-}
-
 /// The Ed25519 key of RFC 8037 appendix A.2, with `alg` `EdDSA` or none.
 fn ed25519(kid: &str, alg: bool) -> Value {
     let mut jwk = json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
@@ -583,11 +559,14 @@ async fn upload(keys: Vec<Value>) -> Result<Vec<PublicJwk>, KeysetWriteError> {
     Ok(validated.keys().to_vec())
 }
 
-/// [`upload`] that must pass.
+/// [`upload`] that must pass and return as many keys as it was given, so
+/// the callers that pair the keys with their names pair every key.
 async fn uploaded(keys: Vec<Value>) -> Vec<PublicJwk> {
-    upload(keys.clone())
+    let parsed = upload(keys.clone())
         .await
-        .unwrap_or_else(|err| panic!("{keys:?}: {err:?}"))
+        .unwrap_or_else(|err| panic!("{keys:?}: {err:?}"));
+    assert_eq!(parsed.len(), keys.len(), "{keys:?}: the parsed keys");
+    parsed
 }
 
 /// One key of each policy key with its `alg`, in `kid` order: `a` Ed25519,
@@ -611,6 +590,7 @@ async fn six_keys() -> Vec<(PublicJwk, &'static str, Algorithm)> {
         ("rsa", Algorithm::Rs256),
         ("rsa2048", Algorithm::Ps256),
     ];
+    assert_eq!(keys.len(), names.len(), "one name for each uploaded key");
     keys.into_iter()
         .zip(names)
         .map(|(jwk, (name, alg))| (jwk, name, alg))
@@ -725,7 +705,9 @@ async fn a65_neg_a_refused_key_is_refused_for_upload_with_its_typed_error() {
     }
     // A curve fixes the algorithm, so an EC or OKP key may omit `alg`.
     let bare = uploaded(vec![ed25519("a", false), ec("b", "P-256", false)]).await;
-    for (jwk, name) in bare.iter().zip(["ed25519", "p256"]) {
+    let names = ["ed25519", "p256"];
+    assert_eq!(bare.len(), names.len(), "one name for each uploaded key");
+    for (jwk, name) in bare.iter().zip(names) {
         assert_eq!(
             jwk.policy_verdict(&default),
             Ok(AlgorithmState::Allowed),
