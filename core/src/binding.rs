@@ -211,24 +211,33 @@ pub(crate) fn distinct_names(claims: &[Claim]) -> (distinct: bool)
     ensures
         distinct == names(claims@).no_duplicates(),
 {
-    let mut list: Vec<Vec<u8>> = Vec::new();
     let mut at: usize = 0;
     while at < claims.len()
         invariant
             at <= claims@.len(),
-            views(list@) == names(claims@).take(at as int),
+            forall|i: int, j: int|
+                0 <= i < j < claims@.len() && i < at ==> #[trigger] names(claims@)[i]
+                    != #[trigger] names(claims@)[j],
         decreases claims@.len() - at,
     {
-        let ghost before = views(list@);
-        list.push(vstd::slice::slice_to_vec(claims[at].name.as_slice()));
-        proof {
-            assert(views(list@) =~= before.push(claims@[at as int].name@));
-            assert(views(list@) =~= names(claims@).take(at + 1));
+        let mut other: usize = at + 1;
+        while other < claims.len()
+            invariant
+                at < claims@.len(),
+                at < other <= claims@.len(),
+                forall|j: int|
+                    at < j < other ==> names(claims@)[at as int] != #[trigger] names(claims@)[j],
+            decreases claims@.len() - other,
+        {
+            if equal(claims[at].name.as_slice(), claims[other].name.as_slice()) {
+                assert(names(claims@)[at as int] == names(claims@)[other as int]);
+                return false;
+            }
+            other += 1;
         }
         at += 1;
     }
-    assert(names(claims@).take(claims@.len() as int) =~= names(claims@));
-    all_distinct(list.as_slice())
+    true
 }
 
 fn check_claim(evidence: &[Claim], claim: &Claim) -> (found: bool)
