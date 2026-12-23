@@ -154,7 +154,10 @@ check (document an outside directory or check early). Temporary branch
   `tests/security/a37.rs` (~1442); stale lines
   `docs/proposals/workload-admin-routes.md` ~877 and
   `second-approver-gated-writes.md` ~2657 (CODING's next docs change).
-- A22 (`claude/close-a22-m1a`) and A32 (`claude/close-a32-m1a`) stage-closing
+- Step 5 input (gate maintenance cost): a `vstd` helper replacing a loop lowers
+  the verified floor (98 to 97); an enum placed before a module's last impl
+  renumbers hidden impls and breaks the gate's body comparison.
+- A22 (PR #475) and A32 (`claude/close-a32-m1a`) stage-closing
   branches in lead review before TEST opens PRs.
 - #472: delta review passed at 6b4cd71; one more push (vicaya's proved write
   order, digest test, reuse) then verdict.
