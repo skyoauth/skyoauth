@@ -26,18 +26,25 @@
 //!    its order: the approve event, the approval operation, the grant's
 //!    `service_grant.create` event and the consume.
 //!
-//! A [`Staged`], a [`Written`] and a [`Receipt`] each carry the token of the
-//! attempt that made it, and [`write`] and [`record`] go on only when the
-//! attempt they are given has that token and the transaction's setting
-//! still holds it. A rollback of the attempt's savepoint (or of the
-//! transaction) reverts the setting, and another attempt sets its own
-//! token, so a stage or a receipt of an attempt rolled back, or of another
-//! attempt whose rows are identical, writes nothing:
-//! [`PilotError::OtherAttempt`]. The comparisons and the clock sample are
-//! taken by [`write`] in the attempt that inserts the row, so a retry takes
-//! them again. These are run-time checks: the types hold no borrow of the
-//! savepoint, and code in this module can read a token (the fields are
-//! private to it), so they refuse a mix-up, not a forgery.
+//! The setting holds the last mark of the attempt's chain: [`open_attempt`]
+//! sets the attempt's token, [`stage`] a new mark after its reads and
+//! [`write`] a new mark after the insert, each in whatever savepoint the
+//! step runs in. A [`Staged`], a [`Written`] and a [`Receipt`] each carry
+//! the token of the attempt that made it and the mark of the step that made
+//! it (a receipt, its written row's). Each step goes on only when the
+//! attempt it is given has that token and the transaction's setting holds
+//! the mark of the step before it: [`stage`] the token itself, [`write`]
+//! the stage's, [`record`] the written row's. A rollback of a savepoint (or
+//! of the transaction) reverts the marks set in it, a transaction holds
+//! only its own, and every mark is new, so a step whose input was made on
+//! another connection, in a savepoint rolled back since (a stage whose
+//! locks went with it, a receipt whose insert did), or by another attempt
+//! whose rows are identical, writes nothing: [`PilotError::OtherAttempt`].
+//! The comparisons and the clock sample are taken by [`write`] in the
+//! attempt that inserts the row, so a retry takes them again. These are
+//! run-time checks: the types hold no borrow of the savepoint, and code in
+//! this module can read a token or a mark (the fields are private to it),
+//! so they refuse a mix-up, not a forgery.
 //!
 //! # Where each fact comes from
 //!
@@ -48,7 +55,7 @@
 //! | | `approver` | the approver's `admin_id` as [`authorize_approval_locked`] returned it |
 //! | | `echoed_digest`, `echoed_expected_revision` | the caller's [`ApprovalEcho`] |
 //! | | `prepared_digest` | the [`PreparedApproval`]'s digest |
-//! | | `plan` | the locked row's plan through [`CreateGrantPlan::from_plan`] (for an operation of kind `service_grant_create` only), its IDs and stored objects' keys from the parsed plan, `name`, `max_ttl`, `valid_until`, `status` and `activation_state` from the locked plan's members, `insertable` from [`CreateGrantPlan::to_new`] |
+//! | | `plan` | the locked row's plan through [`CreateGrantPlan::from_plan`] (for an operation of kind `service_grant_create` only), its IDs and stored objects' keys from the parsed plan, `name`, `max_ttl`, `valid_until`, `status` and `activation_state` from the locked plan's members, `insertable` whether [`converted`] (the attempt's one [`CreateGrantPlan::to_new`] of the locked plan, whose grant [`write`] inserts) is a grant |
 //! | | `plan_equals_prepared` | the parsed locked plan `==` the prepared one |
 //! | [`begin_grant_create`] | (none) | what [`check_operation`] kept |
 //! | [`check_tenant`] | [`TenantState`] | the service's tenant statement, `FOR SHARE` (`check_tenant`'s), on the staged tenant |
@@ -59,7 +66,7 @@
 //! | [`check_bindings`] | [`BindingRead`]s | [`lock_principal_bindings_shared`] of the plan's `allowed_binding_ids` (`FOR SHARE`, by ID byte-wise); `as_planned` is [`binding_object`] of the row `==` the plan's binding at the same position |
 //! | [`check_stored_objects`] | resource servers' [`ObjectRead`]s | [`read_resource_servers`] of the plan's `resource_server_ids`, `FOR SHARE`; `as_planned` is [`resource_server_object`] of the row `==` the plan's at the same position |
 //! | [`finish_approval`] | [`WrittenGrant`] | the row [`apply_grant_create`] returned (`RETURNING`, lists sorted `COLLATE "C"`) |
-//! | | [`JsonEqual`] | the [`grant_changes`] statement on that row, at its own revision, against the locked plan's `scopes`, `default_scopes` and `resource_constraints` as [`CreateGrantPlan::to_new`] converts them (`jsonb` equality) |
+//! | | [`JsonEqual`] | the [`grant_changes`] statement on that row, at its own revision, against the locked plan's own members ([`Expected`]): `scopes` and `default_scopes` as the plan holds them (`null` as SQL `NULL`), `resource_constraints` its text as JSON, not as [`converted`] converted them (`jsonb` equality; `default_scopes` as `IS NOT DISTINCT FROM`, so two SQL `NULL`s are equal) |
 //! | | `now` | one sample of the caller's [`Clock`], after the comparisons, floored to a microsecond ([`floor_to_microsecond`]) |
 //!
 //! The records' IDs are the caller's [`ApprovalIds`]; their text (the
@@ -74,10 +81,11 @@
 //! `FOR SHARE`, the assignments `FOR SHARE`, the actor and the target's
 //! existence (no lock), the target's principal, the bindings and the
 //! resource servers `FOR SHARE`, the insert, then the appends and the
-//! consume. It adds two statements that take no row lock: the
-//! `set_config` of its attempt before step 0 (and a `current_setting`
-//! before the insert and before the first append), and the `jsonb`
-//! comparison after the insert. A refusal of an early step returns before
+//! consume. It adds statements that take no row lock: a `set_config` of
+//! its attempt before step 0, after the stage's reads and after the
+//! insert's comparison; a `current_setting` before step 0, before the
+//! insert and before the first append; and the `jsonb` comparison after
+//! the insert. A refusal of an early step returns before
 //! the next step's statement runs, as the service's does, so it waits for
 //! no later lock (tested with another connection holding those rows).
 //!
@@ -122,8 +130,10 @@
 //! approval is also checked record by record against its intent's steps.
 //! A dependency is made missing past the registry's delete guards, and an
 //! object unequal at its revision past its revision trigger: no write of
-//! the service leaves either. `the_final_list_check_at_the_list_bound` is a
-//! measurement, for a release build.
+//! the service leaves either. `the_final_list_check_at_the_list_bound` and
+//! `the_final_list_check_at_the_longest_queued_lists` are measurements, for
+//! a release build; `the_longest_lists_that_queue` checks the second's
+//! size against the operation bound.
 
 use std::{
     fmt,
@@ -140,7 +150,7 @@ use skyoauth_core::approval::{
     check_stored_objects, check_target, check_tenant, finish_approval,
 };
 use skyoauth_core::opaque::{Microseconds, Opaque, ResourceServerKind, Revision};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Transaction, types::Json};
 
 use super::approval::pilot_shared as approval_shared;
 #[cfg(doc)]
@@ -154,15 +164,16 @@ use super::{
     PreparedApproval, RequestDigest, Requester, from_microseconds, microseconds_since_epoch,
 };
 use crate::admin::AdminWriteError;
+use crate::admin::workload::apply_grant_create;
+#[cfg(doc)]
+use crate::admin::workload::grant_changes;
 use crate::admin::workload::pilot_shared as workload_shared;
-use crate::admin::workload::{apply_grant_create, grant_changes};
 use crate::persistence::registry::{
     ActivationState, AdministrativeOperation, ApprovalAuthority, AuditActor, GrantMode,
     InvariantKind, JsonObject, NewAdministrativeOperation, NewAuditEvent, NewServiceGrant,
-    PrincipalKind, RegistryError, ServiceGrant, ServiceGrantChanges, Status,
-    authorize_approval_locked, authorize_operator, floor_to_microsecond, get_principal,
-    lock_administrative_operation, lock_principal_bindings_shared, lock_principal_shared,
-    read_resource_servers,
+    PrincipalKind, RegistryError, ServiceGrant, Status, authorize_approval_locked,
+    authorize_operator, floor_to_microsecond, get_principal, lock_administrative_operation,
+    lock_principal_bindings_shared, lock_principal_shared, read_resource_servers,
 };
 use crate::persistence::registry::{
     append_audit_event, consume_administrative_operation, insert_administrative_operation,
@@ -359,7 +370,7 @@ fn object_key<Kind>(object: &JsonObject) -> Option<ObjectKey<Kind>> {
 fn core_plan(
     plan: &CreateGrantPlan,
     raw: &JsonObject,
-    tenant_id: Option<&str>,
+    insertable: bool,
 ) -> Option<GrantCreatePlan> {
     let valid_until = match raw.get("valid_until")? {
         Value::Null => None,
@@ -402,21 +413,35 @@ fn core_plan(
             .map(object_key)
             .collect::<Option<_>>()?,
         service_principal,
-        insertable: plan.to_new(tenant_id.unwrap_or_default()).is_some(),
+        insertable,
     })
+}
+
+/// The grant the locked plan converts to in the locked row's tenant, or
+/// `None` (a plan that does not parse, or does not convert). The one
+/// conversion of an attempt: [`stage`] takes the core's `insertable` from
+/// it and, once the core has accepted, [`write`] inserts it (and compares
+/// the written row with the plan's own members, [`Expected`], not with
+/// it). It comes from the locked row alone, never from the prepared plan,
+/// which the core compares with the locked one.
+pub(super) fn converted(
+    locked: &AdministrativeOperation,
+    parsed: Option<&CreateGrantPlan>,
+) -> Option<NewServiceGrant> {
+    parsed?.to_new(locked.tenant_id.as_deref().unwrap_or_default())
 }
 
 /// The facts of [`check_operation`]: the locked row, the approver's
 /// `admin_id` as the locked lookup returned it, the prepared approval's
-/// digest and plan, the echo, and the locked plan as parsed (`None` when it
-/// does not parse as a grant create's). See the module docs, "Where each
-/// fact comes from".
+/// digest and plan, the echo, the locked plan as parsed (`None` when it
+/// does not parse as a grant create's) and its [`converted`] grant. See the
+/// module docs, "Where each fact comes from".
 pub(super) fn operation_facts(
     locked: &AdministrativeOperation,
     approver: &str,
     (prepared_digest, prepared_plan): (&RequestDigest, &CreateGrantPlan),
     echo: &ApprovalEcho,
-    parsed: Option<&CreateGrantPlan>,
+    (parsed, new): (Option<&CreateGrantPlan>, Option<&NewServiceGrant>),
 ) -> OperationFacts {
     let recomputed = locked
         .expires_at
@@ -439,8 +464,7 @@ pub(super) fn operation_facts(
             .expires_at
             .and_then(microseconds_since_epoch)
             .map(Microseconds),
-        plan: parsed
-            .and_then(|plan| core_plan(plan, &locked.immutable_plan, locked.tenant_id.as_deref())),
+        plan: parsed.and_then(|plan| core_plan(plan, &locked.immutable_plan, new.is_some())),
         plan_equals_prepared: parsed == Some(prepared_plan),
     }
 }
@@ -459,20 +483,50 @@ pub(super) struct Attempt {
 }
 
 /// A stage of the core ([`check_stored_objects`]' result), with the grant
-/// the locked plan converts to in the staged tenant and the requester as
-/// the locked lookup returned it, of one attempt.
+/// the locked plan converts to (its one [`converted`] grant) and the
+/// requester as the locked lookup returned it, of one attempt: its token
+/// and the mark [`stage`] set after its reads.
 pub(super) struct Staged {
     token: String,
+    mark: String,
     staged: StagedChange,
     new: NewServiceGrant,
+    expected: Expected,
     requester: Requester,
+}
+
+/// What the written row's three `jsonb` members are compared with: the
+/// locked plan's own `scopes` and `default_scopes` members as it holds
+/// them (`null` as SQL `NULL`), and its `resource_constraints` text as
+/// JSON, not as [`CreateGrantPlan::to_new`] converts them, so that the
+/// comparison does not take the conversion's word for the plan.
+struct Expected {
+    scopes: Value,
+    default_scopes: Option<Value>,
+    resource_constraints: Value,
+}
+
+impl Expected {
+    /// The members of `plan`, a locked plan that parses, or `None`.
+    fn of(plan: &JsonObject) -> Option<Self> {
+        let text = plan.get("resource_constraints")?.as_str()?;
+        Some(Self {
+            scopes: plan.get("scopes")?.clone(),
+            default_scopes: match plan.get("default_scopes")? {
+                Value::Null => None,
+                value => Some(value.clone()),
+            },
+            resource_constraints: serde_json::from_str(text).ok()?,
+        })
+    }
 }
 
 /// The stage, the written row (as the service returned it and as the core
 /// takes it), its three `jsonb` comparisons and the clock sample, of one
-/// attempt.
+/// attempt: its token and the mark [`write`] set after the insert.
 pub(super) struct Written {
     token: String,
+    mark: String,
     staged: StagedChange,
     row: ServiceGrant,
     written: WrittenGrant,
@@ -480,9 +534,11 @@ pub(super) struct Written {
     now: Microseconds,
 }
 
-/// The core's [`CommitIntent`] and the written row, of one attempt.
+/// The core's [`CommitIntent`] and the written row, of one attempt, with
+/// the mark of its [`Written`].
 pub(super) struct Receipt {
     token: String,
+    mark: String,
     intent: CommitIntent,
     row: ServiceGrant,
 }
@@ -494,28 +550,47 @@ pub(super) struct Approved {
     pub(super) intent: CommitIntent,
 }
 
+/// A new mark: the process ID and the next count, so no two marks (an
+/// attempt's token included) share one.
+fn new_mark() -> String {
+    let count = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{count}", std::process::id())
+}
+
+/// Sets `mark` as [`ATTEMPT_SETTING`], local to the transaction: a rollback
+/// of the savepoint (or the transaction) it was set in reverts it.
+async fn set_mark(
+    transaction: &mut Transaction<'_, Postgres>,
+    mark: &str,
+) -> Result<(), PilotError> {
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(ATTEMPT_SETTING)
+        .bind(mark)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 /// Starts an attempt in `transaction` (the attempt's savepoint): a new
-/// token, set as [`ATTEMPT_SETTING`] until the transaction ends or the
-/// savepoint is rolled back.
+/// token, set as [`ATTEMPT_SETTING`] until the transaction ends, the
+/// savepoint is rolled back or the attempt's next step sets its mark.
 pub(super) async fn open_attempt(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<Attempt, PilotError> {
-    let count = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-    let token = format!("{}-{count}", std::process::id());
-    sqlx::query("SELECT set_config($1, $2, true)")
-        .bind(ATTEMPT_SETTING)
-        .bind(&token)
-        .execute(&mut **transaction)
-        .await?;
+    let token = new_mark();
+    set_mark(transaction, &token).await?;
     Ok(Attempt { token })
 }
 
-/// Goes on only when `token` (of a stage or a receipt) is `attempt`'s and
-/// the transaction still holds it.
+/// Goes on only when `token` (of a stage, a written row or a receipt) is
+/// `attempt`'s and the transaction's setting holds `mark`, the last mark
+/// the attempt set: the step before this one ran in this transaction and
+/// was not rolled back.
 async fn check_attempt(
     transaction: &mut Transaction<'_, Postgres>,
     attempt: &Attempt,
     token: &str,
+    mark: &str,
 ) -> Result<(), PilotError> {
     if token != attempt.token {
         return Err(PilotError::OtherAttempt);
@@ -524,19 +599,23 @@ async fn check_attempt(
         .bind(ATTEMPT_SETTING)
         .fetch_one(&mut **transaction)
         .await?;
-    if held.as_deref() != Some(token) {
+    if held.as_deref() != Some(mark) {
         return Err(PilotError::OtherAttempt);
     }
     Ok(())
 }
 
 /// The service's steps 0 to 4 and the core's decisions up to the stage,
-/// each dependency step on its own read (see the module docs).
+/// each dependency step on its own read (see the module docs), in
+/// `attempt`, whose token the transaction must still hold: an attempt of
+/// another transaction, or one this transaction rolled back or went on
+/// with, reads nothing. Its mark, set after the reads, is the stage's.
 pub(super) async fn stage(
     transaction: &mut Transaction<'_, Postgres>,
     attempt: &Attempt,
     request: &PilotRequest<'_>,
 ) -> Result<Staged, PilotError> {
+    check_attempt(transaction, attempt, &attempt.token, &attempt.token).await?;
     let (prepared_digest, prepared_plan) =
         approval_shared::grant_create(request.prepared).ok_or(PilotError::NotGrantCreate)?;
     let id = request.prepared.operation_id();
@@ -590,19 +669,24 @@ pub(super) async fn stage(
     } else {
         None
     };
+    let new = converted(&locked, parsed.as_ref());
     let facts = operation_facts(
         &locked,
         &approver.admin_id,
         (prepared_digest, prepared_plan),
         request.echo,
-        parsed.as_ref(),
+        (parsed.as_ref(), new.as_ref()),
     );
     let checked = check_operation(facts).map_err(PilotError::Refused)?;
     let step = begin_grant_create(checked).map_err(PilotError::Refused)?;
-    // The core accepted a parsed plan that converts.
-    let plan = parsed.ok_or(ApprovalError::PlanIntegrity)?;
+    // The core accepted a parsed plan that converts, in the locked row's
+    // tenant, which is the staged one.
+    let (plan, new) = parsed.zip(new).ok_or(ApprovalError::PlanIntegrity)?;
     let tenant = text(step.tenant_id())?;
-    let new = plan.to_new(&tenant).ok_or(ApprovalError::PlanIntegrity)?;
+    if new.tenant_id != tenant {
+        return Err(ApprovalError::PlanIntegrity.into());
+    }
+    let expected = Expected::of(&locked.immutable_plan).ok_or(ApprovalError::PlanIntegrity)?;
     // Step 5, one read for each of the core's steps.
     let disabled: Option<bool> = sqlx::query_scalar(workload_shared::TENANT_DISABLED)
         .bind(&tenant)
@@ -688,10 +772,14 @@ pub(super) async fn stage(
         })
         .collect();
     let staged = check_stored_objects(step, &servers).map_err(PilotError::Refused)?;
+    let mark = new_mark();
+    set_mark(transaction, &mark).await?;
     Ok(Staged {
         token: attempt.token.clone(),
+        mark,
         staged,
         new,
+        expected,
         requester: Requester {
             admin_id: requester.admin_id,
             credential_id: requester.credential_id,
@@ -727,52 +815,55 @@ fn written_grant(row: &ServiceGrant) -> Result<WrittenGrant, PilotError> {
 }
 
 /// The insert of `staged`'s grant, the three `jsonb` comparisons of the
-/// written row with the locked plan's members, and the one clock sample, in
-/// `attempt`, which must be `staged`'s and still held.
+/// written row with the locked plan's own members ([`Expected`]), and the
+/// one clock sample, in `attempt`, which must be `staged`'s, with the
+/// stage's mark still held. Its mark, set after the insert (so a rollback
+/// of the insert reverts it), is the written row's.
 pub(super) async fn write(
     transaction: &mut Transaction<'_, Postgres>,
     attempt: &Attempt,
     staged: Staged,
     clock: &dyn Clock,
 ) -> Result<Written, PilotError> {
-    check_attempt(transaction, attempt, &staged.token).await?;
+    check_attempt(transaction, attempt, &staged.token, &staged.mark).await?;
     let Staged {
         token,
         staged,
         new,
+        expected,
         requester,
+        ..
     } = staged;
     let (row, _) = apply_grant_create(transaction, &requester, &new)
         .await
         .map_err(grant_error)?;
-    let planned = ServiceGrantChanges {
-        name: new.name,
-        scopes: new.scopes,
-        default_scopes: new.default_scopes,
-        resource_constraints: new.resource_constraints,
-        max_ttl: new.max_ttl,
-        valid_until: new.valid_until,
-        status: new.status,
-        activation_state: new.activation_state,
-    };
-    let (_, same) = grant_changes(
-        transaction,
-        (&row.tenant_id, &row.id, row.revision),
-        &row,
-        &planned,
-    )
-    .await
-    .map_err(grant_error)?;
+    // The service's comparison statement ([`grant_changes`]'), on the row
+    // at its own revision.
+    let same: Option<(bool, bool, bool)> = sqlx::query_as(workload_shared::GRANT_JSON_EQUAL)
+        .bind(&row.id)
+        .bind(row.revision)
+        .bind(&row.tenant_id)
+        .bind(Json(&expected.scopes))
+        .bind(expected.default_scopes.as_ref().map(Json))
+        .bind(Json(&expected.resource_constraints))
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(grant_error)?;
+    let (scopes, default_scopes, resource_constraints) =
+        same.ok_or_else(|| grant_error(RegistryError::StaleRevision))?;
     let json = JsonEqual {
-        scopes: same.scopes,
-        default_scopes: same.default_scopes,
-        resource_constraints: same.resource_constraints,
+        scopes,
+        default_scopes,
+        resource_constraints,
     };
     let written = written_grant(&row)?;
+    let mark = new_mark();
+    set_mark(transaction, &mark).await?;
     // Step 6: the one clock sample.
     let now = micros(floor_to_microsecond(clock.now()))?;
     Ok(Written {
         token,
+        mark,
         staged,
         row,
         written,
@@ -785,6 +876,7 @@ pub(super) async fn write(
 pub(super) fn finish(written: Written) -> Result<Receipt, PilotError> {
     let Written {
         token,
+        mark,
         staged,
         row,
         written,
@@ -792,18 +884,25 @@ pub(super) fn finish(written: Written) -> Result<Receipt, PilotError> {
         now,
     } = written;
     let intent = finish_approval(staged, &written, json, now).map_err(PilotError::Refused)?;
-    Ok(Receipt { token, intent, row })
+    Ok(Receipt {
+        token,
+        mark,
+        intent,
+        row,
+    })
 }
 
 /// Writes the receipt's records, in its intent's order, with `ids`, in
-/// `attempt`, which must be the receipt's and still held.
+/// `attempt`, which must be the receipt's, with the mark of its written
+/// row still held: the insert it was decided on is still in the
+/// transaction.
 pub(super) async fn record(
     transaction: &mut Transaction<'_, Postgres>,
     attempt: &Attempt,
     receipt: Receipt,
     ids: &ApprovalIds<'_>,
 ) -> Result<Approved, PilotError> {
-    check_attempt(transaction, attempt, &receipt.token).await?;
+    check_attempt(transaction, attempt, &receipt.token, &receipt.mark).await?;
     let Receipt { intent, row, .. } = receipt;
     let tenant_id = Some(text(intent.tenant_id())?);
     for step in intent.steps() {
@@ -983,16 +1082,17 @@ mod tests {
         }
     }
 
-    /// The create `new` by `key` at `at(5)`, acknowledged, which must be
-    /// pending; committed. (Before any `impl` of this module, so that the
-    /// source check of `tests/ungated_writes_private.rs` keys its one
-    /// mention of the public write to `mod tests`.)
-    async fn request(
+    /// The create `new` by `key` at `at(5)`, acknowledged, committed: the
+    /// pending operation, or what it answered instead as its `Debug`.
+    /// (Before any `impl` of this module, so that the source check of
+    /// `tests/ungated_writes_private.rs` keys its one mention of the public
+    /// write to `mod tests`.)
+    async fn submitted(
         pool: &PgPool,
         ids: &dyn IdGenerator,
         key: &str,
         new: &GrantCreate,
-    ) -> PendingOperation {
+    ) -> Result<PendingOperation, String> {
         let mut transaction = pool.begin().await.unwrap();
         let request = AdminRequest {
             public_identity: key,
@@ -1004,8 +1104,21 @@ mod tests {
                 .await;
         transaction.commit().await.unwrap();
         match gated {
-            Ok(Gated::Pending(pending)) => pending,
-            other => panic!("not pending: {other:?}"),
+            Ok(Gated::Pending(pending)) => Ok(pending),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    /// [`submitted`], which must be pending.
+    async fn request(
+        pool: &PgPool,
+        ids: &dyn IdGenerator,
+        key: &str,
+        new: &GrantCreate,
+    ) -> PendingOperation {
+        match submitted(pool, ids, key, new).await {
+            Ok(pending) => pending,
+            Err(other) => panic!("not pending: {other}"),
         }
     }
 
@@ -1015,6 +1128,44 @@ mod tests {
     impl Clock for Fixed {
         fn now(&self) -> SystemTime {
             self.0
+        }
+    }
+
+    /// A clock whose time a test sets, counting its samples and keeping
+    /// the instant of the last one.
+    struct Counting {
+        now: std::sync::Mutex<SystemTime>,
+        samples: AtomicUsize,
+        sampled_at: std::sync::Mutex<Option<Instant>>,
+    }
+
+    impl Counting {
+        fn new(now: SystemTime) -> Arc<Self> {
+            Arc::new(Self {
+                now: std::sync::Mutex::new(now),
+                samples: AtomicUsize::new(0),
+                sampled_at: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn sampled_at(&self) -> Option<Instant> {
+            *self.sampled_at.lock().unwrap()
+        }
+
+        fn set(&self, now: SystemTime) {
+            *self.now.lock().unwrap() = now;
+        }
+
+        fn samples(&self) -> usize {
+            self.samples.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    impl Clock for Counting {
+        fn now(&self) -> SystemTime {
+            self.samples.fetch_add(1, AtomicOrdering::SeqCst);
+            *self.sampled_at.lock().unwrap() = Some(Instant::now());
+            *self.now.lock().unwrap()
         }
     }
 
@@ -1400,11 +1551,23 @@ mod tests {
         now: SystemTime,
     ) -> Outcome {
         let clock = Fixed(now);
+        approve_with(transaction, side, key, prepared, echo, ids, &clock).await
+    }
+
+    /// [`approve_on`] with `clock`.
+    async fn approve_with(
+        transaction: &mut Transaction<'_, Postgres>,
+        side: Side,
+        key: &str,
+        prepared: &PreparedApproval,
+        echo: &ApprovalEcho,
+        ids: &ApprovalIds<'_>,
+        clock: &dyn Clock,
+    ) -> Outcome {
         match side {
             Side::Service => {
                 let result =
-                    approve_operation(transaction, key, TENANT_A, prepared, echo, ids, &clock)
-                        .await;
+                    approve_operation(transaction, key, TENANT_A, prepared, echo, ids, clock).await;
                 match result {
                     Ok(Applied::ServiceGrant(row)) => Outcome {
                         result: Ok(row),
@@ -1424,7 +1587,7 @@ mod tests {
                     prepared,
                     echo,
                 };
-                match approve_with_core(transaction, &request, ids, &clock).await {
+                match approve_with_core(transaction, &request, ids, clock).await {
                     Ok(approved) => {
                         assert_recorded(transaction, &approved, ids).await;
                         Outcome {
@@ -1745,9 +1908,10 @@ mod tests {
     }
 
     /// Triggers that write a row unlike the plan: `scopes` reordered, a
-    /// value of `resource_constraints` changed, `max_ttl` lowered, or the
-    /// binding `bnd_2` swapped for `bnd_3` (the lists `[bnd_2, bnd_1]`
-    /// requested, `[bnd_1, bnd_3]` written). The service applies each; the
+    /// value of `resource_constraints` changed, `max_ttl` lowered, `name`,
+    /// `status` or `valid_until` changed, the binding `bnd_2` swapped for
+    /// `bnd_3` (the lists `[bnd_2, bnd_1]` requested, `[bnd_1, bnd_3]`
+    /// written), or the audience `rs_3` left out. The service applies each; the
     /// core refuses each with `PlanIntegrity`, and the pilot's savepoint
     /// takes the insert back.
     #[tokio::test]
@@ -1781,14 +1945,26 @@ mod tests {
                  '{version}', '2');",
             ),
             trigger("service_grant", "NEW.max_ttl := NEW.max_ttl - 1;"),
+            trigger("service_grant", "NEW.name := NEW.name || '-x';"),
+            trigger("service_grant", "NEW.status := 'disabled';"),
+            trigger(
+                "service_grant",
+                "NEW.valid_until := NEW.valid_until - interval '1 second';",
+            ),
             trigger(
                 "service_grant_binding",
                 "IF NEW.binding_id = 'bnd_2' THEN NEW.binding_id := 'bnd_3'; END IF;",
             ),
+            trigger(
+                "service_grant_resource_server",
+                "IF NEW.resource_server_id = 'rs_3' THEN RETURN NULL; END IF;",
+            ),
         ] {
             let compared =
                 compare(pool, &setup, KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
-            compared.applied_by_the_service_only("Refused(PlanIntegrity)");
+            assert!(compared.service.result.is_ok(), "{setup}");
+            assert_eq!(compared.pilot.own, "Refused(PlanIntegrity)", "{setup}");
+            assert_eq!(difference(&compared.before, &compared.pilot_after), None);
             assert_eq!(compared.pilot.result, Err("PlanIntegrity".to_owned()));
         }
         db.drop().await;
@@ -1884,10 +2060,13 @@ mod tests {
     /// nothing: the approver is the requester, the approver is no
     /// approver, the operation is consumed or cancelled, its digest is not
     /// its row's, the echo's digest or revision differs, the tenant is
-    /// disabled, an assignment is missing or disabled, the actor is
+    /// disabled, an assignment is missing (with or without the resource
+    /// server's assignment to another tenant) or disabled, the actor is
     /// missing, the target is missing, a binding is missing, a binding, a
-    /// resource server or the service principal moved, or a binding or a
-    /// resource server is unequal at its revision.
+    /// resource server or the service principal moved, a binding, a
+    /// resource server or the service principal is unequal at its revision,
+    /// or the operation is consumed in a disabled tenant (the operation's
+    /// step answers first).
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn each_early_refusal_is_the_services() {
@@ -1937,7 +2116,7 @@ mod tests {
             String,
             &str,
             &str,
-        ); 15] = [
+        ); 18] = [
             (
                 "disabled tenant",
                 &direct_op,
@@ -1953,6 +2132,23 @@ mod tests {
                 &direct_op,
                 &direct_prepared,
                 deleted(&[("audience_tenant_assignment", "id = 'ata_3'")]),
+                "Grant(Registry(Invariant { kind: ForeignKey, \
+                 constraint: Some(\"service_grant_resource_server_assignment_fkey\") }))",
+                "Refused(AssignmentMissing)",
+            ),
+            (
+                "assignment of another tenant only",
+                &direct_op,
+                &direct_prepared,
+                format!(
+                    "INSERT INTO tenant (id, name, secret_namespace, status) \
+                     VALUES ('ten_b', 'Tenant ten_b', 'ns_ten_b', 'enabled'); \
+                     INSERT INTO audience_tenant_assignment \
+                     (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+                     constraint_versions, status) VALUES ('ata_b3', 'rs_3', 'ten_b', \
+                     '[\"wif\"]', '[\"read\", \"deploy:write\"]', '[]', 'enabled'); {}",
+                    deleted(&[("audience_tenant_assignment", "id = 'ata_3'")])
+                ),
                 "Grant(Registry(Invariant { kind: ForeignKey, \
                  constraint: Some(\"service_grant_resource_server_assignment_fkey\") }))",
                 "Refused(AssignmentMissing)",
@@ -2048,6 +2244,14 @@ mod tests {
                 "Refused(PlanIntegrity)",
             ),
             (
+                "unequal service principal",
+                &delegated_op,
+                &delegated_prepared,
+                tampered("principal", "svc_1", "name = 'tampered-svc_1'"),
+                "PlanIntegrity",
+                "Refused(PlanIntegrity)",
+            ),
+            (
                 "digest not the row's",
                 &direct_op,
                 &direct_prepared,
@@ -2074,6 +2278,16 @@ mod tests {
                 &consumed_op,
                 &consumed_prepared,
                 String::new(),
+                "NotApprovable(Consumed)",
+                "Refused(Consumed)",
+            ),
+            (
+                "consumed, in a disabled tenant",
+                &consumed_op,
+                &consumed_prepared,
+                "UPDATE tenant SET status = 'disabled', revision = revision + 1 \
+                 WHERE id = 'ten_a'"
+                    .into(),
                 "NotApprovable(Consumed)",
                 "Refused(Consumed)",
             ),
@@ -2302,12 +2516,13 @@ mod tests {
         transaction.rollback().await.unwrap();
         let (_, stale_plan) = approval_shared::grant_create(&stale).unwrap();
         let parsed = CreateGrantPlan::from_plan(&locked.immutable_plan);
+        let new = converted(&locked, parsed.as_ref());
         let facts = operation_facts(
             &locked,
             "adm_sec2",
             (&echo.request_digest, stale_plan),
             &echo,
-            parsed.as_ref(),
+            (parsed.as_ref(), new.as_ref()),
         );
         assert!(facts.plan.is_none());
         assert_eq!(begun(facts), "PlanIntegrity");
@@ -2383,13 +2598,15 @@ mod tests {
             .unwrap();
         transaction.rollback().await.unwrap();
         let parsed = CreateGrantPlan::from_plan(&locked.immutable_plan);
+        let new = converted(&locked, parsed.as_ref());
+        assert!(new.is_some());
         let facts = || {
             operation_facts(
                 &locked,
                 "adm_sec2",
                 approval_shared::grant_create(&prepared).unwrap(),
                 &echo,
-                parsed.as_ref(),
+                (parsed.as_ref(), new.as_ref()),
             )
         };
         let svc_1 = parsed
@@ -2624,6 +2841,60 @@ mod tests {
         let compared = compare(pool, SHORT_WAIT, KEY_SEC2, &prepared, &echo, at(10)).await;
         both_waited(&compared);
         holder.rollback().await.unwrap();
+        db.drop().await;
+    }
+
+    /// Each dependency row the approval reads `FOR SHARE` is waited for,
+    /// on both sides, while another connection holds it `FOR NO KEY
+    /// UPDATE`, a lock the insert's foreign-key checks (`FOR KEY SHARE`) do
+    /// not wait for: so a read of the row without its `FOR SHARE` would not
+    /// wait. One row of each step: the tenant, an assignment, a binding, a
+    /// resource server and the service principal.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn each_shared_lock_of_a_dependency_is_waited_for() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(23);
+        let (direct_op, direct_prepared) = pending(pool, &ids, &direct("grant-l")).await;
+        let (delegated_op, delegated_prepared) =
+            pending(pool, &ids, &delegation("grant-ld", "svc_1")).await;
+        for (lock, op, prepared) in [
+            ("tenant WHERE id = 'ten_a'", &direct_op, &direct_prepared),
+            (
+                "audience_tenant_assignment WHERE id = 'ata_3'",
+                &direct_op,
+                &direct_prepared,
+            ),
+            (
+                "principal_binding WHERE id = 'bnd_2'",
+                &direct_op,
+                &direct_prepared,
+            ),
+            (
+                "resource_server WHERE id = 'rs_3'",
+                &direct_op,
+                &direct_prepared,
+            ),
+            (
+                "principal WHERE id = 'svc_1'",
+                &delegated_op,
+                &delegated_prepared,
+            ),
+        ] {
+            let holder = holding(pool, &format!("SELECT FROM {lock} FOR NO KEY UPDATE")).await;
+            let compared = compare(pool, SHORT_WAIT, KEY_SEC2, prepared, &echo(op), at(10)).await;
+            for outcome in [&compared.service, &compared.pilot] {
+                let waited = outcome.result.as_ref().err();
+                assert!(
+                    waited.is_some_and(|err| err.contains("55P03")),
+                    "{lock}: {outcome:?}"
+                );
+            }
+            holder.rollback().await.unwrap();
+            let compared = compare(pool, SHORT_WAIT, KEY_SEC2, prepared, &echo(op), at(10)).await;
+            assert_eq!(compared.same(), "Ok", "{lock}");
+        }
         db.drop().await;
     }
 
@@ -3035,6 +3306,367 @@ mod tests {
         db.drop().await;
     }
 
+    /// The pilot's request of `prepared`, echoed with `echo`, by
+    /// [`KEY_SEC2`].
+    fn pilot_request<'a>(
+        prepared: &'a PreparedApproval,
+        echo: &'a ApprovalEcho,
+    ) -> PilotRequest<'a> {
+        PilotRequest {
+            approver_public_identity: KEY_SEC2,
+            scope: TENANT_A,
+            prepared,
+            echo,
+        }
+    }
+
+    /// A stage given the attempt of another connection's transaction reads
+    /// nothing: `OtherAttempt`, before the approver's lookup, so the
+    /// operators' rows, the operation row and the tenant row stay unlocked
+    /// (another transaction locks them `NOWAIT`) and nothing is written.
+    /// A stage taken on that connection with its own attempt and rolled
+    /// back writes nothing on the first. The first connection's attempt
+    /// goes on there.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_stage_with_another_connections_attempt_reads_nothing() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(18);
+        let (pending, prepared) = pending(pool, &ids, &direct("grant-conn")).await;
+        let echo = echo(&pending);
+        let request = pilot_request(&prepared, &echo);
+        let approval_ids = Ids::new(&pending.id, "conn");
+        let clock = Fixed(at(10));
+
+        let mut first = pool.begin().await.unwrap();
+        let before = snapshot(&mut first).await;
+        let attempt = open_attempt(&mut first).await.unwrap();
+        let mut second = pool.begin().await.unwrap();
+        assert_eq!(
+            error(stage(&mut second, &attempt, &request).await),
+            "OtherAttempt"
+        );
+        let mut probe = pool.begin().await.unwrap();
+        for lock in [
+            "SELECT FROM admin_identity FOR UPDATE NOWAIT",
+            "SELECT FROM admin_credential FOR UPDATE NOWAIT",
+            "SELECT FROM admin_role_binding FOR UPDATE NOWAIT",
+            "SELECT FROM administrative_operation FOR UPDATE NOWAIT",
+            "SELECT FROM tenant FOR UPDATE NOWAIT",
+        ] {
+            sqlx::raw_sql(lock).execute(&mut *probe).await.unwrap();
+        }
+        probe.rollback().await.unwrap();
+        assert_eq!(difference(&before, &snapshot(&mut second).await), None);
+        second.rollback().await.unwrap();
+
+        let mut second = pool.begin().await.unwrap();
+        let own = open_attempt(&mut second).await.unwrap();
+        let staged = stage(&mut second, &own, &request).await.unwrap();
+        second.rollback().await.unwrap();
+        assert_eq!(
+            error(write(&mut first, &own, staged, &clock).await),
+            "OtherAttempt"
+        );
+
+        let staged = stage(&mut first, &attempt, &request).await.unwrap();
+        let written = write(&mut first, &attempt, staged, &clock).await.unwrap();
+        let receipt = finish(written).unwrap();
+        let approved = record(&mut first, &attempt, receipt, &approval_ids.get())
+            .await
+            .unwrap();
+        assert_recorded(&mut first, &approved, &approval_ids.get()).await;
+        first.rollback().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(difference(&before, &snapshot(&mut connection).await), None);
+        drop(connection);
+        db.drop().await;
+    }
+
+    /// The audit ledger's last sequence and the operation `op`'s
+    /// consumption, revocation and outcome, in `connection`.
+    async fn ledger_and_state(
+        connection: &mut PgConnection,
+        op: &str,
+    ) -> (Option<i64>, bool, bool, String) {
+        sqlx::query_as(
+            "SELECT (SELECT max(sequence) FROM audit_event), consumed_at IS NOT NULL, \
+             revoked_at IS NOT NULL, outcome FROM administrative_operation WHERE id = $1",
+        )
+        .bind(op)
+        .fetch_one(connection)
+        .await
+        .unwrap()
+    }
+
+    /// A receipt whose insert a savepoint inside the live attempt took
+    /// back records nothing in the attempt: `OtherAttempt`, before any
+    /// append (the attempt's token is still held, but not its written
+    /// row's mark); the ledger has no new event and the operation stays
+    /// pending. A stage taken in a savepoint rolled back since writes
+    /// nothing in the live attempt either. With the savepoint released
+    /// instead, the same steps record the service's rows.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_step_taken_back_inside_a_live_attempt_goes_no_further() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(19);
+        let (pending, prepared) = pending(pool, &ids, &direct("grant-inner")).await;
+        let echo = echo(&pending);
+        let request = pilot_request(&prepared, &echo);
+        let approval_ids = Ids::new(&pending.id, "cmp");
+        let clock = Fixed(at(10));
+
+        let mut transaction = pool.begin().await.unwrap();
+        let before = snapshot(&mut transaction).await;
+        let state = ledger_and_state(&mut transaction, &pending.id).await;
+        assert_eq!((state.1, state.2), (false, false));
+        let attempt = open_attempt(&mut transaction).await.unwrap();
+        let staged = stage(&mut transaction, &attempt, &request).await.unwrap();
+        let mut inner = transaction.begin().await.unwrap();
+        let written = write(&mut inner, &attempt, staged, &clock).await.unwrap();
+        let receipt = finish(written).unwrap();
+        let grant_id = receipt.row.id.clone();
+        inner.rollback().await.unwrap();
+        let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM service_grant WHERE id = $1")
+            .bind(&grant_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        assert_eq!(grants, 0);
+        assert_eq!(
+            error(record(&mut transaction, &attempt, receipt, &approval_ids.get()).await),
+            "OtherAttempt"
+        );
+        assert_eq!(ledger_and_state(&mut transaction, &pending.id).await, state);
+        assert_eq!(difference(&before, &snapshot(&mut transaction).await), None);
+
+        // A stage taken in a savepoint rolled back since (its locks went
+        // with it): the live attempt writes nothing with it.
+        let attempt = open_attempt(&mut transaction).await.unwrap();
+        let mut inner = transaction.begin().await.unwrap();
+        let staged = stage(&mut inner, &attempt, &request).await.unwrap();
+        inner.rollback().await.unwrap();
+        assert_eq!(
+            error(write(&mut transaction, &attempt, staged, &clock).await),
+            "OtherAttempt"
+        );
+        assert_eq!(ledger_and_state(&mut transaction, &pending.id).await, state);
+        assert_eq!(difference(&before, &snapshot(&mut transaction).await), None);
+
+        let attempt = open_attempt(&mut transaction).await.unwrap();
+        let staged = stage(&mut transaction, &attempt, &request).await.unwrap();
+        let mut inner = transaction.begin().await.unwrap();
+        let written = write(&mut inner, &attempt, staged, &clock).await.unwrap();
+        let receipt = finish(written).unwrap();
+        inner.commit().await.unwrap();
+        let approved = record(&mut transaction, &attempt, receipt, &approval_ids.get())
+            .await
+            .unwrap();
+        assert_recorded(&mut transaction, &approved, &approval_ids.get()).await;
+        let recorded = snapshot(&mut transaction).await;
+        transaction.rollback().await.unwrap();
+        let compared = compare(pool, "", KEY_SEC2, &prepared, &echo, at(10)).await;
+        assert_eq!(compared.same(), "Ok");
+        assert_eq!(difference(&recorded, &compared.pilot_after), None);
+        db.drop().await;
+    }
+
+    /// The pilot's three `jsonb` comparisons of the row it writes after
+    /// `setup` (SQL), and what the core then decides, in a transaction
+    /// rolled back.
+    async fn compared_json(
+        pool: &PgPool,
+        setup: &str,
+        request: &PilotRequest<'_>,
+    ) -> ((bool, bool, bool), String) {
+        let mut transaction = pool.begin().await.unwrap();
+        if !setup.is_empty() {
+            sqlx::raw_sql(AssertSqlSafe(setup.to_owned()))
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+        }
+        let attempt = open_attempt(&mut transaction).await.unwrap();
+        let staged = stage(&mut transaction, &attempt, request).await.unwrap();
+        let written = write(&mut transaction, &attempt, staged, &Fixed(at(10)))
+            .await
+            .unwrap();
+        let json = (
+            written.json.scopes,
+            written.json.default_scopes,
+            written.json.resource_constraints,
+        );
+        let decided = error(finish(written));
+        transaction.rollback().await.unwrap();
+        (json, decided)
+    }
+
+    /// The `default_scopes` comparison on its own: a plan without default
+    /// scopes and a row without them (two SQL `NULL`s) are equal, and both
+    /// sides apply; a row that has them where the plan has none, or none
+    /// where the plan has them, everything else equal, fails that
+    /// comparison alone, and the core refuses it with `PlanIntegrity`
+    /// (the service applies it), leaving nothing.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_default_scopes_comparison_alone_decides() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(20);
+        let without = GrantCreate {
+            default_scopes: None,
+            ..direct("grant-null")
+        };
+        let (none_op, none_prepared) = pending(pool, &ids, &without).await;
+        let (some_op, some_prepared) = pending(pool, &ids, &direct("grant-some")).await;
+        let none_echo = echo(&none_op);
+        let some_echo = echo(&some_op);
+
+        let compared = compare(pool, "", KEY_SEC2, &none_prepared, &none_echo, at(10)).await;
+        assert_eq!(compared.same(), "Ok");
+        assert_eq!(compared.pilot.result.as_ref().unwrap().default_scopes, None);
+        assert_eq!(
+            compared_json(pool, "", &pilot_request(&none_prepared, &none_echo)).await,
+            ((true, true, true), "Ok".to_owned())
+        );
+
+        let trigger = |value: &str| {
+            format!(
+                "CREATE FUNCTION pilot_default() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN NEW.default_scopes := {value}; RETURN NEW; END $$; \
+                 CREATE TRIGGER pilot_default BEFORE INSERT ON service_grant \
+                 FOR EACH ROW EXECUTE FUNCTION pilot_default();"
+            )
+        };
+        for (setup, prepared, echo) in [
+            (trigger("'[\"read\"]'"), &none_prepared, &none_echo),
+            (trigger("NULL"), &some_prepared, &some_echo),
+        ] {
+            let compared = compare(pool, &setup, KEY_SEC2, prepared, echo, at(10)).await;
+            compared.applied_by_the_service_only("Refused(PlanIntegrity)");
+            assert_eq!(
+                compared_json(pool, &setup, &pilot_request(prepared, echo)).await,
+                ((true, false, true), "Refused(PlanIntegrity)".to_owned())
+            );
+        }
+        db.drop().await;
+    }
+
+    /// The one clock sample is taken after the insert: while another
+    /// connection holds the grant table `SHARE` (the insert waits), neither
+    /// side has sampled the clock; the clock moved to the expiry (or a
+    /// microsecond before it) and the table released, each side samples it
+    /// exactly once, and at the expiry refuses `Expired` and leaves
+    /// nothing. With an insert that takes 300 ms, the one sample is taken
+    /// at least 300 ms (wall clock) after the approval started.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_clock_is_sampled_once_after_the_insert() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(21);
+        let pending = request(pool, &ids, KEY_TRUST_A, &direct("grant-clock")).await;
+        let expiry = stored(5 + DAY);
+        assert_eq!(pending.expires_at, expiry);
+        let mut reader = pool.acquire().await.unwrap();
+        let before = snapshot(&mut reader).await;
+        drop(reader);
+        for side in [Side::Service, Side::Pilot] {
+            for expired in [true, false] {
+                let clock = Counting::new(at(10));
+                let (mut holder, holder_pid) = connection(pool).await;
+                let mut held = holder.begin().await.unwrap();
+                sqlx::raw_sql("LOCK TABLE service_grant IN SHARE MODE")
+                    .execute(&mut *held)
+                    .await
+                    .unwrap();
+                let prepared = prepare(pool, &pending.id).await;
+                let echo = echo(&pending);
+                let op = pending.id.clone();
+                let (mut approver, pid) = connection(pool).await;
+                let sampled = clock.clone();
+                let task = tokio::spawn(async move {
+                    let ids = Ids::new(&op, "clock");
+                    let mut transaction = approver.begin().await.unwrap();
+                    let outcome = approve_with(
+                        &mut transaction,
+                        side,
+                        KEY_SEC2,
+                        &prepared,
+                        &echo,
+                        &ids.get(),
+                        &*sampled,
+                    )
+                    .await;
+                    let after = snapshot(&mut transaction).await;
+                    transaction.rollback().await.unwrap();
+                    (outcome, after)
+                });
+                wait_until_blocked(pool, pid, holder_pid, &task).await;
+                assert_eq!(clock.samples(), 0, "{side:?}: sampled before the insert");
+                clock.set(if expired {
+                    expiry
+                } else {
+                    expiry - Duration::from_micros(1)
+                });
+                held.rollback().await.unwrap();
+                let (outcome, after) = joined(task).await;
+                holder.close().await.unwrap();
+                assert_eq!(clock.samples(), 1, "{side:?}");
+                if expired {
+                    assert_eq!(
+                        outcome.result.as_ref().err().map(String::as_str),
+                        Some("NotApprovable(Expired)"),
+                        "{side:?}"
+                    );
+                    if side == Side::Pilot {
+                        assert_eq!(outcome.own, "Refused(Expired)");
+                    }
+                    assert_eq!(difference(&before, &after), None, "{side:?}");
+                } else {
+                    assert_eq!(outcome.own, "Ok", "{side:?}");
+                }
+            }
+        }
+
+        // A slow insert (a trigger that sleeps 300 ms): the one sample is
+        // taken, by the wall clock, after it.
+        const SLOW: &str = "CREATE FUNCTION pilot_slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$; \
+             CREATE TRIGGER pilot_slow BEFORE INSERT ON service_grant \
+             FOR EACH ROW EXECUTE FUNCTION pilot_slow();";
+        for side in [Side::Service, Side::Pilot] {
+            let prepared = prepare(pool, &pending.id).await;
+            let ids = Ids::new(&pending.id, "slow");
+            let clock = Counting::new(at(10));
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::raw_sql(SLOW)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            let started = Instant::now();
+            let outcome = approve_with(
+                &mut transaction,
+                side,
+                KEY_SEC2,
+                &prepared,
+                &echo(&pending),
+                &ids.get(),
+                &*clock,
+            )
+            .await;
+            transaction.rollback().await.unwrap();
+            assert_eq!(outcome.own, "Ok", "{side:?}");
+            assert_eq!(clock.samples(), 1, "{side:?}");
+            let after = clock.sampled_at().unwrap().duration_since(started);
+            assert!(after >= Duration::from_millis(300), "{side:?}: {after:?}");
+        }
+        db.drop().await;
+    }
+
     /// The admin router of `pool` at `at(10)`, with the IDs of
     /// `SequentialIds::with_seed(99)`.
     fn router(pool: &PgPool) -> Router {
@@ -3165,19 +3797,120 @@ mod tests {
         format!("{prefix}{n:0>width$}")
     }
 
+    /// The most members both lists of a queued create can have when every
+    /// ID is 255 bytes long ([`long_id`]) and every other text as short as
+    /// the registry takes it (`the_longest_lists_that_queue` checks it).
+    const QUEUED: usize = 726;
+
+    /// The longest lists a create queues with, both of [`QUEUED`] members,
+    /// every ID 255 bytes long ([`long_id`]), the bindings and resource
+    /// servers as small as the registry takes them: the operation as the
+    /// operation read serves it fits the limit, one more member each does
+    /// not, and the request of it is refused.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_longest_lists_that_queue() {
+        const SEEDED: usize = 1024;
+        let db = Db::create().await;
+        let pool = db.pool();
+        let ids = SequentialIds::with_seed(22);
+        let bindings: Vec<String> = (0..SEEDED).map(|n| long_id("bnd_", n)).collect();
+        let servers: Vec<String> = (0..SEEDED).map(|n| long_id("rs_", n)).collect();
+        let mut transaction = pool.begin().await.unwrap();
+        for (sql, list) in [
+            (
+                "INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+                 claim_match_policy, workload_principal_id, status) \
+                 SELECT id, 'ten_a', lpad(n::text, 4, '0'), 'src_a', 'generic_production', \
+                 '{\"sub\": \"s\"}', 'wld_1', 'enabled' \
+                 FROM unnest($1::text[]) WITH ORDINALITY AS b(id, n)",
+                &bindings,
+            ),
+            (
+                "INSERT INTO resource_server \
+                 (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+                 SELECT id, lpad(n::text, 4, '0'), lpad(n::text, 4, '0'), '[\"wif\"]', \
+                 '[\"read\"]', '[]', 'enabled' \
+                 FROM unnest($1::text[]) WITH ORDINALITY AS s(id, n)",
+                &servers,
+            ),
+            (
+                "INSERT INTO audience_tenant_assignment \
+                 (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+                 constraint_versions, status) \
+                 SELECT 'x' || lpad(n::text, 4, '0'), id, 'ten_a', '[\"wif\"]', '[\"read\"]', \
+                 '[]', 'enabled' \
+                 FROM unnest($1::text[]) WITH ORDINALITY AS s(id, n)",
+                &servers,
+            ),
+        ] {
+            sqlx::query(sql)
+                .bind(list)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+        }
+        transaction.commit().await.unwrap();
+        let router = router(pool);
+        let lists = |name: &str, n: usize| GrantCreate {
+            scopes: strings(&["read"]),
+            default_scopes: None,
+            allowed_binding_ids: bindings[..n].to_vec(),
+            resource_server_ids: servers[..n].to_vec(),
+            ..direct(name)
+        };
+        let mut lengths = Vec::new();
+        for (name, n) in [("g1", 1), ("g2", 2)] {
+            let probe = request(pool, &ids, KEY_TRUST_A, &lists(name, n)).await;
+            lengths.push(served(&router, &probe.id).await.len());
+            cancel(pool, &probe.id).await;
+        }
+        let step = lengths[1] - lengths[0];
+        let longest = 1 + (LIMIT - lengths[0]) / step;
+        assert_eq!(longest, QUEUED, "one member each adds {step} bytes");
+        let queued = request(pool, &ids, KEY_TRUST_A, &lists("g3", QUEUED)).await;
+        let length = served(&router, &queued.id).await.len();
+        assert_eq!(length, lengths[0] + (QUEUED - 1) * step);
+        assert!(length <= LIMIT && length + step > LIMIT);
+        assert_eq!(
+            submitted(pool, &ids, KEY_TRUST_A, &lists("g4", QUEUED + 1)).await,
+            Err("Err(Registry(Invariant { kind: Check, constraint: None }))".to_owned())
+        );
+        println!(
+            "{QUEUED} members each of 255 bytes: the operation is {length} bytes of {LIMIT} \
+             ({step} bytes a member each)"
+        );
+        db.drop().await;
+    }
+
     /// The final list check at the list bound: 1,024 bindings and 1,024
-    /// resource servers, every ID 255 bytes long, planned in descending
-    /// order and written ascending, so the check sorts and compares every
-    /// byte. A measurement: run it in a release build
-    /// (`cargo test --release -p skyoauth-service --lib
+    /// resource servers, every ID 255 bytes long. No create queues with
+    /// lists this long (see [`QUEUED`]). A measurement: run it in a release
+    /// build (`cargo test --release -p skyoauth-service --lib
     /// operation::pilot::tests::the_final_list_check -- --ignored
     /// --nocapture`).
     #[test]
     #[ignore = "a measurement; run in a release build"]
     fn the_final_list_check_at_the_list_bound() {
-        const N: usize = 1024;
-        let bindings: Vec<String> = (0..N).rev().map(|n| long_id("bnd_", n)).collect();
-        let servers: Vec<String> = (0..N).rev().map(|n| long_id("rs_", n)).collect();
+        final_list_check(1024);
+    }
+
+    /// The final list check at the longest lists a create queues with:
+    /// [`QUEUED`] bindings and resource servers, every ID 255 bytes long.
+    /// A measurement, as the one at the list bound.
+    #[test]
+    #[ignore = "a measurement; run in a release build"]
+    fn the_final_list_check_at_the_longest_queued_lists() {
+        final_list_check(QUEUED);
+    }
+
+    /// [`finish_approval`] of `n` bindings and `n` resource servers, every
+    /// ID 255 bytes long, planned in descending order and written
+    /// ascending, so the check sorts and compares every byte: its time,
+    /// over 21 rounds (one in a debug build).
+    fn final_list_check(n: usize) {
+        let bindings: Vec<String> = (0..n).rev().map(|n| long_id("bnd_", n)).collect();
+        let servers: Vec<String> = (0..n).rev().map(|n| long_id("rs_", n)).collect();
         let staged = || {
             let plan = GrantCreatePlan {
                 grant_id: opaque("grt_max"),
@@ -3296,7 +4029,7 @@ mod tests {
         }
         times.sort();
         println!(
-            "finish_approval, 2 x {N} IDs of 255 bytes: min {:?}, median {:?}, max {:?}",
+            "finish_approval, 2 x {n} IDs of 255 bytes: min {:?}, median {:?}, max {:?}",
             times[0],
             times[times.len() / 2],
             times[times.len() - 1]

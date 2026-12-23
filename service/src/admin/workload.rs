@@ -552,15 +552,25 @@ const GRANT_ASSIGNMENTS: &str = "SELECT resource_server_id, status FROM audience
 const TARGET_EXISTS: &str =
     "SELECT EXISTS (SELECT FROM service_identity WHERE tenant_id = $1 AND id = $2)";
 
+/// The three `jsonb` comparisons of [`grant_changes`]: whether the grant
+/// `$1` at revision `$2` in the tenant `$3` has the `scopes` `$4`, the
+/// `default_scopes` `$5` (two SQL `NULL`s are equal) and the
+/// `resource_constraints` `$6`, or no row.
+const GRANT_JSON_EQUAL: &str = "SELECT scopes = $4, default_scopes IS NOT DISTINCT FROM $5::jsonb, \
+     resource_constraints = $6 \
+     FROM service_grant WHERE id = $1 AND revision = $2 AND tenant_id = $3";
+
 /// The statements and the audit action the core pilot
 /// (`crate::operation::pilot`, test builds only) shares with
-/// [`check_tenant`], [`check_grant_references`] and [`apply_grant_create`],
-/// so that it reads what the approve of a grant create reads.
+/// [`check_tenant`], [`check_grant_references`], [`grant_changes`] and
+/// [`apply_grant_create`], so that it reads what the approve of a grant
+/// create reads.
 #[cfg(test)]
 pub(crate) mod pilot_shared {
     pub(crate) const TENANT_DISABLED: &str = super::TENANT_DISABLED;
     pub(crate) const GRANT_ASSIGNMENTS: &str = super::GRANT_ASSIGNMENTS;
     pub(crate) const TARGET_EXISTS: &str = super::TARGET_EXISTS;
+    pub(crate) const GRANT_JSON_EQUAL: &str = super::GRANT_JSON_EQUAL;
     pub(crate) const GRANT_CREATE_ACTION: &str = super::GRANT.create;
 }
 
@@ -750,19 +760,15 @@ pub(crate) async fn grant_changes(
     before: &ServiceGrant,
     changes: &ServiceGrantChanges,
 ) -> Result<(Vec<&'static str>, GrantJsonEqual), AdminWriteError> {
-    let same: Option<(bool, bool, bool)> = sqlx::query_as(
-        "SELECT scopes = $4, default_scopes IS NOT DISTINCT FROM $5::jsonb, \
-         resource_constraints = $6 \
-         FROM service_grant WHERE id = $1 AND revision = $2 AND tenant_id = $3",
-    )
-    .bind(id)
-    .bind(expected_revision)
-    .bind(tenant_id)
-    .bind(Json(&changes.scopes))
-    .bind(changes.default_scopes.as_ref().map(Json))
-    .bind(Json(&changes.resource_constraints))
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let same: Option<(bool, bool, bool)> = sqlx::query_as(GRANT_JSON_EQUAL)
+        .bind(id)
+        .bind(expected_revision)
+        .bind(tenant_id)
+        .bind(Json(&changes.scopes))
+        .bind(changes.default_scopes.as_ref().map(Json))
+        .bind(Json(&changes.resource_constraints))
+        .fetch_optional(&mut **transaction)
+        .await?;
     let (scopes, default_scopes, resource_constraints) =
         same.ok_or(AdminWriteError::from(RegistryError::StaleRevision))?;
     let json_equal = GrantJsonEqual {
