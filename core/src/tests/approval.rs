@@ -3,12 +3,41 @@
 //! against the reviewed ones.
 
 use crate::approval::{
-    ActivationState, Assignment, AuditStep, BindingRead, CheckedOperation, CommitIntent,
-    Dependencies, GrantCreatePlan, GrantMode, JsonEqual, ObjectKey, ObjectRead, OperationFacts,
-    Refusal, StagedChange, Status, TenantState, WrittenGrant, check_grant_create, check_operation,
+    ActivationState, ApprovalOperation, ApproveEvent, Assignment, AuditSteps, BindingRead,
+    CheckedOperation, CommitIntent, ConsumeApplied, GrantCreateEvent, GrantCreatePlan, GrantMode,
+    JsonEqual, ObjectKey, ObjectRead, OperationFacts, Refusal, StagedChange, Status, TenantState,
+    WrittenGrant, begin_grant_create, check_actor, check_assignments, check_bindings,
+    check_operation, check_principal, check_stored_objects, check_target, check_tenant,
     finish_approval,
 };
-use crate::opaque::{Digest, Microseconds, Opaque, Revision};
+use crate::opaque::{Digest, Microseconds, Opaque, PrincipalKind, ResourceServerKind, Revision};
+
+/// What each dependency step reads, as one value for the tests; the steps
+/// take it one part at a time.
+struct Dependencies {
+    tenant: TenantState,
+    assignments: Vec<Assignment>,
+    actor_is_workload: bool,
+    target_service_exists: bool,
+    service_principal: Option<ObjectRead<PrincipalKind>>,
+    bindings: Vec<BindingRead>,
+    resource_servers: Vec<ObjectRead<ResourceServerKind>>,
+}
+
+/// Every dependency step, in the service's order.
+fn check_dependencies(
+    checked: CheckedOperation,
+    deps: Dependencies,
+) -> Result<StagedChange, Refusal> {
+    let step = begin_grant_create(checked)?;
+    let step = check_tenant(step, deps.tenant)?;
+    let step = check_assignments(step, &deps.assignments)?;
+    let step = check_actor(step, deps.actor_is_workload)?;
+    let step = check_target(step, deps.target_service_exists)?;
+    let step = check_principal(step, deps.service_principal)?;
+    let step = check_bindings(step, deps.bindings)?;
+    check_stored_objects(step, &deps.resource_servers)
+}
 
 fn id<Kind>(text: &str) -> Opaque<Kind> {
     Opaque::new(text.as_bytes().to_vec())
@@ -55,6 +84,9 @@ fn digest(byte: u8, length: usize) -> Digest {
 
 const EXPIRES_AT: i64 = 1_000_000;
 
+/// The locked operation's own revision.
+const OPERATION_REVISION: i64 = 3;
+
 /// A delegation grant whose lists are in reverse byte order.
 fn plan() -> GrantCreatePlan {
     GrantCreatePlan {
@@ -79,6 +111,7 @@ fn plan() -> GrantCreatePlan {
 fn facts_with(plan: GrantCreatePlan) -> OperationFacts {
     OperationFacts {
         operation_id: id("op_1"),
+        revision: Revision(OPERATION_REVISION),
         tenant_id: Some(id("ten_1")),
         approver: id("adm_2"),
         requester: id("adm_1"),
@@ -155,6 +188,7 @@ fn name(refusal: &Refusal) -> &'static str {
         Refusal::TargetServiceMissing => "TargetServiceMissing",
         Refusal::BindingNotActors => "BindingNotActors",
         Refusal::StaleRevision => "StaleRevision",
+        Refusal::RevisionOverflow => "RevisionOverflow",
     }
 }
 
@@ -171,7 +205,7 @@ fn operation_refusal(change: impl FnOnce(&mut OperationFacts)) -> Option<&'stati
 
 fn staged(facts: OperationFacts, deps: Dependencies) -> Result<StagedChange, &'static str> {
     let checked = checked(facts).unwrap_or_else(|refusal| panic!("operation refused: {refusal}"));
-    check_grant_create(checked, deps).map_err(|refusal| name(&refusal))
+    check_dependencies(checked, deps).map_err(|refusal| name(&refusal))
 }
 
 /// The refusal of the dependencies `change` makes of [`facts`] and
@@ -215,9 +249,11 @@ fn an_open_operation_with_its_digest_and_plan_is_checked_unchanged() {
     let checked = checked(facts()).unwrap_or_else(|refusal| panic!("refused: {refusal}"));
     let reviewed = checked.reviewed();
     assert_eq!(bytes(&reviewed.operation_id), b"op_1");
+    assert_eq!(reviewed.revision.0, OPERATION_REVISION);
     assert_eq!(bytes(&reviewed.approver), b"adm_2");
     assert_eq!(bytes(&reviewed.requester), b"adm_1");
     assert_eq!(bytes(&reviewed.digest), [7; 32]);
+    assert_eq!(reviewed.expected_revision.0, 0);
     assert_eq!(reviewed.expires_at.0, EXPIRES_AT);
     assert_eq!(bytes(&reviewed.plan.grant_id), b"grt_1");
     assert_eq!(checked.tenant_id().as_ref().map(bytes), Some(&b"ten_1"[..]));
@@ -403,7 +439,7 @@ fn plan_of(facts: &mut OperationFacts) -> &mut GrantCreatePlan {
 
 #[test]
 fn each_refusal_of_the_dependencies() {
-    let cases: [(&str, CreateChange, &str); 18] = [
+    let cases: [(&str, CreateChange, &str); 19] = [
         ("no tenant", |f, _| f.tenant_id = None, "PlanIntegrity"),
         (
             "not insertable",
@@ -483,6 +519,11 @@ fn each_refusal_of_the_dependencies() {
         (
             "a binding with other content",
             |_, d| d.bindings[1].as_planned = false,
+            "PlanIntegrity",
+        ),
+        (
+            "a resource server with other content",
+            |_, d| d.resource_servers[0].as_planned = false,
             "PlanIntegrity",
         ),
         (
@@ -605,6 +646,9 @@ fn a_direct_grant_reads_no_target() {
     assert_eq!(refusal, None);
 }
 
+/// Synthetic input after the parse: the service's plan reader rejects a
+/// principal snapshot without a target before any dependency is read
+/// (`PlanIntegrity`), so the service never reaches this decision with it.
 #[test]
 fn a_planned_principal_without_a_target_is_a_moved_object() {
     let refusal = create_refusal(|f, _| plan_of(f).target_service_id = None);
@@ -630,24 +674,126 @@ fn the_planned_row_commits_at_the_one_time_in_order() {
     assert_eq!(bytes(&reviewed.approver), b"adm_2");
     assert_eq!(bytes(&reviewed.requester), b"adm_1");
     assert_eq!(bytes(&reviewed.plan.grant_id), b"grt_1");
-    let steps: Vec<&str> = intent
-        .steps()
-        .iter()
-        .map(|step| match step {
-            AuditStep::ApproveEvent => "approve event",
-            AuditStep::ApprovalOperation => "approval operation",
-            AuditStep::GrantCreateEvent => "grant create event",
-            AuditStep::ConsumeApplied => "consume applied",
-        })
-        .collect();
     assert_eq!(
-        steps,
+        records(intent.steps()),
         [
-            "approve event",
-            "approval operation",
-            "grant create event",
-            "consume applied"
+            "approve event by adm_2 on op_1 from Some(3) to 4 at 999999",
+            "approval operation by adm_2 approving op_1 with digest (32, Some(7), Some(7)) at \
+             expected revision 0",
+            "grant create event by adm_1 on grt_1 from None to 1 at 999999",
+            "consume applied of op_1 at 999999",
         ]
+    );
+}
+
+fn text<Kind>(opaque: &Opaque<Kind>) -> &str {
+    std::str::from_utf8(bytes(opaque)).expect("a text ID")
+}
+
+/// The records in order, every field in words.
+fn records(steps: &AuditSteps) -> [String; 4] {
+    let AuditSteps {
+        approve_event:
+            ApproveEvent {
+                actor: approver,
+                operation_id: approved,
+                previous_revision: approve_from,
+                new_revision: approve_to,
+                at: approve_at,
+            },
+        approval_operation:
+            ApprovalOperation {
+                actor: linker,
+                approves,
+                digest,
+                expected_revision,
+            },
+        grant_create_event:
+            GrantCreateEvent {
+                actor: requester,
+                grant_id,
+                previous_revision: grant_from,
+                new_revision: grant_to,
+                at: grant_at,
+            },
+        consume_applied:
+            ConsumeApplied {
+                operation_id: consumed,
+                at: consume_at,
+            },
+    } = steps;
+    [
+        format!(
+            "approve event by {} on {} from {:?} to {} at {}",
+            text(approver),
+            text(approved),
+            approve_from.as_ref().map(|revision| revision.0),
+            approve_to.0,
+            approve_at.0,
+        ),
+        format!(
+            "approval operation by {} approving {} with digest {:?} at expected revision {}",
+            text(linker),
+            text(approves),
+            (
+                digest.bytes.len(),
+                digest.bytes.iter().min(),
+                digest.bytes.iter().max()
+            ),
+            expected_revision.0,
+        ),
+        format!(
+            "grant create event by {} on {} from {:?} to {} at {}",
+            text(requester),
+            text(grant_id),
+            grant_from.as_ref().map(|revision| revision.0),
+            grant_to.0,
+            grant_at.0,
+        ),
+        format!("consume applied of {} at {}", text(consumed), consume_at.0),
+    ]
+}
+
+/// The refusal at the operation revision `revision`, the row `change`
+/// makes of [`row`] and the time `now`, or the approve event's new revision.
+fn finish_at_revision(
+    revision: i64,
+    now: i64,
+    change: impl FnOnce(&mut WrittenGrant),
+) -> Result<i64, &'static str> {
+    let mut facts = facts();
+    facts.revision = Revision(revision);
+    let staged =
+        staged(facts, deps()).unwrap_or_else(|refusal| panic!("create refused: {refusal}"));
+    let mut row = row();
+    change(&mut row);
+    let intent = finish_approval(staged, &row, json(), Microseconds(now))
+        .map_err(|refusal| name(&refusal))?;
+    Ok(intent.steps().approve_event.new_revision.0)
+}
+
+#[test]
+fn the_largest_operation_revision_has_no_next_one() {
+    assert_eq!(
+        finish_at_revision(i64::MAX - 1, EXPIRES_AT - 1, |_| {}),
+        Ok(i64::MAX)
+    );
+    assert_eq!(
+        finish_at_revision(i64::MAX, EXPIRES_AT - 1, |_| {}),
+        Err("RevisionOverflow")
+    );
+    assert_eq!(finish_at_revision(-1, EXPIRES_AT - 1, |_| {}), Ok(0));
+}
+
+#[test]
+fn the_revision_overflow_is_checked_last() {
+    assert_eq!(
+        finish_at_revision(i64::MAX, EXPIRES_AT, |_| {}),
+        Err("Expired")
+    );
+    assert_eq!(
+        finish_at_revision(i64::MAX, EXPIRES_AT - 1, |row| row.revision = Revision(2)),
+        Err("PlanIntegrity")
     );
 }
 
@@ -667,7 +813,7 @@ fn a_result_mismatch_is_checked_before_the_expiry() {
 #[test]
 fn each_field_of_the_row_must_be_the_plans() {
     type RowChange = fn(&mut WrittenGrant, &mut JsonEqual);
-    let cases: [(&str, RowChange); 21] = [
+    let cases: [(&str, RowChange); 23] = [
         ("grant ID", |r, _| r.id = id("grt_2")),
         ("tenant", |r, _| r.tenant_id = id("ten_2")),
         ("name", |r, _| r.name = id("deploy ")),
@@ -700,6 +846,12 @@ fn each_field_of_the_row_must_be_the_plans() {
         ("resource servers in plan order", |r, _| {
             r.resource_server_ids = ids(&["rs_2", "rs_1"]);
         }),
+        ("another resource server", |r, _| {
+            r.resource_server_ids = ids(&["rs_1", "rs_3"]);
+        }),
+        ("a resource server fewer", |r, _| {
+            r.resource_server_ids = ids(&["rs_1"]);
+        }),
         ("scopes", |_, j| j.scopes = false),
         ("default_scopes", |_, j| j.default_scopes = false),
         ("resource_constraints", |_, j| {
@@ -713,6 +865,54 @@ fn each_field_of_the_row_must_be_the_plans() {
             "{what}"
         );
     }
+}
+
+#[test]
+fn a_written_target_must_be_planned() {
+    let direct = || GrantCreatePlan {
+        target_service_id: None,
+        service_principal: None,
+        mode: GrantMode::Direct,
+        ..plan()
+    };
+    let no_target = || Dependencies {
+        target_service_exists: false,
+        service_principal: None,
+        ..deps()
+    };
+    let refusal = |row: &WrittenGrant| {
+        let change = staged(facts_with(direct()), no_target())
+            .unwrap_or_else(|refusal| panic!("create refused: {refusal}"));
+        finish_approval(change, row, json(), Microseconds(EXPIRES_AT - 1))
+            .err()
+            .map(|refusal| name(&refusal))
+    };
+    let untargeted = WrittenGrant {
+        target_service_id: None,
+        mode: GrantMode::Direct,
+        ..row()
+    };
+    assert_eq!(refusal(&untargeted), None);
+    let targeted = WrittenGrant {
+        target_service_id: Some(id("svc_1")),
+        ..untargeted
+    };
+    assert_eq!(refusal(&targeted), Some("PlanIntegrity"));
+}
+
+/// Each step refuses on what it read alone, so the service locks nothing
+/// after a refusing step: here the target's existence, before its
+/// principal.
+#[test]
+fn a_missing_target_is_refused_before_its_principal_is_read() {
+    let checked = checked(facts()).unwrap_or_else(|refusal| panic!("refused: {refusal}"));
+    let refusal = begin_grant_create(checked)
+        .and_then(|step| check_tenant(step, TenantState::Enabled))
+        .and_then(|step| check_assignments(step, &deps().assignments))
+        .and_then(|step| check_actor(step, true))
+        .and_then(|step| check_target(step, false))
+        .err();
+    assert_eq!(refusal.as_ref().map(name), Some("TargetServiceMissing"));
 }
 
 /// `list` sorted byte-wise without repeats, as the plan carries its objects.
