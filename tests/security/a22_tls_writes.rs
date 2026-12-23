@@ -210,6 +210,20 @@ pub(crate) fn approve(operation: &Value) -> Request {
 /// (`tenant_id` null). The operation is returned.
 #[track_caller]
 pub(crate) fn assert_pending(answer: &Answer, actor: &str, what: &str) -> Value {
+    let toggle = "instance_security_policy_update";
+    assert_pending_of(answer, toggle, None, actor, what)
+}
+
+/// [`assert_pending`] for an operation of `kind` on `tenant`'s objects
+/// (`None`: the instance's).
+#[track_caller]
+pub(crate) fn assert_pending_of(
+    answer: &Answer,
+    kind: &str,
+    tenant: Option<&str>,
+    actor: &str,
+    what: &str,
+) -> Value {
     assert_eq!(
         answer.status,
         StatusCode::ACCEPTED,
@@ -231,14 +245,11 @@ pub(crate) fn assert_pending(answer: &Answer, actor: &str, what: &str) -> Value 
     assert_eq!(members, ["operation", "result"], "{what}");
     assert_eq!(json["result"], "pending", "{what}");
     let operation = json["operation"].clone();
-    assert_eq!(
-        operation["kind"], "instance_security_policy_update",
-        "{what}"
-    );
+    assert_eq!(operation["kind"], kind, "{what}");
     assert_eq!(
         operation.get("tenant_id"),
-        Some(&Value::Null),
-        "{what}: tenant_id is present and null"
+        Some(&json!(tenant)),
+        "{what}: tenant_id"
     );
     assert_eq!(operation["actor_id"], actor, "{what}");
     assert_eq!(operation["outcome"], "pending", "{what}");

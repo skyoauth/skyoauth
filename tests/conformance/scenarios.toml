@@ -1632,6 +1632,10 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_gated_single_use_write_is_refused_by_the_second_approver_flow",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_single_use_create_on_token_review_or_projected_source_is_refused",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_single_use_update_on_token_review_or_projected_source_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_through_the_second_approver_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_through_the_second_approver_over_tls",
 ]
 
 [[scenario.stage]]
