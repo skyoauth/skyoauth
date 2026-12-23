@@ -3,8 +3,12 @@
 //! explicit, removal reviewed as widening (tasks §8; T00.12, T12.2, T13.8;
 //! ADR-016 items 1 to 4; ADR-008 items 12 and 13).
 //!
-//! **A37 M1a is implemented (scope "full row"), at library level, as A26's
-//! M1a stage is.** These tests are its stage tests. They run against a real
+//! **A37 M1a is implemented (scope "full row"), at library level.** Neither
+//! the row nor the Tests section of ADR-008 names an endpoint or a wire
+//! code, docs/proposals/workload-admin-routes.md maps A37 to S3c-1, the
+//! audited binding writer, and the binding routes are not served. A removal
+//! gated at a route served later is evidence for A22 or A48, not for A37.
+//! These tests are its stage tests. They run against a real
 //! PostgreSQL, one fresh database per test, with no endpoint: the
 //! predicates through the typed registry API
 //! (`skyoauth_service::persistence::registry`) and binding matching from
@@ -102,8 +106,7 @@
 //! **Not covered.** The served binding routes
 //! (`/admin/v1/tenants/{tenant}/bindings`, S10a-8 of
 //! docs/proposals/workload-admin-routes.md) and an operator client for
-//! them are not built; A37's row names neither, so its stage is
-//! implemented at library level, as A26's is. A cancel or reject of a
+//! them are not built (see the head of these docs). A cancel or reject of a
 //! pending removal, a binding moved or a tenant disabled between the
 //! request and the approve, and an approver without `security_admin`, are
 //! the flow's own: `service/tests/binding_approval.rs` (a service test,
@@ -170,6 +173,7 @@ use skyoauth_service::{
 };
 
 use super::egress_fixture::Egress;
+use super::ledger::{Fingerprint, fingerprint};
 
 const TENANT: &str = "ten_a";
 /// The workload principal every binding maps to.
@@ -1280,9 +1284,18 @@ async fn events_after(pool: &PgPool, head: i64) -> Vec<Event> {
 
 /// Everything a refused write must leave as it was: the tenant's bindings
 /// (every column), every operation and every audit event, each as the
-/// text of its whole row, and the audit head. Read-only SQL for the
-/// operations and events, which the registry does not list.
-async fn written(pool: &PgPool) -> (Vec<PrincipalBinding>, Vec<String>, Vec<String>, i64) {
+/// text of its whole row, the audit head, and every table's fingerprint
+/// (`security::ledger`). Read-only SQL for the operations and events, which
+/// the registry does not list.
+async fn written(
+    pool: &PgPool,
+) -> (
+    Vec<PrincipalBinding>,
+    Vec<String>,
+    Vec<String>,
+    i64,
+    Fingerprint,
+) {
     let rows = |table: &str, order: &str| {
         format!("SELECT to_jsonb(t)::text FROM {table} AS t ORDER BY {order}")
     };
@@ -1301,6 +1314,7 @@ async fn written(pool: &PgPool) -> (Vec<PrincipalBinding>, Vec<String>, Vec<Stri
         operations,
         events,
         audit_head(pool).await,
+        fingerprint(pool).await,
     )
 }
 
