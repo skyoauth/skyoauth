@@ -99,6 +99,9 @@ patch or trusted crates); `python3 -I`; non-termination attribute counted as
 trusted. A negative test per class. Lesson for step 5: the gate costs more
 than the pilot code; count it.
 
+TEST's fixes: branch `claude/verus-proof-gate` at 58b87e6 (15 negative tests,
+full gate about 7 min locally); re-attack in progress.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
