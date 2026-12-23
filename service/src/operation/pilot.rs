@@ -3493,9 +3493,9 @@ mod tests {
         db.drop().await;
     }
 
-    /// The comparisons read the reviewed plan's own members, not the grant
-    /// converted for the insert: with the converted grant's scopes changed
-    /// after the stage, the written row is unlike the plan, and the core
+    /// A change of the grant converted for the insert, made after the
+    /// stage, is detected: with its scopes changed, the written row is
+    /// unlike the values the stage took from the reviewed plan, and the core
     /// refuses it.
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -3847,11 +3847,11 @@ mod tests {
     /// the shortest the registry takes, so other rows may queue a few more.
     const QUEUED: usize = 726;
 
-    /// The longest lists a create queues with, both of [`QUEUED`] members,
-    /// every ID 255 bytes long ([`long_id`]), the bindings and resource
-    /// servers as small as the registry takes them: the operation as the
-    /// operation read serves it fits the limit, one more member each does
-    /// not, and the request of it is refused.
+    /// The longest lists a create queues with in this fixture, both of
+    /// [`QUEUED`] members, every ID 255 bytes long ([`long_id`]) and the
+    /// bindings and resource servers small: the operation as the operation
+    /// read serves it fits the limit, one more member each does not, and the
+    /// request of it is refused.
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn the_longest_lists_that_queue() {
@@ -3940,8 +3940,9 @@ mod tests {
         final_list_check(1024);
     }
 
-    /// The final list check at the longest lists a create queues with:
-    /// [`QUEUED`] bindings and resource servers, every ID 255 bytes long.
+    /// The final list check at the longest lists a create queues with in
+    /// `the_longest_lists_that_queue`'s fixture: [`QUEUED`] bindings and
+    /// resource servers, every ID 255 bytes long.
     /// A measurement, as the one at the list bound.
     #[test]
     #[ignore = "a measurement; run in a release build"]
