@@ -232,6 +232,12 @@ check (document an outside directory or check early). Temporary branch
 - 21:21: #485 merged (06c18e0). No PRs open from CODING/TEST. Waiting on the
   step-5 branches. After step 5: one CODING docs PR (held items).
 
+- Step 5 experiment (branches claude/step5-scope-change-{service f8fb131,
+  core 4e189f6}, never merge). Wall: 11m06 vs 25m32; lines impl/proof/test
+  20/0/156 vs 100/214/215; CI dispatch 14m47 vs 16m05. Service review 33m14,
+  1 P2 (assignment FOR SHARE is load-bearing, untested) + 4 P3. Core review
+  running. Docs PR #487 open (wait vicaya).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
