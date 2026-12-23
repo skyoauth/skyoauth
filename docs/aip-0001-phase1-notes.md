@@ -157,6 +157,8 @@ check (document an outside directory or check early). Temporary branch
 - Step 5 input (gate maintenance cost): a `vstd` helper replacing a loop lowers
   the verified floor (98 to 97); an enum placed before a module's last impl
   renumbers hidden impls and breaks the gate's body comparison.
+- Review queue: A32 (e65e7db) and A48 partial (5a445bb) in review; A43 partial
+  (6548cf2) waits for a slot. TEST next: A04 partial, A65 + hermetic job.
 - A22 (PR #475) and A32 (`claude/close-a32-m1a`) stage-closing
   branches in lead review before TEST opens PRs.
 - #472: delta review passed at 6b4cd71; one more push (vicaya's proved write
