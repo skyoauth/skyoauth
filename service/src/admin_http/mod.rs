@@ -1124,6 +1124,8 @@ use axum::{
     routing::{MethodRouter, get, patch, post},
 };
 
+#[cfg(test)]
+pub(crate) use approvals::approved_body_bytes;
 pub use config::{
     AdminConfigError, AdminTimeouts, DEADLINE_MARGIN, LOCK_TIMEOUT_VAR, STATEMENT_TIMEOUT_VAR,
     request_deadline,
