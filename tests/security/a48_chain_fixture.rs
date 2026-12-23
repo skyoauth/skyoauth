@@ -260,7 +260,7 @@ impl Chain {
             "--socket".into(),
             self.socket.path().as_os_str().to_owned(),
             "--service-uid".into(),
-            self.socket.owner_uid().to_string().into(),
+            self.socket.service_uid().to_string().into(),
         ];
         arguments.extend(rest.iter().map(OsString::from));
         let (code, stdout, stderr) = run_checked(&operator_bin(), &arguments, command);
