@@ -173,6 +173,12 @@ check (document an outside directory or check early). Temporary branch
   order incl. approval.audit_id == approve_event_id, foreign commit receipt.
 - A32 M1a signed off (ebdd995), PR pending. #475, #476 held for TEST fixes.
 
+- PR B (claude/grant-approval-pilot, 4678a00): MENTIONS rows signed off; PR to
+  be opened. Measurement: finish_approval at 2x1,024 ids of 255 bytes takes
+  0.71-0.84 s under locks (O(n^2) count_of in check_sorted_copy). Core fix PR
+  approved, needed before step 6. Also: approval.rs `locked.revision + 1`
+  unchecked at i64::MAX (small service fix).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
