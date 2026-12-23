@@ -240,8 +240,9 @@ API-157).
 ## Routes
 
 Paths follow OQ-API-11's sibling reading (public-api §7.1). Single-object
-paths (`/{id}`) and the list-set paths are not yet contract rows: the
-contract PR S10-0 adds them (see [Slice plan](#slice-plan)). "Gate"
+paths (`/{id}`) and the list-set paths are contract rows since the
+contract PR S10-0 (public-api §7.1 and API-163; see
+[Slice plan](#slice-plan)). "Gate"
 says: **direct** (never pending), **gated** (422 without
 `acknowledge_widening`; 201 or 200 applied with the toggle off, or with
 it on under `single_actor_mode` when the tenant's `trust_admin` who

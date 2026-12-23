@@ -117,8 +117,16 @@ authoritative prefix table is `service/src/ids.rs`, not this one:
   human provider `credential_ref` MUST resolve only within the owning tenant's
   `secret_namespace`, so a reference cannot name a secret provisioned for
   another tenant. The audit sink configuration is instance deployment
-  configuration, not a tenant secret namespace (IR-053). (design §5.4; tasks
-  §3 "Egress and secret namespaces", T11.8, T23.2; lead decision, OQ-TM-13)
+  configuration, not a tenant secret namespace (IR-053). Its form is a
+  DNS-1123 label: a lowercase prefix, `-`, and 26 lowercase Crockford
+  base32 characters of 128 random bits, so the value can name a Kubernetes
+  namespace or Secret prefix; it is opaque and never parsed. The slice
+  that adds the generator and serves `POST /admin/v1/tenants` (S10a-6)
+  names the prefix; until then no HTTP route creates a tenant (lead
+  interim, 2026-11-24). (design §5.4; tasks
+  §3 "Egress and secret namespaces", T11.8, T23.2; lead decision, OQ-TM-13;
+  lead ruling, 2026-12-19, OQ-WR-2 of
+  `docs/proposals/workload-admin-routes.md`)
 
 ## 5. Principals
 
@@ -571,6 +579,36 @@ slice 1a)
     (`/admin/v1/operators`, `/admin/v1/operator-roles` and their credential
     and binding sub-paths, public-api section 7.1; the pending operations
     are approved, cancelled and rejected on `/admin/v1/operations/{operation}`).
+  - *Grant and binding writes* (D3, the user, 2026-11-27; R1): while the
+    setting is on, a principal binding create, a binding update that is
+    not disable-only (an enable included), a binding delete, a grant
+    create that is not a dormant impersonation grant, a grant update that
+    is not disable-only (an enable included), a grant delete, and adding
+    a binding or an audience to a grant are gated as widening writes; a
+    binding or grant disable, a list removal and a dormant impersonation
+    grant create never are. Each gated one is a tenant operation requested
+    by the tenant's `trust_admin`: a gated write that is not single-actor
+    is pending as `principal_binding_create`, `principal_binding_update`,
+    `principal_binding_delete`, `service_grant_create`,
+    `service_grant_update`, `service_grant_delete`,
+    `service_grant_binding_add` or `service_grant_audience_add` (S3c-3a,
+    S3c-3b), whose plan holds the stored objects it relies on, until a
+    distinct instance `security_admin` approves it at
+    `/admin/v1/tenants/{tenant}/operations/{operation}/approve` (IR-054).
+    The approval reads the tenant row `FOR SHARE` (a disabled one refuses
+    it and leaves it pending), then those objects again under their locks
+    (one moved since the request refuses it), then applies the plan
+    through the direct write's checks. With the setting off it applies
+    with outcome `success_widening`, and single-actor, only for a
+    `trust_admin` that also holds instance `security_admin`, with
+    `success_single_actor` (`service/src/admin/workload.rs`). The service
+    identity writes, an assignment create, enable or raise, the checker
+    and action writes, and a principal, tenant or resource server enable
+    are D3's open group: not gated, so
+    they apply at once while the setting is on; that residual is put to
+    the user (OQ-WR-10 of `docs/proposals/workload-admin-routes.md`,
+    open). The routes are not served yet (S10a-8 for bindings, S10a-9 for
+    grants; public-api section 7.1 and API-163).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,
