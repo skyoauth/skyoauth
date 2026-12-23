@@ -1490,6 +1490,11 @@ async fn a_pending_list_addition_is_refused_as_the_direct_write_is() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(7);
     let long = leak("x".repeat(256));
+    // The longest IDs the length check passes, in one- and two-byte
+    // characters: they reach the foreign key.
+    let longest = leak("x".repeat(255));
+    let longest_multibyte = leak(format!("{}x", "é".repeat(127)));
+    assert_eq!((longest.len(), longest_multibyte.len()), (255, 255));
     let assignment_active = "Registry(Invariant { kind: AssignmentActive, \
          constraint: Some(\"service_grant_resource_server_assignment_active\") })";
     let cases = [
@@ -1512,6 +1517,26 @@ async fn a_pending_list_addition_is_refused_as_the_direct_write_is() {
         (
             Add::Binding("grt_1", "bnd_none"),
             FK_BINDING,
+            (409, "conflict"),
+        ),
+        (
+            Add::Binding("grt_1", longest),
+            FK_BINDING,
+            (409, "conflict"),
+        ),
+        (
+            Add::Binding("grt_1", longest_multibyte),
+            FK_BINDING,
+            (409, "conflict"),
+        ),
+        (
+            Add::Audience("grt_1", longest),
+            FK_ASSIGNMENT,
+            (409, "conflict"),
+        ),
+        (
+            Add::Audience("grt_1", longest_multibyte),
+            FK_ASSIGNMENT,
             (409, "conflict"),
         ),
         (
@@ -1541,6 +1566,24 @@ async fn a_pending_list_addition_is_refused_as_the_direct_write_is() {
             (409, "conflict"),
         ),
     ];
+
+    // A listed audience is that, whatever its assignment has become.
+    set_assignment(&pool, "ata_1", Status::Disabled).await;
+    for (widening, path) in [(true, "pending"), (false, "direct")] {
+        set_policy(&pool, widening, false).await;
+        let before = snapshot(&pool).await;
+        let add = Add::Audience("grt_1", "rs_1");
+        let result = submit(&pool, KEY_TRUST_A, &ids, add, true).await;
+        let err = result.as_ref().unwrap_err();
+        assert_eq!(wire(&from_admin_write(err)), (409, "conflict"), "{path}");
+        refused(
+            result,
+            "Registry(AlreadyExists { constraint: \"service_grant_resource_server_pkey\" })",
+        );
+        assert_eq!(snapshot(&pool).await, before, "{path}");
+    }
+    set_assignment(&pool, "ata_1", Status::Enabled).await;
+
     let before = snapshot(&pool).await;
     for (widening, path) in [(true, "pending"), (false, "direct")] {
         set_policy(&pool, widening, false).await;
@@ -2207,6 +2250,19 @@ impl IdGenerator for CountingIds<'_> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.new_id(kind)
     }
+}
+
+/// Sets the stored status of the assignment `id`, as a write would.
+async fn set_assignment(pool: &PgPool, id: &str, status: Status) {
+    sqlx::query(
+        "UPDATE audience_tenant_assignment SET status = $2, revision = revision + 1 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(status.as_str())
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// A list addition measures the stored `resource_constraints` as the row
