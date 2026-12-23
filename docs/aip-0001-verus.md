@@ -45,8 +45,8 @@ and keyset time bounds.
 
 **Workload identity federation (WIF) is partially implemented.** The
 [conformance registry][conformance-registry] marks the M1a stages for consumption
-(A24), grant selection (A25), scope resolution (A26) and matching (A50)
-implemented. A37 remains planned. The [M1a workload tasks][m1a-dependencies]
+(A24), grant selection (A25), scope resolution (A26), predicate omission and
+removal (A37) and matching (A50) implemented. The [M1a workload tasks][m1a-dependencies]
 include [T11.7][selected-verifier], verification at the selected registered
 source only. The [A03 verifier selection stage][a03] remains planned with no
 registered tests. M2 adds the GitHub, Kubernetes and generic source adapters,
