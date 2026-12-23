@@ -46,7 +46,10 @@ bounds.
 **Workload identity federation (WIF) is partially implemented.** The
 [conformance registry][conformance-registry] marks the M1a stages for consumption
 (A24), grant selection (A25), scope resolution (A26) and matching (A50)
-implemented. A37 remains planned. M2 still owns proof verification at the source,
+implemented. A37 remains planned. The [M1a workload tasks][m1a-dependencies]
+include [T11.7][selected-verifier], verification at the selected registered
+source only. The [A03 verifier selection stage][a03] remains planned with no
+registered tests. M2 adds the GitHub, Kubernetes and generic source adapters,
 exchange, issuance and the bearer gateway.
 
 ## What the core decides
@@ -55,15 +58,18 @@ Create one small Rust workspace crate, `skyoauth-core`, starting with types,
 matching and scopes. Add approval and authority checks for the pilot. Defer
 recovery and replay modules until the pilot has been evaluated. The service calls
 the executable functions Verus checks. Each module keeps its declarative
-specification and lemmas beside the executable code. Remove the old production
-implementation after comparing decisions.
+specification and lemmas beside the executable code. Keep existing production
+callers in place until the [migration gates](#migration-and-acceptance) pass.
 
 ```mermaid
 flowchart TD
     Req["Grant approval request"] --> Input["Authenticate and prepare the plan"]
-    Input --> Tx["Reauthorize and lock rows"]
-    Tx --> Core["Check the locked facts in the core"]
-    Core -->|Refuse| Roll["Roll back the savepoint"]
+    Input --> Tx["Reauthorize and lock operators, then operation"]
+    Tx --> Op["Core checks operation, plan and echo"]
+    Op -->|Refuse| Roll["Roll back the savepoint"]
+    Op -->|Checked operation| Load["Lock tenant and load grant dependencies"]
+    Load --> Core["Core checks dependencies"]
+    Core -->|Refuse| Roll
     Core -->|Staged change| Exec["Apply the conditional write"]
     Exec -->|Write result and time| Final["Check the result and expiry in the core"]
     Final -->|Refuse| Roll
@@ -74,7 +80,7 @@ flowchart TD
 ```
 
 This is the proposed approval path. The service owns the transaction and handles
-errors at every database step. Only the two decision boxes in the core are proof
+errors at every database step. Only the three decision boxes in the core are proof
 targets. Reads need no staged change. M2 uses the separate consumption protocol
 below.
 
@@ -175,9 +181,11 @@ Preserve the
 [clock sample after the domain write and before the audit head][clock].
 
 ```text
-check_grant_create(locked_facts, reviewed_plan, echo)
+check_operation(locked_operators, locked_operation, prepared_plan, echo)
+    -> Refusal | CheckedOperation
+check_grant_create(checked_operation, locked_dependencies)
     -> Refusal | StagedChange
-finish_approval(staged_change, actual_write, sampled_time)
+finish_approval(staged_change, actual_write, json_equal, sampled_time)
     -> Rollback | CommitIntent
 ```
 
@@ -185,8 +193,13 @@ finish_approval(staged_change, actual_write, sampled_time)
   digest over the locked operation. Check the stored digest first, then compare it
   to the approver’s echo and the prepared digest. Check the echoed revision
   against the locked row. Match operation, tenant, kind, expected revision (zero
-  for create) and the exact [plan contents][plan-contents]. Recheck the enabled
-  tenant, assignments and grant references in the
+  for create) and the exact [plan contents][plan-contents]. On success return a
+  private `CheckedOperation` bound to this transaction and plan. Test that a
+  consumed operation or bad echo fails before a conflicting tenant lock can
+  delay the refusal or a disabled tenant can change its reason.
+
+- Only then may the adapter read the tenant and grant dependencies. Recheck
+  the enabled tenant, assignments and grant references in the
   [existing lock order][existing-lock-order]. For the stored snapshots of
   bindings, resource servers and optional target service principal,
   [compare every ID and revision before comparing contents][compare-snapshots]. A
@@ -199,10 +212,21 @@ finish_approval(staged_change, actual_write, sampled_time)
   existing duplicate errors survive. For a successful insert, compare the
   [returned lists][grant-insert] with byte-sorted copies of the reviewed lists,
   without deduplication. Require the planned grant ID, tenant, revision 1 and
-  exact values for every other stored field. Apply no sorting to scope arrays.
+  exact values for the remaining non-JSON fields.
   Test both lists in reverse order. A plan with `[bnd_2, bnd_1]` must accept
   `[bnd_1, bnd_2]` and roll back on `[bnd_1, bnd_3]`. Verify that a repeated
   member still fails the insert.
+
+- For `scopes`, `default_scopes` and `resource_constraints`, use the
+  [update path’s PostgreSQL comparisons][grant-json]. Compare the stored
+  `jsonb` columns to the reviewed values in the same transaction, keyed by
+  tenant, grant ID and revision. Use `IS NOT DISTINCT FROM` for nullable
+  defaults. Preserve array order. The adapter supplies the three equality
+  results as trusted facts. The core requires all three for this write.
+  Roll back on a missing row, failed comparison or query error. Test that
+  `{"v":1e16}` matches its stored form `{"v":10000000000000000}` despite a
+  different Rust number representation, while a changed value or reordered
+  scope array fails. This comparison leaves the reviewed digest unchanged.
 
 - Sample the clock once after the write, floor to microseconds and require
   `now < expires_at`. A result mismatch or expiry rolls back the savepoint
@@ -224,14 +248,22 @@ Use [the exchange contract in T21][exchange] for the first new verified path. Th
 [registry selector][registry-selector] already accepts a tenant, source, grant and
 mode. M2 must derive the tenant from registered state with no request override.
 Authenticate evidence at the selected source only, carry its ID and revision with
-the claims, then reload authority. Refuse a changed source revision and recheck
-the enabled tenant and grant, principal status, audience assignment, binding,
-profile, restrictions and lifetime before issuance.
+the claims, then reload authority. Refuse a changed source revision. Check that
+the tenant, source, grant, binding, actor and any target principal and service
+are enabled. Check grant mode, activation and `valid_until`, proof validity,
+profile, restrictions and all ceilings. Under [IR-083][audiences], the core
+must resolve exactly one requested audience to an enabled resource server
+with an active same-tenant assignment. Require its ID in the grant’s
+`resource_server_ids` and, for delegation, in the target service’s set too.
+Test a tenant assigned A and B requesting B when only A appears in the grant
+or the delegated service’s set. Each omission must deny issuance.
 
 ```text
 decide_exchange(request, verified_evidence, authority, now, output_jti, replay_facts)
-    -> Refusal | Reusable(IssuancePermit) | NeedsConsumption(Pending)
-finish_consumption(pending, committed_receipt)
+    -> Refusal | Reusable(Candidate) | NeedsConsumption(Pending)
+finish_reusable(candidate, current_authority, final_now)
+    -> Refusal | IssuancePermit
+finish_consumption(pending, committed_receipt, current_authority, final_now)
     -> Refusal | IssuancePermit
 ```
 
@@ -246,9 +278,14 @@ the final permit. Freshness across calls is the generator’s responsibility.
 Test two exchanges of the same reusable proof with the clock frozen. Both must
 reevaluate policy, and the two signed tokens must have distinct output IDs.
 
-Only an eligible on-demand proof with a verified `jti` can use single-use mode.
-Projected Kubernetes tokens and TokenReview sources cannot. The signer takes a
-private, single-use permit with fixed claims and no HTTP override.
+Only the selected source’s [stored replay mode][replay-mode] chooses the
+branch. Only `reusable` can return `Reusable`. A `single_use` source requires
+an on-demand assertion from an eligible `oidc_discovery` or `uploaded_jwks`
+source with a locally verified signature and a nonempty signed input `jti`.
+Refuse missing, empty or unverified IDs and
+ineligible sources before consumption. Never substitute the output ID or
+fall back to `Reusable`. Reject single-use mode for projected Kubernetes tokens
+and TokenReview sources. Test each refusal with no permit and no signer call.
 
 For single use, `replay_facts` supplies skew, current and retiring key versions,
 drain deadlines and each version’s adapter-computed digest of the tenant, source,
@@ -269,10 +306,38 @@ The [registry][registry] enforces uniqueness across replicas and
 [inserts the set atomically][consume-set]. The adapter constructs a receipt
 only after `Consumed` and confirmed commit, using the attempt and rows actually
 submitted. Compare the attempt and every field of every row with `Pending`,
-independent of row order. Reject missing, extra or repeated rows. Consume both
-values to issue one permit. Extend the [rotation fixture][rotation-test] with a
+independent of row order. Reject missing, extra or repeated rows. A matching
+receipt is necessary but still requires the final authority and time checks.
+Extend the [rotation fixture][rotation-test] with a
 positive case and a receipt with identical keys but one deadline shortened by
 one microsecond. The latter must yield no permit.
+
+#### Final issuance after a wait
+
+The [insert can block][consume-wait]. After confirmed consumption, start a
+fresh, bounded transaction for issuance. Reusable exchanges enter this same
+step without an insert. Lock the relevant authority rows against conflicting
+writes in the service’s established order, including the parent rows whose
+revisions guard membership changes. Reload the complete decision dependencies
+under those locks. Sample `final_now` after all lock waits. Both finalizers
+require the same identities and revision vector, recheck the eligibility and
+audience rules above and reject any expired proof, grant or proposed token.
+Keep the original expiry. Never extend it to compensate for a wait.
+
+For [A21][disable-rule], serialize issuance with revocation. Consume the
+private permit immediately under those locks for a single signature on the
+fixed claims. No permit may escape the transaction. Withhold the token on
+timeout, loss of serialization or ambiguous commit. Release the response only
+after confirmed success. The adapter owns locking, time and signer behavior.
+The core proves the decision over the supplied facts. A committed consumption
+can burn the proof even when the final check refuses.
+
+Test with two connections. In an isolated database, have the first transaction
+hold a `SHARE` lock on `consumed_assertion`. Once the second connection’s
+insert is waiting, disable the grant on the first and commit. Let the insert
+succeed and commit. Require no permit, signature or token. Repeat with no
+disable and advance the clock past expiry during the wait. Include a positive
+control with unchanged authority and time remaining.
 
 Verus cannot establish that a caller actually committed. Replay, failure and
 ambiguity withhold issuance. A crash after consumption can burn the proof. Keep
@@ -376,13 +441,16 @@ included in implementation.
 | M5 and release gates | 8 | 0.5 | 2 | 24 | 23 |
 | **Additional work** | **125** | **8.5** | **34** | **375** | **358** |
 
-- **M1a** covers remaining approval kinds, workload routes, operator commands and
-  unfinished provisioning. The [route proposal][route-proposal] budgets 5,150
+- **M1a** includes the T11 selected-source verifier and A03 verifier selection
+  in its 14k implementation and 42k conventional test estimates, alongside
+  remaining approval kinds, routes, operator commands and provisioning.
+  The [route proposal][route-proposal] budgets 5,150
   route lines and 8,950 CLI lines including doc comments and inline tests. The 14k
   here is a separate executable budget that also includes the other M1a work.
   Recount after one route and command family.
 
-- **M2** allocates roughly 8k to issuer and exchange, 6k to upstream adapters, 5k
+- **M2** allocates roughly 8k to issuer and exchange, 6k to provider-specific
+  adapters (T22–T24, excluding the shared T11 verifier), 5k
   to the bearer gateway and live checks, and 5k to the Rust workload client.
   Verify grant selection, claim construction, scope, lifetime and replay
   decisions. The [M2 acceptance test][m2-acceptance-test] remains real GitHub
@@ -407,24 +475,32 @@ harness. For new work assume three test lines per ordinary line, including new
 scenario coverage, and one retained test line per verified line. That saves two
 test lines per new verified line. These are explicit hypotheses. The future
 figures have much lower confidence than the snapshot. An extra test line per
-implementation line on both paths adds 125k to both release totals.
+implementation line across all three approaches adds 125k to each release total.
 
 ### Cumulative comparison in thousands of lines
 
 | Scope | Design | Implementation | Proofs | Tests | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Current | Measured | 48.6 | 0 | 227.4 | 276.0 |
+| Current | Refactor only | 47.2 | 0 | 217.3 | 264.5 |
 | Current | Verus | 48.2 | 12 | 214.3 | 274.5 |
 | Through M2 | Current style | 86.6 | 0 | 341.4 | 428.0 |
+| Through M2 | Refactor only | 85.2 | 0 | 331.3 | 416.5 |
 | Through M2 | Verus | 86.2 | 24 | 322.3 | 432.5 |
 | Full v0.1 | Current style | 173.6 | 0 | 602.4 | 776.0 |
+| Full v0.1 | Refactor only | 172.2 | 0 | 592.3 | 764.5 |
 | Full v0.1 | Verus | 173.2 | 46 | 572.3 | 791.5 |
 
 Through M2 includes finishing M1a and the workload path. Full v0.1 includes those
-plus M1b and M3–M5. At release the model has 11.5k verified executable lines and
-46k lines of specifications and proofs. At the assumed test savings, line-count
-parity with the current style requires about 2.65 proof lines per verified line.
-Use the pilot to judge maintenance cost alongside the additional guarantees.
+plus M1b and M3–M5. The refactor-only case keeps the fixture savings and uses
+the conventional estimates for all new work. Adding Verus costs **10k lines
+today, 16k through M2 and 27k at release** relative to that baseline.
+
+At release, 11.5k verified executable lines carry 46k specification and proof
+lines. The model saves 20k test lines over the refactor and adds 1k executable
+lines, leaving 19k lines for proofs at parity. That allows **1.65 proof lines
+per verified line** (19 / 11.5), versus 2.65 against the current style.
+Even a ratio of 2 leaves Verus 4k lines above the refactor.
 
 ### How the assumptions change the budget
 
@@ -437,6 +513,9 @@ alone. The pilot should measure these ratios before the team commits to a wider
 rollout.
 
 ## Migration and acceptance
+
+Steps 1–3 run in a test harness. Existing production callers remain in place
+until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
 
 1. **Prove the workload policy first.** Extract
    [scope resolution][scope-resolution], [binding matching][binding-matching] and
@@ -453,8 +532,8 @@ rollout.
    intent. Resolve differences against the published contract. Execute each
    database change only once.
 
-3. **Move one grant approval.** Cover `service_grant_create`, then consider update
-   and delete separately. Keep the existing [approval races][approval-races],
+3. **Exercise one grant approval in the harness.** Cover `service_grant_create`.
+   Defer update and delete. Keep the existing [approval races][approval-races],
    stale dependency, failed audit and rollback tests. Require tests for actual
    response bytes and the 1 MiB limit wherever applicable. No proof of an abstract
    size bound can certify the serializer by itself.
@@ -463,10 +542,18 @@ rollout.
    versions. Verify the production sources and features. Review the Verus guidance
    on [trusted assumptions][trusted-assumptions] and
    [unverified callers][unverified-callers]. Run `--no-cheating` and
-   `-V check-safe-api` on the pilot, inventory external specifications and fail CI
-   for omitted modules or unreviewed assumptions. Preserve the
-   [conformance registry][conformance-registry-rules] and mandatory execution legs
-   intact.
+   `-V check-safe-api` on the pilot. [Verification is opt-in][verus-coverage].
+   Independently enumerate every executable function and method in the
+   production build of `skyoauth-core`, including macro expansions. Match
+   each to a verified body in the same build configuration. Fail CI on any
+   skipped or unmatched body, including `#[verifier::external]`, or if the
+   comparison cannot be established. Check all trusted items, including
+   inherited `#[verus::trusted]` scopes, external specifications and assumptions,
+   against the reviewed list. Fail on unreviewed changes. Test the gate by
+   moving a resolver outside verification and by adding an unreviewed trusted
+   assumption. Each must fail independently. Keep the
+   [conformance registry][conformance-registry-rules] and mandatory execution
+   legs intact.
 
 5. **Decide whether to expand.** Keep a map from requirement to theorem,
    assumptions and retained boundary tests. Apply the same scope rule change to
@@ -474,9 +561,12 @@ rollout.
    end-to-end PR CI latency and test volume on equivalent runners. Before
    switching production callers, require zero unexplained decision differences,
    a reviewed list of assumptions and passing boundary, race and rollback tests.
-   If the pilot needs trusted policy predicates or large duplicated models, narrow
-   the verified surface. Proceed to M2 with the proven pieces. Keep further
-   extraction independent of exchange delivery.
+   If the pilot needs trusted policy predicates or large duplicated models,
+   narrow the verified surface and repeat the checks.
+
+6. **Switch the accepted paths.** Route production callers to the checked
+   executable functions only after both gates pass. Remove the superseded
+   implementations. Keep further extraction independent of exchange delivery.
 
 ## Questions for external review
 
@@ -493,6 +583,15 @@ rollout.
    even after the decision predicates are proved?
 
 [skyoauth-at-70fc9d7]: https://github.com/skyoauth/skyoauth/tree/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0
+[m1a-dependencies]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L866-L876
+[selected-verifier]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L505
+[a03]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/tests/conformance/scenarios.toml#L70-L86
+[grant-json]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/admin/workload.rs#L708-L736
+[audiences]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/identity-registry.md#L849-L858
+[replay-mode]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/adr/ADR-016-replay-constraints.md#L63-L84
+[consume-wait]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/assertion.rs#L34-L47
+[disable-rule]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L777
+[verus-coverage]: https://github.com/verus-lang/verus/blob/7c69201dc9760da87be2306d74fc2f281a4fbf50/source/docs/guide/src/verus-guarantees.md
 [milestone-dependencies]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L829-L844
 [pr-452]: https://github.com/skyoauth/skyoauth/pull/452
 [grant-writers]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/admin/mod.rs#L523-L569
