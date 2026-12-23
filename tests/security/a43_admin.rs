@@ -22,14 +22,16 @@
 //! after each refused call ([`super::ledger`]: every table's rows and the
 //! audit chain head). Every call runs in a transaction of its own that is
 //! committed, after a check that it is not aborted, whatever the writer
-//! returned, so a refusal that left a row in its savepoint would show.
+//! returned (the demo journeys' `committed`, `demo::helpers`), so a refusal
+//! that left a row in its savepoint would show.
 //!
 //! The fixture is local ([`fixture`], written with `registry::test_support`):
 //! the bootstrapped instance, whose first operator is the instance
 //! `security_admin` ([`SEC`]); tenants `ten_a` and `ten_b`, each with a
 //! workload, a GitHub source, a binding and a direct grant on its own
-//! audience; resource servers `rs_a` (assigned to A), `rs_b` and `rs_b2`
-//! (assigned to B) and `rs_free` (assigned to no tenant); and the operators
+//! audience; resource servers `rs_a` and `rs_a2` (assigned to A, `rs_a` on
+//! A's grant), `rs_b` and `rs_b2` (assigned to B, `rs_b` on B's grant) and
+//! `rs_free` (assigned to no tenant); and the operators
 //! of [`Op`]: each tenant role of B alone and all four together, A's
 //! `trust_admin`, an instance `auditor` and a key with no credential.
 //!
@@ -66,8 +68,8 @@
 //!   grant is refused by the assignment key,
 //!   `Invariant { ForeignKey, service_grant_resource_server_assignment_fkey }`,
 //!   compared by variant, kind and constraint, and writes nothing; B's
-//!   `trust_admin` adding `rs_b2` applies, and A's adding `rs_a2`, the
-//!   controls
+//!   `trust_admin` adding `rs_b2` applies, and A's adding `rs_a2`, read back
+//!   with A's stored list and revision, the controls
 //!   (`a43_neg_grant_audience_add_needs_its_tenants_trust_admin`).
 //! - **Positive.** Each writer applied by its own role reads back as
 //!   written, appends one audit event of its action, actor and object at
@@ -86,7 +88,11 @@
 //!   at the T13.8 endpoints (T13.2's scoped roles, API-147) is unowned until
 //!   the maintainer rules between widening A43's harness (PG and RB, no
 //!   operator endpoint) and crediting it to A22 M1a; these tests do not
-//!   claim it.
+//!   claim it. The review of these tests (#478) recommends A22 M1a, which
+//!   already drives authenticated route refusals, once the S10a routes
+//!   serve these writers (the proposal's route test plan), with a reference
+//!   from A43, which keeps the assignment and tenant rules here, so the
+//!   same wire case is not counted twice.
 //! - **The gate on.** With `widening_second_approver` on, a grant's
 //!   audience add by B's `trust_admin` goes pending; its refusal of A's
 //!   audience before an operation is stored, and the approve's recheck, are
@@ -131,10 +137,10 @@ use skyoauth_service::{
         },
     },
 };
-use sqlx::{Postgres, Transaction};
 
 use super::egress_fixture::Egress;
 use super::ledger::{Ledger, assert_unchanged, changed_tables, ledger};
+use crate::demo::helpers::committed;
 
 const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const TEN_A: &str = "ten_a";
@@ -278,23 +284,6 @@ impl Fixture {
     }
 }
 
-/// Runs `steps` in a transaction of its own, checks that the transaction
-/// is still usable (a statement that failed outside the writer's savepoint
-/// would have aborted it) and commits it whatever `steps` returned.
-async fn committed<T>(
-    pool: &PgPool,
-    steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, AdminWriteError>,
-) -> Result<T, AdminWriteError> {
-    let mut transaction = pool.begin().await.unwrap();
-    let result = steps(&mut transaction).await;
-    sqlx::query("SELECT 1")
-        .execute(&mut *transaction)
-        .await
-        .expect("the writer left its transaction aborted");
-    transaction.commit().await.unwrap();
-    result
-}
-
 #[track_caller]
 fn assert_unauthorized<T: std::fmt::Debug>(what: &str, result: Result<T, AdminWriteError>) {
     assert!(
@@ -420,8 +409,8 @@ fn github_source(tenant: &str, suffix: &str) -> NewTrustSource {
     }
 }
 
-/// The bootstrapped instance, the two tenants with their records, the four
-/// resource servers, the three assignments and the operators (module
+/// The bootstrapped instance, the two tenants with their records, the
+/// resource servers with their assignments and the operators (module
 /// docs). The GitHub sources' destination is allowed through the audited
 /// egress writer, by [`SEC`].
 async fn fixture() -> Fixture {
@@ -802,7 +791,14 @@ async fn a43_neg_grant_audience_add_needs_its_tenants_trust_admin() {
     let Gated::Applied(applied) = applied else {
         panic!("A's control went pending: {applied:?}");
     };
-    assert_eq!(applied.row.resource_server_ids, strings(&[RS_A, RS_A2]));
+    let stored = registry::get_service_grant(&f.pool, TEN_A, GRANT_A)
+        .await
+        .unwrap();
+    assert_eq!(applied.row, stored);
+    assert_eq!(
+        (stored.resource_server_ids, stored.revision),
+        (strings(&[RS_A, RS_A2]), 2)
+    );
     f.drop().await;
 }
 

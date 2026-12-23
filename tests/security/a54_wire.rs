@@ -113,7 +113,7 @@ use super::a22_tls_write_refusals::{Case, EGRESS_DESTINATION, SEC, Stage, TRUST_
 use super::a22_tls_writes::{assert_pending, assert_pending_of};
 use super::ledger::{Ledger, assert_unchanged, changed_tables, ledger};
 use super::tls_fixture::{CLIENT_CA_REF, enroll};
-use super::wire_fixture::{Answer, assert_wire_error, get_with, key, wire_error, write_with};
+use super::wire_fixture::{Answer, assert_wire_error, get_with, key, wire_error};
 
 // ---------------------------------------------------------------------------
 // The shapes
@@ -290,19 +290,6 @@ async fn a54_neg_single_use_source_write_is_refused_over_tls() {
 /// approves the toggle only.
 const SEC_B: u8 = 0x54;
 
-/// `case` with the verified peer `peer`, through the stage's router.
-async fn through_the_router(stage: &Stage, peer: &str, case: &Case) -> Answer {
-    write_with(
-        &stage.router,
-        Some(peer),
-        &case.method,
-        &case.uri,
-        &case.body,
-        &[],
-    )
-    .await
-}
-
 /// The approve of `operation` (an operation object as the reads return it)
 /// on `route`, echoing its digest and revision.
 fn approve_case(route: &'static str, operation: &Value) -> Case {
@@ -335,10 +322,12 @@ async fn turn_gate_on(stage: &Stage) {
         uri: INSTANCE_SECURITY_POLICY.to_owned(),
         body: json!({"widening_second_approver": true, "expected_revision": 1}).to_string(),
     };
-    let pending = through_the_router(stage, &stage.identity(SEC), &toggle).await;
+    let pending = stage
+        .oneshot(Some(&stage.identity(SEC)), &toggle, &[])
+        .await;
     let operation = assert_pending(&pending, "adm_first", "the toggle");
-    let approved =
-        through_the_router(stage, &sec_b, &approve_case(INSTANCE_APPROVE, &operation)).await;
+    let approve = approve_case(INSTANCE_APPROVE, &operation);
+    let approved = stage.oneshot(Some(&sec_b), &approve, &[]).await;
     assert_eq!(
         approved.status,
         StatusCode::OK,

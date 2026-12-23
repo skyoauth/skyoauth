@@ -29,6 +29,7 @@ use super::{
     a22_binary_operators::{credential_uri, operator_uri},
     a22_binary_writes::{digest, review},
     a22_tls_writes::assert_ok,
+    binary_local_fixture::bootstrap_conflict,
     ledger::{Ledger, assert_unchanged, changed_tables, ledger},
     local_fixture::{Server, TestClock},
     tls_fixture::{
@@ -333,7 +334,8 @@ impl Chain {
     /// `admin_id`, `credential_id`, `binding_id`, `recovery_key_epoch`),
     /// which the registry then authorizes as an instance `security_admin`;
     /// the policy row is adopted unchanged. A second bootstrap is
-    /// `conflict` and writes nothing.
+    /// `conflict` with its reconciliation hint
+    /// ([`bootstrap_conflict`]) and writes nothing.
     pub(super) async fn bootstrap(&self) -> Bootstrapped {
         let run = self.local("status", &[]);
         assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
@@ -410,12 +412,7 @@ impl Chain {
             "{changed:?}"
         );
         let run = self.local("bootstrap", &flags);
-        assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
-        assert!(
-            run.stderr
-                .starts_with("skyoauth-operator: refused (conflict): "),
-            "{run:?}"
-        );
+        assert_eq!(run, bootstrap_conflict(), "a second bootstrap");
         assert_unchanged("a second bootstrap", &bootstrapped, &self.ledger().await);
         Bootstrapped { admin_id }
     }

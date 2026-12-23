@@ -69,13 +69,14 @@ use skyoauth_service::admin_http::{EGRESS_ALLOWLIST, EGRESS_ENTRY, KEYSET_VERSIO
 
 use super::{
     a05_wire::{
-        ED25519_D, P256_D, P256_X, P256_Y, RSA_N, UNSAFE, WILDCARD, assert_no_private_member,
+        P256_X, P256_Y, UNSAFE, UPLOAD_REFUSED, WILDCARD, assert_no_private_member, ed25519,
+        refused_uploads, rsa,
     },
     a22_binary::{Run, Workstation, refused},
     a22_tls_writes::SECOND,
     binary_tenant_fixture::{
-        ED25519_X, KEYSET, OTHER, REQUESTER, TENANT, Tenancy, plan, printed_json, tenancy,
-        unacknowledged, untoggled, version_uri,
+        KEYSET, OTHER, REQUESTER, TENANT, Tenancy, plan, printed_json, tenancy, unacknowledged,
+        untoggled, version_uri,
     },
     ledger::{assert_unchanged, changed_tables, ledger},
     wire_fixture::at,
@@ -127,21 +128,11 @@ fn micros(seconds: u64) -> i64 {
     i64::try_from(since.as_micros()).unwrap()
 }
 
-fn ed25519() -> Value {
-    json!({"kty": "OKP", "crv": "Ed25519", "kid": "a05-ed25519", "x": ED25519_X})
-}
-
+/// The public P-256 key of the control and of the refused uploads: RFC
+/// 7517 A.1's, under a `kid` of its own (the stage's keyset has no
+/// version).
 fn p256() -> Value {
     json!({"kty": "EC", "crv": "P-256", "kid": "a05-p256", "x": P256_X, "y": P256_Y})
-}
-
-fn rsa() -> Value {
-    json!({"kty": "RSA", "alg": "RS256", "kid": "a05-rsa", "n": RSA_N, "e": "AQAB"})
-}
-
-fn with(mut key: Value, member: &str, value: Value) -> Value {
-    key[member] = value;
-    key
 }
 
 /// A create body of an enabled version of `keys`, valid for 30 days from
@@ -159,81 +150,14 @@ fn version_text(keys: Vec<Value>, provenance: Value) -> String {
 }
 
 /// The control's body: the public Ed25519, P-256 and RSA keys, the keys the
-/// refused uploads add a private or reference member to.
+/// refused uploads add a private or reference member to, sent in the
+/// reverse of their `kid` order, so the stored set's order is the
+/// service's sort.
 fn control_text() -> String {
     version_text(
-        vec![ed25519(), p256(), rsa()],
+        vec![rsa(), p256(), ed25519()],
         json!({"supplied_by": "a05"}),
     )
-}
-
-/// The refused uploads, each valid but for its one fault: what it is and
-/// its body.
-fn refused_uploads() -> Vec<(String, String)> {
-    let provenance = json!({"supplied_by": "a05"});
-    let mut keys: Vec<(String, Value)> = vec![
-        (
-            "the RFC 8037 Ed25519 private key (OKP d)".into(),
-            with(ed25519(), "d", json!(ED25519_D)),
-        ),
-        (
-            "the RFC 7517 P-256 private key (EC d)".into(),
-            with(p256(), "d", json!(P256_D)),
-        ),
-        (
-            "an oct key (k)".into(),
-            json!({"kty": "oct", "kid": "a05-oct", "k": P256_D}),
-        ),
-    ];
-    for member in ["d", "p", "q", "dp", "dq", "qi"] {
-        keys.push((
-            format!("an RSA key with {member}"),
-            with(rsa(), member, json!(P256_D)),
-        ));
-    }
-    let oth = json!([{"r": P256_D, "t": P256_D}]);
-    keys.push(("an RSA key with oth".into(), with(rsa(), "oth", oth)));
-    for (what, member, value) in [
-        ("jku", "jku", json!("https://keys.a05.example/jwks.json")),
-        ("x5u", "x5u", json!("https://keys.a05.example/cert.pem")),
-        ("x5c", "x5c", json!(["MIIBszCCAVmgAwIBAgIUQ2VydGlmaWNhdGU"])),
-        ("an embedded jwk", "jwk", ed25519()),
-        (
-            "jku of an http metadata URL",
-            "jku",
-            json!("http://169.254.169.254/latest/meta-data/"),
-        ),
-    ] {
-        keys.push((
-            format!("the Ed25519 key with {what}"),
-            with(ed25519(), member, value),
-        ));
-    }
-    let mut table: Vec<(String, String)> = keys
-        .into_iter()
-        .map(|(what, key)| {
-            let text = version_text(vec![key], provenance.clone());
-            (format!("an upload of {what}"), text)
-        })
-        .collect();
-    // The good keys next to a bad one, before and after it: the whole
-    // upload is refused.
-    let bad = with(p256(), "d", json!(P256_D));
-    for (what, keys) in [
-        ("before", vec![ed25519(), bad.clone()]),
-        ("after", vec![bad, ed25519()]),
-    ] {
-        let what = format!("an upload of the Ed25519 key {what} a P-256 private key");
-        table.push((what, version_text(keys, provenance.clone())));
-    }
-    table.push((
-        "a public upload whose provenance holds a private member in an array".into(),
-        version_text(
-            vec![ed25519()],
-            json!({"supplied_by": "a05", "material": [{"d": ED25519_D}]}),
-        ),
-    ));
-    table
 }
 
 /// `REQUESTER`'s `keyset-versions create` of the file `body` in `ks_a1`,
@@ -253,9 +177,10 @@ fn create_version(tenancy: &Tenancy, body: &str, acknowledged: bool, more: &[&st
 /// once (exit 0, `--json` the version as its read serves it, revision 1),
 /// with it on pending and then applied by `SECOND`'s approve; either way the
 /// version's own table and the audit chain change (and the operation's
-/// table with the gate on), and its stored key set is the three public keys,
-/// each found by its `kid` with its public members, and no private member.
-/// The version.
+/// table with the gate on), and its stored key set is exactly the three
+/// public keys as sent, in byte-wise `kid` order (the contract), each with
+/// its members (the RSA key's `alg` too), and no private member. The
+/// version.
 async fn keyset_control(tenancy: &Tenancy, gate: Gate, what: &str) -> Value {
     let stage = &tenancy.stage;
     let before = ledger(&stage.pool).await;
@@ -302,19 +227,11 @@ async fn keyset_control(tenancy: &Tenancy, gate: Gate, what: &str) -> Value {
             .unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_no_private_member(&stored, what);
-    let keys = stored["keys"].as_array().unwrap();
-    assert_eq!(keys.len(), 3, "{what}: {stored}");
-    for (sent, members) in [
-        (ed25519(), &["x"][..]),
-        (p256(), &["x", "y"]),
-        (rsa(), &["n", "e"]),
-    ] {
-        let key = keys.iter().find(|key| key["kid"] == sent["kid"]);
-        let key = key.unwrap_or_else(|| panic!("{what}: {stored}"));
-        for member in members {
-            assert_eq!(key[member], sent[member], "{what}: {member} of {key}");
-        }
-    }
+    assert_eq!(
+        stored["keys"],
+        json!([ed25519(), p256(), rsa()]),
+        "{what}: {stored}"
+    );
     version
 }
 
@@ -324,10 +241,10 @@ async fn keyset_uploads(gate: Gate) {
         .replace("{tenant}", TENANT)
         .replace("{keyset}", KEYSET);
     keyset_control(&tenancy, gate, "the control before").await;
-    let refusal = refused("keyset-versions create", "invalid_request");
-    for (what, text) in refused_uploads() {
-        let body = tenancy.body(&text);
-        let what = format!("{what} ({gate:?})");
+    let refusal = refused("keyset-versions create", UPLOAD_REFUSED);
+    for upload in refused_uploads(&p256()) {
+        let body = tenancy.body(&version_text(upload.keys, upload.provenance));
+        let what = format!("{} ({gate:?})", upload.what);
         let send = || create_version(&tenancy, &body, true, &[]);
         assert_refused(&tenancy, &what, (REQUESTER, &versions), send, &refusal).await;
     }
@@ -344,12 +261,14 @@ async fn keyset_uploads(gate: Gate) {
 
 /// The keyset version create through the binary with the gate off. The
 /// control, before and after the refusals: `ten_a`'s `trust_admin` uploads
-/// the public Ed25519, P-256 and RSA keys, applied at once (exit 0), its
-/// stored key set those three public keys. Each refused, exit 1 `refused by the
-/// server: invalid_request` with no hint, the ledger and the versions read
-/// unchanged: a key with a private member (`OKP` `d`, `EC` `d`, `RSA` `d`,
-/// `p`, `q`, `dp`, `dq`, `qi`, `oth`, an `oct` `k`); the Ed25519 key with
-/// `jku`, `x5u`, `x5c`, an embedded `jwk`, or a `jku` of an `http` metadata
+/// the public RSA, P-256 and Ed25519 keys, applied at once (exit 0), its
+/// stored key set those three public keys as sent, in `kid` order. Each
+/// refused, exit 1 `refused by the server: invalid_request` with no hint,
+/// the ledger and the versions read unchanged: each upload of
+/// [`refused_uploads`] (shared with [`super::a05_wire`]), a key with a
+/// private member (`OKP` `d`, `EC` `d`, `RSA` `d`, `p`, `q`, `dp`, `dq`,
+/// `qi`, `oth`, an `oct` `k`); the Ed25519 key with `jku`, `x5u`, `x5c`, an
+/// embedded `jwk`, or a `jku` or `x5u` of an `http`, `file` or userinfo
 /// URL; the Ed25519 key before or after a P-256 private key; a public set
 /// whose `provenance` names `d` inside an array. The control's body without
 /// `--acknowledge-widening` is exit 1 `widening_not_acknowledged` with its

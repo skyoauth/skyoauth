@@ -524,8 +524,9 @@ pub(super) const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78L
 
 const DAY: u64 = 86_400;
 
-/// The public Ed25519 key of every upload here.
-fn ed25519() -> Value {
+/// The public Ed25519 key of every upload here and of
+/// [`super::a05_binary`]'s.
+pub(super) fn ed25519() -> Value {
     json!({"kty": "OKP", "crv": "Ed25519", "kid": "a05-ed25519", "x": ED25519_X})
 }
 
@@ -533,50 +534,41 @@ fn p256() -> Value {
     json!({"kty": "EC", "crv": "P-256", "kid": "kv_a1", "x": P256_X, "y": P256_Y})
 }
 
-fn rsa() -> Value {
+/// The public RSA key of the uploads here and of [`super::a05_binary`]'s.
+pub(super) fn rsa() -> Value {
     json!({"kty": "RSA", "alg": "RS256", "kid": "a05-rsa", "n": RSA_N, "e": "AQAB"})
 }
 
 /// `key` with `member` set to `value`.
-fn with(mut key: Value, member: &str, value: Value) -> Value {
+pub(super) fn with(mut key: Value, member: &str, value: Value) -> Value {
     key[member] = value;
     key
 }
 
-/// `seconds` after the stage's bootstrap, in microseconds since the epoch.
-fn micros(seconds: u64) -> i64 {
-    let since = at(seconds).duration_since(UNIX_EPOCH).unwrap();
-    i64::try_from(since.as_micros()).unwrap()
+/// One refused keyset version upload, valid but for its one fault: what it
+/// is, its keys and its `provenance`. The table of [`refused_uploads`] is
+/// shared by the router and TLS tests here and the binary's
+/// ([`super::a05_binary`]); each transport builds its own request from it
+/// and checks its own answer.
+pub(super) struct RefusedUpload {
+    pub(super) what: String,
+    pub(super) keys: Vec<Value>,
+    pub(super) provenance: Value,
 }
 
-/// An acknowledged create of an enabled version of `keys`, valid for 30
-/// days from the bootstrap, with `provenance`.
-fn version_body(keys: Vec<Value>, provenance: Value) -> Value {
-    json!({
-        "public_jwks": {"keys": keys},
-        "effective_at": micros(0),
-        "expires_at": micros(30 * DAY),
-        "status": "enabled",
-        "provenance": provenance,
-        "acknowledge_widening": true,
-    })
-}
+/// The code every [`RefusedUpload`] is refused with, whatever the gate
+/// (the contract: "a refused upload, a private member in `provenance` ...
+/// is 400 `invalid_request`").
+pub(super) const UPLOAD_REFUSED: &str = "invalid_request";
 
-fn versions_uri() -> String {
-    KEYSET_VERSIONS
-        .replace("{tenant}", "ten_a")
-        .replace("{keyset}", "ks_a1")
-}
-
-fn version_create(body: &Value) -> Case {
-    post(KEYSET_VERSIONS, versions_uri(), body)
-}
-
-/// The keyset version create's refusals, each acknowledged and valid but
-/// for its one fault: a key with a private member (400), a key with a key
-/// reference or an embedded `jwk` (400), a `provenance` with a private
-/// member (400); and the control's body without the acknowledgement (422).
-fn keyset_refusals() -> Vec<Refusal> {
+/// The refused uploads, `p256` the transport's public P-256 key (its
+/// stage decides the `kid`): a key with a private member (`OKP` `d`, `EC`
+/// `d`, `RSA` `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, an `oct` `k`); the
+/// Ed25519 key with `jku`, `x5u`, `x5c` or an embedded `jwk`, or with `jku`
+/// or `x5u` naming an unsafe URL (`http`, `file`, userinfo); the Ed25519
+/// key before and after `p256` with its private `d` (the whole upload is
+/// refused); a public set whose `provenance` names `d` inside an array.
+pub(super) fn refused_uploads(p256: &Value) -> Vec<RefusedUpload> {
     let provenance = json!({"supplied_by": "a05"});
     let mut bad_keys: Vec<(String, Value)> = vec![
         (
@@ -585,7 +577,7 @@ fn keyset_refusals() -> Vec<Refusal> {
         ),
         (
             "the RFC 7517 P-256 private key (EC d)".into(),
-            with(p256(), "d", json!(P256_D)),
+            with(p256.clone(), "d", json!(P256_D)),
         ),
         (
             "an oct key (k)".into(),
@@ -627,32 +619,73 @@ fn keyset_refusals() -> Vec<Refusal> {
             with(ed25519(), member, value),
         ));
     }
-    let mut table: Vec<Refusal> = bad_keys
+    let upload = |what: String, keys: Vec<Value>, provenance: &Value| RefusedUpload {
+        what,
+        keys,
+        provenance: provenance.clone(),
+    };
+    let mut table: Vec<RefusedUpload> = bad_keys
         .into_iter()
-        .map(|(what, key)| {
-            let case = version_create(&version_body(vec![key], provenance.clone()));
-            refusal(format!("an upload of {what}"), case, "invalid_request")
+        .map(|(what, key)| upload(format!("an upload of {what}"), vec![key], &provenance))
+        .collect();
+    // The good key next to a bad one, before and after it: the whole
+    // upload is refused.
+    let bad = with(p256.clone(), "d", json!(P256_D));
+    for (what, keys) in [
+        ("before", vec![ed25519(), bad.clone()]),
+        ("after", vec![bad, ed25519()]),
+    ] {
+        let what = format!("an upload of the Ed25519 key {what} a P-256 private key");
+        table.push(upload(what, keys, &provenance));
+    }
+    table.push(upload(
+        "a public upload whose provenance holds a private member in an array".into(),
+        vec![ed25519()],
+        &json!({"supplied_by": "a05", "material": [{"d": ED25519_D}]}),
+    ));
+    table
+}
+
+/// `seconds` after the stage's bootstrap, in microseconds since the epoch.
+fn micros(seconds: u64) -> i64 {
+    let since = at(seconds).duration_since(UNIX_EPOCH).unwrap();
+    i64::try_from(since.as_micros()).unwrap()
+}
+
+/// An acknowledged create of an enabled version of `keys`, valid for 30
+/// days from the bootstrap, with `provenance`.
+fn version_body(keys: Vec<Value>, provenance: Value) -> Value {
+    json!({
+        "public_jwks": {"keys": keys},
+        "effective_at": micros(0),
+        "expires_at": micros(30 * DAY),
+        "status": "enabled",
+        "provenance": provenance,
+        "acknowledge_widening": true,
+    })
+}
+
+fn versions_uri() -> String {
+    KEYSET_VERSIONS
+        .replace("{tenant}", "ten_a")
+        .replace("{keyset}", "ks_a1")
+}
+
+fn version_create(body: &Value) -> Case {
+    post(KEYSET_VERSIONS, versions_uri(), body)
+}
+
+/// The keyset version create's refusals, each acknowledged: the
+/// [`refused_uploads`] (400); and the control's body without the
+/// acknowledgement (422).
+fn keyset_refusals() -> Vec<Refusal> {
+    let mut table: Vec<Refusal> = refused_uploads(&p256())
+        .into_iter()
+        .map(|upload| {
+            let case = version_create(&version_body(upload.keys, upload.provenance));
+            refusal(upload.what, case, UPLOAD_REFUSED)
         })
         .collect();
-    // The good key next to a bad one: the whole upload is refused.
-    let case = version_create(&version_body(
-        vec![ed25519(), with(p256(), "d", json!(P256_D))],
-        provenance,
-    ));
-    table.push(refusal(
-        "an upload of the Ed25519 key and a P-256 private key",
-        case,
-        "invalid_request",
-    ));
-    let case = version_create(&version_body(
-        vec![ed25519()],
-        json!({"supplied_by": "a05", "material": [{"d": ED25519_D}]}),
-    ));
-    table.push(refusal(
-        "a public upload whose provenance holds a private member in an array",
-        case,
-        "invalid_request",
-    ));
     for (what, body) in unacknowledged(&control_version_body()) {
         let case = version_create(&body);
         let what = format!("the control's upload {what}");
@@ -729,7 +762,7 @@ async fn keyset_create(leg: Leg) {
 /// refused, 400 `invalid_request`, writing nothing (the contract: a refused
 /// upload or a private member in `provenance`): a key with a private
 /// member (`OKP` `d`, `EC` `d`, `RSA` `d`, `p`, `q`, `dp`, `dq`, `qi`,
-/// `oth`, an `oct` `k`), alone or next to the good key; the Ed25519 key with `jku`,
+/// `oth`, an `oct` `k`), alone or before or after the good key; the Ed25519 key with `jku`,
 /// `x5u`, `x5c` or an embedded `jwk`, or with `jku` or `x5u` naming an
 /// unsafe URL (`http`, `file`, userinfo); a public set whose `provenance`
 /// names `d` inside an array. The control's body without the

@@ -5,8 +5,13 @@
 //! The binary, the stage and the stored-state checks are
 //! [`super::binary_local_fixture`]'s: the transport on a socket of this
 //! process's UID and the admin listener over mutual TLS, on one fresh
-//! database per test; every refusal is checked against the shared ledger
-//! (`security::ledger`), taken before it. The binary is the file
+//! database per test. The refusals are checked against the shared ledger
+//! (`security::ledger`) a batch at a time: the ledger taken before the
+//! admin listener's cases, before one socket code's lines and before the
+//! binary's refused bootstraps must equal the one after them, and the one
+//! taken before every forged input the one after all of them. So each
+//! batch shows that none of its requests wrote, not which one would have.
+//! The binary is the file
 //! `SKYOAUTH_OPERATOR_BIN` names, which must be set: the tests fail, never
 //! skip, without it.
 //!

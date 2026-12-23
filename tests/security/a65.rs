@@ -156,7 +156,10 @@ use skyoauth_service::{
     },
 };
 
-use super::ledger::{assert_unchanged, ledger};
+use super::{
+    ledger::{assert_unchanged, ledger},
+    rsa_fixture::{b64, rsa},
+};
 
 /// The tenant of the keysets and sources.
 const TENANT: &str = "ten_a";
@@ -718,31 +721,9 @@ async fn a65_neg_an_unchanged_policy_writes_nothing() {
 // ---------------------------------------------------------------------------
 // The RSA size
 
-/// The base64url text (no padding) of `bytes`.
-fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            let index = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap();
-            out.push(char::from(ALPHABET[index]));
-        }
-    }
-    out
-}
-
-/// An `RS256` JWK `kid` whose odd modulus has exactly `bits` bits (its
-/// first octet holds the top bit), `e` 65537. Not a product of primes:
-/// the parser checks the size, the leading octet and the parity only.
+/// An `RS256` [`rsa`] JWK `kid` whose odd modulus has exactly `bits` bits.
 fn rsa_jwk(kid: &str, bits: usize) -> Value {
-    let mut n = vec![0xa5_u8; bits.div_ceil(8)];
-    n[0] = 1 << ((bits - 1) % 8);
-    *n.last_mut().unwrap() |= 1;
-    json!({"kty": "RSA", "kid": kid, "alg": "RS256", "n": b64(&n), "e": "AQAB"})
+    rsa(kid, "RS256", bits)
 }
 
 fn strings(values: &[&str]) -> Vec<String> {

@@ -13,9 +13,13 @@
 //! name>` (layout §3). Some modules hold partial tests, registered on a
 //! planned stage and counting for nothing; the stages' `tests` in the
 //! registry (`tests/conformance/scenarios.toml`) are the source, and each
-//! module's docs say what its tests cover.
+//! module's docs say what its tests cover. `security::rsa_fixture` is a
+//! helper module of `security::a65_hermetic`, shared with the `pg` target's
+//! `security::a65`, with no tests of its own.
 
 mod security {
     #[path = "a65_hermetic.rs"]
     mod a65_hermetic;
+    #[path = "rsa_fixture.rs"]
+    mod rsa_fixture;
 }

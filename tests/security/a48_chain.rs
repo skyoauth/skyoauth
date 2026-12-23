@@ -143,12 +143,20 @@ fn assert_forbidden_at(run: Run, command: &str, expected: &[&str]) {
 
 /// The steps of a refusal at the instance identity read.
 const AT_THE_IDENTITY_READ: [&str; 2] = ["instance read", "response 403"];
-/// The steps of a request sent past the identity read and refused.
+/// The steps of a request sent past the identity read and refused: the
+/// first request after it answered 403. `--verbose` prints `request`
+/// without its method or path, so these steps do not tell which request
+/// that was.
 const AT_THE_REQUEST: [&str; 4] = ["instance read", "response 200", "request", "response 403"];
-/// The steps of an approve refused at its operation read, before the
-/// approve itself is sent.
-const AT_THE_OPERATION_READ: [&str; 4] =
-    ["instance read", "response 200", "request", "response 403"];
+/// The steps of an approve refused at its first request after the identity
+/// read: the steps of [`AT_THE_REQUEST`], named for the request the
+/// workstation sends first. That this request is the operation read (a
+/// `GET` of the operation) and the approve's `POST` comes only after it, on
+/// a second connection, is the operator's recording test's
+/// (`operator/tests/remote/decisions.rs`,
+/// `each_decision_is_reviewed_then_sent_on_a_second_connection`), not this
+/// trace's.
+const AT_THE_OPERATION_READ: [&str; 4] = AT_THE_REQUEST;
 
 /// The workload chain with no SQL, `single_actor_mode` off as configured:
 /// an empty installation started (the mirror's row, revision 1); before
@@ -173,8 +181,10 @@ const AT_THE_OPERATION_READ: [&str; 4] =
 /// operations (`operator_enroll`, `operator_role_binding_create`) that
 /// `SECOND` approves; the bound `auditor` is `forbidden` to read the
 /// policy, to bind and to enroll (each request sent and refused), to toggle
-/// and to approve (refused at the operation read, before its approve is
-/// sent); `FIRST`'s toggle off needs `--acknowledge-widening` (exit 1
+/// and to approve (refused at the first request after the identity read,
+/// which for the approve the operator's recording test shows is the
+/// operation read, before its approve is sent); `FIRST`'s toggle off needs
+/// `--acknowledge-widening` (exit 1
 /// `widening_not_acknowledged` without it, nothing written), is pending
 /// with it, and `SECOND` applies it at revision 3.
 #[tokio::test(flavor = "multi_thread")]

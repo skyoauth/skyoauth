@@ -1439,8 +1439,9 @@ async fn a37_neg_optional_predicate_removal_without_widening_approval_refused() 
 /// stored revision applies at once: the binding's next revision without
 /// the predicate, and one `principal_binding.update` event by the
 /// requester with both revisions and the outcome `success_widening`, and
-/// no operation. The grant's binding then matches a token of another
-/// repository, which it refused before: the removal widened it.
+/// no operation. The grant's binding then matches a token of the renamed
+/// repository (another `repository`, the same `repository_id`), which it
+/// refused before: the removal widened it.
 #[tokio::test]
 async fn a37_pos_optional_predicate_removal_with_widening_approval_applies() {
     let flow = flow_fixture().await;

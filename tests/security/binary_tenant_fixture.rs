@@ -505,8 +505,21 @@ pub(super) fn unacknowledged(command: &str) -> Run {
 /// `"result":"applied"` (the proposal: "the members and
 /// `"result":"applied"` last").
 pub(super) fn printed_json(body: &str) -> String {
+    printed_with(body, "applied")
+}
+
+/// A read's `--json` output: the answer's `body` as served, then
+/// `"result":"ok"` as its last member, and a new line (the reads of
+/// [`super::a22_binary_keyset_reads`] and [`super::a22_binary_egress`]).
+pub(super) fn printed_ok(body: &str) -> String {
+    printed_with(body, "ok")
+}
+
+/// `body`, a JSON object's text, with `"result":result` as its last member,
+/// and a new line.
+fn printed_with(body: &str, result: &str) -> String {
     let head = body.strip_suffix('}').unwrap_or_else(|| panic!("{body}"));
-    format!("{head},\"result\":\"applied\"}}\n")
+    format!("{head},\"result\":\"{result}\"}}\n")
 }
 
 /// The audit events appended after the sequence `after`: `(action, actor,
