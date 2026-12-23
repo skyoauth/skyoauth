@@ -148,6 +148,13 @@ check (document an outside directory or check early). Temporary branch
 - S3c-3a-2 merged: #470 (b28a0b6); stale `check_grant_answer` wording in the
   tasks checklist goes in CODING's next tasks.md change.
 
+## Other open follow-ups (not AIP)
+
+- A37 M1a (branch `claude/close-a37-m1a`): library-level "full row" accepted by
+  the lead; TEST fixing doc claims before the PR. Then CODING's next docs
+  change: stale lines `docs/proposals/workload-admin-routes.md` ~877 and
+  `second-approver-gated-writes.md` ~2657.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
