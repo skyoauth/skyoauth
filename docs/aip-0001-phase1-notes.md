@@ -229,6 +229,9 @@ check (document an outside directory or check early). Temporary branch
   "-" = not measured. No active-time figures; steps overlapped.
   Lead review agents: #483 39 min, #486 27 min (run time).
 
+- 21:21: #485 merged (06c18e0). No PRs open from CODING/TEST. Waiting on the
+  step-5 branches. After step 5: one CODING docs PR (held items).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
