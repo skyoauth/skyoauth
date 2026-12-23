@@ -102,6 +102,16 @@ than the pilot code; count it.
 TEST's fixes: branch `claude/verus-proof-gate` at 58b87e6 (15 negative tests,
 full gate about 7 min locally); re-attack in progress.
 
+## Step 3 design (CODING, approved 2026-12-23)
+
+- PR A: `core/src/approval.rs` (`check_operation`, `check_grant_create`,
+  `finish_approval` returning a commit intent with the audit order). PR B:
+  `service/src/operation/pilot.rs` under `cfg(test)` only, comparing the pilot
+  path with `approve_operation` on the same seeded database (rolled back).
+- Accepted for the pilot: a duplicated loader; `PlanIntegrity` for new result
+  mismatches (step 6 decides the wire mapping).
+- Keep line counts and times for step 5.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
