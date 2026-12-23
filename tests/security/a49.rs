@@ -83,8 +83,8 @@
 //! - Tenant-name uniqueness: whether two tenants may share a name is an open
 //!   owner question; the tenants here have different names, and no test
 //!   depends on the answer.
-//! - Service principals and grants: a service principal is created with its
-//!   service identity (slice S3b, not built), and grants likewise.
+//! - Service principals (with their service identities), bindings and
+//!   grants: in [`super::a49_services`] and [`super::a49_services_probe`].
 //! - The production generator: `RandomIds` exists
 //!   (`skyoauth_service::ids`, "Generators") but has no production caller
 //!   yet, and these tests do not use it. They use `SequentialIds`, so
@@ -127,18 +127,18 @@ use sqlx::{Postgres, Transaction};
 
 /// The identical operator label: the name of a workload principal in each
 /// tenant.
-const LABEL: &str = "deploy-bot";
+pub(super) const LABEL: &str = "deploy-bot";
 /// The seed of the generator of every write here.
-const SEED: u64 = 49;
+pub(super) const SEED: u64 = 49;
 /// The key of the bootstrapped first operator, the instance
 /// `security_admin` that performs the instance writes.
-const SEC_KEY: &str = "spki-sha256:a49-first";
+pub(super) const SEC_KEY: &str = "spki-sha256:a49-first";
 /// The key of tenant A's `trust_admin`.
-const TRUST_A_KEY: &str = "spki-sha256:a49-trust-a";
+pub(super) const TRUST_A_KEY: &str = "spki-sha256:a49-trust-a";
 /// The key of tenant B's `trust_admin`.
-const TRUST_B_KEY: &str = "spki-sha256:a49-trust-b";
+pub(super) const TRUST_B_KEY: &str = "spki-sha256:a49-trust-b";
 /// No credential has it.
-const UNKNOWN_KEY: &str = "spki-sha256:a49-unknown";
+pub(super) const UNKNOWN_KEY: &str = "spki-sha256:a49-unknown";
 /// The expected `Debug` of a same-tenant duplicate name.
 const DUPLICATE: &str =
     "Registry(AlreadyExists { constraint: \"principal_tenant_id_kind_name_key\" })";
@@ -150,7 +150,7 @@ fn at(micros: u64) -> SystemTime {
 
 /// The generator of every write here: [`SequentialIds`] with [`SEED`],
 /// recording each ID it gives with its kind.
-struct LoggedIds {
+pub(super) struct LoggedIds {
     inner: SequentialIds,
     given: Mutex<Vec<(IdKind, String)>>,
 }
@@ -164,18 +164,18 @@ impl LoggedIds {
     }
 
     /// Every ID given so far, in order, with its kind.
-    fn given(&self) -> Vec<(IdKind, String)> {
+    pub(super) fn given(&self) -> Vec<(IdKind, String)> {
         self.given.lock().unwrap().clone()
     }
 
     /// How many IDs of `kind` were given so far.
-    fn count(&self, kind: IdKind) -> usize {
+    pub(super) fn count(&self, kind: IdKind) -> usize {
         self.given().iter().filter(|(k, _)| *k == kind).count()
     }
 
     /// Whether `id` is an ID this generator gave for `kind`, compared byte
     /// for byte.
-    fn gave(&self, kind: IdKind, id: &str) -> bool {
+    pub(super) fn gave(&self, kind: IdKind, id: &str) -> bool {
         self.given()
             .iter()
             .any(|(k, given)| *k == kind && given == id)
@@ -192,16 +192,16 @@ impl IdGenerator for LoggedIds {
 
 /// A bootstrapped instance, tenants A and B created through
 /// `admin::create_tenant`, and each tenant's `trust_admin`.
-struct Fixture {
+pub(super) struct Fixture {
     db: TestDb,
-    pool: PgPool,
-    ids: LoggedIds,
-    ten_a: Audited<Tenant>,
-    ten_b: Audited<Tenant>,
+    pub(super) pool: PgPool,
+    pub(super) ids: LoggedIds,
+    pub(super) ten_a: Audited<Tenant>,
+    pub(super) ten_b: Audited<Tenant>,
 }
 
 impl Fixture {
-    fn request<'a>(&'a self, key: &'a str) -> AdminRequest<'a> {
+    pub(super) fn request<'a>(&'a self, key: &'a str) -> AdminRequest<'a> {
         AdminRequest {
             public_identity: key,
             ids: &self.ids,
@@ -209,16 +209,16 @@ impl Fixture {
         }
     }
 
-    fn a(&self) -> &str {
+    pub(super) fn a(&self) -> &str {
         &self.ten_a.row.id
     }
 
-    fn b(&self) -> &str {
+    pub(super) fn b(&self) -> &str {
         &self.ten_b.row.id
     }
 
     /// A workload principal named `name` in `tenant`, created by `key`.
-    async fn create_principal(
+    pub(super) async fn create_principal(
         &self,
         key: &str,
         tenant: &str,
@@ -235,14 +235,14 @@ impl Fixture {
         .await
     }
 
-    async fn drop(self) {
+    pub(super) async fn drop(self) {
         self.db.drop([self.pool]).await;
     }
 }
 
 /// Runs `steps` in a transaction of its own and commits it, also after an
 /// error, so a refusal shows that the write's savepoint left nothing.
-async fn committed<T>(
+pub(super) async fn committed<T>(
     pool: &PgPool,
     steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, AdminWriteError>,
 ) -> Result<T, AdminWriteError> {
@@ -295,7 +295,7 @@ async fn operator(pool: &PgPool, admin: &str, key: &str, role: AdminRole, tenant
 /// `security_admin`); tenants "Tenant A" and "Tenant B" created through
 /// `admin::create_tenant` with the generator's IDs; and the `trust_admin`
 /// of each, [`TRUST_A_KEY`] and [`TRUST_B_KEY`], bound to those IDs.
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let mut transaction = pool.begin().await.unwrap();
@@ -355,7 +355,7 @@ async fn fixture() -> Fixture {
 /// registry API: the tenants, each tenant's principals, the resource
 /// servers, assignments, checkers and actions, and the audit chain's last
 /// sequence (so any appended event shows).
-async fn snapshot(pool: &PgPool) -> Vec<String> {
+pub(super) async fn snapshot(pool: &PgPool) -> Vec<String> {
     let all = || Page::first(MAX_PAGE_SIZE);
     let tenants = registry::list_tenants(pool, all()).await.unwrap();
     let mut rows = vec![format!("{tenants:?}")];
@@ -403,7 +403,10 @@ async fn principals(pool: &PgPool, tenant: &str) -> Vec<Principal> {
 }
 
 #[track_caller]
-fn refused<T: std::fmt::Debug>(result: Result<T, AdminWriteError>, expected: &str) -> String {
+pub(super) fn refused<T: std::fmt::Debug>(
+    result: Result<T, AdminWriteError>,
+    expected: &str,
+) -> String {
     match result {
         Ok(value) => panic!("expected {expected}, got Ok({value:?})"),
         Err(err) => {
@@ -414,7 +417,7 @@ fn refused<T: std::fmt::Debug>(result: Result<T, AdminWriteError>, expected: &st
 }
 
 #[track_caller]
-fn not_found<T: std::fmt::Debug>(result: Result<T, RegistryError>, what: &str) {
+pub(super) fn not_found<T: std::fmt::Debug>(result: Result<T, RegistryError>, what: &str) {
     assert!(
         matches!(result, Err(RegistryError::NotFound)),
         "{what}: {result:?}"

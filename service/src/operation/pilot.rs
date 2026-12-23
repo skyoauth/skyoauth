@@ -100,11 +100,10 @@
 //!   such a row (tested with triggers that reorder `scopes`, change a
 //!   value, or swap a binding). For a row both unlike the plan and past
 //!   the expiry the core answers `PlanIntegrity`, the service `Expired`;
-//! - `RevisionOverflow` has no service error: the pilot reports it as
-//!   `PlanIntegrity`. The service computes the approve event's revision as
-//!   `locked.revision + 1`, which overflows (a panic with overflow checks,
-//!   a wrap without) for an operation at revision `i64::MAX`; no write of
-//!   the service leaves one there;
+//! - `RevisionOverflow` has no service error of its own: the pilot reports
+//!   it as `PlanIntegrity`, the service's refusal of an operation at
+//!   revision `i64::MAX` (its next revision checked after the expiry, as
+//!   the core's); no write of the service leaves one there;
 //! - a target principal whose `created_at` [`principal_object`] cannot
 //!   render is `PlanIntegrity` in the core (`as_planned` false) and
 //!   `StaleRevision` in the service (no object, a moved key); no stored row
@@ -273,8 +272,9 @@ fn foreign_key(constraint: &'static str) -> ApprovalError {
 }
 
 /// The service's error for each refusal of the core (each refusal's docs
-/// name it). `RevisionOverflow`, which the service does not have, is
-/// `PlanIntegrity` (see the module docs).
+/// name it). `RevisionOverflow`, which the service has no error of its own
+/// for, is `PlanIntegrity`, the service's refusal of it (see the module
+/// docs).
 pub(super) fn service_error(refusal: &Refusal) -> ApprovalError {
     match refusal {
         Refusal::SelfApproval => ApprovalError::SelfApproval,
@@ -2580,9 +2580,9 @@ mod tests {
     /// length, another prepared digest, no expiry; the tenant is missing
     /// (`TenantNotFound`, the service's `NotFound`); the target's principal
     /// is missing though its identity exists. And `RevisionOverflow`, on
-    /// an operation at revision `i64::MAX` (the service would compute the
-    /// next revision with `+ 1`): the pilot refuses it, reported as
-    /// `PlanIntegrity`, and writes nothing.
+    /// an operation at revision `i64::MAX`: the pilot refuses it, reported
+    /// as `PlanIntegrity`, the service's own refusal of it, and both sides
+    /// write nothing.
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn the_refusals_the_adapter_cannot_reach_are_the_cores() {
@@ -2689,27 +2689,10 @@ mod tests {
              ALTER TABLE administrative_operation ENABLE TRIGGER USER;",
             pending.id
         );
-        let mut transaction = pool.begin().await.unwrap();
-        sqlx::raw_sql(AssertSqlSafe(setup))
-            .execute(&mut *transaction)
-            .await
-            .unwrap();
-        let before = snapshot(&mut transaction).await;
-        let ids = Ids::new(&pending.id, "max");
-        let outcome = approve_on(
-            &mut transaction,
-            Side::Pilot,
-            KEY_SEC2,
-            &prepared,
-            &echo,
-            &ids.get(),
-            at(10),
-        )
-        .await;
-        assert_eq!(outcome.own, "Refused(RevisionOverflow)");
-        assert_eq!(outcome.result, Err("PlanIntegrity".to_owned()));
-        assert_eq!(difference(&before, &snapshot(&mut transaction).await), None);
-        transaction.rollback().await.unwrap();
+        let compared = compare(pool, &setup, KEY_SEC2, &prepared, &echo, at(10)).await;
+        assert_eq!(compared.same(), "Refused(RevisionOverflow)");
+        assert_eq!(compared.service.result, Err("PlanIntegrity".to_owned()));
+        assert_eq!(difference(&compared.before, &compared.service_after), None);
         db.drop().await;
     }
 

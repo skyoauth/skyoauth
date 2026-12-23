@@ -172,7 +172,7 @@ const PRIVATE: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
 
 /// Panics if `value` has a member named in [`PRIVATE`], at any depth.
 #[track_caller]
-fn assert_no_private_member(value: &Value, what: &str) {
+pub(super) fn assert_no_private_member(value: &Value, what: &str) {
     match value {
         Value::Object(members) => {
             for (name, member) in members {
@@ -330,7 +330,7 @@ fn unacknowledged(body: &Value) -> [(&'static str, Value); 2] {
 /// rule of `trust::source` that the egress writer applies too, module docs
 /// of `skyoauth_service::admin`), chosen from the service tests'
 /// `invalid_destinations` (`service/tests/admin_egress.rs`).
-const UNSAFE: [(&str, &str); 6] = [
+pub(super) const UNSAFE: [(&str, &str); 6] = [
     (
         "an http destination",
         "http://issuer.example/.well-known/openid-configuration",
@@ -353,19 +353,22 @@ const UNSAFE: [(&str, &str); 6] = [
 
 /// A host with a `*`, which only the egress writer refuses (a bound of its
 /// own; a source's syntax rule takes it, and its entry check decides).
-const WILDCARD: &str = "https://*.issuer.example/";
+pub(super) const WILDCARD: &str = "https://*.issuer.example/";
 
 /// The enabled `oidc_discovery` entry [`seed_entries`] adds.
-const SECOND_DISCOVERY: &str = "https://second-issuer.example/.well-known/openid-configuration";
+pub(super) const SECOND_DISCOVERY: &str =
+    "https://second-issuer.example/.well-known/openid-configuration";
 /// The disabled `oidc_discovery` entry [`seed_entries`] adds.
-const DISABLED_DISCOVERY: &str = "https://disabled-issuer.example/.well-known/openid-configuration";
+pub(super) const DISABLED_DISCOVERY: &str =
+    "https://disabled-issuer.example/.well-known/openid-configuration";
 /// The enabled `jwks` entry [`seed_entries`] adds.
-const JWKS_ONLY: &str = "https://jwks-issuer.example/.well-known/openid-configuration";
+pub(super) const JWKS_ONLY: &str = "https://jwks-issuer.example/.well-known/openid-configuration";
 /// The enabled `token_review` entry [`seed_entries`] adds.
 pub(super) const TOKEN_REVIEW: &str = "https://k8s.a05.example:6443/";
 /// Canonical destinations no entry lists.
-const UNLISTED: &str = "https://unlisted-issuer.example/.well-known/openid-configuration";
-const UNLISTED_TOKEN_REVIEW: &str = "https://k8s-unlisted.a05.example:6443/";
+pub(super) const UNLISTED: &str =
+    "https://unlisted-issuer.example/.well-known/openid-configuration";
+pub(super) const UNLISTED_TOKEN_REVIEW: &str = "https://k8s-unlisted.a05.example:6443/";
 
 /// The egress entries of the trust source tests, by the registry's bare
 /// writer, as the stage writes `egr_x`.
@@ -508,16 +511,16 @@ async fn a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_ref
 // appendix A (the P-256 key and its `d`), RFC 7638 section 3.1 (the RSA
 // modulus): `security::a05`'s vectors.
 const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
+pub(super) const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
 // The P-256 key is RFC 7517 A.1's matching pair, under the stage's seeded
 // `kv_a1` kid and with its seeded public key: the overlap rule permits the
 // same key and algorithm under the same ID (public-api.md, the keyset
 // version create), so its public upload is accepted (the control) and its
 // private upload is refused on the `d` alone, an otherwise valid key.
-const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
-const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
-const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
-const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
+pub(super) const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+pub(super) const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
+pub(super) const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
+pub(super) const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
 
 const DAY: u64 = 86_400;
 

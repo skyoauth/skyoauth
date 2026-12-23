@@ -71,11 +71,17 @@
 //! A22 tests of a tenant's writes with the built `skyoauth-operator`
 //! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
 //! `_policy`, `_conflicts`, `_tenant_modes`, `security::a22_binary_egress`
-//! and `security::a22_binary_keyset_reads`), and of the A04 tests with it
+//! and `security::a22_binary_keyset_reads`), of the A04 tests with it
 //! (`security::a04_binary` and `security::a04_binary_refusals`, which add
-//! the records of a rotation): the tenants, the seeded egress entry and
-//! keyset, the operators' workstations and the gate turned on through the
-//! binaries. None of them is a scenario. A scenario's tests
+//! the records of a rotation) and of the A05 tests with the same binary
+//! (`security::a05_binary` and `security::a05_binary_sources`, which also
+//! use the bodies and keys of `security::a05_wire`): the tenants, the
+//! seeded egress entry and keyset, the operators' workstations and the gate
+//! turned on through the binaries. None of them is a scenario.
+//! `security::a49_services` takes its fixture, generator and assertions
+//! from the scenario module `security::a49`, and
+//! `security::a49_services_probe` its stage from `security::a49_services`.
+//! A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
 //! already-verified peer, next to `security::aNN`. Some modules hold
@@ -205,6 +211,28 @@ mod security {
     mod a04_binary_refusals;
     #[path = "a05.rs"]
     mod a05;
+    // Run the built operator binary on the stage of
+    // `binary_tenant_fixture`: the same targets as `a22_binary`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a05_binary.rs"]
+    mod a05_binary;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a05_binary_sources.rs"]
+    mod a05_binary_sources;
     #[path = "a05_wire.rs"]
     mod a05_wire;
     #[path = "a22.rs"]
@@ -481,6 +509,10 @@ mod security {
     mod a48_tls;
     #[path = "a49.rs"]
     mod a49;
+    #[path = "a49_services.rs"]
+    mod a49_services;
+    #[path = "a49_services_probe.rs"]
+    mod a49_services_probe;
     #[path = "a49_tls.rs"]
     mod a49_tls;
     #[path = "a49_wire.rs"]
