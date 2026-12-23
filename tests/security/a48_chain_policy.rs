@@ -216,9 +216,9 @@ async fn a48_pos_single_actor_mode_from_the_deployment_lets_the_bootstrapped_adm
         (
             &policy["single_actor_mode"],
             &policy["audit_sink_config_digest"],
-            &policy["audit_sink_validated_at"]
+            policy.get("audit_sink_validated_at")
         ),
-        (&json!(true), &json!(hex(&SINK)), &Value::Null)
+        (&json!(true), &json!(hex(&SINK)), Some(&Value::Null))
     );
     for (on, revision, more) in [
         ("true", 1, &[][..]),

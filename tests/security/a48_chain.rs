@@ -7,7 +7,9 @@
 //!
 //! **The served installation** ([`start`]), one fresh database per test,
 //! holding only the migrations: what the server's `serve()` does at start
-//! (`service/src/main.rs`), in its order, on pools of the database's
+//! (`service/src/main.rs`), mirroring before it serves (the server binds
+//! its listeners before the mirror, so that a bind failure writes nothing;
+//! bind failures are outside these tests), on pools of the database's
 //! runtime login (`TestDb::runtime_pool`, the server's role). First the
 //! startup mirror of deployment configuration (`registry::mirror::sync`,
 //! S8; IR-053), which inserts the instance security policy row with a
@@ -666,6 +668,36 @@ const BIND: [&str; 2] = ["operator-roles", "create"];
 // ---------------------------------------------------------------------------
 // The tests
 
+/// `run`, made with `--verbose`: the step names from the instance read on
+/// (the proposal's "Output and redaction").
+fn steps(run: &Run) -> Vec<&str> {
+    run.stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("skyoauth-operator: step: "))
+        .skip_while(|step| *step != "instance read")
+        .collect()
+}
+
+/// `run`, made with `--verbose`, is `command`'s exit 1 `forbidden` after
+/// exactly the steps `expected`.
+fn assert_forbidden_at(run: &Run, command: &str, expected: &[&str]) {
+    assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
+    assert_eq!(steps(run), expected, "{command}: {run:?}");
+    assert!(
+        run.stderr.ends_with(&refused(command, "forbidden").stderr),
+        "{command}: {run:?}"
+    );
+}
+
+/// The steps of a refusal at the instance identity read.
+const AT_THE_IDENTITY_READ: [&str; 2] = ["instance read", "response 403"];
+/// The steps of a request sent past the identity read and refused.
+const AT_THE_REQUEST: [&str; 4] = ["instance read", "response 200", "request", "response 403"];
+/// The steps of an approve refused at its operation read, before the
+/// approve itself is sent.
+const AT_THE_OPERATION_READ: [&str; 4] =
+    ["instance read", "response 200", "request", "response 403"];
+
 /// The workload chain with no SQL, `single_actor_mode` off as configured:
 /// an empty installation started (the mirror's row, revision 1); before
 /// any operator exists, [`FIRST`]'s policy read is `unauthenticated`; the
@@ -748,13 +780,20 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
     );
 
     // SECOND without a role: each step refused, nothing written.
-    let run = second.run(&GET, &[]);
-    assert_eq!(run, refused("instance-security-policy get", "forbidden"));
-    let run = second.run(&BIND, &binding(&second_admin, "security_admin", &[]));
-    assert_eq!(run, refused("operator-roles create", "forbidden"));
+    let run = second.run(&GET, &["--verbose"]);
+    let command = "instance-security-policy get";
+    assert_forbidden_at(&run, command, &AT_THE_IDENTITY_READ);
+    let run = second.run(
+        &BIND,
+        &binding(&second_admin, "security_admin", &["--verbose"]),
+    );
+    assert_forbidden_at(&run, "operator-roles create", &AT_THE_IDENTITY_READ);
     let auditor_key = chain.key_file(AUDITOR);
-    let run = second.run(&ENROLL, &enrollment(&auditor_key, CLIENT_CA_REF, &[]));
-    assert_eq!(run, refused("operators enroll", "forbidden"));
+    let run = second.run(
+        &ENROLL,
+        &enrollment(&auditor_key, CLIENT_CA_REF, &["--verbose"]),
+    );
+    assert_forbidden_at(&run, "operators enroll", &AT_THE_IDENTITY_READ);
     assert_unchanged("SECOND without a role", &enrolled, &chain.ledger().await);
 
     // FIRST binds SECOND security_admin, at once.
@@ -873,22 +912,17 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
     ] {
         let command = words.join(" ");
         let run = auditor.run(&words, &more);
-        assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
-        assert!(
-            run.stderr.contains("skyoauth-operator: step: request\n"),
-            "{command}: {run:?}"
-        );
-        assert!(
-            run.stderr.ends_with(&refused(&command, "forbidden").stderr),
-            "{command}: {run:?}"
-        );
+        assert_forbidden_at(&run, &command, &AT_THE_REQUEST);
     }
     assert_unchanged("the auditor's requests", &before, &chain.ledger().await);
 
     // The toggle off: the auditor refused, then acknowledged and approved.
     let before = chain.ledger().await;
-    let run = auditor.run(&UPDATE, &toggle("false", "2", &["--acknowledge-widening"]));
-    assert_eq!(run, refused("instance-security-policy update", "forbidden"));
+    let run = auditor.run(
+        &UPDATE,
+        &toggle("false", "2", &["--acknowledge-widening", "--verbose"]),
+    );
+    assert_forbidden_at(&run, "instance-security-policy update", &AT_THE_REQUEST);
     let run = first.run(&UPDATE, &toggle("false", "2", &[]));
     assert_eq!(
         run,
@@ -903,8 +937,14 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
     let kind = "instance_security_policy_update";
     let operation = chain.pending(&run, kind, first_admin, 2).await;
     let requested = chain.ledger().await;
-    let run = approve(&auditor, &operation, &[]);
-    assert_eq!(run, refused("operations approve", "forbidden"));
+    // Pending, not applied: the gate stays on until the second approves.
+    assert_eq!(changed_tables(&before, &requested), REQUESTED);
+    assert_eq!(
+        chain.stored_policy().await,
+        policy_of(&chain.instance_id, true, false, None, 2)
+    );
+    let run = approve(&auditor, &operation, &["--verbose"]);
+    assert_forbidden_at(&run, "operations approve", &AT_THE_OPERATION_READ);
     assert_unchanged("the auditor's approve", &requested, &chain.ledger().await);
     let run = approve(&second, &operation, &[]);
     let body = chain.raw(FIRST, INSTANCE_SECURITY_POLICY).await;
