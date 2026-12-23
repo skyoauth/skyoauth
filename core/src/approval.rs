@@ -74,7 +74,7 @@ use vstd::prelude::*;
 use crate::bytes::{Order, compare, equal};
 // Specification items, which only the verifier sees.
 #[cfg(verus_keep_ghost)]
-use crate::bytes::{lex_lt, lex_lt_transitive};
+use crate::bytes::{lex_lt, lex_lt_irreflexive, lex_lt_transitive};
 #[cfg(verus_keep_ghost)]
 use crate::opaque::views;
 use crate::opaque::{
@@ -1470,8 +1470,7 @@ proof fn lex_lt_asymmetric(a: Seq<u8>, b: Seq<u8>)
     ensures
         lex_lt(a, b) ==> !lex_lt(b, a),
 {
-    // Called by its path: `core/ghost-imports.txt` does not list it.
-    crate::bytes::lex_lt_irreflexive(a);
+    lex_lt_irreflexive(a);
     if lex_lt(a, b) && lex_lt(b, a) {
         lex_lt_transitive(a, b, a);
     }
