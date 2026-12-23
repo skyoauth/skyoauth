@@ -297,6 +297,23 @@ fn each_required_claim_missing_or_empty_is_reported() {
     }
 }
 
+/// The order is written out here, not read from `required_claims`: the
+/// specification and the code could reorder their lists together.
+#[test]
+fn the_first_unmet_claim_follows_the_declared_order_not_the_policy_order() {
+    let mut policy = claims(&[
+        ("repository_owner_id", "1"),
+        ("repository_id", "2"),
+        ("event_name", ""),
+        ("ref", "refs/heads/main"),
+        ("environment", "prod"),
+    ]);
+    let expected = Some((&b"event_name"[..], true));
+    assert_eq!(unmet(&Profile::GithubProduction, &policy), expected);
+    policy.reverse();
+    assert_eq!(unmet(&Profile::GithubProduction, &policy), expected);
+}
+
 #[test]
 fn a_policy_naming_a_claim_twice_is_malformed() {
     let policy = claims(&[("sub", "a"), ("sub", "a")]);
