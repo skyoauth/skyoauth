@@ -703,7 +703,7 @@ impl Rotation {
     /// version, `administrative_operation.approve` by the approver, then
     /// `action` by the requester on the version `id`, both `success`. The
     /// version as served.
-    async fn approve(&self, operation: &Value, action: &str, id: &str) -> Value {
+    pub(super) async fn approve(&self, operation: &Value, action: &str, id: &str) -> Value {
         let stage = &self.tenancy.stage;
         let before = ledger(&stage.pool).await;
         let version = self

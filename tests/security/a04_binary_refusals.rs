@@ -32,9 +32,12 @@
 //!   different keys and overlapping windows, both pending (a pending create
 //!   writes no version, so neither conflicts at its request); the first is
 //!   approved, and the approve of the second is 409 `not_approvable`
-//!   ("the approver cannot fix them"), the operation still pending.
+//!   ("the approver cannot fix them"), the operation still pending. Once
+//!   the first version is disabled, a new approve of the same operation
+//!   applies (`docs/proposals/second-approver-gated-writes.md`, the
+//!   overlap row).
 //! - **The cap**: with 8 enabled versions in the keyset, a ninth enabled
-//!   create is 409 `conflict`; a ninth created disabled is accepted, its
+//!   create whose window intersects none of theirs is 409 `conflict`; a ninth created disabled is accepted, its
 //!   enable is 409 `conflict`, and after one of the 8 is disabled its
 //!   enable applies.
 //! - **Stale and foreign steps** (gate off): an enable or a disable at a
@@ -205,7 +208,8 @@ async fn a04_neg_a_conflicting_key_in_the_overlap_is_refused_before_it_goes_pend
 /// The approve of the module docs: the first of two conflicting pending
 /// creates approved, the second's approve 409 `not_approvable`, exit 1 with
 /// the review, the refusal and the binary's hint, the ledger unchanged and
-/// the operation still pending.
+/// the operation still pending; then, the first version disabled, the same
+/// operation approved.
 #[tokio::test(flavor = "multi_thread")]
 async fn a04_neg_the_approve_of_a_version_that_now_conflicts_is_not_approvable() {
     let rotation = rotation(Gate::On).await;
@@ -263,12 +267,22 @@ async fn a04_neg_the_approve_of_a_version_that_now_conflicts_is_not_approvable()
     let id = pending["id"].as_str().unwrap();
     assert_eq!(&tenancy.operation(Some(TENANT), id).await, pending);
     assert_eq!(rotation.listed().await, page(&[&approved]));
+
+    let disabled = rotation.disabled(approved["id"].as_str().unwrap(), 1).await;
+    let second_id = version_of(pending);
+    let applied = rotation
+        .approve(pending, "trust_keyset_version.create", &second_id)
+        .await;
+    rotation
+        .assert_stored(&second_id, &second, second.status.parse().unwrap(), 1)
+        .await;
+    assert_eq!(rotation.listed().await, page(&[&disabled, &applied]));
     assert_eq!(rotation.lineage().await, lineage);
     rotation.finish().await;
 }
 
 /// The cap of the module docs, the gate off: 8 enabled versions of one key,
-/// overlapping, then a ninth.
+/// overlapping, then a ninth that starts after all of them have expired.
 #[tokio::test(flavor = "multi_thread")]
 async fn a04_neg_a_ninth_enabled_version_is_refused_at_the_cap() {
     let rotation = rotation(Gate::Off).await;
@@ -285,7 +299,7 @@ async fn a04_neg_a_ninth_enabled_version_is_refused_at_the_cap() {
     }
     let ninth = Upload::new(
         &[(1, "a04-old")],
-        (T1, Some(T4)),
+        (T3 + 1, Some(T4)),
         "enabled",
         "ninth.jwks.json",
     );

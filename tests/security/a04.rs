@@ -324,7 +324,10 @@
 //!   expected revision (T11.6; IR-052). The registry writes no event; the
 //!   served routes (`admin_http::keysets`) do, and `security::a04_binary`
 //!   and `security::a04_binary_refusals` drive them with the built operator
-//!   binary; these tests do not. The server's widening detection (ADR-008
+//!   binary; these tests do not. That a write and its event commit together
+//!   is shown by the service test `a_failed_audit_append_undoes_the_write`
+//!   (`service/tests/trust_keyset_version.rs`), not by the served tests,
+//!   which show both persisted on success. The server's widening detection (ADR-008
 //!   item 12; OQ-ADR008-3; IR-054) shows there only as the outcome of an
 //!   acknowledged create or enable and of a disable: no A04 test sends an
 //!   unacknowledged write.
