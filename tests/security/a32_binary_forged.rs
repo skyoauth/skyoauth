@@ -27,11 +27,11 @@
 //! the contract's answer for a path no admin route serves is 404
 //! `not_found` with a verified peer (API-157; over TLS every request has
 //! one), and a served route's answer to a peer with no usable credential
-//! is 401 `unauthenticated`, or, since the request's bytes are checked
+//! is 401 `unauthenticated`, but, since the request's bytes are checked
 //! after the peer identity and before the store is read, 400
-//! `invalid_request` for a body or path that route does not take (API-157);
-//! the write routes' cases therefore accept either of those two catalogue
-//! errors, exactly, and nothing else. On the socket, an unknown op, an
+//! `invalid_request` for a body that route does not take (API-157): the
+//! forged bodies name members no route takes, so each write route's case
+//! is that 400, and a well-formed toggle is the 401. On the socket, an unknown op, an
 //! unknown, missing or mistyped member and a value the transport's checks
 //! refuse are `invalid_request`, and a signed response that does not
 //! authorize a restoration `not_restorable`
@@ -177,17 +177,17 @@ fn concrete(template: &str) -> String {
         .join("/")
 }
 
-/// One forged request and the answers the contract allows it (each
-/// exactly the catalogue's error).
+/// One forged request and the one answer the contract gives it (exactly
+/// the catalogue's error).
 struct Forged {
     request: Request,
     what: String,
-    allowed: &'static [&'static str],
+    expected: &'static str,
 }
 
 /// Each of `forged` on a connection of its own presenting `leaf` to the
-/// admin listener; each answer is exactly one of its allowed catalogue
-/// errors (status, headers and body bytes).
+/// admin listener; each answer is exactly its expected catalogue error
+/// (status, headers and body bytes).
 async fn assert_forged(stage: &Stage, leaf: &'static str, forged: Vec<Forged>) {
     assert!(!forged.is_empty());
     for case in forged {
@@ -197,21 +197,9 @@ async fn assert_forged(stage: &Stage, leaf: &'static str, forged: Vec<Forged>) {
         let answer: Answer = answers
             .remove(0)
             .unwrap_or_else(|error: HttpError| panic!("{leaf}: {}: {error:?}", case.what));
-        assert!(
-            !answer.status.is_success(),
-            "{leaf}: {}: {answer:?}",
-            case.what
-        );
-        let code = answer.json()["error"].as_str().unwrap_or("").to_owned();
-        let Some(allowed) = case.allowed.iter().find(|allowed| **allowed == code) else {
-            panic!(
-                "{leaf}: {}: {code} is not one of {:?}: {answer:?}",
-                case.what, case.allowed
-            )
-        };
         assert_wire_error(
             &answer,
-            &wire_error(allowed),
+            &wire_error(case.expected),
             &format!("{leaf}: {}", case.what),
         );
     }
@@ -242,8 +230,8 @@ const WELL_FORMED_TOGGLE: &[u8] = br#"{"widening_second_approver":true,"expected
 
 /// The forged requests for a peer with no usable credential: with each of
 /// [`idp_header_sets`], every write route of the admin router
-/// ([`ADMIN_WRITE_ROUTES`], with `body`; the 400 of its bytes or the 401
-/// of the credential), one well-formed write (the 401), the reads an
+/// ([`ADMIN_WRITE_ROUTES`], with `body`, which no route takes: the 400 of
+/// its bytes, before any credential check), one well-formed write (the 401), the reads an
 /// operator starts with (the 401), and
 /// every path of [`UNSERVED`] with `body` (the 404 of a path no route
 /// serves).
@@ -255,7 +243,7 @@ fn forged_without_credential(body: &[u8]) -> Vec<Forged> {
             forged.push(Forged {
                 request: with_headers(method.as_str(), &target, body, headers),
                 what: format!("set {set}: {method} {target}"),
-                allowed: &["invalid_request", "unauthenticated"],
+                expected: "invalid_request",
             });
         }
         // A body the route takes, so that only the credential can refuse it.
@@ -267,7 +255,7 @@ fn forged_without_credential(body: &[u8]) -> Vec<Forged> {
                 headers,
             ),
             what: format!("set {set}: PATCH {INSTANCE_SECURITY_POLICY}, well formed"),
-            allowed: &["unauthenticated"],
+            expected: "unauthenticated",
         });
         for target in [
             INSTANCE_IDENTITY,
@@ -278,14 +266,14 @@ fn forged_without_credential(body: &[u8]) -> Vec<Forged> {
             forged.push(Forged {
                 request: with_headers("GET", target, b"", headers),
                 what: format!("set {set}: GET {target}"),
-                allowed: &["unauthenticated"],
+                expected: "unauthenticated",
             });
         }
         for target in UNSERVED {
             forged.push(Forged {
                 request: with_headers("POST", target, body, headers),
                 what: format!("set {set}: POST {target}"),
-                allowed: &["not_found"],
+                expected: "not_found",
             });
         }
     }
@@ -491,13 +479,13 @@ async fn a32_neg_forged_idp_admin_input_restores_nothing() {
             forged.push(Forged {
                 request: with_headers("POST", target, &body, headers),
                 what: format!("set {set}: POST {target}"),
-                allowed: &["not_found"],
+                expected: "not_found",
             });
         }
         forged.push(Forged {
             request: with_headers("GET", &challenge_read, b"", headers),
             what: format!("set {set}: GET the challenge"),
-            allowed: &["not_found"],
+            expected: "not_found",
         });
     }
     assert_forged(&stage, BOOT_LEAF, forged).await;
