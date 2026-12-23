@@ -571,7 +571,8 @@ matrix_sha256 = "153d162687572075c2155403b0554e662174fccad7a60a2685adf791ec02b12
 milestone = "M1a"
 scope = "operator"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "0db1c67df5ec55c28d2b4aa80d8e1b654ff4eebae3352a0ea3165516f65524e4"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a22::a22_pos_locked_lookup_equals_the_plain_lookup_and_the_same_none_for_every_lever",
   "nextest:skyoauth-scenarios/pg/security::a22::a22_pos_registered_credential_with_active_role_authorizes",
@@ -613,6 +614,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_401_of_no_peer",
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_the_role_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_claims::a22_neg_no_token_claim_or_session_authenticates_or_authorises_any_route_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_claims::a22_neg_a_disabled_binding_or_identity_is_not_undone_by_a_token_claim_or_session_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_claims::a22_neg_no_token_claim_or_session_widens_a_role_holding_credential_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_pos_a_gated_operator_write_is_202_pending_and_a_second_admin_approves_it_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_neg_an_instance_auditor_write_is_403_and_writes_nothing_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_neg_a_write_after_the_credential_state_changes_on_an_open_connection_is_refused_over_tls",
@@ -629,6 +633,11 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_an_unenrolled_certificate_is_refused_unauthenticated",
   "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_another_instance_id_stops_at_the_identity",
   "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_pos_the_binary_pages_through_the_operations_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_a_revoked_credential_is_refused_unauthenticated",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_of_a_disabled_identity_is_refused_unauthenticated",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_a_disabled_role_binding_is_refused_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_keyset_reads::a22_pos_the_binary_lists_and_gets_the_keyset_versions_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_keyset_reads::a22_neg_the_binary_keyset_version_reads_off_their_scope_are_refused",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_does_not_decide_an_operation_twice",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_does_not_send_an_approve_whose_digest_or_revision_is_not_the_reviewed_ones",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_is_refused_a_stale_approve_and_can_still_cancel_it",
@@ -647,6 +656,14 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_pos_the_binary_creates_and_enables_a_keyset_version_at_once_with_the_gate_off",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_neg_the_binary_keyset_version_enable_and_disable_at_a_stale_revision_are_refused",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_neg_the_binary_keyset_version_create_over_the_128_kib_cap_is_refused_and_one_at_it_is_created",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_trust_source_create_that_cannot_apply_is_a_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_approve_of_a_trust_source_create_that_cannot_apply_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_keyset_version_create_of_an_incompatible_key_is_a_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_keyset_version_create_past_eight_enabled_is_a_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_approve_of_an_incompatible_keyset_version_create_is_not_approvable",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_modes::a22_neg_the_binary_create_in_a_disabled_tenant_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_modes::a22_neg_the_binary_approve_in_a_disabled_tenant_is_refused_until_it_is_enabled",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_modes::a22_pos_the_binary_creates_under_single_actor_mode_apply_only_for_a_security_admin",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_pos_the_binary_toggle_applies_at_once_under_single_actor_mode_and_is_pending_once_it_is_off",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_neg_the_binary_toggle_at_a_stale_revision_is_refused_in_either_mode",
   "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_neg_the_binary_policy_get_and_update_without_the_instance_security_admin_role_are_forbidden",

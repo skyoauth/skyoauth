@@ -52,9 +52,8 @@
 //! [`super::a22_binary_writes_tenant_keysets`]'s, on the stage of
 //! [`super::binary_tenant_fixture`].
 //!
-//! **A22 partial: no claim.** Like the other A22 tests, these are
-//! registered on A22's planned M1a stage and count for nothing until it
-//! says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use std::fmt::Write as _;
 
