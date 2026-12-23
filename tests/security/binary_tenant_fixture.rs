@@ -7,7 +7,9 @@
 //! instance security policy), [`super::a22_binary_writes_direct`] (the
 //! writes applied at once with the gate off) and
 //! [`super::a22_binary_egress`] (the egress allowlist writes with the gate
-//! on). A helper module with no tests of its own, not a scenario.
+//! on); and A04's [`super::a04_binary`] and [`super::a04_binary_refusals`]
+//! (the keyset rotation, with the records of a rotation added). A helper
+//! module with no tests of its own, not a scenario.
 //!
 //! **The stage** ([`tenancy`]): `ten_a` and `ten_b`, the enabled
 //! `oidc_discovery` egress entry the sources' `discovery_url` needs and the

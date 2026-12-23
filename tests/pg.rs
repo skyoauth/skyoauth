@@ -57,9 +57,11 @@
 //! `security::binary_tenant_fixture` (the same targets) is the stage of the
 //! A22 tests of a tenant's writes with the built `skyoauth-operator`
 //! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
-//! `_policy` and `security::a22_binary_egress`): the tenants, the seeded
-//! egress entry and keyset, the operators' workstations and the gate turned
-//! on through the binaries. None of them is a scenario. A scenario's tests
+//! `_policy` and `security::a22_binary_egress`), and of the A04 tests with
+//! it (`security::a04_binary` and `security::a04_binary_refusals`, which
+//! add the records of a rotation): the tenants, the seeded egress entry and
+//! keyset, the operators' workstations and the gate turned on through the
+//! binaries. None of them is a scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
 //! already-verified peer, next to `security::aNN`. Some modules hold
@@ -166,6 +168,27 @@ mod security {
     mod a02;
     #[path = "a04.rs"]
     mod a04;
+    // Runs the built operator binary, as `a22_binary` does.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a04_binary.rs"]
+    mod a04_binary;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a04_binary_refusals.rs"]
+    mod a04_binary_refusals;
     #[path = "a05.rs"]
     mod a05;
     #[path = "a05_wire.rs"]

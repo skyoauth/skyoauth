@@ -91,9 +91,12 @@
 //!   listed first, and the parent, source, binding, grant and the other
 //!   tenant keep every column and revision
 //!   (`a04_pos_a_gated_version_create_waits_for_a_second_approver`). The
-//!   gated enable and re-enable, and every refusal of the flow, have
-//!   service tests only (`service/tests/keyset_approval.rs`), which are no
-//!   conformance evidence.
+//!   gated create and enable through the served routes, and the approve of
+//!   a create that now conflicts (`not_approvable`), are
+//!   `security::a04_binary`'s and `security::a04_binary_refusals`'s; the
+//!   gated re-enable and the flow's other refusals have service tests only
+//!   (`service/tests/keyset_approval.rs`), which are no conformance
+//!   evidence.
 //!
 //! The live kid and upload tests below run as `adm_trust_a` in `ten_a`
 //! (bootstrapped by `adm_first`, with `adm_sec`, [`operators`]), through
@@ -293,8 +296,10 @@
 //! **Missing, so not a claim.** A04 M1a needs its keyset lifecycle through
 //! the in-process service (UC); these tests reach the registry and, for the
 //! gated create and the live kid and upload checks, the service's library,
-//! never an endpoint. Still needed, and not claimed here, with the owner of
-//! each part:
+//! never an endpoint (the served routes are driven by
+//! `security::a04_binary` and `security::a04_binary_refusals`, partial
+//! too). Still needed, and not claimed here, with the owner of each
+//! part:
 //!
 //! - **Not claimed:** the verifier's window decision at token time: each
 //!   key valid in its window, the old and the new key both valid in the
@@ -312,15 +317,16 @@
 //!   verification time (`live_keys`, the runtime backstop, unwired), and
 //!   the import and restore paths that must run the check too (T10.5; none
 //!   exists).
-//! - **Not claimed:** the audited trust_admin keyset endpoints for rotation
-//!   and disable (T13.8 provisioning, T13.2 roles), writing the version and
-//!   its audit event atomically, with the expected revision (T11.6;
-//!   IR-052), and the server's widening detection with its explicit flag
-//!   for a new or re-enabled version, which the ruling above counts as
-//!   widening (ADR-008 item 12; OQ-ADR008-3; IR-054). The registry writes
-//!   no event and does not tell widening from narrowing; the flow's library
-//!   does both (the gated positive), but these tests do not go through the
-//!   audited endpoint this asks for (`admin_http::keysets`).
+//! - **Covered, partial, not claimed, elsewhere:** the audited trust_admin
+//!   keyset endpoints for rotation and disable (T13.8 provisioning, T13.2
+//!   roles), writing the version and its audit event atomically, with the
+//!   expected revision (T11.6; IR-052), and the server's widening
+//!   detection with its explicit flag for a new or enabled version (ADR-008
+//!   item 12; OQ-ADR008-3; IR-054). The registry writes no event and does
+//!   not tell widening from narrowing; the served routes
+//!   (`admin_http::keysets`) do both, and `security::a04_binary` and
+//!   `security::a04_binary_refusals` drive them with the built operator
+//!   binary; these tests do not.
 //!
 //! Open owner question, not claimed either: that the rotation is
 //! independent of human-provider changes (T11.6's last clause). Human
