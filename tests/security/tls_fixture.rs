@@ -1,6 +1,6 @@
 //! The real admin listener for the stages over mutual TLS
 //! (`security::a22_tls`, `security::a22_tls_write_refusals`,
-//! `security::a48_tls` and `security::a49_tls`;
+//! `security::a48_tls`, `security::a48_chain` and `security::a49_tls`;
 //! docs/proposals/s7-admin-listener.md, 7.5 step 6):
 //! a helper module of the `pg` target, not a scenario (no test, no name
 //! matching `a\d\d_`). It names the service's types, which the client
