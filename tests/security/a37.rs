@@ -1,18 +1,27 @@
 //! A37: production predicate omitted or optional predicate removed.
 //! Expected: required omissions reject; optional omission semantics
-//! explicit, removal reviewed as widening (tasks §8; T00.12, T12.2;
-//! ADR-016 items 1 to 4).
+//! explicit, removal reviewed as widening (tasks §8; T00.12, T12.2, T13.8;
+//! ADR-016 items 1 to 4; ADR-008 items 12 and 13).
 //!
-//! **A37 partial: only "removal reviewed as widening" is uncovered, and it
-//! has no code, so A37 M1a stays planned (scope "full row").** These tests
-//! are registered on A37's planned M1a stage, so they are no evidence for
-//! it: the reporter lists their results as not counted. They run through
-//! the typed registry API (`skyoauth_service::persistence::registry`), with
-//! binding matching from `skyoauth_service::policy`, against a real
-//! PostgreSQL, one fresh database per test, except
+//! **A37 M1a is implemented (scope "full row"), at library level.** Neither
+//! the row nor the Tests section of ADR-008 names an endpoint or a wire
+//! code, docs/proposals/workload-admin-routes.md maps A37 to S3c-1, the
+//! audited binding writer, and the binding routes are not served. A removal
+//! gated at a route served later is evidence for A22 or A48, not for A37.
+//! These tests are its stage tests. They run against a real
+//! PostgreSQL, one fresh database per test, with no endpoint: the
+//! predicates through the typed registry API
+//! (`skyoauth_service::persistence::registry`) and binding matching from
+//! `skyoauth_service::policy`, except
 //! `a37_neg_store_refuses_incomplete_policy`, which writes with plain SQL
-//! past the registry. The fixture is local: one tenant, one workload
-//! principal, a GitHub source and a generic OIDC source.
+//! past the registry; the removal through the audited binding writers of
+//! `skyoauth_service::admin` and the second-approver flow of
+//! `skyoauth_service::operation`. The fixture is local: one tenant, one
+//! workload principal, a GitHub source and a generic OIDC source, set up
+//! with `registry::test_support`, and for the audited writes four operators
+//! (also `test_support`): `adm_trust` (the tenant's `trust_admin`, the
+//! requester), `adm_both` (that role and instance `security_admin`),
+//! `adm_sec` (the approver) and `adm_gate` (who requests the toggle).
 //!
 //! - **Positive.** A binding of each profile template with exactly the
 //!   required set is stored and read back unchanged
@@ -23,18 +32,39 @@
 //!   `repository` values, or none; `job_workflow_ref` is absent or equal to
 //!   `workflow_ref` (no reusable workflow), and a required predicate still
 //!   constrains (`a37_pos_optional_predicate_omitted_is_unconstrained`).
+//!   An acknowledged removal of the optional `repository` at the stored
+//!   revision applies at once with the gate off, with one
+//!   `principal_binding.update` event of outcome `success_widening` and no
+//!   operation (`a37_pos_optional_predicate_removal_with_widening_approval_applies`);
+//!   with the gate on it is a pending `principal_binding_update` that writes
+//!   no binding (the fixture sets `single_actor_mode = false`; with it on,
+//!   a requester who also holds instance `security_admin` applies at once,
+//!   IR-052, as `the_mode_follows_the_policy_and_the_requesters_roles` in
+//!   `service/tests/binding_approval.rs` shows), whose plan shows the removed predicate, and applies once a
+//!   distinct instance `security_admin` approves it
+//!   (`a37_pos_gated_optional_predicate_removal_applies_once_a_second_security_admin_approves`).
+//!   In both, the grant's binding matches a token of the renamed repository
+//!   (another `repository`, the same `repository_id`) only after the
+//!   removal: the removal widened it.
 //! - **Negative.** For every profile and every required claim, enabled or
 //!   disabled: a create without it
 //!   (`a37_neg_required_predicate_missing_refused`) or with it empty
 //!   (`a37_neg_required_predicate_empty_refused`) is refused and writes
 //!   nothing; an update that drops or empties it is
 //!   refused and changes nothing
-//!   (`a37_neg_required_predicate_removed_by_update_refused`); a
-//!   `generic_production` binding of only `sub` moved to another profile
+//!   (`a37_neg_required_predicate_removed_by_update_refused`), also through
+//!   the audited writers, gate off and on, before any operation is queued
+//!   (`a37_neg_required_predicate_removed_through_the_audited_write_refused`);
+//!   a `generic_production` binding of only `sub` moved to another profile
 //!   without that profile's set is refused
-//!   (`a37_neg_profile_change_needs_new_required_set`); and a write past
+//!   (`a37_neg_profile_change_needs_new_required_set`); a write past
 //!   the registry is refused by the profile's `0008` check
-//!   (`a37_neg_store_refuses_incomplete_policy`).
+//!   (`a37_neg_store_refuses_incomplete_policy`). A predicate removal
+//!   without the widening acknowledgement is refused and writes nothing,
+//!   gate off and on, and one at another revision is `StaleRevision`
+//!   (`a37_neg_optional_predicate_removal_without_widening_approval_refused`);
+//!   and its requester never approves a pending removal
+//!   (`a37_neg_predicate_removal_cannot_be_self_approved`).
 //!
 //! **The required sets are written out here** ([`TEMPLATES`]), from the
 //! spec, and never read from `registry::required_claims`: a change to the
@@ -57,26 +87,49 @@
 //! claim and the problem as whole words; the profile is not in the error
 //! (the caller passed it).
 //!
-//! **Not covered: removal reviewed as widening.** ADR-016 item 2 makes
-//! deleting a predicate privilege widening that needs review, approved as
-//! in ADR-008 item 12. No code does that yet: the registry accepts an
-//! update that removes an optional predicate with no approval, and cannot
-//! tell a reviewed update from another; the review needs the operator API
-//! of ADR-008 item 12, which does not exist. Its future tests,
-//! `a37_neg_optional_predicate_removal_without_widening_approval_refused`
-//! and `a37_pos_optional_predicate_removal_with_widening_approval_applies`,
-//! are not written or registered, and A37 M1a cannot be implemented
-//! without them (a stage cannot be split inside one milestone).
+//! **Removal reviewed as widening.** ADR-016 item 2 and ADR-008 item 13
+//! make deleting a predicate privilege widening that is reviewed as such;
+//! ADR-008 item 12 has the server detect a widening write, which carries
+//! the widening flag and the expected revision and is recorded in the
+//! atomic audit record, and is rejected without the flag; with
+//! `widening_second_approver` on it waits for a distinct `security_admin`
+//! unless `single_actor_mode` lets a requester who holds that role apply
+//! it (IR-052, IR-054; the fixture leaves the mode off). **The server does not detect a removal as such.** D3
+//! (tasks §13, "D3 widening rule") classifies every binding update that is
+//! not disable-only as widening, so `admin::update_principal_binding`
+//! gates a removal because it gates every such update (a rename, a
+//! narrowing, an enable alike), and the flag acknowledges that coarser
+//! classification. These tests show that a removal takes the gate, not
+//! that the server tells a removal from another update; no test here pins
+//! that a narrowing is gated. Expected results come from ADR-008 item 12,
+//! D3, the second-approver proposal (section 7, "Audit trail"; Q1, the 24 h
+//! lifetime) and docs/proposals/workload-admin-routes.md ("The pending
+//! path" and "Plans"); the plan's member names (`binding_id`, `changed`,
+//! `prior`, `requester_credential_id`) follow those sections, and the
+//! approve operation's kind `approve` is IR-054's.
+//!
+//! **Not covered.** The served binding routes
+//! (`/admin/v1/tenants/{tenant}/bindings`, S10a-8 of
+//! docs/proposals/workload-admin-routes.md) and an operator client for
+//! them are not built (see the head of these docs). A cancel or reject of a
+//! pending removal, a binding moved or a tenant disabled between the
+//! request and the approve, and an approver without `security_admin`, are
+//! the flow's own: `service/tests/binding_approval.rs` (a service test,
+//! which claims no stage), and A48's M1a stage for the toggle and the
+//! operator kinds.
 //!
 //! **Known gaps, asserted by no test.**
 //!
 //! - A profile change can drop predicates: moving a `github_production`
 //!   binding to `generic_production` with a policy of only `sub` meets the
-//!   new set and is accepted, although every GitHub predicate is gone. Its
-//!   stops would be the widening review (ADR-016 item 2; ADR-008 items 12,
-//!   13) and the enrollment fit check (ADR-016 item 4); neither is built.
-//!   The spec does not settle whether the fit check would reject
-//!   `generic_production` on a GitHub `oidc_discovery` source.
+//!   new set, although every GitHub predicate is gone. Through the audited
+//!   writer it now takes the gate as every update does (refused without
+//!   the acknowledgement, gate off and on, by the negative above), but
+//!   with it the move applies or is approved like any update, the bare
+//!   registry writer accepts it, and the enrollment fit check
+//!   (ADR-016 item 4) is not built. The spec does not settle whether that
+//!   check would reject `generic_production` on a GitHub `oidc_discovery`
+//!   source.
 //! - A token whose `job_workflow_ref` differs from its `workflow_ref`
 //!   matches a binding that does not pin it (ADR-016 item 3; predicate.rs
 //!   `GITHUB_JOB_WORKFLOW_REF`; T22.2).
@@ -92,23 +145,39 @@
 //! database-side matrix of them exists); and empty or whitespace-only
 //! values of optional predicates, whose meaning the spec does not settle.
 
-use std::{collections::BTreeMap, fmt::Debug};
+use std::{
+    collections::BTreeMap,
+    fmt::Debug,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
+    admin::{self, AdminRequest, AdminWriteError, Audited, BindingCreate},
+    ids::test_support::SequentialIds,
+    jwk::DEFAULT_ALLOWED_ALGORITHMS,
+    operation::{
+        ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, Gated, OperationKind,
+        PendingOperation, PreparedApproval, Submission, approve_operation, prepare_approval,
+        submit_widening_toggle,
+    },
     persistence::{
         PgPool,
         registry::{
-            self, ActivationState, AssertionProfile, BindingProfile, GrantMode, InvariantKind,
-            JsonObject, MAX_PAGE_SIZE, NewPrincipal, NewPrincipalBinding, NewServiceGrant,
-            NewTenant, NewTrustSource, Page, PrincipalBinding, PrincipalBindingChanges,
-            PrincipalKind, RegistryError, ReplayMode, Status, TrustSourceKind, select_grant,
+            self, ActivationState, AdminRole, AdministrativeOperation, AssertionProfile,
+            AuditActor, BindingProfile, GrantMode, InvariantKind, JsonObject, MAX_PAGE_SIZE,
+            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewPrincipal,
+            NewPrincipalBinding, NewServiceGrant, NewTenant, NewTrustSource, Page,
+            PrincipalBinding, PrincipalBindingChanges, PrincipalKind, RegistryError, ReplayMode,
+            Status, TrustSourceKind, lock_administrative_operation, select_grant,
         },
     },
     policy::{Evidence, match_binding},
 };
 
 use super::egress_fixture::Egress;
+use super::ledger::{Fingerprint, audit_head, fingerprint};
 
 const TENANT: &str = "ten_a";
 /// The workload principal every binding maps to.
@@ -771,4 +840,956 @@ async fn a37_neg_store_refuses_incomplete_policy() {
         }
     }
     db.drop([pool]).await;
+}
+
+// Predicate removal through the audited binding update
+// (`admin::update_principal_binding`) and the second-approver flow
+// (`operation::approve_operation`); see the module docs, "Removal reviewed
+// as widening".
+
+/// The clock origin of the audited writes, in microseconds from the Unix
+/// epoch: after the egress fixture's bootstrap and entries.
+const T0: u64 = 1_790_000_100_000_000;
+/// A pending operation's fixed lifetime (second-approver proposal, Q1).
+const DAY: u64 = 86_400_000_000;
+
+fn at(micros: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_micros(T0 + micros)
+}
+
+/// The operators' keys. `adm_trust` holds the tenant's `trust_admin` only
+/// and is the requester; `adm_both` holds it and instance `security_admin`
+/// (a requester who could approve, but not its own request); `adm_sec` is
+/// the second instance `security_admin`, the approver; `adm_gate` is an
+/// instance `security_admin` who requests the toggle that `adm_sec`
+/// approves. The egress fixture's own operator writes nothing here.
+const TRUST_KEY: &str = "spki-sha256:a37-trust";
+const BOTH_KEY: &str = "spki-sha256:a37-both";
+const SEC_KEY: &str = "spki-sha256:a37-sec";
+const GATE_KEY: &str = "spki-sha256:a37-gate";
+
+/// The seed of the audited writes' IDs: a range of this module's own (the
+/// egress fixture's starts at `0x0e9e_0000`).
+const ID_SEED: u64 = 0x0a37_0000;
+
+/// The optional `github_production` predicates the removal tests store,
+/// with their values; `repository` is the one removed.
+const OPTIONAL: [(&str, &str); 2] = [
+    (REPOSITORY, "acme/platform"),
+    (
+        JOB_WORKFLOW_REF,
+        "acme/platform/.github/workflows/deploy.yml@refs/heads/main",
+    ),
+];
+
+/// One enabled operator `admin` with the credential `crd_<admin>` of
+/// `key` and one enabled role binding `rb_<admin>_<n>` per entry of
+/// `roles`.
+async fn operator(pool: &PgPool, admin: &str, key: &str, roles: &[(AdminRole, Option<&str>)]) {
+    registry::test_support::create_admin_identity(
+        pool,
+        &NewAdminIdentity {
+            id: admin.into(),
+            status: Status::Enabled,
+            created_at: at(0),
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_admin_credential(
+        pool,
+        &NewAdminCredential {
+            id: format!("crd_{admin}"),
+            admin_id: admin.into(),
+            public_identity: key.into(),
+            trust_anchor_ref: "deployment/operator-ca".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    for (n, (role, tenant)) in roles.iter().enumerate() {
+        registry::test_support::create_admin_role_binding(
+            pool,
+            &NewAdminRoleBinding {
+                id: format!("rb_{admin}_{n}"),
+                admin_id: admin.into(),
+                role: *role,
+                tenant_id: tenant.map(Into::into),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A test's database for the audited writes: [`fixture`], the four
+/// operators, and the generator of the writes' IDs. The gate is off.
+struct Flow {
+    db: TestDb,
+    pool: PgPool,
+    ids: SequentialIds,
+}
+
+async fn flow_fixture() -> Flow {
+    let (db, pool) = fixture().await;
+    let trust = (AdminRole::TrustAdmin, Some(TENANT));
+    let sec = (AdminRole::SecurityAdmin, None);
+    operator(&pool, "adm_trust", TRUST_KEY, &[trust]).await;
+    operator(&pool, "adm_both", BOTH_KEY, &[trust, sec]).await;
+    operator(&pool, "adm_sec", SEC_KEY, &[sec]).await;
+    operator(&pool, "adm_gate", GATE_KEY, &[sec]).await;
+    let policy = registry::get_instance_security_policy(&pool).await.unwrap();
+    assert_eq!(
+        (policy.widening_second_approver, policy.single_actor_mode),
+        (false, false)
+    );
+    Flow {
+        db,
+        pool,
+        ids: SequentialIds::with_seed(ID_SEED),
+    }
+}
+
+impl Flow {
+    fn request<'a>(&'a self, key: &'a str, now: SystemTime) -> AdminRequest<'a> {
+        AdminRequest {
+            public_identity: key,
+            ids: &self.ids,
+            now,
+        }
+    }
+
+    /// Creates a binding `name` of `template` with `policy` through the
+    /// audited writer, by `adm_trust`, acknowledged, with the gate off:
+    /// applied at once (`success_widening`), at revision 1.
+    async fn create(
+        &self,
+        name: &str,
+        template: Template,
+        policy: BTreeMap<String, String>,
+    ) -> PrincipalBinding {
+        let new = BindingCreate {
+            name: name.into(),
+            trust_source_id: template.source.into(),
+            profile: template.profile,
+            claim_match_policy: policy.clone(),
+            workload_principal_id: ACTOR.into(),
+            status: Status::Enabled,
+        };
+        let created = self.try_create(&new, true, at(1)).await;
+        let Ok(Gated::Applied(Audited { row, event })) = created else {
+            panic!("{name}: not applied: {created:?}");
+        };
+        assert_eq!(
+            (
+                row.name.as_str(),
+                row.profile,
+                &row.claim_match_policy,
+                row.revision
+            ),
+            (name, template.profile, &policy, 1)
+        );
+        assert_eq!(
+            (event.action.as_str(), event.outcome.as_str()),
+            ("principal_binding.create", "success_widening")
+        );
+        row
+    }
+
+    /// The audited create of `new` by `adm_trust`, in a transaction
+    /// committed whatever the outcome.
+    async fn try_create(
+        &self,
+        new: &BindingCreate,
+        acknowledge: bool,
+        now: SystemTime,
+    ) -> Result<Gated<Audited<PrincipalBinding>>, AdminWriteError> {
+        let mut transaction = self.pool.begin().await.unwrap();
+        let result = admin::create_principal_binding(
+            &mut transaction,
+            &self.request(TRUST_KEY, now),
+            TENANT,
+            new,
+            acknowledge,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        result
+    }
+
+    /// The audited update of the binding `id` at `expected` to `changes`
+    /// by `key`, in a transaction committed whatever the outcome, so a
+    /// refusal also shows that the write's savepoint left nothing behind.
+    async fn update(
+        &self,
+        key: &str,
+        (id, expected): (&str, i64),
+        changes: &PrincipalBindingChanges,
+        acknowledge: bool,
+        now: SystemTime,
+    ) -> Result<Gated<Audited<PrincipalBinding>>, AdminWriteError> {
+        let mut transaction = self.pool.begin().await.unwrap();
+        let result = admin::update_principal_binding(
+            &mut transaction,
+            &self.request(key, now),
+            (TENANT, id, expected),
+            changes,
+            acknowledge,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        result
+    }
+
+    /// [`Flow::update`] of `stored` at its revision, acknowledged, which
+    /// must go pending.
+    async fn pending(
+        &self,
+        key: &str,
+        stored: &PrincipalBinding,
+        changes: &PrincipalBindingChanges,
+        now: SystemTime,
+    ) -> PendingOperation {
+        match self
+            .update(key, (&stored.id, stored.revision), changes, true, now)
+            .await
+        {
+            Ok(Gated::Pending(pending)) => pending,
+            other => panic!("not pending: {other:?}"),
+        }
+    }
+
+    /// Turns `widening_second_approver` on through the flow: `adm_gate`
+    /// requests it and `adm_sec` approves it.
+    async fn gate_on(&self) {
+        let revision = registry::get_instance_security_policy(&self.pool)
+            .await
+            .unwrap()
+            .revision;
+        let mut transaction = self.pool.begin().await.unwrap();
+        let toggle = submit_widening_toggle(
+            &mut transaction,
+            &Submission {
+                public_identity: GATE_KEY,
+                acknowledge_widening: true,
+                operation_id: "op_gate",
+                event_id: "evt_op_gate",
+                now: at(2),
+            },
+            revision,
+            true,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        let Gated::Pending(toggle) = toggle else {
+            panic!("the toggle is not pending: {toggle:?}");
+        };
+        let prepared = self
+            .prepare(SEC_KEY, ApprovalScope::Instance, "op_gate", at(3))
+            .await
+            .unwrap();
+        self.approve(SEC_KEY, ApprovalScope::Instance, &prepared, &toggle, at(4))
+            .await
+            .unwrap();
+        let policy = registry::get_instance_security_policy(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (policy.widening_second_approver, policy.single_actor_mode),
+            (true, false)
+        );
+    }
+
+    async fn prepare(
+        &self,
+        key: &str,
+        scope: ApprovalScope<'_>,
+        op: &str,
+        now: SystemTime,
+    ) -> Result<PreparedApproval, ApprovalError> {
+        prepare_approval(&self.pool, key, scope, op, DEFAULT_ALLOWED_ALGORITHMS, now).await
+    }
+
+    /// Approves `prepared` by `key` on `scope`, echoing `pending`, with the
+    /// clock at `now`, in a transaction committed whatever the outcome. The
+    /// IDs it writes are `appr_<op>`, `evt_appr_<op>` and `evt_write_<op>`.
+    async fn approve(
+        &self,
+        key: &str,
+        scope: ApprovalScope<'_>,
+        prepared: &PreparedApproval,
+        pending: &PendingOperation,
+        now: SystemTime,
+    ) -> Result<(), ApprovalError> {
+        let op = prepared.operation_id();
+        let (approve_operation_id, approve_event_id, write_event_id) = (
+            format!("appr_{op}"),
+            format!("evt_appr_{op}"),
+            format!("evt_write_{op}"),
+        );
+        let mut transaction = self.pool.begin().await.unwrap();
+        let result = approve_operation(
+            &mut transaction,
+            key,
+            scope,
+            prepared,
+            &ApprovalEcho {
+                request_digest: pending.request_digest,
+                expected_revision: pending.expected_revision,
+            },
+            &ApprovalIds {
+                approve_operation_id: &approve_operation_id,
+                approve_event_id: &approve_event_id,
+                write_event_id: &write_event_id,
+            },
+            &FixedClock(now),
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        result.map(drop)
+    }
+}
+
+/// The approve's clock, set by the test.
+struct FixedClock(SystemTime);
+
+impl Clock for FixedClock {
+    fn now(&self) -> SystemTime {
+        self.0
+    }
+}
+
+/// The `github_production` binding of the removal tests: the required set
+/// and both optional predicates ([`OPTIONAL`]).
+fn with_optional() -> BTreeMap<String, String> {
+    let mut policy = GITHUB.complete();
+    for (claim, value) in OPTIONAL {
+        policy.insert(claim.into(), value.into());
+    }
+    policy
+}
+
+/// The changes that keep `stored` but for `policy`.
+fn policy_changes(
+    stored: &PrincipalBinding,
+    policy: BTreeMap<String, String>,
+) -> PrincipalBindingChanges {
+    PrincipalBindingChanges {
+        name: stored.name.clone(),
+        profile: stored.profile,
+        claim_match_policy: policy,
+        status: stored.status,
+    }
+}
+
+/// `stored`'s policy without `claims`.
+fn dropped(stored: &PrincipalBinding, claims: &[&str]) -> BTreeMap<String, String> {
+    let mut policy = stored.claim_match_policy.clone();
+    for claim in claims {
+        assert!(policy.remove(*claim).is_some(), "{claim} is not stored");
+    }
+    policy
+}
+
+/// Every update of the stored [`with_optional`] binding that removes
+/// predicates: each optional one, both, `repository` while disabling the
+/// binding (not disable-only, so not exempt), and a move to
+/// `generic_production` with only `sub`, which drops every GitHub
+/// predicate (the profile change of the module docs' known gaps).
+fn removals(stored: &PrincipalBinding) -> Vec<(&'static str, PrincipalBindingChanges)> {
+    vec![
+        (
+            "repository removed",
+            policy_changes(stored, dropped(stored, &[REPOSITORY])),
+        ),
+        (
+            "job_workflow_ref removed",
+            policy_changes(stored, dropped(stored, &[JOB_WORKFLOW_REF])),
+        ),
+        (
+            "both optional predicates removed",
+            policy_changes(stored, dropped(stored, &[REPOSITORY, JOB_WORKFLOW_REF])),
+        ),
+        (
+            "repository removed while disabling",
+            PrincipalBindingChanges {
+                status: Status::Disabled,
+                ..policy_changes(stored, dropped(stored, &[REPOSITORY]))
+            },
+        ),
+        (
+            "moved to generic_production with only sub",
+            PrincipalBindingChanges {
+                profile: BindingProfile::GenericProduction,
+                ..policy_changes(stored, GENERIC.complete())
+            },
+        ),
+    ]
+}
+
+/// An audit event as stored, without its generated ID: actor, action,
+/// object, revisions, outcome, and its time in microseconds after
+/// [`at`]`(0)`.
+type Event = (
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+    String,
+    i64,
+);
+
+fn event(
+    actor: &str,
+    action: &str,
+    object_id: &str,
+    revisions: (Option<i64>, Option<i64>),
+    outcome: &str,
+    micros: u64,
+) -> Event {
+    (
+        AuditActor::Operator(actor.into()).canonical_json(),
+        action.into(),
+        object_id.into(),
+        revisions.0,
+        revisions.1,
+        outcome.into(),
+        i64::try_from(micros).unwrap(),
+    )
+}
+
+/// The events after the sequence `head`, in chain order. Read-only SQL:
+/// the registry reads no audit event back.
+async fn events_after(pool: &PgPool, head: i64) -> Vec<Event> {
+    sqlx::query_as(
+        "SELECT actor, action, object_id, previous_revision, new_revision, outcome, \
+         (extract(epoch FROM timestamp) * 1000000)::bigint - $2 \
+         FROM audit_event WHERE sequence > $1 ORDER BY sequence",
+    )
+    .bind(head)
+    .bind(i64::try_from(T0).unwrap())
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Everything a refused write must leave as it was: the tenant's bindings
+/// (every column), every operation and every audit event, each as the
+/// text of its whole row, the audit head, and every table's fingerprint
+/// (`security::ledger`). Read-only SQL for the operations and events, which
+/// the registry does not list.
+async fn written(
+    pool: &PgPool,
+) -> (
+    Vec<PrincipalBinding>,
+    Vec<String>,
+    Vec<String>,
+    i64,
+    Fingerprint,
+) {
+    let rows = |table: &str, order: &str| {
+        format!("SELECT to_jsonb(t)::text FROM {table} AS t ORDER BY {order}")
+    };
+    let operations: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(rows("administrative_operation", "id")))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let events: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(rows("audit_event", "sequence")))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    (
+        listed(pool).await,
+        operations,
+        events,
+        audit_head(pool).await,
+        fingerprint(pool).await,
+    )
+}
+
+/// The operation `id`, read under its lock in a transaction rolled back.
+async fn operation(pool: &PgPool, id: &str) -> AdministrativeOperation {
+    let mut transaction = pool.begin().await.unwrap();
+    let row = lock_administrative_operation(&mut transaction, id)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no operation {id}"));
+    transaction.rollback().await.unwrap();
+    row
+}
+
+/// The registry refusal inside an audited write's error.
+#[track_caller]
+fn registry_error<T: Debug>(result: Result<T, AdminWriteError>) -> Result<T, RegistryError> {
+    match result {
+        Err(AdminWriteError::Registry(err)) => Err(err),
+        other => panic!("expected AdminWriteError::Registry: {other:?}"),
+    }
+}
+
+/// `result` is the error whose `Debug` is `expected` (fixed text per
+/// variant: neither error prints a value of the request).
+#[track_caller]
+fn refused<T: Debug, E: Debug>(result: Result<T, E>, expected: &str) {
+    match result {
+        Ok(value) => panic!("expected {expected}, got Ok({value:?})"),
+        Err(err) => assert_eq!(format!("{err:?}"), expected),
+    }
+}
+
+/// A grant naming `binding`, so that selection and matching show what its
+/// stored policy admits.
+async fn grant_for(pool: &PgPool, binding: &PrincipalBinding) {
+    registry::test_support::create_service_grant(
+        pool,
+        &NewServiceGrant {
+            id: "grt_release".into(),
+            tenant_id: TENANT.into(),
+            name: "release".into(),
+            actor_principal_id: ACTOR.into(),
+            target_service_id: None,
+            mode: GrantMode::Direct,
+            scopes: strings(&["deploy"]),
+            default_scopes: None,
+            resource_constraints: JsonObject::new(),
+            max_ttl: 300,
+            valid_until: None,
+            status: Status::Enabled,
+            activation_state: ActivationState::NotRequired,
+            allowed_binding_ids: vec![binding.id.clone()],
+            resource_server_ids: vec![],
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// The binding (ID and revision) that the grant's selection matches for
+/// verified claims carrying the binding's required predicates, both
+/// optional ones with the stored values but `repository` set to
+/// `repository`, and GitHub's `sub`: `None` while the binding still pins
+/// another `repository`.
+async fn matched_for(pool: &PgPool, repository: &str) -> Option<(String, i64)> {
+    let selection = select_grant(
+        pool,
+        TENANT,
+        "grt_release",
+        GITHUB_SOURCE,
+        GrantMode::Direct,
+    )
+    .await
+    .unwrap();
+    let mut claims = with_optional();
+    claims.insert(REPOSITORY.into(), repository.into());
+    claims.insert(
+        "sub".into(),
+        "repo:acme/renamed:environment:production".into(),
+    );
+    match_binding(&selection.eligible_bindings, &Evidence::new(claims))
+        .map(|binding| (binding.id.clone(), binding.revision))
+}
+
+/// Without the widening acknowledgement, every predicate removal is
+/// refused with `WideningNotAcknowledged` and writes nothing, by a
+/// `trust_admin` alone or one who also holds instance `security_admin`,
+/// with the gate off and on; acknowledged, a removal at another revision
+/// than the stored one is `StaleRevision` and writes nothing too.
+#[tokio::test]
+async fn a37_neg_optional_predicate_removal_without_widening_approval_refused() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let stored = flow.create("release", GITHUB, with_optional()).await;
+    for gate in [false, true] {
+        if gate {
+            flow.gate_on().await;
+        }
+        let before = written(pool).await;
+        for (label, changes) in removals(&stored) {
+            for key in [TRUST_KEY, BOTH_KEY] {
+                refused(
+                    flow.update(key, (&stored.id, stored.revision), &changes, false, at(10))
+                        .await,
+                    "WideningNotAcknowledged",
+                );
+                assert_eq!(written(pool).await, before, "{label}, gate {gate}");
+            }
+            for expected in [stored.revision - 1, stored.revision + 1] {
+                let result = flow
+                    .update(TRUST_KEY, (&stored.id, expected), &changes, true, at(10))
+                    .await;
+                assert!(
+                    matches!(registry_error(result), Err(RegistryError::StaleRevision)),
+                    "{label} at {expected}, gate {gate}"
+                );
+                assert_eq!(written(pool).await, before, "{label}, gate {gate}");
+            }
+        }
+    }
+    assert_unchanged(pool, &stored).await;
+    flow.db.drop([flow.pool]).await;
+}
+
+/// With the gate off, a removal that carries the acknowledgement and the
+/// stored revision applies at once: the binding's next revision without
+/// the predicate, and one `principal_binding.update` event by the
+/// requester with both revisions and the outcome `success_widening`, and
+/// no operation. The grant's binding then matches a token of another
+/// repository, which it refused before: the removal widened it.
+#[tokio::test]
+async fn a37_pos_optional_predicate_removal_with_widening_approval_applies() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let stored = flow.create("release", GITHUB, with_optional()).await;
+    grant_for(pool, &stored).await;
+    assert_eq!(matched_for(pool, "acme/renamed").await, None);
+    let before = written(pool).await;
+
+    let changes = policy_changes(&stored, dropped(&stored, &[REPOSITORY]));
+    let result = flow
+        .update(
+            TRUST_KEY,
+            (&stored.id, stored.revision),
+            &changes,
+            true,
+            at(10),
+        )
+        .await;
+    let Ok(Gated::Applied(Audited { row, .. })) = result else {
+        panic!("not applied: {result:?}");
+    };
+    let want = PrincipalBinding {
+        claim_match_policy: dropped(&stored, &[REPOSITORY]),
+        revision: stored.revision + 1,
+        ..stored.clone()
+    };
+    assert_eq!(row, want);
+    assert_unchanged(pool, &want).await;
+    assert_eq!(
+        events_after(pool, before.3).await,
+        [event(
+            "adm_trust",
+            "principal_binding.update",
+            &stored.id,
+            (Some(stored.revision), Some(stored.revision + 1)),
+            "success_widening",
+            10,
+        )]
+    );
+    assert_eq!(written(pool).await.1, before.1, "no operation");
+    assert_eq!(
+        matched_for(pool, "acme/renamed").await,
+        Some((stored.id.clone(), stored.revision + 1))
+    );
+    flow.db.drop([flow.pool]).await;
+}
+
+/// With the gate on, an acknowledged removal by the tenant's `trust_admin`
+/// writes no binding: it is a pending `principal_binding_update` whose plan
+/// shows the approver the removal (`changed` and `prior`), with one
+/// `administrative_operation.create` event. A second, distinct instance
+/// `security_admin` approves it on the tenant's path: then, in one
+/// transaction, the binding's next revision without the predicate, the
+/// `administrative_operation.approve` event by the approver and the
+/// `principal_binding.update` event by the requester, the approve
+/// operation, and the pending operation consumed as `applied`.
+#[tokio::test]
+async fn a37_pos_gated_optional_predicate_removal_applies_once_a_second_security_admin_approves() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let stored = flow.create("release", GITHUB, with_optional()).await;
+    grant_for(pool, &stored).await;
+    flow.gate_on().await;
+    let head = audit_head(pool).await;
+
+    let new_policy = dropped(&stored, &[REPOSITORY]);
+    let changes = policy_changes(&stored, new_policy.clone());
+    let pending = flow.pending(TRUST_KEY, &stored, &changes, at(10)).await;
+    assert_eq!(
+        (pending.kind, pending.expected_revision, pending.expires_at),
+        (
+            OperationKind::PrincipalBindingUpdate,
+            stored.revision,
+            at(10 + DAY)
+        )
+    );
+    // Nothing of the binding is written, and it still refuses the token.
+    assert_unchanged(pool, &stored).await;
+    assert_eq!(matched_for(pool, "acme/renamed").await, None);
+    let row = operation(pool, &pending.id).await;
+    assert_eq!(
+        (
+            row.tenant_id.as_deref(),
+            row.actor_id.as_str(),
+            row.kind.as_str(),
+            row.expected_revision,
+            row.outcome.as_str(),
+            row.expires_at,
+            row.consumed_at,
+            row.revoked_at,
+        ),
+        (
+            Some(TENANT),
+            "adm_trust",
+            "principal_binding_update",
+            stored.revision,
+            "pending",
+            Some(at(10 + DAY)),
+            None,
+            None,
+        )
+    );
+    let policy_json = |policy: &BTreeMap<String, String>| serde_json::to_value(policy).unwrap();
+    assert_eq!(
+        Value::Object(row.immutable_plan.clone()),
+        json!({
+            "requester_credential_id": "crd_adm_trust",
+            "binding_id": stored.id,
+            "name": stored.name,
+            "profile": "github_production",
+            "claim_match_policy": policy_json(&new_policy),
+            "status": "enabled",
+            "changed": ["claim_match_policy"],
+            "prior": { "claim_match_policy": policy_json(&stored.claim_match_policy) },
+        })
+    );
+    let created = event(
+        "adm_trust",
+        "administrative_operation.create",
+        &pending.id,
+        (None, Some(1)),
+        "success",
+        10,
+    );
+    assert_eq!(
+        events_after(pool, head).await,
+        std::slice::from_ref(&created)
+    );
+
+    let scope = ApprovalScope::Tenant(TENANT);
+    let prepared = flow
+        .prepare(SEC_KEY, scope, &pending.id, at(19))
+        .await
+        .unwrap();
+    flow.approve(SEC_KEY, scope, &prepared, &pending, at(20))
+        .await
+        .unwrap();
+    let want = PrincipalBinding {
+        claim_match_policy: new_policy,
+        revision: stored.revision + 1,
+        ..stored.clone()
+    };
+    assert_unchanged(pool, &want).await;
+    assert_eq!(
+        events_after(pool, head).await,
+        [
+            created,
+            event(
+                "adm_sec",
+                "administrative_operation.approve",
+                &pending.id,
+                (Some(1), Some(2)),
+                "success",
+                20,
+            ),
+            event(
+                "adm_trust",
+                "principal_binding.update",
+                &stored.id,
+                (Some(stored.revision), Some(stored.revision + 1)),
+                "success",
+                20,
+            ),
+        ]
+    );
+    let row = operation(pool, &pending.id).await;
+    assert_eq!(
+        (
+            row.outcome.as_str(),
+            row.consumed_at,
+            row.revoked_at,
+            row.revision
+        ),
+        ("applied", Some(at(20)), None, 2)
+    );
+    let approval = operation(pool, &format!("appr_{}", pending.id)).await;
+    assert_eq!(
+        (
+            approval.tenant_id.as_deref(),
+            approval.actor_id.as_str(),
+            approval.kind.as_str(),
+            approval.approves_operation_id.as_deref(),
+            approval.audit_id,
+        ),
+        (
+            Some(TENANT),
+            "adm_sec",
+            "approve",
+            Some(pending.id.as_str()),
+            format!("evt_appr_{}", pending.id),
+        )
+    );
+    assert_eq!(
+        matched_for(pool, "acme/renamed").await,
+        Some((stored.id.clone(), stored.revision + 1))
+    );
+    flow.db.drop([flow.pool]).await;
+}
+
+/// With the gate on, the requester of a pending removal never approves it:
+/// one who also holds instance `security_admin` is `SelfApproval`, at the
+/// preparation and at the approve, and the tenant's `trust_admin` alone
+/// may approve nothing (`Unauthorized`); each writes nothing and leaves the
+/// operation pending, and `adm_sec` then approves it.
+#[tokio::test]
+async fn a37_neg_predicate_removal_cannot_be_self_approved() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let both = flow.create("release", GITHUB, with_optional()).await;
+    let trust = flow.create("deploy", GITHUB, with_optional()).await;
+    flow.gate_on().await;
+    let scope = ApprovalScope::Tenant(TENANT);
+    let mut requested = Vec::new();
+    for (key, admin, stored, refusal) in [
+        (BOTH_KEY, "adm_both", &both, "SelfApproval"),
+        (TRUST_KEY, "adm_trust", &trust, "Unauthorized"),
+    ] {
+        let changes = policy_changes(stored, dropped(stored, &[REPOSITORY]));
+        let pending = flow.pending(key, stored, &changes, at(10)).await;
+        assert_eq!(operation(pool, &pending.id).await.actor_id, admin);
+        let prepared = flow
+            .prepare(SEC_KEY, scope, &pending.id, at(11))
+            .await
+            .unwrap();
+        let before = written(pool).await;
+        refused(flow.prepare(key, scope, &pending.id, at(12)).await, refusal);
+        refused(
+            flow.approve(key, scope, &prepared, &pending, at(13)).await,
+            refusal,
+        );
+        assert_eq!(written(pool).await, before, "{admin}");
+        let row = operation(pool, &pending.id).await;
+        assert_eq!(
+            (row.outcome.as_str(), row.consumed_at, row.revoked_at),
+            ("pending", None, None),
+            "{admin}"
+        );
+        requested.push((admin, stored, pending, prepared));
+    }
+    assert_unchanged(pool, &both).await;
+    assert_unchanged(pool, &trust).await;
+
+    // A second security_admin may.
+    for (admin, stored, pending, prepared) in requested {
+        let head = audit_head(pool).await;
+        flow.approve(SEC_KEY, scope, &prepared, &pending, at(20))
+            .await
+            .unwrap();
+        assert_unchanged(
+            pool,
+            &PrincipalBinding {
+                claim_match_policy: dropped(stored, &[REPOSITORY]),
+                revision: stored.revision + 1,
+                ..stored.clone()
+            },
+        )
+        .await;
+        let actors: Vec<(String, String)> = events_after(pool, head)
+            .await
+            .into_iter()
+            .map(|(actor, action, ..)| (actor, action))
+            .collect();
+        assert_eq!(
+            actors,
+            [
+                (
+                    AuditActor::Operator("adm_sec".into()).canonical_json(),
+                    "administrative_operation.approve".into()
+                ),
+                (
+                    AuditActor::Operator(admin.into()).canonical_json(),
+                    "principal_binding.update".into()
+                ),
+            ]
+        );
+    }
+    flow.db.drop([flow.pool]).await;
+}
+
+/// Through the audited writers, with the gate off and on, a binding create
+/// without a required predicate or with it empty, and an update that drops
+/// or empties one, are refused with the registry's `RequiredPredicate`
+/// before anything is written: with the gate on, at the request, so no
+/// operation is queued for an approver to apply. Without the
+/// acknowledgement the gate's refusal comes first (the pending path's
+/// order: the gate, then the predicates), writing nothing either.
+#[tokio::test]
+async fn a37_neg_required_predicate_removed_through_the_audited_write_refused() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let mut stored = Vec::new();
+    for template in TEMPLATES {
+        let name = format!("release-{}", template.name);
+        stored.push((
+            template,
+            flow.create(&name, template, template.complete()).await,
+        ));
+    }
+    for gate in [false, true] {
+        if gate {
+            flow.gate_on().await;
+        }
+        let before = written(pool).await;
+        for (template, binding) in &stored {
+            for (claim, _) in template.required {
+                for (policy, problem) in [
+                    (template.without(claim), "missing"),
+                    (template.emptied(claim), "empty"),
+                ] {
+                    let label = format!("{} {claim} {problem}, gate {gate}", template.name);
+                    let changes = policy_changes(binding, policy.clone());
+                    for key in [TRUST_KEY, BOTH_KEY] {
+                        let at_stored = (binding.id.as_str(), binding.revision);
+                        assert_refused(
+                            registry_error(
+                                flow.update(key, at_stored, &changes, true, at(10)).await,
+                            ),
+                            &[claim],
+                            template.name,
+                            problem,
+                        );
+                        refused(
+                            flow.update(key, at_stored, &changes, false, at(10)).await,
+                            "WideningNotAcknowledged",
+                        );
+                        assert_eq!(written(pool).await, before, "update: {label}");
+                    }
+                    let new = BindingCreate {
+                        name: format!("incomplete-{}", template.name),
+                        trust_source_id: template.source.into(),
+                        profile: template.profile,
+                        claim_match_policy: policy,
+                        workload_principal_id: ACTOR.into(),
+                        status: Status::Enabled,
+                    };
+                    assert_refused(
+                        registry_error(flow.try_create(&new, true, at(10)).await),
+                        &[claim],
+                        template.name,
+                        problem,
+                    );
+                    assert_eq!(written(pool).await, before, "create: {label}");
+                }
+            }
+        }
+    }
+    for (_, binding) in &stored {
+        assert_unchanged(pool, binding).await;
+    }
+    flow.db.drop([flow.pool]).await;
 }
