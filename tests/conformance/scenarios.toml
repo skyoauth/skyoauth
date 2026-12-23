@@ -1997,6 +1997,20 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_no_flagged_use_event_on_a_pending_a_refused_or_a_bootstrap_write",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_policy_refuses_every_key_entry_with_policy_unavailable",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_stored_blocked_policy_refuses_the_policy_dependent_writes",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_each_key_takes_each_state_and_unset_or_empty_is_every_key_allowed",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_malformed_setting_is_refused_naming_only_the_variable",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_refusing_ed25519_and_p256_or_every_key_leaves_nothing_usable",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_refusing_ed25519_alone_or_one_rsa_size_leaves_something_usable",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_move_out_of_refused_flagged_included_widens_exactly_that_key",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_flagged_to_allowed_and_every_narrowing_widen_nothing",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_the_acknowledgement_is_the_event_or_initial_then_both_canonical_texts",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_stored_text_that_is_not_canonical_reads_as_no_policy",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_a_2048_bit_modulus_is_rsa2048_and_2049_to_8192_bits_rsa_on_upload_and_stored",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_2047_bit_modulus_is_refused_by_the_size_floor_not_the_policy",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_refused_key_is_refused_for_upload_with_its_typed_error",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_under_a_refused_key_every_other_key_is_still_accepted_for_upload",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_rs256_and_ps256_name_both_rsa_sizes_so_refusing_rsa2048_alone_keeps_them",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_an_enrollment_of_a_refused_identity_key_is_refused_and_of_the_other_key_is_not",
 ]
 
 [[scenario]]
