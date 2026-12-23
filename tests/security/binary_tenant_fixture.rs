@@ -9,7 +9,10 @@
 //! [`super::a22_binary_egress`] (the egress allowlist writes with the gate
 //! on); and A04's [`super::a04_binary`] and [`super::a04_binary_refusals`]
 //! (the keyset rotation, with the records of a rotation added). A helper
-//! module with no tests of its own, not a scenario.
+//! module with no tests of its own, not a scenario. Its seeders of keysets
+//! and keyset versions with the registry's bare writers ([`seed_keyset`],
+//! [`seed_version`]) are also those of [`super::a22_binary_keyset_reads`]
+//! and [`super::a22_binary_writes_conflicts`].
 //!
 //! **The stage** ([`tenancy`]): `ten_a` and `ten_b`, the enabled
 //! `oidc_discovery` egress entry the sources' `discovery_url` needs and the
@@ -38,9 +41,10 @@ use skyoauth_service::{
         INSTANCE_OPERATION, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, TENANT_OPERATION,
         TRUST_SOURCE,
     },
+    jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::registry::{
         self, AdminRole, AdminRoleBindingChanges, AuditActor, EgressPurpose, NewAdminRoleBinding,
-        NewEgressAllowlistEntry, NewTenant, NewTrustKeyset, Status,
+        NewEgressAllowlistEntry, NewTenant, NewTrustKeyset, NewTrustKeysetVersion, Status,
     },
 };
 
@@ -62,7 +66,7 @@ pub(super) const KEYSET: &str = "ks_a1";
 /// The destination of the enabled `oidc_discovery` egress entry.
 pub(super) const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 /// The public Ed25519 key of the keyset versions (`security::a05_wire`'s).
-const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+pub(super) const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 
 /// The widening hint after a `widening_not_acknowledged` refusal.
 const WIDENING_HINT: &str =
@@ -74,6 +78,60 @@ pub(super) const REQUESTED: [&str; 3] = [
     "audit_chain_head",
     "audit_event",
 ];
+
+/// Writes the keyset `keyset` of `tenant`, enabled, with the registry's
+/// bare writer.
+pub(super) async fn seed_keyset(stage: &Stage, tenant: &str, keyset: &str) {
+    registry::test_support::create_trust_keyset(
+        &stage.pool,
+        &NewTrustKeyset {
+            id: keyset.into(),
+            tenant_id: tenant.into(),
+            name: format!("keyset-{keyset}"),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Writes, with the registry's bare writer and no check of the service's,
+/// the version `id` of `tenant`'s `keyset`: `jwks` (validated as a key set
+/// first), effective from the bootstrap, enabled for 30 days when
+/// `enabled`, else disabled with no expiry, with `provenance` (an object).
+pub(super) async fn seed_version(
+    stage: &Stage,
+    (tenant, keyset, id): (&str, &str, &str),
+    jwks: &Value,
+    enabled: bool,
+    provenance: Value,
+) {
+    let keys = validate_keyset(jwks, &KNOWN_ALGORITHMS).unwrap();
+    let Value::Object(provenance) = provenance else {
+        panic!("a provenance object: {provenance}")
+    };
+    let (status, expires_at) = if enabled {
+        (Status::Enabled, Some(at(30 * 86_400)))
+    } else {
+        (Status::Disabled, None)
+    };
+    registry::test_support::create_trust_keyset_version(
+        &stage.pool,
+        &NewTrustKeysetVersion {
+            id: id.into(),
+            tenant_id: tenant.into(),
+            keyset_id: keyset.into(),
+            public_jwks: serde_json::from_str(keys.public_json()).unwrap(),
+            fingerprint: keys.fingerprint().as_str().into(),
+            effective_at: at(0),
+            expires_at,
+            status,
+            provenance,
+        },
+    )
+    .await
+    .unwrap();
+}
 
 /// The stage, the three workstations and the `--body` files.
 pub(super) struct Tenancy {

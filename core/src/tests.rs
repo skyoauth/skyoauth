@@ -2,10 +2,15 @@
 //! specifications beside the code; these cases check that the specifications
 //! say what the requirements do.
 
+mod approval;
+
 use core::any::TypeId;
 
 use crate::binding::{Binding, Claim, select_binding};
-use crate::opaque::{BindingId, ClaimName, ClaimValue, Revision, ScopeToken};
+use crate::opaque::{
+    AdminId, BindingId, ClaimName, ClaimValue, Digest, GrantId, GrantName, OperationId,
+    PrincipalId, ResourceServerId, Revision, ScopeToken, TenantId,
+};
 use crate::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
 use crate::scope::{ScopeCeilings, ScopeRequest, resolve_scopes};
 
@@ -140,10 +145,18 @@ fn a_token_byte_is_visible_ascii_but_quote_and_backslash() {
 #[test]
 fn each_identity_is_its_own_type() {
     let kinds = [
+        TypeId::of::<AdminId>(),
         TypeId::of::<BindingId>(),
         TypeId::of::<ClaimName>(),
         TypeId::of::<ClaimValue>(),
+        TypeId::of::<Digest>(),
+        TypeId::of::<GrantId>(),
+        TypeId::of::<GrantName>(),
+        TypeId::of::<OperationId>(),
+        TypeId::of::<PrincipalId>(),
+        TypeId::of::<ResourceServerId>(),
         TypeId::of::<ScopeToken>(),
+        TypeId::of::<TenantId>(),
     ];
     for (at, kind) in kinds.iter().enumerate() {
         assert!(

@@ -8,6 +8,7 @@
 #   PATH REASON
 crate::binding::names spec: the claim names of a policy
 crate::bytes::lex_lt spec: the byte-wise order
+crate::bytes::lex_lt_irreflexive proof: no string is before itself
 crate::bytes::lex_lt_transitive proof: the order is transitive
 crate::bytes::strictly_sorted spec: strictly ascending byte-wise
 crate::opaque::views spec: the bytes of each string of a list

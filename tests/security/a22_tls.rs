@@ -41,9 +41,8 @@
 //! runtime; each exchange's connection is closed before the listener is
 //! stopped, and the stop joins its task (no sleep).
 //!
-//! **A22 partial: no claim.** Like the wire tests, these are registered
-//! (by the test session) on A22's planned M1a stage and count for nothing
-//! until it says otherwise.
+//! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
+//! `implemented`: these tests are part of its evidence.
 
 use std::{future::Future, sync::Arc};
 

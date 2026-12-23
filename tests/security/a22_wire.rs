@@ -4,10 +4,10 @@
 //! verified peer identity, matched to a registered, usable credential with
 //! the needed role, reads (tasks §8; T13.1, T13.6; D5 of tasks §13).
 //!
-//! **A22 partial: these tests are no claim, and A22's M1a stage stays
-//! `planned`, with no stamp.** They are registered on that planned stage,
-//! beside the registry-slice tests of [`super::a22`], so they are no
-//! evidence for it: the reporter lists their results as not counted.
+//! **A22 M1a.** These tests are registered on A22's M1a stage (scope
+//! `operator`), which is `implemented`, beside the registry-slice tests
+//! of [`super::a22`]; with them and the TLS and binary tests they are its
+//! evidence.
 //!
 //! **What they prove, and what they do not.** They drive the router with
 //! `tower::ServiceExt::oneshot` through

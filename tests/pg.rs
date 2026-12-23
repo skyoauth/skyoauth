@@ -39,7 +39,8 @@
 //! head, which a refusal must leave as they were. `security::tls_fixture`
 //! is a helper module of the A22, A48 and A49 tests over real mutual TLS
 //! (`security::a22_tls`, `security::a22_tls_writes`,
-//! `security::a22_tls_write_refusals`, `security::a48_tls`,
+//! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
+//! `security::a48_tls`,
 //! `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
@@ -57,9 +58,10 @@
 //! `security::binary_tenant_fixture` (the same targets) is the stage of the
 //! A22 tests of a tenant's writes with the built `skyoauth-operator`
 //! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
-//! `_policy` and `security::a22_binary_egress`), and of the A04 tests with
-//! it (`security::a04_binary` and `security::a04_binary_refusals`, which
-//! add the records of a rotation): the tenants, the seeded egress entry and
+//! `_policy`, `_conflicts`, `_tenant_modes`, `security::a22_binary_egress`
+//! and `security::a22_binary_keyset_reads`), and of the A04 tests with it
+//! (`security::a04_binary` and `security::a04_binary_refusals`, which add
+//! the records of a rotation): the tenants, the seeded egress entry and
 //! keyset, the operators' workstations and the gate turned on through the
 //! binaries. None of them is a scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
@@ -197,6 +199,8 @@ mod security {
     mod a22;
     #[path = "a22_tls.rs"]
     mod a22_tls;
+    #[path = "a22_tls_claims.rs"]
+    mod a22_tls_claims;
     // Runs the built operator binary: the same targets as
     // `harness::local_client_round_trip`.
     #[cfg(all(
@@ -219,6 +223,16 @@ mod security {
     ))]
     #[path = "a22_binary_egress.rs"]
     mod a22_binary_egress;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary_keyset_reads.rs"]
+    mod a22_binary_keyset_reads;
     #[cfg(all(
         target_os = "linux",
         any(
@@ -287,6 +301,16 @@ mod security {
             target_arch = "riscv64"
         )
     ))]
+    #[path = "a22_binary_writes_conflicts.rs"]
+    mod a22_binary_writes_conflicts;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
     #[path = "a22_binary_writes_direct.rs"]
     mod a22_binary_writes_direct;
     #[cfg(all(
@@ -319,6 +343,16 @@ mod security {
     ))]
     #[path = "a22_binary_writes_tenant_keysets.rs"]
     mod a22_binary_writes_tenant_keysets;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary_writes_tenant_modes.rs"]
+    mod a22_binary_writes_tenant_modes;
     #[path = "a22_tls_write_refusals.rs"]
     mod a22_tls_write_refusals;
     #[path = "a22_tls_writes.rs"]
