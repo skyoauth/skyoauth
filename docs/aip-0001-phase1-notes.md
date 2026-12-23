@@ -47,6 +47,23 @@ sign-off applies.
   re-run verifies nothing yet exits 0: the step 4 gate must cover both.
 - On 4 cores: source build and install about 5.5 min, clean verify 3 min.
 
+## Step 4 gate design (TEST, accepted 2026-12-23; design only)
+
+- New `verus-proof` job in `ci.yml` (ubuntu x86_64, every code change, not
+  required until the owner says); `scripts/ci/verus-gate.sh` and
+  `verus-pins.env`.
+- Lead ruling: build Verus from source at the pinned commit (no release
+  archive); Z3 from the hash-pinned PyPI wheel; no cache of built tools at
+  first.
+- Fresh target dir; verify, then focus with the flags; each must report
+  "N verified, 0 errors" with N at or above a committed floor.
+- Every body verified: compare the compiler's MIR listing of the ordinary
+  build with what Verus reports. Open: needs a spike once step 1 exists; the
+  weaker fallback needs a lead ruling.
+- Committed trusted-item list, equality required, target empty.
+- Two negative tests by patch on a copy (resolver outside `verus!`; unreviewed
+  `assume_specification`), each asserting its message.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
