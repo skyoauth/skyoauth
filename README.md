@@ -71,7 +71,8 @@ installed, the proof alone is:
 cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety
 ```
 
-A rerun over unchanged sources verifies nothing and still exits 0: check for
+The flags after `--` reach the crate alone, since Verus refuses to build
+`vstd` with `--no-cheating`. A rerun over unchanged sources verifies nothing and still exits 0: check for
 the `verification results::` lines.
 
 ### Database migrations

@@ -2,6 +2,21 @@
 //! (AIP-0001, "Keep identities distinct"), so that one cannot be passed for
 //! another. They are compared byte for byte and hold whatever the caller
 //! read; no constructor checks their content.
+//!
+//! A claim's value is a value:
+//!
+//! ```
+//! use skyoauth_core::opaque::{ClaimName, ClaimValue};
+//! let _: ClaimValue = ClaimValue::new(Vec::new());
+//! let _: ClaimName = ClaimName::new(Vec::new());
+//! ```
+//!
+//! and cannot be passed for its name:
+//!
+//! ```compile_fail,E0308
+//! use skyoauth_core::opaque::{ClaimName, ClaimValue};
+//! let _: ClaimName = ClaimValue::new(Vec::new());
+//! ```
 
 use core::marker::PhantomData;
 
