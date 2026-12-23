@@ -210,6 +210,9 @@ check (document an outside directory or check early). Temporary branch
   step; 200 ms flake risk in admin_http/write.rs serve-loop test.
   CODING docs: s7-admin-listener.md:619.
 
+- 19:41: merged #484 (e2b5d6f) and #483 (65bb92c). Open: #485 (TEST
+  cleanup), CODING's lookups core PR. Then the step-5 report.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
