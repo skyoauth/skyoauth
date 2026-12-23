@@ -2,13 +2,14 @@
 //! listener: `remote instance-security-policy get` and `update` of
 //! `docs/proposals/operator-cli-remote.md` ("S9b PR 3, the instance
 //! security policy commands, as built") in each mode of the deployment's
-//! `single_actor_mode`, on the stage of [`super::a22_binary_writes_tenant`]
+//! `single_actor_mode`, on the stage of [`super::binary_tenant_fixture`]
 //! ([`untoggled`]: the policy as bootstrapped, revision 1, the gate and the
 //! mode off; `OTHER` and `SECOND` instance `security_admin`s, `REQUESTER`
 //! `ten_a`'s `trust_admin`). The task row "Operator remote
 //! instance-security-policy: a real-router test for get and update" asks
-//! for these; [`super::a22_binary_writes_tenant`] has the toggle pending
-//! and approved with the mode off and `get --json`.
+//! for these. The toggle pending and approved with the mode off and
+//! `get --json` are here too, from the gate turned on through the binaries
+//! ([`tenancy`]).
 //!
 //! **The mode.** `single_actor_mode` is a read-only mirror of deployment
 //! configuration, never an online write (public-api, the policy row;
@@ -60,10 +61,10 @@ use skyoauth_service::{
 use super::{
     a22_binary::{Run, refused},
     a22_binary_operators::{printed, refused_with},
-    a22_binary_writes_tenant::{
-        OTHER, Tenancy, appended, event_of, plan, printed_json, unacknowledged, untoggled,
-    },
     a22_tls_writes::{INSTANCE_ID, SECOND},
+    binary_tenant_fixture::{
+        OTHER, Tenancy, appended, event_of, plan, printed_json, tenancy, unacknowledged, untoggled,
+    },
     ledger::{assert_unchanged, changed_tables, ledger},
 };
 
@@ -409,5 +410,67 @@ async fn a22_neg_the_binary_policy_get_and_update_without_the_instance_security_
     let (body, applied) = policy(&tenancy).await;
     assert_eq!(run, ok(printed(&body, &POLICY_MEMBERS, "applied")));
     assert_eq!(state(&applied), (json!(true), json!(true), json!(2)));
+    tenancy.finish().await;
+}
+
+/// The instance security policy through the binary. `get --json` prints
+/// the policy read's body byte for byte and `"result":"ok"` (the gate on at
+/// revision 2, from the stage's toggle through the binaries). The toggle
+/// off without `--acknowledge-widening` is exit 1 `widening_not_acknowledged`
+/// with the hint (public-api, the policy row: never "turn it off without
+/// `acknowledge_widening`"; the proposal's PR 3), the ledger unchanged;
+/// acknowledged, `OTHER`'s request is pending at revision 2 and `SECOND`'s
+/// approve prints the policy as read, the gate off at 3, changing the
+/// operation, audit and policy tables only. The toggle on again at 3 is
+/// pending and approved the same way (revision 4), and `get` reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_pos_the_binary_reads_and_toggles_the_instance_security_policy() {
+    let tenancy = tenancy().await;
+    let stage = &tenancy.stage;
+    let get = ["instance-security-policy", "get"];
+    let read = |run: Run, body: &str| {
+        let head = body.strip_suffix('}').unwrap();
+        let expected = format!("{head},\"result\":\"ok\"}}\n");
+        assert_eq!(
+            (run.code, run.stdout, run.stderr),
+            (0, expected, String::new())
+        );
+    };
+    let body = tenancy.raw(SECOND, INSTANCE_SECURITY_POLICY).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["revision"], 2);
+    read(tenancy.other.run(&get, &["--json"]), &body);
+
+    let before = ledger(&stage.pool).await;
+    let run = tenancy.other.run(
+        &["instance-security-policy", "update"],
+        &[
+            "--widening-second-approver",
+            "false",
+            "--expected-revision",
+            "2",
+        ],
+    );
+    assert_eq!(run, unacknowledged("instance-security-policy update"));
+    assert_unchanged(
+        "the unacknowledged toggle off",
+        &before,
+        &ledger(&stage.pool).await,
+    );
+
+    for (on, revision) in [(false, 2), (true, 3)] {
+        let before = ledger(&stage.pool).await;
+        tenancy.toggle(on, revision).await;
+        let body = tenancy.raw(SECOND, INSTANCE_SECURITY_POLICY).await;
+        assert_eq!(
+            changed_tables(&before, &ledger(&stage.pool).await),
+            [
+                "administrative_operation",
+                "audit_chain_head",
+                "audit_event",
+                "instance_security_policy"
+            ]
+        );
+        read(tenancy.approver.run(&get, &["--json"]), &body);
+    }
     tenancy.finish().await;
 }

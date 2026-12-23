@@ -18,7 +18,7 @@
 //! instance, whose `widening_second_approver` is off, `FIRST` and `SECOND`
 //! instance `security_admin`s and [`AUDITOR`] an instance `auditor`, so an
 //! acknowledged create or enable applies at once. With the gate on
-//! ([`tenancy`], [`super::a22_binary_writes_tenant`]'s): `OTHER` and `SECOND`
+//! ([`tenancy`], [`super::binary_tenant_fixture`]'s): `OTHER` and `SECOND`
 //! instance `security_admin`s, `ten_a`'s `trust_admin` `REQUESTER`, the gate
 //! turned on through the binaries, and the seeded enabled `oidc_discovery`
 //! entry of [`DISCOVERY`]; an acknowledged create or enable is pending,
@@ -67,8 +67,8 @@ use skyoauth_service::{
 use super::{
     a22_binary::{Run, Workstation, refused},
     a22_binary_writes::{approve, outcome, refusal, review, workstation},
-    a22_binary_writes_tenant::{DISCOVERY, OTHER, plan, printed_json, tenancy, unacknowledged},
     a22_tls_writes::{FIRST, SECOND, Stage, assert_ok, stage},
+    binary_tenant_fixture::{DISCOVERY, OTHER, plan, printed_json, tenancy, unacknowledged},
     ledger::{assert_unchanged, changed_tables, ledger},
     tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
 };
