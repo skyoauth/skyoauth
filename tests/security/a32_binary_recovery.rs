@@ -43,8 +43,9 @@ async fn a32_neg_a_replayed_recovery_through_the_binary_is_not_restorable() {
     let first = stage.first_bootstrap();
     let ids = stage.bootstrap(&first).await;
     let issue = stage.issue(&stage.leaf_spki(NEW_LEAF), CLIENT_CA_2_REF, NEW_SEED, 1);
-    // A third recovery key, so that only the retired epoch can refuse it: the
-    // first restore makes NEW_SEED the current key.
+    // A third recovery key: the first restore makes NEW_SEED the current key.
+    // That restore advances the epoch and the expected revision together, so
+    // this challenge is stale in both; the test does not say which refuses it.
     let stale = stage.issue(&stage.leaf_spki(STRANGER), CLIENT_CA_REF, THIRD_SEED, 1);
     let response = stage.sign(&issue, SEED);
     stage.restore(

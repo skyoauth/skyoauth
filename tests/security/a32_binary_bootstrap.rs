@@ -143,8 +143,9 @@ impl Gate {
 async fn a32_neg_concurrent_binary_bootstraps_across_replicas_have_one_winner() {
     const CLIENTS: u8 = 8;
     for round in 0..2u8 {
-        let db = TestDb::create().await;
-        let pools = [db.pool().await, db.pool().await];
+        let mut db = TestDb::create().await;
+        let pool = db.pool().await;
+        let pools = [db.runtime_pool(4).await.1, db.runtime_pool(4).await.1];
         let clock = TestClock::new();
         let replicas = [
             Server::start_with_seed(&pools[0], &clock, 1).await,
@@ -160,7 +161,7 @@ async fn a32_neg_concurrent_binary_bootstraps_across_replicas_have_one_winner() 
                 recovery_public_key: recovery_key(recovery_seed(n)),
             })
             .collect();
-        let empty = ledger(&pools[0]).await;
+        let empty = ledger(&pool).await;
         let gate = Gate::start(
             usize::from(CLIENTS),
             replicas
@@ -203,14 +204,14 @@ async fn a32_neg_concurrent_binary_bootstraps_across_replicas_have_one_winner() 
             ids.printed(&requests[winner].instance_id),
             "round {round}"
         );
-        assert_only_bootstrap(&pools[0], &empty, &ids, &requests[winner]).await;
+        assert_only_bootstrap(&pool, &empty, &ids, &requests[winner]).await;
         for (at, request) in requests.iter().enumerate() {
             if at == winner {
                 continue;
             }
             for role in ROLES {
                 assert_eq!(
-                    authorize(&pools[0], &request.credential_spki, role).await,
+                    authorize(&pool, &request.credential_spki, role).await,
                     None,
                     "round {round}: loser {at}: {role}"
                 );
@@ -219,7 +220,8 @@ async fn a32_neg_concurrent_binary_bootstraps_across_replicas_have_one_winner() 
         let [first, second] = replicas;
         first.stop().await;
         second.stop().await;
-        db.drop(pools).await;
+        let [first_pool, second_pool] = pools;
+        db.drop([pool, first_pool, second_pool]).await;
     }
 }
 
@@ -356,12 +358,12 @@ async fn a32_neg_a_closed_bootstrap_is_not_reopened_through_the_binary() {
     assert_stays_closed(&stage, &socket, &first, "does_not_match", 4).await;
 
     // A new transport on a fresh pool of the same database.
-    let pool = stage.db.pool().await;
+    let (_, pool) = stage.db.runtime_pool(4).await;
     let server = Server::start(&pool, &stage.clock).await;
     let socket = server.path().to_path_buf();
     let old = std::mem::replace(&mut stage.server, server);
     old.stop().await;
-    let old_pool = std::mem::replace(&mut stage.pool, pool);
+    let old_pool = std::mem::replace(&mut stage.socket_pool, pool);
     old_pool.close().await;
     assert_stays_closed(&stage, &socket, &first, "does_not_match", 5).await;
     let state = stage.state();

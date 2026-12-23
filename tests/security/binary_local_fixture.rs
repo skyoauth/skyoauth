@@ -151,8 +151,11 @@ impl Drop for Dir {
 /// and the operator's workstation for the local commands.
 pub(super) struct Stage {
     pub(super) db: TestDb,
+    /// The owner's pool, for setup, the ledger and the registry's reads.
     pub(super) pool: PgPool,
-    /// The admin listener's own pool.
+    /// The socket transport's own pool, of the runtime login.
+    pub(super) socket_pool: PgPool,
+    /// The admin listener's own pool, of the runtime login.
     pub(super) served_pool: PgPool,
     pub(super) clock: Arc<TestClock>,
     pub(super) server: Server,
@@ -162,16 +165,18 @@ pub(super) struct Stage {
 }
 
 pub(super) async fn stage() -> Stage {
-    let db = TestDb::create().await;
+    let mut db = TestDb::create().await;
     let pool = db.pool().await;
     let clock = TestClock::new();
-    let server = Server::start(&pool, &clock).await;
-    let served_pool = db.pool_with_max_connections(4).await;
+    let (_, socket_pool) = db.runtime_pool(4).await;
+    let server = Server::start(&socket_pool, &clock).await;
+    let (_, served_pool) = db.runtime_pool(4).await;
     let listener = ServedListener::start(&served_pool, DEFAULT_BUNDLES).await;
     let local = Local::new(&server);
     Stage {
         db,
         pool,
+        socket_pool,
         served_pool,
         clock,
         server,
@@ -461,7 +466,9 @@ impl Stage {
     pub(super) async fn finish(self) {
         self.listener.stop().await;
         self.server.stop().await;
-        self.db.drop([self.pool, self.served_pool]).await;
+        self.db
+            .drop([self.pool, self.socket_pool, self.served_pool])
+            .await;
     }
 }
 
