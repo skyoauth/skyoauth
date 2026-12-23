@@ -598,10 +598,12 @@ until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
    versions. Verify the production sources and features. Review the Verus guidance
    on [trusted assumptions][trusted-assumptions] and
    [unverified callers][unverified-callers]. Run `--no-cheating` and
-   `-V check-api-safety` on the pilot with the
-   [README's command](../README.md#verified-core), which verifies `vstd` too
-   and passes both flags to the crate alone: Verus refuses to build `vstd`
-   with `--no-cheating` (`--is-vstd` is not allowed with it).
+   `-V check-api-safety` on the pilot in one command,
+   `cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety`,
+   which verifies `vstd` too and passes both flags to the crate alone: Verus
+   refuses to build `vstd` with `--no-cheating` (`--is-vstd` is not allowed
+   with it). CI runs it in the proof gate
+   ([README](../README.md#verified-core)).
    [Verification is opt-in][verus-coverage].
    Independently enumerate every executable function and method in the
    production build of `skyoauth-core`, including macro expansions. Match

@@ -1,12 +1,11 @@
 Negative test of the Verus proof gate: -V check-api-safety reaches the crate.
 A public function with a precondition can be called outside it by unverified code.
 expect: error: safe API violation: `requires` clause is nontrivial for function `skyoauth_core::bytes::equal`
-
 diff --git a/core/src/bytes.rs b/core/src/bytes.rs
-index 28e2535..5664b70 100644
+index 4a3bc1b..d06c0fc 100644
 --- a/core/src/bytes.rs
 +++ b/core/src/bytes.rs
-@@ -120,6 +120,8 @@ pub fn compare(a: &[u8], b: &[u8]) -> (order: Order)
+@@ -114,6 +114,8 @@ pub fn compare(a: &[u8], b: &[u8]) -> (order: Order)
  
  /// Whether `a` and `b` are the same bytes.
  pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)

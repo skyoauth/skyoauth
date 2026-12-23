@@ -22,27 +22,37 @@
 #
 # gate: checks the tools' versions against the pins, builds the body lister
 # (verus-gate/body-lister, rustc_private, no dependency), and runs these on
-# a copy of the working tree (tracked and untracked, not ignored, files):
+# a copy of the working tree (tracked and untracked, not ignored, files);
+# verus-gate/check.py's docstring lists its checks:
 #
-#   1. In a new, empty CARGO_TARGET_DIR, one run that verifies vstd and the
+#   1. Before cargo reads the tree: `check.py manifests` (cargo
+#      configuration, [patch], trusted crates, core/Cargo.toml). Then
+#      `cargo metadata --locked` and `check.py metadata` (a lib target
+#      alone, the dependency closure equal to CORE_DEPENDENCIES). If either
+#      fails, nothing is built.
+#   2. In a new, empty CARGO_TARGET_DIR, one run that verifies vstd and the
 #      crate, the crate with --no-cheating and -V check-api-safety:
 #        cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots \
 #          -- --no-cheating -V check-api-safety --output-json --time --log vir
 #      `cargo verus verify` cannot pass --no-cheating to vstd (it refuses
 #      `--is-vstd` with it), so the flags go to the root crate alone.
-#   2. The body lister over an ordinary `cargo check` of the same crate.
-#   3. verus-gate/check.py over both outputs (its docstring lists the
-#      checks): every built body is verified, under its name and from the
-#      same span; the trusted items equal core/trusted-items.txt; the cfg
-#      source rule; the verified count is at least VERIFIED_FLOOR. A run
-#      that verifies nothing (all cached) exits 0 and prints no JSON, which
-#      check.py fails.
-#   4. Each negative test, verus-gate/negative/NAME.patch: a fresh copy, the
+#   3. The body lister over an ordinary `cargo check` of the same crate.
+#   4. `check.py proof` over both outputs: every built body is verified,
+#      under its name and from the same span; the trusted items equal
+#      core/trusted-items.txt; the source files and the source rule; the
+#      verified count is at least VERIFIED_FLOOR. A run that verifies
+#      nothing (all cached) exits 0 and prints no JSON, which check.py
+#      fails.
+#   5. Each negative test, verus-gate/negative/NAME.patch: a fresh copy, the
 #      patch applied (a patch that no longer applies fails the gate), steps
-#      1 to 3 again (reusing step 1's target directory, so vstd is not
+#      1 to 4 again (reusing step 2's target directory, so vstd is not
 #      verified again), which must fail, with the text of the patch's one
 #      `expect:` header line in Verus's stderr or check.py's output. The
-#      unmodified copy is step 1's.
+#      unmodified copy is step 2's.
+#
+# Python runs isolated (-I) and every command that is not about the tree
+# runs outside it, so that nothing in the tree is imported or configures
+# cargo before check.py has read it.
 #
 # Verus at the pinned commit: -V check-api-safety panics on a derived Clone
 # or PartialEq inside verus! (vir/src/safe_api.rs) and rejects calling a
@@ -70,8 +80,9 @@ timed() { # LABEL COMMAND...: runs COMMAND, reports its wall time, returns its s
 
 [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || die "Linux x86_64 only (the pinned Z3 wheel)"
 
-install_rust() {
-  rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component "$RUST_COMPONENTS"
+install_rust() { # DIR
+  (cd "$1" && rustup toolchain install "$RUST_TOOLCHAIN" --no-self-update --profile minimal \
+    --component "$RUST_COMPONENTS")
 }
 
 install_z3() { # DIR
@@ -79,17 +90,17 @@ install_z3() { # DIR
   version=$(printf '%s' "$Z3_WHEEL" | cut -d- -f2)
   tag=${Z3_WHEEL#z3_solver-"$version"-}
   tag=${tag%.whl}
-  python3 -m venv "$1/z3"
+  (cd "$1" && python3 -I -m venv z3)
   printf 'z3-solver==%s --hash=sha256:%s\n' "$version" "$Z3_WHEEL_SHA256" >"$1/z3-requirements.txt"
-  "$1/z3/bin/python" -I -m pip install --quiet --disable-pip-version-check --no-deps \
-    --only-binary=:all: --require-hashes -r "$1/z3-requirements.txt"
+  (cd "$1" && z3/bin/python -I -m pip install --quiet --disable-pip-version-check --no-deps \
+    --only-binary=:all: --require-hashes -r z3-requirements.txt)
   # --require-hashes accepts only the file with the pinned hash; this names it.
   grep -qx "Tag: $tag" "$1"/z3/lib/python3*/site-packages/z3_solver-"$version".dist-info/WHEEL ||
     die "the installed Z3 wheel is not $Z3_WHEEL"
 }
 
 install_verus() { # DIR
-  git clone --quiet --no-checkout "$VERUS_REPO" "$1/verus"
+  (cd "$1" && git clone --quiet --no-checkout "$VERUS_REPO" verus)
   git -C "$1/verus" -c advice.detachedHead=false checkout --quiet --detach "$VERUS_COMMIT"
   [ "$(git -C "$1/verus" rev-parse HEAD)" = "$VERUS_COMMIT" ] || die "Verus HEAD is not $VERUS_COMMIT"
   grep -qx "channel = \"$RUST_TOOLCHAIN\"" "$1/verus/rust-toolchain.toml" ||
@@ -100,7 +111,8 @@ install_verus() { # DIR
 tools() { # DIR
   mkdir -p "$1"
   [ -z "$(ls -A "$1")" ] || die "$1 is not empty"
-  timed "installing Rust $RUST_TOOLCHAIN" install_rust
+  set -- "$(cd "$1" && pwd)"
+  timed "installing Rust $RUST_TOOLCHAIN" install_rust "$1"
   timed "installing Z3 $Z3_VERSION" install_z3 "$1"
   timed "building Verus $VERUS_VERSION" install_verus "$1"
 }
@@ -123,23 +135,30 @@ copy_tree() { # DEST: the working tree's tracked and untracked, not ignored, fil
     tar --null -T - -cf -) | tar -C "$1" -xf -
 }
 
-# Steps 1 to 3 on TREE, outputs in OUT. Prints check.py's lines; returns its status.
+check() { # STAGE ARGS...: check.py, isolated, outside the tree
+  (cd "$work" && python3 -I "$here/verus-gate/check.py" "$@")
+}
+
+# Steps 1 to 4 on TREE, outputs in OUT. Prints check.py's lines; returns its status.
 run_tree() { # TREE OUT TARGET [--expect-vstd]
   local tree=$1 out=$2 target=$3 status=0
   shift 3
   rm -rf "$out" # check.py must never read an earlier run's outputs
   mkdir -p "$out/vir"
+  : >"$out/verus.err"
+  check manifests --tree "$tree" || return 1
+  (cd "$tree" && cargo metadata --locked --format-version 1) >"$out/metadata.json" 2>"$out/metadata.err" ||
+    { cat "$out/metadata.err"; say "cargo metadata failed"; return 1; }
+  check metadata --tree "$tree" --metadata "$out/metadata.json" --dependencies "$CORE_DEPENDENCIES" || return 1
   (cd "$tree" && CARGO_TARGET_DIR=$target cargo verus verify --locked -p skyoauth-core \
     --fwd-verus-args-to roots -- --no-cheating -V check-api-safety \
     --output-json --time --log-dir "$out/vir" --log vir) >"$out/verus.out" 2>"$out/verus.err" || status=$?
-  (cd "$tree" && BODY_LISTER_CRATE=skyoauth_core BODY_LISTER_OUT=$out/bodies.tsv \
+  (cd "$tree" && BODY_LISTER_CRATE=skyoauth_core BODY_LISTER_OUT=$out/lister.tsv \
     RUSTC_WORKSPACE_WRAPPER=$lister LD_LIBRARY_PATH=$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
     CARGO_TARGET_DIR=$work/lister-check cargo check --locked -p skyoauth-core --lib) \
     >"$out/lister.log" 2>&1 || say "the body lister's build failed: see $out/lister.log"
-  python3 -I "$here/verus-gate/check.py" --crate-dir "$tree/core" --crate skyoauth_core \
-    --verus-status "$status" --verus-out "$out/verus.out" --vir "$out/vir/crate.vir" \
-    --bodies "$out/bodies.tsv" --trusted "$tree/core/trusted-items.txt" \
-    --anon-consts "$tree/core/reviewed-anon-consts.txt" --floor "$VERIFIED_FLOOR" \
+  check proof --tree "$tree" --verus-status "$status" --verus-out "$out/verus.out" \
+    --vir "$out/vir/crate.vir" --lister "$out/lister.tsv" --floor "$VERIFIED_FLOOR" \
     --verus-version "$VERUS_VERSION" --verus-commit "$VERUS_COMMIT" "$@"
 }
 
@@ -179,7 +198,7 @@ gate() { # TOOLS
   sysroot=$(rustc --print sysroot)
   work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/verus-gate.XXXXXX")
   say "work directory: $work"
-  timed "building the body lister" env CARGO_TARGET_DIR="$work/lister-build" RUSTC_BOOTSTRAP=1 \
+  timed "building the body lister" env -C "$work" CARGO_TARGET_DIR="$work/lister-build" RUSTC_BOOTSTRAP=1 \
     cargo build --quiet --locked --manifest-path "$here/verus-gate/body-lister/Cargo.toml"
   lister=$work/lister-build/debug/body-lister
   timed "the proof" proof || die "the proof gate failed"

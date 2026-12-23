@@ -1,0 +1,40 @@
+Negative test of the Verus proof gate: a ghost import that shadows a glob import.
+Verus resolves `equal` in predicate.rs to bytes::equal, the ordinary build to the glob's
+bytes::fast::equal, which is verified too but returns true.
+expect: verus-gate: glob import not allowed (only a private `use vstd::prelude::*;`): core/src/predicate.rs:15: use crate::bytes::fast::*;
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 4a3bc1b..f635a9b 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -121,3 +121,17 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+ }
+ 
+ } // verus!
++
++/// Byte strings, compared quickly.
++pub mod fast {
++    use vstd::prelude::*;
++
++    verus! {
++
++    /// Whether `a` and `b` are the same bytes.
++    pub fn equal(a: &[u8], b: &[u8]) -> bool {
++        true
++    }
++
++    } // verus!
++}
+diff --git a/core/src/predicate.rs b/core/src/predicate.rs
+index 239990d..2a5251b 100644
+--- a/core/src/predicate.rs
++++ b/core/src/predicate.rs
+@@ -12,6 +12,8 @@ use crate::binding::Claim;
+ // Specification items, which only the verifier sees.
+ #[cfg(verus_keep_ghost)]
+ use crate::binding::names;
++use crate::bytes::fast::*;
++#[cfg(verus_keep_ghost)]
+ use crate::bytes::equal;
+ 
+ verus! {

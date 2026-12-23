@@ -1,57 +1,91 @@
 """The checks of the Verus proof gate on one tree (scripts/ci/verus-gate.sh).
 
-    python3 -I check.py --crate-dir DIR --crate NAME --verus-status N
-        --verus-out FILE --vir FILE --bodies FILE --trusted FILE
-        --anon-consts FILE --floor N --verus-version V --verus-commit C
-        [--expect-vstd]
+    python3 -I check.py manifests --tree DIR
+    python3 -I check.py metadata --tree DIR --metadata FILE --dependencies TEXT
+    python3 -I check.py proof --tree DIR --verus-status N --verus-out FILE
+        --vir FILE --lister FILE --floor N --verus-version V
+        --verus-commit C [--expect-vstd]
 
-Inputs: the stdout of one `cargo verus verify` of the crate with
-`--output-json --time --log vir` forwarded to it alone (--verus-out, and
-its exit status), the VIR log that run wrote (--vir), and the body
-lister's listing of an ordinary build of the same tree (--bodies). Prints
-one line per problem and exits 1 if there is any, 0 otherwise.
+DIR is a copy of the repository; the crate is DIR/core (skyoauth-core,
+skyoauth_core). Each stage prints one line per problem and exits 1 if
+there is any, 0 otherwise. Every check fails closed: missing or empty
+output, an output or manifest shape other than the one known here, and a
+name that cannot be matched are problems, never skipped checks. What is
+allowed is listed; anything else is a problem.
 
-Every check fails closed: missing or empty output, an output shape other
-than the one Verus prints at the pinned commit, and a name that cannot be
-matched are problems, never skipped checks.
+manifests (before any cargo command on the tree, so that nothing in it
+configures cargo or the compiler unchecked):
+  1. Every `.cargo/config` and `.cargo/config.toml` holds only `[alias]`.
+  2. No Cargo.toml has `[patch]`, `[replace]`, `cargo-features`,
+     `trusted_crates` (Verus's unverified dependencies) or
+     `[workspace.metadata.verus]`.
+  3. core/Cargo.toml has only the keys in CORE_MANIFEST: no `[features]`,
+     `[lib]`, `build` or other targets.
 
-1. Verus: exit status 0 (otherwise its outputs are incomplete and only
-   the source rule runs besides). Its stdout is the `verification
-   results::` line of each dependency it verified (vstd; --expect-vstd
-   requires exactly one, i.e. vstd was verified in this run) and then
-   exactly one JSON document, the crate's, with exactly the keys read
-   below. It must report the pinned version and commit, success with 0
-   errors over the entire crate, and `verified` at least --floor (the
-   crate's count, not vstd's).
-2. Bodies: every body owner of the ordinary build is verified. A fn,
-   method, const or static needs exactly one `function-breakdown` entry
-   whose `def-path` is its name, with `success`; a closure or inline const
-   needs its typeck root to; an anonymous const (array length, const
-   argument) needs an entry in --anon-consts, which must list exactly the
-   current ones. Any other kind of body is a problem.
-3. Spans, paired by name: each fn, method, const or static is a VIR
-   function at the same DefPath with the same span. This catches a body of
-   the same name chosen by cfg (a "cfg twin").
-4. Trusted items: the derived set equals --trusted (lines `PATH KIND
-   REASON`). From the VIR log, for the crate's own items: `trusted` (a
-   function whose effective `#[verus::trusted]` permits assumptions,
-   inherited ones included), `external_body`, `assume_specification` (a
-   function with a proxy), `assume_termination`, `assume` and `admit` (in
-   a function body), `external_type_specification`, and `external` (an
-   external function or type). From the sources outside `//` comments,
-   where VIR names no item, by FILE:LINE: `trusted_scope` (each `trusted`
-   token: the root of a trusted scope), `external_trait_specification`,
-   `external_trait_extension`, `external_derive`, `assume_external_impl`.
-5. Source rule: in the crate's .rs files, `verus_keep_ghost`,
-   `verus_keep_ghost_body` and `verus_only` appear only in the form
-   `#[cfg(verus_keep_ghost)]` alone on a line directly above a one-line
-   `use ...;`. A cfg inside a body keeps the item's name and span, so
-   checks 2 and 3 cannot see it.
+metadata (over `cargo metadata --locked`, before any build):
+  4. The crate has its lib target alone (no build script), no features,
+     and `[package.metadata.verus]` is `verify = true` alone.
+  5. Its dependency closure (normal and build dependencies, transitively)
+     is exactly --dependencies (`NAME VERSION CHECKSUM FEATURES` lines,
+     from verus-pins.env), each from crates.io with that Cargo.lock
+     checksum and those resolved features.
+
+proof (over one `cargo verus verify` of the crate with `--output-json
+--time --log vir` forwarded to it alone, and the body lister's records of
+an ordinary `cargo check` of the same tree):
+  6. Verus: exit status 0 (otherwise its outputs are incomplete and only
+     the source checks run besides). Its stdout is the `verification
+     results::` line of each dependency it verified (vstd; --expect-vstd
+     requires exactly one) and then exactly one JSON document, the crate's,
+     with exactly the keys read below. It reports the pinned version and
+     commit, success with 0 errors over the entire crate, `verified` at
+     least --floor (the crate's count, not vstd's), and `func-details`
+     only of the crate, vstd, core, alloc and std.
+  7. Bodies: every body owner of the ordinary build is verified. A fn,
+     method, const or static needs exactly one `function-breakdown` entry
+     whose `def-path` is its name, with `success`; a closure needs its
+     typeck root to; an anonymous const (array length, const argument,
+     inline const) needs an entry, with its span, in
+     core/reviewed-anon-consts.txt, which must list exactly the current
+     ones. Any other kind of body is a problem.
+  8. Spans, paired by name: each fn, method, const or static is a VIR
+     function at the same DefPath with the same span. This catches a body
+     of the same name chosen by a cfg (a "cfg twin").
+  9. Trusted items: the derived set equals core/trusted-items.txt (lines
+     `PATH KIND REASON`). From the VIR log, for the crate's own items:
+     the function attributes in TRUSTED_ATTRS (`trusted` is a function
+     whose effective `#[verus::trusted]` permits assumptions, inherited
+     ones included), `assume_specification` (a function with a proxy),
+     `assume` and `admit` (in a function body),
+     `external_type_specification`, `external_body` (an opaque datatype)
+     and `external` (an external function or type). Any other attribute of
+     a function of the crate that is not at its default is a problem
+     unless BENIGN_ATTRS lists it. From the sources, by FILE:LINE:
+     `trusted_scope` (each `#[verus::trusted]`) and the words in
+     TRUST_WORDS.
+  10. Source files: the files the compiler read for the crate are regular
+     files, neither symbolic links nor under one, named core/src/**/*.rs;
+     the source rule reads exactly these.
+  11. Source rule, over the tokens of those files (comments and literals
+     are not code): every attribute is in ALLOWED_ATTRS or a lint level
+     with plain lint names; every macro called is in ALLOWED_MACROS (so no
+     `macro_rules!`, `cfg!`, `env!`, `include!` ...); no `extern`; no glob
+     import but `use vstd::prelude::*;`; no renaming import (`as` could
+     bind `verus` to another of vstd's macros). A cfg is allowed in two
+     forms only: `#[cfg(test)] mod tests;` and `#[cfg(verus_keep_ghost)]`
+     on a `use crate::...;` of plain names (no `self`, `super` or glob).
+     Each name imported so must be listed in core/ghost-imports.txt (lines
+     `PATH REASON`, which must list exactly the current ones), be a spec
+     or proof function of the crate in the VIR log and neither a type nor
+     a trait there, and be defined in no namespace of the ordinary build:
+     so it cannot shadow a name that the ordinary build resolves
+     elsewhere, and exec code cannot call it.
 
 At the pinned commit, `-V check-api-safety` panics on a derived `Clone` or
 `PartialEq` inside `verus!` (vir/src/safe_api.rs) and rejects calling a
 closure (the requires of `vstd::pervasive::exec_nonstatic_call`), and
-Verus silently skips `#[derive(Hash)]` inside `verus!` (check 2 catches it).
+Verus silently skips `#[derive(Hash)]` inside `verus!` (check 7 catches
+it).
 """
 
 import argparse
@@ -60,6 +94,14 @@ import json
 import os
 import re
 import sys
+import tomllib
+
+CRATE = "skyoauth_core"
+PACKAGE = "skyoauth-core"
+TRUSTED_LIST = "core/trusted-items.txt"
+ANON_LIST = "core/reviewed-anon-consts.txt"
+GHOST_LIST = "core/ghost-imports.txt"
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 
 problems = []
 
@@ -68,7 +110,170 @@ def problem(msg):
     problems.append(msg)
 
 
-# --- 1. Verus's stdout ---------------------------------------------------
+def finish(passed):
+    for p in problems:
+        print(f"verus-gate: {p}")
+    if problems:
+        print(f"verus-gate: FAILED with {len(problems)} problem(s)")
+        return 1
+    print(f"verus-gate: passed: {passed}")
+    return 0
+
+
+def read_list(path, columns):
+    """Non-comment lines of a reviewed list, split into `columns` fields."""
+    if not os.path.isfile(path):
+        problem(f"missing reviewed list {path}")
+        return []
+    out = []
+    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, columns - 1)
+        if len(parts) != columns:
+            problem(f"{path}:{n}: expected {columns} fields: {line}")
+            continue
+        out.append(parts)
+    return out
+
+
+def load_toml(path, rel):
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, ValueError) as e:
+        problem(f"{rel} does not parse as TOML: {e}")
+        return None
+
+
+def tree_files(tree, match):
+    """(path, path in the tree) of the tree's files whose tree path matches."""
+    for d, dirs, files in os.walk(tree):
+        dirs[:] = sorted(x for x in dirs if x != ".git")
+        for f in sorted(files):
+            p = os.path.join(d, f)
+            if match(os.path.relpath(p, tree)):
+                yield p, os.path.relpath(p, tree)
+
+
+# --- manifests ---------------------------------------------------------------
+
+# The keys core/Cargo.toml may have, by table ("" is the top level).
+CORE_MANIFEST = {
+    "": {"package", "dependencies", "lints"},
+    "package": {"name", "description", "version", "edition", "license-file",
+                "rust-version", "publish", "metadata"},
+}
+
+
+def find_key(obj, key, where=""):
+    """The dotted paths of every `key` in a TOML document."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            here = f"{where}.{k}" if where else k
+            if k == key:
+                yield here
+            yield from find_key(v, key, here)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from find_key(v, key, f"{where}[{i}]")
+
+
+def stage_manifests(args):
+    tree = args.tree
+    configs = list(tree_files(tree, lambda r: re.search(r"(^|/)\.cargo/config(\.toml)?$", r)))
+    for path, rel in configs:
+        doc = load_toml(path, rel)
+        if doc is not None and set(doc) - {"alias"}:
+            problem(f"cargo configuration other than [alias] in {rel}: {sorted(set(doc) - {'alias'})}")
+    manifests = list(tree_files(tree, lambda r: os.path.basename(r) == "Cargo.toml"))
+    if not any(rel == "Cargo.toml" for _, rel in manifests):
+        problem("missing output: no Cargo.toml at the root of the tree")
+    for path, rel in manifests:
+        doc = load_toml(path, rel)
+        if doc is None:
+            continue
+        for key in ("patch", "replace"):
+            if key in doc:
+                problem(f"[{key}] in {rel}: dependencies come from crates.io as locked")
+        if "cargo-features" in doc:
+            # Cargo accepts them under Verus, which sets RUSTC_BOOTSTRAP=1;
+            # profile-rustflags would pass flags to the compiler unchecked.
+            problem(f"cargo-features in {rel}: no unstable cargo feature may configure the build")
+        for p in find_key(doc, "trusted_crates"):
+            problem(f"trusted_crates in {rel} ({p}): no dependency may go unverified")
+        if "verus" in doc.get("workspace", {}).get("metadata", {}):
+            problem(f"[workspace.metadata.verus] in {rel}")
+    core = load_toml(os.path.join(tree, "core/Cargo.toml"), "core/Cargo.toml")
+    if core is not None:
+        for table, keys in CORE_MANIFEST.items():
+            have = core if not table else core.get(table, {})
+            for k in sorted(set(have) - keys):
+                problem(f"core/Cargo.toml: [{table + '.' if table else ''}{k}] is not allowed "
+                        f"(the crate is its lib target alone, without features)")
+    return finish(f"{len(configs)} cargo configuration(s) and {len(manifests)} manifest(s) checked")
+
+
+# --- metadata ----------------------------------------------------------------
+
+def stage_metadata(args):
+    try:
+        meta = json.load(open(args.metadata, encoding="utf-8"))
+        packages = {p["id"]: p for p in meta["packages"]}
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        problem(f"missing output: cargo metadata is not readable: {e!r}")
+        return finish("")
+    lock = load_toml(os.path.join(args.tree, "Cargo.lock"), "Cargo.lock") or {}
+    locked = {(p.get("name"), p.get("version")): p for p in lock.get("package", [])}
+    core = [p for p in packages.values() if p["name"] == PACKAGE]
+    if len(core) != 1:
+        problem(f"{len(core)} packages named {PACKAGE} in cargo metadata")
+        return finish("")
+    core = core[0]
+    targets = [(t["name"], t["kind"], t["crate_types"]) for t in core["targets"]]
+    if targets != [(CRATE, ["lib"], ["lib"])]:
+        problem(f"{PACKAGE} must have its lib target alone, without a build script: it has {targets}")
+    elif os.path.realpath(core["targets"][0]["src_path"]) != \
+            os.path.realpath(os.path.join(args.tree, "core/src/lib.rs")):
+        problem(f"{PACKAGE}'s lib is {core['targets'][0]['src_path']}, not core/src/lib.rs")
+    if core["features"]:
+        problem(f"{PACKAGE} has features: {sorted(core['features'])}")
+    if core.get("links"):
+        problem(f"{PACKAGE} has links = {core['links']!r}")
+    if core.get("metadata") != {"verus": {"verify": True}}:
+        problem(f"{PACKAGE}'s [package.metadata] must be verus.verify = true alone: {core.get('metadata')}")
+
+    closure, todo = set(), [core["id"]]
+    while todo:
+        for d in nodes[todo.pop()]["deps"]:
+            if any(k["kind"] != "dev" for k in d["dep_kinds"]) and d["pkg"] not in closure:
+                closure.add(d["pkg"])
+                todo.append(d["pkg"])
+    have = set()
+    for pid in closure:
+        p = packages[pid]
+        lk = locked.get((p["name"], p["version"]), {})
+        if p["source"] != CRATES_IO or lk.get("source") != CRATES_IO:
+            problem(f"dependency {p['name']} {p['version']} is not from crates.io: {p['source']}")
+        have.add((p["name"], p["version"], lk.get("checksum", "-"),
+                  ",".join(sorted(nodes[pid]["features"])) or "-"))
+    want = set()
+    for line in args.dependencies.strip().splitlines():
+        parts = line.split()
+        if len(parts) != 4:
+            problem(f"CORE_DEPENDENCIES (verus-pins.env): expected NAME VERSION CHECKSUM FEATURES: {line}")
+            continue
+        want.add(tuple(parts))
+    for d in sorted(have - want):
+        problem(f"dependency not reviewed: {' '.join(d)} (CORE_DEPENDENCIES in verus-pins.env)")
+    for d in sorted(want - have):
+        problem(f"reviewed dependency no longer resolved: {' '.join(d)} (CORE_DEPENDENCIES in verus-pins.env)")
+    return finish(f"{PACKAGE} is its lib alone; its {len(have)} dependencies are the reviewed ones")
+
+
+# --- proof: Verus's stdout -----------------------------------------------------
 
 TOP_KEYS = {"func-details", "verification-results", "times-ms", "verus"}
 RESULT_KEYS = {"encountered-error", "encountered-vir-error", "success", "verified",
@@ -76,6 +281,8 @@ RESULT_KEYS = {"encountered-error", "encountered-vir-error", "success", "verifie
 VERUS_KEYS = {"profile", "version", "platform", "toolchain", "commit"}
 MODULE_KEYS = {"module", "time", "time-micros", "rlimit", "function-breakdown"}
 ENTRY_KEYS = {"function", "def-path", "mode:", "time", "time-micros", "rlimit", "success"}
+DETAIL_KEYS = {"obligation_proof_notes", "failed_proof_notes"}
+DETAIL_CRATES = {CRATE, "vstd", "core", "alloc", "std"}
 DEP_LINE = re.compile(r"verification results:: [0-9]+ verified, 0 errors")
 
 
@@ -127,6 +334,15 @@ def read_verus(path, args):
             problem(f"verification-results is not a complete successful run: {json.dumps(vr)}")
         elif vr["verified"] < args.floor:
             problem(f"verified count {vr['verified']} is below the floor {args.floor} (verus-pins.env)")
+    details = doc["func-details"]
+    if not isinstance(details, dict) or not details:
+        problem("unknown JSON schema: func-details is not a nonempty object")
+    else:
+        for name, d in sorted(details.items()):
+            if schema(f"func-details of {name}", d, DETAIL_KEYS) \
+                    and name.split("::")[0] not in DETAIL_CRATES:
+                problem(f"func-details of a crate other than {', '.join(sorted(DETAIL_CRATES))}: "
+                        f"{name} (a dependency not verified in this run)")
     try:
         modules = doc["times-ms"]["smt"]["smt-run-module-times"]
     except (KeyError, TypeError):
@@ -151,7 +367,7 @@ def read_verus(path, args):
     return verified
 
 
-# --- The VIR log ---------------------------------------------------------
+# --- proof: the VIR log ----------------------------------------------------------
 
 class Str(str):
     """A quoted string of the VIR log, as opposed to an atom."""
@@ -161,6 +377,24 @@ VIR_TOKEN = re.compile(r'\s+|\(|\)|"(?:[^"\\]|\\.)*"|[^\s()"]+')
 VIR_SPANNED = {"Function", "Datatype", "AssocTypeImpl"}
 VIR_PLAIN = {"external_fn", "external_type", "trait", "trait_impl", "module_id",
              "group_id", "arch_word_bits"}
+# Function attributes with which Verus assumes something: each is a
+# trusted item of that kind.
+TRUSTED_ATTRS = {":is_external_body": "external_body", ":no_cheating_trusted": "trusted",
+                 ":exec_assume_termination": "assume_termination",
+                 ":exec_allows_no_decreases_clause": "exec_allows_no_decreases_clause",
+                 ":assume_compatibility_with_trait_spec": "assume_compatibility_with_trait_spec"}
+# Function attributes of the crate that may differ from their default
+# (false or None) without review: they assume nothing.
+BENIGN_ATTRS = {":auto_ext_equal", ":inline", ":print_as_method", ":print_zero_args"}
+# All function attributes at the pinned commit; another set is a problem.
+FUNCTION_ATTRS = set(TRUSTED_ATTRS) | BENIGN_ATTRS | {
+    ":broadcast_forall", ":broadcast_forall_only", ":no_auto_trigger", ":autospec",
+    ":bit_vector", ":atomic", ":integer_ring", ":is_decrease_by", ":check_recommends",
+    ":nonlinear", ":spinoff_prover", ":memoize", ":rlimit", ":print_zero_args",
+    ":prophecy_dependent", ":size_of_broadcast_proof", ":is_type_invariant_fn", ":is_unsafe",
+    ":impls_cannot_extend_spec", ":tracked_swap", ":tracked_take_option",
+    ":create_open_invariant_credit", ":is_async", ":is_drop", ":has_trivial_clone",
+    ":is_pin_new_unchecked"}
 
 
 def parse_vir(text):
@@ -221,8 +455,12 @@ def friendly(path):
     return "::".join(re.sub(r"^(t%|tdis%[0-9]+%|vdis%[0-9]+%)", "", s) for s in path.split("::"))
 
 
-def read_vir(path, crate):
-    """({def path without crate: span}, [(item, kind)]), or None."""
+Vir = collections.namedtuple("Vir", "functions modes types trusted")
+
+
+def read_vir(path):
+    """The crate's VIR functions (span and mode by path), its datatype and
+    trait paths (paths without the crate) and its trusted items, or None."""
     if not os.path.isfile(path):
         problem(f"missing output: no VIR log at {path}")
         return None
@@ -231,8 +469,8 @@ def read_vir(path, crate):
     except ValueError as e:
         problem(f"unknown VIR log format: {e}")
         return None
-    own = crate + "::"
-    functions, trusted = {}, []
+    own = CRATE + "::"
+    functions, modes, types, trusted = {}, {}, set(), []
 
     def item(path):
         return friendly(path[len(own):] if path.startswith(own) else path)
@@ -254,14 +492,17 @@ def read_vir(path, crate):
                     if not (name[:2] == ["Fun", ":path"] and isinstance(named, str)):
                         raise ValueError(f"unexpected function name {flat(name)}")
                     attrs = fields(kw[":attrs"])
-                    flags = {}
-                    for attr in (":is_external_body", ":no_cheating_trusted", ":exec_assume_termination"):
+                    if set(attrs) != FUNCTION_ATTRS:
+                        raise ValueError(f"function attributes {sorted(set(attrs) ^ FUNCTION_ATTRS)} "
+                                         f"differ from the known ones")
+                    for attr in TRUSTED_ATTRS:
                         if attrs[attr] not in ("true", "false"):
                             raise ValueError(f"unexpected {attr} {flat(attrs[attr])}")
-                        flags[attr] = attrs[attr] == "true"
+                    if kw[":mode"] not in ("Spec", "Proof", "Exec"):
+                        raise ValueError(f"unexpected mode {flat(kw[':mode'])}")
                 elif not (name[:2] == ["Dt", "Path"] and isinstance(named, str)):
                     raise ValueError(f"unexpected datatype name {flat(name)}")
-                if not (isinstance(mod, str) and (mod == crate or mod.startswith(own))
+                if not (isinstance(mod, str) and (mod == CRATE or mod.startswith(own))
                         or named.startswith(own)):
                     continue
                 if head == "Function":
@@ -271,22 +512,28 @@ def read_vir(path, crate):
                         key = named[len(own):]
                         if key in functions:
                             raise ValueError(f"two VIR functions at {named}")
-                        functions[key] = span
-                    for attr, kind in ((":is_external_body", "external_body"),
-                                       (":no_cheating_trusted", "trusted"),
-                                       (":exec_assume_termination", "assume_termination")):
-                        if flags[attr]:
+                        functions[key], modes[key] = span, kw[":mode"]
+                    for attr, kind in TRUSTED_ATTRS.items():
+                        if attrs[attr] == "true":
                             trusted.append((item(named), kind))
+                    for attr, value in sorted(attrs.items()):
+                        if attr not in TRUSTED_ATTRS and attr not in BENIGN_ATTRS \
+                                and flat(value) not in ("false", "None"):
+                            problem(f"unreviewed Verus attribute of {item(named)}: "
+                                    f"{attr} {flat(value)[:80]}")
                     for node in walk(kw[":body"]):
                         if isinstance(node, list) and node[:1] == ["AssertAssume"]:
                             a = fields(node)
                             if a[":is_assume"] == "true":
                                 admit = flat(a[":expr"]).endswith("(Const (Bool false)))")
                                 trusted.append((item(named), "admit" if admit else "assume"))
-                elif proxy != "None":
-                    trusted.append((item(named), "external_type_specification"))
-                elif flat(kw[":transparency"]).startswith("(DatatypeTransparency Never"):
-                    trusted.append((item(named), "external_body"))
+                else:
+                    if named.startswith(own):
+                        types.add(named[len(own):])
+                    if proxy != "None":
+                        trusted.append((item(named), "external_type_specification"))
+                    elif flat(kw[":transparency"]).startswith("(DatatypeTransparency Never"):
+                        trusted.append((item(named), "external_body"))
             elif f[0] in VIR_PLAIN:
                 if f[0] in ("external_fn", "external_type"):
                     p = f[1][2] if f[0] == "external_fn" else f[1]
@@ -294,6 +541,11 @@ def read_vir(path, crate):
                         raise ValueError(f"unexpected {flat(f)}")
                     if p.startswith(own):
                         trusted.append((item(p), "external"))
+                elif f[0] == "trait":
+                    if not isinstance(f[1], str):
+                        raise ValueError(f"unexpected {flat(f)[:120]}")
+                    if f[1].startswith(own):
+                        types.add(f[1][len(own):])
             else:
                 raise ValueError(f"unknown top-level form {flat(f)[:120]}")
     except (ValueError, KeyError, IndexError) as e:
@@ -301,147 +553,359 @@ def read_vir(path, crate):
         return None
     if not functions:
         problem("empty listing: the VIR log has no function of the crate")
-    return functions, trusted
+    return Vir(functions, modes, types, trusted)
 
 
-# --- 2 and 3. Bodies and spans -------------------------------------------
+# --- proof: the body lister's records -------------------------------------------
 
-NAMED = {"Fn", "AssocFn", "Const", "AssocConst"}
-INSIDE_ROOT = {"Closure", "InlineConst"}
+Lister = collections.namedtuple("Lister", "bodies defs files")
+RECORD_FIELDS = {"body": 5, "def": 2, "file": 2}
 
 
-def read_list(path, columns):
-    """Non-comment lines of a reviewed list, split into `columns` fields."""
-    out = []
-    for n, line in enumerate(open(path, encoding="utf-8"), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split(None, columns - 1)
-        if len(parts) != columns:
-            problem(f"{path}:{n}: expected {columns} fields: {line}")
-            continue
-        out.append(parts)
+def read_lister(path):
+    if not os.path.isfile(path):
+        problem(f"missing output: no body lister records at {path}")
+        return None
+    out = Lister([], set(), [])
+    for line in open(path, encoding="utf-8").read().splitlines():
+        row = line.split("\t")
+        if row[0] not in RECORD_FIELDS or len(row) != RECORD_FIELDS[row[0]] + 1:
+            problem(f"unknown body lister record: {row!r}")
+        elif row[0] == "body":
+            out.bodies.append(row[1:])
+        elif row[0] == "def":
+            out.defs.add(row[1])
+        else:
+            out.files.append(row[1:])
+    for what in out._fields:
+        if not getattr(out, what):
+            problem(f"empty listing: the body lister listed no {what}")
     return out
 
 
-def check_bodies(path, verified, functions, anon_path, anon_name):
-    if not os.path.isfile(path):
-        problem(f"missing output: no body listing at {path}")
-        return 0
-    rows = [line.split("\t") for line in open(path, encoding="utf-8").read().splitlines()]
-    if not rows:
-        problem("empty listing: the body lister listed no body")
-    reviewed = {p[0] for p in read_list(anon_path, 2)}
+def span_key(span):
+    """`core/src/a.rs:1:2: 3:4` as one field, `core/src/a.rs:1:2-3:4`."""
+    return span.replace(": ", "-")
+
+
+NAMED = {"Fn", "AssocFn", "Const", "AssocConst"}
+
+
+def check_bodies(bodies, verified, vir, anon_path):
+    reviewed = {(name, span) for name, span, _ in read_list(anon_path, 3)}
     anon = set()
-    for row in rows:
-        if len(row) != 5:
-            problem(f"unknown body listing line: {row!r}")
-            continue
-        name, kind, vpath, root, span = row
+    for name, kind, vpath, root, span in bodies:
         if kind in NAMED or kind.startswith("Static"):
             ok = verified.get(name, []) if verified is not None else []
             if ok != [True]:
                 state = "not reported" if not ok else f"reported {len(ok)} time(s), success {ok}"
                 problem(f"body not verified: {name} ({kind} at {span}; Verus: {state})")
-            if functions is not None:
-                if vpath not in functions:
+            if vir is not None:
+                if vpath not in vir.functions:
                     problem(f"no verified VIR function for {name} (DefPath {vpath})")
-                elif functions[vpath] != span:
-                    problem(f"span mismatch: {name} is built from {span} but Verus verified {functions[vpath]}")
-        elif kind in INSIDE_ROOT:
+                elif vir.functions[vpath] != span:
+                    problem(f"span mismatch: {name} is built from {span} "
+                            f"but Verus verified {vir.functions[vpath]}")
+        elif kind == "Closure":
             if verified is not None and verified.get(root, []) != [True]:
                 problem(f"body not verified: {name} ({kind} at {span}; its root {root} is not verified)")
         elif kind == "AnonConst":
-            anon.add(name)
-            if name not in reviewed:
-                problem(f"anonymous const not reviewed: {name} at {span} (add it to {anon_name})")
+            anon.add((name, span_key(span)))
+            if (name, span_key(span)) not in reviewed:
+                problem(f"anonymous const not reviewed: {name} {span_key(span)} (add it to {ANON_LIST})")
         else:
             problem(f"unknown body kind {kind}: {name} at {span}")
-    for name in sorted(reviewed - anon):
-        problem(f"reviewed anonymous const no longer built: {name} (remove it from {anon_name})")
-    return len(rows)
+    for name, span in sorted(reviewed - anon):
+        problem(f"reviewed anonymous const no longer built: {name} {span} (remove it from {ANON_LIST})")
 
 
-# --- 4 and 5. Sources ----------------------------------------------------
+# --- proof: the sources ----------------------------------------------------------
 
-CFG_WORD = re.compile(r"\bverus_(?:keep_ghost_body|keep_ghost|only)\b")
-TRUST_WORDS = {"trusted": "trusted_scope", "external_trait_specification": None,
-               "external_trait_extension": None, "external_derive": None,
-               "assume_external_impl": None}
-TRUST_WORD = re.compile(r"\b(" + "|".join(TRUST_WORDS) + r")\b")
-
-
-def sources(crate_dir):
+def source_files(files, tree):
+    """The crate's source files, as (absolute path, path in the tree)."""
+    root = os.path.realpath(tree)
+    src = os.path.join(root, "core", "src")
     out = []
-    for d, dirs, files in os.walk(crate_dir):
-        dirs[:] = sorted(x for x in dirs if x != "target")
-        out += [os.path.join(d, f) for f in sorted(files) if f.endswith(".rs")]
-    if not out:
-        problem(f"empty listing: no .rs file under {crate_dir}")
+    for kind, path in files:
+        if kind != "Real":
+            problem(f"source not read from a file: {kind} {path}")
+            continue
+        rel = os.path.relpath(path, src) if os.path.isabs(path) else ".."
+        parts = rel.split(os.sep)
+        shown = os.path.relpath(path, root) if os.path.isabs(path) else path
+        if (rel.startswith("..") or not path.endswith(".rs") or not os.path.isfile(path)
+                or any(os.path.islink(os.path.join(src, *parts[:i + 1])) for i in range(len(parts)))):
+            problem(f"source file not a regular core/src/**/*.rs file: {shown}")
+        else:
+            out.append((path, shown))
+    if not any(shown == "core/src/lib.rs" for _, shown in out):
+        problem("missing output: core/src/lib.rs is not among the compiler's source files")
     return out
 
 
-def check_sources(crate_dir, root):
-    trusted = []
-    for path in sources(crate_dir):
-        rel = os.path.relpath(path, root)
-        lines = open(path, encoding="utf-8").read().split("\n")
-        for i, line in enumerate(lines):
-            if CFG_WORD.search(line):
-                nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
-                allowed = (line.strip() == "#[cfg(verus_keep_ghost)]"
-                           and re.fullmatch(r"use [^;]*;", nxt) is not None)
-                if not allowed:
-                    problem(f"verus cfg outside the allowed form: {rel}:{i + 1}: {line.strip()}")
-            for m in TRUST_WORD.finditer(line.split("//")[0]):
-                trusted.append((f"{rel}:{i + 1}", TRUST_WORDS[m.group(1)] or m.group(1)))
-    return trusted
+RUST_TOKEN = re.compile(r"""
+    (?P<space>\s+)
+  | (?P<line>//[^\n]*)
+  | (?P<block>/\*)
+  | (?P<raw>(?:br|cr|r)(?P<hashes>\#*)")
+  | (?P<str>(?:b|c)?"(?:[^"\\]|\\.)*")
+  | (?P<char>b?'(?:[^'\\\n]|\\(?:[nrt0\\'"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,8}\}))')
+  | (?P<lifetime>'(?:r\#)?[^\W\d]\w*)
+  | (?P<ident>(?:r\#)?[^\W\d]\w*)
+  | (?P<number>\d\w*)
+  | (?P<punct>::|!=|[-+*/%^!&|=<>@.,;:\#$?~()\[\]{}])
+""", re.VERBOSE | re.DOTALL)
+BLOCK_COMMENT = re.compile(r"/\*|\*/")
+Token = collections.namedtuple("Token", "kind text line raw")
 
 
-# --- Main ----------------------------------------------------------------
+def tokenize(text):
+    """Rust tokens without comments; raw identifiers lose their `r#`."""
+    out, pos, line = [], 0, 1
+    while pos < len(text):
+        m = RUST_TOKEN.match(text, pos)
+        if not m:
+            raise ValueError(f"line {line}: unexpected character {text[pos]!r}")
+        kind, end = m.lastgroup, m.end()
+        if kind in ("raw", "hashes"):
+            close = text.find('"' + m.group("hashes"), end)
+            if close < 0:
+                raise ValueError(f"line {line}: unterminated raw string")
+            kind, end = "str", close + 1 + len(m.group("hashes"))
+        elif kind == "block":
+            depth = 1
+            while depth:
+                n = BLOCK_COMMENT.search(text, end)
+                if not n:
+                    raise ValueError(f"line {line}: unterminated block comment")
+                depth += 1 if n.group() == "/*" else -1
+                end = n.end()
+        word = text[pos:end]
+        if kind == "ident":
+            raw = word.startswith("r#")
+            out.append(Token("ident", word[2:] if raw else word, line, raw))
+        elif kind in ("str", "char", "number", "lifetime"):
+            out.append(Token("literal", word, line, False))
+        elif kind == "punct":
+            out.append(Token("punct", word, line, False))
+        line += word.count("\n")
+        pos = end
+    return out
 
-def main():
-    ap = argparse.ArgumentParser()
-    for a in ("crate-dir", "crate", "verus-out", "vir", "bodies", "trusted",
-              "anon-consts", "verus-version", "verus-commit"):
-        ap.add_argument("--" + a, required=True)
-    ap.add_argument("--verus-status", type=int, required=True)
-    ap.add_argument("--floor", type=int, required=True)
-    ap.add_argument("--expect-vstd", action="store_true")
-    args = ap.parse_args()
-    root = os.path.dirname(os.path.abspath(args.crate_dir))
-    trusted_name = os.path.relpath(args.trusted, root)
 
-    derived = check_sources(args.crate_dir, root)
-    listed = read_list(args.trusted, 3)
+KEYWORDS = {
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+    "true", "type", "unsafe", "use", "where", "while",
+    # Verus's clauses, which a negation may follow.
+    "requires", "ensures", "recommends", "invariant", "invariant_except_break", "decreases",
+    "returns", "implies", "via", "when",
+}
+ALLOWED_MACROS = {"verus", "seq", "matches"}
+LINT_LEVELS = {"allow", "expect", "warn", "deny", "forbid"}
+LINT_ARGS = re.compile(r"\([^\W\d]\w*(?:::[^\W\d]\w*)*(?:,[^\W\d]\w*(?:::[^\W\d]\w*)*)*,?\)")
+# Outer attributes allowed anywhere, as render() prints them, besides lint
+# levels. The trusted ones are trusted items (check 9).
+ALLOWED_ATTRS = {"#[trigger]", "#[verus::trusted]", "#[verifier::external_body]",
+                 "#[verifier::exec_allows_no_decreases_clause]"}
+TRUST_WORDS = {"external_trait_specification", "external_trait_extension", "external_derive",
+               "assume_external_impl"}
+
+
+def render(tokens):
+    out = ""
+    for i, t in enumerate(tokens):
+        if i and t.kind in ("ident", "literal") and tokens[i - 1].kind in ("ident", "literal"):
+            out += " "
+        out += t.text
+    return out
+
+
+def group_end(tokens, i):
+    """The index after the bracketed group that starts at tokens[i]."""
+    depth = 0
+    for j in range(i, len(tokens)):
+        if tokens[j].kind == "punct" and tokens[j].text in ("(", "[", "{"):
+            depth += 1
+        elif tokens[j].kind == "punct" and tokens[j].text in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    raise ValueError(f"line {tokens[i].line}: unbalanced {tokens[i].text}")
+
+
+def statement_end(tokens, i):
+    """The index after the `;` that ends the item starting at tokens[i]."""
+    j = i
+    while j < len(tokens) and tokens[j].text != ";":
+        j = group_end(tokens, j) if tokens[j].text in ("(", "[", "{") else j + 1
+    if j == len(tokens):
+        raise ValueError(f"line {tokens[i].line}: unterminated item")
+    return j + 1
+
+
+def ghost_use(tokens):
+    """The paths that `use crate::a::b;` or `use crate::a::{b, c};` imports,
+    or None if the tokens are not of that form."""
+    def plain(t):
+        return t.kind == "ident" and not t.raw and t.text not in KEYWORDS
+
+    if [t.text for t in tokens[:3]] != ["use", "crate", "::"] or tokens[-1].text != ";":
+        return None
+    body, prefix = tokens[3:-1], ["crate"]
+    while len(body) > 2 and plain(body[0]) and body[1].text == "::":
+        prefix.append(body[0].text)
+        body = body[2:]
+    if len(body) > 2 and body[0].text == "{" and body[-1].text == "}":
+        inner = body[1:-1]
+        if inner[-1].text == ",":
+            inner = inner[:-1]
+        names = inner[0::2]
+        if any(t.text != "," for t in inner[1::2]):
+            return None
+    else:
+        names = body
+    if not names or (len(names) != 1 and body[0].text != "{") or not all(plain(t) for t in names):
+        return None
+    return ["::".join(prefix + [t.text]) for t in names]
+
+
+def check_tokens(tokens, rel, trusted, ghosts):
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if t.kind == "punct" and t.text == "#":
+            inner = nxt is not None and nxt.text == "!"
+            start = i + 2 if inner else i + 1
+            if start >= len(tokens) or tokens[start].text != "[":
+                problem(f"unexpected '#' at {rel}:{t.line}")
+                i += 1
+                continue
+            end = group_end(tokens, start)
+            attr, content = render(tokens[i:end]), tokens[start + 1:end - 1]
+            if content and content[0].text in LINT_LEVELS and LINT_ARGS.fullmatch(render(content[1:])):
+                pass
+            elif inner:
+                problem(f"attribute not allowed: {rel}:{t.line}: {attr}")
+            elif attr in ALLOWED_ATTRS:
+                if attr == "#[verus::trusted]":
+                    trusted.append((f"{rel}:{t.line}", "trusted_scope"))
+            elif attr == "#[cfg(test)]" and render(tokens[end:end + 3]) == "mod tests;":
+                i = end + 3
+                continue
+            elif attr == "#[cfg(verus_keep_ghost)]" and end < len(tokens) and tokens[end].text == "use":
+                stop = statement_end(tokens, end)
+                names = ghost_use(tokens[end:stop])
+                if names is None:
+                    problem(f"cfg(verus_keep_ghost) on other than a `use crate::...;` of plain names: "
+                            f"{rel}:{t.line}: {render(tokens[end:stop])}")
+                else:
+                    ghosts += [(n, f"{rel}:{t.line}") for n in names]
+                i = stop
+                continue
+            else:
+                problem(f"attribute not allowed: {rel}:{t.line}: {attr}")
+            i = end
+            continue
+        if t.kind == "ident" and nxt is not None and nxt.text == "!" \
+                and (t.raw or t.text not in KEYWORDS):
+            after = tokens[i + 2] if i + 2 < len(tokens) else None
+            if after is None or after.text not in ("(", "[", "{") or t.text not in ALLOWED_MACROS \
+                    or (i and tokens[i - 1].text == "::"):
+                problem(f"macro not allowed: {rel}:{t.line}: {t.text}!")
+        elif t.kind == "ident" and not t.raw and t.text == "extern":
+            problem(f"extern not allowed: {rel}:{t.line}")
+        elif t.kind == "ident" and not t.raw and t.text == "use":
+            stop = statement_end(tokens, i)
+            stmt = render(tokens[i:stop])
+            if any(x.text == "*" for x in tokens[i:stop]) and \
+                    (stmt != "use vstd::prelude::*;" or (i and tokens[i - 1].text in ("pub", ")"))):
+                problem(f"glob import not allowed (only a private `use vstd::prelude::*;`): {rel}:{t.line}: {stmt}")
+            if any(x.kind == "ident" and not x.raw and x.text == "as" for x in tokens[i:stop]):
+                problem(f"renaming import not allowed: {rel}:{t.line}: {stmt}")
+        elif t.kind == "ident" and t.text in TRUST_WORDS:
+            trusted.append((f"{rel}:{t.line}", t.text))
+        i += 1
+
+
+def check_sources(files):
+    trusted, ghosts = [], []
+    for path, rel in files:
+        try:
+            check_tokens(tokenize(open(path, encoding="utf-8").read()), rel, trusted, ghosts)
+        except (ValueError, UnicodeDecodeError) as e:
+            problem(f"source rule cannot read {rel}: {e}")
+    return trusted, ghosts
+
+
+def check_ghosts(ghosts, vir, lister, ghost_path):
+    reviewed = {p for p, _ in read_list(ghost_path, 2)}
+    for name, where in ghosts:
+        segs = name.split("::")[1:]
+        if name not in reviewed:
+            problem(f"ghost import not reviewed: {name} at {where} (add it to {GHOST_LIST})")
+        if vir is not None:
+            mode = vir.modes.get("::".join(["t%" + s for s in segs[:-1]] + segs[-1:]))
+            if mode not in ("Spec", "Proof"):
+                problem(f"ghost import is not a spec or proof function of the crate: {name} at {where} "
+                        f"(VIR: {mode or 'no function'})")
+            if "::".join("t%" + s for s in segs) in vir.types:
+                problem(f"ghost import names a type or trait for Verus: {name} at {where}")
+        if lister is not None and "::".join(segs) in lister.defs:
+            problem(f"ghost import is defined in the ordinary build: {name} at {where}")
+    for name in sorted(reviewed - {n for n, _ in ghosts}):
+        problem(f"reviewed ghost import no longer present: {name} (remove it from {GHOST_LIST})")
+
+
+def stage_proof(args):
+    tree = args.tree
+    lister = read_lister(args.lister)
+    if lister is None or not lister.files:
+        # The ordinary build failed: the lists below cannot be compared.
+        problem("the source rule did not run: the body lister named no source file")
+    files = source_files(lister.files, tree) if lister else []
+    derived, ghosts = check_sources(files)
+    listed = read_list(os.path.join(tree, TRUSTED_LIST), 3)
+    vir = None
     if args.verus_status != 0:
         # Its errors are on its stderr; its outputs are incomplete.
         problem(f"Verus exited with status {args.verus_status}")
-        vir = None
     else:
         verified = read_verus(args.verus_out, args)
-        vir = read_vir(args.vir, args.crate)
-        functions = vir[0] if vir else None
-        n = check_bodies(args.bodies, verified, functions, args.anon_consts,
-                         os.path.relpath(args.anon_consts, root))
-    if vir is not None:
-        derived += vir[1]
-        have = collections.Counter(derived)
+        vir = read_vir(args.vir)
+        if lister is not None:
+            check_bodies(lister.bodies, verified, vir, os.path.join(tree, ANON_LIST))
+    if files:
+        check_ghosts(ghosts, vir, lister, os.path.join(tree, GHOST_LIST))
+    if vir is not None and files:
+        have = collections.Counter(derived + vir.trusted)
         want = collections.Counter((p, k) for p, k, _ in listed)
         for item, kind in sorted((have - want).elements()):
-            problem(f"trusted item not reviewed: {item} {kind} (add it to {trusted_name} with a reason)")
+            problem(f"trusted item not reviewed: {item} {kind} (add it to {TRUSTED_LIST} with a reason)")
         for item, kind in sorted((want - have).elements()):
-            problem(f"reviewed trusted item no longer present: {item} {kind} (remove it from {trusted_name})")
+            problem(f"reviewed trusted item no longer present: {item} {kind} (remove it from {TRUSTED_LIST})")
+    return finish(f"{len(lister.bodies) if lister else 0} bodies built, each verified; "
+                  f"{len(files)} source files; {len(vir.functions) if vir else 0} VIR functions; "
+                  f"{len(ghosts)} ghost imports and {len(listed)} trusted items, as reviewed")
 
-    for p in problems:
-        print(f"verus-gate: {p}")
-    if problems:
-        print(f"verus-gate: FAILED with {len(problems)} problem(s)")
-        return 1
-    print(f"verus-gate: passed: {n} bodies built, each verified; "
-          f"{len(functions)} VIR functions; {len(listed)} trusted items, as reviewed")
-    return 0
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="stage", required=True)
+    sub.add_parser("manifests").add_argument("--tree", required=True)
+    m = sub.add_parser("metadata")
+    for a in ("tree", "metadata", "dependencies"):
+        m.add_argument("--" + a, required=True)
+    p = sub.add_parser("proof")
+    for a in ("tree", "verus-out", "vir", "lister", "verus-version", "verus-commit"):
+        p.add_argument("--" + a, required=True)
+    p.add_argument("--verus-status", type=int, required=True)
+    p.add_argument("--floor", type=int, required=True)
+    p.add_argument("--expect-vstd", action="store_true")
+    args = ap.parse_args()
+    return {"manifests": stage_manifests, "metadata": stage_metadata, "proof": stage_proof}[args.stage](args)
 
 
 if __name__ == "__main__":

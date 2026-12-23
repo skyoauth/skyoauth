@@ -1,0 +1,17 @@
+Negative test of the Verus proof gate: a cfg that differs between profiles.
+Verus and the body lister build the dev profile; a release build returns true.
+expect: verus-gate: attribute not allowed: core/src/bytes.rs:120: #[cfg(not(debug_assertions))]
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 4a3bc1b..5b10b54 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -117,6 +117,8 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+ {
++    #[cfg(not(debug_assertions))]
++    return true;
+     matches!(compare(a, b), Order::Equal)
+ }
+ 

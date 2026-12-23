@@ -52,7 +52,7 @@ required predicates, verified with Verus
 ([AIP-0001](docs/aip-0001-verus.md)). No production caller uses it yet.
 Ordinary `cargo` builds and tests it without the verifier. The CI job
 `verus-proof` runs the proof gate, which also runs locally (Linux x86_64,
-about 7 minutes on 4 cores):
+7 to 17 minutes on 4 cores, most of it building Verus and the proof):
 
 ```bash
 bash scripts/ci/verus-gate.sh
@@ -64,8 +64,13 @@ belongs to) from source with its Rust and Z3 versions
 no assumed proofs and a total public API (`--no-cheating -V
 check-api-safety`), and checks that every executable body of the ordinary
 build is verified and that the trusted items are those in
-`core/trusted-items.txt`; then it runs its negative tests. With Verus
-installed, the proof alone is:
+`core/trusted-items.txt`; then it runs its negative tests. Before it builds
+anything it checks that the crate is a lib alone, without build script or
+features, whose dependencies are the pinned ones. The crate's sources may
+use only the attributes, macros and imports that
+`scripts/ci/verus-gate/check.py` allows: no cfg but on the ghost imports
+listed in `core/ghost-imports.txt`. With Verus installed, the proof alone
+is:
 
 ```bash
 cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety

@@ -1,0 +1,30 @@
+Negative test of the Verus proof gate: a build script.
+It sets a cfg only when no rustc wrapper is used, as in an ordinary build but neither Verus's nor the
+body lister's; nothing is built once it is found.
+expect: verus-gate: skyoauth-core must have its lib target alone, without a build script:
+
+diff --git a/core/build.rs b/core/build.rs
+new file mode 100644
+index 0000000..d6ca92f
+--- /dev/null
++++ b/core/build.rs
+@@ -0,0 +1,6 @@
++fn main() {
++    println!("cargo::rustc-check-cfg=cfg(fast)");
++    if std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none() {
++        println!("cargo::rustc-cfg=fast");
++    }
++}
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 4a3bc1b..dbae7b5 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -117,6 +117,8 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+ {
++    #[cfg(fast)]
++    return true;
+     matches!(compare(a, b), Order::Equal)
+ }
+ 
