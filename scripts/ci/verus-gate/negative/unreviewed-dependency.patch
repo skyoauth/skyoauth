@@ -1,0 +1,28 @@
+Negative test of the Verus proof gate: an unreviewed dependency.
+A dependency's build script or macro runs in every build of the crate.
+expect: verus-gate: dependency not reviewed: itoa 1.0.19 3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4 - (CORE_DEPENDENCIES in verus-pins.env)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9867350..cf3e23e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1293,6 +1293,7 @@ checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+ name = "skyoauth-core"
+ version = "0.1.0"
+ dependencies = [
++ "itoa",
+  "vstd",
+ ]
+ 
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index 68bfc71..6284438 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -11,6 +11,7 @@ publish = false
+ # Pinned exactly: the Verus release these crates belong to verifies this crate
+ # (docs/aip-0001-verus.md).
+ vstd = "=0.0.0-2026-12-20-0236"
++itoa = "=1.0.19"
+ 
+ [package.metadata.verus]
+ verify = true

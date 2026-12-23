@@ -1,0 +1,12 @@
+Negative test of the Verus proof gate: a symlinked .cargo directory, which cargo follows
+and a walk of the tree does not.
+expect: verus-gate: symlink in the tree: core/.cargo
+
+diff --git a/core/.cargo b/core/.cargo
+new file mode 120000
+index 0000000..c38e783
+--- /dev/null
++++ b/core/.cargo
+@@ -0,0 +1 @@
++../tools/cargo-config
+\ No newline at end of file
