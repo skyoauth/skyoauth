@@ -183,6 +183,10 @@ check (document an outside directory or check early). Temporary branch
   A04/A43/A48/A65 partial). #480 (pilot, 6dd74dd) awaiting CI; then core
   count_of PR, then checked_add fix. A05/A49 commit pending from TEST.
 
+- 18:03: #480 merged (6f017b6). Step 3 done. CODING: core count_of PR (report
+  step-5 numbers), then checked_add. After it: step 5 measurement report to
+  the user. #482 (A05/A49 partial) in CI.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
