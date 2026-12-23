@@ -997,7 +997,8 @@ matrix_sha256 = "7b89c680d6d9bc86a68e5975551fc41a268855d1cb49cdf9ceba16475e09bb0
 milestone = "M1a"
 scope = "full row"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "92b92573cb4b25b8ca6b99c5c140a8f0fbedebaf8816681440d54004bb0ba917"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a32::a32_pos_one_bootstrap_enrolls_one_operator_and_closes",
   "nextest:skyoauth-scenarios/pg/security::a32::a32_pos_signed_recovery_restores_a_replacement_operator",
@@ -1016,6 +1017,14 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_concurrent_bootstraps_over_the_socket_have_one_winner",
   "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_a_replayed_restore_over_the_socket_is_not_restorable_and_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_the_socket_takes_no_bootstrap_of_a_wrong_shape_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary::a32_pos_the_binary_bootstraps_once_and_a_signed_recovery_restores",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_bootstrap::a32_neg_a_closed_bootstrap_is_not_reopened_through_the_binary",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_recovery::a32_neg_a_replayed_recovery_through_the_binary_is_not_restorable",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary::a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_recovery::a32_neg_an_expired_recovery_through_the_binary_is_not_restorable",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_bootstrap::a32_neg_concurrent_binary_bootstraps_across_replicas_have_one_winner",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_forged::a32_neg_forged_idp_admin_input_bootstraps_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_forged::a32_neg_forged_idp_admin_input_restores_nothing",
 ]
 
 [[scenario]]
