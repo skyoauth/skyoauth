@@ -52,9 +52,10 @@
 //! `operator_role_binding_create`, `operator_role_binding_enable`) and the
 //! two egress kinds (`egress_allowlist_entry_create`,
 //! `egress_allowlist_entry_enable`;
-//! `docs/proposals/egress-gated-operation-kinds.md`) and the three service
+//! `docs/proposals/egress-gated-operation-kinds.md`) and the five service
 //! grant kinds (`service_grant_create`, `service_grant_update`,
-//! `service_grant_delete`; S3c-3a of
+//! `service_grant_delete`, `service_grant_binding_add`,
+//! `service_grant_audience_add`; S3c-3a of
 //! `docs/proposals/workload-admin-routes.md`, tenant operations of a
 //! tenant `trust_admin`) and the three principal binding kinds
 //! (`principal_binding_create`, `principal_binding_update`,
@@ -244,7 +245,16 @@
 //!    plan's ([`ApprovalError::PlanIntegrity`] otherwise), then the
 //!    delete's guards on it (a grant enabled since is `Guard`; its enable
 //!    moved the revision, so `StaleRevision` comes first), then the
-//!    delete. Its refusal is the direct write's error in
+//!    delete. A binding addition: the binding `FOR SHARE`, an addition of
+//!    an audience its assignment `FOR SHARE` (in the `0005` order, before
+//!    the grant), against the plan's (another revision, or none, is
+//!    `StaleRevision`, the same revision with other content
+//!    [`ApprovalError::PlanIntegrity`]); then the grant
+//!    `FOR NO KEY UPDATE` at `expected_revision` (`NotFound`,
+//!    `StaleRevision`), read strictly, which must be the plan's
+//!    ([`ApprovalError::PlanIntegrity`] otherwise); then the list
+//!    statement's compare-and-set, whose keys and guards refuse what the
+//!    stored state now refuses. Its refusal is the direct write's error in
 //!    [`ApprovalError::Grant`], and the operation stays pending. A binding
 //!    kind as a grant kind: no policy row, the tenant row `FOR SHARE`
 //!    first, then its domain rows in the `0005` order. A create: the
@@ -517,6 +527,12 @@ pub enum OperationKind {
     ServiceGrantUpdate,
     /// A service grant delete ([`crate::admin::delete_service_grant`]).
     ServiceGrantDelete,
+    /// An addition of an allowed binding to a service grant
+    /// ([`crate::admin::add_service_grant_binding`]).
+    ServiceGrantBindingAdd,
+    /// An addition of an audience to a service grant
+    /// ([`crate::admin::add_service_grant_resource_server`]).
+    ServiceGrantAudienceAdd,
     /// A principal binding create, enabled or disabled
     /// ([`crate::admin::create_principal_binding`]).
     PrincipalBindingCreate,
@@ -544,6 +560,8 @@ impl OperationKind {
         Self::ServiceGrantCreate,
         Self::ServiceGrantUpdate,
         Self::ServiceGrantDelete,
+        Self::ServiceGrantBindingAdd,
+        Self::ServiceGrantAudienceAdd,
         Self::PrincipalBindingCreate,
         Self::PrincipalBindingUpdate,
         Self::PrincipalBindingDelete,
@@ -566,6 +584,8 @@ impl OperationKind {
             Self::ServiceGrantCreate => "service_grant_create",
             Self::ServiceGrantUpdate => "service_grant_update",
             Self::ServiceGrantDelete => "service_grant_delete",
+            Self::ServiceGrantBindingAdd => "service_grant_binding_add",
+            Self::ServiceGrantAudienceAdd => "service_grant_audience_add",
             Self::PrincipalBindingCreate => "principal_binding_create",
             Self::PrincipalBindingUpdate => "principal_binding_update",
             Self::PrincipalBindingDelete => "principal_binding_delete",
@@ -606,6 +626,8 @@ impl OperationKind {
                 | Self::ServiceGrantCreate
                 | Self::ServiceGrantUpdate
                 | Self::ServiceGrantDelete
+                | Self::ServiceGrantBindingAdd
+                | Self::ServiceGrantAudienceAdd
                 | Self::PrincipalBindingCreate
                 | Self::PrincipalBindingUpdate
                 | Self::PrincipalBindingDelete,
@@ -629,6 +651,8 @@ impl OperationKind {
                 | Self::ServiceGrantCreate
                 | Self::ServiceGrantUpdate
                 | Self::ServiceGrantDelete
+                | Self::ServiceGrantBindingAdd
+                | Self::ServiceGrantAudienceAdd
                 | Self::PrincipalBindingCreate
                 | Self::PrincipalBindingUpdate
                 | Self::PrincipalBindingDelete,
@@ -805,8 +829,9 @@ pub enum Applied {
     OperatorRoleBinding(AdminRoleBinding),
     /// An egress allowlist entry created or enabled.
     EgressAllowlistEntry(EgressAllowlistEntry),
-    /// A service grant created or updated, or, for a delete, the grant as
-    /// it was before it was deleted.
+    /// A service grant created, updated or added to (a binding or an
+    /// audience), or, for a delete, the grant as it was before it was
+    /// deleted.
     ServiceGrant(ServiceGrant),
     /// A principal binding created or updated, or, for a delete, the
     /// binding as it was before it was deleted.
@@ -909,9 +934,11 @@ pub enum ApprovalError {
     /// The grant write of an approved grant kind refused it, as it refuses
     /// the direct write ([`crate::admin`], "D3 and the grant and binding
     /// writes"), or a stored object of its plan moved since the request: a
-    /// grant, a binding, a resource server or a service principal at another
-    /// revision ([`RegistryError::StaleRevision`] inside), a missing grant
-    /// ([`RegistryError::NotFound`]), a name or an ID already taken
+    /// grant, a binding, a resource server, an assignment or a service
+    /// principal at another revision, or a binding or an assignment an
+    /// addition carries that is gone ([`RegistryError::StaleRevision`]
+    /// inside), a missing grant ([`RegistryError::NotFound`]), a name or an
+    /// ID already taken, or a member already listed
     /// ([`RegistryError::AlreadyExists`]), a binding gone or now another
     /// actor's, a target or an actor gone, an audience whose assignment is
     /// missing or disabled ([`RegistryError::Invariant`]), a grant enabled
@@ -1147,6 +1174,14 @@ mod tests {
             (OperationKind::ServiceGrantCreate, "service_grant_create"),
             (OperationKind::ServiceGrantUpdate, "service_grant_update"),
             (OperationKind::ServiceGrantDelete, "service_grant_delete"),
+            (
+                OperationKind::ServiceGrantBindingAdd,
+                "service_grant_binding_add",
+            ),
+            (
+                OperationKind::ServiceGrantAudienceAdd,
+                "service_grant_audience_add",
+            ),
             // The binding kinds, as the grant kinds (S3c-3b).
             (
                 OperationKind::PrincipalBindingCreate,
@@ -1202,12 +1237,13 @@ mod tests {
             );
             assert_eq!(kind.requester_role(Some("ten_a")), None);
         }
-        assert_eq!(OperationKind::ALL.len(), 17);
+        assert_eq!(OperationKind::ALL.len(), 19);
         for name in [
-            // S3c-3a's next kinds, not built yet.
-            "service_grant_binding_add",
-            "service_grant_audience_add",
+            // No grant enable kind (an enable is an update), and no kind of
+            // a list removal (never gated).
             "service_grant_enable",
+            "service_grant_binding_remove",
+            "service_grant_audience_add ",
             "Service_grant_create",
             // No binding enable or disable kind: an enable is an update, a
             // disable is never gated.

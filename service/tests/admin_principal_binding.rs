@@ -102,9 +102,11 @@ const NEITHER: [&str; 9] = [
 const ACK: bool = true;
 
 /// The operation kinds and plan members that name a binding
-/// (`docs/proposals/workload-admin-routes.md`, "The binding delete").
-const CREATE: &str = "service_grant_create";
-const ADD: &str = "service_grant_binding_add";
+/// (`docs/proposals/workload-admin-routes.md`, "The binding delete"), by
+/// the kinds' own names. `service/tests/binding_approval.rs` repeats the
+/// open cases through real pending requests of both kinds.
+const CREATE: &str = OperationKind::ServiceGrantCreate.as_str();
+const ADD: &str = OperationKind::ServiceGrantBindingAdd.as_str();
 
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()

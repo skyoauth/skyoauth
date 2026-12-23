@@ -753,8 +753,10 @@ pub(crate) async fn delete_service_grant<'e>(
 /// Neither error changes the revision. On an impersonation grant the
 /// change is [`RegistryError::Guard`] (`0009`).
 ///
-/// Unauthorized and unaudited: its one caller in the crate is the audited
-/// [`crate::admin::add_service_grant_binding`].
+/// Unauthorized and unaudited: its one caller in the crate is
+/// `crate::admin::workload::apply_grant_binding_add`, the list statement of
+/// the audited [`crate::admin::add_service_grant_binding`] applied at once
+/// and of the approve of a `service_grant_binding_add`.
 pub(crate) async fn add_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -827,8 +829,10 @@ pub(crate) async fn remove_service_grant_binding<'e>(
 /// grant row, then the assignment `FOR SHARE`, then the caller's audit
 /// event.
 ///
-/// Unauthorized and unaudited: its one caller in the crate is the audited
-/// [`crate::admin::add_service_grant_resource_server`].
+/// Unauthorized and unaudited: its one caller in the crate is
+/// `crate::admin::workload::apply_grant_audience_add`, the list statement
+/// of the audited [`crate::admin::add_service_grant_resource_server`]
+/// applied at once and of the approve of a `service_grant_audience_add`.
 ///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
 pub(crate) async fn add_service_grant_resource_server<'e>(

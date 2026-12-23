@@ -484,7 +484,10 @@
 //! addition does. A pending grant create takes, after the tenant row, its
 //! audiences' assignments `FOR SHARE`, then its bindings `FOR SHARE`, and
 //! reads its actor, its target's service principal and its resource
-//! servers without a lock; a pending binding create reads, after the
+//! servers without a lock; a pending binding addition takes, after the
+//! tenant row, the binding `FOR SHARE`, and a pending audience addition
+//! the assignment `FOR SHARE`, each reading the grant without a lock; a
+//! pending binding create reads, after the
 //! tenant row, its workload principal and its trust source without a
 //! lock; a pending grant or binding update or delete takes no domain row
 //! after the tenant (a binding delete reads its references without a
@@ -556,13 +559,12 @@
 //!   `success_single_actor`; otherwise the write is a pending operation.
 //!   A grant create, update or delete goes pending, as
 //!   `service_grant_create`, `service_grant_update` or
-//!   `service_grant_delete` (S3c-3a; see "Pending grant writes"); a
+//!   `service_grant_delete`, and the addition of a binding or an audience
+//!   to a grant as `service_grant_binding_add` or
+//!   `service_grant_audience_add` (S3c-3a; see "Pending grant writes"); a
 //!   binding create, update or delete as `principal_binding_create`,
 //!   `principal_binding_update` or `principal_binding_delete` (S3c-3b; see
-//!   "Pending binding writes"). The addition of a binding or an audience
-//!   to a grant has no operation kind yet (the next part of S3c-3a adds
-//!   them), so it is [`AdminWriteError::SecondApproverRequired`]: nothing
-//!   written, no ID taken.
+//!   "Pending binding writes").
 //! - **Applied directly**, with outcome `success` and no gate step: a
 //!   disable-only grant or binding update, [`workload::disable_service_grant`]
 //!   and [`workload::disable_principal_binding`] (a soft disable is
@@ -632,13 +634,16 @@
 //!
 //! **Pending grant writes** (S3c-3a of
 //! `docs/proposals/workload-admin-routes.md`, "The pending path"). A
-//! pending grant create, update or delete runs the direct write's steps up
-//! to the gate (the authorization, the stored row and its guards, the
-//! list-set bound, the acknowledgement, the policy row and the mode), then
-//! the tenant row `FOR SHARE`, enabled; a create then checks as reads what
-//! its insert would leave to the database (each audience's assignment and
-//! each named binding `FOR SHARE`, the actor and the target without a
-//! lock). It writes no grant row: its `administrative_operation` of the
+//! pending grant create, update, delete or list addition runs the direct
+//! write's steps up to the gate (the authorization, the stored row and its
+//! guards, the list-set bound, the acknowledgement, the policy row and the
+//! mode), then the tenant row `FOR SHARE`, enabled; a create then checks as
+//! reads what its insert would leave to the database (each audience's
+//! assignment and each named binding `FOR SHARE`, the actor and the target
+//! without a lock), and a binding or audience addition what its list
+//! statement would (a member already listed; then the binding of the
+//! grant's actor, or the enabled assignment, `FOR SHARE`). It writes no
+//! grant row: its `administrative_operation` of the
 //! tenant, requested by the `trust_admin`, holds a plan that shows the
 //! approver what it approves (the crate-private `grant_plan` module of
 //! [`crate::operation`]), and its one event is
@@ -648,8 +653,9 @@
 //! tenant path ([`crate::operation::approve_operation`]), which reads the
 //! tenant and every stored object of the plan again under its lock and
 //! applies the plan with the direct write's registry write and event (the
-//! crate-private `apply_grant_create`, `apply_grant_update` and
-//! `apply_grant_delete`, shared by both paths). A dormant impersonation
+//! crate-private `apply_grant_create`, `apply_grant_update`,
+//! `apply_grant_delete`, `apply_grant_binding_add` and
+//! `apply_grant_audience_add`, shared by both paths). A dormant impersonation
 //! create and a disable-only update stay direct. The delete reads the
 //! stored grant strictly, applied or pending (see
 //! [`workload::delete_service_grant`]).
@@ -797,13 +803,6 @@
 //!   `single_actor_mode` and sink columns; no egress mirror has landed,
 //!   and none would be these writers. Nothing here bumps a revision for
 //!   one.
-//! - A pending addition of a binding or an audience to a grant, and its
-//!   approve (`docs/proposals/workload-admin-routes.md`, S3c-3a's
-//!   `service_grant_binding_add` and `service_grant_audience_add`): with
-//!   the gate on and no single actor, it is
-//!   [`AdminWriteError::SecondApproverRequired`]. The binding delete's
-//!   reference check already reads a `service_grant_binding_add`
-//!   operation's `binding_id`.
 //!
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`AUDIT_ACTIONS`]: crate::persistence::registry::AUDIT_ACTIONS
@@ -974,15 +973,14 @@ pub enum AdminWriteError {
     /// `instance_security_policy` row (before bootstrap; D18), as a gated
     /// trust write's `PolicyUnavailable`.
     PolicyUnavailable,
-    /// A widening binding write, or the addition of a binding or an
-    /// audience to a grant, while `widening_second_approver` is on and the
-    /// write is not single-actor: IR-052 and D3 say it must not take effect
-    /// until an approval applies it, and such a write has no pending
-    /// operation yet, so it is refused, writing nothing (fails closed; see
-    /// the module docs, "D3 and the grant and binding writes"). An egress
-    /// create or enable and a grant create, update or delete go pending
-    /// instead (their operation kinds, "Egress allowlist" and "Pending
-    /// grant writes").
+    /// A gated write that must wait for a second approver and has no
+    /// pending operation to wait in: refused, writing nothing (fails
+    /// closed; IR-052 and D3). No write of this module returns it any more:
+    /// every gated write has its operation kind and goes pending instead
+    /// (the egress kinds, "Egress allowlist"; the grant kinds, the list
+    /// additions included, "Pending grant writes"; the binding kinds,
+    /// "Pending binding writes"). The variant stays, with its wire mapping,
+    /// for the enum's callers.
     SecondApproverRequired,
     /// A create's input list set (a grant's bindings or audiences, a
     /// service identity's audiences) has more members than the list-set
@@ -1134,36 +1132,19 @@ pub(crate) async fn check_identity_algorithm(
         .map_err(|Refused| AdminWriteError::AlgorithmRefused)
 }
 
-/// The gate's request steps 3 and 4 for a widening write of this module
-/// that has no operation kind (a grant or binding create, enable, widening
-/// update or delete), after the authorization: without
-/// `acknowledge_widening`, [`AdminWriteError::WideningNotAcknowledged`];
-/// then the `instance_security_policy` row `FOR SHARE` (D10), whose absence
-/// is [`AdminWriteError::PolicyUnavailable`] (D18), and the mode of the
+/// The gate's request steps 3 and 4 for a gated write of this module (every
+/// one has an operation kind: the four gated operator writes, S5c, the
+/// egress create and enable, and the grant and binding writes, S3c-3a and
+/// S3c-3b), after the authorization: without `acknowledge_widening`,
+/// [`AdminWriteError::WideningNotAcknowledged`]; then the
+/// `instance_security_policy` row `FOR SHARE` (D10), whose absence is
+/// [`AdminWriteError::PolicyUnavailable`] (D18), and the mode of the
 /// proposal's mode table for a requester who holds instance
-/// `security_admin` or not (`security_admin`): applied at once with the
-/// returned outcome, `success_widening` with `widening_second_approver` off
-/// (D23) or `success_single_actor` with it and `single_actor_mode` on and
-/// a requester who holds instance `security_admin` (Q4); any other mode is
-/// [`AdminWriteError::SecondApproverRequired`] (IR-052: no effect before an
-/// approval, which these writes cannot request yet: no operation kind of
-/// theirs exists).
-async fn widening_outcome(
-    transaction: &mut Transaction<'_, Postgres>,
-    acknowledge_widening: bool,
-    security_admin: bool,
-) -> Result<&'static str, AdminWriteError> {
-    match widening_mode(transaction, acknowledge_widening, security_admin).await? {
-        Mode::Apply(outcome) => Ok(outcome),
-        Mode::Pending => Err(AdminWriteError::SecondApproverRequired),
-    }
-}
-
-/// The same steps 3 and 4 for a gated write that has an operation kind
-/// (the four gated operator writes, S5c, and the egress create and enable):
-/// the acknowledgement, the policy
-/// row `FOR SHARE` and the mode, [`Mode::Pending`] included, which the
-/// caller turns into a pending operation.
+/// `security_admin` or not (`security_admin`): applied at once with its
+/// outcome, `success_widening` with `widening_second_approver` off (D23) or
+/// `success_single_actor` with it and `single_actor_mode` on and a
+/// requester who holds instance `security_admin` (Q4), or
+/// [`Mode::Pending`], which the caller turns into a pending operation.
 async fn widening_mode(
     transaction: &mut Transaction<'_, Postgres>,
     acknowledge_widening: bool,
