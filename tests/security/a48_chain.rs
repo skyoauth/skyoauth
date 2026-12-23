@@ -73,7 +73,7 @@ use skyoauth_service::{
 };
 
 use super::{
-    a22_binary::{Run, refused},
+    a22_binary::{Run, refused, without_steps},
     a22_binary_operators::{WIDENING_HINT, binding_uri, plan, refused_with, with_result},
     a22_binary_writes::{approve, refusal, review},
     a48_chain_fixture::{
@@ -131,33 +131,14 @@ const BIND: [&str; 2] = ["operator-roles", "create"];
 // ---------------------------------------------------------------------------
 // The tests
 
-/// The connection's setup steps, in their order, before the instance read
-/// (the proposal's "Output and redaction").
-const SETUP_STEPS: [&str; 4] = ["resolve", "connect", "handshake", "checks"];
-
 /// `run`, made with `--verbose`, is `command`'s exit 1 `forbidden` after
-/// exactly the steps `expected`.
-/// The setup steps are skipped only as the first connection's prefix, so a
-/// request before the instance read is in the sequence compared, and the
-/// rest of the run is the refusal alone.
-fn assert_forbidden_at(run: &Run, command: &str, expected: &[&str]) {
-    const STEP: &str = "skyoauth-operator: step: ";
-    let (steps, rest): (Vec<&str>, Vec<&str>) = run
-        .stderr
-        .split_inclusive('\n')
-        .partition(|line| line.starts_with(STEP));
-    let steps: Vec<&str> = steps
-        .iter()
-        .map(|line| line[STEP.len()..].trim_end())
-        .collect();
-    assert_eq!(steps.get(..4), Some(&SETUP_STEPS[..]), "{command}: {run:?}");
-    assert_eq!(&steps[4..], expected, "{command}: {run:?}");
-    let rest = Run {
-        code: run.code,
-        stdout: run.stdout.clone(),
-        stderr: rest.concat(),
-    };
-    assert_eq!(rest, refused(command, "forbidden"), "{command}: {run:?}");
+/// exactly the steps `expected` following the connection's setup
+/// ([`without_steps`], so a request before the instance read is refused),
+/// and the rest of the run is the refusal alone.
+fn assert_forbidden_at(run: Run, command: &str, expected: &[&str]) {
+    let (steps, rest) = without_steps(run);
+    assert_eq!(steps, expected, "{command}: {rest:?}");
+    assert_eq!(rest, refused(command, "forbidden"), "{command}");
 }
 
 /// The steps of a refusal at the instance identity read.
@@ -257,18 +238,18 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
     // SECOND without a role: each step refused, nothing written.
     let run = second.run(&GET, &["--verbose"]);
     let command = "instance-security-policy get";
-    assert_forbidden_at(&run, command, &AT_THE_IDENTITY_READ);
+    assert_forbidden_at(run, command, &AT_THE_IDENTITY_READ);
     let run = second.run(
         &BIND,
         &binding(&second_admin, "security_admin", &["--verbose"]),
     );
-    assert_forbidden_at(&run, "operator-roles create", &AT_THE_IDENTITY_READ);
+    assert_forbidden_at(run, "operator-roles create", &AT_THE_IDENTITY_READ);
     let auditor_key = chain.key_file(AUDITOR);
     let run = second.run(
         &ENROLL,
         &enrollment(&auditor_key, CLIENT_CA_REF, &["--verbose"]),
     );
-    assert_forbidden_at(&run, "operators enroll", &AT_THE_IDENTITY_READ);
+    assert_forbidden_at(run, "operators enroll", &AT_THE_IDENTITY_READ);
     assert_unchanged("SECOND without a role", &enrolled, &chain.ledger().await);
 
     // FIRST binds SECOND security_admin, at once.
@@ -387,7 +368,7 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
     ] {
         let command = words.join(" ");
         let run = auditor.run(&words, &more);
-        assert_forbidden_at(&run, &command, &AT_THE_REQUEST);
+        assert_forbidden_at(run, &command, &AT_THE_REQUEST);
     }
     assert_unchanged("the auditor's requests", &before, &chain.ledger().await);
 
@@ -397,7 +378,7 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
         &UPDATE,
         &toggle("false", "2", &["--acknowledge-widening", "--verbose"]),
     );
-    assert_forbidden_at(&run, "instance-security-policy update", &AT_THE_REQUEST);
+    assert_forbidden_at(run, "instance-security-policy update", &AT_THE_REQUEST);
     let run = first.run(&UPDATE, &toggle("false", "2", &[]));
     assert_eq!(
         run,
@@ -419,7 +400,7 @@ async fn a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_
         policy_of(&chain.instance_id, true, false, None, 2)
     );
     let run = approve(&auditor, &operation, &["--verbose"]);
-    assert_forbidden_at(&run, "operations approve", &AT_THE_OPERATION_READ);
+    assert_forbidden_at(run, "operations approve", &AT_THE_OPERATION_READ);
     assert_unchanged("the auditor's approve", &requested, &chain.ledger().await);
     let run = approve(&second, &operation, &[]);
     let body = chain.raw(FIRST, INSTANCE_SECURITY_POLICY).await;
