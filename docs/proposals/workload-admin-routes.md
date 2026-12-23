@@ -874,7 +874,7 @@ ruling where there is one.
   Options: (a) yes, S3c-1 first; (b) after the open-group routes; (c)
   with the binding kinds in one PR. **Recommendation: (a)**: a grant
   create needs a binding (`workload.rs`:253-256), the M1a-1 and M1a-2
-  journeys and A37 use the bare writer today
+  journeys and A37 used the bare writer when this was asked
   ([demo walk-throughs](demo-walkthroughs.md), M1a-1 row), and it
   depends on nothing; the instance routes S10a-1 to S10a-5 proceed in
   parallel. **Lead.** **Ruled (lead, 2026-12-19): (a)**, yes.

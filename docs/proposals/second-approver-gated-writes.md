@@ -2655,7 +2655,8 @@ correct; neither session edits it.
   `a29_pos_route_bundle_approval_by_its_preparer_is_written` (a
   `route_bundle_approval` by its preparer's actor is written).
 - A37 M1a (conformance-layout:149; T12.2): predicate removal through the
-  same machinery, once binding writes have a service path (not here).
+  same machinery, once binding writes have a service path (not here;
+  implemented since, `tests/security/a37.rs`).
 - A47 M1b (conformance-layout:159): out of scope; the approve endpoint's
   kind check keeps provider plans out (ADR-008 item 15).
 - A64 M1a (conformance-layout:176): an approve sent by `skyoauth-operator`
