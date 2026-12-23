@@ -20,7 +20,9 @@ use std::time::Duration;
 use skyoauth_operator::local::OperationState;
 
 use super::{
-    binary_local_fixture::{Issue, NEW_LEAF, NEW_SEED, SEED, STRANGER, TTL, stage, t0_micros},
+    binary_local_fixture::{
+        Issue, NEW_LEAF, NEW_SEED, SEED, STRANGER, THIRD_SEED, TTL, stage, t0_micros,
+    },
     local_fixture::recovery_key,
     tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
 };
@@ -41,7 +43,9 @@ async fn a32_neg_a_replayed_recovery_through_the_binary_is_not_restorable() {
     let first = stage.first_bootstrap();
     let ids = stage.bootstrap(&first).await;
     let issue = stage.issue(&stage.leaf_spki(NEW_LEAF), CLIENT_CA_2_REF, NEW_SEED, 1);
-    let stale = stage.issue(&stage.leaf_spki(STRANGER), CLIENT_CA_REF, NEW_SEED, 1);
+    // A third recovery key, so that only the retired epoch can refuse it: the
+    // first restore makes NEW_SEED the current key.
+    let stale = stage.issue(&stage.leaf_spki(STRANGER), CLIENT_CA_REF, THIRD_SEED, 1);
     let response = stage.sign(&issue, SEED);
     stage.restore(
         &issue,

@@ -13,7 +13,10 @@
 //! database per test; every refusal is checked against the shared ledger
 //! (`security::ledger`), taken before it. The binary is the file
 //! `SKYOAUTH_OPERATOR_BIN` names, which must be set: the tests fail, never
-//! skip, without it.
+//! skip, without it. As in [`super::a32_local`], a mutation of the
+//! registry's closure check or of its replay guard alone is not visible
+//! over the wire, since its second line refuses with the same code;
+//! `security::a32` tells those reasons apart.
 //!
 //! - One bootstrap through the binary, then an operator that reads over
 //!   mTLS; a repeat `conflict`; the recovery's `issue-challenge`,
@@ -22,8 +25,9 @@
 //!   the recovery key; the replacement reads over mTLS
 //!   (`a32_pos_the_binary_bootstraps_once_and_a_signed_recovery_restores`).
 //! - The key the restore revoked: at the admin listener the binary's
-//!   `unauthenticated`; on the socket a replacement or a bootstrap naming
-//!   it is `conflict`; the rotated-away recovery key's signature is
+//!   `unauthenticated`; on the socket a replacement naming it is
+//!   `conflict`, and a bootstrap naming it is `conflict` as any bootstrap
+//!   is (closure, not revocation); the rotated-away recovery key's signature is
 //!   `not_restorable`; each writes nothing
 //!   (`a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces`).
 
@@ -176,7 +180,8 @@ async fn a32_pos_the_binary_bootstraps_once_and_a_signed_recovery_restores() {
 /// a challenge naming the revoked key as the replacement is `conflict`
 /// (the replacement key is already registered: a revoked key is never
 /// registered again, the `0005` rule, inferred), leaving `--out` empty,
-/// and a bootstrap naming it is `conflict` (bootstrap is closed); and the
+/// and a bootstrap naming it is `conflict` (bootstrap is closed: closure,
+/// not revocation); and the
 /// recovery key the restore rotated away no longer authorizes a
 /// restoration: a challenge issued at epoch 2 and signed by `sign` with the
 /// old seed is `not_restorable` at the preview and the restore, while the
@@ -248,7 +253,7 @@ async fn a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces() {
         &ledger(&stage.pool).await,
     );
     stage
-        .assert_bootstrap_conflict(&first, "a bootstrap of the revoked key")
+        .assert_bootstrap_conflict(&first, "a bootstrap naming the revoked key, closed")
         .await;
 
     // The rotated-away recovery key. The clock moves on first: a restore

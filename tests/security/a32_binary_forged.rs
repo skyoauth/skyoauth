@@ -237,10 +237,14 @@ fn with_headers(
     request
 }
 
+/// A toggle the policy route takes.
+const WELL_FORMED_TOGGLE: &[u8] = br#"{"widening_second_approver":true,"expected_revision":1}"#;
+
 /// The forged requests for a peer with no usable credential: with each of
 /// [`idp_header_sets`], every write route of the admin router
 /// ([`ADMIN_WRITE_ROUTES`], with `body`; the 400 of its bytes or the 401
-/// of the credential), the reads an operator starts with (the 401), and
+/// of the credential), one well-formed write (the 401), the reads an
+/// operator starts with (the 401), and
 /// every path of [`UNSERVED`] with `body` (the 404 of a path no route
 /// serves).
 fn forged_without_credential(body: &[u8]) -> Vec<Forged> {
@@ -254,6 +258,17 @@ fn forged_without_credential(body: &[u8]) -> Vec<Forged> {
                 allowed: &["invalid_request", "unauthenticated"],
             });
         }
+        // A body the route takes, so that only the credential can refuse it.
+        forged.push(Forged {
+            request: with_headers(
+                "PATCH",
+                INSTANCE_SECURITY_POLICY,
+                WELL_FORMED_TOGGLE,
+                headers,
+            ),
+            what: format!("set {set}: PATCH {INSTANCE_SECURITY_POLICY}, well formed"),
+            allowed: &["unauthenticated"],
+        });
         for target in [
             INSTANCE_IDENTITY,
             INSTANCE_OPERATIONS,

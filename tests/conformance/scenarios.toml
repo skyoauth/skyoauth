@@ -1111,10 +1111,16 @@ matrix_sha256 = "54c411ddc3361ca66c6b388d40b70fb0f8c2ed8090acc3d52612cf333281df1
 milestone = "M1a"
 scope = "full row"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "ca759105417a455fffac4c58c2f705785d23afe6f1fb2623e4a68cd71222bc32"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_complete_policy_stored_per_profile",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_optional_predicate_omitted_is_unconstrained",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_optional_predicate_removal_with_widening_approval_applies",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_gated_optional_predicate_removal_applies_once_a_second_security_admin_approves",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_optional_predicate_removal_without_widening_approval_refused",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_predicate_removal_cannot_be_self_approved",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_required_predicate_removed_through_the_audited_write_refused",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_profile_change_needs_new_required_set",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_required_predicate_empty_refused",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_required_predicate_missing_refused",
