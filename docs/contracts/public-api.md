@@ -718,9 +718,14 @@ codes and their statuses are the admin wire error catalogue's,
   `Retry-After` to a write, and after a write left unanswered, it reads
   before it writes again: an update reads the object by its ID; a create,
   whose ID the server generates and the client does not know, finds the
-  object by its natural key; an approve, cancel or reject reads the
-  operation. A keyset version create is the exception: it has no natural
-  key, and the client reconciles by `fingerprint`, `effective_at` and
+  object by its natural key (a tenant create excepted, below); an approve, cancel or reject reads the
+  operation. A tenant create has no natural key: tenant names may repeat,
+  and the ID and `secret_namespace` are generated, so a client that lost
+  the answer cannot tell from the tenant list whether a tenant with its
+  name is its own. The result stays unknown: the client does not retry
+  automatically, and an operator reconciles the tenant list before any
+  new create. A keyset version create is another exception: it has no
+  natural key, and the client reconciles by `fingerprint`, `effective_at` and
   `expires_at` from the keyset's versions read, the `GET` of the keyset
   versions row, whose elements carry all three (S4 write router open task
   (c), tasks, done). The lost answer may have been a 202 instead. A
@@ -802,8 +807,9 @@ codes and their statuses are the admin wire error catalogue's,
   and the checker identity rows
   (`/admin/v1/resource-servers/{id}/checker-identities`, its
   `/{checker}` and the checker's `/tenants` and `/tenants/{tenant}`)
-  since S10a-4, and the tenant rows (`/admin/v1/tenants`, its `GET` only,
-  and `/admin/v1/tenants/{tenant}`) since S10a-5;
+  since S10a-4, and the tenant rows (`/admin/v1/tenants`, its `GET`, and
+  `/admin/v1/tenants/{tenant}`) since S10a-5, the `POST` of
+  `/admin/v1/tenants` since S10a-6;
   none of the others is served yet (the tenant
   operation routes, which are, are not among them): each row
   names the slice that serves it, and until then the router answers it

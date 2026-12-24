@@ -900,11 +900,20 @@ async fn a_create_generates_the_id_and_the_secret_namespace() {
     assert_eq!(object, expected);
     assert_eq!(read_one(&router, &tenant_uri(third.0)).await, object);
 
+    // The same body again is another tenant: no natural key (API-162).
+    let object = created_object(&post(&router, KEY_SEC1, &body).await);
+    let fourth = "ten_00000000000000000000000004";
+    let namespace = "tns-00000000000000000000000004";
+    let created_at = object["created_at"].as_u64().unwrap();
+    let expected = tenant((fourth, "Tenant D", namespace), ("disabled", created_at, 1));
+    assert_eq!(object, expected);
+
     assert_eq!(
         events(&pool).await,
         [
             event("tenant.create", FIRST_ID, None, 1),
             event("tenant.create", third.0, None, 1),
+            event("tenant.create", fourth, None, 1),
         ]
     );
     let instance_events: Vec<(Option<String>, String)> =
@@ -913,7 +922,7 @@ async fn a_create_generates_the_id_and_the_secret_namespace() {
             .await
             .unwrap();
     let actor = AuditActor::Operator("adm_sec1".into()).canonical_json();
-    assert_eq!(instance_events, [(None, actor.clone()), (None, actor)]);
+    assert_eq!(instance_events, vec![(None, actor); 3]);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

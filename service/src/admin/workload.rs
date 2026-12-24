@@ -869,6 +869,10 @@ mod sealed {
 /// and 26 lowercase Crockford characters of 128 random bits, a DNS-1123
 /// label ([`crate::ids`], "Secret namespaces"; lead ruling, 2026-12-19,
 /// OQ-WR-2). A failure of the generator is [`AdminWriteError::Id`].
+///
+/// The generator is [`AdminRequest::ids`], which a library caller supplies:
+/// the value is no more random than it. The admin router's production
+/// state supplies [`RandomIds`](crate::ids::RandomIds).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeneratedNamespace;
 
@@ -897,7 +901,8 @@ impl SecretNamespace for &str {}
 /// /admin/v1/tenants` with [`GeneratedNamespace`] (S10a-6).
 ///
 /// The ID, then the namespace, are taken after the authorization, so a
-/// refused create takes neither. A namespace already used is
+/// create refused there takes neither (one the database refuses has taken
+/// both). A namespace already used is
 /// [`RegistryError::AlreadyExists`] naming `tenant_secret_namespace_key`
 /// (for a generated one, a collision of 128 random bits).
 pub async fn create_tenant(

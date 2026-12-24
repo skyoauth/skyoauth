@@ -334,7 +334,9 @@
 //! another 503 without `Retry-After`, so after any of them to a write it
 //! reads before it writes again (an update reads the object; a create,
 //! whose ID it does not know, finds it by its natural key; an approve,
-//! cancel or reject reads the operation).
+//! cancel or reject reads the operation). A tenant create has no natural
+//! key (names may repeat), so its result stays unknown: no automatic
+//! retry, and an operator reconciles the tenant list (API-162).
 //!
 //! **The response** (`Written` in `write`): an applied create is 201 and an
 //! applied update 200, `{"result":"applied","object":{...}}`, the object
@@ -1149,7 +1151,7 @@
 //! `{"name","status"}` (a disabled tenant may be created): 201
 //! `{"result":"applied","object":<the tenant>}` at revision 1,
 //! `tenant.create`. The ID and the `secret_namespace` are generated,
-//! after the authorization (so a refused create takes neither): the
+//! after the authorization (so a create refused there takes neither): the
 //! namespace is `tns-` and 26 lowercase Crockford characters of 128 random
 //! bits, a DNS-1123 label (IR-034; [`crate::ids`], "Secret namespaces"),
 //! from the generator the IDs come from, and no body can name one: the ID,
