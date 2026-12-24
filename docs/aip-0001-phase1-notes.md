@@ -261,6 +261,9 @@ check (document an outside directory or check early). Temporary branch
 - 12-24 07:30: S10a-4 merged (#492). CODING on S10a-5. Carried (T14.3): a
   checker set member with no tenant row cannot be removed via DELETE.
 
+- 12-24 09:27: S10a-5 merged (#493). CODING on S10a-6. Carried (T13.8):
+  list fetch-budget test gap; comment fix in admin_http_tenants.rs.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
