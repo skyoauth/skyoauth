@@ -33,8 +33,8 @@
 //!
 //! **The routes**: every `GET` route of the admin router ([`READ_ROUTES`],
 //! the union of the service's read tables) and every write route
-//! (`ADMIN_WRITE_ROUTES`), 58 distinct routes. The router's own list
-//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 58) is
+//! (`ADMIN_WRITE_ROUTES`), 59 distinct routes. The router's own list
+//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 59) is
 //! private, and no production change is made to reach it: the service's
 //! unit test pins it to the same public tables, so a route added there
 //! without a table fails that test, and the count here is checked against
@@ -164,8 +164,8 @@ const READ_ROUTES: [&[&str]; 12] = [
 /// The source of `ten_a` every source read names.
 const SOURCE_ID: &str = "tsrc_a1";
 
-/// The read routes, each once: 28, which with the 30 write routes are the
-/// 58 distinct routes of the module docs.
+/// The read routes, each once: 28, which with the 31 write routes are the
+/// 59 distinct routes of the module docs.
 fn read_routes() -> Vec<&'static str> {
     let routes: Vec<&str> = READ_ROUTES
         .iter()
@@ -187,7 +187,7 @@ fn read_routes() -> Vec<&'static str> {
         28 + ADMIN_WRITE_ROUTES.len(),
         "{distinct:?}"
     );
-    assert_eq!(distinct.len(), 58, "the router's 58 routes: {distinct:?}");
+    assert_eq!(distinct.len(), 59, "the router's 59 routes: {distinct:?}");
     routes
 }
 
@@ -494,7 +494,7 @@ async fn assert_headers_change_nothing(stage: &Stage, leaf: &'static str, holder
 /// [`CREATED_OFF`] (an instance `security_admin` whose credential was
 /// created disabled) each get the one 401 `unauthenticated` of no peer, and
 /// [`ROLELESS`] (an enabled credential, no binding) the one 403
-/// `forbidden`, on each of the 28 `GET` routes and the 30 write routes,
+/// `forbidden`, on each of the 28 `GET` routes and the 31 write routes,
 /// with no header, each claim header alone and all at once; the tables and
 /// the audit chain's head unchanged. The control: `SEC`, the `adm_first`
 /// the headers name, reads every route with every header set as it reads

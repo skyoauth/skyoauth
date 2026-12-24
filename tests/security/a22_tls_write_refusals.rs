@@ -7,7 +7,7 @@
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
 //! the egress allowlist, resource server, tenant assignment, resource
-//! action and checker bodies are this module's), and an instance
+//! action, checker and tenant bodies are this module's), and an instance
 //! `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
@@ -75,7 +75,7 @@ use skyoauth_service::{
         OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
         RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT,
         TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT,
-        TRUST_SOURCE, TRUST_SOURCES,
+        TENANTS, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
@@ -501,8 +501,10 @@ impl Case {
 /// route sends `ten_b` the short disable at a revision it is not at (409
 /// `stale_revision` for the instance `security_admin`: an applied write
 /// would answer the tenant's `created_at`, the time of its seeding, which
-/// differs between the control's two stages). Panics for a route it does
-/// not know: a new write route needs a case here.
+/// differs between the control's two stages), and the tenant create
+/// creates the disabled tenant `a22 new` (the server generates its ID and
+/// `secret_namespace`). Panics for a route it does not know: a new write
+/// route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -648,6 +650,11 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{checker}", CHECKERS[2].0)
                 .replace("{tenant}", "ten_a"),
             json!({"expected_revision": 2}).to_string(),
+        ),
+        // An instance route; the body names no ID and no namespace.
+        TENANTS => (
+            route.to_owned(),
+            json!({"name": "a22 new", "status": "disabled"}).to_string(),
         ),
         // An instance route: `ten_b` on every caller's path, at revision 1.
         TENANT => (
@@ -884,10 +891,14 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// The control: an instance `security_admin` ([`SEC`]) sending every
 /// route's case, on one stage without a header and on another (the same
 /// fixture, the same sequential IDs) with every header at once, gets the
-/// same answers, modulo `date`: the headers change nothing for a caller
-/// they agree with either. None of its answers is a 400 or a 401 (the
+/// same answers, modulo `date` (and, for the tenant create, modulo the new
+/// tenant's `created_at`, the time of the write, which differs between the
+/// two stages: [`created_at_zeroed`]): the headers change nothing for a
+/// caller they agree with either. None of its answers is a 400 or a 401 (the
 /// cases are well-formed), and its toggle is the 202 of a pending
-/// operation and its egress create the 201 of an entry; the five tenant
+/// operation, its egress create the 201 of an entry and its tenant create
+/// the 201 of a tenant whose ID and `secret_namespace` the server
+/// generated (the same in both stages, from the same sequential IDs); the five tenant
 /// routes it is refused (the requester's cancel, the keyset and trust source
 /// writes) are the same control for `ten_a`'s `trust_admin` ([`TRUST_A`]) on a
 /// fresh stage each, and reach the handler (no 400, 401 or 403). Not every answer
@@ -957,6 +968,11 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     let (_, claimed) = &runs[1];
     for ((case, plain), claimed) in cases.iter().zip(plain).zip(claimed) {
         let what = format!("{} as the security_admin", case.what());
+        let (plain, claimed) = if case.route == TENANTS {
+            (&created_at_zeroed(plain), &created_at_zeroed(claimed))
+        } else {
+            (plain, claimed)
+        };
         same_answer_modulo_date(plain, claimed)
             .unwrap_or_else(|diff| panic!("{what}: the headers changed the answer:\n{diff}"));
         assert!(
@@ -974,6 +990,30 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
             assert_eq!(plain.status, StatusCode::CONFLICT, "{what}");
             assert_eq!(plain.json()["error"], "stale_revision", "{what}");
         }
+        if case.route == TENANTS {
+            assert_eq!(plain.status, StatusCode::CREATED, "{what}");
+            let object = &plain.json()["object"];
+            assert_eq!(object["name"], "a22 new", "{what}");
+            assert_eq!(object["status"], "disabled", "{what}");
+            let namespace = object["secret_namespace"].as_str().unwrap();
+            assert!(namespace.starts_with("tns-"), "{what}: {namespace}");
+            assert_eq!(namespace.len(), 30, "{what}: {namespace}");
+        }
+    }
+}
+
+/// `answer` with the `created_at` of its `object` set to 0: a tenant
+/// create's answer carries the time of the write, the one member that
+/// differs between two stages sending the same request. The body is
+/// written again (both answers alike), its length unchanged for a time of
+/// as many digits.
+fn created_at_zeroed(answer: &Answer) -> Answer {
+    let mut body = answer.json();
+    assert!(body["object"]["created_at"].is_i64(), "{answer:?}");
+    body["object"]["created_at"] = json!(0);
+    Answer {
+        body: serde_json::to_vec(&body).unwrap().into(),
+        ..answer.clone()
     }
 }
 
