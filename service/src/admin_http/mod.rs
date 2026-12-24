@@ -362,7 +362,9 @@
 //! purpose and destination, an operator credential's public identity, a
 //! role binding's operator, role and tenant) keeps a replayed create from
 //! making a second object (409 `conflict` when the replay applies at once),
-//! and even then the object found may be another writer's. A gated create
+//! and even then the object found may be another writer's, the same members
+//! included: a match ends the retries but does not show that this request
+//! made it. A gated create
 //! of an egress entry, an operator, a credential or a role binding reads no
 //! unique key at the request: its replay is 202, another pending operation,
 //! even when the key is taken (the approval is 409 `not_approvable` and it
@@ -371,7 +373,8 @@
 //! name, a service identity's and its service principal's names, a
 //! checker's `public_mtls_identity`, a trust source's name) proves nothing:
 //! the create may have applied and been renamed before the search, and a
-//! replay is then a second object. For those, as for a tenant create, which
+//! replay can then make a second object or, gated, queue another
+//! operation. For those, as for a tenant create, which
 //! has no natural key (names may repeat), the result stays unknown: no
 //! automatic retry, and an operator reconciles before any new create.
 //!
