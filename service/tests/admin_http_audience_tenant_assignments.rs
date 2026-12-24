@@ -771,7 +771,8 @@ async fn a_fetched_row_the_written_page_does_not_fit_is_left_out() {
         read_one(&router, &item_uri("rsrv_off", "ata_o1")).await,
         read_one(&router, &item_uri("rsrv_off", "ata_o2")).await,
     ];
-    let written = json!({"tenant_assignments": both, "next": "ata_o2"});
+    // As the page builder measures it: no row follows the two.
+    let written = json!({"tenant_assignments": both, "next": null});
     assert!(written.to_string().len() > 1_048_576);
 
     let (listed, next, length) = page(&router, "rsrv_off", "").await;
@@ -788,6 +789,45 @@ async fn a_fetched_row_the_written_page_does_not_fit_is_left_out() {
 /// 404, a disabled one 409 `tenant_disabled` (a disabled create too); a
 /// missing resource server is 404 before all of these, a disabled body
 /// tenant included. Each refusal writes nothing.
+/// An assignment whose resource server is not there, written past the
+/// foreign key (a replica-mode session or a restore can leave one), is 404
+/// on the single read and on both updates under that server's path, and
+/// nothing is written: the check joins the server.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_assignment_of_a_missing_server_is_404() {
+    let (db, pool) = seeded().await;
+    sqlx::query(
+        "DO $$ DECLARE name text; BEGIN \
+         FOR name IN SELECT conname FROM pg_constraint \
+         WHERE conrelid = 'audience_tenant_assignment'::regclass AND contype = 'f' \
+         AND confrelid = 'resource_server'::regclass LOOP \
+         EXECUTE format('ALTER TABLE audience_tenant_assignment DROP CONSTRAINT %I', name); \
+         END LOOP; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    insert_assignment(
+        &pool,
+        ("ata_orphan", "rsrv_gone", "ten_a"),
+        (r#"["wif"]"#, r#"["read"]"#, "[]"),
+        "enabled",
+    )
+    .await;
+    let before = snapshot(&pool).await;
+    let router = router(&pool);
+    let uri = item_uri("rsrv_gone", "ata_orphan");
+    let answer = get(&router, KEY_SEC1, &uri).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    for body in [update_body(1), short_disable(1)] {
+        let answer = patch(&router, KEY_SEC1, &uri, &body).await;
+        assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_create_is_applied_and_the_path_server_is_checked_first() {

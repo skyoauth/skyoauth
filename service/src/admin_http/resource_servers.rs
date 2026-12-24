@@ -11,6 +11,8 @@
 //! check, the class of an update (status-only or not, from the stored row)
 //! and the audit event. None is gated (a create is not in IR-052, and a
 //! re-enable is in D3's open group). A route adds no check of its own.
+//! The writes under a resource server's path (`assignments`, `actions`)
+//! share this module's [`parent`] check of the path.
 //!
 //! A list, and a single-object read, reads in one `REPEATABLE READ`,
 //! `READ ONLY` transaction: the caller's instance `security_admin` binding,
@@ -25,6 +27,7 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 
 use super::keysets::{WireStatus, status};
 use super::objects::ResourceServerObject;
@@ -40,8 +43,9 @@ use crate::admin::{
 };
 use crate::ids::IdKind;
 use crate::persistence::registry::{
-    Profile, Rendered, ResourceServerChanges, ResourceServerPage, get_resource_server_rendered,
-    list_resource_server_page,
+    AdminRole, OperatorRequest, OperatorScope, Profile, Rendered, ResourceServerChanges,
+    ResourceServerPage, ServerChild, authorize_operator, check_resource_server, check_server_child,
+    get_resource_server_rendered, list_resource_server_page,
 };
 
 /// The body of a create: exactly the new resource server's `audience`,
@@ -135,6 +139,40 @@ const PAGE_ENVELOPE: usize = 31;
 
 /// No ID of the route's own (see the module docs).
 const NO_IDS: [IdKind; 0] = [];
+
+/// The checks a write under the path of the resource server `server_id`
+/// (an assignment's or an action's) makes before its library call, in its
+/// transaction: the caller is an instance `security_admin` (403
+/// otherwise), then, for a create (`child` `None`), the resource server
+/// exists, and for an update, the child `child` exists, is of that resource
+/// server, and the server exists
+/// (404 otherwise, for each; a child's resource server is immutable). Each
+/// reads no column of the row it checks ([`check_resource_server`],
+/// [`check_server_child`]) and takes no lock: the library call authorizes
+/// again, locked, and reads the child again.
+pub(super) async fn parent(
+    transaction: &mut Transaction<'static, Postgres>,
+    public_identity: &str,
+    server_id: &str,
+    child: Option<(ServerChild, &str)>,
+) -> Result<(), AdminWriteError> {
+    let role = OperatorRequest {
+        public_identity,
+        scope: OperatorScope::Instance,
+        role: AdminRole::SecurityAdmin,
+    };
+    if authorize_operator(&mut **transaction, &role)
+        .await?
+        .is_none()
+    {
+        return Err(AdminWriteError::Unauthorized);
+    }
+    match child {
+        None => check_resource_server(&mut **transaction, server_id).await?,
+        Some((child, id)) => check_server_child(&mut **transaction, child, server_id, id).await?,
+    }
+    Ok(())
+}
 
 /// `POST /admin/v1/resource-servers`: the create, 201 with the resource
 /// server. Never gated.

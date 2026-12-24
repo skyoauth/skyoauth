@@ -39,9 +39,10 @@ use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState, EGRESS_READ_ROUTES,
-        KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES,
-        SOURCE_READ_ROUTES, admin_router, test_support::with_admin_peer,
+        ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState,
+        EGRESS_READ_ROUTES, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
+        RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, admin_router,
+        test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -1090,7 +1091,8 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 /// credential (401 without), but the `GET` of an operator list, of the
 /// instance security policy, of the egress allowlist and of the resource
 /// server list on the same path (200; a resource server that does not
-/// exist 404, and so are the tenant assignment reads under it) and the
+/// exist 404, and so are the tenant assignment and resource action reads
+/// under it) and the
 /// `GET` of the
 /// keyset versions read and of the trust
 /// source reads (403 for an instance `security_admin` without the tenant's
@@ -1114,7 +1116,8 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{binding}", "rb_adm_sec2")
             .replace("{entry}", "egr_disc")
             .replace("{rs}", "rsrv_1")
-            .replace("{assignment}", "asgn_1");
+            .replace("{assignment}", "asgn_1")
+            .replace("{action}", "act_1");
         let operator_key = json!({
             "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
             "trust_anchor_ref": "deployment/operator-ca",
@@ -1177,6 +1180,21 @@ async fn every_write_route_needs_a_usable_credential() {
             || route.ends_with("/tenant-assignments/{assignment}")
         {
             r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+        } else if route.ends_with("/actions/{action}") {
+            // An action has no short form: a full replace.
+            json!({
+                "required_scopes": ["read"], "accepted_profiles": ["wif"],
+                "required_resource_dimensions": [], "live_check_required": false,
+                "status": "disabled", "expected_revision": 1,
+            })
+            .to_string()
+        } else if route.ends_with("/actions") {
+            json!({
+                "action_name": "read", "required_scopes": ["read"],
+                "accepted_profiles": ["wif"], "required_resource_dimensions": [],
+                "live_check_required": false, "status": "enabled",
+            })
+            .to_string()
         } else if route.ends_with("/resource-servers") {
             json!({
                 "audience": "https://api.example.com", "name": "api",
@@ -1228,10 +1246,13 @@ async fn every_write_route_needs_a_usable_credential() {
                 } else {
                     StatusCode::OK
                 }
-            } else if other == Method::GET && ASSIGNMENT_READ_ROUTES.contains(&route) {
-                // The tenant assignment reads are an instance
-                // `security_admin`'s too, under a resource server the
-                // seeded database does not hold (404, the list included).
+            } else if other == Method::GET
+                && (ASSIGNMENT_READ_ROUTES.contains(&route) || ACTION_READ_ROUTES.contains(&route))
+            {
+                // The tenant assignment and resource action reads are an
+                // instance `security_admin`'s too, under a resource server
+                // the seeded database does not hold (404, the lists
+                // included).
                 StatusCode::NOT_FOUND
             } else if other == Method::GET
                 && (KEYSET_READ_ROUTES.contains(&route) || SOURCE_READ_ROUTES.contains(&route))

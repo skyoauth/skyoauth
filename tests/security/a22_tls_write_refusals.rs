@@ -6,8 +6,8 @@
 //! 400 in disguise: each route's case ([`cases`]) is a well-formed request
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
-//! the egress allowlist, resource server and tenant assignment bodies are
-//! this module's), and an instance
+//! the egress allowlist, resource server, tenant assignment and resource
+//! action bodies are this module's), and an instance
 //! `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
@@ -22,7 +22,8 @@
 //! `adm_target` (an instance `auditor` keyed by `wire_fixture::key`, the
 //! operator routes' target), the keysets of `a49_wire`'s `seed_keysets`, the
 //! egress allowlist entry `egr_x`, the resource server `rsrv_x` with the
-//! assignment `asgn_x` of `ten_a`, and the pending operations `op_i1` (the
+//! assignment `asgn_x` of `ten_a` and the action `act_x`, and the pending
+//! operations `op_i1` (the
 //! instance's, by `adm_first`) and `op_a1` (`ten_a`'s, by `adm_trust_a`),
 //! `a49_wire`'s, seeded with its `seed_op`; an approve echoes the digest
 //! their reads return. The admin listener of `security::tls_fixture`
@@ -70,17 +71,17 @@ use skyoauth_service::{
         ADMIN_WRITE_ROUTES, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL,
         INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
         KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
-        OPERATOR_ROLES, OPERATORS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT_APPROVE,
-        TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT, TRUST_SOURCE,
-        TRUST_SOURCES,
+        OPERATOR_ROLES, OPERATORS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
+        RESOURCE_SERVERS, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL,
+        TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
             self, AdminRole, BootstrapRequest, EgressPurpose, NewAudienceTenantAssignment,
-            NewEgressAllowlistEntry, NewResourceServer, NewTenant, Profile, Status,
-            bootstrap_instance,
+            NewEgressAllowlistEntry, NewResourceAction, NewResourceServer, NewTenant, Profile,
+            Status, bootstrap_instance,
         },
     },
 };
@@ -153,6 +154,10 @@ pub(super) const RESOURCE_SERVER_ID: &str = "rsrv_x";
 /// The seeded assignment of `ten_a` to [`RESOURCE_SERVER_ID`], enabled at
 /// revision 1.
 pub(super) const ASSIGNMENT_ID: &str = "asgn_x";
+
+/// The seeded action `read` of [`RESOURCE_SERVER_ID`], enabled at revision
+/// 1.
+pub(super) const ACTION_ID: &str = "act_x";
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -287,6 +292,21 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
             allowed_profiles: vec![Profile::Wif],
             allowed_scopes: vec!["read".into()],
             constraint_versions: Vec::new(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_resource_action(
+        &pool,
+        &NewResourceAction {
+            id: ACTION_ID.into(),
+            resource_server_id: RESOURCE_SERVER_ID.into(),
+            action_name: "read".into(),
+            required_scopes: vec!["read".into()],
+            accepted_profiles: vec![Profile::Wif],
+            required_resource_dimensions: Vec::new(),
+            live_check_required: false,
             status: Status::Enabled,
         },
     )
@@ -429,10 +449,11 @@ impl Case {
 /// add it to `adm_target`, revoke `crd_target`, bind or disable `rb_target`
 /// and disable `adm_target` (`a49_wire`'s `operator_writes`), the
 /// egress routes create an entry or disable [`EGRESS_ID`], the resource
-/// server routes create one or disable [`RESOURCE_SERVER_ID`], and the
-/// tenant assignment routes assign `ten_b` to it or disable
-/// [`ASSIGNMENT_ID`]. Panics for a route it does not know: a new write route
-/// needs a case here.
+/// server routes create one or disable [`RESOURCE_SERVER_ID`], the tenant
+/// assignment routes assign `ten_b` to it or disable [`ASSIGNMENT_ID`], and
+/// the action routes create the action `write` of it or disable
+/// [`ACTION_ID`] (a full replace). Panics for a route it does not know: a
+/// new write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -519,6 +540,33 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{rs}", RESOURCE_SERVER_ID)
                 .replace("{assignment}", ASSIGNMENT_ID),
             json!({"status": "disabled", "expected_revision": 1}).to_string(),
+        ),
+        RESOURCE_ACTIONS => (
+            route.replace("{rs}", RESOURCE_SERVER_ID),
+            json!({
+                "action_name": "write",
+                "required_scopes": ["read"],
+                "accepted_profiles": ["wif"],
+                "required_resource_dimensions": [],
+                "live_check_required": false,
+                "status": "enabled",
+            })
+            .to_string(),
+        ),
+        // An action has no short form: the full replace that disables it.
+        RESOURCE_ACTION => (
+            route
+                .replace("{rs}", RESOURCE_SERVER_ID)
+                .replace("{action}", ACTION_ID),
+            json!({
+                "required_scopes": ["read"],
+                "accepted_profiles": ["wif"],
+                "required_resource_dimensions": [],
+                "live_check_required": false,
+                "status": "disabled",
+                "expected_revision": 1,
+            })
+            .to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };
