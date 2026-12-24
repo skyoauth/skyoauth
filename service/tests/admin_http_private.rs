@@ -513,6 +513,7 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "principals.rs",
         "services.rs",
         "bindings.rs",
+        "grants.rs",
         "objects.rs",
         "mod.rs",
     ] {

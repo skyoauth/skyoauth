@@ -416,7 +416,9 @@ fetch budget selects it, one the response would then trim included. The refusal 
 `service/tests/admin_http_bindings.rs`): create, a name the `0004` checks
 refuse (400, so it is never queued), then the acknowledgement
 (422), then the tenant's status (409 `tenant_disabled`), then the
-profile's predicates (400), then the references (409 `conflict`); update,
+profile's predicates (400), then a `trust_source_id` or
+`workload_principal_id` over 255 bytes (400, applied or pending, so never
+queued), then the references (409 `conflict`); update,
 the revision (409 `stale_revision`) before all of them, the disable-only
 class next (it applies), then the name's checks, the acknowledgement, the tenant's status
 and the predicates; delete, the revision, then an enabled binding (409
@@ -432,6 +434,84 @@ or a disable-only full replace) applies directly; the create, every other
 update and the delete apply at once only under `single_actor_mode` for a
 requester who also holds instance `security_admin` (no binding write is in
 OQ-WR-10's open group). No migration.
+
+**Built (S10a-9): service grants and their list sets.** The parent rule
+of S10a-8, with a grant's parents: after the role check, a create and the
+list check the tenant row, and every other route that the grant exists
+with that tenant, that the tenant row exists, that its actor is a
+workload principal of that tenant and, when it names one, that its target
+is a service identity of that tenant with its service principal, in one
+joined statement rather than trusted to the foreign keys; the list applies
+the same condition to each row, its probe included, so a grant without
+its actor or target (written past the foreign keys) is 404 on its paths
+and left out of the list, a page of one included. Each is 404, writing
+nothing, before every refusal of the library. Picks of the slice: the list
+is `{"grants":[...],"next":...}` by ID byte-wise under the 1 MiB budget of
+OQ-WR-9; the object is `{"id","tenant_id","name","actor_principal_id",
+"target_service_id","mode","scopes","default_scopes",
+"resource_constraints","max_ttl","valid_until","status",
+"activation_state","allowed_binding_ids","resource_server_ids",
+"revision"}`, `max_ttl` in seconds, `valid_until` in integer microseconds
+or `null`, the two lists sorted byte-wise; the `PATCH` takes the short
+disable (OQ-WR-12) through `disable_service_grant`. **Disable-only** is a
+full replace whose `status` is `"disabled"` and whose seven other members
+equal the stored ones (`jsonb` equality for the `jsonb` members,
+`valid_until` to the microsecond); it applies directly, without the
+acknowledgement, in a disabled tenant too, and writes the body's members
+(a `1.0` for a stored `1` is stored as sent). **Events:** a create is
+`service_grant.create` (outcome `success` for a dormant impersonation
+create, else the gate's); a disable-only replace `service_grant.disable`,
+or `service_grant.update` when the grant was already disabled; the short
+disable `service_grant.disable` always; another update
+`service_grant.enable` when only the status changes from disabled, else
+`service_grant.update`; a list-set write `service_grant.update` (`success`
+for a removal); a delete `service_grant.delete` with no new revision. **The
+refusal order** where two meet (pinned by
+`service/tests/admin_http_grants.rs`): create, more than 1,024 bindings
+or audiences (400), the checks a `0004` constraint applies to the values
+alone (400; a binding or an audience named twice 409 `conflict`), the
+acknowledgement (422), the tenant's status (409 `tenant_disabled`), no
+binding (409 `conflict`), then the references (409 `conflict`, read at
+the request when pending, the insert's when applied), then the size
+bound (400); update, the stored grant read strictly, the revision (409
+`stale_revision`), an impersonation grant (409 `conflict`), the
+disable-only class (it applies), then the value checks (400), the
+acknowledgement, the tenant's status, a taken name (409 `conflict`,
+applied only) and the size bound; delete, the revision, an enabled or
+impersonation grant (409 `conflict`, before the acknowledgement), the
+acknowledgement, the tenant's status; addition, the revision, an
+impersonation grant, a full set (409 `conflict`), the acknowledgement,
+the tenant's status, an ID over 255 bytes (400), a listed member or a
+reference (409 `conflict`), the size bound; removal, the revision, an
+impersonation grant, a member not listed (404), the last binding (409
+`conflict` at the commit). **The size bound** (tasks checklist item
+(14), lead ruling): a create, a widening update and a list addition
+whose answered grant would pass the operation size bound are 400
+`invalid_request`, nothing written, applied or pending alike (applied,
+the write is taken back); a read answers a stored grant of any size; a
+disable-only replace, the short disable and the removals are never
+refused for it, nor is an applied delete. A delete queued under the gate
+carries the whole grant in its plan, so the operation's own bound
+refuses it (400) for a grant near the bound: the short disable is the
+incident path, and the delete applies with the toggle off or for a
+single actor (reported to the lead as an open question). **The stored
+values:** the list, the single read, the short disable and the removals
+answer a `resource_constraints` they cannot render as `null`; a full
+replace, an addition and a delete read it strictly (500). A
+`valid_until` no read decodes (written past the range check) is 500 on
+every route of that grant and fails a list page whose fetch selects it
+(a page that ends before it is answered, though its probe reads one row
+more). **A lost answer** (API-162): a create's name is only a hint (a
+`PATCH` renames, a delete frees, a replay under the gate queues another
+operation, whose approve is 409 `not_approvable` once the name is
+taken), so the requester reads its open operations, then the list, and
+the outcome stays unknown, with no automatic retry; a gated `PATCH`,
+`DELETE` or addition leaves the revision unchanged while pending, so
+after a lost answer the requester reads its open operations of that
+grant and kind at the same expected revision first, both reads repeated
+after a further wait, and does not run the write again without
+independent confirmation; a direct write is retried at the same expected
+revision (409 `stale_revision` if it applied). No migration.
 
 ## What is gated, and why
 
@@ -608,9 +688,21 @@ domain row, `admin/mod.rs`:392-400):
    ruled by the lead, 2026-12-19: the Conventions' order wins). A refusal
    is the direct write's (409 `conflict` for a foreign key, a listed
    member or a reference; 400 for a predicate). No
-   unique key is read and no check constraint is evaluated: a name or ID
-   taken since and a value a `0004` check refuses are the approve's 409
-   `not_approvable`, as for the operator kinds;
+   unique key is read and no check constraint is evaluated here: a name or
+   ID taken since is the approve's 409 `not_approvable`, as for the
+   operator kinds. **Amended (S10a-8, S10a-9):** the checks a `0004`
+   constraint applies to the caller's values alone run before anything is
+   queued, with the same answer applied or pending, so no request is
+   queued that no approve could apply. Before the gate (step 4): a
+   binding's name; a grant create's name, scopes and default scopes,
+   `max_ttl`, the mode's target, status and activation state, every ID's
+   255 bytes and a binding or an audience named twice (409 `conflict`); a
+   widening grant update's name, scopes, default scopes, `max_ttl` and
+   activation state. After the tenant's status (step 5): a binding
+   create's referenced IDs' 255 bytes, after the predicates, and a grant
+   list addition's ID over 255 bytes. A value the stored state refuses at
+   the approve (a reference removed since) is still the approve's 409
+   `not_approvable`;
 7. the locks of step 6, after the tenant row, one statement per table,
    the tables by name and the rows by primary key (`ORDER BY id COLLATE
    "C"`; "What 0005 adds", step 1): the assignments `FOR SHARE` (the

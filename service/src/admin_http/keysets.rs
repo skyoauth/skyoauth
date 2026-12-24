@@ -144,8 +144,8 @@ pub(super) struct StatusBody {
 /// range the registry stores ([`EARLIEST_MICROSECONDS`] to
 /// [`LATEST_MICROSECONDS`]); outside it, 400 `invalid_request`, from the
 /// request's bytes (the registry would refuse it at the write, or at the
-/// approve of a pending create).
-fn time(microseconds: i64) -> Result<SystemTime, AdminHttpError> {
+/// approve of a pending create). A grant's `valid_until` too (`grants`).
+pub(super) fn time(microseconds: i64) -> Result<SystemTime, AdminHttpError> {
     if !(EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(&microseconds) {
         return Err(AdminHttpError::INVALID_REQUEST);
     }

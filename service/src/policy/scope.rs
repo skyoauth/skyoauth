@@ -106,7 +106,7 @@ impl std::error::Error for ScopeError {}
 
 /// Whether `token` matches the RFC 6749 section 3.3 `scope-token` grammar
 /// (IR-066), the rule of the `skyoauth_scope_list` domain.
-fn is_scope_token(token: &str) -> bool {
+pub(crate) fn is_scope_token(token: &str) -> bool {
     !token.is_empty()
         && token
             .bytes()

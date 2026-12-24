@@ -59,6 +59,7 @@ use crate::persistence::registry::{
     ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustSourceText,
     append_audit_event, authorize_operator_locked, validate_claim_match_policy,
 };
+use crate::policy::is_scope_token;
 use crate::trust::write::{
     GatedRequester, Mode, authorize_gated_identity, in_savepoint, require_read_committed,
 };
@@ -326,7 +327,8 @@ impl GrantCreate {
     /// Whether this is a dormant impersonation grant, the one grant create
     /// D3 applies directly: mode `impersonation`, `disabled` and
     /// `requires_reapproval`, the only form `0004` stores one in. Any other
-    /// create, an enabled impersonation input included, is gated.
+    /// create is gated; another impersonation input is refused before the
+    /// gate (`check_grant_values`).
     fn is_dormant(&self) -> bool {
         self.mode == GrantMode::Impersonation
             && self.status == Status::Disabled
@@ -1894,7 +1896,15 @@ pub async fn remove_service_identity_resource_server(
 /// instance `security_admin` included. Before the gate,
 /// more than [`MAX_LIST_SET_MEMBERS`] bindings or audiences are
 /// [`AdminWriteError::ListSetTooLarge`] (the list-set bound, checked before
-/// the gate for a gated write; a dormant create too). Then the tenant
+/// the gate for a gated write; a dormant create too). Then, still before
+/// the gate and for a dormant create too, after the depth bound below, the
+/// checks the database applies to the input's values alone
+/// (`check_grant_create_values`: the name, the scopes, `max_ttl`, the
+/// mode's activation state, status and target, every ID's 255 bytes, a
+/// binding or an audience named twice), so that a create no approve could
+/// insert is never queued: an enabled impersonation input, or one that
+/// does not require reapproval, is the `0004` check's refusal, the same
+/// with the gate on or off. Then the tenant
 /// must exist and be enabled, a dormant impersonation create included, and
 /// an empty binding set is the registry's [`RegistryError::Guard`] (the
 /// commit-time check `service_grant_has_binding` would refuse it), before
@@ -1911,9 +1921,9 @@ pub async fn remove_service_identity_resource_server(
 /// workload principal of the tenant; the target, a service of the tenant;
 /// each named binding `FOR SHARE`, the tenant's and the actor's. A refusal
 /// is the direct write's [`RegistryError::Invariant`], naming its
-/// constraint. It reads no unique key and evaluates no check constraint: a
-/// name or an ID taken, and a value a `0004` check refuses, are the
-/// approve's refusal. Then the grant's ID, then the operation's and its
+/// constraint. It reads no unique key: a name taken is the approve's
+/// refusal (the checks of the values alone ran before the gate). Then the
+/// grant's ID, then the operation's and its
 /// event's, and a `service_grant_create` operation of the tenant at
 /// expected revision 0, whose plan holds the grant's ID and members and the
 /// stored bindings, resource servers and service principal it names
@@ -1925,7 +1935,10 @@ pub async fn remove_service_identity_resource_server(
 /// crate-private `check_plan_readable`). A pending create whose approve
 /// would answer the grant over the operation size bound, its
 /// `resource_constraints` as `jsonb` reads them back, is the registry's
-/// check refusal before anything is written.
+/// check refusal before anything is written. A create applied at once, a
+/// dormant one included, is held to the same bound on the grant it
+/// answers (`check_applied_answer`), after the insert, with the same
+/// refusal: the savepoint takes the insert back.
 pub async fn create_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1938,6 +1951,7 @@ pub async fn create_service_grant(
         check_input_set(new.allowed_binding_ids.len())?;
         check_input_set(new.resource_server_ids.len())?;
         check_plan_readable(&new.resource_constraints)?;
+        check_grant_create_values(new)?;
         let mode = if new.is_dormant() {
             Mode::Apply(OUTCOME_SUCCESS)
         } else {
@@ -1977,6 +1991,7 @@ pub async fn create_service_grant(
         };
         let new = new_grant(request.ids.new_id(IdKind::ServiceGrant)?, tenant_id, new);
         let (row, event) = apply_grant_create(transaction, &gated.requester, &new).await?;
+        check_applied_answer(&row)?;
         let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
@@ -2131,6 +2146,168 @@ fn check_answer_at(
         revision,
     })?;
     Ok(())
+}
+
+/// The size bound of a queued grant write's answer ([`check_answer_at`]),
+/// on the grant `row` a widening write applied at once answers, as the
+/// registry read it back: a direct create (a dormant one included), a
+/// widening update, a list addition. Over the bound is the same refusal as
+/// the queued write's request ([`RegistryError::Invariant`] with
+/// [`InvariantKind::Check`] and no constraint), after the registry writer
+/// and the database checked the rest, and the savepoint takes the write
+/// back: nothing is written. A fail-safe write is never measured: a
+/// disable-only update, the short disable, a list removal, a delete.
+fn check_applied_answer(row: &ServiceGrant) -> Result<(), AdminWriteError> {
+    check_answer_at(&stored_grant(row), &row.resource_constraints, row.revision)
+}
+
+/// The members of a grant that a create or an update writes and that a
+/// `0004` check (or the `0003` scope domain) refuses alone, whatever the
+/// stored rows: [`check_grant_values`] reads them.
+struct GrantValues<'a> {
+    name: &'a str,
+    mode: GrantMode,
+    scopes: &'a [String],
+    default_scopes: Option<&'a [String]>,
+    max_ttl: i32,
+    status: Status,
+    activation_state: ActivationState,
+}
+
+impl<'a> GrantValues<'a> {
+    /// The values of a create.
+    fn of_create(new: &'a GrantCreate) -> Self {
+        Self {
+            name: &new.name,
+            mode: new.mode,
+            scopes: &new.scopes,
+            default_scopes: new.default_scopes.as_deref(),
+            max_ttl: new.max_ttl,
+            status: new.status,
+            activation_state: new.activation_state,
+        }
+    }
+
+    /// The values an update of `before` to `changes` leaves: the stored
+    /// mode, the new mutable members.
+    fn of_update(before: &ServiceGrant, changes: &'a ServiceGrantChanges) -> Self {
+        Self {
+            name: &changes.name,
+            mode: before.mode,
+            scopes: &changes.scopes,
+            default_scopes: changes.default_scopes.as_deref(),
+            max_ttl: changes.max_ttl,
+            status: changes.status,
+            activation_state: changes.activation_state,
+        }
+    }
+}
+
+/// The refusal of the `0004` check (or the `0003` domain check)
+/// `constraint`, as the registry reports it: [`RegistryError::Invariant`]
+/// with [`InvariantKind::Check`], 400 `invalid_request` on the wire.
+fn check_refusal(constraint: &'static str) -> AdminWriteError {
+    RegistryError::Invariant {
+        kind: InvariantKind::Check,
+        constraint: Some(constraint),
+    }
+    .into()
+}
+
+/// The checks of the grant row a create or a widening update would write
+/// that the database applies to the caller's values alone, as reads, with
+/// the constraint names the insert or update would give, in this order:
+/// the name (not empty, `service_grant_name_check`; no space or control
+/// character, `[[:space:][:cntrl:]]` under the `"C"` collation, the C1
+/// controls included, `service_grant_name_no_space_check`; at most 2048
+/// bytes, `service_grant_name_octet_length_check`); every scope, then
+/// every default scope, a `scope-token` (`skyoauth_scope_list_check`);
+/// `max_ttl` from 1 to 300 (`service_grant_max_ttl_check`);
+/// `requires_reapproval` exactly for an impersonation grant
+/// (`service_grant_activation_mode_check`); an impersonation grant
+/// disabled (`service_grant_impersonation_disabled_check`); default scopes
+/// absent, or not empty and each one of the scopes
+/// (`service_grant_default_scopes_check`). Each refusal is
+/// [`check_refusal`]'s. A grant write runs them before the gate, so a
+/// request no approve could apply is never queued and is refused the same
+/// with the gate on as with it off.
+fn check_grant_values(values: &GrantValues<'_>) -> Result<(), AdminWriteError> {
+    let name = values.name;
+    let constraint = if name.is_empty() {
+        "service_grant_name_check"
+    } else if name.chars().any(|c| c == ' ' || c.is_control()) {
+        "service_grant_name_no_space_check"
+    } else if name.len() > 2048 {
+        "service_grant_name_octet_length_check"
+    } else if !values
+        .scopes
+        .iter()
+        .chain(values.default_scopes.unwrap_or_default())
+        .all(|scope| is_scope_token(scope))
+    {
+        "skyoauth_scope_list_check"
+    } else if !(1..=300).contains(&values.max_ttl) {
+        "service_grant_max_ttl_check"
+    } else if (values.activation_state == ActivationState::RequiresReapproval)
+        != (values.mode == GrantMode::Impersonation)
+    {
+        "service_grant_activation_mode_check"
+    } else if values.mode == GrantMode::Impersonation && values.status != Status::Disabled {
+        "service_grant_impersonation_disabled_check"
+    } else if values.default_scopes.is_some_and(|defaults| {
+        defaults.is_empty() || !defaults.iter().all(|scope| values.scopes.contains(scope))
+    }) {
+        "service_grant_default_scopes_check"
+    } else {
+        return Ok(());
+    };
+    Err(check_refusal(constraint))
+}
+
+/// The checks of a grant create's input that the database applies to the
+/// caller's values alone, before the gate (see [`check_grant_values`]):
+/// first [`check_grant_values`]'s; then the actor's and the target's IDs at
+/// most 255 bytes (`service_grant_actor_principal_id_octet_length_check`,
+/// `service_grant_target_service_id_octet_length_check`; the pending reads
+/// would answer a longer one as a missing row, the foreign key's 409); a
+/// target exactly for a mode other than `direct`
+/// (`service_grant_target_mode_check`); each binding's, then each
+/// audience's ID at most 255 bytes
+/// (`service_grant_binding_binding_id_octet_length_check`,
+/// `service_grant_resource_server_server_id_octet_length_check`), each a
+/// [`check_refusal`]; then a binding, then an audience, named twice: the
+/// list row's primary key (`service_grant_binding_pkey`,
+/// `service_grant_resource_server_pkey`, [`RegistryError::AlreadyExists`],
+/// 409 `conflict`), as the insert gives it.
+fn check_grant_create_values(new: &GrantCreate) -> Result<(), AdminWriteError> {
+    check_grant_values(&GrantValues::of_create(new))?;
+    let long = |id: &str| id.len() > MAX_MEMBER_ID_BYTES;
+    let constraint = if long(&new.actor_principal_id) {
+        "service_grant_actor_principal_id_octet_length_check"
+    } else if new.target_service_id.as_deref().is_some_and(long) {
+        "service_grant_target_service_id_octet_length_check"
+    } else if new.target_service_id.is_none() != (new.mode == GrantMode::Direct) {
+        "service_grant_target_mode_check"
+    } else if new.allowed_binding_ids.iter().any(|id| long(id)) {
+        "service_grant_binding_binding_id_octet_length_check"
+    } else if new.resource_server_ids.iter().any(|id| long(id)) {
+        "service_grant_resource_server_server_id_octet_length_check"
+    } else {
+        let twice = |ids: &[String]| {
+            let mut sorted: Vec<&String> = ids.iter().collect();
+            sorted.sort_unstable();
+            sorted.windows(2).any(|pair| pair[0] == pair[1])
+        };
+        let constraint = if twice(&new.allowed_binding_ids) {
+            "service_grant_binding_pkey"
+        } else if twice(&new.resource_server_ids) {
+            "service_grant_resource_server_pkey"
+        } else {
+            return Ok(());
+        };
+        return Err(RegistryError::AlreadyExists { constraint }.into());
+    };
+    Err(check_refusal(constraint))
 }
 
 /// Steps 6 and 7 of a pending grant create
@@ -2403,10 +2580,19 @@ pub(crate) enum GrantLock {
 /// registry's range is the direct write's encode error. A
 /// `resource_constraints` nested 128 levels or deeper is refused after the
 /// stored row's checks, before the classification and the gate (the
-/// crate-private `check_plan_readable`). An update whose approve would
+/// crate-private `check_plan_readable`). A widening update then meets, before
+/// the gate, the checks the database applies to its values alone
+/// (`check_grant_values`: the name, the scopes, `max_ttl`, the activation
+/// state the stored mode needs), so that one no approve could apply is
+/// never queued; a disable-only update is not checked (the database checks
+/// it as it applies). An update whose approve would
 /// answer the grant, lists included and `resource_constraints` as `jsonb`
 /// reads them back, over the operation size bound is the registry's check
-/// refusal before anything is written.
+/// refusal before anything is written; a widening update applied at once
+/// is held to the same bound on the grant it answers, after the
+/// compare-and-set, with the same refusal, the savepoint taking the write
+/// back. A disable-only update is never measured: it is the fail-safe
+/// write.
 pub async fn update_service_grant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2428,6 +2614,7 @@ pub async fn update_service_grant(
         let outcome = if disable_only {
             OUTCOME_SUCCESS
         } else {
+            check_grant_values(&GrantValues::of_update(&before, changes))?;
             match widening_mode(transaction, acknowledge_widening, gated.security_admin()).await? {
                 Mode::Apply(outcome) => outcome,
                 Mode::Pending => {
@@ -2462,6 +2649,9 @@ pub async fn update_service_grant(
             &changed,
         )
         .await?;
+        if !disable_only {
+            check_applied_answer(&row)?;
+        }
         let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
@@ -2684,6 +2874,10 @@ fn check_list_grant(before: &ServiceGrant, expected_revision: i64) -> Result<(),
 /// `resource_constraints` as `jsonb` reads it back) over the operation size
 /// bound is the registry's check refusal ([`RegistryError::Invariant`] with
 /// [`InvariantKind::Check`] and no constraint) before anything is written.
+/// An addition applied at once is held to the same bound on the grant it
+/// answers (`check_applied_answer`), after the list statement and the
+/// database's checks, with the same refusal: the savepoint takes the
+/// statement back.
 pub async fn add_service_grant_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2741,6 +2935,7 @@ pub async fn add_service_grant_binding(
             binding_id,
         )
         .await?;
+        check_applied_answer(&row)?;
         let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
@@ -2955,7 +3150,8 @@ pub async fn remove_service_grant_binding(
 /// `expected_revision`, whose plan holds the grant's ID, the resource
 /// server's ID, the stored grant and the stored assignment with its
 /// revision (`AudienceAddPlan`), bounded by the grant its approve would
-/// answer as [`add_service_grant_binding`]'s is.
+/// answer as [`add_service_grant_binding`]'s is; applied at once, bounded by
+/// the grant it answers as that addition is.
 pub async fn add_service_grant_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -3020,6 +3216,7 @@ pub async fn add_service_grant_resource_server(
             resource_server_id,
         )
         .await?;
+        check_applied_answer(&row)?;
         let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })

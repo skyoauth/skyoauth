@@ -822,8 +822,10 @@ impl PrincipalBindingObject {
 
 /// A service grant: every column of its row and its two lists, as the
 /// approve of a grant kind answers it (the grant routes, S10a-9, answer
-/// their rows as the same type). The approve's row was read strictly, so
-/// every member renders; `resource_constraints` is the stored object.
+/// their rows as the same type). `mode`, `status` and `activation_state` by
+/// their stored names, both lists sorted byte-wise. The approve's row was
+/// read strictly, so every member renders; `resource_constraints` is the
+/// stored object.
 #[derive(Debug, Serialize)]
 pub(super) struct ServiceGrantObject {
     id: String,
@@ -834,7 +836,11 @@ pub(super) struct ServiceGrantObject {
     mode: &'static str,
     scopes: Vec<String>,
     default_scopes: Option<Vec<String>>,
-    resource_constraints: JsonObject,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list), the short disable's answer or a list removal's holds a stored
+    /// value that cannot be rendered (`null`; [`Rendered`]): a grant never
+    /// stores `null` there.
+    resource_constraints: Option<JsonObject>,
     /// Seconds.
     max_ttl: i32,
     /// Whole microseconds since the Unix epoch, `null` for no end.
@@ -863,7 +869,7 @@ impl TryFrom<ServiceGrant> for ServiceGrantObject {
             mode: grant.mode.as_str(),
             scopes: grant.scopes,
             default_scopes: grant.default_scopes,
-            resource_constraints: grant.resource_constraints,
+            resource_constraints: Some(grant.resource_constraints),
             max_ttl: grant.max_ttl,
             valid_until,
             status: grant.status.as_str(),
@@ -872,6 +878,28 @@ impl TryFrom<ServiceGrant> for ServiceGrantObject {
             resource_server_ids: grant.resource_server_ids,
             revision: grant.revision,
         })
+    }
+}
+
+/// A read's answer, the short disable's and a list removal's: the row as
+/// read or written, its `resource_constraints` `null` when the stored value
+/// cannot be rendered (the placeholder of [`Rendered`] is never answered).
+impl TryFrom<Rendered<ServiceGrant>> for ServiceGrantObject {
+    type Error = RegistryError;
+
+    fn try_from(read: Rendered<ServiceGrant>) -> Result<Self, RegistryError> {
+        let mut object = Self::try_from(read.row)?;
+        if !read.rendered {
+            object.resource_constraints = None;
+        }
+        Ok(object)
+    }
+}
+
+impl ServiceGrantObject {
+    /// The grant's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
     }
 }
 

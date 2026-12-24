@@ -1268,8 +1268,8 @@ it itself; one write per invocation, never repeated:
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
   exact destination). A key an update can change (a principal's, a
-  service's or a principal binding's name, a checker's key, as a trust
-  source's name above) is a
+  service's, a principal binding's or a service grant's name, a checker's
+  key, as a trust source's name above) is a
   hint only: an empty search is inconclusive, and the create is not
   sent again without an operator's reconciliation (public-api API-162;
   lead, 2026-12-24). A family without a unique natural key (a tenant,

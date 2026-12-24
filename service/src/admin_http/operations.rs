@@ -243,8 +243,8 @@ fn decodes_to_utf8(query: &str) -> bool {
 /// (`resource_servers`), the tenant assignment list (`assignments`), the
 /// resource action list (`actions`), the checker list (`checkers`), the
 /// tenant list (`tenants`), the principal list (`principals`), the
-/// service identity list (`services`) and the principal binding list
-/// (`bindings`).
+/// service identity list (`services`), the principal binding list
+/// (`bindings`) and the service grant list (`grants`).
 pub(super) fn list_query(params: ListParams) -> Result<ListQuery, AdminHttpError> {
     let ListParams { raw, parsed } = params;
     if !raw.as_deref().is_none_or(decodes_to_utf8) {
