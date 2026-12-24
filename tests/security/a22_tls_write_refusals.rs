@@ -970,6 +970,10 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         if case.route == EGRESS_ALLOWLIST {
             assert_eq!(plain.status, StatusCode::CREATED, "{what}");
         }
+        if case.route == TENANT {
+            assert_eq!(plain.status, StatusCode::CONFLICT, "{what}");
+            assert_eq!(plain.json()["error"], "stale_revision", "{what}");
+        }
     }
 }
 
