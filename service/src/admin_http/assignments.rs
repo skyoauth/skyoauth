@@ -10,9 +10,10 @@
 //! exist is 404, and so is an assignment of another resource server. A
 //! write is the request layer ([`AdminWrite`], [`parameter`], [`no_nul`]),
 //! then [`run_write`] with no ID of its own; in its transaction the route
-//! checks the role ([`authorize_operator`], 403 without it), reads the
-//! resource server and, for an update, the assignment's own resource server
-//! ([`parent`]), then calls the [`crate::admin`] assignment write, which
+//! checks the role (403 without it), then that the resource server exists
+//! (a create) or that the assignment exists and is of that resource server
+//! (an update), reading no column of either row ([`parent`]), then calls
+//! the [`crate::admin`] assignment write, which
 //! takes its ID from the state's generator and decides everything else: the
 //! authorization again (locked), the tenant check, the revision check, the
 //! class of an update (status-only or not, from the stored row) and the
@@ -23,9 +24,10 @@
 //!
 //! A list, and a single-object read, reads in one `REPEATABLE READ`,
 //! `READ ONLY` transaction: the caller's instance `security_admin` binding,
-//! then the resource server, then the page or the row, so all see one
-//! snapshot; a credential that authenticates no one is 401, a usable one
-//! without the role 403, before any row is read. Both read
+//! then, for a list, that the resource server exists and the page, and for
+//! a single read the row, whose `resource_server_id` must be the path's, so
+//! all see one snapshot; a credential that authenticates no one is 401, a
+//! usable one without the role 403, before any row is read. Both read
 //! `constraint_versions` as text and answer a stored value that cannot be
 //! rendered as `null` ([`Rendered`]), for that assignment alone.
 
@@ -34,13 +36,13 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
 
 use super::keysets::{WireStatus, status};
 use super::objects::AssignmentObject;
 use super::operations::{ListParams, end_read, list_query, store};
 use super::operators::{admin_request, security_admin_read};
 use super::page_body::{trim, unwritable};
+use super::resource_servers::parent;
 use super::sources::{DisableBody, PatchBody, stored_list};
 use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
@@ -50,9 +52,8 @@ use crate::admin::{
 };
 use crate::ids::IdKind;
 use crate::persistence::registry::{
-    AdminRole, AssignmentPage, AudienceTenantAssignmentChanges, OperatorRequest, OperatorScope,
-    Profile, RegistryError, Rendered, authorize_operator, get_audience_tenant_assignment_rendered,
-    get_resource_server_rendered, list_assignment_page,
+    AssignmentPage, AudienceTenantAssignmentChanges, Profile, RegistryError, Rendered, ServerChild,
+    check_resource_server, get_audience_tenant_assignment_rendered, list_assignment_page,
 };
 
 /// The body of a create: exactly the new assignment's `tenant_id`,
@@ -144,41 +145,6 @@ const PAGE_ENVELOPE: usize = 33;
 /// No ID of the route's own (see the module docs).
 const NO_IDS: [IdKind; 0] = [];
 
-/// The checks a write makes before its library call, in its transaction:
-/// the caller is an instance `security_admin` (403 otherwise), the resource
-/// server `server_id` exists (404 otherwise) and, for an update, the
-/// assignment `assignment_id` exists and is of that resource server (404
-/// otherwise, an assignment's resource server being immutable). Reads
-/// alone, with no lock: the library call authorizes again, locked, and
-/// reads the assignment again.
-async fn parent(
-    transaction: &mut Transaction<'static, Postgres>,
-    public_identity: &str,
-    server_id: &str,
-    assignment_id: Option<&str>,
-) -> Result<(), AdminWriteError> {
-    let role = OperatorRequest {
-        public_identity,
-        scope: OperatorScope::Instance,
-        role: AdminRole::SecurityAdmin,
-    };
-    if authorize_operator(&mut **transaction, &role)
-        .await?
-        .is_none()
-    {
-        return Err(AdminWriteError::Unauthorized);
-    }
-    get_resource_server_rendered(&mut **transaction, server_id).await?;
-    if let Some(assignment_id) = assignment_id {
-        let read =
-            get_audience_tenant_assignment_rendered(&mut **transaction, assignment_id).await?;
-        if read.row.resource_server_id != server_id {
-            return Err(RegistryError::NotFound.into());
-        }
-    }
-    Ok(())
-}
-
 /// `POST /admin/v1/resource-servers/{rs}/tenant-assignments`: the create of
 /// an assignment of `{rs}`, 201 with the assignment. Never gated.
 pub(super) async fn create(
@@ -227,7 +193,7 @@ pub(super) async fn update(
                 transaction,
                 call.public_identity,
                 &server_id,
-                Some(assignment_id.as_str()),
+                Some((ServerChild::Assignment, assignment_id.as_str())),
             )
             .await?;
             let request = admin_request(&call);
@@ -305,7 +271,7 @@ pub(super) async fn list(
     let query = list_query(query)?;
     let page = query.page();
     let mut transaction = security_admin_read(&state, &peer).await?;
-    get_resource_server_rendered(&mut *transaction, &server_id)
+    check_resource_server(&mut *transaction, &server_id)
         .await
         .map_err(store)?;
     let fetch_budget = i64::try_from(ASSIGNMENTS_PAGE_BUDGET).unwrap_or(i64::MAX);
@@ -326,7 +292,9 @@ pub(super) async fn list(
 /// the assignment, as the list lists it and as its writes answer it (the
 /// bare object); a resource server that does not exist, an assignment that
 /// does not exist and an assignment of another resource server are each
-/// 404.
+/// 404. The row is read and its `resource_server_id` compared with the
+/// path's: a match implies the resource server (the row's foreign key), so
+/// no other row is read.
 pub(super) async fn read(
     peer: AdminPeer,
     State(state): State<AdminState>,
@@ -335,9 +303,6 @@ pub(super) async fn read(
     let Path((server_id, assignment_id)) = parameter(path)?;
     no_nul([server_id.as_str(), assignment_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
-    get_resource_server_rendered(&mut *transaction, &server_id)
-        .await
-        .map_err(store)?;
     let row: Rendered<_> =
         get_audience_tenant_assignment_rendered(&mut *transaction, &assignment_id)
             .await

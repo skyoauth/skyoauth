@@ -771,7 +771,8 @@ async fn a_fetched_row_the_written_page_does_not_fit_is_left_out() {
         read_one(&router, &item_uri("rsrv_off", "ata_o1")).await,
         read_one(&router, &item_uri("rsrv_off", "ata_o2")).await,
     ];
-    let written = json!({"tenant_assignments": both, "next": "ata_o2"});
+    // As the page builder measures it: no row follows the two.
+    let written = json!({"tenant_assignments": both, "next": null});
     assert!(written.to_string().len() > 1_048_576);
 
     let (listed, next, length) = page(&router, "rsrv_off", "").await;

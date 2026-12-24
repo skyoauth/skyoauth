@@ -507,6 +507,7 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "egress.rs",
         "resource_servers.rs",
         "assignments.rs",
+        "actions.rs",
         "objects.rs",
         "mod.rs",
     ] {

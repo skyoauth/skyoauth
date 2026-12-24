@@ -240,7 +240,8 @@ fn decodes_to_utf8(query: &str) -> bool {
 /// operation lists, the operator lists (`operators`), the keyset versions
 /// read (`keysets`), the trust sources list (`sources`), the egress
 /// allowlist list (`egress`), the resource server list
-/// (`resource_servers`) and the tenant assignment list (`assignments`).
+/// (`resource_servers`), the tenant assignment list (`assignments`) and the
+/// resource action list (`actions`).
 pub(super) fn list_query(params: ListParams) -> Result<ListQuery, AdminHttpError> {
     let ListParams { raw, parsed } = params;
     if !raw.as_deref().is_none_or(decodes_to_utf8) {

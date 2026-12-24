@@ -3,9 +3,9 @@
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
 //! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does, and, since S10a-1 and S10a-2, a resource server and
-//! an audience tenant assignment, which no approval returns (their writes
-//! are never gated); a keyset's versions
+//! direct write does, and, since S10a-1, S10a-2 and S10a-3, a resource
+//! server, an audience tenant assignment and a resource action, which no
+//! approval returns (their writes are never gated); a keyset's versions
 //! read lists each version as the same [`KeysetVersionObject`], and each
 //! single-object read answers its row as the same type its writes answer.
 //! The registry models derive no `Serialize`, so each body is built here,
@@ -32,8 +32,8 @@ use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject,
-    PrincipalBinding, Profile, RegistryError, Rendered, ResourceServer, ServiceGrant,
-    TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
+    PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
+    ServiceGrant, TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -514,6 +514,48 @@ impl From<Rendered<AudienceTenantAssignment>> for AssignmentObject {
 
 impl AssignmentObject {
     /// The assignment's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A resource action (identity-registry section 7.4): every column of its
+/// row, `accepted_profiles` and `status` by their stored names. Its lists
+/// hold strings only (their domains, `0003`), so every stored row renders
+/// and no member is ever `null`.
+#[derive(Debug, Serialize)]
+pub(super) struct ActionObject {
+    id: String,
+    resource_server_id: String,
+    action_name: String,
+    required_scopes: Vec<String>,
+    accepted_profiles: Vec<&'static str>,
+    required_resource_dimensions: Vec<String>,
+    live_check_required: bool,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ResourceAction> for ActionObject {
+    fn from(action: ResourceAction) -> Self {
+        Self {
+            id: action.id,
+            resource_server_id: action.resource_server_id,
+            action_name: action.action_name,
+            required_scopes: action.required_scopes,
+            accepted_profiles: (action.accepted_profiles.into_iter())
+                .map(Profile::as_str)
+                .collect(),
+            required_resource_dimensions: action.required_resource_dimensions,
+            live_check_required: action.live_check_required,
+            status: action.status.as_str(),
+            revision: action.revision,
+        }
+    }
+}
+
+impl ActionObject {
+    /// The action's ID, a page's cursor.
     pub(super) fn id(&self) -> &str {
         &self.id
     }

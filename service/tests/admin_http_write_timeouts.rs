@@ -460,8 +460,9 @@ fn operation_uri(id: &str, action: &str) -> String {
 
 /// What a write could change: the operation rows, the audit events, the
 /// trust sources, the keyset versions, the policy and tenant rows, the
-/// egress allowlist entries, the resource servers, the tenant assignments
-/// and the operators' identities, credentials and bindings.
+/// egress allowlist entries, the resource servers, the tenant assignments,
+/// the resource actions and the operators' identities, credentials and
+/// bindings.
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut rows = Vec::new();
     for statement in [
@@ -482,6 +483,8 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
            FROM resource_server ORDER BY id",
         "SELECT id || ':' || resource_server_id || ':' || tenant_id || ':' || status || ':' \
            || revision FROM audience_tenant_assignment ORDER BY id",
+        "SELECT id || ':' || resource_server_id || ':' || action_name || ':' || status || ':' \
+           || revision FROM resource_action ORDER BY id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -1050,6 +1053,16 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
+    // An action of `rsrv_u` to update (an action has no short form).
+    sqlx::query(
+        "INSERT INTO resource_action \
+           (id, resource_server_id, action_name, required_scopes, accepted_profiles, \
+            required_resource_dimensions, live_check_required, status) \
+         VALUES ('act_u', 'rsrv_u', 'read', '[\"read\"]', '[\"wif\"]', '[]', false, 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // The gate off: a source and a keyset version to disable.
     let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
     let source = applied(&created, StatusCode::CREATED)["id"]
@@ -1081,7 +1094,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 23] = [
+    let cases: [(Method, &str, &str, String, Value); 25] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1255,6 +1268,28 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             "/admin/v1/resource-servers/rsrv_u/tenant-assignments/ata_u".to_owned(),
             short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::RESOURCE_ACTIONS,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t/actions".to_owned(),
+            json!({
+                "action_name": "write", "required_scopes": ["read"],
+                "accepted_profiles": ["wif"], "required_resource_dimensions": [],
+                "live_check_required": false, "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::RESOURCE_ACTION,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/actions/act_u".to_owned(),
+            json!({
+                "required_scopes": ["read"], "accepted_profiles": ["wif"],
+                "required_resource_dimensions": [], "live_check_required": false,
+                "status": "disabled", "expected_revision": 1,
+            }),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

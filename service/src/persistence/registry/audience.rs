@@ -134,6 +134,69 @@ pub(crate) async fn read_resource_servers<'e>(
         .await?)
 }
 
+/// Checks that the resource server `id` exists ([`RegistryError::NotFound`]
+/// otherwise), reading no column of its row, so neither the lists nor
+/// `constraint_versions` are loaded, decoded or rendered. Takes no lock: the
+/// admin API's routes under a resource server's path check it with this
+/// before they read or write under it, and a resource server is never
+/// deleted.
+pub(crate) async fn check_resource_server<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<(), RegistryError> {
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM resource_server WHERE id = $1")
+        .bind(id)
+        .fetch_optional(executor)
+        .await?;
+    found.map(drop).ok_or(RegistryError::NotFound)
+}
+
+/// A row a resource server holds by its `resource_server_id`, as an admin
+/// path names it under the resource server's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerChild {
+    /// An audience tenant assignment.
+    Assignment,
+    /// A resource action.
+    Action,
+}
+
+impl ServerChild {
+    /// The statement of [`check_server_child`]: one row of the child's table
+    /// whose ID is `$1` and whose resource server is `$2`, no column of it.
+    const fn statement(self) -> &'static str {
+        match self {
+            Self::Assignment => {
+                "SELECT 1 FROM audience_tenant_assignment WHERE id = $1 AND resource_server_id = $2"
+            }
+            Self::Action => {
+                "SELECT 1 FROM resource_action WHERE id = $1 AND resource_server_id = $2"
+            }
+        }
+    }
+}
+
+/// Checks that the row `id` of `child`'s table exists and is of the
+/// resource server `resource_server_id` ([`RegistryError::NotFound`] when
+/// no row has that ID, and when it is another server's), reading no column
+/// of the row. A match implies that the resource server exists (the row's
+/// foreign key), so it stands for [`check_resource_server`] too. Takes no
+/// lock: a child's resource server is immutable (`0003`), and the writes
+/// read the row again.
+pub(crate) async fn check_server_child<'e>(
+    executor: impl PgExecutor<'e>,
+    child: ServerChild,
+    resource_server_id: &str,
+    id: &str,
+) -> Result<(), RegistryError> {
+    let found: Option<i32> = sqlx::query_scalar(child.statement())
+        .bind(id)
+        .bind(resource_server_id)
+        .fetch_optional(executor)
+        .await?;
+    found.map(drop).ok_or(RegistryError::NotFound)
+}
+
 /// Reads a resource server by ID as [`get_resource_server`] does, but its
 /// `constraint_versions` rendered from its text ([`Rendered`]), so a stored
 /// value that cannot be rendered fails no read.
@@ -690,6 +753,90 @@ pub async fn list_resource_actions<'e>(
     )
 }
 
+/// The actions of one resource server [`list_action_page`] fetched, by ID,
+/// and whether an action of that server follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActionPage {
+    pub(crate) actions: Vec<ResourceAction>,
+    /// A further action of the server exists after the last one fetched:
+    /// the fetch was cut by its budget, or it is full and one follows.
+    /// Never set on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_action_page`]: the actions of the resource server
+/// `$1` after the ID `$2` (`NULL`: from the first), at most `$3`, by ID
+/// byte-wise, each row only its ID and its size, measured as
+/// [`RESOURCE_SERVER_PROBE`] measures a resource server (`row_to_json` of
+/// every column of [`ResourceAction`], plus its ID as a JSON string). An
+/// estimate: it only bounds what is fetched.
+const ACTION_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    action_columns!(),
+    " FROM resource_action WHERE resource_server_id = $1 \
+     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_action_page`]: every column of the actions of the
+/// resource server `$2` whose IDs are in `$1`, by ID byte-wise. Read
+/// strictly: an action's lists are strings only (their domains, `0003`),
+/// so every stored row decodes.
+const ACTION_ROWS: &str = concat!(
+    "SELECT ",
+    action_columns!(),
+    " FROM resource_action WHERE id = ANY($1) AND resource_server_id = $2 \
+     ORDER BY id COLLATE \"C\""
+);
+
+/// The leading actions of the resource server `resource_server_id` by ID
+/// byte-wise that a page of the admin API may hold, each row whole: at most
+/// `page.limit()`, and while the running sum of their sizes as
+/// [`ACTION_PROBE`] estimates them stays at most `fetch_budget`, but always
+/// the first, whatever its size, as [`list_assignment_page`] reads
+/// assignments. [`ActionPage::more`] says whether an action of the server
+/// follows the last one fetched. A server with no action, or none that
+/// exists, is an empty page: the caller checks the server.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// action list does). Takes no lock and writes nothing.
+pub(crate) async fn list_action_page(
+    connection: &mut PgConnection,
+    resource_server_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<ActionPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(ACTION_PROBE)
+        .bind(resource_server_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(ActionPage {
+            actions: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let actions = sqlx::query_as(ACTION_ROWS)
+        .bind(&ids)
+        .bind(resource_server_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(ActionPage {
+        actions,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of an action rule at `expected_revision`
 /// and advances its revision by one.
 pub(crate) async fn update_resource_action<'e>(
@@ -718,7 +865,59 @@ pub(crate) async fn update_resource_action<'e>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ASSIGNMENT_PROBE, ASSIGNMENT_ROWS, RESOURCE_SERVER_PROBE, RESOURCE_SERVER_ROWS};
+    use super::{
+        ACTION_PROBE, ACTION_ROWS, ASSIGNMENT_PROBE, ASSIGNMENT_ROWS, RESOURCE_SERVER_PROBE,
+        RESOURCE_SERVER_ROWS, ServerChild,
+    };
+
+    /// The action probe measures each row as the resource server probe
+    /// does, over every column of `ResourceAction`, of the one resource
+    /// server `$1` after the cursor `$2` byte-wise, at most `$3`; the rows
+    /// statement reads the probed IDs of that server, every column as
+    /// stored, in the same order.
+    #[test]
+    fn the_action_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            ACTION_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{ACTION_PROBE}"
+        );
+        assert!(
+            ACTION_PROBE.contains(concat!(
+                "(SELECT ",
+                action_columns!(),
+                " FROM resource_action WHERE resource_server_id = $1 \
+                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{ACTION_PROBE}"
+        );
+        assert_eq!(
+            ACTION_ROWS,
+            concat!(
+                "SELECT ",
+                action_columns!(),
+                " FROM resource_action WHERE id = ANY($1) AND resource_server_id = $2 \
+                 ORDER BY id COLLATE \"C\""
+            )
+        );
+    }
+
+    /// The parent checks read no column: one row of the child's own table by
+    /// its ID and its resource server, which the caller binds in that order.
+    #[test]
+    fn a_child_check_reads_one_row_by_its_id_and_its_resource_server() {
+        assert_eq!(
+            ServerChild::Assignment.statement(),
+            "SELECT 1 FROM audience_tenant_assignment WHERE id = $1 AND resource_server_id = $2"
+        );
+        assert_eq!(
+            ServerChild::Action.statement(),
+            "SELECT 1 FROM resource_action WHERE id = $1 AND resource_server_id = $2"
+        );
+    }
 
     /// The assignment probe measures each row as the resource server probe
     /// does, over every column of `AudienceTenantAssignment`, of the one
