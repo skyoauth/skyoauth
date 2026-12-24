@@ -11,8 +11,11 @@ use std::convert::Infallible;
 
 use axum::{
     Json,
-    extract::{FromRequestParts, Path, Query, State, rejection::PathRejection},
-    http::{Uri, request::Parts},
+    extract::{
+        FromRequestParts, Path, Query, RawQuery, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+    http::request::Parts,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -185,16 +188,22 @@ impl ListQuery {
     }
 }
 
-/// A list handler's query string as sent, the argument of [`list_query`]:
-/// taken raw, since `axum`'s [`Query`] decodes percent-encoded bytes that
-/// are not UTF-8 lossily, to U+FFFD. Taking it never fails.
-pub(super) struct ListParams(Uri);
+/// A list handler's query, the argument of [`list_query`]: the parsed
+/// [`Query`] and the query string as sent ([`RawQuery`]), since the parser
+/// decodes percent-encoded bytes that are not UTF-8 lossily, to U+FFFD.
+/// Taking it never fails; [`list_query`] refuses.
+pub(super) struct ListParams {
+    raw: Option<String>,
+    parsed: Result<Query<ListQuery>, QueryRejection>,
+}
 
 impl<S: Send + Sync> FromRequestParts<S> for ListParams {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(parts.uri.clone()))
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let RawQuery(raw) = RawQuery::from_request_parts(parts, state).await?;
+        let parsed = Query::from_request_parts(parts, state).await;
+        Ok(Self { raw, parsed })
     }
 }
 
@@ -232,11 +241,12 @@ fn decodes_to_utf8(query: &str) -> bool {
 /// read (`keysets`), the trust sources list (`sources`), the egress
 /// allowlist list (`egress`) and the resource server list
 /// (`resource_servers`).
-pub(super) fn list_query(ListParams(uri): ListParams) -> Result<ListQuery, AdminHttpError> {
-    if !uri.query().is_none_or(decodes_to_utf8) {
+pub(super) fn list_query(params: ListParams) -> Result<ListQuery, AdminHttpError> {
+    let ListParams { raw, parsed } = params;
+    if !raw.as_deref().is_none_or(decodes_to_utf8) {
         return Err(AdminHttpError::INVALID_REQUEST);
     }
-    let Ok(Query(query)) = Query::<ListQuery>::try_from_uri(&uri) else {
+    let Ok(Query(query)) = parsed else {
         return Err(AdminHttpError::INVALID_REQUEST);
     };
     if query
