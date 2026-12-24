@@ -7,12 +7,12 @@
 //! them: the query, and the one read transaction, authorization and cursor
 //! of a list of registry rows.
 
+use std::convert::Infallible;
+
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{FromRequestParts, Path, Query, State, rejection::PathRejection},
+    http::{Uri, request::Parts},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -163,8 +163,9 @@ fn trimmed(
 
 /// The query of a list: `limit` (clamped to `1..=500`, [`Page`]) and the
 /// cursor `after`, the last ID of the previous page. Any other parameter,
-/// a repeated one, a `limit` that is not a `u32` and a cursor with a NUL
-/// character are 400 `invalid_request`.
+/// a repeated one, a `limit` that is not a `u32`, percent-encoded bytes that
+/// are not UTF-8 and a cursor with a NUL character are 400
+/// `invalid_request`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListQuery {
@@ -184,14 +185,58 @@ impl ListQuery {
     }
 }
 
-/// The query, or 400 `invalid_request`. The operator lists (`operators`),
-/// the keyset versions read (`keysets`), the trust sources list
-/// (`sources`) and the resource server list (`resource_servers`) take the
-/// same query.
-pub(super) fn list_query(
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> Result<ListQuery, AdminHttpError> {
-    let Ok(Query(query)) = query else {
+/// A list handler's query string as sent, the argument of [`list_query`]:
+/// taken raw, since `axum`'s [`Query`] decodes percent-encoded bytes that
+/// are not UTF-8 lossily, to U+FFFD. Taking it never fails.
+pub(super) struct ListParams(Uri);
+
+impl<S: Send + Sync> FromRequestParts<S> for ListParams {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.uri.clone()))
+    }
+}
+
+/// Whether `query`, its `%XX` escapes decoded to their bytes (any other `%`
+/// kept as it is, as the query parser keeps it), is UTF-8. The delimiters
+/// between parameters are ASCII, which completes no byte sequence, so the
+/// whole string is UTF-8 exactly when every name and value is.
+fn decodes_to_utf8(query: &str) -> bool {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let mut rest = query.as_bytes();
+    let mut decoded = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        let escaped = match (first, tail) {
+            (b'%', &[high, low, ..]) => digit(high)
+                .zip(digit(low))
+                .and_then(|(high, low)| u8::try_from(high * 16 + low).ok()),
+            _ => None,
+        };
+        rest = match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                &tail[2..]
+            }
+            None => {
+                decoded.push(first);
+                tail
+            }
+        };
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
+/// The query, or 400 `invalid_request`: every list takes this one, the
+/// operation lists, the operator lists (`operators`), the keyset versions
+/// read (`keysets`), the trust sources list (`sources`), the egress
+/// allowlist list (`egress`) and the resource server list
+/// (`resource_servers`).
+pub(super) fn list_query(ListParams(uri): ListParams) -> Result<ListQuery, AdminHttpError> {
+    if !uri.query().is_none_or(decodes_to_utf8) {
+        return Err(AdminHttpError::INVALID_REQUEST);
+    }
+    let Ok(Query(query)) = Query::<ListQuery>::try_from_uri(&uri) else {
         return Err(AdminHttpError::INVALID_REQUEST);
     };
     if query
@@ -385,7 +430,7 @@ async fn list(
     state: &AdminState,
     peer: &AdminPeer,
     scope: ApprovalScope<'_>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<PageBody>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
@@ -424,7 +469,7 @@ pub(super) async fn read_instance(
 pub(super) async fn list_instance(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<PageBody>, AdminHttpError> {
     list(&state, &peer, ApprovalScope::Instance, query).await
 }
@@ -452,7 +497,7 @@ pub(super) async fn list_tenant(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<PageBody>, AdminHttpError> {
     let Ok(Path(tenant_id)) = path else {
         return Err(AdminHttpError::INVALID_REQUEST);
@@ -464,6 +509,33 @@ pub(super) async fn list_tenant(
 mod tests {
     use super::*;
     use crate::operation::RenderedOperation;
+
+    /// A query is refused when its escapes decode to bytes that are not
+    /// UTF-8, U+FFFD sent as itself is not, and a `%` that starts no escape
+    /// is kept.
+    #[test]
+    fn a_query_must_decode_to_utf8() {
+        for query in [
+            "",
+            "after=a",
+            "after=%EF%BF%BD",
+            "after=%C3%A9",
+            "a=%",
+            "a=%F",
+            "a=%zz",
+        ] {
+            assert!(decodes_to_utf8(query), "{query}");
+        }
+        for query in [
+            "after=%FF",
+            "after=%ff",
+            "after=a%C3",
+            "after=%C3&limit=%A9",
+            "%80=1",
+        ] {
+            assert!(!decodes_to_utf8(query), "{query}");
+        }
+    }
 
     /// The operation `n` of a page: an ID with a character JSON escapes
     /// that grows with `n`, and a plan whose text holds a pad of `pad`

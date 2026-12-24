@@ -45,10 +45,7 @@ use std::str::FromStr;
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::de::{self, Deserializer, Unexpected};
 use serde::{Deserialize, Serialize};
@@ -56,7 +53,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
-use super::operations::{ListQuery, OperationBody, end_read, list_query, store};
+use super::operations::{ListParams, OperationBody, end_read, list_query, store};
 use super::page_body::{trim, unwritable};
 use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
@@ -470,7 +467,7 @@ pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<SourcesPage>, AdminHttpError> {
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;

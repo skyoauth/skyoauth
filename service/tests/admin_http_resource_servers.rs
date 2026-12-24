@@ -555,12 +555,19 @@ async fn the_list_pages_and_the_single_read_answers_the_resource_server() {
         "limit=x",
         "limit=-1",
         "after=a%00b",
+        // Not UTF-8 once decoded: never read as the cursor U+FFFD.
+        "after=%FF",
+        "after=a%C3",
+        "%FF=1",
         "x=1",
         "limit=1&limit=2",
     ] {
         let answer = get(&router, KEY_SEC1, &format!("{SERVERS}?{query}")).await;
         assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     }
+    // U+FFFD sent as itself is a cursor like any other.
+    let answer = get(&router, KEY_SEC1, &format!("{SERVERS}?after=%EF%BF%BD")).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
     let answer = get(&router, KEY_SEC1, &server_uri("rsrv%00a")).await;
     assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(snapshot(&pool).await, before);

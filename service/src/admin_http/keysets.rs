@@ -39,10 +39,7 @@ use std::time::SystemTime;
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::de::{self, Deserializer, Unexpected};
 use serde::{Deserialize, Serialize};
@@ -50,7 +47,7 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
 use super::objects::KeysetVersionObject;
-use super::operations::{ListQuery, OperationBody, end_read, list_query, read_as, store};
+use super::operations::{ListParams, OperationBody, end_read, list_query, read_as, store};
 use super::page_body::{trim, unwritable};
 use super::write::{
     AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
@@ -507,7 +504,7 @@ pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<VersionsPage>, AdminHttpError> {
     let Path((tenant_id, keyset_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), keyset_id.as_str()])?;

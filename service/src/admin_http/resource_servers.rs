@@ -22,16 +22,13 @@
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
 
 use super::keysets::{WireStatus, status};
 use super::objects::ResourceServerObject;
-use super::operations::{ListQuery, end_read, list_query, store};
+use super::operations::{ListParams, end_read, list_query, store};
 use super::operators::{admin_request, security_admin_read};
 use super::page_body::{trim, unwritable};
 use super::sources::{DisableBody, PatchBody, stored_list};
@@ -239,7 +236,7 @@ fn trimmed(
 pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<ResourceServersPage>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();

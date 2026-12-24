@@ -25,10 +25,7 @@ use std::str::FromStr;
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -40,7 +37,7 @@ use super::keysets::{WireStatus, status};
 use super::objects::{
     CredentialObject, CredentialSummaryObject, EnrolledObject, OperatorObject, RoleBindingObject,
 };
-use super::operations::{ListQuery, OperationBody, end_read, list_query, next, read_as, store};
+use super::operations::{ListParams, OperationBody, end_read, list_query, next, read_as, store};
 use super::write::{AdminWrite, WriteCall, Written, no_nul, parameter, required, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
@@ -447,7 +444,7 @@ pub(super) async fn security_admin_read(
 pub(super) async fn list_operators(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<OperatorsPage>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
@@ -533,7 +530,7 @@ pub(super) async fn list_credentials(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<CredentialsPage>, AdminHttpError> {
     let Path(admin_id) = parameter(path)?;
     no_nul([admin_id.as_str()])?;
@@ -562,7 +559,7 @@ pub(super) async fn list_credentials(
 pub(super) async fn list_roles(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<RolesPage>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
