@@ -646,6 +646,12 @@ async fn every_answer_carries_the_policy_mirrors() {
     // The tenant is still read first: a missing one is 404.
     let answer = get(&router, KEY_SEC1, &tenant_uri("ten_none")).await;
     assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    // So are the role and the tenant of a write: 403, then 404.
+    let answer = patch(&router, KEY_AUD, &a, &short_disable(2)).await;
+    assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+    let missing = tenant_uri("ten_none");
+    let answer = patch(&router, KEY_SEC1, &missing, &short_disable(2)).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }

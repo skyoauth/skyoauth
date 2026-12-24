@@ -956,7 +956,8 @@ ruling where there is one.
   `expected_revision` only, through the object's `disable_*` writer;
   S10-0 adds them to API-157's exception. **Decided for checkers (S10a-4,
   confirmed by the lead):** no short form; the full body with a null key is
-  already minimal. **Decided for tenants (S10a-5):** the short form, through
+  already minimal. **Decided for tenants (S10a-5, confirmed by the
+  lead):** the short form, through
   `disable_tenant` (the full body must name the stored name, so a disable
   would otherwise need the tenant read first).
 
