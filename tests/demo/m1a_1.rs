@@ -51,8 +51,8 @@
 //!    `security_admin`, refused `Unauthorized` with nothing written (a
 //!    missing role: roles do not inherit), then by the `trust_admin`,
 //!    applied;
-//! 8. a binding of the workload on that source, through the bare binding
-//!    writer (no audited binding write exists yet), and a grant of the
+//! 8. a binding of the workload on that source, seeded through the bare
+//!    registry writer, skipping the audited admin path, and a grant of the
 //!    workload to the service on the audience through the S3b grant write
 //!    (`admin::create_service_grant`);
 //! 9. the read-back: each object through its `get_*` reader
@@ -98,8 +98,8 @@
 //! this journey calls the library), the presented key's canonicalization
 //! (S7), the remote mTLS client (S9) and the workstation binary's admin
 //! commands (T13.3); the audited tenant create (`admin::create_tenant`,
-//! served by `POST /admin/v1/tenants`), an audited binding
-//! write (none exists) and the audited operator enrollment
+//! served by `POST /admin/v1/tenants`), the audited binding create
+//! (`admin::create_principal_binding`) and the audited operator enrollment
 //! (`admin::enroll_operator`, which `security::a48` drives; the
 //! `trust_admin` here comes from the bare writers); a keyset (the trust
 //! source alone is shown); and an audit event list (no audit read exists).
@@ -818,7 +818,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.caption(
         "A grant: release-pipeline to deploy-api on the audience, through the S3b grant write",
     );
-    t.note("The bare binding writer: no audited binding write exists yet");
+    t.note("This demo seeds bindings through the bare registry writer and skips the audited admin path");
     t.command(format!(
         "registry::test_support::create_principal_binding(\"{BINDING}\", {WORKLOAD} on ci)"
     ));

@@ -22,7 +22,7 @@
 {"step":21,"type":"output","text":"tenant A: svc_00000000000000000000000001, audience rsrv_00000000000000000000000001\ntenant B: svc_00000000000000000000000002, audience rsrv_00000000000000000000000002"}
 {"step":22,"type":"command","text":"trust::submit_create_source(tenant A, \"ci\", oidc_discovery, on_demand_jwt), (tenant B, the same)"}
 {"step":23,"type":"output","text":"tenant A: tsrc_00000000000000000000000001\ntenant B: tsrc_00000000000000000000000002"}
-{"step":24,"type":"note","text":"The bare binding writer: no audited binding write exists yet"}
+{"step":24,"type":"note","text":"This demo seeds bindings through the bare registry writer and skips the audited admin path"}
 {"step":25,"type":"command","text":"registry::test_support::create_principal_binding(tenant A, \"release-deploy\", release-pipeline on ci), (B, the same)"}
 {"step":26,"type":"output","text":"tenant A: bind_00000000000000000000000001, generic_production\ntenant B: bind_00000000000000000000000002, generic_production"}
 {"step":27,"type":"command","text":"admin::create_service_grant(tenant A, \"release-to-deploy\", delegation to deploy-api, its api), (B, the same)"}

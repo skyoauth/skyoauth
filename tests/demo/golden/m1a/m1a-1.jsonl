@@ -35,7 +35,7 @@
 {"step":34,"type":"command","text":"trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the trust_admin"}
 {"step":35,"type":"output","text":"trust source: tsrc_00000000000000000000000001, ci, oidc_discovery, on_demand_jwt, revision 1\n  one event appended (the write returns its row, not its event); chain intact, last sequence 8"}
 {"step":36,"type":"caption","text":"A grant: release-pipeline to deploy-api on the audience, through the S3b grant write"}
-{"step":37,"type":"note","text":"The bare binding writer: no audited binding write exists yet"}
+{"step":37,"type":"note","text":"This demo seeds bindings through the bare registry writer and skips the audited admin path"}
 {"step":38,"type":"command","text":"registry::test_support::create_principal_binding(\"release-deploy\", release-pipeline on ci)"}
 {"step":39,"type":"output","text":"binding: bind_00000000000000000000000001, release-deploy, generic_production, revision 1"}
 {"step":40,"type":"command","text":"admin::create_service_grant(the tenant, \"release-to-deploy\", delegation to deploy-api, the audience, scope read)"}
