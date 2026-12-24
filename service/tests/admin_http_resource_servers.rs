@@ -617,6 +617,57 @@ async fn a_page_is_cut_by_its_byte_budget() {
     db.drop([pool]).await;
 }
 
+/// The bytes the list's probe counts for the resource server `id`: its row
+/// as PostgreSQL writes it as a JSON object, and its ID as a JSON string.
+async fn estimate(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (octet_length(row_to_json(s)::text) \
+           + octet_length(to_json(s.id)::text))::bigint \
+         FROM (SELECT id, audience, name, allowed_profiles, scopes, constraint_versions, \
+           status, revision FROM resource_server WHERE id = $1) AS s",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The page body is measured as written, not only by the probe's estimate:
+/// two resource servers whose estimates total exactly 1 MiB are both
+/// fetched, their page would be longer (the envelope and `next`), so one is
+/// listed, with `next`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_fetched_row_the_written_page_does_not_fit_is_left_out() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let lists = (r#"["wif"]"#, "[]", "[]");
+    let first = 500_000;
+    let name = "n".repeat(first);
+    let row = ("rsrv_1", "https://rsrv_1.example", name.as_str());
+    insert_server(&pool, row, lists, "enabled").await;
+    // The second row differs from the first only in the digit of its ID and
+    // audience and in its name's length.
+    let size = usize::try_from(estimate(&pool, "rsrv_1").await).unwrap();
+    let name = "n".repeat(1_048_576 - size - (size - first));
+    let row = ("rsrv_2", "https://rsrv_2.example", name.as_str());
+    insert_server(&pool, row, lists, "enabled").await;
+    let estimates = estimate(&pool, "rsrv_1").await + estimate(&pool, "rsrv_2").await;
+    assert_eq!(estimates, 1_048_576);
+
+    let both = [
+        read_one(&router, &server_uri("rsrv_1")).await,
+        read_one(&router, &server_uri("rsrv_2")).await,
+    ];
+    let written = json!({"resource_servers": both, "next": "rsrv_2"});
+    assert!(written.to_string().len() > 1_048_576);
+
+    let (listed, next, length) = page(&router, "").await;
+    assert_eq!((listed, next), (ids(&["rsrv_1"]), json!("rsrv_1")));
+    assert!(length <= 1_048_576, "{length}");
+    db.drop([pool]).await;
+}
+
 /// A create is applied at once (201) with a generated ID, audited as
 /// `resource_server.create` at revision 1, and is then the read's and the
 /// list's; an audience another resource server has, enabled or disabled,
