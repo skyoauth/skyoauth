@@ -794,8 +794,12 @@ codes and their statuses are the admin wire error catalogue's,
   same values), which means do not repeat it, and only then reads the
   binding. A request still in flight can commit after those reads and
   leaves the revision unchanged, so both are repeated after a further
-  wait, and the write is run again only if both rounds agree
-  (`docs/proposals/operator-cli-remote.md`, reconcile). A keyset version create is another exception: it has no
+  wait. Two rounds that agree do not by themselves allow a retry, as both
+  can precede a delayed commit: the write is run again only with
+  independent confirmation that the original request has settled and
+  neither applied nor queued it, and otherwise the outcome stays unknown
+  and it is not run again (`docs/proposals/operator-cli-remote.md`,
+  "Neither applied nor queued"). A keyset version create is another exception: it has no
   natural key, and the client reconciles by `fingerprint`, `effective_at` and
   `expires_at` from the keyset's versions read, the `GET` of the keyset
   versions row, whose elements carry all three (S4 write router open task

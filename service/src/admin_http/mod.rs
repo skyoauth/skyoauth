@@ -1417,7 +1417,10 @@
 //! `principal_binding_delete`) with the same expected revision (and, for an
 //! update, the same values), and only then the binding; a request still in
 //! flight can commit after those reads, so both are repeated after a
-//! further wait before the write is run again.
+//! further wait. Even two rounds that agree do not allow a retry: that
+//! takes independent confirmation that the original request settled and
+//! neither applied nor queued the write; without it the outcome stays
+//! unknown and the write is not run again.
 //!
 //! **The update** (`PATCH .../bindings/{binding}`) takes exactly
 //! `{"name","profile","claim_match_policy","status","expected_revision"}`
