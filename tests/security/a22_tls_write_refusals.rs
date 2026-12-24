@@ -6,7 +6,7 @@
 //! 400 in disguise: each route's case ([`cases`]) is a well-formed request
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
-//! the egress allowlist bodies are this module's), and an instance
+//! the egress allowlist and resource server bodies are this module's), and an instance
 //! `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
@@ -20,7 +20,8 @@
 //! and [`UNENROLLED`], a leaf whose identity no credential names;
 //! `adm_target` (an instance `auditor` keyed by `wire_fixture::key`, the
 //! operator routes' target), the keysets of `a49_wire`'s `seed_keysets`, the
-//! egress allowlist entry `egr_x`, and the pending operations `op_i1` (the
+//! egress allowlist entry `egr_x`, the resource server `rsrv_x`, and the
+//! pending operations `op_i1` (the
 //! instance's, by `adm_first`) and `op_a1` (`ten_a`'s, by `adm_trust_a`),
 //! `a49_wire`'s, seeded with its `seed_op`; an approve echoes the digest
 //! their reads return. The admin listener of `security::tls_fixture`
@@ -68,15 +69,15 @@ use skyoauth_service::{
         ADMIN_WRITE_ROUTES, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL,
         INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
         KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
-        OPERATOR_ROLES, OPERATORS, TENANT_APPROVE, TENANT_CANCEL, TENANT_REJECT, TRUST_SOURCE,
-        TRUST_SOURCES,
+        OPERATOR_ROLES, OPERATORS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT_APPROVE,
+        TENANT_CANCEL, TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, EgressPurpose, NewEgressAllowlistEntry, NewTenant,
-            Status, bootstrap_instance,
+            self, AdminRole, BootstrapRequest, EgressPurpose, NewEgressAllowlistEntry,
+            NewResourceServer, NewTenant, Profile, Status, bootstrap_instance,
         },
     },
 };
@@ -142,6 +143,9 @@ pub(super) const EGRESS_ID: &str = "egr_x";
 /// `discovery_url` of `a49_wire`'s `source_writes`).
 pub(super) const EGRESS_DESTINATION: &str =
     "https://issuer.example/.well-known/openid-configuration";
+
+/// The seeded resource server, enabled at revision 1.
+pub(super) const RESOURCE_SERVER_ID: &str = "rsrv_x";
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -248,6 +252,20 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
             id: EGRESS_ID.into(),
             purpose: EgressPurpose::OidcDiscovery,
             exact_destination: EGRESS_DESTINATION.into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_resource_server(
+        &pool,
+        &NewResourceServer {
+            id: RESOURCE_SERVER_ID.into(),
+            audience: "https://api-x.example".into(),
+            name: "a22".into(),
+            allowed_profiles: vec![Profile::Wif],
+            scopes: vec!["read".into()],
+            constraint_versions: Vec::new(),
             status: Status::Enabled,
         },
     )
@@ -388,8 +406,9 @@ impl Case {
 /// routes create a source or disable `tsrc_a1` (`a49_wire`'s
 /// `keyset_writes` and `source_writes`), the operator routes enroll a key,
 /// add it to `adm_target`, revoke `crd_target`, bind or disable `rb_target`
-/// and disable `adm_target` (`a49_wire`'s `operator_writes`), and the
-/// egress routes create an entry or disable [`EGRESS_ID`]. Panics for a
+/// and disable `adm_target` (`a49_wire`'s `operator_writes`), the
+/// egress routes create an entry or disable [`EGRESS_ID`], and the resource
+/// server routes create one or disable [`RESOURCE_SERVER_ID`]. Panics for a
 /// route it does not know: a new write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
@@ -443,6 +462,22 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
         ),
         EGRESS_ENTRY => (
             route.replace("{entry}", EGRESS_ID),
+            json!({"status": "disabled", "expected_revision": 1}).to_string(),
+        ),
+        RESOURCE_SERVERS => (
+            route.to_owned(),
+            json!({
+                "audience": "https://api-new.example",
+                "name": "a22 new",
+                "allowed_profiles": ["wif"],
+                "scopes": ["read"],
+                "constraint_versions": [],
+                "status": "enabled",
+            })
+            .to_string(),
+        ),
+        RESOURCE_SERVER => (
+            route.replace("{rs}", RESOURCE_SERVER_ID),
             json!({"status": "disabled", "expected_revision": 1}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),

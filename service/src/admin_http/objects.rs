@@ -1,12 +1,14 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
-//! a role binding, an egress allowlist entry and, since S3c-3a, a service
+//! a role binding, an egress allowlist entry, since S3c-3a, a service
 //! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does; a keyset's versions read lists each version as the
-//! same [`KeysetVersionObject`], and each single-object read answers its
-//! row as the same type its writes answer. The registry models derive no `Serialize`, so each
-//! body is built here, member by member, from the row the library returned
+//! direct write does, and, since S10a-1, a resource server, which no
+//! approval returns (its writes are never gated); a keyset's versions
+//! read lists each version as the same [`KeysetVersionObject`], and each
+//! single-object read answers its row as the same type its writes answer.
+//! The registry models derive no `Serialize`, so each body is built here,
+//! member by member, from the row the library returned
 //! (see the module docs of [`crate::admin_http`], "Objects").
 //!
 //! No body holds a secret or a private key member: a source names its CA
@@ -28,8 +30,8 @@ use serde::Serialize;
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding, EgressAllowlistEntry,
-    InstanceSecurityPolicy, JsonObject, PrincipalBinding, RegistryError, ServiceGrant,
-    TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
+    InstanceSecurityPolicy, JsonObject, PrincipalBinding, Profile, RegistryError, Rendered,
+    ResourceServer, ServiceGrant, TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -400,6 +402,62 @@ impl From<EgressAllowlistEntry> for EgressEntryObject {
             status: entry.status.as_str(),
             revision: entry.revision,
         }
+    }
+}
+
+/// A resource server (IR-070, IR-071): every column of its row,
+/// `allowed_profiles` and `status` by their stored names and
+/// `constraint_versions` the stored list, each element any JSON value.
+#[derive(Debug, Serialize)]
+pub(super) struct ResourceServerObject {
+    id: String,
+    audience: String,
+    name: String,
+    allowed_profiles: Vec<&'static str>,
+    scopes: Vec<String>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list) or the short disable's answer holds a stored value that cannot
+    /// be rendered (`null`; [`Rendered`]): a resource server never stores
+    /// `null` there.
+    constraint_versions: Option<Vec<serde_json::Value>>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ResourceServer> for ResourceServerObject {
+    fn from(server: ResourceServer) -> Self {
+        Self {
+            id: server.id,
+            audience: server.audience,
+            name: server.name,
+            allowed_profiles: (server.allowed_profiles.into_iter())
+                .map(Profile::as_str)
+                .collect(),
+            scopes: server.scopes,
+            constraint_versions: Some(server.constraint_versions),
+            status: server.status.as_str(),
+            revision: server.revision,
+        }
+    }
+}
+
+/// A read's answer, and the short disable's: the row as read or written,
+/// its `constraint_versions` `null` when the stored value cannot be
+/// rendered (the placeholder of [`Rendered`] is never answered).
+impl From<Rendered<ResourceServer>> for ResourceServerObject {
+    fn from(read: Rendered<ResourceServer>) -> Self {
+        let mut object = Self::from(read.row);
+        if !read.rendered {
+            object.constraint_versions = None;
+        }
+        object
+    }
+}
+
+impl ResourceServerObject {
+    /// The resource server's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
     }
 }
 

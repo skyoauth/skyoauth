@@ -1,8 +1,9 @@
 //! Resource servers, audience tenant assignments, checkers with their
 //! tenant rows, and resource actions (`0003`).
 
-use sqlx::{PgExecutor, types::Json};
+use sqlx::{PgConnection, PgExecutor, types::Json};
 
+use super::trust::within;
 use super::{
     AudienceTenantAssignment, AudienceTenantAssignmentChanges, NewAudienceTenantAssignment,
     NewResourceAction, NewResourceServer, NewResourceServerChecker, Page, RegistryError, Rendered,
@@ -163,6 +164,92 @@ pub async fn list_resource_servers<'e>(
             .fetch_all(executor)
             .await?,
     )
+}
+
+/// The resource servers [`list_resource_server_page`] fetched, by ID, each
+/// with its `constraint_versions` rendered ([`Rendered`]), and whether a
+/// resource server follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResourceServerPage {
+    pub(crate) servers: Vec<Rendered<ResourceServer>>,
+    /// A further resource server exists after the last one fetched: the
+    /// fetch was cut by its budget, or it is full and one follows. Never set
+    /// on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_resource_server_page`]: the resource servers after
+/// the ID `$1` (`NULL`: from the first), at most `$2`, by ID byte-wise,
+/// each row only its ID and its size: the length in bytes of the row as
+/// PostgreSQL writes it as a JSON object (`row_to_json` of every column of
+/// [`ResourceServer`], so the members of the admin API's resource server
+/// object, by the same names), plus the length of its ID as a JSON string.
+/// An estimate, as the trust source probe's is: it only bounds what is
+/// fetched. No row's `jsonb` reaches the caller.
+const RESOURCE_SERVER_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    resource_server_columns!(),
+    " FROM resource_server WHERE ($1::text IS NULL OR id > $1 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $2) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_resource_server_page`]: every column of the resource
+/// servers whose IDs are in `$1`, by ID byte-wise, `constraint_versions` as
+/// its text ([`Rendered`]).
+const RESOURCE_SERVER_ROWS: &str = concat!(
+    "SELECT ",
+    resource_server_columns!(constraint_versions_text!()),
+    " FROM resource_server WHERE id = ANY($1) ORDER BY id COLLATE \"C\""
+);
+
+/// The leading resource servers by ID byte-wise (the order and cursor of
+/// [`list_resource_servers`]) that a page of the admin API may hold, each
+/// row whole, its `constraint_versions` rendered ([`Rendered`], so a stored
+/// value that cannot be rendered fails no page): at most `page.limit()`,
+/// and while the running sum of their sizes as [`RESOURCE_SERVER_PROBE`]
+/// estimates them stays at most `fetch_budget`, but always the first,
+/// whatever its size. [`ResourceServerPage::more`] says whether a resource
+/// server follows the last one fetched. The estimate only bounds what is
+/// fetched; the admin API measures each object as it writes it and leaves
+/// out the trailing ones that would take the page body over its budget.
+///
+/// Two statements on `connection`: [`RESOURCE_SERVER_PROBE`] reads the IDs
+/// and sizes of up to `page.limit() + 1` resource servers (the extra one
+/// only says whether more follow), and [`RESOURCE_SERVER_ROWS`] then the
+/// fetched ones by ID. The caller runs both in one `REPEATABLE READ`
+/// transaction to read one snapshot (the admin API's resource server list
+/// does). Takes no lock and writes nothing.
+pub(crate) async fn list_resource_server_page(
+    connection: &mut PgConnection,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<ResourceServerPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(RESOURCE_SERVER_PROBE)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(ResourceServerPage {
+            servers: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let servers = sqlx::query_as(RESOURCE_SERVER_ROWS)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(ResourceServerPage {
+        servers,
+        more: taken < probe.len(),
+    })
 }
 
 /// Replaces the mutable columns of a resource server at
@@ -541,4 +628,42 @@ pub(crate) async fn update_resource_action<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RESOURCE_SERVER_PROBE, RESOURCE_SERVER_ROWS};
+
+    /// The resource server probe measures each row by its `row_to_json`
+    /// text and its ID's JSON string, over every column of
+    /// `ResourceServer`, after the cursor `$1` byte-wise, at most `$2`, and
+    /// returns only the ID and that size; the rows statement reads the
+    /// probed IDs, `constraint_versions` as text, in the same order.
+    #[test]
+    fn the_resource_server_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            RESOURCE_SERVER_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{RESOURCE_SERVER_PROBE}"
+        );
+        assert!(
+            RESOURCE_SERVER_PROBE.contains(concat!(
+                "(SELECT ",
+                resource_server_columns!(),
+                " FROM resource_server WHERE ($1::text IS NULL OR id > $1 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $2) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{RESOURCE_SERVER_PROBE}"
+        );
+        assert_eq!(
+            RESOURCE_SERVER_ROWS,
+            concat!(
+                "SELECT ",
+                resource_server_columns!(constraint_versions_text!()),
+                " FROM resource_server WHERE id = ANY($1) ORDER BY id COLLATE \"C\""
+            )
+        );
+    }
 }

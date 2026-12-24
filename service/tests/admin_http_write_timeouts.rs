@@ -23,10 +23,10 @@
 //! operator's write is not either. A
 //! `FOR SHARE` holder of the tenant and policy rows blocks no write. Once
 //! the holder ends, the same requests apply. With the audit chain head held,
-//! one valid request of each of the nineteen write routes
+//! one valid request of each of the twenty-one write routes
 //! (`ADMIN_WRITE_ROUTES`, the test's list checked against it), the operator
-//! routes, the egress allowlist routes and the keyset version disable among
-//! them, times out the same
+//! routes, the egress allowlist routes, the resource server routes and the
+//! keyset version disable among them, times out the same
 //! way. That the bounds are set for
 //! the transaction only, before the credential check, and that a
 //! statement past the `statement_timeout` is cut while one past the
@@ -477,6 +477,8 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
         "SELECT widening_second_approver || ':' || revision FROM instance_security_policy",
         "SELECT id || ':' || status || ':' || revision FROM tenant ORDER BY id",
         "SELECT id || ':' || status || ':' || revision FROM egress_allowlist_entry ORDER BY id",
+        "SELECT id || ':' || audience || ':' || status || ':' || revision \
+           FROM resource_server ORDER BY id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -1023,6 +1025,16 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
+    // A resource server to disable.
+    sqlx::query(
+        "INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+         VALUES ('rsrv_t', 'https://api-t.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
+           '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // The gate off: a source and a keyset version to disable.
     let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
     let source = applied(&created, StatusCode::CREATED)["id"]
@@ -1054,7 +1066,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 19] = [
+    let cases: [(Method, &str, &str, String, Value); 21] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1192,6 +1204,24 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             admin_http::EGRESS_ENTRY,
             KEY_SEC,
             "/admin/v1/egress-allowlist/egr_disc".to_owned(),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::RESOURCE_SERVERS,
+            KEY_SEC,
+            admin_http::RESOURCE_SERVERS.to_owned(),
+            json!({
+                "audience": "https://api-new.example.com", "name": "api",
+                "allowed_profiles": ["wif"], "scopes": ["read"], "constraint_versions": [],
+                "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::RESOURCE_SERVER,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t".to_owned(),
             short_disable(1),
         ),
     ];

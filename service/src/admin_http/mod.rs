@@ -12,7 +12,9 @@
 //! read (public-api OQ-API-16; tasks section 13, "Instance identity
 //! read"), the instance egress allowlist's create, status change, page and
 //! single read (public-api OQ-API-13; tasks section 13, "Egress allowlist
-//! writes under the gate"), and the
+//! writes under the gate"), the resource servers' create, update, page and
+//! single read (S10a-1 of `docs/proposals/workload-admin-routes.md`;
+//! public-api API-163), and the
 //! mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
@@ -42,8 +44,9 @@
 //! ([`POLICY_READ_ROUTES`]), the instance-identity read
 //! ([`IDENTITY_READ_ROUTES`]), the operator reads
 //! ([`OPERATOR_READ_ROUTES`]), the egress allowlist reads
-//! ([`EGRESS_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3, S5d and the
-//! egress allowlist ([`ADMIN_WRITE_ROUTES`]):
+//! ([`EGRESS_READ_ROUTES`]), the resource server reads
+//! ([`RESOURCE_SERVER_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3,
+//! S5d, the egress allowlist and S10a-1 ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -84,11 +87,17 @@
 //! | `POST` | `/admin/v1/egress-allowlist` | instance `security_admin` | 201 applied, 202 pending |
 //! | `GET` | `/admin/v1/egress-allowlist/{entry}` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/egress-allowlist/{entry}` | instance `security_admin` | enable: 200 applied, 202 pending; disable: 200 |
+//! | `GET` | `/admin/v1/resource-servers` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/resource-servers` | instance `security_admin` | 201 |
+//! | `GET` | `/admin/v1/resource-servers/{rs}` | instance `security_admin` | 200 |
+//! | `PATCH` | `/admin/v1/resource-servers/{rs}` | instance `security_admin` | 200 |
 //!
-//! No other write is exposed: none of the twenty audited workload writes
-//! of [`crate::admin`] (S3a), not the checker writes ([`crate::admin`],
-//! "Not done here"), not the tenant create, which needs the IR-034
-//! generator, not a keyset
+//! No other write is exposed: none of the audited workload writes of
+//! [`crate::admin`] (S3a) but the resource server's create, update and
+//! disable (S10a-1; the other workload routes are the later slices of
+//! `docs/proposals/workload-admin-routes.md`), not the checker writes
+//! ([`crate::admin`], "Not done here"), not the tenant create, which needs
+//! the IR-034 generator, not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists). The tenant-scope
 //! egress allowlist read (`GET /admin/v1/tenants/{tenant}/egress-allowlist`,
@@ -97,7 +106,7 @@
 //! single-object
 //! `GET`s served are an operation's, a trust source's, a keyset version's,
 //! an operator's, a credential's, a role binding's, an egress allowlist
-//! entry's and the instance
+//! entry's, a resource server's and the instance
 //! security policy's, the one row of its table; each answers the bare
 //! object the family's writes answer. The instance-identity read answers
 //! the one member `instance_id` of that row, which no write answers alone. Later slices add their routes in [`admin_router`]
@@ -167,8 +176,9 @@
 //! only method of a read
 //! route (a path that is also a write's, such as `/admin/v1/operators`,
 //! an operator's, the keyset versions path, a version's, a trust source's,
-//! the egress allowlist, an entry's or the instance security policy's, has
-//! that write's one method too):
+//! the egress allowlist, an entry's, the resource servers, a resource
+//! server's or the instance security policy's, has that write's one method
+//! too):
 //! `HEAD`,
 //! which `axum` would otherwise answer with the `GET` handler, goes to that
 //! same fallback (inferred: a `HEAD` would run the whole read for no body).
@@ -177,13 +187,14 @@
 //!
 //! The request layer every write route is built on (S4-0; the contract's
 //! write conventions, public-api section 7.1). The routes of S4-1, S4-2,
-//! S4-3, S5d and the egress allowlist use it;
+//! S4-3, S5d, the egress allowlist and S10a-1 use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
 //! list or single-object read, a keyset version read, a trust sources
-//! read, an egress allowlist read, the instance security policy's read).
+//! read, an egress allowlist read, a resource server read, the instance
+//! security policy's read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -854,6 +865,69 @@
 //! [`disable_egress_entry`]: crate::admin::disable_egress_entry
 //! [`is_valid_destination`]: crate::admin::is_valid_destination
 //!
+//! # Resource servers
+//!
+//! In `resource_servers` (S10a-1 of
+//! `docs/proposals/workload-admin-routes.md`; public-api API-163), for an
+//! instance `security_admin` only, on the [`crate::admin`] resource server
+//! writes (`create_resource_server`, `update_resource_server` and
+//! [`disable_resource_server`]), which authorize, check the revision,
+//! class an update and audit (see their module docs); a route adds the
+//! request layer and nothing else. The ID is generated, never the body's.
+//! No write is gated (a create is not in IR-052; a re-enable is in D3's
+//! open group, OQ-WR-10), so no body takes `acknowledge_widening`: naming
+//! it is 400, as is any other unknown member.
+//!
+//! **The create** (`POST /admin/v1/resource-servers`) takes exactly
+//! `{"audience","name","allowed_profiles","scopes","constraint_versions",
+//! "status"}`, all required: a profile is one of the stored profile names
+//! as a JSON string (another is 400), a scope a string, and
+//! `constraint_versions` a list of any JSON values. 201
+//! `{"result":"applied","object":<the resource server>}`; an audience
+//! another resource server has is 409 `conflict`, and a value a database
+//! check refuses (an empty or spaced audience, an empty name, a scope that
+//! is not a scope token, say) 400.
+//!
+//! **The update** (`PATCH /admin/v1/resource-servers/{rs}`) takes exactly
+//! `{"name","allowed_profiles","scopes","constraint_versions","status",
+//! "expected_revision"}`, replacing every mutable member (`audience` is
+//! immutable, so naming it is 400), or the short disable of public-api
+//! API-157, exactly `{"status":"disabled","expected_revision":n}`, which
+//! writes `status` and the revision alone ([`disable_resource_server`])
+//! and answers a stored `constraint_versions` it cannot render as `null`;
+//! a body with any member more is the full replace (400 for the members it
+//! lacks). Both answer 200 with the resource server at its new revision; a
+//! moved revision is 409 `stale_revision`, a resource server that does not
+//! exist 404. The writer reads `{rs}` in the write's own transaction after
+//! the caller's role (a caller without it is 403, never 404) and before
+//! anything else, so a missing one is 404 whatever the body's revision or
+//! values (lead ruling on S10-0; no foreign-key refusal is mapped). Not
+//! covered: the full replace of a resource server whose stored
+//! `constraint_versions` cannot be decoded (only raw SQL writes one) is 500
+//! `server_error`, as `update_resource_server` reads the row strictly; its
+//! short disable applies.
+//!
+//! **The reads** (`GET /admin/v1/resource-servers` and `GET
+//! /admin/v1/resource-servers/{rs}`, [`RESOURCE_SERVER_READ_ROUTES`]) are
+//! the egress allowlist reads' in their role and order: one `REPEATABLE
+//! READ`, `READ ONLY` transaction, the binding (401, 403), then the page or
+//! the row. The page is `{"resource_servers":[...],"next":...}` by ID
+//! byte-wise, disabled ones included, with `limit` and `after` as the
+//! operation lists, under the trust sources list's 1 MiB page budget: the
+//! read fetches the leading rows whose PostgreSQL estimate (`row_to_json`
+//! of the row and its ID) sums to at most 1 MiB, then leaves out the
+//! trailing ones the body as written does not fit; a page always lists its
+//! first resource server, and `next` is the page's last ID exactly when
+//! one follows it, else `null`. The single read answers the bare object,
+//! 404 for one that does not exist; a query is ignored there. Both read
+//! `constraint_versions` as text and answer a stored value that cannot be
+//! rendered (nested to `serde_json`'s recursion limit or deeper, or
+//! otherwise undecodable) as `null`, for that resource server alone (a
+//! number beyond `f64` range clamped), as the trust source reads answer
+//! `proof_bounds`.
+//!
+//! [`disable_resource_server`]: crate::admin::disable_resource_server
+//!
 //! # Objects
 //!
 //! An object body (in `objects`) is built member by member from the
@@ -875,9 +949,13 @@
 //! `{"id","admin_id","public_identity","trust_anchor_ref","status",
 //! "revoked_at"}` (its public identity the `spki-sha256:` digest the server
 //! derived, never the key's bytes), a role binding
-//! `{"id","admin_id","role","tenant_id","status","revision"}`, and an
+//! `{"id","admin_id","role","tenant_id","status","revision"}`, an
 //! egress allowlist entry `{"id","purpose","exact_destination","status",
-//! "revision"}` (no tenant: an entry is instance-global).
+//! "revision"}` (no tenant: an entry is instance-global), and a resource
+//! server `{"id","audience","name","allowed_profiles","scopes",
+//! "constraint_versions","status","revision"}` (`constraint_versions`
+//! `null` where a read or the short disable cannot render the stored
+//! value).
 //!
 //! # Errors
 //!
@@ -940,7 +1018,7 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read, an operator read or an egress allowlist read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read, an operator read, an egress allowlist read or a resource server read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
@@ -1104,6 +1182,7 @@ mod operators;
 mod page_body;
 mod peer;
 mod policy;
+mod resource_servers;
 // The serve loop of the admin listener (S7a-4) and its rustls acceptor
 // (`serve::tls`, S7b-3, the one production `Accepted`), run by `listen`.
 mod serve;
@@ -1268,10 +1347,21 @@ pub const EGRESS_ENTRY: &str = "/admin/v1/egress-allowlist/{entry}";
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
 pub const EGRESS_READ_ROUTES: [&str; 2] = [EGRESS_ALLOWLIST, EGRESS_ENTRY];
 
+/// `GET`: one page of resource servers; `POST`: create one.
+pub const RESOURCE_SERVERS: &str = "/admin/v1/resource-servers";
+/// `PATCH`: update or disable the resource server `{rs}`; `GET`: read it.
+pub const RESOURCE_SERVER: &str = "/admin/v1/resource-servers/{rs}";
+
+/// The resource server reads of [`admin_router`], all `GET` (see the module
+/// docs, "Resource servers"): the page of resource servers and one. A table
+/// of its own, beside [`EGRESS_READ_ROUTES`]; not in [`ADMIN_ROUTES`],
+/// which stays the operation reads'.
+pub const RESOURCE_SERVER_READ_ROUTES: [&str; 2] = [RESOURCE_SERVERS, RESOURCE_SERVER];
+
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 19] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 21] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -1291,6 +1381,8 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 19] = [
     (Method::PATCH, OPERATOR_ROLE),
     (Method::POST, EGRESS_ALLOWLIST),
     (Method::PATCH, EGRESS_ENTRY),
+    (Method::POST, RESOURCE_SERVERS),
+    (Method::PATCH, RESOURCE_SERVER),
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
@@ -1375,8 +1467,8 @@ pub fn admin_router(state: AdminState) -> Router {
 /// One route of [`registered`]: the method it is listed with (`GET` for a
 /// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
 /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
-/// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] or
-/// [`EGRESS_READ_ROUTES`], its one method
+/// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
+/// [`EGRESS_READ_ROUTES`] or [`RESOURCE_SERVER_READ_ROUTES`], its one method
 /// for a write of
 /// [`ADMIN_WRITE_ROUTES`]), its path, the route class of its handler's
 /// phases (which picks the serve loop's request deadline D, see
@@ -1391,11 +1483,12 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// a route. A unit test pins its methods and paths to [`ADMIN_ROUTES`],
 /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
-/// [`EGRESS_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
+/// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`] and
+/// [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
 /// its own.
-fn registered() -> [Route; 37] {
+fn registered() -> [Route; 41] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -1454,6 +1547,14 @@ fn registered() -> [Route; 37] {
         read(EGRESS_ENTRY, egress::read),
         write_post(EGRESS_ALLOWLIST, RouteClass::Write, egress::create),
         write_patch(EGRESS_ENTRY, RouteClass::Write, egress::update),
+        read(RESOURCE_SERVERS, resource_servers::list),
+        read(RESOURCE_SERVER, resource_servers::read),
+        write_post(
+            RESOURCE_SERVERS,
+            RouteClass::Write,
+            resource_servers::create,
+        ),
+        write_patch(RESOURCE_SERVER, RouteClass::Write, resource_servers::update),
     ]
 }
 
@@ -1627,16 +1728,17 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the eight tables, each
+    /// The router registers exactly the routes of the nine tables, each
     /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
     /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
-    /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
-    /// [`EGRESS_READ_ROUTES`] on `GET` and every write of
+    /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
+    /// [`EGRESS_READ_ROUTES`] and [`RESOURCE_SERVER_READ_ROUTES`] on `GET`
+    /// and every write of
     /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
     /// table-driven tests (`write::tests`) prove every listed route 401
     /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_eight_tables() {
+    fn the_router_registers_exactly_the_nine_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
@@ -1646,6 +1748,7 @@ mod tests {
                 .chain(IDENTITY_READ_ROUTES)
                 .chain(OPERATOR_READ_ROUTES)
                 .chain(EGRESS_READ_ROUTES)
+                .chain(RESOURCE_SERVER_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
                 .collect(),
@@ -1680,7 +1783,7 @@ mod tests {
                 "/admin/v1/operations/op_1/approve",
                 "/admin/v1/tenants/ten_a/operations/op_1/approve",
                 "/admin/v1/tenants/ten_a/operations/op_1/cancel",
-                "/admin/v1/resource-servers",
+                "/admin/v1/resource-servers/rsrv_1/tenant-assignments",
                 "/admin/v1/instance-security-policy",
                 "/admin/v1/instance-identity/x",
                 "/admin/v1/operators/adm_1/credentials/acr_1/x",
@@ -1694,10 +1797,11 @@ mod tests {
         paths
     }
 
-    /// Every read route, of the seven read tables ([`ADMIN_ROUTES`],
+    /// Every read route, of the eight read tables ([`ADMIN_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
     /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
-    /// [`OPERATOR_READ_ROUTES`], [`EGRESS_READ_ROUTES`]), with its
+    /// [`OPERATOR_READ_ROUTES`], [`EGRESS_READ_ROUTES`],
+    /// [`RESOURCE_SERVER_READ_ROUTES`]), with its
     /// parameters filled in ([`filled`]); for the read tests of
     /// `write::tests` too.
     pub(super) fn read_paths() -> Vec<String> {
@@ -1709,6 +1813,7 @@ mod tests {
             .chain(IDENTITY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(EGRESS_READ_ROUTES)
+            .chain(RESOURCE_SERVER_READ_ROUTES)
             .map(filled)
             .collect()
     }
@@ -1723,9 +1828,9 @@ mod tests {
             .collect()
     }
 
-    /// [`read_paths`], the seven read tables, is exactly the router's `GET`
+    /// [`read_paths`], the eight read tables, is exactly the router's `GET`
     /// routes, each once: a read route added to the router but to no table
-    /// read here (an eighth read table, say) fails this, so the tests driven
+    /// read here (a ninth read table, say) fails this, so the tests driven
     /// by [`read_paths`] (the held table lock of `write::tests` among them)
     /// cannot miss it.
     #[test]
@@ -1752,6 +1857,7 @@ mod tests {
             .replace("{binding}", "rb_1")
             .replace("{source}", "tsrc_1")
             .replace("{entry}", "egr_1")
+            .replace("{rs}", "rsrv_1")
     }
 
     const METHODS: [Method; 6] = [
@@ -1961,6 +2067,28 @@ mod tests {
             (Method::GET, "/admin/v1/egress-allowlist/egr_1/x"),
             (Method::PATCH, "/admin/v1/egress-allowlist/egr_1/x"),
             (Method::GET, "/admin/v1/tenants/ten_a/egress-allowlist"),
+            // A resource server is not replaced or deleted, the collection
+            // is not patched, and nothing under one is served until its
+            // slices (S10a-2 to S10a-4) serve it.
+            (Method::PATCH, "/admin/v1/resource-servers"),
+            (Method::PUT, "/admin/v1/resource-servers"),
+            (Method::DELETE, "/admin/v1/resource-servers"),
+            (Method::POST, "/admin/v1/resource-servers/rsrv_1"),
+            (Method::PUT, "/admin/v1/resource-servers/rsrv_1"),
+            (Method::DELETE, "/admin/v1/resource-servers/rsrv_1"),
+            (Method::GET, "/admin/v1/resource-servers/"),
+            (Method::GET, "/admin/v1/resource-servers/rsrv_1/"),
+            (Method::GET, "/admin/v1/resource-servers/rsrv_1/x"),
+            (Method::PATCH, "/admin/v1/resource-servers/rsrv_1/x"),
+            (
+                Method::GET,
+                "/admin/v1/resource-servers/rsrv_1/tenant-assignments",
+            ),
+            (Method::GET, "/admin/v1/resource-servers/rsrv_1/actions"),
+            (
+                Method::GET,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities",
+            ),
         ];
         let heads = ADMIN_ROUTES
             .into_iter()
@@ -1970,6 +2098,7 @@ mod tests {
             .chain(IDENTITY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(EGRESS_READ_ROUTES)
+            .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
         for (method, path) in heads {
@@ -2011,6 +2140,7 @@ mod tests {
                 "/admin/v1/operators/adm_1/credentials",
                 OPERATOR_ROLES,
                 EGRESS_ALLOWLIST,
+                RESOURCE_SERVERS,
             ] {
                 let uri = format!("{path}?{query}");
                 let response = admin_router(state())
@@ -2050,6 +2180,9 @@ mod tests {
             "/admin/v1/egress-allowlist/%FF",
             "/admin/v1/egress-allowlist/egr%001",
             "/admin/v1/egress-allowlist?after=a%00b",
+            "/admin/v1/resource-servers/%FF",
+            "/admin/v1/resource-servers/rsrv%001",
+            "/admin/v1/resource-servers?after=a%00b",
         ] {
             let response = admin_router(state())
                 .oneshot(request(&Method::GET, path, true))
@@ -2139,7 +2272,7 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the eight route tables
+        // The paths probed are exactly those of the nine route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
@@ -2149,6 +2282,7 @@ mod tests {
             .chain(&IDENTITY_READ_ROUTES)
             .chain(&OPERATOR_READ_ROUTES)
             .chain(&EGRESS_READ_ROUTES)
+            .chain(&RESOURCE_SERVER_READ_ROUTES)
             .copied()
             .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
             .map(filled)
@@ -2191,6 +2325,7 @@ mod tests {
             .chain(KEYSET_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(EGRESS_READ_ROUTES)
+            .chain(RESOURCE_SERVER_READ_ROUTES)
             .filter(|route| !route.ends_with('}'))
             .chain([TRUST_SOURCES])
         {

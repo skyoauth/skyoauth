@@ -20,16 +20,13 @@
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
 
 use super::keysets::{WireStatus, status};
 use super::objects::EgressEntryObject;
-use super::operations::{ListQuery, OperationBody, end_read, list_query, next, store};
+use super::operations::{ListParams, OperationBody, end_read, list_query, next, store};
 use super::operators::{admin_request, gated, security_admin_read};
 use super::sources::stored;
 use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
@@ -170,7 +167,7 @@ pub(super) async fn update(
 pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<EntriesPage>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();

@@ -45,10 +45,7 @@ use std::str::FromStr;
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::de::{self, Deserializer, Unexpected};
 use serde::{Deserialize, Serialize};
@@ -56,7 +53,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
-use super::operations::{ListQuery, OperationBody, end_read, list_query, store};
+use super::operations::{ListParams, OperationBody, end_read, list_query, store};
 use super::page_body::{trim, unwritable};
 use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
@@ -86,6 +83,23 @@ where
     let text = String::deserialize(deserializer)?;
     T::from_str(&text)
         .map_err(|_| de::Error::invalid_value(Unexpected::Str(&text), &"a stored name"))
+}
+
+/// The `deserialize_with` of a list of stored names (a resource server's
+/// `allowed_profiles`, in `resource_servers`): a JSON array of strings,
+/// each parsed as [`stored`] parses one.
+pub(super) fn stored_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+{
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| {
+            T::from_str(text)
+                .map_err(|_| de::Error::invalid_value(Unexpected::Str(text), &"a stored name"))
+        })
+        .collect()
 }
 
 /// The body of a create: every member of the new source but its ID, its
@@ -234,14 +248,15 @@ impl UpdateBody {
 /// The short disable of an update (public-api API-157's exception):
 /// exactly `{"status":"disabled","expected_revision":n}`, no other member,
 /// `acknowledge_widening` included. A `status` other than `"disabled"` is
-/// not this body.
+/// not this body. A resource server's `PATCH` takes it too
+/// (`resource_servers`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DisableBody {
     #[serde(deserialize_with = "disabled")]
     #[expect(dead_code, reason = "read to refuse every other status")]
     status: (),
-    expected_revision: i64,
+    pub(super) expected_revision: i64,
 }
 
 /// The `deserialize_with` of [`DisableBody`]'s `status`: the string
@@ -256,16 +271,17 @@ fn disabled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> 
     }
 }
 
-/// The body of `PATCH .../trust-sources/{source}`: the short disable when
+/// The body of `PATCH .../trust-sources/{source}` (and, with its own full
+/// replace `R`, of a resource server's `PATCH`): the short disable when
 /// the body is exactly that shape, else the full replace, whose every
 /// member is then required. So a body with one more member than the short
 /// disable, or `"status":"enabled"` and the revision alone, is a full
 /// replace with members missing (400).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-pub(super) enum PatchBody {
+pub(super) enum PatchBody<R = UpdateBody> {
     Disable(DisableBody),
-    Replace(Box<UpdateBody>),
+    Replace(Box<R>),
 }
 
 /// The answer of a gated write: the applied source, as `applied` wraps it
@@ -451,7 +467,7 @@ pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<SourcesPage>, AdminHttpError> {
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
