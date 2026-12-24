@@ -386,6 +386,51 @@ and the full replace's strict read comes before its revision check (an
 unrenderable stored value at a stale revision is 500 there, 409
 `stale_revision` on the short disable). No migration.
 
+**Built (S10a-8): principal bindings.** The parent rule of S10a-7, with a
+binding's two other parents: after the role check, a create checks the
+tenant row, and every other write that the binding exists with that
+tenant, that the tenant row exists, and that the binding's trust source
+and its workload principal (of kind `workload`) exist in the same tenant,
+in one joined statement rather than trusted to the foreign keys; the
+single read checks the same in its snapshot, and the list applies the
+same condition to each row, so a binding whose source or principal was
+removed past the foreign keys is 404 on its paths and left out of the
+list. Each is 404, writing nothing, before every refusal of the library.
+The create's body names its trust source and workload principal, which
+are the library's references: another tenant's, a missing one, or a
+service or human principal is 409 `conflict`, read at the request whether
+the create applies or is pending, so nothing is queued. Picks of the
+slice: the list is `{"bindings":[...],"next":...}` under the 1 MiB budget
+of OQ-WR-9; the object is the library's binding, `claim_match_policy` the
+stored object of strings; the `PATCH` takes the short disable (OQ-WR-12)
+through `disable_principal_binding`, and the full replace classes a
+replace whose members but `status` equal the stored ones as disable-only
+(applied directly, in a disabled tenant too); a delete answers the
+binding as it was at the expected revision. Every write reads the stored
+binding strictly before its revision check, so a stored
+`claim_match_policy` the service cannot read (only SQL past the
+database's check writes one) is 500 on every route of that binding, at a
+stale revision and on the short disable too, and fails a list page that
+would hold it. The refusal order where two meet (pinned by
+`service/tests/admin_http_bindings.rs`): create, the acknowledgement
+(422), then the tenant's status (409 `tenant_disabled`), then the
+profile's predicates (400), then the references (409 `conflict`); update,
+the revision (409 `stale_revision`) before all of them, the disable-only
+class next (it applies), then the acknowledgement, the tenant's status
+and the predicates; delete, the revision, then an enabled binding (409
+`conflict`, before the acknowledgement), the acknowledgement, the
+tenant's status, then the references (409 `conflict`). The name is unique
+per tenant but a full replace can change it and a delete free it, and the
+create is gated (a replay under the gate is another pending operation,
+whose approve is 409 `not_approvable` once the name is taken), so a name
+is only a hint for a lost create answer: the requester reads its open
+operations on the tenant path first, then the list, and the outcome stays
+unknown (API-162). With the toggle on, only the disable (the short form
+or a disable-only full replace) applies directly; the create, every other
+update and the delete apply at once only under `single_actor_mode` for a
+requester who also holds instance `security_admin` (no binding write is in
+OQ-WR-10's open group). No migration.
+
 ## What is gated, and why
 
 The rule is D3 (tasks:1092): a write is widening if it can make some
@@ -1017,7 +1062,9 @@ ruling where there is one.
   `disable_tenant` (the full body must name the stored name, so a disable
   would otherwise need the tenant read first). **Built for principals
   and services (S10a-7):** the short form on both `PATCH` routes,
-  through `disable_principal` and `disable_service_identity`.
+  through `disable_principal` and `disable_service_identity`. **Built for
+  bindings (S10a-8):** the short form on the binding `PATCH`, through
+  `disable_principal_binding`.
 
 ## Not verified
 

@@ -780,9 +780,10 @@ pub(super) enum AppliedObject {
 }
 
 /// A principal binding: every column of its row, as the approve of a
-/// binding kind answers it (the binding routes, S10a, answer their rows as
-/// the same type). `profile` and `status` by their stored names, and
-/// `claim_match_policy` the stored object of strings.
+/// binding kind answers it (the binding routes, S10a-8, answer their rows
+/// as the same type). `profile` and `status` by their stored names, and
+/// `claim_match_policy` the stored object of strings (the `0004` check
+/// keeps it one, so every stored binding renders).
 #[derive(Debug, Serialize)]
 pub(super) struct PrincipalBindingObject {
     id: String,
@@ -809,6 +810,13 @@ impl From<PrincipalBinding> for PrincipalBindingObject {
             status: binding.status.as_str(),
             revision: binding.revision,
         }
+    }
+}
+
+impl PrincipalBindingObject {
+    /// The binding's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
     }
 }
 

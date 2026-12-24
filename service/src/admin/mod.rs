@@ -565,7 +565,8 @@
 //!   `service_grant_audience_add` (S3c-3a; see "Pending grant writes"); a
 //!   binding create, update or delete as `principal_binding_create`,
 //!   `principal_binding_update` or `principal_binding_delete` (S3c-3b; see
-//!   "Pending binding writes").
+//!   "Pending binding writes"). The admin HTTP layer serves the four
+//!   binding writes (S10a-8; [`crate::admin_http`], "Principal bindings").
 //! - **Applied directly**, with outcome `success` and no gate step: a
 //!   disable-only grant or binding update, [`workload::disable_service_grant`]
 //!   and [`workload::disable_principal_binding`] (a soft disable is

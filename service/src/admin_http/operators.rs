@@ -197,10 +197,22 @@ pub(super) async fn gated<T, O>(
     gated: Gated<T>,
     applied: impl FnOnce(T) -> Result<Written<O, OperationBody>, RegistryError>,
 ) -> Result<Written<O, OperationBody>, AdminWriteError> {
+    gated_in(transaction, None, gated, applied).await
+}
+
+/// [`gated`] for a write whose pending operation is of the tenant
+/// `tenant_id` (`Some`; the binding routes') or of the instance (`None`):
+/// the operation is read back on its own path.
+pub(super) async fn gated_in<T, O>(
+    transaction: &mut Transaction<'static, Postgres>,
+    tenant_id: Option<&str>,
+    gated: Gated<T>,
+    applied: impl FnOnce(T) -> Result<Written<O, OperationBody>, RegistryError>,
+) -> Result<Written<O, OperationBody>, AdminWriteError> {
     match gated {
         Gated::Applied(row) => Ok(applied(row)?),
         Gated::Pending(operation) => Ok(Written::Pending(
-            OperationBody::pending(transaction, None, &operation).await?,
+            OperationBody::pending(transaction, tenant_id, &operation).await?,
         )),
     }
 }

@@ -376,7 +376,8 @@ pub(crate) async fn get_trust_keyset_version_summary<'e>(
 /// [`list_checker_page`](super::list_checker_page),
 /// [`list_tenant_page`](super::list_tenant_page),
 /// [`list_principal_page`](super::list_principal_page),
-/// [`list_service_identity_page`](super::list_service_identity_page) and
+/// [`list_service_identity_page`](super::list_service_identity_page),
+/// [`list_principal_binding_page`](super::list_principal_binding_page) and
 /// [`list_open_administrative_operations`](super::list_open_administrative_operations)
 /// fetch; the admin API measures and trims each page as it writes it.
 pub(super) fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {

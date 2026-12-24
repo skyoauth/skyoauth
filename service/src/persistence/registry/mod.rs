@@ -648,6 +648,8 @@ pub(crate) use grant::{ServiceIdentityPage, list_service_identity_page};
 pub(crate) use tenant::{
     PrincipalPage, TenantChild, check_tenant_child, check_tenant_row, list_principal_page,
 };
+// Crate-private: the admin API's binding list reads with it (S10a-8).
+pub(crate) use grant::{PrincipalBindingPage, list_principal_binding_page};
 pub use trust::{
     IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
     count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,

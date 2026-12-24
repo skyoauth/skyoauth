@@ -173,10 +173,11 @@ writes are served, and the remote client's commands exist (S9b), so the
 journey's egress entry, operator enrollment and role binding, and trust
 source can be driven through `remote` commands ("Over the wire" above);
 the resource server (S10a-1), assignment (S10a-2), tenant (S10a-5 and
-S10a-6), and workload principal and service identity (S10a-7) writes of
+S10a-6), workload principal and service identity (S10a-7), and principal
+binding (S10a-8) writes of
 [the workload admin routes proposal](workload-admin-routes.md) are served
-too, with their `remote` commands left to S10b; the binding and grant
-writes still have no route, and no journey drives the wire yet.
+too, with their `remote` commands left to S10b; the grant writes still
+have no route, and no journey drives the wire yet.
 
 M1a-2 as built (`demo::m1a_2`): two tenants, and two resource servers
 both named `api`, each assigned to one tenant only (an audience is unique

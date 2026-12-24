@@ -39,9 +39,9 @@ use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
-        ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState,
-        CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
-        POLICY_READ_ROUTES, PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS,
+        ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState, BINDING,
+        BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES,
+        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS,
         RESOURCE_SERVER_READ_ROUTES, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES,
         SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES, TENANT, TENANT_READ_ROUTES, TENANTS,
         admin_router, test_support::with_admin_peer,
@@ -1096,8 +1096,11 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 /// resource server that does not exist 404, and so are the tenant
 /// assignment, resource action and checker reads under it) and the `GET` of
 /// the keyset versions read, of the trust
-/// source reads and of the principal and service identity reads (403 for an
-/// instance `security_admin` without the tenant's `trust_admin`); nothing is
+/// source reads and of the principal, service identity and principal
+/// binding reads (403 for an
+/// instance `security_admin` without the tenant's `trust_admin`), and the
+/// other write of a principal binding's path (`PATCH` and `DELETE`: 400,
+/// the body of the one refused by the other, before the role); nothing is
 /// written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -1192,12 +1195,22 @@ async fn every_write_route_needs_a_usable_credential() {
             r#"{"resource_server_id":"rsrv_1","expected_revision":1}"#.to_owned()
         } else if route == SERVICE_AUDIENCE {
             r#"{"expected_revision":1}"#.to_owned()
+        } else if route == BINDINGS {
+            json!({
+                "name": "b", "trust_source_id": "tsrc_1", "profile": "generic_production",
+                "claim_match_policy": {"sub": "x"}, "workload_principal_id": "wld_1",
+                "status": "enabled", "acknowledge_widening": true,
+            })
+            .to_string()
+        } else if route == BINDING && method == Method::DELETE {
+            r#"{"expected_revision":1,"acknowledge_widening":true}"#.to_owned()
         } else if route.ends_with("/egress-allowlist/{entry}")
             || route.ends_with("/resource-servers/{rs}")
             || route.ends_with("/tenant-assignments/{assignment}")
             || route == TENANT
             || route == PRINCIPAL
             || route == SERVICE
+            || route == BINDING
         {
             r#"{"status":"disabled","expected_revision":1}"#.to_owned()
         } else if route.ends_with("/actions/{action}") {
@@ -1263,7 +1276,12 @@ async fn every_write_route_needs_a_usable_credential() {
             let answer = send(&router, None, other.clone(), &uri, &body).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
-            let expected = if other == Method::GET
+            let expected = if ADMIN_WRITE_ROUTES.contains(&(other.clone(), route)) {
+                // Another write of the same path (a principal binding's
+                // `PATCH` and `DELETE`): its body is refused before the
+                // role.
+                StatusCode::BAD_REQUEST
+            } else if other == Method::GET
                 && (OPERATOR_READ_ROUTES.contains(&route)
                     || POLICY_READ_ROUTES.contains(&route)
                     || EGRESS_READ_ROUTES.contains(&route)
@@ -1296,12 +1314,13 @@ async fn every_write_route_needs_a_usable_credential() {
                 && (KEYSET_READ_ROUTES.contains(&route)
                     || SOURCE_READ_ROUTES.contains(&route)
                     || PRINCIPAL_READ_ROUTES.contains(&route)
-                    || SERVICE_READ_ROUTES.contains(&route))
+                    || SERVICE_READ_ROUTES.contains(&route)
+                    || BINDING_READ_ROUTES.contains(&route))
             {
                 // The keyset versions path, the trust source paths and the
-                // principal and service identity paths are also reads, which
-                // an instance `security_admin` without the tenant's
-                // `trust_admin` may not do.
+                // principal, service identity and principal binding paths
+                // are also reads, which an instance `security_admin`
+                // without the tenant's `trust_admin` may not do.
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::NOT_FOUND
