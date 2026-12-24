@@ -268,6 +268,11 @@ check (document an outside directory or check early). Temporary branch
   compile-fail probe for test-only &str namespace; tests/demo text says the
   generator awaits a ruling (TEST).
 
+- 12-24 15:12: #495 and #496 (S10a-7) merged. CODING on S10a-8. API-162 now:
+  a lost create is never attributed without independent confirmation.
+  Leftover branch claude/s10a-7-signoff (delete got 403; user may delete).
+  TEST's next demo change: m1a_9 trust-source line, binding-writer wording.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
