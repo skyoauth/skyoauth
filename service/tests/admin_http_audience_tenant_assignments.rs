@@ -728,6 +728,58 @@ async fn a_page_is_cut_by_its_byte_budget() {
     db.drop([pool]).await;
 }
 
+/// The bytes the list's probe counts for the assignment `id`: its row as
+/// PostgreSQL writes it as a JSON object, and its ID as a JSON string.
+async fn estimate(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (octet_length(row_to_json(s)::text) \
+           + octet_length(to_json(s.id)::text))::bigint \
+         FROM (SELECT id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+           constraint_versions, status, revision FROM audience_tenant_assignment \
+           WHERE id = $1) AS s",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The page body is measured as written, not only by the probe's estimate:
+/// two assignments whose estimates total exactly 1 MiB are both fetched,
+/// their page would be longer (the envelope and `next`), so one is listed,
+/// with `next`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_fetched_row_the_written_page_does_not_fit_is_left_out() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let constraint_versions = |length: usize| json!(["n".repeat(length)]).to_string();
+    let first = 500_000;
+    let big = constraint_versions(first);
+    let lists = (r#"["wif"]"#, "[]", big.as_str());
+    insert_assignment(&pool, ("ata_o1", "rsrv_off", "ten_a"), lists, "enabled").await;
+    // The second row differs from the first only in the last character of
+    // its ID and tenant and in its string's length.
+    let size = usize::try_from(estimate(&pool, "ata_o1").await).unwrap();
+    let big = constraint_versions(1_048_576 - size - (size - first));
+    let lists = (r#"["wif"]"#, "[]", big.as_str());
+    insert_assignment(&pool, ("ata_o2", "rsrv_off", "ten_b"), lists, "enabled").await;
+    let estimates = estimate(&pool, "ata_o1").await + estimate(&pool, "ata_o2").await;
+    assert_eq!(estimates, 1_048_576);
+
+    let both = [
+        read_one(&router, &item_uri("rsrv_off", "ata_o1")).await,
+        read_one(&router, &item_uri("rsrv_off", "ata_o2")).await,
+    ];
+    let written = json!({"tenant_assignments": both, "next": "ata_o2"});
+    assert!(written.to_string().len() > 1_048_576);
+
+    let (listed, next, length) = page(&router, "rsrv_off", "").await;
+    assert_eq!((listed, next), (ids(&["ata_o1"]), json!("ata_o1")));
+    assert!(length <= 1_048_576, "{length}");
+    db.drop([pool]).await;
+}
+
 /// A create is applied at once (201) with a generated ID, the path's
 /// resource server and the body's tenant, audited as
 /// `audience_tenant_assignment.create` at revision 1, and is then the
@@ -1343,7 +1395,9 @@ async fn still_pending(pool: &PgPool, id: &str) -> bool {
 /// are in D3's open group, never gated): the short disable, then the enable
 /// (a status-only full replace, `audience_tenant_assignment.enable`), and a
 /// raise of its ceiling (`.update`). The operation stays pending, and the
-/// grant unchanged.
+/// grant unchanged. The assignment the request was made against has moved,
+/// so a second `security_admin`'s approve is then 409 `not_approvable`, the
+/// grant still unchanged.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_assignment_enable_applies_while_a_grant_audience_add_is_pending() {
@@ -1425,6 +1479,25 @@ async fn an_assignment_enable_applies_while_a_grant_audience_add_is_pending() {
     .await
     .unwrap();
     assert_eq!(outcomes, ["success", "success", "success"]);
+    assert!(still_pending(&pool, &pending.id).await);
+    assert_eq!(
+        registry::get_service_grant(&pool, "ten_a", "grt_1")
+            .await
+            .unwrap(),
+        grant
+    );
+
+    let operation = format!("/admin/v1/tenants/ten_a/operations/{}", pending.id);
+    let read = read_one(&router, &operation).await;
+    let echo = json!({
+        "request_digest": read["request_digest"],
+        "expected_revision": read["expected_revision"],
+    });
+    assert_error(
+        &post(&router, KEY_SEC1, &format!("{operation}/approve"), &echo).await,
+        StatusCode::CONFLICT,
+        "not_approvable",
+    );
     assert!(still_pending(&pool, &pending.id).await);
     assert_eq!(
         registry::get_service_grant(&pool, "ten_a", "grt_1")
