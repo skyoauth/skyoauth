@@ -345,8 +345,10 @@ exists or not), in the write's transaction and before the library call,
 a create checks that the tenant row exists, and every other write that
 the principal or identity exists with that tenant and the tenant row
 exists, joined in one statement rather than trusted to the foreign keys
-(a row whose tenant was removed past them is 404 too); a list checks the
-tenant row and a single read the child, in the read's snapshot. Each is
+(a row whose tenant was removed past them is 404 too, and so is a service
+identity with no service principal of its tenant and ID, which the
+services' list also leaves out); a list checks the tenant row and a single
+read the child, in the read's snapshot. Each is
 404, writing nothing, before every refusal of the library (a disabled
 tenant's 409 included). A human principal is that 404 too, on the read
 and the `PATCH` alike (the route also maps a `PrincipalKindNotAllowed`

@@ -900,6 +900,15 @@ async fn a_create_makes_a_service_principal_and_its_identity() {
         let answer = post(&router, KEY_B, &b, &create_body("fresh", &[], status)).await;
         assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
     }
+    // `rsrv_b` is assigned to `ten_a` only: 409 for `ten_c`, on a create and
+    // on an addition to its service.
+    let c = list_uri("ten_c");
+    let body = create_body("fresh", &["rsrv_b"], "enabled");
+    let answer = post(&router, KEY_C, &c, &body).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    let adds = audiences_uri("ten_c", "svc_c");
+    let answer = post(&router, KEY_C, &adds, &audience_body("rsrv_b", 1)).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
     assert_eq!(snapshot(&pool).await, before);
 
     // A workload principal's name and another tenant's are free.
@@ -1777,9 +1786,54 @@ async fn a_service_of_a_missing_tenant_is_404() {
         let answer = delete(&router, KEY_TRUST, &remove, &remove_body(revision)).await;
         assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     }
-    let body = create_body("fresh", &[], "enabled");
+    // Over the list-set bound too: the tenant's 404 comes first.
+    let many: Vec<String> = (0..1025).map(|i| format!("rsrv_{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let body = create_body("fresh", &many, "enabled");
     let answer = post(&router, KEY_TRUST, &list_uri("ten_gone"), &body).await;
     assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// A service identity of `ten_a` with no service principal, written past the
+/// foreign key, is 404 on the single read, the update and the audience
+/// writes, and the list leaves it out; nothing is written: the checks join
+/// the principal.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_service_identity_without_its_principal_is_404() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let listed = get(&router, KEY_TRUST, &list_uri("ten_a")).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    sqlx::raw_sql(
+        "ALTER TABLE service_identity \
+           DROP CONSTRAINT service_identity_id_fkey; \
+         INSERT INTO service_identity \
+           (id, tenant_id, name, max_scopes, max_resource_constraints, status) \
+           VALUES ('svc_orphan', 'ten_a', 'orphan', '[]', '{}', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    let uri = item_uri("ten_a", "svc_orphan");
+    let answer = get(&router, KEY_TRUST, &uri).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    let body = update_body("orphan", (json!([]), json!({})), "disabled", 1);
+    for body in [body, short_disable(1)] {
+        let answer = patch(&router, KEY_TRUST, &uri, &body).await;
+        assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    }
+    let adds = audiences_uri("ten_a", "svc_orphan");
+    let answer = post(&router, KEY_TRUST, &adds, &audience_body("rsrv_a", 1)).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    let remove = audience_uri("ten_a", "svc_orphan", "rsrv_a");
+    let answer = delete(&router, KEY_TRUST, &remove, &remove_body(1)).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    let after = get(&router, KEY_TRUST, &list_uri("ten_a")).await;
+    assert_eq!(after.body, listed.body);
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }

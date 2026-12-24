@@ -446,8 +446,21 @@ pub(crate) struct ServiceIdentityPage {
     pub(crate) more: bool,
 }
 
+/// The condition of [`list_service_identity_page`]'s statements that a
+/// service identity has its service principal (the same tenant and ID, kind
+/// `service`), as the single read's check asks
+/// ([`check_tenant_child`](super::check_tenant_child)): one written past its
+/// foreign key is not listed.
+macro_rules! has_service_principal {
+    () => {
+        " AND EXISTS (SELECT 1 FROM principal AS p \
+         WHERE p.tenant_id = service_identity.tenant_id AND p.id = service_identity.id \
+         AND p.kind = 'service')"
+    };
+}
+
 /// The probe of [`list_service_identity_page`]: the service identities of
-/// the tenant `$1` after the ID `$2` (`NULL`: from the first), at most
+/// the tenant `$1`, each with its service principal, after the ID `$2` (`NULL`: from the first), at most
 /// `$3`, by ID byte-wise, each row only its ID and its size: the length in
 /// bytes of the row as PostgreSQL writes it as a JSON object (`row_to_json`
 /// of every column of [`ServiceIdentity`], its audiences included, so the
@@ -459,8 +472,9 @@ const SERVICE_IDENTITY_PROBE: &str = concat!(
     "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
      FROM (SELECT ",
     service_columns!(),
-    " FROM service_identity WHERE tenant_id = $1 \
-     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+    " FROM service_identity WHERE tenant_id = $1",
+    has_service_principal!(),
+    " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
      ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
 );
 
@@ -474,7 +488,9 @@ const SERVICE_IDENTITY_ROWS: &str = concat!(
         "'{}'::jsonb AS max_resource_constraints, \
          max_resource_constraints::text AS max_resource_constraints_text"
     ),
-    " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2 ORDER BY id COLLATE \"C\""
+    " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2",
+    has_service_principal!(),
+    " ORDER BY id COLLATE \"C\""
 );
 
 /// The leading service identities of the tenant `tenant_id` by ID
@@ -1006,8 +1022,9 @@ mod tests {
             SERVICE_IDENTITY_PROBE.contains(concat!(
                 "(SELECT ",
                 service_columns!(),
-                " FROM service_identity WHERE tenant_id = $1 \
-                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                " FROM service_identity WHERE tenant_id = $1",
+                has_service_principal!(),
+                " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
                  ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
             )),
             "{SERVICE_IDENTITY_PROBE}"
@@ -1017,10 +1034,11 @@ mod tests {
             SERVICE_IDENTITY_ROWS
                 .contains("max_resource_constraints::text AS max_resource_constraints_text")
         );
-        assert!(SERVICE_IDENTITY_ROWS.ends_with(
-            " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2 \
-             ORDER BY id COLLATE \"C\""
-        ));
+        assert!(SERVICE_IDENTITY_ROWS.ends_with(concat!(
+            " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2",
+            has_service_principal!(),
+            " ORDER BY id COLLATE \"C\""
+        )));
     }
 
     #[test]

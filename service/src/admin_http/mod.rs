@@ -1265,8 +1265,9 @@
 //! not) and before anything else, in the write's transaction or the read's:
 //! a create and a list that the tenant exists, every other route that the
 //! principal or identity exists and is of that tenant, the two joined to
-//! the tenant row rather than trusted to the foreign keys. Each is 404 the
-//! same bytes otherwise, writing nothing, before every refusal of the
+//! the tenant row, and an identity to its service principal too, rather
+//! than trusted to the foreign keys (the services' list leaves out an
+//! identity without one). Each is 404 the same bytes otherwise, writing nothing, before every refusal of the
 //! library (a disabled tenant's 409 included). A human principal is 404
 //! too, the bytes of an ID no row holds: no route under a tenant's path
 //! reads, lists or writes one (IR-043).

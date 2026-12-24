@@ -370,7 +370,8 @@ pub(crate) enum TenantChild {
 impl TenantChild {
     /// The statement of [`check_tenant_child`]: one row of the child's table
     /// whose ID is `$1` and whose tenant is `$2`, joined with that tenant's
-    /// row, no column of either.
+    /// row and, for a service identity, with its service principal (the same
+    /// tenant and ID, kind `service`), no column of any.
     const fn statement(self) -> &'static str {
         match self {
             Self::Principal => {
@@ -379,18 +380,20 @@ impl TenantChild {
             }
             Self::ServiceIdentity => {
                 "SELECT 1 FROM service_identity AS c JOIN tenant AS t ON t.id = c.tenant_id \
-                 WHERE c.id = $1 AND c.tenant_id = $2"
+                 JOIN principal AS p ON p.tenant_id = c.tenant_id AND p.id = c.id \
+                 AND p.kind = 'service' WHERE c.id = $1 AND c.tenant_id = $2"
             }
         }
     }
 }
 
 /// Checks that the row `id` of `child`'s table exists, is of the tenant
-/// `tenant_id` (and, for a principal, is a workload or service principal),
-/// and that this tenant exists ([`RegistryError::NotFound`] otherwise, the
-/// same for each), reading no column of either row. The tenant is joined,
-/// not inferred from the child's foreign key: a row written past the key (a
-/// replica-mode session, a restore) names a tenant that is not there. So it
+/// `tenant_id` (and, for a principal, is a workload or service principal; a
+/// service identity has its service principal), and that this tenant exists
+/// ([`RegistryError::NotFound`] otherwise, the same for each), reading no
+/// column of any row. The tenant and the service principal are joined, not
+/// inferred from the child's foreign keys: a row written past a key (a
+/// replica-mode session, a restore) names a row that is not there. So it
 /// stands for [`check_tenant_row`] too. Takes no lock: a child's tenant and
 /// a principal's kind are immutable (`0002`, `0004`), and the writes read
 /// the row again.
@@ -533,7 +536,8 @@ mod tests {
     }
 
     /// Each child check joins the tenant row and binds the child's ID first;
-    /// a principal's leaves out the human kind.
+    /// a principal's leaves out the human kind, and a service identity's
+    /// joins its service principal.
     #[test]
     fn a_tenant_child_check_joins_its_tenant() {
         for child in [TenantChild::Principal, TenantChild::ServiceIdentity] {
@@ -552,6 +556,10 @@ mod tests {
                 .statement()
                 .ends_with(" AND c.kind IN ('workload', 'service')")
         );
+        assert!(TenantChild::ServiceIdentity.statement().contains(
+            " JOIN principal AS p ON p.tenant_id = c.tenant_id AND p.id = c.id \
+             AND p.kind = 'service' "
+        ));
     }
 
     /// The tenant probe measures each row as the resource server probe
