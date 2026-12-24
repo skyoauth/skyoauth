@@ -745,14 +745,9 @@
 //! larger set, and a set the registry writers grew past it stays readable
 //! and can shrink.
 //!
-//! # Not done here
+//! # A tenant's `secret_namespace`
 //!
-//! - No endpoint, no router and no request parsing (slice S4): the request
-//!   layer must reject a NUL character, an unknown or read-only field (a
-//!   tenant's `secret_namespace`, every ID) and check that a path's parent
-//!   (a resource server's ID in `/resource-servers/{id}/actions`, say)
-//!   matches the row; this module reads an instance object by its own ID.
-//! - `Tenant.secret_namespace`'s form: IR-034 requires a server-generated
+//! - IR-034 requires a server-generated
 //!   opaque value, and [`crate::ids`] generates it, as the kind
 //!   [`IdKind::TenantSecretNamespace`] (`tns-` and 26 lowercase Crockford
 //!   characters of 128 random bits, a DNS-1123 label; lead ruling,
@@ -760,10 +755,19 @@
 //!   [`workload::create_tenant`] off every HTTP surface).
 //!   [`workload::create_tenant`] takes it from the request's generator
 //!   through [`workload::GeneratedNamespace`], the only
-//!   [`workload::SecretNamespace`] of a normal build, so no caller chooses
-//!   it; with the `test-support` feature a test may name one (a `&str`).
+//!   [`workload::SecretNamespace`] of a normal build, so no request or route
+//!   can choose it; a library caller supplies the generator. With the
+//!   `test-support` feature a test may name one (a `&str`).
 //!   The admin HTTP layer serves the tenant's create (S10a-6), update and
 //!   disable (S10a-5; [`crate::admin_http`], "Tenants").
+//!
+//! # Not done here
+//!
+//! - No request parsing: the request layer ([`crate::admin_http`]) rejects a
+//!   NUL character and an unknown or read-only field (a tenant's
+//!   `secret_namespace`, every ID) and checks that a path's parent (a
+//!   resource server's ID in `/resource-servers/{id}/actions`, say) matches
+//!   the row; this module reads an instance object by its own ID.
 //! - The checker's key form: [`workload::create_resource_server_checker`]
 //!   and a rotation through [`workload::update_resource_server_checker`]
 //!   take the key's DER `SubjectPublicKeyInfo` and derive

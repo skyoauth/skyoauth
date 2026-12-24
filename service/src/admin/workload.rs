@@ -847,8 +847,8 @@ fn changed<'a>(
 /// Where [`create_tenant`] takes the new tenant's `secret_namespace` from.
 /// IR-034 makes it a server-generated opaque value that no operator
 /// chooses, so in a normal build [`GeneratedNamespace`] is the only one:
-/// no caller of the library, a route included, can pass a value of its
-/// choosing. With the `test-support` feature a `&str` is one too, taken as
+/// no request or route can choose it; a library caller supplies the
+/// generator. With the `test-support` feature a `&str` is one too, taken as
 /// given, so that tests can create a tenant with a namespace they name (of
 /// another form included); no endpoint may use it. Sealed: no other crate
 /// can implement it.

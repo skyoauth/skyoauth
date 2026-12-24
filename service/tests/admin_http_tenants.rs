@@ -43,7 +43,7 @@ use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{AdminState, admin_router, test_support::with_admin_peer},
-    ids::test_support::SequentialIds,
+    ids::{IdKind, test_support::SequentialIds},
     operation::Clock,
     persistence::{
         self, PgPool,
@@ -842,6 +842,23 @@ fn is_dns_1123_label(value: &str) -> bool {
         && bytes.iter().all(|b| alphanumeric(b) || *b == b'-')
         && bytes.first().is_some_and(alphanumeric)
         && bytes.last().is_some_and(alphanumeric)
+}
+
+/// The ID and the namespace are drawn apart, each from its own kind: with
+/// the generator's namespace count ahead of its tenant count, their bodies
+/// differ.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_draws_the_namespace_apart_from_the_id() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_last_count(IdKind::TenantSecretNamespace, 41);
+    let state = AdminState::new(pool.clone(), Arc::new(FixedClock)).with_ids(Arc::new(ids));
+    let router = admin_router(state);
+    let body = create_body("Tenant D", "enabled");
+    let object = created_object(&post(&router, KEY_SEC1, &body).await);
+    assert_eq!(object["id"], FIRST_ID);
+    assert_eq!(object["secret_namespace"], "tns-0000000000000000000000001a");
+    db.drop([pool]).await;
 }
 
 /// The create, an instance `security_admin`'s: 201 with the tenant at
