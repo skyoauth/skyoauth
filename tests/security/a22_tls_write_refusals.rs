@@ -893,7 +893,7 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// fixture, the same sequential IDs) with every header at once, gets the
 /// same answers, modulo `date` (and, for the tenant create, modulo the new
 /// tenant's `created_at`, the time of the write, which differs between the
-/// two stages: [`created_at_zeroed`]): the headers change nothing for a
+/// two stages: [`created_at_masked`]): the headers change nothing for a
 /// caller they agree with either. None of its answers is a 400 or a 401 (the
 /// cases are well-formed), and its toggle is the 202 of a pending
 /// operation, its egress create the 201 of an entry and its tenant create
@@ -969,7 +969,7 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     for ((case, plain), claimed) in cases.iter().zip(plain).zip(claimed) {
         let what = format!("{} as the security_admin", case.what());
         let (plain, claimed) = if case.route == TENANTS {
-            (&created_at_zeroed(plain), &created_at_zeroed(claimed))
+            (&created_at_masked(plain), &created_at_masked(claimed))
         } else {
             (plain, claimed)
         };
@@ -1002,17 +1002,24 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     }
 }
 
-/// `answer` with the `created_at` of its `object` set to 0: a tenant
-/// create's answer carries the time of the write, the one member that
-/// differs between two stages sending the same request. The body is
-/// written again (both answers alike), its length unchanged for a time of
-/// as many digits.
-fn created_at_zeroed(answer: &Answer) -> Answer {
-    let mut body = answer.json();
-    assert!(body["object"]["created_at"].is_i64(), "{answer:?}");
-    body["object"]["created_at"] = json!(0);
+/// `answer` with the digits of its one `created_at` overwritten by ones (so
+/// that the body stays JSON): a tenant create's answer carries the time of
+/// the write, the one value that differs between two stages sending the same
+/// request. Every other byte of the body stays as sent, so the comparison
+/// stays byte for byte (member order and length included).
+fn created_at_masked(answer: &Answer) -> Answer {
+    const MEMBER: &[u8] = b"\"created_at\":";
+    let mut body = answer.body.to_vec();
+    let starts: Vec<usize> = (0..body.len())
+        .filter(|&at| body[at..].starts_with(MEMBER))
+        .collect();
+    assert_eq!(starts.len(), 1, "{answer:?}");
+    let value = &mut body[starts[0] + MEMBER.len()..];
+    let digits = value.iter().take_while(|b| b.is_ascii_digit()).count();
+    assert!(digits > 0, "{answer:?}");
+    value[..digits].fill(b'1');
     Answer {
-        body: serde_json::to_vec(&body).unwrap().into(),
+        body: body.into(),
         ..answer.clone()
     }
 }
