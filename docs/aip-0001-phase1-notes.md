@@ -254,6 +254,10 @@ check (document an outside directory or check early). Temporary branch
   parent checks. OQ-WR-10 input: an approve after a direct assignment write is
   refused 409 not_approvable (tested).
 
+- 12-24 05:37: S10a-3 merged (#491). CODING on S10a-4. Carried: assert 400 for
+  POST {} to a missing server; optional test tidy; IR-103 write-time rejection
+  tracked on T14.4.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
