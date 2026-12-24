@@ -941,6 +941,10 @@ admin/workload.rs | pub(crate) async fn apply_grant_audience_add( | add_service_
 admin/workload.rs | pub async fn remove_service_grant_resource_server( | append_event | 1
 admin/workload.rs | pub async fn remove_service_grant_resource_server( | remove_service_grant_resource_server | 2
 admin/workload.rs | use crate::persistence::registry::{ | append_audit_event | 1
+admin_http/resource_servers.rs | use crate::admin::{ | create_resource_server | 1
+admin_http/resource_servers.rs | use crate::admin::{ | update_resource_server | 1
+admin_http/resource_servers.rs | pub(super) async fn create( | create_resource_server | 1
+admin_http/resource_servers.rs | pub(super) async fn update( | update_resource_server | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1
