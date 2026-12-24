@@ -3112,6 +3112,27 @@ pub async fn remove_service_grant_resource_server(
 // Principal bindings: `trust_admin` of the tenant, gated as D3 says (see the
 // module docs, "D3 and the grant and binding writes").
 
+/// The `0004` checks of a binding's `name`, with the refusal and the
+/// constraint name the insert or update would give, in their order: not
+/// empty, no space or control character (`[[:space:][:cntrl:]]` under the
+/// `"C"` collation, which is ASCII only), at most 2048 bytes.
+fn check_binding_name(name: &str) -> Result<(), AdminWriteError> {
+    let constraint = if name.is_empty() {
+        "principal_binding_name_check"
+    } else if name.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+        "principal_binding_name_no_space_check"
+    } else if name.len() > 2048 {
+        "principal_binding_name_octet_length_check"
+    } else {
+        return Ok(());
+    };
+    Err(RegistryError::Invariant {
+        kind: InvariantKind::Check,
+        constraint: Some(constraint),
+    }
+    .into())
+}
+
 /// Creates a binding of `tenant_id` with a generated ID
 /// ([`IdKind::PrincipalBinding`]) and appends `principal_binding.create` in
 /// the tenant, or, when the gate says so, queues the create as a pending
@@ -3119,8 +3140,9 @@ pub async fn remove_service_grant_resource_server(
 /// `docs/proposals/workload-admin-routes.md`, "The pending path").
 ///
 /// A widening write (D3: "binding create"), enabled or disabled, as a grant
-/// create is: after the authorization, `acknowledge_widening`, then the
-/// policy row `FOR SHARE` and the mode, so it applies at once only with
+/// create is: after the authorization, the name's `0004` checks
+/// (`check_binding_name`, so that a name no approve could insert is never
+/// queued), then `acknowledge_widening`, then the policy row `FOR SHARE` and the mode, so it applies at once only with
 /// `widening_second_approver` off (outcome `success_widening`) or
 /// single-actor with a requester who also holds instance `security_admin`
 /// (`success_single_actor`), and goes pending otherwise. Then the tenant
@@ -3136,8 +3158,8 @@ pub async fn remove_service_grant_resource_server(
 /// source it names (the same refusals, by the same constraint names,
 /// before anything is written), and the plan (the crate-private
 /// `operation::binding_plan`) carries both, each with its revision, for the
-/// approver, who cannot read either; the name is the insert's check at the
-/// approve.
+/// approver, who cannot read either; whether the name is taken is the
+/// insert's check at the approve.
 pub async fn create_principal_binding(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -3147,6 +3169,7 @@ pub async fn create_principal_binding(
 ) -> Result<Gated<Audited<PrincipalBinding>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        check_binding_name(&new.name)?;
         let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
         validate_claim_match_policy(new.profile, &new.claim_match_policy)?;
@@ -3379,9 +3402,10 @@ pub(crate) async fn lock_binding(
 /// the claim match policy as stored) applies directly with outcome
 /// `success`, also in a disabled tenant (D3: "binding disable
 /// (disable-only update)"). Every other update, an enable and a write that
-/// changes nothing included, is widening (D3: removing an optional
-/// predicate widens a binding, ADR-016 item 2) and takes the gate's steps
-/// as [`create_principal_binding`] does, after the stored row is read, and
+/// leaves an enabled binding as it is included, is widening (D3: removing an
+/// optional predicate widens a binding, ADR-016 item 2): the new name's
+/// `0004` checks (`check_binding_name`), then the gate's steps
+/// as [`create_principal_binding`] takes them, after the stored row is read, and
 /// needs an enabled tenant: applied at once, or pending as a
 /// `principal_binding_update` whose plan carries the new members,
 /// `changed` and `prior`, the requested policy's required predicates
@@ -3406,6 +3430,7 @@ pub async fn update_principal_binding(
         let outcome = if disable_only {
             OUTCOME_SUCCESS
         } else {
+            check_binding_name(&changes.name)?;
             match widening_mode(transaction, acknowledge_widening, gated.security_admin()).await? {
                 Mode::Apply(outcome) => outcome,
                 Mode::Pending => {

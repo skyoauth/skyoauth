@@ -1393,9 +1393,12 @@
 //! `principal_binding.create`; pending: 202 with the
 //! `principal_binding_create` operation, read on the tenant's operation
 //! path, whose plan names the binding by `binding_id` and carries the
-//! stored trust source and workload principal for the approver. A pending
-//! create checks no name, so a taken name is pending too, and its approve
-//! 409 `not_approvable`.
+//! stored trust source and workload principal for the approver. A name the
+//! `0004` checks refuse (empty, a space or control character, over 2048
+//! bytes) is 400 before the acknowledgement and the tenant's status,
+//! applied or pending, so it is never queued; a widening full replace
+//! refuses it at the same place. A pending create reads no unique key, so a
+//! taken name is pending too, and its approve 409 `not_approvable`.
 //!
 //! **A lost create answer** (API-162). The name is unique among the
 //! tenant's bindings, but it is only a hint: a `PATCH` can change it and a
@@ -1417,9 +1420,11 @@
 //! The library reads the stored binding strictly, then checks the revision
 //! (409 `stale_revision`), then classes the update: `"disabled"` with the
 //! other three members as stored is disable-only, applied at once (200,
-//! `principal_binding.disable`, outcome `success`) without the
-//! acknowledgement, whatever the gate, in a disabled tenant too; any other
-//! update, an enable and an update that changes nothing included, is
+//! outcome `success`) without the acknowledgement, whatever the gate, in a
+//! disabled tenant too: `principal_binding.disable`, or
+//! `principal_binding.update` when the binding is already disabled, so that
+//! nothing changes. Any other update, an enable and an update that leaves
+//! an enabled binding as it is included, is
 //! widening, as a create (422, the policy row and the mode, then 409
 //! `tenant_disabled`, then 400 for a missing predicate; applied, 200 at the
 //! new revision, `principal_binding.update`, or `.enable` when only the

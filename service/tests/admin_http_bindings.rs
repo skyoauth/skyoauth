@@ -1254,8 +1254,18 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
                 "widening_not_acknowledged",
             );
         } else {
-            // A disable-only update of a disabled binding still applies.
+            // A disable-only update of a disabled binding still applies; it
+            // changes nothing, so its event is `.update`.
             assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                last_event(&pool).await,
+                event(
+                    "principal_binding.update",
+                    "bnd_a",
+                    "success",
+                    (Some(3), Some(4))
+                )
+            );
         }
     }
     // The acknowledgement before the profile's predicates.
@@ -1858,6 +1868,8 @@ async fn a_binding_without_its_trust_source_or_principal_is_404() {
            DROP CONSTRAINT principal_binding_workload_principal_id_fkey; \
          INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
            claim_match_policy, workload_principal_id, status) VALUES \
+           ('bnd_A', 'ten_a', 'first', 'tsrc_none', 'generic_production', \
+             '{\"sub\":\"n\"}', 'wld_a', 'disabled'), \
            ('bnd_nosrc', 'ten_a', 'nosrc', 'tsrc_none', 'generic_production', \
              '{\"sub\":\"n\"}', 'wld_a', 'disabled'), \
            ('bnd_othersrc', 'ten_a', 'othersrc', 'tsrc_c', 'generic_production', \
@@ -1881,7 +1893,12 @@ async fn a_binding_without_its_trust_source_or_principal_is_404() {
     );
     let (listed, next, _) = page(&router, "limit=1&after=bnd_k").await;
     assert_eq!((listed, next), (Vec::<String>::new(), Value::Null));
+    // `bnd_A` sorts before every listed one: the probe leaves it out too,
+    // or a page of one would hold nothing.
+    let (listed, next, _) = page(&router, "limit=1").await;
+    assert_eq!((listed, next), (ids(&["bnd_Z"]), json!("bnd_Z")));
     for id in [
+        "bnd_A",
         "bnd_nosrc",
         "bnd_othersrc",
         "bnd_nowld",
@@ -1904,6 +1921,60 @@ async fn a_binding_without_its_trust_source_or_principal_is_404() {
         }
     }
     assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// A name the `0004` checks refuse (empty, a space or control character,
+/// over 2048 bytes) is 400 `invalid_request` on the create and on a
+/// widening full replace with the gate on as with it off, before the
+/// acknowledgement and the tenant's status, so nothing is queued. A name at
+/// the bound, and one with a space outside ASCII, which the database takes,
+/// are pending under the gate.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_bad_name_is_refused_before_the_gate() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let create = |name: &str| {
+        json!({
+            "name": name, "trust_source_id": "tsrc_a", "profile": "generic_production",
+            "claim_match_policy": {"sub": "n"}, "workload_principal_id": "wld_a",
+            "status": "enabled", "acknowledge_widening": true,
+        })
+    };
+    let replace = |name: &str| update_body(name, json!({"sub": "n"}), "enabled", 1);
+    let uri = item_uri("ten_a", "bnd_a");
+    let long = "n".repeat(2049);
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        let before = snapshot(&pool).await;
+        for name in [
+            "", "a b", "a\tb", "a\nb", "a\u{b}b", "a\u{1}b", "a\u{7f}", &long,
+        ] {
+            for acknowledged in [true, false] {
+                let strip = |body: Value| {
+                    if acknowledged {
+                        body
+                    } else {
+                        without(body, "acknowledge_widening")
+                    }
+                };
+                let body = strip(create(name));
+                let answer = post(&router, KEY_TRUST, &list_uri("ten_a"), &body).await;
+                assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+                let answer = patch(&router, KEY_TRUST, &uri, &strip(replace(name))).await;
+                assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+            }
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    set_policy(&pool, true, false).await;
+    for name in ["n".repeat(2048), "a\u{a0}b".to_owned()] {
+        let answer = post(&router, KEY_TRUST, &list_uri("ten_a"), &create(&name)).await;
+        assert_status(&answer, StatusCode::ACCEPTED);
+        let answer = patch(&router, KEY_TRUST, &uri, &replace(&name)).await;
+        assert_status(&answer, StatusCode::ACCEPTED);
+    }
     db.drop([pool]).await;
 }
 
@@ -1959,6 +2030,26 @@ async fn an_unrenderable_stored_policy_is_500() {
         }
         assert_eq!(snapshot(&pool).await, before);
     }
+    // A page whose fetch budget selects the row fails, even one that only
+    // follows `bnd_b`; a row before it that fills the budget by itself
+    // leaves it unfetched.
+    let after_b = format!("{}?after=bnd_b&limit=2", list_uri("ten_a"));
+    let answer = get(&router, KEY_TRUST, &after_b).await;
+    assert_error(&answer, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    sqlx::raw_sql(
+        "INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+           claim_match_policy, workload_principal_id, status) VALUES \
+           ('bnd_b0', 'ten_a', 'big', 'tsrc_a', 'generic_production', \
+             jsonb_build_object('sub', repeat('y', 1100000)), 'wld_a', 'disabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (listed, next, _) = page(&router, "after=bnd_b&limit=2").await;
+    assert_eq!((listed, next), (ids(&["bnd_b0"]), json!("bnd_b0")));
+    let after_big = format!("{}?after=bnd_b0&limit=2", list_uri("ten_a"));
+    let answer = get(&router, KEY_TRUST, &after_big).await;
+    assert_error(&answer, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     let object = applied(
         &patch(
             &router,

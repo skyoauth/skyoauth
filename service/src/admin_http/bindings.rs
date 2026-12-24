@@ -238,9 +238,11 @@ pub(super) async fn create(
 /// or the short disable ([`disable_principal_binding`], status-only; always
 /// `principal_binding.disable`). A disable-only replace (`"disabled"` and
 /// the other members as stored) and the short disable apply at once (200),
-/// in a disabled tenant too; any other replace, an enable and a write that
-/// changes nothing included, is widening: 200 applied or 202 with the
-/// pending `principal_binding_update` operation.
+/// in a disabled tenant too; a disable-only replace of an already disabled
+/// binding changes nothing and is audited `principal_binding.update`. Any
+/// other replace, an enable and a write that leaves an enabled binding as it
+/// is included, is widening: 200 applied or 202 with the pending
+/// `principal_binding_update` operation.
 pub(super) async fn update(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,

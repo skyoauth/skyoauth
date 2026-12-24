@@ -237,7 +237,8 @@ Objects are built member by member from the row (`admin_http/objects.rs`),
 times as integer microseconds, enums by their stored names, `jsonb`
 members as stored (**pick**: a row that cannot be rendered follows the
 trust sources' rule, that member `null`, never a 500; public-api
-API-157).
+API-157). A principal binding's `claim_match_policy` is the exception: one
+the service cannot read is a 500 (S10a-8, below).
 
 ## Routes
 
@@ -404,19 +405,20 @@ slice: the list is `{"bindings":[...],"next":...}` under the 1 MiB budget
 of OQ-WR-9; the object is the library's binding, `claim_match_policy` the
 stored object of strings; the `PATCH` takes the short disable (OQ-WR-12)
 through `disable_principal_binding`, and the full replace classes a
-replace whose members but `status` equal the stored ones as disable-only
-(applied directly, in a disabled tenant too); a delete answers the
+replace whose status is `"disabled"` and whose other members equal the
+stored ones as disable-only (applied directly, in a disabled tenant too); a delete answers the
 binding as it was at the expected revision. Every write reads the stored
 binding strictly before its revision check, so a stored
 `claim_match_policy` the service cannot read (only SQL past the
 database's check writes one) is 500 on every route of that binding, at a
-stale revision and on the short disable too, and fails a list page that
-would hold it. The refusal order where two meet (pinned by
-`service/tests/admin_http_bindings.rs`): create, the acknowledgement
+stale revision and on the short disable too, and fails a list page whose
+fetch budget selects it, one the response would then trim included. The refusal order where two meet (pinned by
+`service/tests/admin_http_bindings.rs`): create, a name the `0004` checks
+refuse (400, so it is never queued), then the acknowledgement
 (422), then the tenant's status (409 `tenant_disabled`), then the
 profile's predicates (400), then the references (409 `conflict`); update,
 the revision (409 `stale_revision`) before all of them, the disable-only
-class next (it applies), then the acknowledgement, the tenant's status
+class next (it applies), then the name's checks, the acknowledgement, the tenant's status
 and the predicates; delete, the revision, then an enabled binding (409
 `conflict`, before the acknowledgement), the acknowledgement, the
 tenant's status, then the references (409 `conflict`). The name is unique
