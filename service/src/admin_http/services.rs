@@ -49,7 +49,7 @@ use super::operators::admin_request;
 use super::page_body::{trim, unwritable};
 use super::principals::parent;
 use super::sources::{DisableBody, PatchBody};
-use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
+use super::write::{AdminWrite, RemoveBody, Written, no_nul, parameter, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, ServiceCreate, add_service_identity_resource_server, create_service_principal,
@@ -130,15 +130,6 @@ impl UpdateBody {
 #[serde(deny_unknown_fields)]
 pub(super) struct AudienceBody {
     resource_server_id: String,
-    expected_revision: i64,
-}
-
-/// The body of an audience removal (a `DELETE` of the audience's path):
-/// exactly `{"expected_revision":<integer>}`, the identity's. The audience
-/// is the path's, so a `resource_server_id` member is unknown (400).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RemoveBody {
     expected_revision: i64,
 }
 

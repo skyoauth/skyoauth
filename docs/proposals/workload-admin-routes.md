@@ -364,13 +364,25 @@ alone, its principal keeping its name (no library write renames both);
 an audience removal cannot render it (S3c-2b), while the full replace
 and an audience addition read it strictly, a stored value that cannot
 be rendered being 500 there (the library's strict reads; an addition
-widens, lead ruling on S3c-2b). Both creates have a natural key, so a
-lost create answer is recovered by name (API-162): a workload
-principal's name is unique among the tenant's workload principals
-(`principal_tenant_id_kind_name_key`) and a service identity's among
-its service identities (and its service principal's among the tenant's
-service principals); a repeated create of a taken name is 409
-`conflict`. No migration.
+widens, lead ruling on S3c-2b). Both creates have a natural key, the
+name: a workload principal's is unique among the tenant's workload
+principals (`principal_tenant_id_kind_name_key`) and a service
+identity's among its service identities (and its service principal's
+among the tenant's service principals); a repeated create of a taken
+name is 409 `conflict`. But a `PATCH` can change a name (the service's
+two names each through its own), so a name is only a hint for a lost
+create answer: a create renamed before the search is replayed as a
+second object, and the outcome stays unknown, with no automatic retry
+and an operator's reconciliation before any new create, as for the
+tenant create (API-162; lead, 2026-12-24, on the review of S10a-7, which
+applied the same rule to every create whose key an update can change: a
+checker's key and a trust source's name too). The refusal order is
+qualified where two refusals meet: an audience addition refuses a full
+set only at its expected revision (a stale one is `stale_revision`
+after the tenant's status, so `tenant_disabled` in a disabled tenant),
+and the full replace's strict read comes before its revision check (an
+unrenderable stored value at a stale revision is 500 there, 409
+`stale_revision` on the short disable). No migration.
 
 ## What is gated, and why
 

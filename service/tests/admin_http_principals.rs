@@ -6,12 +6,13 @@
 //! never) and the read of one (404 for a human principal, one of another
 //! tenant and a missing one, the same bytes); the create of a workload
 //! principal (201, its ID generated, `principal.create`; a taken name 409
-//! `conflict`, so a lost answer is found again by its name; a disabled
-//! tenant 409 `tenant_disabled`); the full replace and the short disable
-//! (200), a stale `expected_revision` (409 `stale_revision`), a write in a
-//! disabled tenant (only a disable-only one applies); the path's tenant
-//! and principal, checked after the caller's role and before the library's
-//! refusals (404, writing nothing); the request checks (400) and the
+//! `conflict`, but a create renamed before the search is replayed as a
+//! second principal, so a name only hints at a lost answer's outcome; a
+//! disabled tenant 409 `tenant_disabled`); the full replace and the short
+//! disable (200), a stale `expected_revision` (409 `stale_revision`), a
+//! write in a disabled tenant (only a disable-only one applies); the path's
+//! tenant and principal, checked after the caller's role and before the
+//! library's refusals (404, writing nothing); the request checks (400) and the
 //! credential and role checks (401, 403; every route is the tenant's
 //! `trust_admin`'s alone), each refusal writing nothing; and the audit
 //! chain intact after the writes. No principal write is gated (D3), so
@@ -633,9 +634,9 @@ const FIRST_ID: &str = "wld_00000000000000000000000001";
 /// at revision 1, its ID generated, as its read and the list answer it, and
 /// `principal.create` in the tenant. A create refused for its caller's role
 /// takes no ID. A taken name (of a workload principal of the tenant) is 409
-/// `conflict` and writes nothing, so a create whose answer was lost is
-/// found again by its name (public-api API-162); a service principal's
-/// name, or another tenant's, is free. A disabled principal may be created;
+/// `conflict` and writes nothing (but a name is only a hint to reconcile a
+/// lost answer by: [`a_renamed_create_is_replayed_as_a_second_principal`]);
+/// a service principal's name, or another tenant's, is free. A disabled principal may be created;
 /// a disabled tenant refuses any create (409 `tenant_disabled`); the
 /// database refuses an empty name and a control character (400).
 #[tokio::test]
@@ -748,6 +749,79 @@ async fn a_create_makes_a_workload_principal() {
     let trust = AuditActor::Operator("adm_trust".into()).canonical_json();
     let c = AuditActor::Operator("adm_c".into()).canonical_json();
     assert_eq!(actors, [trust.clone(), trust.clone(), c, trust]);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Why a name only hints at a lost create's outcome (public-api API-162):
+/// a create applies, its answer is lost, and the principal is renamed
+/// before the client searches; the search by the name finds nothing, and a
+/// replay of the same create is a second principal under a new ID, not a
+/// 409. So the client does not retry on an empty search; an operator
+/// reconciles.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_renamed_create_is_replayed_as_a_second_principal() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let a = list_uri("ten_a");
+    let body = create_body("runner", "enabled");
+    let first = applied(
+        &post(&router, KEY_TRUST, &a, &body).await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(first["id"], FIRST_ID);
+    let renamed = applied(
+        &patch(
+            &router,
+            KEY_TRUST,
+            &item_uri("ten_a", FIRST_ID),
+            &update_body("runner-2", "enabled", 1),
+        )
+        .await,
+        StatusCode::OK,
+    );
+    assert_eq!(renamed["name"], "runner-2");
+
+    // The search by name: every page of the list, none named `runner`.
+    let all = get(&router, KEY_TRUST, &a).await;
+    assert_status(&all, StatusCode::OK);
+    assert_eq!(all.body["next"], Value::Null);
+    let named = |name: &str| -> Vec<String> {
+        all.body["principals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|principal| principal["kind"] == "workload" && principal["name"] == name)
+            .map(|principal| principal["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(named("runner"), Vec::<String>::new());
+    assert_eq!(named("runner-2"), [FIRST_ID]);
+
+    // The replay: 201, a second workload principal.
+    let second = applied(
+        &post(&router, KEY_TRUST, &a, &body).await,
+        StatusCode::CREATED,
+    );
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    assert_ne!(second_id, FIRST_ID);
+    assert_eq!(
+        (&second["kind"], &second["name"]),
+        (&json!("workload"), &json!("runner"))
+    );
+    assert_eq!(
+        read_one(&router, &item_uri("ten_a", FIRST_ID)).await["name"],
+        "runner-2"
+    );
+    assert_eq!(
+        events(&pool).await,
+        [
+            event("principal.create", FIRST_ID, None, 1),
+            event("principal.update", FIRST_ID, Some(1), 2),
+            event("principal.create", &second_id, None, 1),
+        ]
+    );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

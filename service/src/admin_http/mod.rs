@@ -354,15 +354,21 @@
 //! that it rolled back. A client cannot tell an unknown outcome from
 //! another 503 without `Retry-After`, so after any of them to a write it
 //! reads before it writes again (an update reads the object; a create,
-//! whose ID it does not know, finds it by its natural key; an approve,
-//! cancel or reject reads the operation). A tenant create has no natural
-//! key (names may repeat), so its result stays unknown: no automatic
-//! retry, and an operator reconciles the tenant list (API-162). A workload
-//! principal's create and a service identity's do have one, the name (a
-//! workload principal's unique among the tenant's workload principals, a
-//! service identity's among the tenant's service identities): the client
-//! finds the created object in the tenant's list, and a repeated create of
-//! a name that is now taken is 409 `conflict` (API-162).
+//! whose ID it does not know, searches for it by its natural key; an
+//! approve, cancel or reject reads the operation). A natural key is a hint,
+//! not proof (API-162): only a unique key that no update changes and whose
+//! object no write deletes (a resource server's audience, an assignment's
+//! server and tenant, an action's server and name, an egress entry's
+//! purpose and destination, an operator credential's public identity, a
+//! role binding's operator, role and tenant) keeps a replayed create from
+//! making a second object (409 `conflict`), and even then the object found
+//! may be another writer's. A key an update changes (a workload principal's
+//! name, a service identity's and its service principal's names, a
+//! checker's `public_mtls_identity`, a trust source's name) proves nothing:
+//! the create may have applied and been renamed before the search, and a
+//! replay is then a second object. For those, as for a tenant create, which
+//! has no natural key (names may repeat), the result stays unknown: no
+//! automatic retry, and an operator reconciles before any new create.
 //!
 //! **The response** (`Written` in `write`): an applied create is 201 and an
 //! applied update 200, `{"result":"applied","object":{...}}`, the object
@@ -1294,13 +1300,20 @@
 //! `resource_server_ids` is unknown there) or the short disable: 200 with
 //! the identity at its new revision, its audiences and its principal
 //! unchanged (a rename renames the identity alone), `service_identity.update`,
-//! or `.enable` or `.disable`. **The audiences** are written one at a time:
+//! or `.enable` or `.disable`. The full replace reads the stored row
+//! strictly before its revision check, so an unrenderable stored
+//! `max_resource_constraints` is 500 at a stale revision too, where the
+//! short disable (rendered) is 409 `stale_revision`. **The audiences** are
+//! written one at a time:
 //! `POST .../services/{service}/audiences` takes exactly
 //! `{"resource_server_id","expected_revision"}` and `DELETE
 //! .../audiences/{rs}` exactly `{"expected_revision"}`, each 200 with the
 //! identity at its next revision (`service_identity.update`). An addition
-//! to a full set (1,024) is 409 `conflict` before the tenant's status, in a
-//! disabled tenant 409 `tenant_disabled`; a removal narrows and applies in
+//! to a set full (1,024) at `expected_revision` is 409 `conflict` before
+//! the tenant's status; otherwise, a stale revision included, a disabled
+//! tenant is 409 `tenant_disabled` first, so a full set at a stale revision
+//! is 409 `stale_revision` in an enabled tenant and `tenant_disabled` in a
+//! disabled one; a removal narrows and applies in
 //! a disabled tenant, and an audience not in the set is 404 after the
 //! revision. `max_resource_constraints` is answered `null` where a read,
 //! the short disable or a removal holds a stored value that cannot be

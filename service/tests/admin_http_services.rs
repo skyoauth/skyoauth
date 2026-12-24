@@ -8,7 +8,9 @@
 //! and a missing one, the same bytes); the create of a service principal
 //! with its service identity (201, one generated ID for both,
 //! `principal.create` then `service_identity.create`; a taken name 409
-//! `conflict`, so a lost answer is found again by its name; an audience not
+//! `conflict`, but a create whose two names were changed before the search
+//! is replayed as a second service, so a name only hints at a lost answer's
+//! outcome; an audience not
 //! assigned, or by a disabled assignment, 409 `conflict`; more than 1,024
 //! audiences 400; a disabled tenant 409 `tenant_disabled`); the full
 //! replace and the short disable (200), a stale `expected_revision` (409
@@ -781,9 +783,9 @@ const FIRST_ID: &str = "svc_00000000000000000000000001";
 /// principal's (read at `.../principals/{id}`, of the same name and
 /// status), and `principal.create` then `service_identity.create` in the
 /// tenant. A taken name (another service's) is 409 `conflict` and writes
-/// nothing, so a create whose answer was lost is found again by its name
-/// (public-api API-162); a workload principal's name and another tenant's
-/// are free. An audience not assigned to the tenant, or by a disabled
+/// nothing (but a name is only a hint to reconcile a lost answer by:
+/// [`a_renamed_create_is_replayed_as_a_second_service`]); a workload
+/// principal's name and another tenant's are free. An audience not assigned to the tenant, or by a disabled
 /// assignment, is 409 `conflict`; more than 1,024 audiences are 400, before
 /// the tenant's status; a disabled tenant refuses any other create (409
 /// `tenant_disabled`); the database refuses a name with a space and a bad
@@ -937,13 +939,105 @@ async fn a_create_makes_a_service_principal_and_its_identity() {
     db.drop([pool]).await;
 }
 
+/// Why a name only hints at a lost create's outcome (public-api API-162):
+/// a create applies, its answer is lost, and the identity is renamed before
+/// the client searches. The search of the services by the name finds
+/// nothing, yet a replay is 409 `conflict`: the service principal, which
+/// the identity's rename leaves alone, still has the name. Once the
+/// principal is renamed too (its own `PATCH`), the replay is a second
+/// service under a new ID. So the client does not retry on an empty search;
+/// an operator reconciles.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_renamed_create_is_replayed_as_a_second_service() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let a = list_uri("ten_a");
+    let body = create_body("ledger", &["rsrv_a"], "enabled");
+    let first = applied(
+        &post(&router, KEY_TRUST, &a, &body).await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(first["id"], FIRST_ID);
+    let renamed = applied(
+        &patch(
+            &router,
+            KEY_TRUST,
+            &item_uri("ten_a", FIRST_ID),
+            &update_body(
+                "ledger-2",
+                (json!(["read"]), json!({"region": "eu"})),
+                "enabled",
+                1,
+            ),
+        )
+        .await,
+        StatusCode::OK,
+    );
+    assert_eq!(renamed["name"], "ledger-2");
+
+    // The search by name: every page of the list, none named `ledger`.
+    let named = async |name: &str| -> Vec<String> {
+        let all = get(&router, KEY_TRUST, &a).await;
+        assert_status(&all, StatusCode::OK);
+        assert_eq!(all.body["next"], Value::Null);
+        all.body["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|service| service["name"] == name)
+            .map(|service| service["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(named("ledger").await, Vec::<String>::new());
+    assert_eq!(named("ledger-2").await, [FIRST_ID]);
+
+    // The replay meets the principal's name.
+    let before = snapshot(&pool).await;
+    let answer = post(&router, KEY_TRUST, &a, &body).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The principal renamed too: the replay is a second service.
+    let principal_uri = format!("/admin/v1/tenants/ten_a/principals/{FIRST_ID}");
+    let body_of_principal =
+        json!({"name": "ledger-2", "status": "enabled", "expected_revision": 1});
+    applied(
+        &patch(&router, KEY_TRUST, &principal_uri, &body_of_principal).await,
+        StatusCode::OK,
+    );
+    let second = applied(
+        &post(&router, KEY_TRUST, &a, &body).await,
+        StatusCode::CREATED,
+    );
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    assert_ne!(second_id, FIRST_ID);
+    assert_eq!(named("ledger").await, [second_id.as_str()]);
+    assert_eq!(named("ledger-2").await, [FIRST_ID]);
+    assert_eq!(
+        events(&pool).await,
+        [
+            event("principal.create", ("ten_a", FIRST_ID), None, 1),
+            event("service_identity.create", ("ten_a", FIRST_ID), None, 1),
+            event("service_identity.update", ("ten_a", FIRST_ID), Some(1), 2),
+            event("principal.update", ("ten_a", FIRST_ID), Some(1), 2),
+            event("principal.create", ("ten_a", &second_id), None, 1),
+            event("service_identity.create", ("ten_a", &second_id), None, 1),
+        ]
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// The full replace writes the name, the two ceilings and the status (200,
 /// revision + 1, `service_identity.update`; `.enable` or `.disable` when
 /// only the status changes), its audiences and its principal unchanged;
 /// the short disable writes `status` and the revision alone
 /// (`service_identity.disable`), and answers a `max_resource_constraints`
 /// it cannot render as `null`, keeping it; a full replace of that identity
-/// is 500 and writes nothing. In a disabled tenant only a disable-only
+/// is 500 and writes nothing, at a stale revision too (its strict read
+/// comes before the revision check, where the short disable's stale
+/// revision is 409 `stale_revision`). In a disabled tenant only a disable-only
 /// write applies; any other is 409 `tenant_disabled`, after the revision. A
 /// taken name is 409 `conflict`; a stale revision 409 `stale_revision`;
 /// another tenant's identity, a workload principal's ID and a missing one
@@ -996,10 +1090,22 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
     );
     assert_eq!(object, stored("billing-2", wider(), "disabled", 6));
 
+    // An unrenderable `max_resource_constraints` and a stale revision: the
+    // full replace reads the stored row strictly before its revision check
+    // (500), the short disable reads it rendered (409 `stale_revision`);
+    // neither writes anything.
+    let x = item_uri("ten_a", "svc_x");
+    let before = snapshot(&pool).await;
+    let body = update_body("deep", (json!([]), json!({})), "disabled", 9);
+    let answer = patch(&router, KEY_TRUST, &x, &body).await;
+    assert_error(&answer, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    let answer = patch(&router, KEY_TRUST, &x, &short_disable(9)).await;
+    assert_error(&answer, StatusCode::CONFLICT, "stale_revision");
+    assert_eq!(snapshot(&pool).await, before);
+
     // An unrenderable `max_resource_constraints`: the short disable
     // applies, answers `null` and keeps the stored value; a full replace is
     // a server error.
-    let x = item_uri("ten_a", "svc_x");
     let object = applied(
         &patch(&router, KEY_TRUST, &x, &short_disable(1)).await,
         StatusCode::OK,
@@ -1291,9 +1397,11 @@ async fn bulk_servers(pool: &PgPool, count: i64) {
 }
 
 /// The list-set bound: a create of 1,024 audiences applies and one of
-/// 1,025 is 400; an identity at 1,024 refuses an addition with 409
-/// `conflict`, before the tenant's status (the disabled tenant's
-/// `tenant_disabled` too) and after the path, and a removal applies, then
+/// 1,025 is 400; an identity at 1,024 refuses an addition at its revision
+/// with 409 `conflict`, before the tenant's status (the disabled tenant's
+/// `tenant_disabled` too) and after the path, while at a stale revision the
+/// addition is 409 `stale_revision` in an enabled tenant and 409
+/// `tenant_disabled` in a disabled one; a removal applies, then
 /// an addition. A set past the bound (written with SQL) is read whole and
 /// still shrinks.
 #[tokio::test]
@@ -1336,6 +1444,22 @@ async fn a_full_audience_set_refuses_an_addition_and_still_shrinks() {
     }
     let answer = post(&router, KEY_TRUST, &uri, &audience_body("rsrv_a", 9)).await;
     assert_error(&answer, StatusCode::CONFLICT, "stale_revision");
+    // The tenant disabled: a set full at the expected revision is still 409
+    // `conflict`, but a stale revision comes after the tenant's status, so
+    // there it is 409 `tenant_disabled`.
+    let set_status = async |status: &str| {
+        sqlx::query("UPDATE tenant SET status = $1, revision = revision + 1 WHERE id = 'ten_a'")
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    set_status("disabled").await;
+    let answer = post(&router, KEY_TRUST, &uri, &audience_body("rsrv_a", 1)).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    let answer = post(&router, KEY_TRUST, &uri, &audience_body("rsrv_a", 9)).await;
+    assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+    set_status("enabled").await;
     assert_eq!(snapshot(&pool).await, before);
     let removed = applied(
         &delete(

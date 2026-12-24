@@ -324,6 +324,17 @@ pub(super) fn no_nul<'a>(
     }
 }
 
+/// The body of a list-set removal, a `DELETE` of the member's path (a
+/// checker's tenant, a service identity's audience): exactly
+/// `{"expected_revision":<integer>}`, the revision of the set's owner. The
+/// member is the path's, so a member naming it (`tenant_id`,
+/// `resource_server_id`) is unknown (400), as is any other.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoveBody {
+    pub(super) expected_revision: i64,
+}
+
 /// The `deserialize_with` of every nullable member of a write body that
 /// the contract does not name optional:
 /// `#[serde(deserialize_with = "required")]` on an `Option<T>` member. A
