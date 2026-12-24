@@ -969,6 +969,14 @@ admin_http/tenants.rs | use crate::admin::{ | create_tenant | 1
 admin_http/tenants.rs | use crate::admin::{ | update_tenant | 1
 admin_http/tenants.rs | pub(super) async fn create( | create_tenant | 1
 admin_http/tenants.rs | pub(super) async fn update( | update_tenant | 1
+admin_http/principals.rs | use crate::admin::{ | update_principal | 1
+admin_http/principals.rs | pub(super) async fn update( | update_principal | 1
+admin_http/services.rs | use crate::admin::{ | add_service_identity_resource_server | 1
+admin_http/services.rs | use crate::admin::{ | remove_service_identity_resource_server | 1
+admin_http/services.rs | use crate::admin::{ | update_service_identity | 1
+admin_http/services.rs | pub(super) async fn update( | update_service_identity | 1
+admin_http/services.rs | pub(super) async fn add_audience( | add_service_identity_resource_server | 1
+admin_http/services.rs | pub(super) async fn remove_audience( | remove_service_identity_resource_server | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1

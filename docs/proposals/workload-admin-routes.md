@@ -338,6 +338,54 @@ as the service identity's and the checker's set writes append their
 The list-set routes and the `DELETE` bodies are this proposal's reading of
 the contract rows (OQ-WR-7, OQ-WR-8).
 
+**Built (S10a-7): principals and services.** The tenant's path is the
+parent of every route under it, by the `{rs}` rule above: after the role
+check (403 first, so a tenant that no binding can name is 403 whether it
+exists or not), in the write's transaction and before the library call,
+a create checks that the tenant row exists, and every other write that
+the principal or identity exists with that tenant and the tenant row
+exists, joined in one statement rather than trusted to the foreign keys
+(a row whose tenant was removed past them is 404 too, and so is a service
+identity with no service principal of its tenant and ID, which the
+services' list also leaves out); a list checks the tenant row and a single
+read the child, in the read's snapshot. Each is
+404, writing nothing, before every refusal of the library (a disabled
+tenant's 409 included). A human principal is that 404 too, on the read
+and the `PATCH` alike (the route also maps a `PrincipalKindNotAllowed`
+to 404, should the library return one). Picks of the slice, after the
+earlier slices: the lists are `{"principals":[...],"next":...}` (workload
+and service principals, never human ones) and
+`{"services":[...],"next":...}`, under the 1 MiB budget of OQ-WR-9; the
+principal object is `{"id","tenant_id","kind","name","status",
+"created_at","revision"}` (`created_at` in microseconds, as a tenant's);
+the service object is the identity with its audiences,
+`resource_server_ids`, sorted byte-wise; both `PATCH` routes take the
+short disable (OQ-WR-12); the service full replace renames the identity
+alone, its principal keeping its name (no library write renames both);
+`max_resource_constraints` is `null` where a read, the short disable or
+an audience removal cannot render it (S3c-2b), while the full replace
+and an audience addition read it strictly, a stored value that cannot
+be rendered being 500 there (the library's strict reads; an addition
+widens, lead ruling on S3c-2b). Both creates have a natural key, the
+name: a workload principal's is unique among the tenant's workload
+principals (`principal_tenant_id_kind_name_key`) and a service
+identity's among its service identities (and its service principal's
+among the tenant's service principals); a repeated create of a taken
+name is 409 `conflict`. But a `PATCH` can change a name (the service's
+two names each through its own), so a name is only a hint for a lost
+create answer: a create renamed before the search is replayed as a
+second object, and the outcome stays unknown, with no automatic retry
+and an operator's reconciliation before any new create, as for the
+tenant create (API-162; lead, 2026-12-24, on the review of S10a-7, which
+applied the same rule to every create whose key an update can change: a
+checker's key and a trust source's name too). The refusal order is
+qualified where two refusals meet: an audience addition refuses a full
+set only at its expected revision (a stale one is `stale_revision`
+after the tenant's status, so `tenant_disabled` in a disabled tenant),
+and the full replace's strict read comes before its revision check (an
+unrenderable stored value at a stale revision is 500 there, 409
+`stale_revision` on the short disable). No migration.
+
 ## What is gated, and why
 
 The rule is D3 (tasks:1092): a write is widening if it can make some
@@ -967,7 +1015,9 @@ ruling where there is one.
   already minimal. **Decided for tenants (S10a-5, confirmed by the
   lead):** the short form, through
   `disable_tenant` (the full body must name the stored name, so a disable
-  would otherwise need the tenant read first).
+  would otherwise need the tenant read first). **Built for principals
+  and services (S10a-7):** the short form on both `PATCH` routes,
+  through `disable_principal` and `disable_service_identity`.
 
 ## Not verified
 

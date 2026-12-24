@@ -489,6 +489,12 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
            || status || ':' || revision FROM resource_server_checker ORDER BY id",
         "SELECT checker_id || ':' || tenant_id FROM resource_server_checker_tenant \
            ORDER BY checker_id, tenant_id",
+        "SELECT id || ':' || tenant_id || ':' || kind || ':' || name || ':' || status || ':' \
+           || revision FROM principal ORDER BY id",
+        "SELECT id || ':' || name || ':' || status || ':' || revision \
+           FROM service_identity ORDER BY id",
+        "SELECT service_id || ':' || resource_server_id FROM service_identity_resource_server \
+           ORDER BY service_id, resource_server_id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -1096,6 +1102,36 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
+    // A workload principal of `ten_a` to disable; a resource server with an
+    // assignment of `ten_a` of its own (the one of `rsrv_u` is disabled
+    // above); services of `ten_a`: one to disable, one to give `rsrv_v`, one
+    // to take `rsrv_v` from (each at revision 1, as each request expects in
+    // both passes).
+    sqlx::raw_sql(
+        "INSERT INTO principal (id, tenant_id, kind, name, status) \
+           VALUES ('wld_t', 'ten_a', 'workload', 'wld-t', 'enabled'), \
+           ('svc_t', 'ten_a', 'service', 'svc-t', 'enabled'), \
+           ('svc_u', 'ten_a', 'service', 'svc-u', 'enabled'), \
+           ('svc_w', 'ten_a', 'service', 'svc-w', 'enabled'); \
+         INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+           VALUES ('rsrv_v', 'https://api-v.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
+           '[]', 'enabled'); \
+         INSERT INTO audience_tenant_assignment \
+           (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+            constraint_versions, status) \
+           VALUES ('ata_v', 'rsrv_v', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', 'enabled'); \
+         INSERT INTO service_identity \
+           (id, tenant_id, name, max_scopes, max_resource_constraints, status) \
+           VALUES ('svc_t', 'ten_a', 'svc-t', '[]', '{}', 'enabled'), \
+           ('svc_u', 'ten_a', 'svc-u', '[]', '{}', 'enabled'), \
+           ('svc_w', 'ten_a', 'svc-w', '[]', '{}', 'enabled'); \
+         INSERT INTO service_identity_resource_server (service_id, tenant_id, resource_server_id) \
+           VALUES ('svc_w', 'ten_a', 'rsrv_v')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // The gate off: a source and a keyset version to disable.
     let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
     let source = applied(&created, StatusCode::CREATED)["id"]
@@ -1127,7 +1163,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 31] = [
+    let cases: [(Method, &str, &str, String, Value); 37] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1365,6 +1401,51 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             "/admin/v1/tenants/ten_t".to_owned(),
             json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::PRINCIPALS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/principals".to_owned(),
+            json!({"name": "runner", "status": "enabled"}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::PRINCIPAL,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/principals/wld_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::SERVICES,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services".to_owned(),
+            json!({
+                "name": "svc-new", "max_scopes": ["read"], "max_resource_constraints": {},
+                "resource_server_ids": ["rsrv_v"], "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::SERVICE,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services/svc_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::SERVICE_AUDIENCES,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services/svc_u/audiences".to_owned(),
+            json!({"resource_server_id": "rsrv_v", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::SERVICE_AUDIENCE,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services/svc_w/audiences/rsrv_v".to_owned(),
+            json!({"expected_revision": 1}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

@@ -1267,7 +1267,11 @@ it itself; one write per invocation, never repeated:
   before it writes anything, so nothing was created. Find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
-  exact destination). A family without a unique natural key (a tenant,
+  exact destination). A key an update can change (a principal's or a
+  service's name, a checker's key, as a trust source's name above) is a
+  hint only: an empty search is inconclusive, and the create is not
+  sent again without an operator's reconciliation (public-api API-162;
+  lead, 2026-12-24). A family without a unique natural key (a tenant,
   whose name is a non-unique label) cannot be reconciled exactly: list,
   compare and decide; a repeat may create a duplicate. A keyset version
   has no natural key the client can match (it does not compute the

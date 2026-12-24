@@ -50,7 +50,7 @@ use super::operations::{ListParams, end_read, list_query, store};
 use super::operators::{admin_request, der, security_admin_read};
 use super::page_body::{trim, unwritable};
 use super::resource_servers::parent;
-use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
+use super::write::{AdminWrite, RemoveBody, Written, no_nul, parameter, required, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, CheckerChanges, CheckerCreate, add_resource_server_checker_tenant,
@@ -140,15 +140,6 @@ fn rotation<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>
 #[serde(deny_unknown_fields)]
 pub(super) struct TenantBody {
     tenant_id: String,
-    expected_revision: i64,
-}
-
-/// The body of a tenant removal (a `DELETE` of the tenant's path): exactly
-/// `{"expected_revision":<integer>}`, the checker's. The tenant is the
-/// path's, so a `tenant_id` member is unknown (400).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RemoveBody {
     expected_revision: i64,
 }
 
