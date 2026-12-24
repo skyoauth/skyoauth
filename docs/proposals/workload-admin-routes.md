@@ -951,7 +951,9 @@ ruling where there is one.
   assignments; tenants and checkers optional (their slice decides). Each
   short form is the trust source's body, `status` `disabled` and
   `expected_revision` only, through the object's `disable_*` writer;
-  S10-0 adds them to API-157's exception.
+  S10-0 adds them to API-157's exception. **Decided for checkers (S10a-4,
+  confirmed by the lead):** no short form; the full body with a null key is
+  already minimal.
 
 ## Not verified
 
