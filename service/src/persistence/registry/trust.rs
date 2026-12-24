@@ -370,7 +370,8 @@ pub(crate) async fn get_trust_keyset_version_summary<'e>(
 /// the first (a page never stops short of one row). The sizes are
 /// PostgreSQL's estimates, so this only bounds what
 /// [`list_trust_keyset_version_summaries`], [`list_trust_source_page`],
-/// [`list_resource_server_page`](super::list_resource_server_page) and
+/// [`list_resource_server_page`](super::list_resource_server_page),
+/// [`list_assignment_page`](super::list_assignment_page) and
 /// [`list_open_administrative_operations`](super::list_open_administrative_operations)
 /// fetch; the admin API measures and trims each page as it writes it.
 pub(super) fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
