@@ -24,8 +24,9 @@
 //! `UNENROLLED`, `REVOKED`, `ROLELESS`, the instance `auditor` `AUDITOR`,
 //! `ten_a`'s `trust_admin` `TRUST_A` and the instance `security_admin`
 //! `SEC`, whose certificate and identity the forwarded headers carry; its
-//! rows `op_i1`, `op_a1` (`TRUST_A`'s), `ks_a1`'s `kv_a1`, `egr_x` and the
-//! operator `adm_target`), with the source `tsrc_a1` of `ten_a` seeded here
+//! rows `op_i1`, `op_a1` (`TRUST_A`'s), `ks_a1`'s `kv_a1`, `egr_x`, the
+//! principal `wld_x` and the service `svc_x` of `ten_a` and the operator
+//! `adm_target`), with the source `tsrc_a1` of `ten_a` seeded here
 //! ([`seed_source`]) and two more leaves enrolled here: [`CREATED_OFF`], an
 //! instance `security_admin` whose credential is created disabled, and
 //! [`LEVER`], an instance `security_admin` whose binding and then identity
@@ -33,8 +34,8 @@
 //!
 //! **The routes**: every `GET` route of the admin router ([`READ_ROUTES`],
 //! the union of the service's read tables) and every write route
-//! (`ADMIN_WRITE_ROUTES`), 59 distinct routes. The router's own list
-//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 59) is
+//! (`ADMIN_WRITE_ROUTES`), 69 distinct routes. The router's own list
+//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 69) is
 //! private, and no production change is made to reach it: the service's
 //! unit test pins it to the same public tables, so a route added there
 //! without a table fails that test, and the count here is checked against
@@ -82,8 +83,10 @@ use skyoauth_service::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
         CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, IDENTITY_READ_ROUTES, INSTANCE_IDENTITY,
         KEYSET_READ_ROUTES, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR_READ_ROUTES,
-        POLICY_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, TENANT,
-        TENANT_OPERATION, TENANT_OPERATIONS, TENANT_READ_ROUTES, TRUST_SOURCE, TRUST_SOURCES,
+        POLICY_READ_ROUTES, PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS,
+        RESOURCE_SERVER_READ_ROUTES, SERVICE, SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES,
+        TENANT, TENANT_OPERATION, TENANT_OPERATIONS, TENANT_READ_ROUTES, TRUST_SOURCE,
+        TRUST_SOURCES,
     },
     persistence::registry::{
         self, AdminRole, AdminRoleBindingChanges, AssertionProfile, JsonObject, NewTrustSource,
@@ -93,8 +96,8 @@ use skyoauth_service::{
 
 use super::a22_tls_write_refusals::{
     ACTION_ID, ADMIN_JWT, ASSIGNMENT_ID, AUDITOR, CHECKERS, Case, EGRESS_DESTINATION, EGRESS_ID,
-    Headers, RESOURCE_SERVER_ID, REVOKED, ROLELESS, SEC, Stage, TRUST_A, UNENROLLED, cases,
-    labelled_sets, percent_encoded, stage,
+    Headers, PRINCIPAL_ID, RESOURCE_SERVER_ID, REVOKED, ROLELESS, SEC, SERVICE_IDS, Stage, TRUST_A,
+    UNENROLLED, cases, labelled_sets, percent_encoded, stage,
 };
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
@@ -146,7 +149,7 @@ fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
 }
 
 /// Every `GET` route of the admin router: the service's read tables.
-const READ_ROUTES: [&[&str]; 12] = [
+const READ_ROUTES: [&[&str]; 14] = [
     &ADMIN_ROUTES,
     &KEYSET_READ_ROUTES,
     &SOURCE_READ_ROUTES,
@@ -159,13 +162,15 @@ const READ_ROUTES: [&[&str]; 12] = [
     &ACTION_READ_ROUTES,
     &CHECKER_READ_ROUTES,
     &TENANT_READ_ROUTES,
+    &PRINCIPAL_READ_ROUTES,
+    &SERVICE_READ_ROUTES,
 ];
 
 /// The source of `ten_a` every source read names.
 const SOURCE_ID: &str = "tsrc_a1";
 
-/// The read routes, each once: 28, which with the 31 write routes are the
-/// 59 distinct routes of the module docs.
+/// The read routes, each once: 32, which with the 37 write routes are the
+/// 69 distinct routes of the module docs.
 fn read_routes() -> Vec<&'static str> {
     let routes: Vec<&str> = READ_ROUTES
         .iter()
@@ -181,13 +186,13 @@ fn read_routes() -> Vec<&'static str> {
                 .map(|(method, route)| (method.as_str(), *route)),
         )
         .collect();
-    assert_eq!(routes.len(), 28, "{routes:?}");
+    assert_eq!(routes.len(), 32, "{routes:?}");
     assert_eq!(
         distinct.len(),
-        28 + ADMIN_WRITE_ROUTES.len(),
+        32 + ADMIN_WRITE_ROUTES.len(),
         "{distinct:?}"
     );
-    assert_eq!(distinct.len(), 59, "the router's 59 routes: {distinct:?}");
+    assert_eq!(distinct.len(), 69, "the router's 69 routes: {distinct:?}");
     routes
 }
 
@@ -214,7 +219,9 @@ fn uri_of(route: &str, tenant: &str) -> String {
         .replace("{rs}", RESOURCE_SERVER_ID)
         .replace("{assignment}", ASSIGNMENT_ID)
         .replace("{action}", ACTION_ID)
-        .replace("{checker}", CHECKERS[0].0);
+        .replace("{checker}", CHECKERS[0].0)
+        .replace("{principal}", PRINCIPAL_ID)
+        .replace("{service}", SERVICE_IDS[0]);
     assert!(!uri.contains('{'), "{route}: a parameter left");
     uri
 }
@@ -241,7 +248,7 @@ fn role_uris() -> Vec<(&'static str, String)> {
             .filter(|route| route.contains("{tenant}"))
             .map(|route| (*route, uri_of(route, "ten_b"))),
     );
-    assert_eq!(uris.len(), 35, "{uris:?}");
+    assert_eq!(uris.len(), 43, "{uris:?}");
     uris
 }
 
@@ -264,8 +271,9 @@ enum Holder {
 /// the instance `security_admin`'s; a tenant's operations are an instance
 /// `security_admin`'s and its `trust_admin`'s (the operations it
 /// requested), an operation of another tenant's path the 404 of a missing
-/// one; the keyset versions and the trust sources are the tenant
-/// `trust_admin`'s alone ("for the `GET` too"); the tenant list is the
+/// one; the keyset versions, the trust sources, the principals and the
+/// services are the tenant `trust_admin`'s alone ("for the `GET` too"; the
+/// principal and service rows name that role alone); the tenant list is the
 /// instance `security_admin`'s, and a tenant's own read the tenant read
 /// class's (an instance `security_admin`, on either tenant, and every
 /// tenant role of the tenant: `ten_a`'s `trust_admin` on `ten_a`); any
@@ -308,7 +316,11 @@ fn expected(holder: Holder, route: &str, uri: &str) -> StatusCode {
                     KEYSET_VERSIONS,
                     KEYSET_VERSION,
                     TRUST_SOURCES,
-                    TRUST_SOURCE
+                    TRUST_SOURCE,
+                    PRINCIPALS,
+                    PRINCIPAL,
+                    SERVICES,
+                    SERVICE
                 ]
                 .contains(&route),
                 "{route}: a tenant route with no expectation"
@@ -494,7 +506,7 @@ async fn assert_headers_change_nothing(stage: &Stage, leaf: &'static str, holder
 /// [`CREATED_OFF`] (an instance `security_admin` whose credential was
 /// created disabled) each get the one 401 `unauthenticated` of no peer, and
 /// [`ROLELESS`] (an enabled credential, no binding) the one 403
-/// `forbidden`, on each of the 28 `GET` routes and the 31 write routes,
+/// `forbidden`, on each of the 32 `GET` routes and the 37 write routes,
 /// with no header, each claim header alone and all at once; the tables and
 /// the audit chain's head unchanged. The control: `SEC`, the `adm_first`
 /// the headers name, reads every route with every header set as it reads

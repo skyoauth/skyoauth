@@ -7,8 +7,8 @@
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
 //! the egress allowlist, resource server, tenant assignment, resource
-//! action, checker and tenant bodies are this module's), and an instance
-//! `security_admin` sending them gets no 400 and no 401 (the control of
+//! action, checker, tenant, principal and service bodies are this
+//! module's), and an instance `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
 //! **The fixture** ([`stage`]), one fresh database per stage: the instance
@@ -23,7 +23,10 @@
 //! operator routes' target), the keysets of `a49_wire`'s `seed_keysets`, the
 //! egress allowlist entry `egr_x`, the resource server `rsrv_x` with the
 //! assignment `asgn_x` of `ten_a`, the action `act_x` and the checkers
-//! `chk_x`, `chk_y` and `chk_z` (`chk_z`'s set holding `ten_a`), and the pending
+//! `chk_x`, `chk_y` and `chk_z` (`chk_z`'s set holding `ten_a`), the
+//! workload principal `wld_x` of `ten_a` and its service principals
+//! `svc_x`, `svc_y` and `svc_z`, each with its service identity (`svc_z`'s
+//! audiences holding `rsrv_x`), and the pending
 //! operations `op_i1` (the
 //! instance's, by `adm_first`) and `op_a1` (`ten_a`'s, by `adm_trust_a`),
 //! `a49_wire`'s, seeded with its `seed_op`; an approve echoes the digest
@@ -73,7 +76,8 @@ use skyoauth_service::{
         EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_IDENTITY,
         INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR,
         OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
-        RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT,
+        PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
+        RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT,
         TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT,
         TENANTS, TRUST_SOURCE, TRUST_SOURCES,
     },
@@ -81,10 +85,10 @@ use skyoauth_service::{
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, EgressPurpose, KeyAlgorithm,
-            NewAudienceTenantAssignment, NewEgressAllowlistEntry, NewResourceAction,
-            NewResourceServer, NewResourceServerChecker, NewTenant, Profile, Status,
-            bootstrap_instance,
+            self, AdminRole, BootstrapRequest, EgressPurpose, JsonObject, KeyAlgorithm,
+            NewAudienceTenantAssignment, NewEgressAllowlistEntry, NewPrincipal, NewResourceAction,
+            NewResourceServer, NewResourceServerChecker, NewServiceIdentity, NewTenant,
+            PrincipalKind, Profile, Status, bootstrap_instance,
         },
     },
 };
@@ -173,6 +177,17 @@ pub(super) const CHECKERS: [(&str, u8); 3] = [("chk_x", 0x63), ("chk_y", 0x64), 
 /// The key of the checker the create registers ([`spki`]), which no seeded
 /// checker has.
 const NEW_CHECKER_KEY: u8 = 0x66;
+
+/// The seeded workload principal of `ten_a`, enabled at revision 1, which
+/// the principal `PATCH` disables.
+pub(super) const PRINCIPAL_ID: &str = "wld_x";
+
+/// The seeded service principals of `ten_a`, each with its service
+/// identity, enabled at revision 1: the one the service `PATCH` disables,
+/// the one [`RESOURCE_SERVER_ID`] is added to (no audience) and the one it
+/// is removed from (its one audience). Three, so that no write of one route
+/// moves another's revision.
+pub(super) const SERVICE_IDS: [&str; 3] = ["svc_x", "svc_y", "svc_z"];
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -350,6 +365,43 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
     .await
     .unwrap();
     assert_eq!(revision, 2, "{}", CHECKERS[2].0);
+    let principals = [(PRINCIPAL_ID, PrincipalKind::Workload)]
+        .into_iter()
+        .chain(SERVICE_IDS.map(|id| (id, PrincipalKind::Service)));
+    for (id, kind) in principals {
+        registry::test_support::create_principal(
+            &pool,
+            &NewPrincipal {
+                id: id.into(),
+                tenant_id: "ten_a".into(),
+                kind,
+                name: format!("a22-{id}"),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for (id, audiences) in [
+        (SERVICE_IDS[0], Vec::new()),
+        (SERVICE_IDS[1], Vec::new()),
+        (SERVICE_IDS[2], vec![RESOURCE_SERVER_ID.to_owned()]),
+    ] {
+        registry::test_support::create_service_identity(
+            &pool,
+            &NewServiceIdentity {
+                id: id.into(),
+                tenant_id: "ten_a".into(),
+                name: format!("a22-{id}"),
+                max_scopes: vec!["read".into()],
+                max_resource_constraints: JsonObject::new(),
+                resource_server_ids: audiences,
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
 
     let router = oneshot_router(&pool);
     let sec = credential_identity(&tls, SEC);
@@ -503,8 +555,12 @@ impl Case {
 /// would answer the tenant's `created_at`, the time of its seeding, which
 /// differs between the control's two stages), and the tenant create
 /// creates the disabled tenant `a22 new` (the server generates its ID and
-/// `secret_namespace`). Panics for a route it does not know: a new write
-/// route needs a case here.
+/// `secret_namespace`), and the principal routes create the workload
+/// principal `a22 new` or send [`PRINCIPAL_ID`] the short disable, and the
+/// service routes create the service `a22-new`, send `svc_x` the short
+/// disable, add [`RESOURCE_SERVER_ID`] to `svc_y` and remove it from
+/// `svc_z` ([`SERVICE_IDS`]). Panics for a route it does not know: a new
+/// write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -660,6 +716,48 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
         TENANT => (
             route.replace("{tenant}", "ten_b"),
             json!({"status": "disabled", "expected_revision": 2}).to_string(),
+        ),
+        // The tenant routes of a principal and a service identity: the
+        // body names no tenant and no ID.
+        PRINCIPALS => (
+            route.replace("{tenant}", tenant),
+            json!({"name": "a22 new", "status": "enabled"}).to_string(),
+        ),
+        PRINCIPAL => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{principal}", PRINCIPAL_ID),
+            json!({"status": "disabled", "expected_revision": 1}).to_string(),
+        ),
+        SERVICES => (
+            route.replace("{tenant}", tenant),
+            json!({
+                "name": "a22-new",
+                "max_scopes": ["read"],
+                "max_resource_constraints": {},
+                "resource_server_ids": [],
+                "status": "enabled",
+            })
+            .to_string(),
+        ),
+        SERVICE => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{service}", SERVICE_IDS[0]),
+            json!({"status": "disabled", "expected_revision": 1}).to_string(),
+        ),
+        SERVICE_AUDIENCES => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{service}", SERVICE_IDS[1]),
+            json!({"resource_server_id": RESOURCE_SERVER_ID, "expected_revision": 1}).to_string(),
+        ),
+        SERVICE_AUDIENCE => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{service}", SERVICE_IDS[2])
+                .replace("{rs}", RESOURCE_SERVER_ID),
+            json!({"expected_revision": 1}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };
@@ -898,10 +996,12 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// cases are well-formed), and its toggle is the 202 of a pending
 /// operation, its egress create the 201 of an entry and its tenant create
 /// the 201 of a tenant whose ID and `secret_namespace` the server
-/// generated (the same in both stages, from the same sequential IDs); the five tenant
-/// routes it is refused (the requester's cancel, the keyset and trust source
-/// writes) are the same control for `ten_a`'s `trust_admin` ([`TRUST_A`]) on a
-/// fresh stage each, and reach the handler (no 400, 401 or 403). Not every answer
+/// generated (the same in both stages, from the same sequential IDs); the eleven tenant
+/// routes it is refused (the requester's cancel, the keyset, trust source,
+/// principal and service writes) are the same control for `ten_a`'s
+/// `trust_admin` ([`TRUST_A`]) on a fresh stage each (a principal's answer
+/// modulo its `created_at`), and reach the handler (no 400, 401 or 403), the
+/// principal and service writes applying. Not every answer
 /// is a success: the tenant approve of `op_a1` is a 500 `server_error`,
 /// because the seeded `op_a1` has the kind `trust_source_create` and a plan
 /// of another shape (`a49_wire`'s `plan`: a requester and a marker), which
@@ -928,10 +1028,10 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     }
 
     // The tenant routes the instance `security_admin` is refused (403: the
-    // requester's cancel, the keyset and trust source writes) need the
-    // tenant's `trust_admin`: the same control for `ten_a`'s ([`TRUST_A`],
-    // the requester of `op_a1`) on a fresh stage of its own, which reaches
-    // the handler, with and without the headers.
+    // requester's cancel, the keyset, trust source, principal and service
+    // writes) need the tenant's `trust_admin`: the same control for
+    // `ten_a`'s ([`TRUST_A`], the requester of `op_a1`) on a fresh stage of
+    // its own, which reaches the handler, with and without the headers.
     let mut trusted = Vec::new();
     for headers in [Vec::new(), claim_headers(&TlsFixture::load())] {
         let stage = stage(Some(Arc::new(SequentialIds::new()))).await;
@@ -947,17 +1047,30 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     let (cases, plain) = &trusted[0];
     for ((case, plain), claimed) in cases.iter().zip(plain).zip(&trusted[1].1) {
         let what = format!("{} as ten_a's trust_admin", case.what());
+        // A principal's answer carries its `created_at`: the time of the
+        // create, or of the stage's seeding, which differs between the two
+        // stages.
+        let (plain, claimed) = if [PRINCIPALS, PRINCIPAL].contains(&case.route) {
+            (&created_at_masked(plain), &created_at_masked(claimed))
+        } else {
+            (plain, claimed)
+        };
         same_answer_modulo_date(plain, claimed)
             .unwrap_or_else(|diff| panic!("{what}: the headers changed the answer:\n{diff}"));
         // The answer of the handler the request reached, per route: the
         // `trust_admin`'s cancel of its own `op_a1`, the keyset and trust
         // source creations and the keyset version's disable applied, and
         // the disable of `tsrc_a1`, a source the stage does not seed, the
-        // handler's 404 (where the instance `security_admin` is the 403).
+        // handler's 404 (where the instance `security_admin` is the 403);
+        // the principal and service writes applied.
         let (status, member, value) = match case.route {
             TENANT_CANCEL => (StatusCode::OK, "outcome", "cancelled"),
-            KEYSET_VERSIONS | TRUST_SOURCES => (StatusCode::CREATED, "result", "applied"),
-            KEYSET_VERSION => (StatusCode::OK, "result", "applied"),
+            KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES => {
+                (StatusCode::CREATED, "result", "applied")
+            }
+            KEYSET_VERSION | PRINCIPAL | SERVICE | SERVICE_AUDIENCES | SERVICE_AUDIENCE => {
+                (StatusCode::OK, "result", "applied")
+            }
             TRUST_SOURCE => (StatusCode::NOT_FOUND, "error", "not_found"),
             route => panic!("a trusted route without an expected answer: {route}"),
         };
@@ -1003,9 +1116,10 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
 }
 
 /// `answer` with the digits of its one `created_at` overwritten by ones (so
-/// that the body stays JSON): a tenant create's answer carries the time of
-/// the write, the one value that differs between two stages sending the same
-/// request. Every other byte of the body stays as sent, so the comparison
+/// that the body stays JSON): a tenant create's or a principal create's
+/// answer carries the time of the write, and a principal update's the time
+/// of the stage's seeding, the one value that differs between two stages
+/// sending the same request. Every other byte of the body stays as sent, so the comparison
 /// stays byte for byte (member order and length included).
 fn created_at_masked(answer: &Answer) -> Answer {
     const MEMBER: &[u8] = b"\"created_at\":";
@@ -1026,13 +1140,20 @@ fn created_at_masked(answer: &Answer) -> Answer {
 
 /// The write routes of the tenant's `trust_admin` that the instance
 /// `security_admin` is refused (module docs of `admin_http`): the requester's
-/// cancel, the keyset version writes and the trust source writes.
-const TRUSTED_ROUTES: [&str; 5] = [
+/// cancel, the keyset version writes, the trust source writes and the
+/// principal and service writes.
+const TRUSTED_ROUTES: [&str; 11] = [
     TENANT_CANCEL,
     KEYSET_VERSIONS,
     KEYSET_VERSION,
     TRUST_SOURCES,
     TRUST_SOURCE,
+    PRINCIPALS,
+    PRINCIPAL,
+    SERVICES,
+    SERVICE,
+    SERVICE_AUDIENCES,
+    SERVICE_AUDIENCE,
 ];
 
 /// The refusals of the claim-header test on `stage`: each class's one 401
