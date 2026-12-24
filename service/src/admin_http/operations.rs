@@ -241,7 +241,8 @@ fn decodes_to_utf8(query: &str) -> bool {
 /// read (`keysets`), the trust sources list (`sources`), the egress
 /// allowlist list (`egress`), the resource server list
 /// (`resource_servers`), the tenant assignment list (`assignments`), the
-/// resource action list (`actions`) and the checker list (`checkers`).
+/// resource action list (`actions`), the checker list (`checkers`) and the
+/// tenant list (`tenants`).
 pub(super) fn list_query(params: ListParams) -> Result<ListQuery, AdminHttpError> {
     let ListParams { raw, parsed } = params;
     if !raw.as_deref().is_none_or(decodes_to_utf8) {
@@ -324,20 +325,40 @@ pub(super) async fn read_as(
     scope: OperatorScope<'_>,
     role: AdminRole,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
+    read_as_one_of(state, peer, &[(scope, role)]).await
+}
+
+/// [`read_as`] over a set of roles, the read class of a route that more
+/// than one role may read (the tenant read, `tenants`; proposal
+/// `docs/proposals/workload-admin-routes.md`, "The tenant read class",
+/// OQ-WR-6): the caller holds an enabled binding of one of `roles`, each a
+/// role in its scope, as [`authorize_operator`] finds it (a binding on a
+/// disabled tenant counts: it reads no tenant row). The anchored check
+/// first ([`bounded_read`]), then the bindings in the order given, the
+/// first hit ending the lookup, then 401 for a credential that
+/// authenticates no one and 403 for a usable one with none of them, all
+/// before any row is read.
+pub(super) async fn read_as_one_of(
+    state: &AdminState,
+    peer: &AdminPeer,
+    roles: &[(OperatorScope<'_>, AdminRole)],
+) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
     // The anchor (in `bounded_read`) before the binding, which could answer
     // 200 or 403.
     let mut transaction = bounded_read(state, peer).await?;
-    let request = OperatorRequest {
-        public_identity: peer.public_identity(),
-        scope,
-        role,
-    };
-    if authorize_operator(&mut *transaction, &request)
-        .await
-        .map_err(store)?
-        .is_some()
-    {
-        return Ok(transaction);
+    for (scope, role) in roles {
+        let request = OperatorRequest {
+            public_identity: peer.public_identity(),
+            scope: *scope,
+            role: *role,
+        };
+        if authorize_operator(&mut *transaction, &request)
+            .await
+            .map_err(store)?
+            .is_some()
+        {
+            return Ok(transaction);
+        }
     }
     Err(refusal(&mut transaction, peer).await)
 }

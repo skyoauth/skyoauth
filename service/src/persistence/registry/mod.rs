@@ -551,6 +551,9 @@ pub(crate) use recovery::recovery_key;
 // Crate-private: `crate::admin::egress` calls them from its audited,
 // authorized writes; tests reach them through `test_support`.
 pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry};
+// Crate-private: the admin API's tenant object reads the policy's two
+// mirrors with it (S10a-5).
+pub(crate) use instance::get_tenant_policy_mirrors;
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,
     AudienceTenantAssignmentChanges, BindingProfile, EgressAllowlistEntry, EgressPurpose,
@@ -636,6 +639,8 @@ pub(crate) use audience::{
 };
 pub(crate) use grant::lock_principal_bindings_shared;
 pub(crate) use tenant::lock_principal_shared;
+// Crate-private: the admin API's tenant list reads with it (S10a-5).
+pub(crate) use tenant::{TenantPage, list_tenant_page};
 pub use trust::{
     IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
     count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,

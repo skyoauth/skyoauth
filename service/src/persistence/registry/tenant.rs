@@ -1,7 +1,8 @@
 //! Tenants and principals (`0002`), with the revisions `0007` adds.
 
-use sqlx::PgExecutor;
+use sqlx::{PgConnection, PgExecutor};
 
+use super::trust::within;
 use super::{
     NewPrincipal, NewTenant, Page, Principal, PrincipalPatch, RegistryError, Status, Tenant,
     TenantPatch, compare_and_set, list_page, micros, tenant_compare_and_set, updated,
@@ -78,6 +79,89 @@ pub async fn list_tenants<'e>(
         .bind(i64::from(page.limit()))
         .fetch_all(executor)
         .await?)
+}
+
+/// The tenants [`list_tenant_page`] fetched, by ID, and whether a tenant
+/// follows the last of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TenantPage {
+    pub(crate) tenants: Vec<Tenant>,
+    /// A further tenant exists after the last one fetched: the fetch was
+    /// cut by its budget, or it is full and one follows. Never set on an
+    /// empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_tenant_page`]: the tenants after the ID `$1`
+/// (`NULL`: from the first), at most `$2`, by ID byte-wise, each row only
+/// its ID and its size: the length in bytes of the row as PostgreSQL writes
+/// it as a JSON object (`row_to_json` of every column of [`Tenant`], its
+/// creation time as integer microseconds, as the admin API's tenant object
+/// writes it), plus the length of its ID as a JSON string. An estimate, as
+/// the resource server probe's is: it only bounds what is fetched. A
+/// tenant's `name` has no length bound in the schema (`0002` checks only
+/// that it is not empty).
+const TENANT_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    tenant_columns!(),
+    " FROM tenant WHERE ($1::text IS NULL OR id > $1 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $2) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_tenant_page`]: every column of the tenants whose IDs
+/// are in `$1`, by ID byte-wise, read as [`get_tenant`] reads one.
+const TENANT_ROWS: &str = concat!(
+    "SELECT ",
+    tenant_columns!(),
+    " FROM tenant WHERE id = ANY($1) ORDER BY id COLLATE \"C\""
+);
+
+/// The leading tenants by ID byte-wise (the order and cursor of
+/// [`list_tenants`]) that a page of the admin API may hold, each row whole:
+/// at most `page.limit()`, and while the running sum of their sizes as
+/// [`TENANT_PROBE`] estimates them stays at most `fetch_budget`, but always
+/// the first, whatever its size. [`TenantPage::more`] says whether a tenant
+/// follows the last one fetched. The estimate only bounds what is fetched;
+/// the admin API measures each object as it writes it and leaves out the
+/// trailing ones that would take the page body over its budget.
+///
+/// Two statements on `connection`: [`TENANT_PROBE`] reads the IDs and sizes
+/// of up to `page.limit() + 1` tenants (the extra one only says whether
+/// more follow), and [`TENANT_ROWS`] then the fetched ones by ID. The
+/// caller runs both in one `REPEATABLE READ` transaction to read one
+/// snapshot (the admin API's tenant list does). Takes no lock and writes
+/// nothing.
+pub(crate) async fn list_tenant_page(
+    connection: &mut PgConnection,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<TenantPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(TENANT_PROBE)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(TenantPage {
+            tenants: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let tenants = sqlx::query_as(TENANT_ROWS)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(TenantPage {
+        tenants,
+        more: taken < probe.len(),
+    })
 }
 
 /// Changes the columns set in `patch` of the tenant `id` at
@@ -251,4 +335,41 @@ pub async fn list_principals<'e>(
     .bind(i64::from(page.limit()))
     .fetch_all(executor)
     .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TENANT_PROBE, TENANT_ROWS, micros};
+
+    /// The tenant probe measures each row as the resource server probe
+    /// does, over every column of `Tenant`, after the cursor `$1` byte-wise,
+    /// at most `$2`; the rows statement reads the probed IDs, every column
+    /// as `get_tenant` reads it, in the same order.
+    #[test]
+    fn the_tenant_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            TENANT_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{TENANT_PROBE}"
+        );
+        assert!(
+            TENANT_PROBE.contains(concat!(
+                "(SELECT ",
+                tenant_columns!(),
+                " FROM tenant WHERE ($1::text IS NULL OR id > $1 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $2) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{TENANT_PROBE}"
+        );
+        assert_eq!(
+            TENANT_ROWS,
+            concat!(
+                "SELECT ",
+                tenant_columns!(),
+                " FROM tenant WHERE id = ANY($1) ORDER BY id COLLATE \"C\""
+            )
+        );
+    }
 }

@@ -757,7 +757,9 @@
 //!   takes it from its caller, which must generate it, never accept it from
 //!   a request. This is interim (lead decision, 2026-11-24):
 //!   [`workload::create_tenant`] must not be exposed on any HTTP surface
-//!   until an IR-034 generator or ID kind is ruled.
+//!   until an IR-034 generator or ID kind is ruled. The admin HTTP layer
+//!   serves the tenant's update and disable only (S10a-5;
+//!   [`crate::admin_http`], "Tenants").
 //! - The checker's key form: [`workload::create_resource_server_checker`]
 //!   and a rotation through [`workload::update_resource_server_checker`]
 //!   take the key's DER `SubjectPublicKeyInfo` and derive

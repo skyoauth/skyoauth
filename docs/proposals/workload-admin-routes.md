@@ -663,7 +663,10 @@ version reads count it (`authorize_operator` reads no tenant row,
 `registry/operator.rs`:783-800). The tests take a role eligible for the
 tenant's metadata alone, a `client_admin` of `{tenant}`: 200 on the
 tenant read and 403 on a `trust_admin` read of the same tenant (S10a-5),
-and 403 on the tenant egress read (its follow-up).
+and 403 on the tenant egress read (its follow-up). **Built (S10a-5):**
+the helper is `read_as_one_of`, which `read_as` now calls with one role;
+the tenant read passes instance `security_admin` first, then the four
+tenant roles of `{tenant}`.
 
 ## Slice plan
 
@@ -953,7 +956,10 @@ ruling where there is one.
   `expected_revision` only, through the object's `disable_*` writer;
   S10-0 adds them to API-157's exception. **Decided for checkers (S10a-4,
   confirmed by the lead):** no short form; the full body with a null key is
-  already minimal.
+  already minimal. **Decided for tenants (S10a-5, confirmed by the
+  lead):** the short form, through
+  `disable_tenant` (the full body must name the stored name, so a disable
+  would otherwise need the tenant read first).
 
 ## Not verified
 

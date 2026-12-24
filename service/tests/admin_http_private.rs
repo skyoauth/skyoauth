@@ -509,6 +509,7 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "assignments.rs",
         "actions.rs",
         "checkers.rs",
+        "tenants.rs",
         "objects.rs",
         "mod.rs",
     ] {

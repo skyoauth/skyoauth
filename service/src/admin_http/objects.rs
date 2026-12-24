@@ -3,9 +3,9 @@
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
 //! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does, and, since S10a-1 to S10a-4, a resource server, an
-//! audience tenant assignment, a resource action and a checker, which no
-//! approval returns (their writes are never gated); a keyset's versions
+//! direct write does, and, since S10a-1 to S10a-5, a resource server, an
+//! audience tenant assignment, a resource action, a checker and a tenant,
+//! which no approval returns (their writes are never gated); a keyset's versions
 //! read lists each version as the same [`KeysetVersionObject`], and each
 //! single-object read answers its row as the same type its writes answer.
 //! The registry models derive no `Serialize`, so each body is built here,
@@ -34,7 +34,7 @@ use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject,
     PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
-    ResourceServerChecker, ServiceGrant, TrustKeysetVersion, TrustKeysetVersionSummary,
+    ResourceServerChecker, ServiceGrant, Tenant, TrustKeysetVersion, TrustKeysetVersionSummary,
     TrustSource,
 };
 use crate::trust::DisabledSource;
@@ -597,6 +597,54 @@ impl From<ResourceServerChecker> for CheckerObject {
 
 impl CheckerObject {
     /// The checker's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A tenant: every column of its row, then the two read-only mirrors of
+/// the instance security policy every answer of a tenant carries
+/// (public-api, the `/admin/v1/tenants/{tenant}` row), read from the policy
+/// row with the tenant ([`TenantObject::new`]). `secret_namespace` is the
+/// stored opaque value, which no write body names.
+#[derive(Debug, Serialize)]
+pub(super) struct TenantObject {
+    id: String,
+    name: String,
+    secret_namespace: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch.
+    created_at: i64,
+    revision: i64,
+    single_actor_mode: bool,
+    widening_second_approver: bool,
+}
+
+impl TenantObject {
+    /// The tenant `tenant` with the policy's `(single_actor_mode,
+    /// widening_second_approver)`, as
+    /// [`get_tenant_policy_mirrors`](crate::persistence::registry::get_tenant_policy_mirrors)
+    /// reads them. A creation time an `i64` of microseconds cannot hold is
+    /// [`RegistryError::UnreadableTimestamp`]: a 500, as for every object's
+    /// time.
+    pub(super) fn new(
+        tenant: Tenant,
+        (single_actor_mode, widening_second_approver): (bool, bool),
+    ) -> Result<Self, RegistryError> {
+        let created_at = microseconds(tenant.created_at, "tenant", "created_at", &tenant.id)?;
+        Ok(Self {
+            id: tenant.id,
+            name: tenant.name,
+            secret_namespace: tenant.secret_namespace,
+            status: tenant.status.as_str(),
+            created_at,
+            revision: tenant.revision,
+            single_actor_mode,
+            widening_second_approver,
+        })
+    }
+
+    /// The tenant's ID, a page's cursor.
     pub(super) fn id(&self) -> &str {
         &self.id
     }
