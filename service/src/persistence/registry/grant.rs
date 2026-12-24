@@ -543,6 +543,130 @@ pub(crate) async fn list_service_identity_page(
     })
 }
 
+/// The condition that the binding row named `$binding` (a table name or an
+/// alias) has the rows it depends on besides its tenant: its trust source
+/// (the same tenant and ID) and its workload principal (the same tenant and
+/// ID, kind `workload`), each read, not inferred from the binding's
+/// composite foreign keys, so that a binding written past them (a
+/// replica-mode session, a restore) is not there for the admin API. The
+/// one text of the single read's check
+/// ([`check_tenant_child`](super::check_tenant_child) for
+/// [`TenantChild::Binding`](super::TenantChild::Binding)) and of
+/// [`list_principal_binding_page`]'s statements, so a binding the read
+/// answers 404 is never listed, nor the other way round.
+macro_rules! has_binding_parents {
+    ($binding:literal) => {
+        concat!(
+            " AND EXISTS (SELECT 1 FROM trust_source AS s WHERE s.tenant_id = ",
+            $binding,
+            ".tenant_id AND s.id = ",
+            $binding,
+            ".trust_source_id) AND EXISTS (SELECT 1 FROM principal AS p WHERE p.tenant_id = ",
+            $binding,
+            ".tenant_id AND p.id = ",
+            $binding,
+            ".workload_principal_id AND p.kind = 'workload')"
+        )
+    };
+}
+pub(super) use has_binding_parents;
+
+/// The principal bindings of one tenant [`list_principal_binding_page`]
+/// fetched, by ID, and whether one follows the last of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrincipalBindingPage {
+    pub(crate) bindings: Vec<PrincipalBinding>,
+    /// A further binding of the tenant, with its trust source and its
+    /// workload principal, exists after the last one fetched: the fetch was
+    /// cut by its budget, or it is full and one follows. Never set on an
+    /// empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_principal_binding_page`]: the bindings of the tenant
+/// `$1` that have their trust source and their workload principal
+/// ([`has_binding_parents!`]), after the ID `$2` (`NULL`: from the first),
+/// at most `$3`, by ID byte-wise, each row only its ID and its size: the
+/// length in bytes of the row as PostgreSQL writes it as a JSON object
+/// (`row_to_json` of every column of [`PrincipalBinding`], so the members
+/// of the admin API's binding object, by the same names), plus the length
+/// of its ID as a JSON string, as the resource server probe measures a
+/// resource server. An estimate: it only bounds what is fetched (a
+/// binding's `claim_match_policy` has no bound of its own in the database,
+/// only the write's 64 KiB body bounds it). No row's `jsonb` reaches the
+/// caller.
+const BINDING_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    binding_columns!(),
+    " FROM principal_binding WHERE tenant_id = $1",
+    has_binding_parents!("principal_binding"),
+    " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_principal_binding_page`]: every column of the
+/// bindings of the tenant `$2` whose IDs are in `$1` and that have their
+/// trust source and their workload principal, by ID byte-wise, read as
+/// [`get_principal_binding`] reads one.
+const BINDING_ROWS: &str = concat!(
+    "SELECT ",
+    binding_columns!(),
+    " FROM principal_binding WHERE id = ANY($1) AND tenant_id = $2",
+    has_binding_parents!("principal_binding"),
+    " ORDER BY id COLLATE \"C\""
+);
+
+/// The leading principal bindings of the tenant `tenant_id` by ID
+/// byte-wise that a page of the admin API may hold, each with its trust
+/// source and its workload principal ([`has_binding_parents!`]: one
+/// written past its foreign keys is not listed): at most `page.limit()`,
+/// and while the running sum of their sizes as [`BINDING_PROBE`] estimates
+/// them stays at most `fetch_budget`, but always the first, whatever its
+/// size, as the admin API's other pages read theirs.
+/// [`PrincipalBindingPage::more`] says whether one follows the last one
+/// fetched. A tenant with none, or one that does not exist, is an empty
+/// page: the caller checks the tenant. A stored `claim_match_policy` is an
+/// object of strings (the `0004` check), so every row decodes.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// binding list does). Takes no lock and writes nothing.
+pub(crate) async fn list_principal_binding_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<PrincipalBindingPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(BINDING_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(PrincipalBindingPage {
+            bindings: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let bindings = sqlx::query_as(BINDING_ROWS)
+        .bind(&ids)
+        .bind(tenant_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(PrincipalBindingPage {
+        bindings,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of a service identity of `tenant_id` at
 /// `expected_revision` and advances its revision by one. Its audiences are
 /// unchanged.
@@ -1002,7 +1126,53 @@ pub(crate) async fn remove_service_grant_resource_server<'e>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SERVICE_IDENTITY_PROBE, SERVICE_IDENTITY_ROWS};
+    use super::{BINDING_PROBE, BINDING_ROWS, SERVICE_IDENTITY_PROBE, SERVICE_IDENTITY_ROWS};
+
+    /// The binding probe measures each row as the resource server probe
+    /// does, over every column of `PrincipalBinding`, of the bindings of the
+    /// one tenant `$1` with their trust source and workload principal after
+    /// the cursor `$2` byte-wise, at most `$3`; the rows statement reads the
+    /// probed IDs of that tenant, with the same condition, every column as
+    /// `get_principal_binding` reads one, in the same order.
+    #[test]
+    fn the_binding_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            BINDING_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{BINDING_PROBE}"
+        );
+        assert!(
+            BINDING_PROBE.contains(concat!(
+                "(SELECT ",
+                binding_columns!(),
+                " FROM principal_binding WHERE tenant_id = $1",
+                has_binding_parents!("principal_binding"),
+                " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{BINDING_PROBE}"
+        );
+        assert_eq!(
+            BINDING_ROWS,
+            concat!(
+                "SELECT ",
+                binding_columns!(),
+                " FROM principal_binding WHERE id = ANY($1) AND tenant_id = $2",
+                has_binding_parents!("principal_binding"),
+                " ORDER BY id COLLATE \"C\""
+            )
+        );
+        // The condition reads both parents of the named row.
+        assert_eq!(
+            has_binding_parents!("c"),
+            " AND EXISTS (SELECT 1 FROM trust_source AS s WHERE s.tenant_id = c.tenant_id \
+             AND s.id = c.trust_source_id) AND EXISTS (SELECT 1 FROM principal AS p \
+             WHERE p.tenant_id = c.tenant_id AND p.id = c.workload_principal_id \
+             AND p.kind = 'workload')"
+        );
+    }
 
     /// The service identity probe measures each row as the resource server
     /// probe does, over every column of `ServiceIdentity`, its audiences

@@ -977,6 +977,12 @@ admin_http/services.rs | use crate::admin::{ | update_service_identity | 1
 admin_http/services.rs | pub(super) async fn update( | update_service_identity | 1
 admin_http/services.rs | pub(super) async fn add_audience( | add_service_identity_resource_server | 1
 admin_http/services.rs | pub(super) async fn remove_audience( | remove_service_identity_resource_server | 1
+admin_http/bindings.rs | use crate::admin::{ | create_principal_binding | 1
+admin_http/bindings.rs | use crate::admin::{ | delete_principal_binding | 1
+admin_http/bindings.rs | use crate::admin::{ | update_principal_binding | 1
+admin_http/bindings.rs | pub(super) async fn create( | create_principal_binding | 1
+admin_http/bindings.rs | pub(super) async fn update( | update_principal_binding | 1
+admin_http/bindings.rs | pub(super) async fn delete( | delete_principal_binding | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1

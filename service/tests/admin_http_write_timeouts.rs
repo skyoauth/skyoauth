@@ -1105,8 +1105,9 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     // A workload principal of `ten_a` to disable; a resource server with an
     // assignment of `ten_a` of its own (the one of `rsrv_u` is disabled
     // above); services of `ten_a`: one to disable, one to give `rsrv_v`, one
-    // to take `rsrv_v` from (each at revision 1, as each request expects in
-    // both passes).
+    // to take `rsrv_v` from; a workload principal and a trust source of
+    // `ten_a` for the bindings: one to disable, one (disabled) to delete
+    // (each at revision 1, as each request expects in both passes).
     sqlx::raw_sql(
         "INSERT INTO principal (id, tenant_id, kind, name, status) \
            VALUES ('wld_t', 'ten_a', 'workload', 'wld-t', 'enabled'), \
@@ -1127,7 +1128,21 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
            ('svc_u', 'ten_a', 'svc-u', '[]', '{}', 'enabled'), \
            ('svc_w', 'ten_a', 'svc-w', '[]', '{}', 'enabled'); \
          INSERT INTO service_identity_resource_server (service_id, tenant_id, resource_server_id) \
-           VALUES ('svc_w', 'ten_a', 'rsrv_v')",
+           VALUES ('svc_w', 'ten_a', 'rsrv_v'); \
+         INSERT INTO principal (id, tenant_id, kind, name, status) \
+           VALUES ('wld_u', 'ten_a', 'workload', 'wld-u', 'enabled'); \
+         INSERT INTO trust_keyset (id, tenant_id, name, status) \
+           VALUES ('ks_t', 'ten_a', 'keyset-t', 'enabled'); \
+         INSERT INTO trust_source (id, tenant_id, name, kind, exact_issuer, jwks_keyset_id, \
+           audiences, algorithms, proof_bounds, assertion_profile, replay_mode, status) \
+           VALUES ('tsrc_t', 'ten_a', 'source-t', 'uploaded_jwks', 'https://issuer.example', \
+           'ks_t', '[\"a\"]', '[\"ES256\"]', '{}', 'reusable_jwt', 'reusable', 'enabled'); \
+         INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+           claim_match_policy, workload_principal_id, status) \
+           VALUES ('bnd_t', 'ten_a', 'bnd-t', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"t\"}', 'wld_u', 'enabled'), \
+           ('bnd_u', 'ten_a', 'bnd-u', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"u\"}', 'wld_u', 'disabled')",
     )
     .execute(&pool)
     .await
@@ -1163,7 +1178,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 37] = [
+    let cases: [(Method, &str, &str, String, Value); 40] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1446,6 +1461,32 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_TRUST,
             "/admin/v1/tenants/ten_a/services/svc_w/audiences/rsrv_v".to_owned(),
             json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::BINDINGS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/bindings".to_owned(),
+            json!({
+                "name": "bnd-new", "trust_source_id": "tsrc_t",
+                "profile": "generic_production", "claim_match_policy": {"sub": "n"},
+                "workload_principal_id": "wld_u", "status": "enabled",
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::BINDING,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/bindings/bnd_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::BINDING,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/bindings/bnd_u".to_owned(),
+            json!({"expected_revision": 1, "acknowledge_widening": true}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

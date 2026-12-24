@@ -3,6 +3,7 @@
 
 use sqlx::{PgConnection, PgExecutor};
 
+use super::grant::has_binding_parents;
 use super::trust::within;
 use super::{
     NewPrincipal, NewTenant, Page, Principal, PrincipalPatch, RegistryError, Status, Tenant,
@@ -340,7 +341,7 @@ pub async fn list_principals<'e>(
 
 /// Checks that the tenant `id` exists ([`RegistryError::NotFound`]
 /// otherwise), reading no column of its row. Takes no lock: the admin API's
-/// principal and service routes check the path's tenant with this after
+/// principal, service and binding routes check the path's tenant with this after
 /// the caller's role and before they read or write under it (a list
 /// before its page, a create before its library call), and a tenant is
 /// never deleted. A binding names an existing tenant through its foreign
@@ -365,13 +366,17 @@ pub(crate) enum TenantChild {
     Principal,
     /// A service identity.
     ServiceIdentity,
+    /// A principal binding.
+    Binding,
 }
 
 impl TenantChild {
     /// The statement of [`check_tenant_child`]: one row of the child's table
     /// whose ID is `$1` and whose tenant is `$2`, joined with that tenant's
     /// row and, for a service identity, with its service principal (the same
-    /// tenant and ID, kind `service`), no column of any.
+    /// tenant and ID, kind `service`), for a principal binding with its trust
+    /// source and its workload principal (the condition the binding list
+    /// reads too, `has_binding_parents!`), no column of any.
     const fn statement(self) -> &'static str {
         match self {
             Self::Principal => {
@@ -383,20 +388,27 @@ impl TenantChild {
                  JOIN principal AS p ON p.tenant_id = c.tenant_id AND p.id = c.id \
                  AND p.kind = 'service' WHERE c.id = $1 AND c.tenant_id = $2"
             }
+            Self::Binding => concat!(
+                "SELECT 1 FROM principal_binding AS c JOIN tenant AS t ON t.id = c.tenant_id \
+                 WHERE c.id = $1 AND c.tenant_id = $2",
+                has_binding_parents!("c")
+            ),
         }
     }
 }
 
 /// Checks that the row `id` of `child`'s table exists, is of the tenant
 /// `tenant_id` (and, for a principal, is a workload or service principal; a
-/// service identity has its service principal), and that this tenant exists
+/// service identity has its service principal; a principal binding has its
+/// trust source and its workload principal), and that this tenant exists
 /// ([`RegistryError::NotFound`] otherwise, the same for each), reading no
-/// column of any row. The tenant and the service principal are joined, not
-/// inferred from the child's foreign keys: a row written past a key (a
-/// replica-mode session, a restore) names a row that is not there. So it
-/// stands for [`check_tenant_row`] too. Takes no lock: a child's tenant and
-/// a principal's kind are immutable (`0002`, `0004`), and the writes read
-/// the row again.
+/// column of any row. The tenant and the other rows are read, not inferred
+/// from the child's foreign keys: a row written past a key (a replica-mode
+/// session, a restore) names a row that is not there. So it stands for
+/// [`check_tenant_row`] too. Takes no lock: a child's tenant, a principal's
+/// kind and a binding's trust source and workload principal are immutable
+/// (`0002`, `0004`), no route deletes a tenant, a principal or a trust
+/// source, and the writes read the row again.
 pub(crate) async fn check_tenant_child<'e>(
     executor: impl PgExecutor<'e>,
     child: TenantChild,
@@ -498,7 +510,10 @@ pub(crate) async fn list_principal_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{PRINCIPAL_PROBE, PRINCIPAL_ROWS, TENANT_PROBE, TENANT_ROWS, TenantChild, micros};
+    use super::{
+        PRINCIPAL_PROBE, PRINCIPAL_ROWS, TENANT_PROBE, TENANT_ROWS, TenantChild,
+        has_binding_parents, micros,
+    };
 
     /// The principal probe measures each row as the tenant probe does, over
     /// every column of `Principal`, of the workload and service principals
@@ -536,11 +551,16 @@ mod tests {
     }
 
     /// Each child check joins the tenant row and binds the child's ID first;
-    /// a principal's leaves out the human kind, and a service identity's
-    /// joins its service principal.
+    /// a principal's leaves out the human kind, a service identity's joins
+    /// its service principal, and a binding's reads its trust source and its
+    /// workload principal by the binding list's condition.
     #[test]
     fn a_tenant_child_check_joins_its_tenant() {
-        for child in [TenantChild::Principal, TenantChild::ServiceIdentity] {
+        for child in [
+            TenantChild::Principal,
+            TenantChild::ServiceIdentity,
+            TenantChild::Binding,
+        ] {
             let statement = child.statement();
             assert!(
                 statement.contains(" AS c JOIN tenant AS t ON t.id = c.tenant_id "),
@@ -560,6 +580,14 @@ mod tests {
             " JOIN principal AS p ON p.tenant_id = c.tenant_id AND p.id = c.id \
              AND p.kind = 'service' "
         ));
+        assert_eq!(
+            TenantChild::Binding.statement(),
+            concat!(
+                "SELECT 1 FROM principal_binding AS c JOIN tenant AS t ON t.id = c.tenant_id \
+                 WHERE c.id = $1 AND c.tenant_id = $2",
+                has_binding_parents!("c")
+            )
+        );
     }
 
     /// The tenant probe measures each row as the resource server probe
