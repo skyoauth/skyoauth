@@ -159,6 +159,8 @@ pub(crate) enum ServerChild {
     Assignment,
     /// A resource action.
     Action,
+    /// A checker.
+    Checker,
 }
 
 impl ServerChild {
@@ -174,6 +176,11 @@ impl ServerChild {
             }
             Self::Action => {
                 "SELECT 1 FROM resource_action AS c \
+                 JOIN resource_server AS s ON s.id = c.resource_server_id \
+                 WHERE c.id = $1 AND c.resource_server_id = $2"
+            }
+            Self::Checker => {
+                "SELECT 1 FROM resource_server_checker AS c \
                  JOIN resource_server AS s ON s.id = c.resource_server_id \
                  WHERE c.id = $1 AND c.resource_server_id = $2"
             }
@@ -609,6 +616,93 @@ pub async fn list_resource_server_checkers<'e>(
     )
 }
 
+/// The checkers of one resource server [`list_checker_page`] fetched, by
+/// ID, each with its tenant set, and whether a checker of that server
+/// follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CheckerPage {
+    pub(crate) checkers: Vec<ResourceServerChecker>,
+    /// A further checker of the server exists after the last one fetched:
+    /// the fetch was cut by its budget, or it is full and one follows.
+    /// Never set on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_checker_page`]: the checkers of the resource server
+/// `$1` after the ID `$2` (`NULL`: from the first), at most `$3`, by ID
+/// byte-wise, each row only its ID and its size, measured as
+/// [`RESOURCE_SERVER_PROBE`] measures a resource server (`row_to_json` of
+/// every column of [`ResourceServerChecker`], its tenant set included,
+/// plus its ID as a JSON string). An estimate: it only bounds what is
+/// fetched.
+const CHECKER_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    checker_columns!(),
+    " FROM resource_server_checker WHERE resource_server_id = $1 \
+     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_checker_page`]: every column of the checkers of the
+/// resource server `$2` whose IDs are in `$1`, by ID byte-wise, each with
+/// its tenant set. Read strictly: a checker's columns are text (its key
+/// algorithm and status within their `CHECK`s, `0003`) and its tenant set
+/// text rows, so every stored row decodes.
+const CHECKER_ROWS: &str = concat!(
+    "SELECT ",
+    checker_columns!(),
+    " FROM resource_server_checker WHERE id = ANY($1) AND resource_server_id = $2 \
+     ORDER BY id COLLATE \"C\""
+);
+
+/// The leading checkers of the resource server `resource_server_id` by ID
+/// byte-wise that a page of the admin API may hold, each row whole with its
+/// tenant set: at most `page.limit()`, and while the running sum of their
+/// sizes as [`CHECKER_PROBE`] estimates them stays at most `fetch_budget`,
+/// but always the first, whatever its size, as [`list_assignment_page`]
+/// reads assignments. [`CheckerPage::more`] says whether a checker of the
+/// server follows the last one fetched. A server with no checker, or none
+/// that exists, is an empty page: the caller checks the server.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// checker list does). Takes no lock and writes nothing.
+pub(crate) async fn list_checker_page(
+    connection: &mut PgConnection,
+    resource_server_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<CheckerPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(CHECKER_PROBE)
+        .bind(resource_server_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(CheckerPage {
+            checkers: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let checkers = sqlx::query_as(CHECKER_ROWS)
+        .bind(&ids)
+        .bind(resource_server_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(CheckerPage {
+        checkers,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of a checker at `expected_revision` and
 /// advances its revision by one. Its tenant set is unchanged.
 pub(crate) async fn update_resource_server_checker<'e>(
@@ -872,9 +966,45 @@ pub(crate) async fn update_resource_action<'e>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTION_PROBE, ACTION_ROWS, ASSIGNMENT_PROBE, ASSIGNMENT_ROWS, RESOURCE_SERVER_PROBE,
-        RESOURCE_SERVER_ROWS, ServerChild,
+        ACTION_PROBE, ACTION_ROWS, ASSIGNMENT_PROBE, ASSIGNMENT_ROWS, CHECKER_PROBE, CHECKER_ROWS,
+        RESOURCE_SERVER_PROBE, RESOURCE_SERVER_ROWS, ServerChild,
     };
+
+    /// The checker probe measures each row as the resource server probe
+    /// does, over every column of `ResourceServerChecker`, its tenant set
+    /// included, of the one resource server `$1` after the cursor `$2`
+    /// byte-wise, at most `$3`; the rows statement reads the probed IDs of
+    /// that server, every column as stored, in the same order.
+    #[test]
+    fn the_checker_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            CHECKER_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{CHECKER_PROBE}"
+        );
+        assert!(
+            CHECKER_PROBE.contains(concat!(
+                "(SELECT ",
+                checker_columns!(),
+                " FROM resource_server_checker WHERE resource_server_id = $1 \
+                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{CHECKER_PROBE}"
+        );
+        assert!(CHECKER_PROBE.contains(" AS allowed_tenant_ids FROM "));
+        assert_eq!(
+            CHECKER_ROWS,
+            concat!(
+                "SELECT ",
+                checker_columns!(),
+                " FROM resource_server_checker WHERE id = ANY($1) AND resource_server_id = $2 \
+                 ORDER BY id COLLATE \"C\""
+            )
+        );
+    }
 
     /// The action probe measures each row as the resource server probe
     /// does, over every column of `ResourceAction`, of the one resource
@@ -925,6 +1055,12 @@ mod tests {
         assert_eq!(
             ServerChild::Action.statement(),
             "SELECT 1 FROM resource_action AS c \
+             JOIN resource_server AS s ON s.id = c.resource_server_id \
+             WHERE c.id = $1 AND c.resource_server_id = $2"
+        );
+        assert_eq!(
+            ServerChild::Checker.statement(),
+            "SELECT 1 FROM resource_server_checker AS c \
              JOIN resource_server AS s ON s.id = c.resource_server_id \
              WHERE c.id = $1 AND c.resource_server_id = $2"
         );

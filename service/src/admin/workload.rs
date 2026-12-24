@@ -1319,8 +1319,8 @@ pub async fn disable_audience_tenant_assignment(
 /// accepted form ([`crate::identity`], "One form per accepted algorithm")
 /// are [`AdminWriteError::PublicKey`], after the authorization and before
 /// any ID is generated; an identity another checker has is
-/// [`RegistryError::AlreadyExists`]. No HTTP route exposes this write yet
-/// (see the [`crate::admin`] module docs, "Not done here").
+/// [`RegistryError::AlreadyExists`]. Served by `POST
+/// /admin/v1/resource-servers/{rs}/checker-identities` (S10a-4).
 pub async fn create_resource_server_checker(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1420,8 +1420,8 @@ async fn write_checker(
 /// are kept. Key
 /// bytes that [`create_resource_server_checker`] refuses are
 /// [`AdminWriteError::PublicKey`], after the authorization and before the
-/// stored row is read. Its tenant set is unchanged. No HTTP route exposes
-/// this write yet, as [`create_resource_server_checker`].
+/// stored row is read. Its tenant set is unchanged. Served by `PATCH
+/// /admin/v1/resource-servers/{rs}/checker-identities/{checker}` (S10a-4).
 pub async fn update_resource_server_checker(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,

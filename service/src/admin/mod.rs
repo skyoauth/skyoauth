@@ -770,7 +770,10 @@
 //!   ([`crate::identity`], "One form per accepted algorithm"; the user,
 //!   2026-11-27), and only a valid key ("Key validity": canonical,
 //!   decodable, on the curve, not of small order), so one key has one
-//!   identity. Not done: no HTTP route exposes the checker writers yet.
+//!   identity. The admin HTTP layer serves the create, the update and the
+//!   tenant set writes (S10a-4; [`crate::admin_http`], "Checkers"); no
+//!   route serves [`workload::disable_resource_server_checker`], the
+//!   update's full body disabling without naming a stored value.
 //! - A service principal's credential: [`workload::create_service_principal`]
 //!   creates the principal and its service identity together
 //!   (identity-registry section 5.1; lead decision, 2026-11-24), and a
