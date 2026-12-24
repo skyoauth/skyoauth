@@ -3115,14 +3115,35 @@ pub async fn remove_service_grant_resource_server(
 /// The `0004` checks of a binding's `name`, with the refusal and the
 /// constraint name the insert or update would give, in their order: not
 /// empty, no space or control character (`[[:space:][:cntrl:]]` under the
-/// `"C"` collation, which is ASCII only), at most 2048 bytes.
+/// `"C"` collation: the ASCII space and Unicode's `Cc` category, the C1
+/// controls included), at most 2048 bytes.
 fn check_binding_name(name: &str) -> Result<(), AdminWriteError> {
     let constraint = if name.is_empty() {
         "principal_binding_name_check"
-    } else if name.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+    } else if name.chars().any(|c| c == ' ' || c.is_control()) {
         "principal_binding_name_no_space_check"
     } else if name.len() > 2048 {
         "principal_binding_name_octet_length_check"
+    } else {
+        return Ok(());
+    };
+    Err(RegistryError::Invariant {
+        kind: InvariantKind::Check,
+        constraint: Some(constraint),
+    }
+    .into())
+}
+
+/// The `0004` length checks of the two IDs a binding create names, with
+/// the constraint names the insert would give: at most 255 bytes each. A
+/// pending create reads them by ID, which would answer a longer one as a
+/// missing row ([`RegistryError::Invariant`] of a foreign key) where the
+/// insert's check comes first.
+fn check_binding_reference_ids(new: &BindingCreate) -> Result<(), AdminWriteError> {
+    let constraint = if new.trust_source_id.len() > 255 {
+        "principal_binding_trust_source_id_octet_length_check"
+    } else if new.workload_principal_id.len() > 255 {
+        "principal_binding_workload_principal_id_octet_length_check"
     } else {
         return Ok(());
     };
@@ -3147,8 +3168,9 @@ fn check_binding_name(name: &str) -> Result<(), AdminWriteError> {
 /// single-actor with a requester who also holds instance `security_admin`
 /// (`success_single_actor`), and goes pending otherwise. Then the tenant
 /// must exist and be enabled, and the policy must hold every predicate its
-/// profile requires ([`RegistryError::RequiredPredicate`]), before any ID
-/// is generated. Applied at once, the database checks the rest: a source
+/// profile requires ([`RegistryError::RequiredPredicate`]), and the two
+/// referenced IDs be at most 255 bytes (`check_binding_reference_ids`),
+/// before any ID is generated. Applied at once, the database checks the rest: a source
 /// and a workload principal of the same tenant
 /// (`principal_binding_trust_source_id_fkey`,
 /// `principal_binding_workload_principal_id_fkey`, so another tenant's or a
@@ -3173,6 +3195,7 @@ pub async fn create_principal_binding(
         let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
         validate_claim_match_policy(new.profile, &new.claim_match_policy)?;
+        check_binding_reference_ids(new)?;
         let new = NewPrincipalBinding {
             id: request.ids.new_id(IdKind::PrincipalBinding)?,
             tenant_id: tenant_id.into(),

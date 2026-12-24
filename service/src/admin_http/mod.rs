@@ -1410,7 +1410,11 @@
 //! and `binding_id`), then the bindings; a match in either is no proof
 //! that it is the lost create's. The outcome stays unknown: no automatic
 //! retry, and an operator's reconciliation before any new create, as for
-//! the tenant create.
+//! the tenant create. A gated `PATCH` or `DELETE` leaves the revision
+//! unchanged while pending, so after a lost answer the requester reads its
+//! open operations on the tenant path first, for one of that binding with
+//! the same expected revision (and, for an update, the same values), and
+//! only then the binding.
 //!
 //! **The update** (`PATCH .../bindings/{binding}`) takes exactly
 //! `{"name","profile","claim_match_policy","status","expected_revision"}`
@@ -1463,8 +1467,9 @@
 //! each stored `claim_match_policy` an object of strings, so every stored
 //! binding renders; with that check dropped by hand, a stored policy of
 //! another shape is 500 `server_error` on each of them, at a stale revision
-//! too, and fails, whole, a list page that would hold it (a page that
-//! ends before it is answered).
+//! too, and fails, whole, a list page whose fetch budget selects it, one
+//! the response would then trim included (a page that ends before the
+//! fetch reaches it is answered).
 //!
 //! **The reads** (`GET .../bindings` and `GET .../bindings/{binding}`,
 //! [`BINDING_READ_ROUTES`]) read in one `REPEATABLE READ`, `READ ONLY`

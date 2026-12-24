@@ -785,7 +785,12 @@ codes and their statuses are the admin wire error catalogue's,
   applied, and with the gate off a create renamed or deleted before the
   replay is replayed as a second binding
   (`a_name_only_hints_at_a_lost_create`, in
-  `service/tests/admin_http_bindings.rs`). A keyset version create is another exception: it has no
+  `service/tests/admin_http_bindings.rs`). A gated binding `PATCH` or
+  `DELETE` leaves the revision unchanged while it is pending, so after a
+  lost answer to one the requester first reads its open operations on the
+  tenant path for one of that binding with the same expected revision
+  (and, for an update, the same values), which means do not repeat it, and
+  only then reads the binding. A keyset version create is another exception: it has no
   natural key, and the client reconciles by `fingerprint`, `effective_at` and
   `expires_at` from the keyset's versions read, the `GET` of the keyset
   versions row, whose elements carry all three (S4 write router open task

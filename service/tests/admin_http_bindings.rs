@@ -1949,7 +1949,8 @@ async fn a_bad_name_is_refused_before_the_gate() {
         set_policy(&pool, gate, false).await;
         let before = snapshot(&pool).await;
         for name in [
-            "", "a b", "a\tb", "a\nb", "a\u{b}b", "a\u{1}b", "a\u{7f}", &long,
+            "", "a b", "a\tb", "a\nb", "a\u{b}b", "a\u{1}b", "a\u{7f}", "a\u{85}b", "a\u{9f}",
+            &long,
         ] {
             for acknowledged in [true, false] {
                 let strip = |body: Value| {
@@ -1968,6 +1969,23 @@ async fn a_bad_name_is_refused_before_the_gate() {
         }
         assert_eq!(snapshot(&pool).await, before);
     }
+    // A referenced ID over 255 bytes is 400, as the insert's check; one of
+    // 255 bytes that names nothing is 409: the same with the gate on or off.
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        let before = snapshot(&pool).await;
+        for member in ["trust_source_id", "workload_principal_id"] {
+            for (length, status, code) in [
+                (256, StatusCode::BAD_REQUEST, "invalid_request"),
+                (255, StatusCode::CONFLICT, "conflict"),
+            ] {
+                let body = with(create("fresh"), member, json!("x".repeat(length)));
+                let answer = post(&router, KEY_TRUST, &list_uri("ten_a"), &body).await;
+                assert_error(&answer, status, code);
+            }
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
     set_policy(&pool, true, false).await;
     for name in ["n".repeat(2048), "a\u{a0}b".to_owned()] {
         let answer = post(&router, KEY_TRUST, &list_uri("ten_a"), &create(&name)).await;
@@ -1975,6 +1993,44 @@ async fn a_bad_name_is_refused_before_the_gate() {
         let answer = patch(&router, KEY_TRUST, &uri, &replace(&name)).await;
         assert_status(&answer, StatusCode::ACCEPTED);
     }
+    db.drop([pool]).await;
+}
+
+/// The name check agrees with the database's, character by character over
+/// U+0001 to U+00A0 (U+0000 is not `text`): a create is 400 exactly when
+/// `[[:space:][:cntrl:]]` under `"C"` matches the character, and applies
+/// (201) otherwise.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_name_check_agrees_with_the_database() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let mut refused_count = 0;
+    for code in 1..=0xa0_u32 {
+        let c = char::from_u32(code).unwrap();
+        let name = format!("a{c}{code}");
+        let refused: bool =
+            sqlx::query_scalar("SELECT ($1::text COLLATE \"C\") ~ '[[:space:][:cntrl:]]'")
+                .bind(&name)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let body = json!({
+            "name": name, "trust_source_id": "tsrc_a", "profile": "generic_production",
+            "claim_match_policy": {"sub": "n"}, "workload_principal_id": "wld_a",
+            "status": "disabled", "acknowledge_widening": true,
+        });
+        let answer = post(&router, KEY_TRUST, &list_uri("ten_a"), &body).await;
+        if refused {
+            assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+            refused_count += 1;
+        } else {
+            assert_eq!(answer.status, StatusCode::CREATED, "U+{code:04X}");
+        }
+    }
+    // U+0001 to U+0020, U+007F to U+009F.
+    assert_eq!(refused_count, 32 + 33);
     db.drop([pool]).await;
 }
 
