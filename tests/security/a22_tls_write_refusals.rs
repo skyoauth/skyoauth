@@ -1007,7 +1007,10 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// of another shape (`a49_wire`'s `plan`: a requester and a marker), which
 /// the approval refuses as `PlanIntegrity` (500, `admin_http` module docs,
 /// "Errors"); an operation the service itself stored has a plan of its
-/// kind's shape. The control compares the answers, not their statuses.
+/// kind's shape. The control compares the answers, not their statuses,
+/// except where a route's answer is pinned: the eleven tenant routes are
+/// each the instance `security_admin`'s 403 `forbidden` wire error
+/// ([`TRUSTED_ROUTES`]).
 #[tokio::test]
 async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls()
  {
@@ -1092,6 +1095,12 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
             ![StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED].contains(&plain.status),
             "{what}: {plain:?}"
         );
+        // A tenant route the instance `security_admin` is refused: the one
+        // 403 `forbidden` of the catalogue, with or without the headers (the
+        // answers are the same), not another refusal or a success.
+        if TRUSTED_ROUTES.contains(&case.route) {
+            assert_wire_error(plain, &wire_error("forbidden"), &what);
+        }
         if case.route == INSTANCE_SECURITY_POLICY {
             assert_eq!(plain.status, StatusCode::ACCEPTED, "{what}");
             assert_eq!(plain.json()["result"], "pending", "{what}");
