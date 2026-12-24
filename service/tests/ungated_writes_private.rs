@@ -949,6 +949,10 @@ admin_http/assignments.rs | use crate::admin::{ | create_audience_tenant_assignm
 admin_http/assignments.rs | use crate::admin::{ | update_audience_tenant_assignment | 1
 admin_http/assignments.rs | pub(super) async fn create( | create_audience_tenant_assignment | 1
 admin_http/assignments.rs | pub(super) async fn update( | update_audience_tenant_assignment | 1
+admin_http/actions.rs | use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action}; | create_resource_action | 1
+admin_http/actions.rs | use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action}; | update_resource_action | 1
+admin_http/actions.rs | pub(super) async fn create( | create_resource_action | 1
+admin_http/actions.rs | pub(super) async fn update( | update_resource_action | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1
