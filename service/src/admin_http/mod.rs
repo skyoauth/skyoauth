@@ -19,7 +19,7 @@
 //! create, update, page by resource server and single read (S10a-3), the
 //! resource-server checkers' create, update, tenant set add and remove,
 //! page by resource server and single read (S10a-4), the tenants' update,
-//! page and single read (S10a-5), and the mapping
+//! page and single read (S10a-5) and create (S10a-6), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -114,6 +114,7 @@
 //! | `POST` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants` | instance `security_admin` | 200 |
 //! | `DELETE` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants/{tenant}` | instance `security_admin` | 200 |
 //! | `GET` | `/admin/v1/tenants` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/tenants` | instance `security_admin` | 201 |
 //! | `GET` | `/admin/v1/tenants/{tenant}` | instance `security_admin`, every tenant role of `{tenant}` (`trust_admin`, `client_admin`, `provider_admin`, `auditor`) | 200 |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}` | instance `security_admin` | 200 |
 //!
@@ -124,10 +125,9 @@
 //! the action `PATCH` having no short form), the checker's create,
 //! update and tenant set add and remove (S10a-4; its disable has no route
 //! either, the checker `PATCH` having no short form) and the tenant's
-//! update and disable (S10a-5; the other
-//! workload routes are the later slices of
-//! `docs/proposals/workload-admin-routes.md`), not the tenant create, which needs
-//! the IR-034 generator (S10a-6), not a keyset
+//! update and disable (S10a-5) and create (S10a-6, with the IR-034
+//! generator; the other workload routes are the later slices of
+//! `docs/proposals/workload-admin-routes.md`), not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists). The tenant-scope
 //! egress allowlist read (`GET /admin/v1/tenants/{tenant}/egress-allowlist`,
@@ -334,7 +334,9 @@
 //! another 503 without `Retry-After`, so after any of them to a write it
 //! reads before it writes again (an update reads the object; a create,
 //! whose ID it does not know, finds it by its natural key; an approve,
-//! cancel or reject reads the operation).
+//! cancel or reject reads the operation). A tenant create has no natural
+//! key (names may repeat), so its result stays unknown: no automatic
+//! retry, and an operator reconciles the tenant list (API-162).
 //!
 //! **The response** (`Written` in `write`): an applied create is 201 and an
 //! applied update 200, `{"result":"applied","object":{...}}`, the object
@@ -1135,15 +1137,31 @@
 //!
 //! # Tenants
 //!
-//! In `tenants` (S10a-5 of `docs/proposals/workload-admin-routes.md`;
-//! public-api API-163), on the [`crate::admin`] tenant writes
-//! (`update_tenant` and `disable_tenant`), which authorize (instance
-//! `security_admin`), check the revision, apply the disabled tenant's rule
-//! and audit; a route adds the request layer and nothing else. The create
-//! (`POST /admin/v1/tenants`) is not served: it needs the IR-034 generator
-//! (S10a-6). No write is gated (a tenant enable is in D3's open group,
-//! OQ-WR-10, and a disable narrows), so no body takes
-//! `acknowledge_widening`.
+//! In `tenants` (S10a-5 and S10a-6 of
+//! `docs/proposals/workload-admin-routes.md`; public-api API-163), on the
+//! [`crate::admin`] tenant writes (`create_tenant`, `update_tenant` and
+//! `disable_tenant`), which authorize (instance `security_admin`),
+//! generate a create's ID and `secret_namespace`, check the revision,
+//! apply the disabled tenant's rule and audit; a route adds the request
+//! layer and nothing else. No write is gated (a tenant create is not in
+//! IR-052, an enable is in D3's open group, OQ-WR-10, and a disable
+//! narrows), so no body takes `acknowledge_widening`.
+//!
+//! **The create** (`POST /admin/v1/tenants`) takes exactly
+//! `{"name","status"}` (a disabled tenant may be created): 201
+//! `{"result":"applied","object":<the tenant>}` at revision 1,
+//! `tenant.create`. The ID and the `secret_namespace` are generated,
+//! after the authorization (so a create refused there takes neither): the
+//! namespace is `tns-` and 26 lowercase Crockford characters of 128 random
+//! bits, a DNS-1123 label (IR-034; [`crate::ids`], "Secret namespaces"),
+//! from the generator the IDs come from, and no body can name one: the ID,
+//! `secret_namespace`, `created_at`, `revision` and the policy's two
+//! mirrors are unknown members (400), as on the update. The library takes
+//! the namespace only through [`crate::admin::GeneratedNamespace`] in a
+//! normal build, so no route can pass another. An empty name is 400 (the
+//! `0002` check); two tenants may share a name. A namespace already
+//! stored (a collision of 128 random bits) would be 409 `conflict`; a
+//! failure of the generator 500, writing nothing.
 //!
 //! **The update** (`PATCH /admin/v1/tenants/{tenant}`) takes exactly
 //! `{"name","status","expected_revision"}`, replacing both mutable members
@@ -1695,8 +1713,8 @@ pub const CHECKER_TENANT: &str =
 /// stays the operation reads'.
 pub const CHECKER_READ_ROUTES: [&str; 2] = [CHECKER_IDENTITIES, CHECKER_IDENTITY];
 
-/// `GET`: one page of tenants (the create, `POST`, is not served until
-/// S10a-6).
+/// `GET`: one page of tenants; `POST`: create one (its ID and
+/// `secret_namespace` generated, S10a-6).
 pub const TENANTS: &str = "/admin/v1/tenants";
 /// `PATCH`: update or disable the tenant `{tenant}`; `GET`: read it (the
 /// tenant read class).
@@ -1711,7 +1729,7 @@ pub const TENANT_READ_ROUTES: [&str; 2] = [TENANTS, TENANT];
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 30] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 31] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -1741,6 +1759,7 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 30] = [
     (Method::PATCH, CHECKER_IDENTITY),
     (Method::POST, CHECKER_TENANTS),
     (Method::DELETE, CHECKER_TENANT),
+    (Method::POST, TENANTS),
     (Method::PATCH, TENANT),
 ];
 
@@ -1850,7 +1869,7 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
 /// its own.
-fn registered() -> [Route; 58] {
+fn registered() -> [Route; 59] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -1933,6 +1952,7 @@ fn registered() -> [Route; 58] {
         write_delete(CHECKER_TENANT, RouteClass::Write, checkers::remove_tenant),
         read(TENANTS, tenants::list),
         read(TENANT, tenants::read),
+        write_post(TENANTS, RouteClass::Write, tenants::create),
         write_patch(TENANT, RouteClass::Write, tenants::update),
     ]
 }
@@ -2348,10 +2368,10 @@ mod tests {
     async fn unknown_paths_and_bad_queries_need_no_store() {
         let unknown = [
             (Method::GET, "/admin"),
-            // A tenant is not created (until S10a-6), replaced or deleted,
-            // the collection is not patched, and nothing is read under one
-            // but the routes of its objects.
-            (Method::POST, "/admin/v1/tenants"),
+            // A tenant is created on the collection only, never replaced or
+            // deleted, the collection is not patched, and nothing is read
+            // under one but the routes of its objects.
+            (Method::POST, "/admin/v1/tenants/"),
             (Method::PATCH, "/admin/v1/tenants"),
             (Method::PUT, "/admin/v1/tenants"),
             (Method::DELETE, "/admin/v1/tenants"),

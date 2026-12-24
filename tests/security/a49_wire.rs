@@ -572,7 +572,7 @@ use skyoauth_service::{
         CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
         KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
         OPERATOR_ROLES, OPERATORS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
-        RESOURCE_SERVERS, TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL,
+        RESOURCE_SERVERS, TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANTS,
         TRUST_SOURCE, TRUST_SOURCES, admin_router, test_support::with_admin_peer,
     },
     jwk::{KNOWN_ALGORITHMS, validate_keyset},
@@ -4192,7 +4192,8 @@ async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
 /// that names no credential (a well-formed body). Every write route of
 /// `ADMIN_WRITE_ROUTES` is probed here or by the keyset 401 test, except the
 /// egress allowlist, resource server, tenant assignment, resource action,
-/// checker and tenant routes, which `service/tests/admin_http_writes.rs`
+/// checker and tenant routes (the tenant create's too), which
+/// `service/tests/admin_http_writes.rs`
 /// (`every_write_route_needs_a_usable_credential`),
 /// `service/tests/admin_http_egress.rs`,
 /// `service/tests/admin_http_resource_servers.rs`,
@@ -4230,6 +4231,7 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
             CHECKER_IDENTITY,
             CHECKER_TENANTS,
             CHECKER_TENANT,
+            TENANTS,
             TENANT,
         ]
         .contains(route);

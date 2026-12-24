@@ -41,10 +41,11 @@
 //!    revision with the set's count and return a missing or stale owner
 //!    after the tenant check (see "List sets");
 //! 4. for a create, takes the new object's ID from the [`IdGenerator`]
-//!    the request carries (IR-020, IR-022; T10.2), never from the caller,
-//!    after every check of the request's input (a checker's key is derived
-//!    into its identity first, see "Not done here"; an egress entry's
-//!    destination is checked first, see "Egress allowlist");
+//!    the request carries (IR-020, IR-022; T10.2), never from the caller
+//!    (a tenant create its `secret_namespace` too, after its ID, see "Not
+//!    done here"), after every check of the request's input (a checker's
+//!    key is derived into its identity first, see "Not done here"; an
+//!    egress entry's destination is checked first, see "Egress allowlist");
 //! 5. calls the registry writer, or, for [`workload::disable_resource_server`],
 //!    [`workload::disable_audience_tenant_assignment`],
 //!    [`workload::disable_service_identity`] and
@@ -744,22 +745,29 @@
 //! larger set, and a set the registry writers grew past it stays readable
 //! and can shrink.
 //!
+//! # A tenant's `secret_namespace`
+//!
+//! - IR-034 requires a server-generated
+//!   opaque value, and [`crate::ids`] generates it, as the kind
+//!   [`IdKind::TenantSecretNamespace`] (`tns-` and 26 lowercase Crockford
+//!   characters of 128 random bits, a DNS-1123 label; lead ruling,
+//!   2026-12-19, OQ-WR-2, which ends the interim of 2026-11-24 that kept
+//!   [`workload::create_tenant`] off every HTTP surface).
+//!   [`workload::create_tenant`] takes it from the request's generator
+//!   through [`workload::GeneratedNamespace`], the only
+//!   [`workload::SecretNamespace`] of a normal build, so no request or route
+//!   can choose it; a library caller supplies the generator. With the
+//!   `test-support` feature a test may name one (a `&str`).
+//!   The admin HTTP layer serves the tenant's create (S10a-6), update and
+//!   disable (S10a-5; [`crate::admin_http`], "Tenants").
+//!
 //! # Not done here
 //!
-//! - No endpoint, no router and no request parsing (slice S4): the request
-//!   layer must reject a NUL character, an unknown or read-only field (a
-//!   tenant's `secret_namespace`, every ID) and check that a path's parent
-//!   (a resource server's ID in `/resource-servers/{id}/actions`, say)
-//!   matches the row; this module reads an instance object by its own ID.
-//! - `Tenant.secret_namespace` generation: IR-034 requires a
-//!   server-generated opaque value, and [`crate::ids`] has no kind for it
-//!   yet (its character set awaits a ruling), so [`workload::create_tenant`]
-//!   takes it from its caller, which must generate it, never accept it from
-//!   a request. This is interim (lead decision, 2026-11-24):
-//!   [`workload::create_tenant`] must not be exposed on any HTTP surface
-//!   until an IR-034 generator or ID kind is ruled. The admin HTTP layer
-//!   serves the tenant's update and disable only (S10a-5;
-//!   [`crate::admin_http`], "Tenants").
+//! - No request parsing: the request layer ([`crate::admin_http`]) rejects a
+//!   NUL character and an unknown or read-only field (a tenant's
+//!   `secret_namespace`, every ID) and checks that a path's parent (a
+//!   resource server's ID in `/resource-servers/{id}/actions`, say) matches
+//!   the row; this module reads an instance object by its own ID.
 //! - The checker's key form: [`workload::create_resource_server_checker`]
 //!   and a rotation through [`workload::update_resource_server_checker`]
 //!   take the key's DER `SubjectPublicKeyInfo` and derive
@@ -844,9 +852,10 @@ pub use operator::{
     revoke_operator_credential,
 };
 pub use workload::{
-    ActionCreate, AssignmentCreate, BindingCreate, CheckerChanges, CheckerCreate, GrantCreate,
-    MAX_LIST_SET_MEMBERS, PrincipalCreate, ResourceServerCreate, ServiceCreate, ServiceCreated,
-    TenantCreate, add_resource_server_checker_tenant, add_service_grant_binding,
+    ActionCreate, AssignmentCreate, BindingCreate, CheckerChanges, CheckerCreate,
+    GeneratedNamespace, GrantCreate, MAX_LIST_SET_MEMBERS, PrincipalCreate, ResourceServerCreate,
+    SecretNamespace, ServiceCreate, ServiceCreated, TenantCreate,
+    add_resource_server_checker_tenant, add_service_grant_binding,
     add_service_grant_resource_server, add_service_identity_resource_server,
     create_audience_tenant_assignment, create_principal_binding, create_resource_action,
     create_resource_server, create_resource_server_checker, create_service_grant,

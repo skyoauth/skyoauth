@@ -35,7 +35,8 @@ use serde_json::json;
 use skyoauth_service::{
     admin::{
         self, ActionCreate, AdminRequest, AdminWriteError, AssignmentCreate, Audited,
-        CheckerChanges, CheckerCreate, PrincipalCreate, ResourceServerCreate, TenantCreate,
+        CheckerChanges, CheckerCreate, GeneratedNamespace, PrincipalCreate, ResourceServerCreate,
+        TenantCreate,
     },
     admin_http::{AdminHttpError, from_admin_write},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
@@ -704,7 +705,7 @@ async fn call(
             admin::create_tenant(
                 tx,
                 request,
-                "ns_created",
+                GeneratedNamespace,
                 &TenantCreate {
                     name: "Tenant created".into(),
                     status: Status::Enabled,
@@ -1126,7 +1127,12 @@ async fn every_write_applies_for_its_role_with_its_event() {
     let tenant = registry::get_tenant(&pool, "ten_c").await.unwrap();
     assert_eq!(tenant.status, Status::Disabled);
     let tenant = registry::get_tenant(&pool, &created[0]).await.unwrap();
-    assert_eq!(tenant.secret_namespace, "ns_created");
+    // The namespace is the generator's, as the ID is (IR-034).
+    let namespace = SequentialIds::with_seed(3)
+        .new_id(IdKind::TenantSecretNamespace)
+        .unwrap();
+    assert_eq!(tenant.secret_namespace, namespace);
+    assert_eq!(namespace, "tns-0000000000001g000000000001");
     assert_eq!(tenant.name, "Tenant created");
     let principal = registry::get_principal(&pool, "ten_a", &created[1])
         .await
@@ -2854,10 +2860,11 @@ async fn the_tenant_check_is_locked_until_the_transaction_ends() {
 }
 
 /// A generator that gives no ID, at any of the calls a write makes (a
-/// create's object ID, before the registry write, and every write's event
-/// ID, after it), fails the write with `Id` and leaves nothing written,
-/// although the outer transaction then commits: the savepoint takes back
-/// the row written before the event's ID failed. The write asks for no ID
+/// create's object ID and a tenant create's secret namespace, before the
+/// registry write, and every write's event ID, after it), fails the write
+/// with `Id` and leaves nothing written, although the outer transaction
+/// then commits: the savepoint takes back the row written before the
+/// event's ID failed. The write asks for no ID
 /// after the failed one, and, with a generator that does not fail, for
 /// exactly those IDs.
 #[tokio::test]
@@ -2866,7 +2873,11 @@ async fn a_failing_generator_leaves_nothing() {
     let (db, pool) = seeded().await;
     let shared = SequentialIds::with_seed(7);
     for write in WRITES {
-        let calls = if write.created_kind().is_some() { 2 } else { 1 };
+        let calls = match write.created_kind() {
+            Some(IdKind::Tenant) => 3,
+            Some(_) => 2,
+            None => 1,
+        };
         let before = snapshot(&pool).await;
         for fail_at in 1..=calls {
             for error in [IdError::SourceFailed, IdError::Exhausted] {
@@ -2897,6 +2908,7 @@ async fn an_exhausted_generator_writes_nothing() {
     let before = snapshot(&pool).await;
     for (write, kind) in [
         (Write::CreateTenant, IdKind::Tenant),
+        (Write::CreateTenant, IdKind::TenantSecretNamespace),
         (Write::CreateTenant, IdKind::AuditEvent),
         (Write::CreatePrincipal, IdKind::WorkloadPrincipal),
         (Write::CreatePrincipal, IdKind::AuditEvent),

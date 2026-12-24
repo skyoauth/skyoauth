@@ -121,10 +121,12 @@ authoritative prefix table is `service/src/ids.rs`, not this one:
   value is a DNS-1123 label (an existing value, of whatever form, is kept
   by reads and updates): a lowercase prefix, `-`, and 26 lowercase Crockford
   base32 characters of 128 random bits, so the value can name a Kubernetes
-  namespace or Secret prefix; it is opaque and never parsed. The slice
-  that adds the generator and serves `POST /admin/v1/tenants` (S10a-6)
-  names the prefix; until then no HTTP route creates a tenant (lead
-  interim, 2026-11-24). (design §5.4; tasks
+  namespace or Secret prefix; it is opaque and never parsed. The prefix
+  is `tns` (lead, 2026-12-24, S10a-6): a new value is `tns-` and 26
+  lowercase Crockford base32 characters of 128 random bits, 30 characters
+  in all. `POST /admin/v1/tenants` generates it with the tenant's ID
+  (S10a-6), and no request names it; until S10a-6 no HTTP route created a
+  tenant (lead interim, 2026-11-24). (design §5.4; tasks
   §3 "Egress and secret namespaces", T11.8, T23.2; lead decision, OQ-TM-13;
   lead ruling, 2026-12-19, OQ-WR-2 of
   `docs/proposals/workload-admin-routes.md`)

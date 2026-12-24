@@ -42,7 +42,7 @@ use skyoauth_service::{
         ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState,
         CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
         POLICY_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, TENANT,
-        TENANT_READ_ROUTES, admin_router, test_support::with_admin_peer,
+        TENANT_READ_ROUTES, TENANTS, admin_router, test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -1089,13 +1089,11 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 /// Every write route: no peer, and a credential that authenticates no one,
 /// is 401 with any body; every other method of a route is 404 with a usable
 /// credential (401 without), but the `GET` of an operator list, of the
-/// instance security policy, of the egress allowlist, of a tenant and of
-/// the resource server list on the same path (200; a resource server that
-/// does not
-/// exist 404, and so are the tenant assignment, resource action and checker
-/// reads under it) and the
-/// `GET` of the
-/// keyset versions read and of the trust
+/// instance security policy, of the egress allowlist, of the tenant list, of
+/// a tenant and of the resource server list on the same path (200; a
+/// resource server that does not exist 404, and so are the tenant
+/// assignment, resource action and checker reads under it) and the `GET` of
+/// the keyset versions read and of the trust
 /// source reads (403 for an instance `security_admin` without the tenant's
 /// `trust_admin`); nothing is written.
 #[tokio::test]
@@ -1177,6 +1175,8 @@ async fn every_write_route_needs_a_usable_credential() {
                 "status": "enabled", "acknowledge_widening": true,
             })
             .to_string()
+        } else if route == TENANTS {
+            r#"{"name":"t","status":"enabled"}"#.to_owned()
         } else if route.ends_with("/egress-allowlist/{entry}")
             || route.ends_with("/resource-servers/{rs}")
             || route.ends_with("/tenant-assignments/{assignment}")

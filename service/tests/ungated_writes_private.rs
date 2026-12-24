@@ -961,7 +961,9 @@ admin_http/checkers.rs | pub(super) async fn create( | create_resource_server_ch
 admin_http/checkers.rs | pub(super) async fn update( | update_resource_server_checker | 1
 admin_http/checkers.rs | pub(super) async fn add_tenant( | add_resource_server_checker_tenant | 1
 admin_http/checkers.rs | pub(super) async fn remove_tenant( | remove_resource_server_checker_tenant | 1
-admin_http/tenants.rs | use crate::admin::{AdminWriteError, disable_tenant, update_tenant}; | update_tenant | 1
+admin_http/tenants.rs | use crate::admin::{ | create_tenant | 1
+admin_http/tenants.rs | use crate::admin::{ | update_tenant | 1
+admin_http/tenants.rs | pub(super) async fn create( | create_tenant | 1
 admin_http/tenants.rs | pub(super) async fn update( | update_tenant | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1

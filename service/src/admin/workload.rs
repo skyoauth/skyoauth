@@ -33,7 +33,7 @@ use super::{
 };
 use crate::algorithm_enforcement::{CHECKER_FLAGGED, warn_flagged};
 use crate::identity::canonical_public_identity_with_algorithm;
-use crate::ids::IdKind;
+use crate::ids::{IdError, IdGenerator, IdKind};
 use crate::operation::binding_plan::{
     CreateBindingPlan, DeleteBindingPlan, UpdateBindingPlan,
     changed_members as binding_changed_members,
@@ -844,18 +844,71 @@ fn changed<'a>(
 // ---------------------------------------------------------------------------
 // Tenants: instance `security_admin`.
 
-/// Creates a tenant with a generated ID ([`IdKind::Tenant`]) and the
-/// caller's `secret_namespace`, and appends `tenant.create`.
+/// Where [`create_tenant`] takes the new tenant's `secret_namespace` from.
+/// IR-034 makes it a server-generated opaque value that no operator
+/// chooses, so in a normal build [`GeneratedNamespace`] is the only one:
+/// no request or route can choose it; a library caller supplies the
+/// generator. With the `test-support` feature a `&str` is one too, taken as
+/// given, so that tests can create a tenant with a namespace they name (of
+/// another form included); no endpoint may use it. Sealed: no other crate
+/// can implement it.
+pub trait SecretNamespace: sealed::NamespaceSource {}
+
+mod sealed {
+    use crate::ids::{IdError, IdGenerator};
+
+    /// The value of a `SecretNamespace`, taken once per create.
+    pub trait NamespaceSource {
+        /// The new tenant's `secret_namespace`, from `ids` when generated.
+        fn take(&self, ids: &dyn IdGenerator) -> Result<String, IdError>;
+    }
+}
+
+/// The `secret_namespace` of a tenant create in every build: a new
+/// [`IdKind::TenantSecretNamespace`] from the request's generator, `tns-`
+/// and 26 lowercase Crockford characters of 128 random bits, a DNS-1123
+/// label ([`crate::ids`], "Secret namespaces"; lead ruling, 2026-12-19,
+/// OQ-WR-2). A failure of the generator is [`AdminWriteError::Id`].
 ///
-/// `secret_namespace` must be a server-generated opaque value, never one
-/// from a request (IR-034): its generator awaits a ruling (see the module
-/// docs, "Not done here"). One already used is
-/// [`RegistryError::AlreadyExists`]
-/// naming `tenant_secret_namespace_key`.
+/// The generator is [`AdminRequest::ids`], which a library caller supplies:
+/// the value is no more random than it. The admin router's production
+/// state supplies [`RandomIds`](crate::ids::RandomIds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GeneratedNamespace;
+
+impl sealed::NamespaceSource for GeneratedNamespace {
+    fn take(&self, ids: &dyn IdGenerator) -> Result<String, IdError> {
+        ids.new_id(IdKind::TenantSecretNamespace)
+    }
+}
+
+impl SecretNamespace for GeneratedNamespace {}
+
+/// The given value, as is: tests only (see [`SecretNamespace`]).
+#[cfg(feature = "test-support")]
+impl sealed::NamespaceSource for &str {
+    fn take(&self, _: &dyn IdGenerator) -> Result<String, IdError> {
+        Ok((*self).to_owned())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl SecretNamespace for &str {}
+
+/// Creates a tenant with a generated ID ([`IdKind::Tenant`]) and the
+/// `secret_namespace` of `secret_namespace` ([`GeneratedNamespace`] but in
+/// tests), and appends `tenant.create`. Served by `POST
+/// /admin/v1/tenants` with [`GeneratedNamespace`] (S10a-6).
+///
+/// The ID, then the namespace, are taken after the authorization, so a
+/// create refused there takes neither (one the database refuses has taken
+/// both). A namespace already used is
+/// [`RegistryError::AlreadyExists`] naming `tenant_secret_namespace_key`
+/// (for a generated one, a collision of 128 random bits).
 pub async fn create_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
-    secret_namespace: &str,
+    secret_namespace: impl SecretNamespace,
     new: &TenantCreate,
 ) -> Result<Audited<Tenant>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
@@ -863,7 +916,7 @@ pub async fn create_tenant(
         let new = NewTenant {
             id: request.ids.new_id(IdKind::Tenant)?,
             name: new.name.clone(),
-            secret_namespace: secret_namespace.into(),
+            secret_namespace: sealed::NamespaceSource::take(&secret_namespace, request.ids)?,
             status: new.status,
         };
         let row = registry::create_tenant(&mut **transaction, &new).await?;

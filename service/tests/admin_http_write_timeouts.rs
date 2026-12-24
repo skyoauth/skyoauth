@@ -1127,7 +1127,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 30] = [
+    let cases: [(Method, &str, &str, String, Value); 31] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1351,6 +1351,13 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_w/tenants/ten_a".to_owned(),
             json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANTS,
+            KEY_SEC,
+            admin_http::TENANTS.to_owned(),
+            json!({"name": "Tenant N", "status": "enabled"}),
         ),
         (
             Method::PATCH,
