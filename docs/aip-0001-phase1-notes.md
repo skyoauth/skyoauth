@@ -250,6 +250,10 @@ check (document an outside directory or check early). Temporary branch
   U+FFFD empty-page assertion; full replace over undecodable
   constraint_versions (task row in skyoauth-tasks.md).
 
+- 12-24 03:17: S10a-2 merged (#490). CODING on S10a-3. Carried: existence-only
+  parent checks. OQ-WR-10 input: an approve after a direct assignment write is
+  refused 409 not_approvable (tested).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
