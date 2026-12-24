@@ -809,10 +809,12 @@ codes and their statuses are the admin wire error catalogue's,
   `service_grant_delete`, `service_grant_binding_add` or
   `service_grant_audience_add`, with the same expected revision (and the
   same values or member), the reads repeated after a further wait and the
-  write run again only with independent confirmation. A direct grant
-  write (the short disable, a disable-only full replace, a list removal)
-  is retried at the same expected revision: 409 `stale_revision` if it
-  applied. A keyset version create is another exception: it has no
+  write run again only with independent confirmation. Only the short
+  disable, a list removal and a full replace sent without
+  `acknowledge_widening` are retried at the same expected revision: 409
+  `stale_revision` if it applied. A full replace sent with it is
+  reconciled as a gated `PATCH`, one meant as a disable too, since the
+  server, which classes it, may queue it. A keyset version create is another exception: it has no
   natural key, and the client reconciles by `fingerprint`, `effective_at` and
   `expires_at` from the keyset's versions read, the `GET` of the keyset
   versions row, whose elements carry all three (S4 write router open task

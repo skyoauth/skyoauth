@@ -445,7 +445,10 @@ joined statement rather than trusted to the foreign keys; the list applies
 the same condition to each row, its probe included, so a grant without
 its actor or target (written past the foreign keys) is 404 on its paths
 and left out of the list, a page of one included. Each is 404, writing
-nothing, before every refusal of the library. Picks of the slice: the list
+nothing, before every refusal of the library. A create holds what it
+writes to the same: one whose target identity lacks its service principal
+is 409 `conflict`, gate on or off, and a pending one naming an assigned
+resource server that is not there is 409 `conflict`, nothing queued. Picks of the slice: the list
 is `{"grants":[...],"next":...}` by ID byte-wise under the 1 MiB budget of
 OQ-WR-9; the object is `{"id","tenant_id","name","actor_principal_id",
 "target_service_id","mode","scopes","default_scopes",
@@ -510,8 +513,11 @@ the outcome stays unknown, with no automatic retry; a gated `PATCH`,
 after a lost answer the requester reads its open operations of that
 grant and kind at the same expected revision first, both reads repeated
 after a further wait, and does not run the write again without
-independent confirmation; a direct write is retried at the same expected
-revision (409 `stale_revision` if it applied). No migration.
+independent confirmation; only the short disable, a removal and a full
+replace sent without `acknowledge_widening` are retried at the same
+expected revision (409 `stale_revision` if it applied; a full replace
+sent with it may be classed widening and queued, so it is reconciled as a
+gated `PATCH`). No migration.
 
 ## What is gated, and why
 
@@ -1011,10 +1017,10 @@ edits them):
 | `tests/demo/m1a_1.rs`, `m1a_2.rs`, `m1a_3.rs` and their goldens `tests/demo/golden/m1a/m1a-1.jsonl` to `m1a-3.jsonl` | S3c-3a | S3c-3a changes `admin::create_service_grant`'s return to the gated result (`Gated`, as `create_egress_entry`'s, `admin/egress.rs`:224), which the three journeys call (`m1a_1.rs`:882); a golden changes only if a step's printed text does |
 | `tests/security/a22_tls_write_refusals.rs` | every S10a PR with a write | a `case_of` arm per new route (:395-440) and the class count (:866), since it iterates `ADMIN_WRITE_ROUTES` and panics on a route it has no write for |
 | `tests/security/a22_wire.rs`, `a49_wire.rs` | every S10a PR | the route tables they iterate (:1540-1544 in A22) and the new read tables |
-| `tests/security/a48.rs`, `a48_tls.rs` | S3c-3a, S10a-9, S10b-10 | the gated grant and binding chain, library and wire |
+| `tests/security/a48.rs`, `a48_tls.rs` | S3c-3a, S10a-9 (not in its PR: a TEST follow-up, tasks), S10b-10 | the gated grant and binding chain, library and wire |
 | `tests/conformance/fixtures/_wire/errors.v1.json` | S3c-3a | the `not_approvable` text names the new kinds (as #313 and #378 did for theirs) |
 | `tests/conformance/scenarios.toml` | each slice with scenario tests | the stages' `tests` lists (A22, A25, A29, A37, A43, A48, A49); then `node scripts/ci/gen-conformance-registry.mjs --check` |
-| `docs/testing/conformance-layout.md` | S10a-1, S10a-9 | the A22 and A48 stage text for the served workload routes |
+| `docs/testing/conformance-layout.md` | S10a-1, S10a-9 (not in its PR: a TEST follow-up, tasks) | the A22 and A48 stage text for the served workload routes |
 | `tests/harness/admin_tls.rs` | S10b-* | only if a family needs a seeded object kind the harness lacks (**not verified**) |
 | `scripts/ci/*.mjs` | none | no new scan is needed (**inferred**) |
 

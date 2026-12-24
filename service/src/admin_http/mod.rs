@@ -1665,10 +1665,12 @@
 //! reads, so both are repeated after a further wait. Even two rounds that
 //! agree do not allow a retry: that takes independent confirmation that the
 //! original request settled and neither applied nor queued the write;
-//! without it the outcome stays unknown and the write is not run again. A
-//! direct write (the short disable, a disable-only update, a removal) is
-//! retried at the same expected revision: 409 `stale_revision` if it
-//! applied.
+//! without it the outcome stays unknown and the write is not run again. Only
+//! the short disable, a removal and a full replace sent without
+//! `acknowledge_widening` are retried at the same expected revision: 409
+//! `stale_revision` if it applied. A full replace sent with it may be
+//! classed widening and queued (a reordered `jsonb` array is a change), so
+//! it is reconciled as a gated `PATCH`.
 //!
 //! **The stored constraints.** The list, the single read, the short
 //! disable and the removals read the stored grant with

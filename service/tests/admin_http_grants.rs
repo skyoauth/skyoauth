@@ -1046,6 +1046,64 @@ async fn a_create_applies_when_the_gate_allows_it() {
     db.drop([pool]).await;
 }
 
+/// On a database a restore damaged (written past the foreign keys), a
+/// create that could leave no usable grant is 409 and writes nothing, gate
+/// on or off, a dormant one included: a target identity whose service
+/// principal is missing, or is of another kind, would be a grant no read or
+/// write serves; an assignment whose resource server is missing would queue
+/// a plan no approve can read.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_on_a_damaged_reference_writes_nothing() {
+    let (db, pool) = seeded().await;
+    sqlx::raw_sql(
+        "ALTER TABLE service_identity DROP CONSTRAINT service_identity_id_fkey; \
+         ALTER TABLE audience_tenant_assignment \
+           DROP CONSTRAINT audience_tenant_assignment_resource_server_id_fkey; \
+         INSERT INTO service_identity \
+           (id, tenant_id, name, max_scopes, max_resource_constraints, status) VALUES \
+           ('svc_ghost', 'ten_a', 'svc_ghost', '[\"read\"]', '{}', 'enabled'), \
+           ('wld_b', 'ten_a', 'wrong_kind', '[\"read\"]', '{}', 'enabled'); \
+         INSERT INTO audience_tenant_assignment \
+           (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+            constraint_versions, status) \
+           VALUES ('asg_ghost', 'rs_ghost', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', \
+            'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let router = router(&pool);
+    let a = list_uri("ten_a");
+    let before = snapshot(&pool).await;
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        for target in ["svc_ghost", "wld_b"] {
+            let delegation = with(
+                with(create_body("damaged"), "mode", json!("delegation")),
+                "target_service_id",
+                json!(target),
+            );
+            let dormant = with(dormant_body("damaged"), "target_service_id", json!(target));
+            for body in [delegation, dormant] {
+                let answer = post(&router, KEY_TRUST, &a, &body).await;
+                assert_error(&answer, StatusCode::CONFLICT, "conflict");
+                assert_eq!(snapshot(&pool).await, before, "{gate} {target}");
+            }
+        }
+    }
+    set_policy(&pool, true, false).await;
+    let body = with(
+        create_body("damaged"),
+        "resource_server_ids",
+        json!(["rs_1", "rs_ghost"]),
+    );
+    let answer = post(&router, KEY_TRUST, &a, &body).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
 /// Under the gate a create, a widening update, a delete and the two list
 /// additions are each a pending operation (202) of the path's tenant, with
 /// nothing written to the grants; the requester reads them on the tenant's

@@ -56,8 +56,9 @@ use crate::persistence::registry::{
     PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, RegistryError, Rendered,
     ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
     ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
-    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustSourceText,
-    append_audit_event, authorize_operator_locked, validate_claim_match_policy,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantChild, TenantPatch,
+    TrustSourceText, append_audit_event, authorize_operator_locked, check_tenant_child,
+    validate_claim_match_policy,
 };
 use crate::policy::is_scope_token;
 use crate::trust::write::{
@@ -1991,11 +1992,28 @@ pub async fn create_service_grant(
         };
         let new = new_grant(request.ids.new_id(IdKind::ServiceGrant)?, tenant_id, new);
         let (row, event) = apply_grant_create(transaction, &gated.requester, &new).await?;
+        check_created_parents(transaction, &row).await?;
         check_applied_answer(&row)?;
         let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
+}
+
+/// The reads' parent check on the grant a create applied at once just wrote:
+/// the foreign keys do not require the target identity's service principal
+/// to be there (a restore can lose it), and a grant without it would be 404
+/// to every read and write. Refused as the target's foreign key, before any
+/// event; the savepoint takes the insert back.
+async fn check_created_parents(
+    transaction: &mut Transaction<'_, Postgres>,
+    row: &ServiceGrant,
+) -> Result<(), AdminWriteError> {
+    let child = TenantChild::Grant;
+    match check_tenant_child(&mut **transaction, child, &row.tenant_id, &row.id).await {
+        Err(RegistryError::NotFound) => Err(foreign_key("service_grant_target_service_id_fkey")),
+        other => Ok(other?),
+    }
 }
 
 /// The grant `new` describes, with the generated `id`, in `tenant_id`.
@@ -2393,8 +2411,8 @@ pub(crate) async fn check_grant_references(
                 registry::get_principal(&mut **transaction, tenant_id, target).await
             };
             match principal {
-                Ok(principal) => Some(principal),
-                Err(RegistryError::NotFound) => return Err(foreign_key(TARGET)),
+                Ok(principal) if principal.kind == PrincipalKind::Service => Some(principal),
+                Ok(_) | Err(RegistryError::NotFound) => return Err(foreign_key(TARGET)),
                 Err(err) => return Err(err.into()),
             }
         }
@@ -2414,6 +2432,12 @@ pub(crate) async fn check_grant_references(
     let resource_servers =
         registry::read_resource_servers(&mut **transaction, names.resource_server_ids, approve)
             .await?;
+    // A request only: an assignment whose resource server a restore lost
+    // would queue a plan short of it, which no approve can read. The approve
+    // compares each server with its plan.
+    if !approve && resource_servers.len() != names.resource_server_ids.len() {
+        return Err(foreign_key("service_grant_resource_server_server_id_fkey"));
+    }
     Ok(GrantReferences {
         bindings,
         resource_servers,
