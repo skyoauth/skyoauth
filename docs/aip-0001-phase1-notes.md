@@ -264,6 +264,10 @@ check (document an outside directory or check early). Temporary branch
 - 12-24 09:27: S10a-5 merged (#493). CODING on S10a-6. Carried (T13.8):
   list fetch-budget test gap; comment fix in admin_http_tenants.rs.
 
+- 12-24 11:27: S10a-6 merged (#494). CODING on S10a-7. Carried (tasks): no
+  compile-fail probe for test-only &str namespace; tests/demo text says the
+  generator awaits a ruling (TEST).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
