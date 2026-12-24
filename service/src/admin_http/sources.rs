@@ -106,8 +106,9 @@ where
 /// tenant and its `cluster_id`, all required (a nullable one included, sent
 /// as `null` where the source's kind leaves it unset), and
 /// `acknowledge_widening`, which may be left out (false). The kind decides
-/// which of the kind-specific members are set; the database's kind checks
-/// refuse the others (400). `cluster_id` is server-generated
+/// which of the kind-specific members are set; the database's kind checks,
+/// which a pending create runs before it is queued, refuse the others
+/// (400). `cluster_id` is server-generated
 /// (OQ-ADR011-1), so it is an unknown member here (400), `null` included,
 /// as `id` and `tenant_id` are.
 #[derive(Debug, Deserialize)]

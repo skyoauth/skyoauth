@@ -137,7 +137,7 @@
 //!   holding both an empty and an unknown name (`["", "none"]`) gets
 //!   depends on the order of the checks. A gated create
 //!   ([`submit_create_source`]: `check_create_request`, then
-//!   `check_create_syntax`) runs this check before D27 (`check_typed`):
+//!   `check_create_syntax`) runs this check before D27 (`first_refusal`):
 //!   [`SourceWriteError::AlgorithmName`]. A gated update
 //!   ([`submit_update_source`]: `check_update_request`) runs D27 before it
 //!   reads the stored row, so before this check: D27's
@@ -194,19 +194,60 @@
 //!
 //! Before any statement a request refuses what D27 pre-validates: the
 //! syntax of a create's destinations and its algorithm names (see
-//! "Rules"), then the plainly typed `CHECK`s of
-//! `0003` and `0004` (a non-empty `id`, `name`, `exact_issuer`,
-//! `cluster_id`, `ca_bundle_ref`, `ca_fingerprint` and
-//! `reviewer_credential_ref`; non-empty `audiences` and `algorithms` of
-//! non-empty strings; a positive `review_timeout_ms`;
+//! "Rules"), then the plainly typed `CHECK`s of `0003` and `0004` (a
+//! non-empty `id`, `name`, `exact_issuer`, `cluster_id`, `ca_bundle_ref`,
+//! `ca_fingerprint` and `reviewer_credential_ref`; non-empty `audiences`
+//! and `algorithms` of non-empty strings; a positive `review_timeout_ms`;
 //! `stale_revocation_acknowledged` true when set), each with the
 //! [`RegistryError::Invariant`] the database gives, the
 //! `skyoauth_string_list` domain first and then the checks by name
 //! (inferred: this scope and order). So an unauthorized caller gets these
-//! refusals too; they name a constraint, never a value. The kind, profile,
-//! replay, length, character, unique and foreign-key checks stay the
-//! database's. A source parses nothing in the transaction, so no request
-//! waits for a validation permit and none is `ValidationBusy`.
+//! refusals too; they name a constraint, never a value.
+//!
+//! The other `0004` checks of the caller's own values (lead ruling,
+//! 2026-12-24) a pending request runs where the write's statement would
+//! run them, after the egress entries and before it queues the operation,
+//! so that no request is queued that no approve could apply and a request
+//! is refused the same with the gate on or off, in the same order: the
+//! character and length checks (no space or control character,
+//! `[[:space:][:cntrl:]]` under the `"C"` collation, the C1 controls
+//! included, in `name`, `exact_issuer`, `ca_bundle_ref`, `ca_fingerprint`
+//! and `reviewer_credential_ref`, each at most 2048 bytes; `id`,
+//! `jwks_keyset_id` and `cluster_id` at most 255 bytes) and the kind,
+//! profile and replay checks (`trust_source_algorithms_kind_check`,
+//! `trust_source_discovery_url_kind_check`,
+//! `trust_source_jwks_keyset_id_kind_check`,
+//! `trust_source_single_use_replay_check`,
+//! `trust_source_stale_revocation_kind_check`,
+//! `trust_source_token_review_fields_kind_check`,
+//! `trust_source_token_review_profile_check`; an update's on the stored
+//! row's kind, `jwks_keyset_id` and `cluster_id`, which are immutable),
+//! with D27's again, each with the [`RegistryError::Invariant`] the
+//! database gives (400 `invalid_request` on the wire), the domain first and
+//! then by name, as the statement would (`check_create_values`,
+//! `check_update_values`). An applied write leaves them to its statement,
+//! which refuses the same, in the same place. So these come after the
+//! authorization, the acknowledgement, the tenant's status, the
+//! signature algorithm policy and the egress entries (and an update's
+//! after its `NotFound` and `StaleRevision`), as they did with the gate
+//! off. A disable-only update and the short disable are never pending and
+//! never refused by them (a disable-only update writes the stored members,
+//! which hold every check). The checks of a destination are the syntax
+//! rules' (an empty one, a space or a control character) and its egress
+//! entry's: no entry holds a destination over 2048 bytes (the bound of
+//! `egress_allowlist_entry.exact_destination`), so such a destination is
+//! [`SourceWriteError::EgressNotAllowed`], as before. The tenant ID is the
+//! authorization's, which no ID over 255 bytes passes. The checks that read
+//! stored rows stay the statement's: a name already used in the tenant
+//! (`trust_source_tenant_id_name_key`), a `jwks_keyset_id` the tenant does
+//! not hold (`trust_source_jwks_keyset_id_fkey`), a `cluster_id` already
+//! used (`trust_source_cluster_id_key`, server-generated on the admin
+//! routes); a pending create or update checks none of them, and its
+//! approve refuses them. The other checks of the table (`kind`,
+//! `assertion_profile`, `replay_mode` and `status` among the stored names,
+//! `proof_bounds` an object, `revision`) hold by the types and the server.
+//! A source parses nothing in the transaction, so no request waits for a
+//! validation permit and none is `ValidationBusy`.
 //!
 //! Then, in its savepoint:
 //!
@@ -244,8 +285,9 @@
 //!    also an instance `security_admin`: applied at once, outcome
 //!    `success_single_actor` (Q4). Otherwise the write's own checks run
 //!    under its locks (D7: the syntax and the enabled entry `FOR SHARE` of
-//!    each destination a create sets or an update changes), and a pending
-//!    operation is written with its `administrative_operation.create`
+//!    each destination a create sets or an update changes), then the
+//!    statement's checks of the caller's own values (see above), and a
+//!    pending operation is written with its `administrative_operation.create`
 //!    event; no source is written.
 //!
 //! A create's plan (`trust_source_create`, expected revision 0) holds every
@@ -613,9 +655,9 @@ use crate::operation::{
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
 };
 use crate::persistence::registry::{
-    AuditActor, EgressPurpose, InvariantKind, JsonObject, NewTrustSource, RegistryError, Status,
-    TrustSource, TrustSourceChanges, TrustSourceText, append_audit_event, create_trust_source,
-    update_trust_source,
+    AssertionProfile, AuditActor, EgressPurpose, InvariantKind, JsonObject, NewTrustSource,
+    RegistryError, ReplayMode, Status, TrustSource, TrustSourceChanges, TrustSourceKind,
+    TrustSourceText, append_audit_event, create_trust_source, update_trust_source,
 };
 
 /// The member name of a trust source's discovery URL, as errors name it.
@@ -1154,12 +1196,32 @@ fn check_violation(constraint: &'static str) -> SourceWriteError {
     .into()
 }
 
-/// The members of a write that D27 pre-validates (see the module docs,
-/// "The gate"), as a create and an update share them.
-struct TypedMembers<'a> {
+/// The bound of a source's free-text members (`0004`: its name, issuer
+/// and secret references), in bytes.
+const MAX_TEXT_BYTES: usize = 2048;
+
+/// The bound of a source's ID columns (`0004`: its own ID, its keyset's
+/// and its cluster's), in bytes.
+const MAX_ID_BYTES: usize = 255;
+
+/// Whether `value` holds a character `[[:space:][:cntrl:]]` matches under
+/// the `"C"` collation, as the `0004` `_no_space_check`s test it: the ASCII
+/// space and Unicode's `Cc` category (U+0000 to U+001F, U+007F to U+009F),
+/// which holds the other ASCII whitespace.
+fn has_space(value: &str) -> bool {
+    value.chars().any(|c| c == ' ' || c.is_control())
+}
+
+/// The members of a source that the `0004` checks of the caller's values
+/// read alone, whatever the source's kind (see the module docs, "The
+/// gate"), as a create and an update share them. A member that is `None`
+/// is not checked: unset, or not the request's (an update's ID, keyset and
+/// cluster are the stored row's, immutable).
+struct SourceValues<'a> {
     id: Option<&'a str>,
     name: &'a str,
     exact_issuer: &'a str,
+    jwks_keyset_id: Option<&'a str>,
     cluster_id: Option<&'a str>,
     ca_bundle_ref: Option<&'a str>,
     ca_fingerprint: Option<&'a str>,
@@ -1170,97 +1232,371 @@ struct TypedMembers<'a> {
     stale_revocation_acknowledged: Option<bool>,
 }
 
-/// D27: the plainly typed `CHECK`s of a source, with the refusal the
-/// database gives (inferred order: the `skyoauth_string_list` domain
-/// first, as PostgreSQL coerces a value to the column's domain before it
-/// runs the table's checks, then the table's checks by name, as PostgreSQL
-/// runs them). The kind, replay, profile, length, character, unique and
-/// foreign-key checks stay the database's.
-fn check_typed(members: &TypedMembers<'_>) -> Result<(), SourceWriteError> {
-    let empty = |value: Option<&str>| value.is_some_and(str::is_empty);
-    let lists = std::iter::once(members.audiences).chain(members.algorithms);
-    if lists.flatten().any(String::is_empty) {
-        return Err(check_violation(STRING_LIST_CHECK));
+impl<'a> SourceValues<'a> {
+    /// The values of the new source `new`.
+    fn of_create(new: &'a NewTrustSource) -> Self {
+        Self {
+            id: Some(&new.id),
+            name: &new.name,
+            exact_issuer: &new.exact_issuer,
+            jwks_keyset_id: new.jwks_keyset_id.as_deref(),
+            cluster_id: new.cluster_id.as_deref(),
+            ca_bundle_ref: new.ca_bundle_ref.as_deref(),
+            ca_fingerprint: new.ca_fingerprint.as_deref(),
+            reviewer_credential_ref: new.reviewer_credential_ref.as_deref(),
+            review_timeout_ms: new.review_timeout_ms,
+            audiences: &new.audiences,
+            algorithms: new.algorithms.as_deref(),
+            stale_revocation_acknowledged: new.stale_revocation_acknowledged,
+        }
     }
-    let checks = [
+
+    /// The values an update's `changes` send: its mutable members (the ID,
+    /// the keyset and the cluster are the stored row's).
+    fn of_update(changes: &'a TrustSourceChanges) -> Self {
+        Self {
+            id: None,
+            name: &changes.name,
+            exact_issuer: &changes.exact_issuer,
+            jwks_keyset_id: None,
+            cluster_id: None,
+            ca_bundle_ref: changes.ca_bundle_ref.as_deref(),
+            ca_fingerprint: changes.ca_fingerprint.as_deref(),
+            reviewer_credential_ref: changes.reviewer_credential_ref.as_deref(),
+            review_timeout_ms: changes.review_timeout_ms,
+            audiences: &changes.audiences,
+            algorithms: changes.algorithms.as_deref(),
+            stale_revocation_acknowledged: changes.stale_revocation_acknowledged,
+        }
+    }
+}
+
+/// The members of a source row that the `0004` kind, profile and replay
+/// checks read: a create's, or an update's changes over the stored row's
+/// immutable `kind`, `jwks_keyset_id` and `cluster_id`.
+struct SourceShape<'a> {
+    kind: TrustSourceKind,
+    discovery_url: Option<&'a str>,
+    jwks_keyset_id: Option<&'a str>,
+    cluster_id: Option<&'a str>,
+    token_review_endpoint: Option<&'a str>,
+    ca_bundle_ref: Option<&'a str>,
+    ca_fingerprint: Option<&'a str>,
+    reviewer_credential_ref: Option<&'a str>,
+    review_timeout_ms: Option<i32>,
+    algorithms: Option<&'a [String]>,
+    assertion_profile: AssertionProfile,
+    stale_revocation_acknowledged: Option<bool>,
+    replay_mode: ReplayMode,
+}
+
+impl<'a> SourceShape<'a> {
+    /// The shape of the new source `new`.
+    fn of_create(new: &'a NewTrustSource) -> Self {
+        Self {
+            kind: new.kind,
+            discovery_url: new.discovery_url.as_deref(),
+            jwks_keyset_id: new.jwks_keyset_id.as_deref(),
+            cluster_id: new.cluster_id.as_deref(),
+            token_review_endpoint: new.token_review_endpoint.as_deref(),
+            ca_bundle_ref: new.ca_bundle_ref.as_deref(),
+            ca_fingerprint: new.ca_fingerprint.as_deref(),
+            reviewer_credential_ref: new.reviewer_credential_ref.as_deref(),
+            review_timeout_ms: new.review_timeout_ms,
+            algorithms: new.algorithms.as_deref(),
+            assertion_profile: new.assertion_profile,
+            stale_revocation_acknowledged: new.stale_revocation_acknowledged,
+            replay_mode: new.replay_mode,
+        }
+    }
+
+    /// The shape an update of `stored` to `changes` would write: the stored
+    /// row's immutable members, the new mutable ones.
+    fn of_update(stored: &'a TrustSource, changes: &'a TrustSourceChanges) -> Self {
+        Self {
+            kind: stored.kind,
+            discovery_url: changes.discovery_url.as_deref(),
+            jwks_keyset_id: stored.jwks_keyset_id.as_deref(),
+            cluster_id: stored.cluster_id.as_deref(),
+            token_review_endpoint: changes.token_review_endpoint.as_deref(),
+            ca_bundle_ref: changes.ca_bundle_ref.as_deref(),
+            ca_fingerprint: changes.ca_fingerprint.as_deref(),
+            reviewer_credential_ref: changes.reviewer_credential_ref.as_deref(),
+            review_timeout_ms: changes.review_timeout_ms,
+            algorithms: changes.algorithms.as_deref(),
+            assertion_profile: changes.assertion_profile,
+            stale_revocation_acknowledged: changes.stale_revocation_acknowledged,
+            replay_mode: changes.replay_mode,
+        }
+    }
+}
+
+/// Which of the checks of [`value_refusals`] to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checks {
+    /// D27's plainly typed ones (non-empty, `> 0`, `true`), before any
+    /// statement.
+    Typed,
+    /// All of them, before a request is queued.
+    All,
+}
+
+/// The `0004` checks of the caller's values that refuse `values`, by
+/// constraint name: of each free-text member (the name, the issuer, the
+/// three secret references; a destination is the syntax rules' and the
+/// egress entries', see [`check_create_values`]) not empty (`_check`), no
+/// space or control character ([`has_space`], `_no_space_check`) and at
+/// most 2048 bytes (`_octet_length_check`); the ID, the keyset's and the
+/// cluster's at most 255 bytes (`_octet_length_check`) and the ID and the
+/// cluster not empty (`_check`); the lists not empty, a positive
+/// `review_timeout_ms`, `stale_revocation_acknowledged` true when set.
+/// With [`Checks::Typed`], only the plainly typed ones: the non-empty
+/// checks, the lists, the timeout and the acknowledgement.
+fn value_refusals(values: &SourceValues<'_>, scope: Checks) -> Vec<&'static str> {
+    let text = [
         (
-            members.algorithms.is_some_and(<[String]>::is_empty),
+            Some(values.name),
+            [
+                "trust_source_name_check",
+                "trust_source_name_no_space_check",
+                "trust_source_name_octet_length_check",
+            ],
+        ),
+        (
+            Some(values.exact_issuer),
+            [
+                "trust_source_exact_issuer_check",
+                "trust_source_exact_issuer_no_space_check",
+                "trust_source_exact_issuer_octet_length_check",
+            ],
+        ),
+        (
+            values.ca_bundle_ref,
+            [
+                "trust_source_ca_bundle_ref_check",
+                "trust_source_ca_bundle_ref_no_space_check",
+                "trust_source_ca_bundle_ref_octet_length_check",
+            ],
+        ),
+        (
+            values.ca_fingerprint,
+            [
+                "trust_source_ca_fingerprint_check",
+                "trust_source_ca_fingerprint_no_space_check",
+                "trust_source_ca_fingerprint_octet_length_check",
+            ],
+        ),
+        (
+            values.reviewer_credential_ref,
+            [
+                "trust_source_reviewer_credential_ref_check",
+                "trust_source_reviewer_credential_ref_no_space_check",
+                "trust_source_reviewer_credential_ref_octet_length_check",
+            ],
+        ),
+    ];
+    // Each check: whether it refuses, whether D27 types it plainly, its name.
+    let mut checks = Vec::new();
+    for (value, [non_empty, no_space, length]) in text {
+        let Some(value) = value else { continue };
+        checks.extend([
+            (value.is_empty(), true, non_empty),
+            (has_space(value), false, no_space),
+            (value.len() > MAX_TEXT_BYTES, false, length),
+        ]);
+    }
+    let empty = |value: Option<&str>| value.is_some_and(str::is_empty);
+    let long = |value: Option<&str>| value.is_some_and(|value| value.len() > MAX_ID_BYTES);
+    checks.extend([
+        (
+            values.algorithms.is_some_and(<[String]>::is_empty),
+            true,
             "trust_source_algorithms_check",
         ),
-        (members.audiences.is_empty(), "trust_source_audiences_check"),
         (
-            empty(members.ca_bundle_ref),
-            "trust_source_ca_bundle_ref_check",
+            values.audiences.is_empty(),
+            true,
+            "trust_source_audiences_check",
         ),
         (
-            empty(members.ca_fingerprint),
-            "trust_source_ca_fingerprint_check",
+            empty(values.cluster_id),
+            true,
+            "trust_source_cluster_id_check",
         ),
-        (empty(members.cluster_id), "trust_source_cluster_id_check"),
         (
-            members.exact_issuer.is_empty(),
-            "trust_source_exact_issuer_check",
+            long(values.cluster_id),
+            false,
+            "trust_source_cluster_id_octet_length_check",
         ),
-        (empty(members.id), "trust_source_id_check"),
-        (members.name.is_empty(), "trust_source_name_check"),
+        (empty(values.id), true, "trust_source_id_check"),
+        (long(values.id), false, "trust_source_id_octet_length_check"),
         (
-            members.review_timeout_ms.is_some_and(|ms| ms <= 0),
+            long(values.jwks_keyset_id),
+            false,
+            "trust_source_jwks_keyset_id_octet_length_check",
+        ),
+        (
+            values.review_timeout_ms.is_some_and(|ms| ms <= 0),
+            true,
             "trust_source_review_timeout_ms_check",
         ),
         (
-            empty(members.reviewer_credential_ref),
-            "trust_source_reviewer_credential_ref_check",
-        ),
-        (
-            members.stale_revocation_acknowledged == Some(false),
+            values.stale_revocation_acknowledged == Some(false),
+            true,
             "trust_source_stale_revocation_acknowledged_check",
         ),
+    ]);
+    checks
+        .into_iter()
+        .filter(|(fails, typed, _)| *fails && (*typed || scope == Checks::All))
+        .map(|(_, _, name)| name)
+        .collect()
+}
+
+/// The `0004` kind, profile and replay checks that refuse `shape`, by
+/// constraint name: `discovery_url` set exactly for `oidc_discovery`,
+/// `jwks_keyset_id` exactly for `uploaded_jwks`, the six TokenReview
+/// members all set for `kubernetes_token_review` and none for another
+/// kind, `algorithms` set exactly for a kind other than
+/// `kubernetes_token_review`, which takes only `projected_service_account`;
+/// `stale_revocation_acknowledged` set exactly for
+/// `projected_service_account` on `oidc_discovery` or `uploaded_jwks`; and
+/// `single_use` only with `on_demand_jwt` on those two kinds.
+fn shape_refusals(shape: &SourceShape<'_>) -> Vec<&'static str> {
+    let review = shape.kind == TrustSourceKind::KubernetesTokenReview;
+    let local = !review;
+    let token_review_fields = [
+        shape.cluster_id.is_some(),
+        shape.token_review_endpoint.is_some(),
+        shape.ca_bundle_ref.is_some(),
+        shape.ca_fingerprint.is_some(),
+        shape.reviewer_credential_ref.is_some(),
+        shape.review_timeout_ms.is_some(),
     ];
-    match checks.into_iter().find(|(fails, _)| *fails) {
-        Some((_, constraint)) => Err(check_violation(constraint)),
+    let projected = shape.assertion_profile == AssertionProfile::ProjectedServiceAccount;
+    let checks = [
+        (
+            shape.algorithms.is_some() != local,
+            "trust_source_algorithms_kind_check",
+        ),
+        (
+            shape.discovery_url.is_some() != (shape.kind == TrustSourceKind::OidcDiscovery),
+            "trust_source_discovery_url_kind_check",
+        ),
+        (
+            shape.jwks_keyset_id.is_some() != (shape.kind == TrustSourceKind::UploadedJwks),
+            "trust_source_jwks_keyset_id_kind_check",
+        ),
+        (
+            !(shape.replay_mode == ReplayMode::Reusable
+                || (shape.assertion_profile == AssertionProfile::OnDemandJwt && local)),
+            "trust_source_single_use_replay_check",
+        ),
+        (
+            shape.stale_revocation_acknowledged.is_some() != (local && projected),
+            "trust_source_stale_revocation_kind_check",
+        ),
+        (
+            !token_review_fields.iter().all(|set| *set == review),
+            "trust_source_token_review_fields_kind_check",
+        ),
+        (
+            review && !projected,
+            "trust_source_token_review_profile_check",
+        ),
+    ];
+    checks
+        .into_iter()
+        .filter(|(fails, _)| *fails)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// The `skyoauth_string_list` domain of `audiences` and `algorithms` (each
+/// name a non-empty string; a member being a string is the type's), then
+/// the first of `refused` by name, each with the refusal the database
+/// gives: PostgreSQL coerces a value to the column's domain before it runs
+/// the table's checks, and runs those by name (inferred order, as D27's).
+fn first_refusal(
+    (audiences, algorithms): (&[String], Option<&[String]>),
+    refused: impl IntoIterator<Item = &'static str>,
+) -> Result<(), SourceWriteError> {
+    let lists = std::iter::once(audiences).chain(algorithms);
+    if lists.flatten().any(String::is_empty) {
+        return Err(check_violation(STRING_LIST_CHECK));
+    }
+    match refused.into_iter().min() {
+        Some(constraint) => Err(check_violation(constraint)),
         None => Ok(()),
     }
 }
 
 /// The pure checks of a gated create, before any statement: the syntax of
-/// its destinations and its algorithm names, then D27 ([`check_typed`]). A
-/// destination is left to the syntax rules, which refuse an empty one
-/// (inferred).
+/// its destinations and its algorithm names, then D27, the plainly typed
+/// `0003`/`0004` checks of its values ([`value_refusals`] with
+/// [`Checks::Typed`]), the domain first and then by name
+/// ([`first_refusal`]).
 fn check_create_request(new: &NewTrustSource) -> Result<(), SourceWriteError> {
     check_create_syntax(new)?;
-    check_typed(&TypedMembers {
-        id: Some(&new.id),
-        name: &new.name,
-        exact_issuer: &new.exact_issuer,
-        cluster_id: new.cluster_id.as_deref(),
-        ca_bundle_ref: new.ca_bundle_ref.as_deref(),
-        ca_fingerprint: new.ca_fingerprint.as_deref(),
-        reviewer_credential_ref: new.reviewer_credential_ref.as_deref(),
-        review_timeout_ms: new.review_timeout_ms,
-        audiences: &new.audiences,
-        algorithms: new.algorithms.as_deref(),
-        stale_revocation_acknowledged: new.stale_revocation_acknowledged,
-    })
+    let values = SourceValues::of_create(new);
+    first_refusal(
+        (&new.audiences, new.algorithms.as_deref()),
+        value_refusals(&values, Checks::Typed),
+    )
 }
 
-/// The pure checks of a gated update, before any statement: D27
-/// ([`check_typed`]) on its changes. The destinations and the algorithm
-/// names are checked once the stored row says which changed or which are
-/// added (see the module docs, "Rules").
+/// Every `0003`/`0004` check of a create's own values ([`value_refusals`]
+/// with [`Checks::All`], and the kind, profile and replay checks,
+/// [`shape_refusals`]), the domain first and then by name
+/// ([`first_refusal`]), as the insert would refuse them: run where the
+/// insert would, after the egress entries, before a pending create is
+/// queued, so that a create no approve could insert is never queued and is
+/// refused the same with the gate on or off. An applied create leaves them
+/// to its insert, which refuses the same. A destination is left to the
+/// syntax rules, which refuse an empty one and one with a space or a
+/// control character (inferred), and to its egress entry, which no
+/// destination over 2048 bytes matches (the bound of
+/// `egress_allowlist_entry.exact_destination`), so neither destination
+/// reaches its own `0004` checks; the tenant is the authorization's, which
+/// no tenant ID over 255 bytes passes.
+fn check_create_values(new: &NewTrustSource) -> Result<(), SourceWriteError> {
+    let mut refused = value_refusals(&SourceValues::of_create(new), Checks::All);
+    refused.extend(shape_refusals(&SourceShape::of_create(new)));
+    first_refusal((&new.audiences, new.algorithms.as_deref()), refused)
+}
+
+/// The pure checks of a gated update, before any statement: the `0003`
+/// domain, then D27, the plainly typed `0004` checks of its values
+/// ([`value_refusals`] with [`Checks::Typed`]), by name. The others wait
+/// for the stored row ([`check_update_values`]), and the destinations and
+/// the algorithm names are checked once the stored row says which changed
+/// or which are added (see the module docs, "Rules").
 fn check_update_request(changes: &TrustSourceChanges) -> Result<(), SourceWriteError> {
-    check_typed(&TypedMembers {
-        id: None,
-        name: &changes.name,
-        exact_issuer: &changes.exact_issuer,
-        cluster_id: None,
-        ca_bundle_ref: changes.ca_bundle_ref.as_deref(),
-        ca_fingerprint: changes.ca_fingerprint.as_deref(),
-        reviewer_credential_ref: changes.reviewer_credential_ref.as_deref(),
-        review_timeout_ms: changes.review_timeout_ms,
-        audiences: &changes.audiences,
-        algorithms: changes.algorithms.as_deref(),
-        stale_revocation_acknowledged: changes.stale_revocation_acknowledged,
-    })
+    let lists = (&changes.audiences[..], changes.algorithms.as_deref());
+    first_refusal(
+        lists,
+        value_refusals(&SourceValues::of_update(changes), Checks::Typed),
+    )
+}
+
+/// Every `0003`/`0004` check of the values a widening update of `stored`
+/// to `changes` would write ([`value_refusals`] with [`Checks::All`] of
+/// the members it sends, and [`shape_refusals`] on the stored kind, keyset
+/// and cluster, which are immutable), the domain first and then by name,
+/// as its compare-and-set would refuse them: run where that would, after
+/// the egress entries, before a pending update is queued, so that an
+/// update no approve could apply is never queued and is refused the same
+/// with the gate on or off. An applied update leaves them to its
+/// compare-and-set, which refuses the same, and a disable-only one is
+/// never queued (it writes the stored members, which hold every check).
+fn check_update_values(
+    stored: &TrustSource,
+    changes: &TrustSourceChanges,
+) -> Result<(), SourceWriteError> {
+    let mut refused = value_refusals(&SourceValues::of_update(changes), Checks::All);
+    refused.extend(shape_refusals(&SourceShape::of_update(stored, changes)));
+    let lists = (&changes.audiences[..], changes.algorithms.as_deref());
+    first_refusal(lists, refused)
 }
 
 /// The post-authorization steps of a create (D26): steps 3 and 4, by
@@ -1383,9 +1719,10 @@ async fn create_steps(
 ///   `security_admin`: applied at once, outcome `success_single_actor`
 ///   (Q4);
 /// - otherwise the create's checks (each destination's entry `FOR SHARE`,
-///   enabled), then a pending `trust_source_create` operation at expected
-///   revision 0, whose plan holds the source's members. No source is
-///   written.
+///   enabled), then every `0003`/`0004` check of its own values, as the
+///   insert would refuse them (see the module docs, "The gate"), then a
+///   pending `trust_source_create` operation at expected revision 0, whose
+///   plan holds the source's members. No source is written.
 ///
 /// The caller commits on `Ok` and rolls back on `Err`.
 pub async fn submit_create_source(
@@ -1463,6 +1800,10 @@ async fn submit_create_steps(
                 new.token_review_endpoint.as_deref(),
             );
             check_egress(transaction, &destinations).await?;
+            // The insert's checks of the create's own values, where the
+            // insert would run them: none is queued that no approve can
+            // insert.
+            check_create_values(new)?;
             let plan = CreateSourcePlan::new(&requester.credential_id, new);
             let request = PendingRequest {
                 kind: OperationKind::TrustSourceCreate,
@@ -1901,9 +2242,12 @@ async fn update_steps(
 ///   [`submit_create_source`]'s: applied at once with `success_widening` or
 ///   `success_single_actor`, or the update's checks (each changed
 ///   destination's syntax, each added algorithm name, each changed
-///   destination's entry) and a pending `trust_source_update`
-///   operation at the stored revision, whose plan holds the changes and
-///   the names of the members they change. The source is not written.
+///   destination's entry), every `0003`/`0004` check of the values it would
+///   write, on the stored kind, as the compare-and-set would refuse them
+///   ([`RegistryError::Invariant`]; see the module docs, "The gate"), and a
+///   pending `trust_source_update` operation at the stored revision, whose
+///   plan holds the changes and the names of the members they change. The
+///   source is not written.
 ///
 /// The caller commits on `Ok` and rolls back on `Err`.
 pub async fn submit_update_source(
@@ -2118,6 +2462,10 @@ async fn submit_update_steps(
                 Mode::Pending => {
                     let flagged =
                         check_update(transaction, &stored, changes, algorithms.as_ref()).await?;
+                    // The compare-and-set's checks of the values it would
+                    // write, where it would run them: none is queued that
+                    // no approve can apply.
+                    check_update_values(&stored, changes)?;
                     let plan =
                         UpdateSourcePlan::new(&requester.credential_id, &stored, changes, equal);
                     let request = PendingRequest {
@@ -2901,6 +3249,8 @@ mod tests {
         // Values the checks accept.
         let mut fine = k8s_new();
         fine.review_timeout_ms = Some(1);
+        assert_eq!(constraint(check_create_request(&fine)), None);
+        let mut fine = projected_new();
         fine.stale_revocation_acknowledged = Some(true);
         fine.algorithms = Some(vec!["ES256".into()]);
         assert_eq!(constraint(check_create_request(&fine)), None);
@@ -2942,6 +3292,283 @@ mod tests {
         assert_eq!(
             constraint(check_update_request(&changes)),
             Some("trust_source_stale_revocation_acknowledged_check")
+        );
+    }
+
+    /// An `uploaded_jwks` source of projected service-account tokens, its
+    /// stale revocation acknowledged: every check accepts it.
+    fn projected_new() -> NewTrustSource {
+        NewTrustSource {
+            id: "src_3".into(),
+            name: "projected".into(),
+            kind: TrustSourceKind::UploadedJwks,
+            exact_issuer: "https://issuer.example".into(),
+            jwks_keyset_id: Some("ks_1".into()),
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            algorithms: Some(vec!["ES256".into()]),
+            assertion_profile: AssertionProfile::ProjectedServiceAccount,
+            stale_revocation_acknowledged: Some(true),
+            ..k8s_new()
+        }
+    }
+
+    /// The `0004` checks of the caller's own values beyond D27's first
+    /// scope (lead ruling, 2026-12-24): the characters and the lengths of
+    /// the free-text members, the lengths of the IDs, and the kind, profile
+    /// and replay checks, which a request runs before it queues a write,
+    /// D27's before any statement, each refused with the constraint the
+    /// database names, by name when several refuse. The database's own
+    /// answer to the same rows is `source_approval.rs`'s
+    /// `the_value_checks_agree_with_the_database`.
+    #[test]
+    fn the_value_and_kind_checks_refuse_as_the_database_does() {
+        assert_eq!(constraint(check_create_request(&projected_new())), None);
+        let long = "a".repeat(2049);
+        let long_id = "a".repeat(256);
+        let mut cases: Vec<(NewTrustSource, String)> = Vec::new();
+        for (member, prefix) in [
+            ("name", "trust_source_name"),
+            ("exact_issuer", "trust_source_exact_issuer"),
+            ("ca_bundle_ref", "trust_source_ca_bundle_ref"),
+            ("ca_fingerprint", "trust_source_ca_fingerprint"),
+            (
+                "reviewer_credential_ref",
+                "trust_source_reviewer_credential_ref",
+            ),
+        ] {
+            let set = |value: &str| {
+                let mut new = k8s_new();
+                let slot = match member {
+                    "name" => &mut new.name,
+                    "exact_issuer" => &mut new.exact_issuer,
+                    "ca_bundle_ref" => new.ca_bundle_ref.as_mut().unwrap(),
+                    "ca_fingerprint" => new.ca_fingerprint.as_mut().unwrap(),
+                    _ => new.reviewer_credential_ref.as_mut().unwrap(),
+                };
+                value.clone_into(slot);
+                new
+            };
+            let no_space = format!("{prefix}_no_space_check");
+            let length = format!("{prefix}_octet_length_check");
+            for value in ["a b", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{85}b", "a\u{9f}b"] {
+                cases.push((set(value), no_space.clone()));
+            }
+            cases.push((set(&long), length));
+            // Both: the space's, by name.
+            cases.push((set(&format!("{long} ")), no_space));
+            // At the bound, and characters the checks accept.
+            for value in ["a".repeat(2048), "a\u{a0}b".into(), "a\u{200b}b".into()] {
+                cases.push((set(&value), String::new()));
+            }
+        }
+        let mut new = k8s_new();
+        new.id.clone_from(&long_id);
+        cases.push((new, "trust_source_id_octet_length_check".into()));
+        let mut new = k8s_new();
+        new.cluster_id = Some(long_id.clone());
+        cases.push((new, "trust_source_cluster_id_octet_length_check".into()));
+        let mut new = projected_new();
+        new.jwks_keyset_id = Some(long_id);
+        cases.push((new, "trust_source_jwks_keyset_id_octet_length_check".into()));
+        let mut new = projected_new();
+        new.jwks_keyset_id = Some("a".repeat(255));
+        new.id = "a".repeat(255);
+        cases.push((new, String::new()));
+        // The kind, profile and replay checks.
+        type Change = fn(&mut NewTrustSource);
+        type Base = fn() -> NewTrustSource;
+        let shapes: [(Base, Change, &str); 16] = [
+            (
+                k8s_new,
+                |n| n.algorithms = Some(vec!["ES256".into()]),
+                "trust_source_algorithms_kind_check",
+            ),
+            (
+                projected_new,
+                |n| n.algorithms = None,
+                "trust_source_algorithms_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.discovery_url = Some("https://issuer.example/".into()),
+                "trust_source_discovery_url_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.jwks_keyset_id = Some("ks_1".into()),
+                "trust_source_jwks_keyset_id_kind_check",
+            ),
+            (
+                projected_new,
+                |n| n.jwks_keyset_id = None,
+                "trust_source_jwks_keyset_id_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.replay_mode = ReplayMode::SingleUse,
+                "trust_source_single_use_replay_check",
+            ),
+            (
+                projected_new,
+                |n| n.replay_mode = ReplayMode::SingleUse,
+                "trust_source_single_use_replay_check",
+            ),
+            (
+                projected_new,
+                |n| n.stale_revocation_acknowledged = None,
+                "trust_source_stale_revocation_kind_check",
+            ),
+            (
+                projected_new,
+                |n| {
+                    n.assertion_profile = AssertionProfile::ReusableJwt;
+                },
+                "trust_source_stale_revocation_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.stale_revocation_acknowledged = Some(true),
+                "trust_source_stale_revocation_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.review_timeout_ms = None,
+                "trust_source_token_review_fields_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.cluster_id = None,
+                "trust_source_token_review_fields_kind_check",
+            ),
+            (
+                projected_new,
+                |n| n.ca_bundle_ref = Some("ca".into()),
+                "trust_source_token_review_fields_kind_check",
+            ),
+            (
+                k8s_new,
+                |n| n.assertion_profile = AssertionProfile::OnDemandJwt,
+                "trust_source_token_review_profile_check",
+            ),
+            (
+                projected_new,
+                |n| {
+                    n.assertion_profile = AssertionProfile::OnDemandJwt;
+                    n.stale_revocation_acknowledged = None;
+                    n.replay_mode = ReplayMode::SingleUse;
+                },
+                "",
+            ),
+            (
+                // Several: the kind's checks by name with the others.
+                k8s_new,
+                |n| {
+                    n.name = "a b".into();
+                    n.algorithms = Some(vec!["ES256".into()]);
+                },
+                "trust_source_algorithms_kind_check",
+            ),
+        ];
+        for (base, change, expected) in shapes {
+            let mut new = base();
+            change(&mut new);
+            cases.push((new, expected.into()));
+        }
+        for (new, expected) in &cases {
+            let expected = Some(expected.as_str()).filter(|name| !name.is_empty());
+            assert_eq!(constraint(check_create_values(new)), expected, "{new:?}");
+            // None is D27's: the request's checks before any statement
+            // leave them to the step before the queue.
+            assert_eq!(constraint(check_create_request(new)), None, "{new:?}");
+        }
+        // The plainly typed ones are among them, by name.
+        let mut new = k8s_new();
+        new.name.clear();
+        new.algorithms = Some(vec!["ES256".into()]);
+        assert_eq!(
+            constraint(check_create_values(&new)),
+            Some("trust_source_algorithms_kind_check")
+        );
+        assert_eq!(
+            constraint(check_create_request(&new)),
+            Some("trust_source_name_check")
+        );
+
+        // An update's values, with the stored kind, keyset and cluster.
+        let source = stored(Status::Enabled);
+        for (change, expected) in [
+            (
+                (|c| c.name = "a b".into()) as fn(&mut TrustSourceChanges),
+                Some("trust_source_name_no_space_check"),
+            ),
+            (
+                |c| c.exact_issuer = "a".repeat(2049),
+                Some("trust_source_exact_issuer_octet_length_check"),
+            ),
+            (
+                |c| c.ca_bundle_ref = Some("a\u{85}".into()),
+                Some("trust_source_ca_bundle_ref_no_space_check"),
+            ),
+        ] {
+            let mut changes = same(&source);
+            change(&mut changes);
+            assert_eq!(constraint(check_update_values(&source, &changes)), expected);
+            assert_eq!(constraint(check_update_request(&changes)), None);
+        }
+        // The kind's checks on the stored kind.
+        assert_eq!(
+            constraint(check_update_values(&source, &same(&source))),
+            None
+        );
+        for (change, expected) in [
+            (
+                (|c| c.discovery_url = None) as fn(&mut TrustSourceChanges),
+                "trust_source_discovery_url_kind_check",
+            ),
+            (
+                |c| c.algorithms = None,
+                "trust_source_algorithms_kind_check",
+            ),
+            (
+                |c| c.ca_bundle_ref = Some("ca".into()),
+                "trust_source_token_review_fields_kind_check",
+            ),
+            (
+                |c| c.assertion_profile = AssertionProfile::ProjectedServiceAccount,
+                "trust_source_stale_revocation_kind_check",
+            ),
+            (
+                |c| {
+                    c.replay_mode = ReplayMode::SingleUse;
+                    c.assertion_profile = AssertionProfile::ReusableJwt;
+                },
+                "trust_source_single_use_replay_check",
+            ),
+        ] {
+            let mut changes = same(&source);
+            change(&mut changes);
+            assert_eq!(
+                constraint(check_update_values(&source, &changes)),
+                Some(expected)
+            );
+            assert_eq!(constraint(check_update_request(&changes)), None);
+        }
+        // The stored immutable members count: a TokenReview source's
+        // cluster with the other five members gone.
+        let mut review = stored(Status::Enabled);
+        review.kind = TrustSourceKind::KubernetesTokenReview;
+        review.discovery_url = None;
+        review.algorithms = None;
+        review.cluster_id = Some("clst_1".into());
+        review.assertion_profile = AssertionProfile::ProjectedServiceAccount;
+        assert_eq!(
+            constraint(check_update_values(&review, &same(&review))),
+            Some("trust_source_token_review_fields_kind_check")
         );
     }
 

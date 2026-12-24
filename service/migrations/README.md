@@ -4455,9 +4455,19 @@ the caller's transaction. The picks are the lead's (provisional lead pick,
   `CHECK`s (D27: the non-empty members, `review_timeout_ms > 0`,
   `stale_revocation_acknowledged` true, the `skyoauth_string_list` domain)
   with the `Invariant` the database gives, so an unauthorized caller gets
-  them too (inferred: scope and order). A pending operation's plan holds
-  the source's public members only (`ca_bundle_ref` and
-  `reviewer_credential_ref` are references, never secrets), with
+  them too (inferred: scope and order). A pending request then runs the
+  other `CHECK`s of the caller's own values (lead ruling, 2026-12-24: the
+  `_no_space_check`s and `_octet_length_check`s of the members it sends,
+  and the kind, profile and replay checks, an update's on the stored
+  kind) where the insert or the compare-and-set would, after the egress
+  entries and before it queues the operation, with the `Invariant` the
+  statement would give (the domain first, then by constraint name), so no
+  request is queued that no approve can apply and the answer is the same
+  with the gate on or off. The checks that read stored rows (the unique
+  name and `cluster_id`, the keyset's foreign key) stay the approve's. A
+  pending operation's plan holds the source's public members only
+  (`ca_bundle_ref` and `reviewer_credential_ref` are references, never
+  secrets), with
   destinations in canonical form; an update's also holds `changed`, the
   members that differ from the stored row. The approval reruns the write
   from the plan under its own locks: the syntax, the algorithm names (the

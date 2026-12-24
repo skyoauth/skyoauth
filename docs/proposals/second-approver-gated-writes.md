@@ -425,8 +425,10 @@ request the service accepts can be approved and then refused at every approve.
 Each refuses the approve as it refuses the direct write (`AlreadyExists`,
 `Invariant`), writes nothing and leaves the operation pending (D14). PRs 4 and 5
 may pre-validate the plainly typed ones (non-empty, `> 0`, `true`) at the
-request where that is cheap (D27, a pick, not a promise); the others stay
-approve-time. A savepoint dry run of the write at the request is rejected (D7).
+request where that is cheap (D27, a pick, not a promise). Since 2026-12-24 a
+source request also checks the other `CHECK`s of the caller's own values
+(D27's amendment); the checks that read stored rows stay approve-time. A
+savepoint dry run of the write at the request is rejected (D7).
 
 **Approve** (`prepare_approval`, then `approve_operation`):
 
@@ -1524,6 +1526,11 @@ OF revocation_operation_id` variant) is folded into migration `0005` itself,
     range, unique and foreign-key checks stay approve-time. Rejected:
     duplicating every constraint in the service (drift); none (a request
     the service accepts is refused at every approve for a typo).
+    **Amended 2026-12-24 for trust sources:** a pending create or update
+    also runs the kind, replay, profile, length and character checks of the
+    caller's own values before it queues the operation, so that no request
+    is queued that no approve can apply; unique and foreign-key checks stay
+    approve-time (`trust::source`, "The gate").
 28. **D28.** **The approve samples a fresh server clock after its registry
     write, just before `append_audit_event`**, through an injected `Clock`,
     and uses that one sample for the expiry check, both events and
@@ -1788,8 +1795,10 @@ the syntax of a create's destinations, then the non-empty, `> 0` and
 `true` checks of section 3's list and the `skyoauth_string_list` domain,
 each refused as the `Invariant` the database names, the domain first and
 then the table checks by name, as PostgreSQL runs them (inferred: scope
-and order; the kind, profile, replay, length, character, unique and
-foreign-key checks stay approve-time). A source parses nothing in the
+and order; the kind, profile, replay, length and character checks ran at
+the approve until 2026-12-24 and now run before the operation is queued,
+D27's amendment; unique and foreign-key checks stay approve-time). A source
+parses nothing in the
 transaction, so `ValidationBusy` does not arise. The plans are
 `CreateSourcePlan` and `UpdateSourcePlan`
 (`service/src/operation/source_plan.rs`), each with its fifteen mutable members in a private `source` field, built

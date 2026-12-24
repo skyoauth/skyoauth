@@ -75,8 +75,9 @@ plus a diff computed before the rollback (inferred).
   [second-approver proposal](second-approver-gated-writes.md#decisions-provisional-lead-picks-2026-11-23)'s
   D7 runs the database constraints (`0004`,
   `0011`, the unique keys) at the approve only, when the row is written,
-  and D27 lets a request pre-validate only the plainly typed ones. So for a
-  write that goes pending, a dry-run cannot surface the database-constraint
+  and D27 lets a request pre-validate only the plainly typed ones (amended
+  for trust sources, whose request also checks every `CHECK` of the caller's
+  own values). So for a write that goes pending, a dry-run cannot surface the database-constraint
   refusals that only the approve hits: a clean dry-run is no promise that
   the approve applies. D7 also rejected a savepoint dry run at the request
   for the reason that holds here: a write that applies at once runs the

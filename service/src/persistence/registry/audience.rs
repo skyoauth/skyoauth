@@ -151,6 +151,27 @@ pub(crate) async fn check_resource_server<'e>(
     found.map(drop).ok_or(RegistryError::NotFound)
 }
 
+/// Checks that every resource server of `ids`, which name no server
+/// twice, exists ([`RegistryError::NotFound`] otherwise): the batched form
+/// of [`check_resource_server`], one statement that counts the matching
+/// rows, whatever their status, reading no column of them, so a stored
+/// `constraint_versions` that no strict reader decodes refuses nothing.
+/// Takes no lock.
+pub(crate) async fn check_resource_servers<'e>(
+    executor: impl PgExecutor<'e>,
+    ids: &[String],
+) -> Result<(), RegistryError> {
+    let found: i64 = sqlx::query_scalar("SELECT count(*) FROM resource_server WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_one(executor)
+        .await?;
+    if usize::try_from(found).is_ok_and(|found| found == ids.len()) {
+        Ok(())
+    } else {
+        Err(RegistryError::NotFound)
+    }
+}
+
 /// A row a resource server holds by its `resource_server_id`, as an admin
 /// path names it under the resource server's path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
