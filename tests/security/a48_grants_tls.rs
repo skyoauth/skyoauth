@@ -15,15 +15,17 @@
 //! test: the instance bootstrapped with `client_ed25519`'s key (`adm_first`,
 //! instance `security_admin`), the tenants `ten_a` and `ten_b` and the
 //! operators enrolled through the registry's test support, as every TLS
-//! stage seeds them (an operator is gated too, and its tenant must exist);
+//! stage seeds them, under fixed IDs that the tests name (the served tenant
+//! and operator routes generate IDs, and are not what these tests drive);
 //! everything else through the served routes ([`provision`]): an egress
 //! entry, a resource server and its assignment to `ten_a` by `adm_first`,
 //! and by `ten_a`'s `trust_admin` `adm_trust_a` a trust source, a workload
-//! principal, a service identity, its audience removed and added again;
+//! principal, a service identity, its service audience removed and added again;
 //! then, in each test, the gate turned on through the served toggle and
-//! its approval, the bindings and the grants. Each applied answer is read
-//! back member for member on its single `GET`; each step's written tables
-//! are exactly the ones it should write (`security::ledger`).
+//! its approval, the bindings and the grants. Each object the chain's writes
+//! answer is read back member for member on its single `GET`, and the tables
+//! each of those writes changes are exactly the ones it should
+//! (`security::ledger`); the toggle's are [`super::a48_tls`]'s.
 //!
 //! **What is asserted**, besides the wire answers: after every refusal the
 //! whole ledger (every table and the audit chain's head) is as before;
@@ -623,14 +625,16 @@ async fn a48_neg_a_pending_grant_create_over_tls_is_never_applied_by_its_request
 type Control<'a> = Result<(StatusCode, Vec<&'a str>), &'a str>;
 
 /// Each step of the chain over TLS without its role. After [`provision`],
-/// the gate on and a binding approved, each step on `ten_a`'s path (a
+/// the gate on and a binding approved, each of these steps on `ten_a`'s path (a
 /// workload principal create, a service create, the service's audience
 /// removed and added, a binding create and a grant create) is 403
 /// `forbidden` to the instance `auditor`, to the instance `security_admin`
 /// `adm_first` (no tenant role) and to `ten_b`'s `trust_admin`, and writes
 /// nothing. Control, step by step: `adm_trust_a`'s same request is
 /// applied (201, or 200 for the audience writes) or, for the gated binding
-/// and grant creates, 202 pending, writing only its operation.
+/// and grant creates, 202 pending, writing only its operation. The chain's
+/// other writes (egress entry, resource server, assignment, trust source)
+/// have no role-refusal case here.
 #[tokio::test]
 async fn a48_neg_each_step_of_the_grant_chain_over_tls_without_its_role_is_refused() {
     let stage = stage().await;
