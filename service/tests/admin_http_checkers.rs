@@ -7,7 +7,7 @@
 //! key another checker has (409 `conflict`); the update (200: a rotation, a
 //! status change; there is no short disable), a stale `expected_revision`
 //! (409 `stale_revision`); the signature algorithm policy, checked after the
-//! path, the key and the revision (public-api A65); the tenant set's
+//! path, the key and the revision (tasks A65); the tenant set's
 //! addition and removal, one tenant at a time, with their refusals (404,
 //! 409 `tenant_disabled`, 409 `conflict`, a full set included); the path's
 //! resource server, checked after the caller's role and before the
@@ -1237,7 +1237,7 @@ async fn an_update_rotates_the_key_or_changes_the_status() {
 /// Under a policy that refuses Ed25519, the checker writes refuse a new
 /// use of an Ed25519 key (a create, a rotation to another identity, a
 /// re-enable of a stored one) with 400 `invalid_request`, and every check
-/// the writes make first keeps its own answer (public-api A65): the role
+/// the writes make first keeps its own answer (tasks A65): the role
 /// (403), then the path's resource server and checker (404), then the
 /// key's form (400), then the revision (409 `stale_revision`), then the
 /// policy (400). A disable and a P-256 rotation still apply; nothing a
@@ -1441,6 +1441,10 @@ async fn a_tenant_is_added_and_removed_one_at_a_time() {
         ("ten_c", 3, StatusCode::NOT_FOUND, "not_found"),
         ("ten_none", 3, StatusCode::NOT_FOUND, "not_found"),
         ("ten_off", 3, StatusCode::NOT_FOUND, "not_found"),
+        // The removal just applied, repeated: the revision is checked
+        // before membership, but after the tenant's existence.
+        ("ten_b", 2, StatusCode::CONFLICT, "stale_revision"),
+        ("ten_none", 2, StatusCode::NOT_FOUND, "not_found"),
         ("ten_a", 2, StatusCode::CONFLICT, "stale_revision"),
         ("ten_a", 9, StatusCode::CONFLICT, "stale_revision"),
     ] {

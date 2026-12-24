@@ -2170,7 +2170,13 @@ mod tests {
         }
         let mut routed = 0;
         for target in &targets {
-            for method in [Method::GET, Method::POST, Method::PATCH, Method::PUT] {
+            for method in [
+                Method::GET,
+                Method::POST,
+                Method::PATCH,
+                Method::PUT,
+                Method::DELETE,
+            ] {
                 let request = axum::http::Request::builder()
                     .method(method.clone())
                     .uri(target.as_str())

@@ -1092,7 +1092,7 @@
 //! the stored one, a key rotates to it. 200 at the new revision, the tenant
 //! set unchanged; `resource_server_checker.update`, or `.enable` or
 //! `.disable` when only the status changes. The order is the library's
-//! after the path's checks (public-api A65): a key it does not accept is
+//! after the path's checks (tasks A65): a key it does not accept is
 //! 400 before the stored row is read, a moved revision 409
 //! `stale_revision`, and the policy is checked last, for a rotation to
 //! another identity or a re-enable of the stored key (400). It has no short
@@ -1112,7 +1112,11 @@
 //! 409 `tenant_disabled`, of one without an assignment of `{rs}`, of one
 //! already in the set and to a full set (1,024 tenants) 409 `conflict`; a
 //! removal applies in a disabled tenant (it narrows), and a tenant not in
-//! the set is 404. A moved revision is 409 `stale_revision`.
+//! the set is 404. A moved revision is 409 `stale_revision`; on a removal
+//! the tenant's existence is checked first (404), then the revision, then
+//! membership, so a repeated removal that applied is 409. A member whose
+//! tenant row is gone (written past the foreign key) is 404 and cannot be
+//! removed.
 //!
 //! **The reads** (`GET .../checker-identities` and `GET
 //! .../checker-identities/{checker}`, [`CHECKER_READ_ROUTES`]) are the
