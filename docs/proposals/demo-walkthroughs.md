@@ -172,14 +172,11 @@ listener serves the router (S7b-4b, #399), the instance egress allowlist
 writes are served, and the remote client's commands exist (S9b), so the
 journey's egress entry, operator enrollment and role binding, and trust
 source can be driven through `remote` commands ("Over the wire" above);
-the tenant, principal, service, resource server, assignment, binding and
-grant writes still have no route, and no journey drives the wire yet.
-Since then, the admin router serves the resource server (S10a-1),
-assignment (S10a-2), tenant (S10a-5 and S10a-6), and workload principal
-and service identity (S10a-7) writes of
-[the workload admin routes proposal](workload-admin-routes.md); the
-binding and grant writes still have no route, the `remote` commands for
-the new routes are S10b's, and no journey drives the wire yet.
+the resource server (S10a-1), assignment (S10a-2), tenant (S10a-5 and
+S10a-6), and workload principal and service identity (S10a-7) writes of
+[the workload admin routes proposal](workload-admin-routes.md) are served
+too, with their `remote` commands left to S10b; the binding and grant
+writes still have no route, and no journey drives the wire yet.
 
 M1a-2 as built (`demo::m1a_2`): two tenants, and two resource servers
 both named `api`, each assigned to one tenant only (an audience is unique
