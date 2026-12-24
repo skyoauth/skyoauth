@@ -7,8 +7,8 @@
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
 //! the egress allowlist, resource server, tenant assignment, resource
-//! action, checker, tenant, principal, service and principal binding bodies
-//! are this module's), and an instance `security_admin` sending them gets no 400 and no 401 (the control of
+//! action, checker, tenant, principal, service, principal binding and
+//! service grant bodies are this module's), and an instance `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
 //! **The fixture** ([`stage`]), one fresh database per stage: the instance
@@ -27,7 +27,9 @@
 //! workload principal `wld_x` of `ten_a` and its service principals
 //! `svc_x`, `svc_y` and `svc_z`, each with its service identity (`svc_z`'s
 //! audiences holding `rsrv_x`), the trust source [`BINDING_SOURCE_ID`] of
-//! `ten_a` and its principal bindings to `wld_x` ([`BINDING_IDS`]), and the
+//! `ten_a` and its principal bindings to `wld_x` ([`BINDING_IDS`]), the
+//! workload principal [`GRANT_PRINCIPAL_ID`] of `ten_a` with its bindings
+//! ([`GRANT_BINDING_IDS`]) and its service grants ([`GRANT_IDS`]), and the
 //! pending
 //! operations `op_i1` (the
 //! instance's, by `adm_first`) and `op_a1` (`ten_a`'s, by `adm_trust_a`),
@@ -75,23 +77,25 @@ use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
-        CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE,
-        INSTANCE_CANCEL, INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY,
-        KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
-        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION,
-        RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE,
-        SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS,
-        TENANT_CANCEL, TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
+        CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE,
+        GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_APPROVE, INSTANCE_CANCEL,
+        INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
+        KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
+        OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS,
+        RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES,
+        TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL,
+        TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, AssertionProfile, BindingProfile, BootstrapRequest, EgressPurpose,
-            JsonObject, KeyAlgorithm, NewAudienceTenantAssignment, NewEgressAllowlistEntry,
-            NewPrincipal, NewPrincipalBinding, NewResourceAction, NewResourceServer,
-            NewResourceServerChecker, NewServiceIdentity, NewTenant, NewTrustSource, PrincipalKind,
-            Profile, ReplayMode, Status, TrustSourceKind, bootstrap_instance,
+            self, ActivationState, AdminRole, AssertionProfile, BindingProfile, BootstrapRequest,
+            EgressPurpose, GrantMode, JsonObject, KeyAlgorithm, NewAudienceTenantAssignment,
+            NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
+            NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity,
+            NewTenant, NewTrustSource, PrincipalKind, Profile, ReplayMode, Status, TrustSourceKind,
+            bootstrap_instance,
         },
     },
 };
@@ -201,6 +205,23 @@ pub(super) const BINDING_SOURCE_ID: &str = "tsrc_x";
 /// disables and the disabled one the binding `DELETE` removes. Two, so that
 /// no write of one route moves the other's revision.
 pub(super) const BINDING_IDS: [&str; 2] = ["bnd_x", "bnd_y"];
+
+/// The seeded workload principal of `ten_a` the service grants name,
+/// enabled: not [`PRINCIPAL_ID`], which the principal `PATCH` disables.
+pub(super) const GRANT_PRINCIPAL_ID: &str = "wld_g";
+
+/// Its seeded principal bindings, of [`BINDING_SOURCE_ID`], enabled: the
+/// one every seeded grant holds and the one the grant binding routes add
+/// and remove (not [`BINDING_IDS`], which the binding writes change).
+pub(super) const GRANT_BINDING_IDS: [&str; 2] = ["bnd_g", "bnd_h"];
+
+/// The seeded service grants of `ten_a`, direct, of [`GRANT_PRINCIPAL_ID`],
+/// at revision 1: the enabled one the grant `PATCH` disables, the disabled
+/// one the grant `DELETE` removes, the one `bnd_h` is added to, the one
+/// holding it that it is removed from, the one [`RESOURCE_SERVER_ID`] is
+/// added to and the one holding it that it is removed from. Six, so that no
+/// write of one route moves another's revision.
+pub(super) const GRANT_IDS: [&str; 6] = ["grt_x", "grt_y", "grt_ba", "grt_br", "grt_aa", "grt_ar"];
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -378,9 +399,12 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
     .await
     .unwrap();
     assert_eq!(revision, 2, "{}", CHECKERS[2].0);
-    let principals = [(PRINCIPAL_ID, PrincipalKind::Workload)]
-        .into_iter()
-        .chain(SERVICE_IDS.map(|id| (id, PrincipalKind::Service)));
+    let principals = [
+        (PRINCIPAL_ID, PrincipalKind::Workload),
+        (GRANT_PRINCIPAL_ID, PrincipalKind::Workload),
+    ]
+    .into_iter()
+    .chain(SERVICE_IDS.map(|id| (id, PrincipalKind::Service)));
     for (id, kind) in principals {
         registry::test_support::create_principal(
             &pool,
@@ -442,9 +466,11 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
     )
     .await
     .unwrap();
-    for (id, status) in [
-        (BINDING_IDS[0], Status::Enabled),
-        (BINDING_IDS[1], Status::Disabled),
+    for (id, status, principal) in [
+        (BINDING_IDS[0], Status::Enabled, PRINCIPAL_ID),
+        (BINDING_IDS[1], Status::Disabled, PRINCIPAL_ID),
+        (GRANT_BINDING_IDS[0], Status::Enabled, GRANT_PRINCIPAL_ID),
+        (GRANT_BINDING_IDS[1], Status::Enabled, GRANT_PRINCIPAL_ID),
     ] {
         registry::test_support::create_principal_binding(
             &pool,
@@ -455,8 +481,47 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
                 trust_source_id: BINDING_SOURCE_ID.into(),
                 profile: BindingProfile::GenericProduction,
                 claim_match_policy: [("sub".to_owned(), format!("a22-{id}"))].into(),
-                workload_principal_id: PRINCIPAL_ID.into(),
+                workload_principal_id: principal.into(),
                 status,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // Each grant: its status, how many of `GRANT_BINDING_IDS` it holds and
+    // whether it holds `RESOURCE_SERVER_ID`.
+    for (id, status, bindings, audiences) in [
+        (GRANT_IDS[0], Status::Enabled, 1, 0),
+        (GRANT_IDS[1], Status::Disabled, 1, 0),
+        (GRANT_IDS[2], Status::Enabled, 1, 0),
+        (GRANT_IDS[3], Status::Enabled, 2, 0),
+        (GRANT_IDS[4], Status::Enabled, 1, 0),
+        (GRANT_IDS[5], Status::Enabled, 1, 1),
+    ] {
+        registry::test_support::create_service_grant(
+            &pool,
+            &NewServiceGrant {
+                id: id.into(),
+                tenant_id: "ten_a".into(),
+                name: format!("a22-{id}"),
+                actor_principal_id: GRANT_PRINCIPAL_ID.into(),
+                target_service_id: None,
+                mode: GrantMode::Direct,
+                scopes: vec!["read".into()],
+                default_scopes: None,
+                resource_constraints: JsonObject::new(),
+                max_ttl: 60,
+                valid_until: None,
+                status,
+                activation_state: ActivationState::NotRequired,
+                allowed_binding_ids: GRANT_BINDING_IDS[..bindings]
+                    .iter()
+                    .map(|binding| (*binding).to_owned())
+                    .collect(),
+                resource_server_ids: [RESOURCE_SERVER_ID][..audiences]
+                    .iter()
+                    .map(|server| (*server).to_owned())
+                    .collect(),
             },
         )
         .await
@@ -622,8 +687,14 @@ impl Case {
 /// `svc_z` ([`SERVICE_IDS`]), and the principal binding routes create the
 /// binding `a22-new` of [`BINDING_SOURCE_ID`] and [`PRINCIPAL_ID`]
 /// (acknowledged), send `bnd_x` the short disable and delete the disabled
-/// `bnd_y` (acknowledged; [`BINDING_IDS`]). Panics for a route it does not
-/// know: a new write route needs a case here.
+/// `bnd_y` (acknowledged; [`BINDING_IDS`]), and the service grant routes
+/// create the direct grant `a22-new` of [`GRANT_PRINCIPAL_ID`] holding
+/// `bnd_g` (acknowledged), send `grt_x` the short disable, delete the
+/// disabled `grt_y` (acknowledged), add `bnd_h` to `grt_ba`
+/// (acknowledged), remove it from `grt_br`, add [`RESOURCE_SERVER_ID`] to
+/// `grt_aa` (acknowledged) and remove it from `grt_ar` ([`GRANT_IDS`],
+/// [`GRANT_BINDING_IDS`]). Panics for a route it does not know: a new write
+/// route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -848,6 +919,75 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{tenant}", tenant)
                 .replace("{binding}", BINDING_IDS[1]),
             json!({"expected_revision": 1, "acknowledge_widening": true}).to_string(),
+        ),
+        // The service grant routes: the body names no tenant and no ID; the
+        // grant path is two writes, by method, and each grant write names a
+        // grant of its own.
+        GRANTS => (
+            route.replace("{tenant}", tenant),
+            json!({
+                "name": "a22-new",
+                "actor_principal_id": GRANT_PRINCIPAL_ID,
+                "target_service_id": null,
+                "mode": "direct",
+                "scopes": ["read"],
+                "default_scopes": null,
+                "resource_constraints": {},
+                "max_ttl": 60,
+                "valid_until": null,
+                "status": "enabled",
+                "activation_state": "not_required",
+                "allowed_binding_ids": [GRANT_BINDING_IDS[0]],
+                "resource_server_ids": [],
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+        GRANT if *method == Method::PATCH => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{grant}", GRANT_IDS[0]),
+            json!({"status": "disabled", "expected_revision": 1}).to_string(),
+        ),
+        GRANT if *method == Method::DELETE => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{grant}", GRANT_IDS[1]),
+            json!({"expected_revision": 1, "acknowledge_widening": true}).to_string(),
+        ),
+        GRANT_BINDINGS => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{grant}", GRANT_IDS[2]),
+            json!({
+                "binding_id": GRANT_BINDING_IDS[1], "expected_revision": 1,
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+        GRANT_BINDING => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{grant}", GRANT_IDS[3])
+                .replace("{binding}", GRANT_BINDING_IDS[1]),
+            json!({"expected_revision": 1}).to_string(),
+        ),
+        GRANT_AUDIENCES => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{grant}", GRANT_IDS[4]),
+            json!({
+                "resource_server_id": RESOURCE_SERVER_ID, "expected_revision": 1,
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+        GRANT_AUDIENCE => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{grant}", GRANT_IDS[5])
+                .replace("{rs}", RESOURCE_SERVER_ID),
+            json!({"expected_revision": 1}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };
@@ -1087,21 +1227,22 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// operation, its egress create the 201 of an entry and its tenant create
 /// the 201 of a tenant whose ID and `secret_namespace` the server
 /// generated (the same in both stages, from the same sequential IDs); the
-/// thirteen tenant routes it is refused (fourteen writes, a principal
-/// binding's `PATCH` and `DELETE` sharing a path: the requester's cancel,
-/// the keyset, trust source, principal, service and principal binding
-/// writes) are the same control for `ten_a`'s
+/// nineteen tenant routes it is refused (twenty-one writes, a principal
+/// binding's and a service grant's `PATCH` and `DELETE` sharing a path: the
+/// requester's cancel, the keyset, trust source, principal, service,
+/// principal binding and service grant writes) are the same control for
+/// `ten_a`'s
 /// `trust_admin` ([`TRUST_A`]) on a fresh stage each (a principal's answer
 /// modulo its `created_at`), and reach the handler (no 400, 401 or 403), the
-/// principal, service and principal binding writes applying (the stage's
-/// gate is off). Not every answer
+/// principal, service, principal binding and service grant writes applying
+/// (the stage's gate is off). Not every answer
 /// is a success: the tenant approve of `op_a1` is a 500 `server_error`,
 /// because the seeded `op_a1` has the kind `trust_source_create` and a plan
 /// of another shape (`a49_wire`'s `plan`: a requester and a marker), which
 /// the approval refuses as `PlanIntegrity` (500, `admin_http` module docs,
 /// "Errors"); an operation the service itself stored has a plan of its
 /// kind's shape. The control compares the answers, not their statuses,
-/// except where a route's answer is pinned: the fourteen tenant writes are
+/// except where a route's answer is pinned: the twenty-one tenant writes are
 /// each the instance `security_admin`'s 403 `forbidden` wire error
 /// ([`TRUSTED_ROUTES`]).
 #[tokio::test]
@@ -1124,9 +1265,9 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     }
 
     // The tenant routes the instance `security_admin` is refused (403: the
-    // requester's cancel, the keyset, trust source, principal, service and
-    // principal binding writes) need the tenant's `trust_admin`: the same
-    // control for
+    // requester's cancel, the keyset, trust source, principal, service,
+    // principal binding and service grant writes) need the tenant's
+    // `trust_admin`: the same control for
     // `ten_a`'s ([`TRUST_A`], the requester of `op_a1`) on a fresh stage of
     // its own, which reaches the handler, with and without the headers.
     let mut trusted = Vec::new();
@@ -1138,9 +1279,9 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
             .collect();
         let routes: BTreeSet<&str> = cases.iter().map(|case| case.route).collect();
         assert_eq!(routes, BTreeSet::from(TRUSTED_ROUTES));
-        // A principal binding's path is two writes, the `PATCH` and the
-        // `DELETE`.
-        assert_eq!(cases.len(), TRUSTED_ROUTES.len() + 1);
+        // A principal binding's path and a service grant's are two writes
+        // each, the `PATCH` and the `DELETE`.
+        assert_eq!(cases.len(), TRUSTED_ROUTES.len() + 2);
         let requests = cases.iter().map(|case| case.request(&headers)).collect();
         trusted.push((cases, stage.over_tls(TRUST_A, requests).await));
         stage.finish().await;
@@ -1163,15 +1304,17 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         // source creations and the keyset version's disable applied, and
         // the disable of `tsrc_a1`, a source the stage does not seed, the
         // handler's 404 (where the instance `security_admin` is the 403);
-        // the principal, service and principal binding writes applied (the
-        // binding create and delete with the toggle off).
+        // the principal, service, principal binding and service grant
+        // writes applied (the binding and grant creates, the grant set
+        // additions and the deletes with the toggle off).
         let (status, member, value) = match case.route {
             TENANT_CANCEL => (StatusCode::OK, "outcome", "cancelled"),
-            KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES | BINDINGS => {
+            KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES | BINDINGS | GRANTS => {
                 (StatusCode::CREATED, "result", "applied")
             }
             KEYSET_VERSION | PRINCIPAL | SERVICE | SERVICE_AUDIENCES | SERVICE_AUDIENCE
-            | BINDING => (StatusCode::OK, "result", "applied"),
+            | BINDING | GRANT | GRANT_BINDINGS | GRANT_BINDING | GRANT_AUDIENCES
+            | GRANT_AUDIENCE => (StatusCode::OK, "result", "applied"),
             TRUST_SOURCE => (StatusCode::NOT_FOUND, "error", "not_found"),
             route => panic!("a trusted route without an expected answer: {route}"),
         };
@@ -1248,9 +1391,9 @@ fn created_at_masked(answer: &Answer) -> Answer {
 /// The write routes of the tenant's `trust_admin` that the instance
 /// `security_admin` is refused (module docs of `admin_http`): the requester's
 /// cancel, the keyset version writes, the trust source writes and the
-/// principal, service and principal binding writes (the binding path's
-/// `PATCH` and `DELETE` once).
-const TRUSTED_ROUTES: [&str; 13] = [
+/// principal, service, principal binding and service grant writes (the
+/// binding path's and the grant path's `PATCH` and `DELETE` once each).
+const TRUSTED_ROUTES: [&str; 19] = [
     TENANT_CANCEL,
     KEYSET_VERSIONS,
     KEYSET_VERSION,
@@ -1264,6 +1407,12 @@ const TRUSTED_ROUTES: [&str; 13] = [
     SERVICE_AUDIENCE,
     BINDINGS,
     BINDING,
+    GRANTS,
+    GRANT,
+    GRANT_BINDINGS,
+    GRANT_BINDING,
+    GRANT_AUDIENCES,
+    GRANT_AUDIENCE,
 ];
 
 /// The refusals of the claim-header test on `stage`: each class's one 401

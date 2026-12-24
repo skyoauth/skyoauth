@@ -25,8 +25,8 @@
 //! `ten_a`'s `trust_admin` `TRUST_A` and the instance `security_admin`
 //! `SEC`, whose certificate and identity the forwarded headers carry; its
 //! rows `op_i1`, `op_a1` (`TRUST_A`'s), `ks_a1`'s `kv_a1`, `egr_x`, the
-//! principal `wld_x`, the service `svc_x` and the principal binding `bnd_x`
-//! of `ten_a` and the operator
+//! principal `wld_x`, the service `svc_x`, the principal binding `bnd_x`
+//! and the service grant `grt_x` of `ten_a` and the operator
 //! `adm_target`), with the source `tsrc_a1` of `ten_a` seeded here
 //! ([`seed_source`]) and two more leaves enrolled here: [`CREATED_OFF`], an
 //! instance `security_admin` whose credential is created disabled, and
@@ -35,8 +35,8 @@
 //!
 //! **The routes**: every `GET` route of the admin router ([`READ_ROUTES`],
 //! the union of the service's read tables) and every write route
-//! (`ADMIN_WRITE_ROUTES`), 74 distinct routes. The router's own list
-//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 74) is
+//! (`ADMIN_WRITE_ROUTES`), 83 distinct routes. The router's own list
+//! (`registered()` in `service/src/admin_http/mod.rs`, an array of 83) is
 //! private, and no production change is made to reach it: the service's
 //! unit test pins it to the same public tables, so a route added there
 //! without a table fails that test, and the count here is checked against
@@ -82,9 +82,9 @@ use axum::http::StatusCode;
 use skyoauth_service::{
     admin_http::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, BINDING,
-        BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES,
-        IDENTITY_READ_ROUTES, INSTANCE_IDENTITY, KEYSET_READ_ROUTES, KEYSET_VERSION,
-        KEYSET_VERSIONS, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL,
+        BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, GRANT,
+        GRANT_READ_ROUTES, GRANTS, IDENTITY_READ_ROUTES, INSTANCE_IDENTITY, KEYSET_READ_ROUTES,
+        KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL,
         PRINCIPAL_READ_ROUTES, PRINCIPALS, RESOURCE_SERVER_READ_ROUTES, SERVICE,
         SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES, TENANT, TENANT_OPERATION,
         TENANT_OPERATIONS, TENANT_READ_ROUTES, TRUST_SOURCE, TRUST_SOURCES,
@@ -97,8 +97,8 @@ use skyoauth_service::{
 
 use super::a22_tls_write_refusals::{
     ACTION_ID, ADMIN_JWT, ASSIGNMENT_ID, AUDITOR, BINDING_IDS, CHECKERS, Case, EGRESS_DESTINATION,
-    EGRESS_ID, Headers, PRINCIPAL_ID, RESOURCE_SERVER_ID, REVOKED, ROLELESS, SEC, SERVICE_IDS,
-    Stage, TRUST_A, UNENROLLED, cases, labelled_sets, percent_encoded, stage,
+    EGRESS_ID, GRANT_IDS, Headers, PRINCIPAL_ID, RESOURCE_SERVER_ID, REVOKED, ROLELESS, SEC,
+    SERVICE_IDS, Stage, TRUST_A, UNENROLLED, cases, labelled_sets, percent_encoded, stage,
 };
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
@@ -150,7 +150,7 @@ fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
 }
 
 /// Every `GET` route of the admin router: the service's read tables.
-const READ_ROUTES: [&[&str]; 15] = [
+const READ_ROUTES: [&[&str]; 16] = [
     &ADMIN_ROUTES,
     &KEYSET_READ_ROUTES,
     &SOURCE_READ_ROUTES,
@@ -166,13 +166,14 @@ const READ_ROUTES: [&[&str]; 15] = [
     &PRINCIPAL_READ_ROUTES,
     &SERVICE_READ_ROUTES,
     &BINDING_READ_ROUTES,
+    &GRANT_READ_ROUTES,
 ];
 
 /// The source of `ten_a` every source read names.
 const SOURCE_ID: &str = "tsrc_a1";
 
-/// The read routes, each once: 34, which with the 40 write routes are the
-/// 74 distinct routes of the module docs.
+/// The read routes, each once: 36, which with the 47 write routes are the
+/// 83 distinct routes of the module docs.
 fn read_routes() -> Vec<&'static str> {
     let routes: Vec<&str> = READ_ROUTES
         .iter()
@@ -188,21 +189,21 @@ fn read_routes() -> Vec<&'static str> {
                 .map(|(method, route)| (method.as_str(), *route)),
         )
         .collect();
-    assert_eq!(routes.len(), 34, "{routes:?}");
+    assert_eq!(routes.len(), 36, "{routes:?}");
     assert_eq!(
         distinct.len(),
-        34 + ADMIN_WRITE_ROUTES.len(),
+        36 + ADMIN_WRITE_ROUTES.len(),
         "{distinct:?}"
     );
-    assert_eq!(distinct.len(), 74, "the router's 74 routes: {distinct:?}");
+    assert_eq!(distinct.len(), 83, "the router's 83 routes: {distinct:?}");
     routes
 }
 
 /// `route` with its parameters the stage's rows on `tenant`'s path (an
 /// operation of `ten_a` on a tenant path, else the instance's `op_i1`; a
 /// principal binding `bnd_x` on its path, else the operator's role binding
-/// `rb_target`). Panics on a parameter it does not know, so a new read
-/// route with a new parameter needs a value here.
+/// `rb_target`; the service grant `grt_x`). Panics on a parameter it does
+/// not know, so a new read route with a new parameter needs a value here.
 fn uri_of(route: &str, tenant: &str) -> String {
     let operation = if route.contains("{tenant}") {
         "op_a1"
@@ -229,7 +230,8 @@ fn uri_of(route: &str, tenant: &str) -> String {
         .replace("{action}", ACTION_ID)
         .replace("{checker}", CHECKERS[0].0)
         .replace("{principal}", PRINCIPAL_ID)
-        .replace("{service}", SERVICE_IDS[0]);
+        .replace("{service}", SERVICE_IDS[0])
+        .replace("{grant}", GRANT_IDS[0]);
     assert!(!uri.contains('{'), "{route}: a parameter left");
     uri
 }
@@ -256,7 +258,7 @@ fn role_uris() -> Vec<(&'static str, String)> {
             .filter(|route| route.contains("{tenant}"))
             .map(|route| (*route, uri_of(route, "ten_b"))),
     );
-    assert_eq!(uris.len(), 47, "{uris:?}");
+    assert_eq!(uris.len(), 51, "{uris:?}");
     uris
 }
 
@@ -280,9 +282,9 @@ enum Holder {
 /// `security_admin`'s and its `trust_admin`'s (the operations it
 /// requested), an operation of another tenant's path the 404 of a missing
 /// one; the keyset versions, the trust sources, the principals, the
-/// services and the principal bindings are the tenant `trust_admin`'s alone
-/// ("for the `GET` too"; the principal, service and binding rows name that
-/// role alone); the tenant list is the
+/// services, the principal bindings and the service grants are the tenant
+/// `trust_admin`'s alone ("for the `GET` too"; the principal, service,
+/// binding and grant rows name that role alone); the tenant list is the
 /// instance `security_admin`'s, and a tenant's own read the tenant read
 /// class's (an instance `security_admin`, on either tenant, and every
 /// tenant role of the tenant: `ten_a`'s `trust_admin` on `ten_a`); any
@@ -331,7 +333,9 @@ fn expected(holder: Holder, route: &str, uri: &str) -> StatusCode {
                     SERVICES,
                     SERVICE,
                     BINDINGS,
-                    BINDING
+                    BINDING,
+                    GRANTS,
+                    GRANT
                 ]
                 .contains(&route),
                 "{route}: a tenant route with no expectation"
@@ -412,8 +416,32 @@ impl Probe<'_> {
     }
 }
 
+/// The most requests [`over_connections`] sends on one connection: fewer
+/// than the listener serves on one (`ServeLimits`' default in
+/// `service/src/admin_http/serve.rs`, 1000, whose last answer carries
+/// `Connection: close` and so is not the oneshot answer byte for byte).
+/// One class's probes, 83 routes with 13 header sets each (1079 requests),
+/// are more than that, so they go over three connections.
+const REQUESTS_A_CONNECTION: usize = 500;
+
+/// `requests` in order over as many connections presenting `leaf` as
+/// [`REQUESTS_A_CONNECTION`] needs, each serving every request it is sent.
+async fn over_connections(
+    stage: &Stage,
+    leaf: &'static str,
+    mut requests: Vec<Request>,
+) -> Vec<Answer> {
+    let mut answers = Vec::new();
+    while !requests.is_empty() {
+        let rest = requests.split_off(requests.len().min(REQUESTS_A_CONNECTION));
+        answers.extend(stage.over_tls(leaf, requests).await);
+        requests = rest;
+    }
+    answers
+}
+
 /// `leaf` sends every route, reads and writes, with every header set over
-/// one connection: each answer is the catalogue's `code`, the oneshot
+/// its connections ([`over_connections`]): each answer is the catalogue's `code`, the oneshot
 /// answer of the same request with the verified peer `peer` (`None`: no
 /// peer), and the first answer modulo `date`; the ledger is `before`
 /// afterwards.
@@ -443,7 +471,7 @@ async fn assert_one_refusal(
         .iter()
         .map(|(probe, _, headers)| probe.request(headers))
         .collect();
-    let answers = stage.over_tls(leaf, requests).await;
+    let answers = over_connections(stage, leaf, requests).await;
     assert_eq!(answers.len(), pairs.len(), "as {leaf}");
     let first = &answers[0];
     for ((probe, label, headers), answer) in pairs.iter().zip(&answers) {
@@ -463,7 +491,8 @@ async fn assert_one_refusal(
 }
 
 /// `leaf`, holding `holder`'s role, reads every route of [`role_uris`]
-/// with every header set over one connection: each header-less answer has
+/// with every header set over its connections ([`over_connections`]):
+/// each header-less answer has
 /// the status [`expected`] says and is the oneshot answer of the same
 /// request with `leaf`'s verified peer (the control), and each answer with
 /// a header set is the header-less one, modulo `date`: no header widens or
@@ -483,7 +512,7 @@ async fn assert_headers_change_nothing(stage: &Stage, leaf: &'static str, holder
         .iter()
         .map(|(_, uri, _, headers)| Probe::Read(uri).request(headers))
         .collect();
-    let answers = stage.over_tls(leaf, requests).await;
+    let answers = over_connections(stage, leaf, requests).await;
     assert_eq!(answers.len(), pairs.len(), "as {leaf}");
     let mut control = None;
     for ((route, uri, label, headers), answer) in pairs.iter().zip(&answers) {
@@ -517,7 +546,7 @@ async fn assert_headers_change_nothing(stage: &Stage, leaf: &'static str, holder
 /// [`CREATED_OFF`] (an instance `security_admin` whose credential was
 /// created disabled) each get the one 401 `unauthenticated` of no peer, and
 /// [`ROLELESS`] (an enabled credential, no binding) the one 403
-/// `forbidden`, on each of the 34 `GET` routes and the 40 write routes,
+/// `forbidden`, on each of the 36 `GET` routes and the 47 write routes,
 /// with no header, each claim header alone and all at once; the tables and
 /// the audit chain's head unchanged. The control: `SEC`, the `adm_first`
 /// the headers name, reads every route with every header set as it reads
