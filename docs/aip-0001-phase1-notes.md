@@ -278,6 +278,11 @@ check (document an outside directory or check early). Temporary branch
   POST error order omits the 255-byte ID check; duplicated test body parser.
   Leftover branches claude/s10a-7-signoff, s10a-8-signoff (delete 403).
 
+- 12-24 22:44: #498 (S10a-9 grant routes) merged: all S10a admin routes are in.
+  Next: CODING trust-source unapprovable-queueing slice (+ strict-decoder
+  create case, audience-ADD existence check); TEST A48 wire/library chain and
+  stage text; then S10b. Leftover branch claude/s10a-9-signoff too.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
