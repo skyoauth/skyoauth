@@ -1,6 +1,9 @@
-//! The tenant routes of the admin router (S10a-5) on a real database,
-//! driven with `tower::ServiceExt::oneshot` through the tests' fake acceptor
-//! (`admin_http::test_support::with_admin_peer`): the page of tenants
+//! The tenant routes of the admin router (S10a-5, S10a-6) on a real
+//! database, driven with `tower::ServiceExt::oneshot` through the tests'
+//! fake acceptor (`admin_http::test_support::with_admin_peer`): the create
+//! (201, its ID and `secret_namespace` generated, never a body member;
+//! `tenant.create`; a create refused for its role taking neither); the
+//! page of tenants
 //! (`next` and the 1 MiB page budget included, disabled ones listed) and
 //! the read of one (the tenant read class: an instance `security_admin` and
 //! every tenant role of the tenant, a binding on a disabled tenant
@@ -44,7 +47,7 @@ use skyoauth_service::{
     operation::Clock,
     persistence::{
         self, PgPool,
-        registry::{ChainVerdict, verify_audit_chain},
+        registry::{AuditActor, ChainVerdict, verify_audit_chain},
     },
 };
 use tower::ServiceExt;
@@ -336,6 +339,26 @@ async fn patch(router: &Router, key: &str, uri: &str, body: &Value) -> Answer {
     send(router, Some(key), Method::PATCH, uri, &body.to_string()).await
 }
 
+/// A create body.
+fn create_body(name: &str, status: &str) -> Value {
+    json!({ "name": name, "status": status })
+}
+
+/// `body` posted by `key` to the tenant collection.
+async fn post(router: &Router, key: &str, body: &Value) -> Answer {
+    send(router, Some(key), Method::POST, TENANTS, &body.to_string()).await
+}
+
+/// The object of a create's body, which must be 201 and exactly
+/// `{"result":"applied","object":...}`.
+#[track_caller]
+fn created_object(answer: &Answer) -> Value {
+    assert_status(answer, StatusCode::CREATED);
+    assert_eq!(members(&answer.body), names(&["result", "object"]));
+    assert_eq!(answer.body["result"], "applied");
+    answer.body["object"].clone()
+}
+
 #[track_caller]
 fn assert_error(answer: &Answer, status: StatusCode, code: &str) {
     assert_eq!(answer.status, status, "{:?}", answer.body);
@@ -586,9 +609,10 @@ async fn the_tenant_read_class_reads_one_tenant() {
 }
 
 /// Every answer of a tenant carries the policy row's two mirrors as they
-/// are now: the list's, the read's and a write's; without the policy row,
-/// each is 503 `auth_unavailable` with `Retry-After: 1` (never 404), and
-/// the write writes nothing.
+/// are now: the list's, the read's and a write's (an update's and a
+/// create's); without the policy row, each is 503 `auth_unavailable` with
+/// `Retry-After: 1` (never 404), and the write writes nothing (a create's
+/// row is rolled back).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_answer_carries_the_policy_mirrors() {
@@ -620,6 +644,11 @@ async fn every_answer_carries_the_policy_mirrors() {
     let object = applied(&patch(&router, KEY_SEC1, &a, &short_disable(1)).await);
     let disabled = with(objects[1].clone(), "status", json!("disabled"));
     assert_eq!(object, flipped(&with(disabled, "revision", json!(2))));
+    let body = create_body("Tenant D", "enabled");
+    let object = created_object(&post(&router, KEY_SEC1, &body).await);
+    let created_at = object["created_at"].as_u64().unwrap();
+    let ids = (FIRST_ID, "Tenant D", FIRST_NAMESPACE);
+    assert_eq!(object, flipped(&tenant(ids, ("enabled", created_at, 1))));
 
     // No policy row (a state bootstrap never leaves; written by hand).
     sqlx::raw_sql(
@@ -639,6 +668,7 @@ async fn every_answer_carries_the_policy_mirrors() {
         get(&router, KEY_TRUST, &a).await,
         patch(&router, KEY_SEC1, &a, &short_disable(2)).await,
         patch(&router, KEY_SEC1, &a, &enable).await,
+        post(&router, KEY_SEC1, &create_body("Tenant E", "enabled")).await,
     ] {
         assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
         assert_eq!(answer.retry_after.as_deref(), Some("1"));
@@ -648,6 +678,8 @@ async fn every_answer_carries_the_policy_mirrors() {
     assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     // So are the role and the tenant of a write: 403, then 404.
     let answer = patch(&router, KEY_AUD, &a, &short_disable(2)).await;
+    assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+    let answer = post(&router, KEY_AUD, &create_body("Tenant E", "enabled")).await;
     assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
     let missing = tenant_uri("ten_none");
     let answer = patch(&router, KEY_SEC1, &missing, &short_disable(2)).await;
@@ -796,6 +828,96 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
     db.drop([pool]).await;
 }
 
+/// The first tenant ID and the first secret namespace of the router's
+/// generator (`SequentialIds` with seed 0).
+const FIRST_ID: &str = "ten_00000000000000000000000001";
+const FIRST_NAMESPACE: &str = "tns-00000000000000000000000001";
+
+/// Whether `value` is a DNS-1123 label: 1 to 63 characters of
+/// `[a-z0-9-]`, beginning and ending with a letter or a digit.
+fn is_dns_1123_label(value: &str) -> bool {
+    let alphanumeric = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = value.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes.iter().all(|b| alphanumeric(b) || *b == b'-')
+        && bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+}
+
+/// The create, an instance `security_admin`'s: 201 with the tenant at
+/// revision 1, its ID and its `secret_namespace` generated (the namespace
+/// `tns-` and 26 lowercase Crockford characters, a DNS-1123 label, from the
+/// router's generator), the policy's two mirrors in it, as its read and the
+/// list answer it, and `tenant.create`, an instance event. A create refused
+/// for its caller's role takes no ID and no namespace (the first create
+/// after it gets the generator's first of each); one the database refuses
+/// (an empty name, 400) has taken them and writes nothing. A disabled
+/// tenant may be created, and two tenants may share a name.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_generates_the_id_and_the_secret_namespace() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let before = snapshot(&pool).await;
+    let body = create_body("Tenant D", "enabled");
+    for key in [KEY_AUD, KEY_B].into_iter().chain(TENANT_A_ROLES) {
+        assert_error(
+            &post(&router, key, &body).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    let object = created_object(&post(&router, KEY_SEC1, &body).await);
+    let created_at = object["created_at"].as_u64().unwrap();
+    let expected = tenant(
+        (FIRST_ID, "Tenant D", FIRST_NAMESPACE),
+        ("enabled", created_at, 1),
+    );
+    assert_eq!(object, expected);
+    let namespace = object["secret_namespace"].as_str().unwrap();
+    assert!(is_dns_1123_label(namespace), "{namespace}");
+    assert!(!is_dns_1123_label(FIRST_ID));
+    assert_eq!(read_one(&router, &tenant_uri(FIRST_ID)).await, object);
+    // The generated ID sorts before the seeded ones.
+    let (listed, _, _) = page(&router, "").await;
+    assert_eq!(listed[0], FIRST_ID);
+
+    // The database refuses an empty name, after the generator.
+    let before = snapshot(&pool).await;
+    let answer = post(&router, KEY_SEC1, &create_body("", "enabled")).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The same name again, disabled: another ID and namespace.
+    let body = create_body("Tenant D", "disabled");
+    let object = created_object(&post(&router, KEY_SEC1, &body).await);
+    let third = ("ten_00000000000000000000000003", "Tenant D");
+    let namespace = "tns-00000000000000000000000003";
+    let created_at = object["created_at"].as_u64().unwrap();
+    let expected = tenant((third.0, third.1, namespace), ("disabled", created_at, 1));
+    assert_eq!(object, expected);
+    assert_eq!(read_one(&router, &tenant_uri(third.0)).await, object);
+
+    assert_eq!(
+        events(&pool).await,
+        [
+            event("tenant.create", FIRST_ID, None, 1),
+            event("tenant.create", third.0, None, 1),
+        ]
+    );
+    let instance_events: Vec<(Option<String>, String)> =
+        sqlx::query_as("SELECT tenant_id, actor FROM audit_event ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let actor = AuditActor::Operator("adm_sec1".into()).canonical_json();
+    assert_eq!(instance_events, [(None, actor.clone()), (None, actor)]);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// Every refusal writes nothing: the request checks (an unknown, read-only
 /// or repeated member, `acknowledge_widening` and the policy's two mirrors
 /// included, a missing member, a wrong type, a NUL, another content type,
@@ -869,6 +991,52 @@ async fn every_refusal_writes_nothing() {
         let answer = send(&router, Some(KEY_SEC1), Method::PATCH, &uri, &body).await;
         assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     }
+    // The create's: the ID and `secret_namespace` (generated), whatever
+    // their form, and every other member but the two are unknown.
+    let create = create_body("Tenant D", "enabled");
+    let changed = |name: &str, value: Value| with(create.clone(), name, value);
+    let mut bad_creates = vec![
+        changed("id", json!("ten_d")),
+        changed("id", json!(FIRST_ID)),
+        changed("secret_namespace", json!("ns_d")),
+        changed("secret_namespace", json!(FIRST_NAMESPACE)),
+        changed("secret_namespace", json!(null)),
+        changed("created_at", json!(1)),
+        changed("revision", json!(1)),
+        changed("expected_revision", json!(1)),
+        changed("single_actor_mode", json!(false)),
+        changed("widening_second_approver", json!(true)),
+        changed("acknowledge_widening", json!(true)),
+        changed("name", json!(null)),
+        changed("name", json!(1)),
+        changed("name", json!("a\u{0}b")),
+        changed("status", json!("paused")),
+        changed("status", json!("Enabled")),
+        json!({}),
+        json!([create.clone()]),
+        json!("x"),
+    ];
+    for name in ["name", "status"] {
+        bad_creates.push(without(create.clone(), name));
+    }
+    for body in &bad_creates {
+        let answer = post(&router, KEY_SEC1, body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let repeated = r#"{"name":"d","name":"d","status":"enabled"}"#.to_owned();
+    let oversized = changed("name", json!("n".repeat(64 * 1024))).to_string();
+    for body in [repeated, oversized] {
+        let answer = send(&router, Some(KEY_SEC1), Method::POST, TENANTS, &body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let body = create.to_string();
+    let request = (Method::POST, TENANTS);
+    let answer = send_typed(&router, Some(KEY_SEC1), request, "text/plain", &body).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    for uri in [format!("{TENANTS}?x=1"), format!("{TENANTS}?")] {
+        let answer = send(&router, Some(KEY_SEC1), Method::POST, &uri, &body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    }
     assert_eq!(snapshot(&pool).await, before);
 
     // The credential and the role, on every write; a missing tenant, a
@@ -896,9 +1064,23 @@ async fn every_refusal_writes_nothing() {
             assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
         }
     }
+    // The create's credential and role, an empty name (which the database
+    // would refuse) included.
+    for body in [create.clone(), create_body("", "disabled")] {
+        let body = body.to_string();
+        for key in [None, Some(KEY_UNKNOWN), Some(KEY_OFF)] {
+            let answer = send(&router, key, Method::POST, TENANTS, &body).await;
+            assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+        }
+        for key in [KEY_AUD, KEY_B].into_iter().chain(TENANT_A_ROLES) {
+            let answer = send(&router, Some(key), Method::POST, TENANTS, &body).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
     // No other method is a route: 404 with a peer.
     for (method, uri) in [
-        (Method::POST, TENANTS.to_owned()),
+        (Method::PUT, TENANTS.to_owned()),
+        (Method::DELETE, TENANTS.to_owned()),
         (Method::PATCH, TENANTS.to_owned()),
         (Method::PUT, a.clone()),
         (Method::DELETE, a.clone()),
@@ -992,7 +1174,9 @@ async fn a_fetched_row_the_written_page_does_not_fit_is_left_out() {
         read_one(&router, &tenant_uri("ten_1")).await,
         read_one(&router, &tenant_uri("ten_2")).await,
     ];
-    // As the page builder measures it: no row follows the two.
+    // The page of the two, as the page builder would write it, has `next`
+    // "ten_2": the seeded `ten_Z` follows them byte-wise. The same body
+    // with a `null` `next`, which is shorter, is already over the budget.
     let written = json!({"tenants": both, "next": null});
     assert!(written.to_string().len() > 1_048_576);
 

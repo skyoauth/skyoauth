@@ -1686,6 +1686,8 @@ mod tests {
             r#"{"tenant_id":"ten_a","expected_revision":1}"#
         } else if route == crate::admin_http::CHECKER_TENANT {
             r#"{"expected_revision":1}"#
+        } else if route == crate::admin_http::TENANTS {
+            r#"{"name":"t","status":"enabled"}"#
         } else if route == crate::admin_http::TRUST_SOURCES {
             r#"{"name":"s","kind":"uploaded_jwks","exact_issuer":"https://i.example","discovery_url":null,"jwks_keyset_id":"ks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a"],"algorithms":["ES256"],"proof_bounds":{},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"reusable","status":"enabled"}"#
         } else if route == crate::admin_http::TRUST_SOURCE {

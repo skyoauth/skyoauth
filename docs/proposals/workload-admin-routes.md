@@ -31,8 +31,9 @@ for the shape of a new gated kind, and
   [open rulings](open-rulings.md#r1-s3c-an-audience-addition-to-a-grant)).
   The IR-034 interim: `create_tenant` stays off every HTTP surface until
   a `secret_namespace` generator is ruled (lead, 2026-11-24;
-  `service/src/admin/mod.rs`:536-542). The tenant re-read at the approve
-  of every tenant-scoped kind (lead, 2026-12-11; tasks:1082, item (b)).
+  `service/src/admin/mod.rs`:536-542); ruled by OQ-WR-2 and ended by
+  S10a-6, which serves the create with the generator. The tenant re-read
+  at the approve of every tenant-scoped kind (lead, 2026-12-11; tasks:1082, item (b)).
   Pre-beta migrations are amended in place (the user, 2026-11-23;
   [second-approver flow](second-approver-gated-writes.md), Status).
 - **Ruled by the lead (2026-12-19):** OQ-WR-1 to OQ-WR-9 and OQ-WR-12
@@ -67,7 +68,7 @@ by a route: the router's table says "No other write is exposed"
 
 | Object | Create | Update | Disable | Other | Who | Gate (D3) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Tenant | `create_tenant` :649 (takes `secret_namespace` from its caller) | `update_tenant` :675 | `disable_tenant` :705 | none | instance `security_admin` | not gated |
+| Tenant | `create_tenant` :649 (takes `secret_namespace` from its caller; since S10a-6 from the generator, `GeneratedNamespace`) | `update_tenant` :675 | `disable_tenant` :705 | none | instance `security_admin` | not gated |
 | Workload principal | `create_workload_principal` :744 | `update_principal` :792 (workload or service; a human one is `PrincipalKindNotAllowed`) | `disable_principal` :827 | none | the tenant's `trust_admin` | not gated |
 | Resource server | `create_resource_server` :869 | `update_resource_server` :916 | `disable_resource_server` :944 | none | instance `security_admin` | open group |
 | Audience tenant assignment | `create_audience_tenant_assignment` :984 | `update_audience_tenant_assignment` :1039 | `disable_audience_tenant_assignment` :1070 | none | instance `security_admin` | open group |
@@ -117,7 +118,8 @@ writing nothing: no grant operation kind exists
    `/checker-identities`, `/actions`).
 5. **The `secret_namespace` generator** (IR-034): `crate::ids` has no
    kind for it (`service/src/ids.rs`:97-104). Its form is ruled
-   (OQ-WR-2); S10a-6 adds it.
+   (OQ-WR-2); S10a-6 adds it. **Built (S10a-6):** the kind
+   `IdKind::TenantSecretNamespace` (see OQ-WR-2).
 
 ## Slice names
 
@@ -261,7 +263,7 @@ specific.
 | Method | Path | Body | Success | Gate | Errors |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/admin/v1/tenants` | (query `limit`, `after`) | 200 page `tenants` | read | |
-| POST | `/admin/v1/tenants` | `name`, `status` | 201 | not gated | served from S10a-6, with the generator OQ-WR-2 rules (`secret_namespace` generated, never a body member) |
+| POST | `/admin/v1/tenants` | `name`, `status` | 201 | not gated | served from S10a-6, with the generator OQ-WR-2 rules (`secret_namespace` generated, `tns-` and 26 Crockford characters, never a body member) |
 | GET | `/admin/v1/tenants/{tenant}` | | 200 tenant | read: instance `security_admin` or any tenant role of `{tenant}`, whatever the tenant's status (OQ-WR-6) | 404 |
 | PATCH | `/admin/v1/tenants/{tenant}` | `name`, `status`, `expected_revision` | 200 | not gated (an enable is open) | 409 `tenant_disabled` for a renaming write to a disabled tenant |
 | GET, POST | `/admin/v1/resource-servers` | create: `audience`, `name`, `allowed_profiles`, `scopes`, `constraint_versions`, `status` | 200 page; 201 | open | 409 `conflict` for a taken audience |
@@ -722,7 +724,9 @@ tenant's `trust_admin` still gets `SecondApproverRequired` under
 `single_actor_mode` until the kinds land (`workload.rs`:1584-1589), and a
 202 pending operation after: S3c-3a and S3c-3b replace that refusal with
 the operation. S10a-1 to S10a-5 and S10a-7 depend on no library change;
-S10a-6 adds the generator to `crate::ids`.
+S10a-6 adds the generator to `crate::ids` (as built: the kind
+`IdKind::TenantSecretNamespace`, and `create_tenant` takes the namespace
+from the request's generator, see OQ-WR-2).
 
 **Operator CLI side** (`skyoauth-operator remote`, one family per PR as
 S9b; each adds its routes to `operator/src/remote/route.rs`, its shape
@@ -759,9 +763,9 @@ text (`0005_operator.sql`:270-274), as the egress kinds needed none
 binding delete guard exists (`0006`:210-213) and a grant's binding row
 references the binding (`0004_trust_binding_grant.sql`:479), so a listed
 binding cannot be deleted; `tenant.secret_namespace` is already `UNIQUE`,
-non-empty and at most 255 bytes (`0002`:76, `0003`:71-72). If S10a-6
-adds a check of the ruled form (OQ-WR-2), or a slice finds a schema need,
-it is amended
+non-empty and at most 255 bytes (`0002`:76, `0003`:71-72). S10a-6 added
+no check of the ruled form (OQ-WR-2): the column stays opaque, as IR-034
+has it. If a slice finds a schema need, it is amended
 in place in its pre-beta migration (`0002` to `0012`), not a `0013`
 (the user's ruling of 2026-11-23); a new table would be `0013`.
 
@@ -866,6 +870,10 @@ ruling where there is one.
   **Ruled (lead, 2026-12-19): (b)**, a DNS-1123 label: a lowercase
   prefix, `-`, and 26 Crockford characters. S10a-6 adds the generator
   and serves `POST /admin/v1/tenants`; the prefix is named there.
+  **Prefix (lead, 2026-12-24, S10a-6): `tns`.** A value is `tns-` and
+  26 lowercase Crockford base32 characters of 128 random bits, 30
+  characters in all, drawn from the same random source as the IDs
+  (`IdKind::TenantSecretNamespace` in `crate::ids`); IR-034 names it.
 - **OQ-WR-3. OQ-API-15: does the second approver use the tenant approve
   endpoint?** OQ-API-15 asks it of API-148 and API-155 (M1b provider plan
   commits and links) only; it does not cover the workload kinds. Options:
