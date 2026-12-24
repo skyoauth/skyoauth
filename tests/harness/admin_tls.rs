@@ -691,6 +691,14 @@ impl Request {
         }
     }
 
+    /// A `DELETE` with `body`, framed like [`Request::post`].
+    pub(crate) fn delete(target: &str, body: Vec<u8>) -> Self {
+        Self {
+            method: "DELETE",
+            ..Self::post(target, body)
+        }
+    }
+
     pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
         assert!(self.raw.is_none(), "a raw request takes no header: {name}");
         self.headers.push((name.to_owned(), value.to_owned()));
