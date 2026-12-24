@@ -6,8 +6,9 @@
 //! **A37 M1a is implemented (scope "full row"), at library level.** Neither
 //! the row nor the Tests section of ADR-008 names an endpoint or a wire
 //! code, docs/proposals/workload-admin-routes.md maps A37 to S3c-1, the
-//! audited binding writer, and the binding routes are not served. A removal
-//! gated at a route served later is evidence for A22 or A48, not for A37.
+//! audited binding writer, and these tests drive no binding route (S10a-8
+//! serves them since). A removal gated at a served route is evidence for
+//! A22 or A48, not for A37.
 //! These tests are its stage tests. They run against a real
 //! PostgreSQL, one fresh database per test, with no endpoint: the
 //! predicates through the typed registry API
@@ -110,8 +111,9 @@
 //!
 //! **Not covered.** The served binding routes
 //! (`/admin/v1/tenants/{tenant}/bindings`, S10a-8 of
-//! docs/proposals/workload-admin-routes.md) and an operator client for
-//! them are not built (see the head of these docs). A cancel or reject of a
+//! docs/proposals/workload-admin-routes.md; `service/tests/admin_http_bindings.rs`
+//! tests them, claiming no stage) are not driven here, and an operator
+//! client for them is not built (S10b-8). A cancel or reject of a
 //! pending removal, a binding moved or a tenant disabled between the
 //! request and the approve, and an approver without `security_admin`, are
 //! the flow's own: `service/tests/binding_approval.rs` (a service test,

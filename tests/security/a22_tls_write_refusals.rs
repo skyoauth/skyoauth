@@ -7,8 +7,8 @@
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
 //! the egress allowlist, resource server, tenant assignment, resource
-//! action, checker, tenant, principal and service bodies are this
-//! module's), and an instance `security_admin` sending them gets no 400 and no 401 (the control of
+//! action, checker, tenant, principal, service and principal binding bodies
+//! are this module's), and an instance `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
 //! **The fixture** ([`stage`]), one fresh database per stage: the instance
@@ -26,7 +26,9 @@
 //! `chk_x`, `chk_y` and `chk_z` (`chk_z`'s set holding `ten_a`), the
 //! workload principal `wld_x` of `ten_a` and its service principals
 //! `svc_x`, `svc_y` and `svc_z`, each with its service identity (`svc_z`'s
-//! audiences holding `rsrv_x`), and the pending
+//! audiences holding `rsrv_x`), the trust source [`BINDING_SOURCE_ID`] of
+//! `ten_a` and its principal bindings to `wld_x` ([`BINDING_IDS`]), and the
+//! pending
 //! operations `op_i1` (the
 //! instance's, by `adm_first`) and `op_a1` (`ten_a`'s, by `adm_trust_a`),
 //! `a49_wire`'s, seeded with its `seed_op`; an approve echoes the digest
@@ -72,23 +74,24 @@ use serde_json::json;
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, CHECKER_IDENTITIES, CHECKER_IDENTITY, CHECKER_TENANT, CHECKER_TENANTS,
-        EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_IDENTITY,
-        INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR,
-        OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
-        PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
-        RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT,
-        TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT,
-        TENANTS, TRUST_SOURCE, TRUST_SOURCES,
+        ADMIN_WRITE_ROUTES, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
+        CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE,
+        INSTANCE_CANCEL, INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY,
+        KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
+        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION,
+        RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE,
+        SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS,
+        TENANT_CANCEL, TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, EgressPurpose, JsonObject, KeyAlgorithm,
-            NewAudienceTenantAssignment, NewEgressAllowlistEntry, NewPrincipal, NewResourceAction,
-            NewResourceServer, NewResourceServerChecker, NewServiceIdentity, NewTenant,
-            PrincipalKind, Profile, Status, bootstrap_instance,
+            self, AdminRole, AssertionProfile, BindingProfile, BootstrapRequest, EgressPurpose,
+            JsonObject, KeyAlgorithm, NewAudienceTenantAssignment, NewEgressAllowlistEntry,
+            NewPrincipal, NewPrincipalBinding, NewResourceAction, NewResourceServer,
+            NewResourceServerChecker, NewServiceIdentity, NewTenant, NewTrustSource, PrincipalKind,
+            Profile, ReplayMode, Status, TrustSourceKind, bootstrap_instance,
         },
     },
 };
@@ -188,6 +191,16 @@ pub(super) const PRINCIPAL_ID: &str = "wld_x";
 /// is removed from (its one audience). Three, so that no write of one route
 /// moves another's revision.
 pub(super) const SERVICE_IDS: [&str; 3] = ["svc_x", "svc_y", "svc_z"];
+
+/// The seeded trust source of `ten_a` (`oidc_discovery`, enabled, on
+/// [`EGRESS_DESTINATION`]) that the principal bindings name.
+pub(super) const BINDING_SOURCE_ID: &str = "tsrc_x";
+
+/// The seeded principal bindings of `ten_a`, of [`BINDING_SOURCE_ID`] and
+/// [`PRINCIPAL_ID`], at revision 1: the enabled one the binding `PATCH`
+/// disables and the disabled one the binding `DELETE` removes. Two, so that
+/// no write of one route moves the other's revision.
+pub(super) const BINDING_IDS: [&str; 2] = ["bnd_x", "bnd_y"];
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -402,6 +415,53 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
         .await
         .unwrap();
     }
+    registry::test_support::create_trust_source(
+        &pool,
+        &NewTrustSource {
+            id: BINDING_SOURCE_ID.into(),
+            tenant_id: "ten_a".into(),
+            name: "a22-bindings".into(),
+            kind: TrustSourceKind::OidcDiscovery,
+            exact_issuer: "https://issuer.example".into(),
+            discovery_url: Some(EGRESS_DESTINATION.into()),
+            jwks_keyset_id: None,
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://identity.example.com".into()],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds: JsonObject::new(),
+            assertion_profile: AssertionProfile::OnDemandJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::SingleUse,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    for (id, status) in [
+        (BINDING_IDS[0], Status::Enabled),
+        (BINDING_IDS[1], Status::Disabled),
+    ] {
+        registry::test_support::create_principal_binding(
+            &pool,
+            &NewPrincipalBinding {
+                id: id.into(),
+                tenant_id: "ten_a".into(),
+                name: format!("a22-{id}"),
+                trust_source_id: BINDING_SOURCE_ID.into(),
+                profile: BindingProfile::GenericProduction,
+                claim_match_policy: [("sub".to_owned(), format!("a22-{id}"))].into(),
+                workload_principal_id: PRINCIPAL_ID.into(),
+                status,
+            },
+        )
+        .await
+        .unwrap();
+    }
 
     let router = oneshot_router(&pool);
     let sec = credential_identity(&tls, SEC);
@@ -559,8 +619,11 @@ impl Case {
 /// principal `a22 new` or send [`PRINCIPAL_ID`] the short disable, and the
 /// service routes create the service `a22-new`, send `svc_x` the short
 /// disable, add [`RESOURCE_SERVER_ID`] to `svc_y` and remove it from
-/// `svc_z` ([`SERVICE_IDS`]). Panics for a route it does not know: a new
-/// write route needs a case here.
+/// `svc_z` ([`SERVICE_IDS`]), and the principal binding routes create the
+/// binding `a22-new` of [`BINDING_SOURCE_ID`] and [`PRINCIPAL_ID`]
+/// (acknowledged), send `bnd_x` the short disable and delete the disabled
+/// `bnd_y` (acknowledged; [`BINDING_IDS`]). Panics for a route it does not
+/// know: a new write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -758,6 +821,33 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{service}", SERVICE_IDS[2])
                 .replace("{rs}", RESOURCE_SERVER_ID),
             json!({"expected_revision": 1}).to_string(),
+        ),
+        // The principal binding routes: the body names no tenant and no
+        // ID; the binding path is two writes, by method.
+        BINDINGS => (
+            route.replace("{tenant}", tenant),
+            json!({
+                "name": "a22-new",
+                "trust_source_id": BINDING_SOURCE_ID,
+                "profile": "generic_production",
+                "claim_match_policy": {"sub": "a22-new"},
+                "workload_principal_id": PRINCIPAL_ID,
+                "status": "enabled",
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+        BINDING if *method == Method::PATCH => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{binding}", BINDING_IDS[0]),
+            json!({"status": "disabled", "expected_revision": 1}).to_string(),
+        ),
+        BINDING if *method == Method::DELETE => (
+            route
+                .replace("{tenant}", tenant)
+                .replace("{binding}", BINDING_IDS[1]),
+            json!({"expected_revision": 1, "acknowledge_widening": true}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };
@@ -996,19 +1086,22 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// cases are well-formed), and its toggle is the 202 of a pending
 /// operation, its egress create the 201 of an entry and its tenant create
 /// the 201 of a tenant whose ID and `secret_namespace` the server
-/// generated (the same in both stages, from the same sequential IDs); the eleven tenant
-/// routes it is refused (the requester's cancel, the keyset, trust source,
-/// principal and service writes) are the same control for `ten_a`'s
+/// generated (the same in both stages, from the same sequential IDs); the
+/// thirteen tenant routes it is refused (fourteen writes, a principal
+/// binding's `PATCH` and `DELETE` sharing a path: the requester's cancel,
+/// the keyset, trust source, principal, service and principal binding
+/// writes) are the same control for `ten_a`'s
 /// `trust_admin` ([`TRUST_A`]) on a fresh stage each (a principal's answer
 /// modulo its `created_at`), and reach the handler (no 400, 401 or 403), the
-/// principal and service writes applying. Not every answer
+/// principal, service and principal binding writes applying (the stage's
+/// gate is off). Not every answer
 /// is a success: the tenant approve of `op_a1` is a 500 `server_error`,
 /// because the seeded `op_a1` has the kind `trust_source_create` and a plan
 /// of another shape (`a49_wire`'s `plan`: a requester and a marker), which
 /// the approval refuses as `PlanIntegrity` (500, `admin_http` module docs,
 /// "Errors"); an operation the service itself stored has a plan of its
 /// kind's shape. The control compares the answers, not their statuses,
-/// except where a route's answer is pinned: the eleven tenant routes are
+/// except where a route's answer is pinned: the fourteen tenant writes are
 /// each the instance `security_admin`'s 403 `forbidden` wire error
 /// ([`TRUSTED_ROUTES`]).
 #[tokio::test]
@@ -1031,8 +1124,9 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
     }
 
     // The tenant routes the instance `security_admin` is refused (403: the
-    // requester's cancel, the keyset, trust source, principal and service
-    // writes) need the tenant's `trust_admin`: the same control for
+    // requester's cancel, the keyset, trust source, principal, service and
+    // principal binding writes) need the tenant's `trust_admin`: the same
+    // control for
     // `ten_a`'s ([`TRUST_A`], the requester of `op_a1`) on a fresh stage of
     // its own, which reaches the handler, with and without the headers.
     let mut trusted = Vec::new();
@@ -1042,7 +1136,11 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
             .into_iter()
             .filter(|case| TRUSTED_ROUTES.contains(&case.route))
             .collect();
-        assert_eq!(cases.len(), TRUSTED_ROUTES.len());
+        let routes: BTreeSet<&str> = cases.iter().map(|case| case.route).collect();
+        assert_eq!(routes, BTreeSet::from(TRUSTED_ROUTES));
+        // A principal binding's path is two writes, the `PATCH` and the
+        // `DELETE`.
+        assert_eq!(cases.len(), TRUSTED_ROUTES.len() + 1);
         let requests = cases.iter().map(|case| case.request(&headers)).collect();
         trusted.push((cases, stage.over_tls(TRUST_A, requests).await));
         stage.finish().await;
@@ -1065,15 +1163,15 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         // source creations and the keyset version's disable applied, and
         // the disable of `tsrc_a1`, a source the stage does not seed, the
         // handler's 404 (where the instance `security_admin` is the 403);
-        // the principal and service writes applied.
+        // the principal, service and principal binding writes applied (the
+        // binding create and delete with the toggle off).
         let (status, member, value) = match case.route {
             TENANT_CANCEL => (StatusCode::OK, "outcome", "cancelled"),
-            KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES => {
+            KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES | BINDINGS => {
                 (StatusCode::CREATED, "result", "applied")
             }
-            KEYSET_VERSION | PRINCIPAL | SERVICE | SERVICE_AUDIENCES | SERVICE_AUDIENCE => {
-                (StatusCode::OK, "result", "applied")
-            }
+            KEYSET_VERSION | PRINCIPAL | SERVICE | SERVICE_AUDIENCES | SERVICE_AUDIENCE
+            | BINDING => (StatusCode::OK, "result", "applied"),
             TRUST_SOURCE => (StatusCode::NOT_FOUND, "error", "not_found"),
             route => panic!("a trusted route without an expected answer: {route}"),
         };
@@ -1150,8 +1248,9 @@ fn created_at_masked(answer: &Answer) -> Answer {
 /// The write routes of the tenant's `trust_admin` that the instance
 /// `security_admin` is refused (module docs of `admin_http`): the requester's
 /// cancel, the keyset version writes, the trust source writes and the
-/// principal and service writes.
-const TRUSTED_ROUTES: [&str; 11] = [
+/// principal, service and principal binding writes (the binding path's
+/// `PATCH` and `DELETE` once).
+const TRUSTED_ROUTES: [&str; 13] = [
     TENANT_CANCEL,
     KEYSET_VERSIONS,
     KEYSET_VERSION,
@@ -1163,6 +1262,8 @@ const TRUSTED_ROUTES: [&str; 11] = [
     SERVICE,
     SERVICE_AUDIENCES,
     SERVICE_AUDIENCE,
+    BINDINGS,
+    BINDING,
 ];
 
 /// The refusals of the claim-header test on `stage`: each class's one 401
