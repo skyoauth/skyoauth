@@ -273,6 +273,11 @@ check (document an outside directory or check early). Temporary branch
   Leftover branch claude/s10a-7-signoff (delete got 403; user may delete).
   TEST's next demo change: m1a_9 trust-source line, binding-writer wording.
 
+- 12-24 19:10: #497 (S10a-8 binding routes) merged. CODING on S10a-9, incl.
+  checking other gated writes for unapprovable queued requests. Follow-ups:
+  POST error order omits the 255-byte ID check; duplicated test body parser.
+  Leftover branches claude/s10a-7-signoff, s10a-8-signoff (delete 403).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
