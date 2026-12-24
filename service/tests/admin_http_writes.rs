@@ -40,11 +40,12 @@ use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
         ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState, BINDING,
-        BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES,
-        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS,
-        RESOURCE_SERVER_READ_ROUTES, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES,
-        SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES, TENANT, TENANT_READ_ROUTES, TENANTS,
-        admin_router, test_support::with_admin_peer,
+        BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, GRANT,
+        GRANT_AUDIENCE, GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANT_READ_ROUTES, GRANTS,
+        KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL,
+        PRINCIPAL_READ_ROUTES, PRINCIPALS, RESOURCE_SERVER_READ_ROUTES, SERVICE, SERVICE_AUDIENCE,
+        SERVICE_AUDIENCES, SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES, TENANT,
+        TENANT_READ_ROUTES, TENANTS, admin_router, test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -1096,12 +1097,12 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 /// resource server that does not exist 404, and so are the tenant
 /// assignment, resource action and checker reads under it) and the `GET` of
 /// the keyset versions read, of the trust
-/// source reads and of the principal, service identity and principal
-/// binding reads (403 for an
+/// source reads and of the principal, service identity, principal
+/// binding and service grant reads (403 for an
 /// instance `security_admin` without the tenant's `trust_admin`), and the
-/// other write of a principal binding's path (`PATCH` and `DELETE`: 400,
-/// the body of the one refused by the other, before the role); nothing is
-/// written.
+/// other write of a principal binding's or a service grant's path (`PATCH`
+/// and `DELETE`: 400, the body of the one refused by the other, before the
+/// role); nothing is written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_needs_a_usable_credential() {
@@ -1125,7 +1126,8 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{action}", "act_1")
             .replace("{checker}", "chk_1")
             .replace("{principal}", "wld_1")
-            .replace("{service}", "svc_1");
+            .replace("{service}", "svc_1")
+            .replace("{grant}", "grt_1");
         let operator_key = json!({
             "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
             "trust_anchor_ref": "deployment/operator-ca",
@@ -1202,8 +1204,25 @@ async fn every_write_route_needs_a_usable_credential() {
                 "status": "enabled", "acknowledge_widening": true,
             })
             .to_string()
-        } else if route == BINDING && method == Method::DELETE {
+        } else if (route == BINDING || route == GRANT) && method == Method::DELETE {
             r#"{"expected_revision":1,"acknowledge_widening":true}"#.to_owned()
+        } else if route == GRANTS {
+            json!({
+                "name": "g", "actor_principal_id": "wld_1", "target_service_id": null,
+                "mode": "direct", "scopes": ["read"], "default_scopes": null,
+                "resource_constraints": {}, "max_ttl": 60, "valid_until": null,
+                "status": "enabled", "activation_state": "not_required",
+                "allowed_binding_ids": ["bnd_1"], "resource_server_ids": [],
+                "acknowledge_widening": true,
+            })
+            .to_string()
+        } else if route == GRANT_BINDINGS {
+            r#"{"binding_id":"bnd_1","expected_revision":1,"acknowledge_widening":true}"#.to_owned()
+        } else if route == GRANT_AUDIENCES {
+            r#"{"resource_server_id":"rsrv_1","expected_revision":1,"acknowledge_widening":true}"#
+                .to_owned()
+        } else if route == GRANT_BINDING || route == GRANT_AUDIENCE {
+            r#"{"expected_revision":1}"#.to_owned()
         } else if route.ends_with("/egress-allowlist/{entry}")
             || route.ends_with("/resource-servers/{rs}")
             || route.ends_with("/tenant-assignments/{assignment}")
@@ -1211,6 +1230,7 @@ async fn every_write_route_needs_a_usable_credential() {
             || route == PRINCIPAL
             || route == SERVICE
             || route == BINDING
+            || route == GRANT
         {
             r#"{"status":"disabled","expected_revision":1}"#.to_owned()
         } else if route.ends_with("/actions/{action}") {
@@ -1277,9 +1297,9 @@ async fn every_write_route_needs_a_usable_credential() {
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
             let expected = if ADMIN_WRITE_ROUTES.contains(&(other.clone(), route)) {
-                // Another write of the same path (a principal binding's
-                // `PATCH` and `DELETE`): its body is refused before the
-                // role.
+                // Another write of the same path (a principal binding's or
+                // a service grant's `PATCH` and `DELETE`): its body is
+                // refused before the role.
                 StatusCode::BAD_REQUEST
             } else if other == Method::GET
                 && (OPERATOR_READ_ROUTES.contains(&route)
@@ -1315,12 +1335,14 @@ async fn every_write_route_needs_a_usable_credential() {
                     || SOURCE_READ_ROUTES.contains(&route)
                     || PRINCIPAL_READ_ROUTES.contains(&route)
                     || SERVICE_READ_ROUTES.contains(&route)
-                    || BINDING_READ_ROUTES.contains(&route))
+                    || BINDING_READ_ROUTES.contains(&route)
+                    || GRANT_READ_ROUTES.contains(&route))
             {
                 // The keyset versions path, the trust source paths and the
-                // principal, service identity and principal binding paths
-                // are also reads, which an instance `security_admin`
-                // without the tenant's `trust_admin` may not do.
+                // principal, service identity, principal binding and
+                // service grant paths are also reads, which an instance
+                // `security_admin` without the tenant's `trust_admin` may
+                // not do.
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::NOT_FOUND

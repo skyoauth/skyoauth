@@ -360,44 +360,11 @@ pub(super) async fn read(
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use axum::{
-        body::Body,
-        extract::{FromRequest, Request},
-        http::header,
-    };
-    use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::test_body::parse;
     use crate::persistence::registry::{Principal, PrincipalKind, Status};
-
-    /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
-        let mut request = Request::builder()
-            .method("PATCH")
-            .uri("/")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_owned()))
-            .unwrap();
-        request.extensions_mut().insert(
-            AdminPeer::from_peer_spki(
-                &[
-                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51,
-                    0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb,
-                    0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51,
-                    0x8d, 0x91, 0x63, 0xf0, 0xe4,
-                ],
-                [],
-            )
-            .unwrap(),
-        );
-        Ok(
-            AdminWrite::<T, WRITE_BODY_LIMIT>::from_request(request, &())
-                .await?
-                .body,
-        )
-    }
 
     fn create_value() -> Value {
         json!({"name": "deployer", "status": "enabled"})

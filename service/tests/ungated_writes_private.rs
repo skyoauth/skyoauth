@@ -983,6 +983,20 @@ admin_http/bindings.rs | use crate::admin::{ | update_principal_binding | 1
 admin_http/bindings.rs | pub(super) async fn create( | create_principal_binding | 1
 admin_http/bindings.rs | pub(super) async fn update( | update_principal_binding | 1
 admin_http/bindings.rs | pub(super) async fn delete( | delete_principal_binding | 1
+admin_http/grants.rs | use crate::admin::{ | add_service_grant_binding | 1
+admin_http/grants.rs | use crate::admin::{ | add_service_grant_resource_server | 1
+admin_http/grants.rs | use crate::admin::{ | create_service_grant | 1
+admin_http/grants.rs | use crate::admin::{ | delete_service_grant | 1
+admin_http/grants.rs | use crate::admin::{ | remove_service_grant_binding | 1
+admin_http/grants.rs | use crate::admin::{ | remove_service_grant_resource_server | 1
+admin_http/grants.rs | use crate::admin::{ | update_service_grant | 1
+admin_http/grants.rs | pub(super) async fn create( | create_service_grant | 1
+admin_http/grants.rs | pub(super) async fn update( | update_service_grant | 1
+admin_http/grants.rs | pub(super) async fn delete( | delete_service_grant | 1
+admin_http/grants.rs | pub(super) async fn add_binding( | add_service_grant_binding | 1
+admin_http/grants.rs | pub(super) async fn remove_binding( | remove_service_grant_binding | 1
+admin_http/grants.rs | pub(super) async fn add_audience( | add_service_grant_resource_server | 1
+admin_http/grants.rs | pub(super) async fn remove_audience( | remove_service_grant_resource_server | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1

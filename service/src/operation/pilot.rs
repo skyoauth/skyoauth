@@ -733,6 +733,8 @@ pub(super) async fn stage(
     let principal = match &plan.target_service_id {
         None => None,
         Some(target) => match lock_principal_shared(&mut **transaction, &tenant, target).await {
+            // As the service: a principal of another kind is none.
+            Ok(row) if row.kind != PrincipalKind::Service => None,
             Ok(row) => Some(ObjectRead {
                 id: opaque(&row.id),
                 revision: Revision(row.revision),
@@ -1885,25 +1887,42 @@ mod tests {
         db.drop().await;
     }
 
-    /// A list member repeated in the request fails the insert of the list
-    /// rows on both sides, with the same error; nothing is written.
+    /// A list member repeated in the request is refused by the request
+    /// itself, before the gate, with the error the insert of the list rows
+    /// gives (S10a-9: a create no approve could apply is never queued), so
+    /// no plan the service writes holds one and neither side's approve
+    /// meets it; nothing is written.
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-    async fn a_repeated_list_member_fails_the_insert_on_both_sides() {
+    async fn a_repeated_list_member_is_refused_before_it_is_queued() {
         let db = Db::create().await;
         let pool = db.pool();
         let ids = SequentialIds::with_seed(2);
-        let new = GrantCreate {
-            allowed_binding_ids: strings(&["bnd_1", "bnd_2", "bnd_1"]),
-            ..direct("grant-repeated")
-        };
-        let (pending, prepared) = pending(pool, &ids, &new).await;
-        let compared = compare(pool, "", KEY_SEC2, &prepared, &echo(&pending), at(10)).await;
-        let own = compared.same();
-        assert_eq!(
-            own,
-            "Service(Grant(Registry(AlreadyExists { constraint: \"service_grant_binding_pkey\" })))"
-        );
+        for (new, constraint) in [
+            (
+                GrantCreate {
+                    allowed_binding_ids: strings(&["bnd_1", "bnd_2", "bnd_1"]),
+                    ..direct("grant-repeated")
+                },
+                "service_grant_binding_pkey",
+            ),
+            (
+                GrantCreate {
+                    resource_server_ids: strings(&["rs_1", "rs_3", "rs_1"]),
+                    ..direct("grant-repeated")
+                },
+                "service_grant_resource_server_pkey",
+            ),
+        ] {
+            let mut connection = pool.acquire().await.unwrap();
+            let before = snapshot(&mut connection).await;
+            let refused = submitted(pool, &ids, KEY_TRUST_A, &new).await;
+            assert_eq!(
+                refused.unwrap_err(),
+                format!("Err(Registry(AlreadyExists {{ constraint: \"{constraint}\" }}))")
+            );
+            assert_eq!(snapshot(&mut connection).await, before);
+        }
         db.drop().await;
     }
 

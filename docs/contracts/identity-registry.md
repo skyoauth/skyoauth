@@ -610,8 +610,8 @@ slice 1a)
     are D3's open group: not gated, so
     they apply at once while the setting is on; that residual is put to
     the user (OQ-WR-10 of `docs/proposals/workload-admin-routes.md`,
-    open). The routes are not served yet (S10a-8 for bindings, S10a-9 for
-    grants; public-api section 7.1 and API-163).
+    open). The routes are served (S10a-8 for bindings, S10a-9 for grants;
+    public-api section 7.1 and API-163).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,

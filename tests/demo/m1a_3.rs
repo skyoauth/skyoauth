@@ -11,9 +11,9 @@
 //! in them matches `a\d\d_` and no stage lists them; A25's and A50's own
 //! tests stay the proof.
 //!
-//! Library level, with captioned library calls as `command` records (no
-//! route serves a grant write yet, and selection is served only by the
-//! M2 exchange), against a fresh test database, with
+//! Library level, with captioned library calls as `command` records (the
+//! grant routes, served since S10a-9, have no operator command yet, and
+//! selection is served only by the M2 exchange), against a fresh test database, with
 //! `widening_second_approver` off:
 //!
 //! 1. the setup: two tenants (A and B) through the bare tenant writer (with a
@@ -559,8 +559,8 @@ async fn journey(pool: &PgPool) -> Transcript {
         "Several grants for one audience: the grant ID the write generated selects the actor",
     );
     t.note(
-        "Captioned library calls: no route serves a grant write yet (S4), and only the M2 \
-         exchange will select a grant",
+        "Captioned library calls: the grant routes have no operator command yet, and only the \
+         M2 exchange will select a grant",
     );
 
     // 1. The setup.

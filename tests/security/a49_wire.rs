@@ -569,7 +569,8 @@ use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, AdminState, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
-        CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_SECURITY_POLICY,
+        CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE,
+        GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_SECURITY_POLICY,
         KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
         OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION,
         RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE,
@@ -4194,7 +4195,8 @@ async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
 /// `ADMIN_WRITE_ROUTES` is probed here or by the keyset 401 test, except the
 /// egress allowlist, resource server, tenant assignment, resource action,
 /// checker and tenant routes (the tenant create's too) and the principal,
-/// service and principal binding routes (the service audiences' too), which
+/// service, principal binding and service grant routes (the service
+/// audiences' and the grant list sets' too), which
 /// `service/tests/admin_http_writes.rs`
 /// (`every_write_route_needs_a_usable_credential`),
 /// `service/tests/admin_http_egress.rs`,
@@ -4204,8 +4206,9 @@ async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
 /// `service/tests/admin_http_checkers.rs`,
 /// `service/tests/admin_http_tenants.rs`,
 /// `service/tests/admin_http_principals.rs`,
-/// `service/tests/admin_http_services.rs` and
-/// `service/tests/admin_http_bindings.rs` probe. None of
+/// `service/tests/admin_http_services.rs`,
+/// `service/tests/admin_http_bindings.rs` and
+/// `service/tests/admin_http_grants.rs` probe. None of
 /// them writes anything. The controls: a usable credential is not 401 on
 /// the operator routes: `ten_a`'s `trust_admin` gets the 403 of its role,
 /// and the instance `security_admin` the 404 of a missing target, writing
@@ -4246,6 +4249,12 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
             SERVICE_AUDIENCE,
             BINDINGS,
             BINDING,
+            GRANTS,
+            GRANT,
+            GRANT_BINDINGS,
+            GRANT_BINDING,
+            GRANT_AUDIENCES,
+            GRANT_AUDIENCE,
         ]
         .contains(route);
         assert!(

@@ -3,7 +3,7 @@
 
 use sqlx::{PgConnection, PgExecutor};
 
-use super::grant::has_binding_parents;
+use super::grant::{has_binding_parents, has_grant_parents};
 use super::trust::within;
 use super::{
     NewPrincipal, NewTenant, Page, Principal, PrincipalPatch, RegistryError, Status, Tenant,
@@ -368,6 +368,8 @@ pub(crate) enum TenantChild {
     ServiceIdentity,
     /// A principal binding.
     Binding,
+    /// A service grant.
+    Grant,
 }
 
 impl TenantChild {
@@ -376,7 +378,9 @@ impl TenantChild {
     /// row and, for a service identity, with its service principal (the same
     /// tenant and ID, kind `service`), for a principal binding with its trust
     /// source and its workload principal (the condition the binding list
-    /// reads too, `has_binding_parents!`), no column of any.
+    /// reads too, `has_binding_parents!`), for a service grant with its actor
+    /// and its target (the condition the grant list reads too,
+    /// `has_grant_parents!`), no column of any.
     const fn statement(self) -> &'static str {
         match self {
             Self::Principal => {
@@ -393,6 +397,11 @@ impl TenantChild {
                  WHERE c.id = $1 AND c.tenant_id = $2",
                 has_binding_parents!("c")
             ),
+            Self::Grant => concat!(
+                "SELECT 1 FROM service_grant AS c JOIN tenant AS t ON t.id = c.tenant_id \
+                 WHERE c.id = $1 AND c.tenant_id = $2",
+                has_grant_parents!("c")
+            ),
         }
     }
 }
@@ -400,15 +409,17 @@ impl TenantChild {
 /// Checks that the row `id` of `child`'s table exists, is of the tenant
 /// `tenant_id` (and, for a principal, is a workload or service principal; a
 /// service identity has its service principal; a principal binding has its
-/// trust source and its workload principal), and that this tenant exists
+/// trust source and its workload principal; a service grant has its actor
+/// and, when it names one, its target), and that this tenant exists
 /// ([`RegistryError::NotFound`] otherwise, the same for each), reading no
 /// column of any row. The tenant and the other rows are read, not inferred
 /// from the child's foreign keys: a row written past a key (a replica-mode
 /// session, a restore) names a row that is not there. So it stands for
 /// [`check_tenant_row`] too. Takes no lock: a child's tenant, a principal's
 /// kind and a binding's trust source and workload principal are immutable
-/// (`0002`, `0004`), no route deletes a tenant, a principal or a trust
-/// source, and the writes read the row again.
+/// (`0002`, `0004`), as are a grant's actor and target, no route deletes a
+/// tenant, a principal, a trust source or a service identity, and the
+/// writes read the row again.
 pub(crate) async fn check_tenant_child<'e>(
     executor: impl PgExecutor<'e>,
     child: TenantChild,
@@ -512,7 +523,7 @@ pub(crate) async fn list_principal_page(
 mod tests {
     use super::{
         PRINCIPAL_PROBE, PRINCIPAL_ROWS, TENANT_PROBE, TENANT_ROWS, TenantChild,
-        has_binding_parents, micros,
+        has_binding_parents, has_grant_parents, micros,
     };
 
     /// The principal probe measures each row as the tenant probe does, over
@@ -552,14 +563,16 @@ mod tests {
 
     /// Each child check joins the tenant row and binds the child's ID first;
     /// a principal's leaves out the human kind, a service identity's joins
-    /// its service principal, and a binding's reads its trust source and its
-    /// workload principal by the binding list's condition.
+    /// its service principal, a binding's reads its trust source and its
+    /// workload principal by the binding list's condition, and a grant's its
+    /// actor and its target by the grant list's.
     #[test]
     fn a_tenant_child_check_joins_its_tenant() {
         for child in [
             TenantChild::Principal,
             TenantChild::ServiceIdentity,
             TenantChild::Binding,
+            TenantChild::Grant,
         ] {
             let statement = child.statement();
             assert!(
@@ -586,6 +599,14 @@ mod tests {
                 "SELECT 1 FROM principal_binding AS c JOIN tenant AS t ON t.id = c.tenant_id \
                  WHERE c.id = $1 AND c.tenant_id = $2",
                 has_binding_parents!("c")
+            )
+        );
+        assert_eq!(
+            TenantChild::Grant.statement(),
+            concat!(
+                "SELECT 1 FROM service_grant AS c JOIN tenant AS t ON t.id = c.tenant_id \
+                 WHERE c.id = $1 AND c.tenant_id = $2",
+                has_grant_parents!("c")
             )
         );
     }

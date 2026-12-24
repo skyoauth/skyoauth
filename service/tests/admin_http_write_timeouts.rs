@@ -1147,6 +1147,49 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
+    // For the grants: a workload principal of `ten_a` with two bindings of
+    // its own, a service of `ten_a`, and grants of that principal: one to
+    // disable, one (disabled) to delete, one to give a binding and
+    // `rsrv_v`, one to take a binding from and one to take `rsrv_v` from
+    // (each at revision 1, as each request expects in both passes, so no
+    // two writes share a grant). One statement, so the commit-time check
+    // finds a binding on each grant.
+    sqlx::raw_sql(
+        "INSERT INTO principal (id, tenant_id, kind, name, status) \
+           VALUES ('wld_g', 'ten_a', 'workload', 'wld-g', 'enabled'), \
+           ('svc_g', 'ten_a', 'service', 'svc-g', 'enabled'); \
+         INSERT INTO service_identity \
+           (id, tenant_id, name, max_scopes, max_resource_constraints, status) \
+           VALUES ('svc_g', 'ten_a', 'svc-g', '[]', '{}', 'enabled'); \
+         INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+           claim_match_policy, workload_principal_id, status) \
+           VALUES ('bnd_g', 'ten_a', 'bnd-g', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"g\"}', 'wld_g', 'enabled'), \
+           ('bnd_h', 'ten_a', 'bnd-h', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"h\"}', 'wld_g', 'enabled'); \
+         INSERT INTO service_grant (id, tenant_id, name, actor_principal_id, \
+           target_service_id, mode, scopes, resource_constraints, max_ttl, status, \
+           activation_state) \
+           VALUES ('grt_t', 'ten_a', 'grt-t', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'), \
+           ('grt_u', 'ten_a', 'grt-u', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'disabled', 'not_required'), \
+           ('grt_v', 'ten_a', 'grt-v', 'wld_g', 'svc_g', 'delegation', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'), \
+           ('grt_w', 'ten_a', 'grt-w', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'), \
+           ('grt_x', 'ten_a', 'grt-x', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'); \
+         INSERT INTO service_grant_binding (grant_id, binding_id, tenant_id, actor_principal_id) \
+           VALUES ('grt_t', 'bnd_g', 'ten_a', 'wld_g'), ('grt_u', 'bnd_g', 'ten_a', 'wld_g'), \
+           ('grt_v', 'bnd_g', 'ten_a', 'wld_g'), ('grt_w', 'bnd_g', 'ten_a', 'wld_g'), \
+           ('grt_w', 'bnd_h', 'ten_a', 'wld_g'), ('grt_x', 'bnd_g', 'ten_a', 'wld_g'); \
+         INSERT INTO service_grant_resource_server (grant_id, tenant_id, resource_server_id) \
+           VALUES ('grt_x', 'ten_a', 'rsrv_v')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // The gate off: a source and a keyset version to disable.
     let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
     let source = applied(&created, StatusCode::CREATED)["id"]
@@ -1178,7 +1221,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 40] = [
+    let cases: [(Method, &str, &str, String, Value); 47] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1487,6 +1530,65 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_TRUST,
             "/admin/v1/tenants/ten_a/bindings/bnd_u".to_owned(),
             json!({"expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::POST,
+            admin_http::GRANTS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants".to_owned(),
+            json!({
+                "name": "grt-new", "actor_principal_id": "wld_g",
+                "target_service_id": null, "mode": "direct", "scopes": ["read"],
+                "default_scopes": null, "resource_constraints": {}, "max_ttl": 60,
+                "valid_until": null, "status": "enabled",
+                "activation_state": "not_required", "allowed_binding_ids": ["bnd_g"],
+                "resource_server_ids": [], "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::GRANT,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::GRANT,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_u".to_owned(),
+            json!({"expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::POST,
+            admin_http::GRANT_BINDINGS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_v/bindings".to_owned(),
+            json!({"binding_id": "bnd_h", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::GRANT_BINDING,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_w/bindings/bnd_h".to_owned(),
+            json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::GRANT_AUDIENCES,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_v/audiences".to_owned(),
+            json!({
+                "resource_server_id": "rsrv_v", "expected_revision": 1,
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::DELETE,
+            admin_http::GRANT_AUDIENCE,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_x/audiences/rsrv_v".to_owned(),
+            json!({"expected_revision": 1}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

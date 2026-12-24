@@ -2312,7 +2312,9 @@ async fn a_list_addition_measures_the_stored_constraints_as_they_are_read() {
 /// carries the whole grant, escaped once more as the plan's text, so it is
 /// always longer than the answer: the answer's own check is told apart by
 /// its refusing before any ID is generated, where the operation's bound is
-/// reached after the operation's and the event's.
+/// reached after the operation's and the event's. An addition applied at
+/// once builds no operation, but the grant it answers meets the same
+/// bound: over it, the same refusal, nothing written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_list_addition_at_the_operation_bound_is_queued_and_one_byte_more_is_refused() {
@@ -2370,10 +2372,25 @@ async fn a_list_addition_at_the_operation_bound_is_queued_and_one_byte_more_is_r
         );
     }
 
-    // No operation, no bound: applied at once.
-    set_policy(&pool, false, false).await;
+    // No operation, but the same bound on the grant answered at once (the
+    // toggle off, or a single actor who also holds instance
+    // `security_admin`): over it, refused, nothing written; under it,
+    // applied.
     create_grant(&pool, "grt_big").await;
     set_constraints(&pool, "grt_big", LIMIT + 1).await;
+    for (widening, single_actor, key) in [(false, false, KEY_TRUST_A), (true, true, KEY_BOTH_A)] {
+        set_policy(&pool, widening, single_actor).await;
+        for add in [
+            Add::Binding("grt_big", "bnd_2"),
+            Add::Audience("grt_big", "rs_3"),
+        ] {
+            let before = snapshot(&pool).await;
+            let result = submit(&pool, key, &ids, add, true).await;
+            refused_by_the_bound(&pool, result, &before).await;
+        }
+    }
+    set_constraints(&pool, "grt_big", 1_000).await;
+    set_policy(&pool, false, false).await;
     let result = submit(
         &pool,
         KEY_TRUST_A,

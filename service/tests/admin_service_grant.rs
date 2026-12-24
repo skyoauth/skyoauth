@@ -1675,8 +1675,9 @@ async fn a_stale_or_replayed_write_is_refused() {
 /// of a create comes after the gate's policy read and the tenant check, but
 /// before any ID or the pending branch, so it holds with the gate on or off
 /// too, a dormant create (never gated) included. An enabled impersonation
-/// input is gated like any other create (pending with the gate on), then
-/// refused by the database.
+/// input, or one that does not require reapproval, is not dormant, and no
+/// approve could insert it: the `0004` check's refusal before the gate,
+/// with the gate on or off.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_grant_guards_refuse_before_the_gate() {
@@ -1730,36 +1731,35 @@ async fn the_grant_guards_refuse_before_the_gate() {
         tx.commit().await.unwrap();
         assert_eq!(snapshot(&pool).await, before, "gate {gate}");
     }
-    no_id_taken(&ids, 55);
-    // An enabled impersonation create is not dormant: gated (pending with
-    // the gate on), then refused by the `0004` checks with the gate off.
+    // An enabled impersonation create is not dormant, nor is one without
+    // `requires_reapproval`; no approve could insert either (the `0004`
+    // checks), so each is refused before the gate with the check's name,
+    // with the gate on as with it off: nothing is queued, no ID is taken.
     let enabled_imp = GrantCreate {
         status: Status::Enabled,
         ..dormant_create("live-imp")
     };
-    set_policy(&pool, true, false).await;
-    let mut tx = pool.begin().await.unwrap();
-    let result = admin::create_service_grant(&mut tx, &r, "ten_a", &enabled_imp, ACK).await;
-    tx.commit().await.unwrap();
-    pending(&pool, Write::CreateGrant, result.map(gated_event)).await;
-    set_policy(&pool, false, false).await;
-    let mut tx = pool.begin().await.unwrap();
-    let err = admin::create_service_grant(&mut tx, &r, "ten_a", &enabled_imp, ACK)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AdminWriteError::Registry(_)), "{err:?}");
-    tx.commit().await.unwrap();
-    // `requires_reapproval` is part of the dormant form: without it the
-    // create is gated.
     let not_dormant = GrantCreate {
         activation_state: ActivationState::NotRequired,
         ..dormant_create("nr-imp")
     };
-    set_policy(&pool, true, false).await;
-    let mut tx = pool.begin().await.unwrap();
-    let result = admin::create_service_grant(&mut tx, &r, "ten_a", &not_dormant, ACK).await;
-    tx.commit().await.unwrap();
-    pending(&pool, Write::CreateGrant, result.map(gated_event)).await;
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        let before = snapshot(&pool).await;
+        for (new, constraint) in [
+            (&enabled_imp, "service_grant_impersonation_disabled_check"),
+            (&not_dormant, "service_grant_activation_mode_check"),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            refused(
+                admin::create_service_grant(&mut tx, &r, "ten_a", new, ACK).await,
+                &format!("Registry(Invariant {{ kind: Check, constraint: Some({constraint:?}) }})"),
+            );
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(snapshot(&pool).await, before, "gate {gate}");
+    }
+    no_id_taken(&ids, 55);
     db.drop([pool]).await;
 }
 
@@ -1768,9 +1768,10 @@ async fn the_grant_guards_refuse_before_the_gate() {
 /// floor to the stored value and a constraint `1.0` for a stored `1` are
 /// the same, so the update applies directly with the gate on; a
 /// `valid_until` a microsecond later, another `max_ttl`, other default
-/// scopes or another activation state make it widening: it goes pending,
+/// scopes, scopes, constraints or name make it widening: it goes pending,
 /// its plan's `changed` naming that member and the status, and writes no
-/// grant row.
+/// grant row. Another activation state is widening too, but one the stored
+/// mode cannot take: refused before the gate, nothing queued.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_disable_only_grant_update_compares_as_stored() {
@@ -1834,15 +1835,21 @@ async fn a_disable_only_grant_update_compares_as_stored() {
             },
             "name",
         ),
-        (
-            ServiceGrantChanges {
-                activation_state: ActivationState::RequiresReapproval,
-                ..disable.clone()
-            },
-            "activation_state",
-        ),
     ];
     let before = snapshot(&pool).await;
+    // Another activation state is widening too, but one the stored mode
+    // cannot take (`0004`): refused before the gate, nothing queued.
+    let reapproval = ServiceGrantChanges {
+        activation_state: ActivationState::RequiresReapproval,
+        ..disable.clone()
+    };
+    let mut tx = pool.begin().await.unwrap();
+    refused(
+        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 1), &reapproval, ACK).await,
+        "Registry(Invariant { kind: Check, constraint: Some(\"service_grant_activation_mode_check\") })",
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
     for (changes, member) in &widening {
         let mut tx = pool.begin().await.unwrap();
         let result =

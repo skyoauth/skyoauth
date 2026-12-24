@@ -2681,7 +2681,9 @@ async fn a_grant_update_whose_answer_passes_the_bound_is_refused() {
 /// not as submitted: 60,000 `1e18` floats are 360,001 bytes of the plan and,
 /// read back as 19-digit integers, 1,200,001 of the approve's answer. A
 /// create and an update holding them are refused before anything is
-/// written, no operation and no audit event.
+/// written, no operation and no audit event, queued or applied at once
+/// alike (the grant a direct write answers meets the same bound). A
+/// disable-only update of a stored grant over the bound applies.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_grant_write_whose_constraints_grow_on_read_back_is_refused() {
@@ -2701,11 +2703,39 @@ async fn a_grant_write_whose_constraints_grow_on_read_back_is_refused() {
             ..changes(&stored)
         },
     );
-    for write in [create, update] {
-        let before = snapshot(&pool).await;
-        let result = submit(&pool, KEY_TRUST_A, &ids, &write, true).await;
-        refused_by_the_bound(&pool, result, &before).await;
+    // Queued (the gate on), or applied at once (the toggle off, or a
+    // single actor who also holds instance `security_admin`): the same
+    // bound, on the grant the approve or the write answers.
+    for (widening, single_actor, key) in [
+        (true, false, KEY_TRUST_A),
+        (false, false, KEY_TRUST_A),
+        (true, true, KEY_BOTH_A),
+    ] {
+        set_policy(&pool, widening, single_actor).await;
+        for write in [&create, &update] {
+            let before = snapshot(&pool).await;
+            let result = submit(&pool, key, &ids, write, true).await;
+            refused_by_the_bound(&pool, result, &before).await;
+        }
     }
+    // A disable-only update is the fail-safe write: never measured. The
+    // stored grant answered at once over the bound (seeded past the
+    // service) is disabled all the same.
+    set_constraints(&pool, "grt_1", LIMIT + 1).await;
+    set_policy(&pool, true, false).await;
+    let stored = grant(&pool, "grt_1").await.unwrap();
+    let disable = Write::Update(
+        "grt_1",
+        ServiceGrantChanges {
+            status: Status::Disabled,
+            ..changes(&stored)
+        },
+    );
+    let result = submit(&pool, KEY_TRUST_A, &ids, &disable, false).await;
+    let Ok(Gated::Applied(done)) = result else {
+        panic!("a disable-only update applies: {result:?}");
+    };
+    assert_eq!(done.row.status, Status::Disabled);
     db.drop([pool]).await;
 }
 
