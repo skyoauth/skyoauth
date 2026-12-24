@@ -144,8 +144,8 @@ const NO_IDS: [IdKind; 0] = [];
 /// (an assignment's or an action's) makes before its library call, in its
 /// transaction: the caller is an instance `security_admin` (403
 /// otherwise), then, for a create (`child` `None`), the resource server
-/// exists, and for an update, the child `child` exists and is of that
-/// resource server, which implies the server by the child's foreign key
+/// exists, and for an update, the child `child` exists, is of that resource
+/// server, and the server exists
 /// (404 otherwise, for each; a child's resource server is immutable). Each
 /// reads no column of the row it checks ([`check_resource_server`],
 /// [`check_server_child`]) and takes no lock: the library call authorizes

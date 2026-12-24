@@ -965,15 +965,14 @@
 //! the library call, so the 404 wins over every refusal of the library, a
 //! disabled or missing body tenant's included (lead ruling, 2026-12-23).
 //! An assignment of another resource server is 404 too, the bytes of a
-//! missing one: the single read compares the row's `resource_server_id`
-//! with `{rs}`, and an update checks, after the role and before the library
-//! call, that a row of that ID and that resource server exists, so a stale
-//! revision or a disabled tenant never says that the assignment exists,
-//! and nothing is written. An assignment of `{rs}` implies `{rs}` (its
-//! foreign key), so the single read and the update read no resource server
-//! row. The checks read no column of the rows they check (no list is loaded
-//! or rendered) and take no lock: a server is never deleted and an
-//! assignment's resource server is immutable.
+//! missing one: the single read and an update check, after the role (and
+//! before the library call), that a row of that ID and of `{rs}` exists and
+//! that `{rs}` exists, so a stale revision or a disabled tenant never says
+//! that the assignment exists, and nothing is written. The server is joined
+//! rather than inferred from the foreign key, so a row written past the key
+//! is 404 as well. The checks read no column of the rows they check (no
+//! list is loaded or rendered) and take no lock: a server is never deleted
+//! and an assignment's resource server is immutable.
 //!
 //! **The create** (`POST .../tenant-assignments`) takes exactly
 //! `{"tenant_id","allowed_profiles","allowed_scopes","constraint_versions",

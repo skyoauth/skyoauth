@@ -26,8 +26,8 @@
 //! A list, and a single-object read, reads in one `REPEATABLE READ`,
 //! `READ ONLY` transaction: the caller's instance `security_admin` binding,
 //! then, for a list, that the resource server exists and the page, and for
-//! a single read the row, whose `resource_server_id` must be the path's, so
-//! all see one snapshot; a credential that authenticates no one is 401, a
+//! a single read that the server exists and the action is its, then the
+//! row, so all see one snapshot; a credential that authenticates no one is 401, a
 //! usable one without the role 403, before any row is read. An action's
 //! lists hold strings only (their domains, `0003`), so its rows are read
 //! as stored and every one renders.
@@ -50,8 +50,8 @@ use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action};
 use crate::ids::IdKind;
 use crate::persistence::registry::{
-    ActionPage, Profile, RegistryError, ResourceActionChanges, ServerChild, check_resource_server,
-    get_resource_action, list_action_page,
+    ActionPage, Profile, ResourceActionChanges, ServerChild, check_resource_server,
+    check_server_child, get_resource_action, list_action_page,
 };
 
 /// The body of a create: exactly the new action's `action_name`,
@@ -261,9 +261,9 @@ pub(super) async fn list(
 /// `GET /admin/v1/resource-servers/{rs}/actions/{action}`: the action, as
 /// the list lists it and as its writes answer it (the bare object); a
 /// resource server that does not exist, an action that does not exist and
-/// an action of another resource server are each 404. The row is read and
-/// its `resource_server_id` compared with the path's: a match implies the
-/// resource server (the row's foreign key), so no other row is read.
+/// an action of another resource server are each 404.
+/// [`check_server_child`] checks that first, reading no column, so another
+/// server's row is never loaded.
 pub(super) async fn read(
     peer: AdminPeer,
     State(state): State<AdminState>,
@@ -272,12 +272,17 @@ pub(super) async fn read(
     let Path((server_id, action_id)) = parameter(path)?;
     no_nul([server_id.as_str(), action_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
+    check_server_child(
+        &mut *transaction,
+        ServerChild::Action,
+        &server_id,
+        &action_id,
+    )
+    .await
+    .map_err(store)?;
     let row = get_resource_action(&mut *transaction, &action_id)
         .await
         .map_err(store)?;
-    if row.resource_server_id != server_id {
-        return Err(store(RegistryError::NotFound));
-    }
     end_read(transaction).await?;
     Ok(Json(ActionObject::from(row)))
 }

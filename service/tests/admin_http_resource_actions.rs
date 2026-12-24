@@ -957,6 +957,66 @@ async fn an_update_replaces_every_mutable_member() {
     db.drop([pool]).await;
 }
 
+/// `result` is the refusal of a `CHECK`, the column's domain (23514).
+fn assert_check_violation(
+    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+    column: &str,
+    value: &str,
+) {
+    let error = result.expect_err(value);
+    let code = error.as_database_error().and_then(|error| error.code());
+    assert_eq!(code.as_deref(), Some("23514"), "{column} {value}: {error}");
+}
+
+/// An action whose resource server is not there, written past the foreign
+/// key (a replica-mode session or a restore can leave one), is 404 on the
+/// single read and on the update under that server's path, and nothing is
+/// written: the check joins the server.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_of_a_missing_server_is_404() {
+    let (db, pool) = seeded().await;
+    sqlx::query(
+        "DO $$ DECLARE name text; BEGIN \
+         SELECT conname INTO STRICT name FROM pg_constraint \
+         WHERE conrelid = 'resource_action'::regclass AND contype = 'f'; \
+         EXECUTE format('ALTER TABLE resource_action DROP CONSTRAINT %I', name); \
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(INSERT_ACTION)
+        .bind("act_orphan")
+        .bind("rsrv_gone")
+        .bind("orphan")
+        .bind(r#"["read"]"#)
+        .bind(r#"["wif"]"#)
+        .bind("[]")
+        .bind(false)
+        .bind("enabled")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = snapshot(&pool).await;
+    let router = router(&pool);
+    let uri = "/admin/v1/resource-servers/rsrv_gone/actions/act_orphan";
+    let answer = get(&router, KEY_SEC1, uri).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    let body = json!({
+        "required_scopes": [],
+        "accepted_profiles": ["wif"],
+        "required_resource_dimensions": [],
+        "live_check_required": false,
+        "status": "disabled",
+        "expected_revision": 1,
+    });
+    let answer = patch(&router, KEY_SEC1, uri, &body).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
 /// No stored action is one the library update cannot read: the database
 /// refuses, on insert and on update alike, any list element but a string of
 /// its domain (`0003`), so even raw SQL stores only what the strict read
@@ -980,20 +1040,22 @@ async fn raw_sql_stores_no_action_list_the_update_cannot_read() {
         (
             0,
             "required_scopes",
-            "UPDATE resource_action SET required_scopes = $1::jsonb WHERE id = 'act_a1'",
+            "UPDATE resource_action SET required_scopes = $1::jsonb, revision = revision + 1 \
+             WHERE id = 'act_a1'",
             vec![r#"["a b"]"#, r#"[""]"#],
         ),
         (
             1,
             "accepted_profiles",
-            "UPDATE resource_action SET accepted_profiles = $1::jsonb WHERE id = 'act_a1'",
+            "UPDATE resource_action SET accepted_profiles = $1::jsonb, revision = revision + 1 \
+             WHERE id = 'act_a1'",
             vec![r#"["other"]"#, r#"["WIF"]"#],
         ),
         (
             2,
             "required_resource_dimensions",
-            "UPDATE resource_action SET required_resource_dimensions = $1::jsonb \
-             WHERE id = 'act_a1'",
+            "UPDATE resource_action SET required_resource_dimensions = $1::jsonb, \
+             revision = revision + 1 WHERE id = 'act_a1'",
             vec![r#"[""]"#],
         ),
     ] {
@@ -1011,12 +1073,34 @@ async fn raw_sql_stores_no_action_list_the_update_cannot_read() {
                 .bind("enabled")
                 .execute(&pool)
                 .await;
-            assert!(inserted.is_err(), "{column} {value}");
+            assert_check_violation(inserted, column, value);
             let updated = sqlx::query(update).bind(value).execute(&pool).await;
-            assert!(updated.is_err(), "{column} {value}");
+            assert_check_violation(updated, column, value);
         }
     }
     assert_eq!(snapshot(&pool).await, before);
+    // The control: the same statements take a list of the domain.
+    let replacements = [
+        (
+            "UPDATE resource_action SET required_scopes = $1::jsonb, revision = revision + 1 \
+             WHERE id = 'act_a1'",
+            r#"["write"]"#,
+        ),
+        (
+            "UPDATE resource_action SET accepted_profiles = $1::jsonb, revision = revision + 1 \
+             WHERE id = 'act_a1'",
+            r#"["human_cli"]"#,
+        ),
+        (
+            "UPDATE resource_action SET required_resource_dimensions = $1::jsonb, \
+             revision = revision + 1 WHERE id = 'act_a1'",
+            r#"["region"]"#,
+        ),
+    ];
+    for (update, value) in replacements {
+        let updated = sqlx::query(update).bind(value).execute(&pool).await;
+        assert_eq!(updated.unwrap().rows_affected(), 1, "{value}");
+    }
     db.drop([pool]).await;
 }
 

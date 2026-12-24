@@ -163,25 +163,31 @@ pub(crate) enum ServerChild {
 
 impl ServerChild {
     /// The statement of [`check_server_child`]: one row of the child's table
-    /// whose ID is `$1` and whose resource server is `$2`, no column of it.
+    /// whose ID is `$1` and whose resource server is `$2`, joined with that
+    /// resource server's row, no column of either.
     const fn statement(self) -> &'static str {
         match self {
             Self::Assignment => {
-                "SELECT 1 FROM audience_tenant_assignment WHERE id = $1 AND resource_server_id = $2"
+                "SELECT 1 FROM audience_tenant_assignment AS c \
+                 JOIN resource_server AS s ON s.id = c.resource_server_id \
+                 WHERE c.id = $1 AND c.resource_server_id = $2"
             }
             Self::Action => {
-                "SELECT 1 FROM resource_action WHERE id = $1 AND resource_server_id = $2"
+                "SELECT 1 FROM resource_action AS c \
+                 JOIN resource_server AS s ON s.id = c.resource_server_id \
+                 WHERE c.id = $1 AND c.resource_server_id = $2"
             }
         }
     }
 }
 
-/// Checks that the row `id` of `child`'s table exists and is of the
-/// resource server `resource_server_id` ([`RegistryError::NotFound`] when
-/// no row has that ID, and when it is another server's), reading no column
-/// of the row. A match implies that the resource server exists (the row's
-/// foreign key), so it stands for [`check_resource_server`] too. Takes no
-/// lock: a child's resource server is immutable (`0003`), and the writes
+/// Checks that the row `id` of `child`'s table exists, is of the resource
+/// server `resource_server_id`, and that this resource server exists
+/// ([`RegistryError::NotFound`] otherwise), reading no column of either row.
+/// The server is joined, not inferred from the child's foreign key: a row
+/// written past the key (a replica-mode session, a restore) names a server
+/// that is not there. So it stands for [`check_resource_server`] too. Takes
+/// no lock: a child's resource server is immutable (`0003`), and the writes
 /// read the row again.
 pub(crate) async fn check_server_child<'e>(
     executor: impl PgExecutor<'e>,
@@ -906,16 +912,21 @@ mod tests {
     }
 
     /// The parent checks read no column: one row of the child's own table by
-    /// its ID and its resource server, which the caller binds in that order.
+    /// its ID and its resource server, which the caller binds in that order,
+    /// joined with that server's row.
     #[test]
     fn a_child_check_reads_one_row_by_its_id_and_its_resource_server() {
         assert_eq!(
             ServerChild::Assignment.statement(),
-            "SELECT 1 FROM audience_tenant_assignment WHERE id = $1 AND resource_server_id = $2"
+            "SELECT 1 FROM audience_tenant_assignment AS c \
+             JOIN resource_server AS s ON s.id = c.resource_server_id \
+             WHERE c.id = $1 AND c.resource_server_id = $2"
         );
         assert_eq!(
             ServerChild::Action.statement(),
-            "SELECT 1 FROM resource_action WHERE id = $1 AND resource_server_id = $2"
+            "SELECT 1 FROM resource_action AS c \
+             JOIN resource_server AS s ON s.id = c.resource_server_id \
+             WHERE c.id = $1 AND c.resource_server_id = $2"
         );
     }
 

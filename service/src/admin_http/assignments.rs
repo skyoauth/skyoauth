@@ -52,8 +52,9 @@ use crate::admin::{
 };
 use crate::ids::IdKind;
 use crate::persistence::registry::{
-    AssignmentPage, AudienceTenantAssignmentChanges, Profile, RegistryError, Rendered, ServerChild,
-    check_resource_server, get_audience_tenant_assignment_rendered, list_assignment_page,
+    AssignmentPage, AudienceTenantAssignmentChanges, Profile, Rendered, ServerChild,
+    check_resource_server, check_server_child, get_audience_tenant_assignment_rendered,
+    list_assignment_page,
 };
 
 /// The body of a create: exactly the new assignment's `tenant_id`,
@@ -292,9 +293,8 @@ pub(super) async fn list(
 /// the assignment, as the list lists it and as its writes answer it (the
 /// bare object); a resource server that does not exist, an assignment that
 /// does not exist and an assignment of another resource server are each
-/// 404. The row is read and its `resource_server_id` compared with the
-/// path's: a match implies the resource server (the row's foreign key), so
-/// no other row is read.
+/// 404. [`check_server_child`] checks that first, reading no column, so
+/// another server's row is never loaded.
 pub(super) async fn read(
     peer: AdminPeer,
     State(state): State<AdminState>,
@@ -303,13 +303,18 @@ pub(super) async fn read(
     let Path((server_id, assignment_id)) = parameter(path)?;
     no_nul([server_id.as_str(), assignment_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
+    check_server_child(
+        &mut *transaction,
+        ServerChild::Assignment,
+        &server_id,
+        &assignment_id,
+    )
+    .await
+    .map_err(store)?;
     let row: Rendered<_> =
         get_audience_tenant_assignment_rendered(&mut *transaction, &assignment_id)
             .await
             .map_err(store)?;
-    if row.row.resource_server_id != server_id {
-        return Err(store(RegistryError::NotFound));
-    }
     end_read(transaction).await?;
     Ok(Json(AssignmentObject::from(row)))
 }
