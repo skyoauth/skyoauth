@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        BINDING, BINDINGS, EGRESS_ALLOWLIST, GRANT, GRANTS, PRINCIPAL, PRINCIPALS,
-        RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT_APPROVE,
-        TENANT_ASSIGNMENTS, TENANT_OPERATION, TRUST_SOURCE,
+        BINDING, BINDINGS, EGRESS_ALLOWLIST, GRANT, GRANTS, PRINCIPALS, RESOURCE_SERVERS, SERVICE,
+        SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT_APPROVE, TENANT_ASSIGNMENTS,
+        TENANT_OPERATION,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
@@ -115,7 +115,7 @@ pub(super) struct Stage {
 /// listener, whose IDs are sequential so that each run writes the same.
 pub(super) async fn stage() -> Stage {
     let tls = Fixture::load();
-    let db = TestDb::create().await;
+    let mut db = TestDb::create().await;
     let pool = db.pool().await;
     let mut transaction = pool.begin().await.unwrap();
     bootstrap_instance(
@@ -196,7 +196,9 @@ pub(super) async fn stage() -> Stage {
     )
     .await
     .unwrap();
-    let served_pool = db.pool_with_max_connections(SERVED_CONNECTIONS).await;
+    // The listener serves as the server's role does, so that a missing
+    // runtime grant fails here; the owner's pool seeds and reads.
+    let (_, served_pool) = db.runtime_pool(SERVED_CONNECTIONS).await;
     let ids: Arc<dyn IdGenerator> = Arc::new(SequentialIds::new());
     let listener = ServedListener::start_with_ids(&served_pool, BUNDLES, Some(ids)).await;
     Stage {
@@ -412,6 +414,15 @@ pub(super) fn event(
     )
 }
 
+/// The ID a pending create's plan gives under `member`: the object the
+/// approve must write. The operation expects no stored revision (0).
+#[track_caller]
+pub(super) fn planned_id(operation: &Value, member: &str) -> String {
+    assert_eq!(operation["expected_revision"], 0, "{operation}");
+    let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
+    plan[member].as_str().unwrap().to_owned()
+}
+
 /// The events of a pending request by `requester` approved by `approver`:
 /// the request's `administrative_operation.create`, the approver's
 /// `administrative_operation.approve` and the requester's domain event
@@ -615,6 +626,12 @@ pub(super) fn grant_object(
 // ---------------------------------------------------------------------------
 // The provisioning
 
+/// The tables an applied write of `tables` changes: those and its audit
+/// event's.
+fn written(tables: &[&'static str]) -> Vec<&'static str> {
+    [&["audit_chain_head", "audit_event"], tables].concat()
+}
+
 /// The IDs of the objects [`provision`] writes.
 pub(super) struct Provisioned {
     pub(super) source: String,
@@ -634,17 +651,21 @@ pub(super) struct Provisioned {
 /// `service_identity.update` event by `adm_trust_a` on `ten_a`, outcome
 /// `success`, as the proposal's list-set writes have it).
 pub(super) async fn provision(stage: &Stage) -> Provisioned {
-    let created = StatusCode::CREATED;
     let entry_body = json!({
         "purpose": "oidc_discovery",
         "exact_destination": "https://issuer.example/.well-known/openid-configuration",
         "status": "enabled",
         "acknowledge_widening": true,
     });
-    let answer = stage
-        .once(SEC, send("POST", EGRESS_ALLOWLIST, &entry_body))
+    let entry = stage
+        .created(
+            SEC,
+            send("POST", EGRESS_ALLOWLIST, &entry_body),
+            EGRESS_ALLOWLIST,
+            &written(&["egress_allowlist_entry"]),
+            "the egress entry",
+        )
         .await;
-    let entry = assert_applied(&answer, created, "the egress entry");
     assert_eq!(entry["exact_destination"], entry_body["exact_destination"]);
 
     let server_body = json!({
@@ -655,10 +676,15 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "constraint_versions": [],
         "status": "enabled",
     });
-    let answer = stage
-        .once(SEC, send("POST", RESOURCE_SERVERS, &server_body))
+    let server = stage
+        .created(
+            SEC,
+            send("POST", RESOURCE_SERVERS, &server_body),
+            RESOURCE_SERVERS,
+            &written(&["resource_server"]),
+            "the resource server",
+        )
         .await;
-    let server = assert_applied(&answer, created, "the resource server");
     let server_id = id(&server);
     let assignment_body = json!({
         "tenant_id": "ten_a",
@@ -668,33 +694,43 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "status": "enabled",
     });
     let assignments = TENANT_ASSIGNMENTS.replace("{rs}", &server_id);
-    let answer = stage
-        .once(SEC, send("POST", &assignments, &assignment_body))
+    let assignment = stage
+        .created(
+            SEC,
+            send("POST", &assignments, &assignment_body),
+            &assignments,
+            &written(&["audience_tenant_assignment"]),
+            "the assignment",
+        )
         .await;
-    let assignment = assert_applied(&answer, created, "the assignment");
     assert_eq!(assignment["tenant_id"], "ten_a");
     assert_eq!(assignment["status"], "enabled");
 
     let [(_, sources, source_body), _] = source_writes("ten_a", "");
     let source_body: Value = serde_json::from_str(&source_body).unwrap();
-    let answer = stage
-        .once(TRUST_A, send("POST", &sources, &source_body))
-        .await;
-    let source = assert_applied(&answer, created, "the trust source");
-    let source_id = id(&source);
-    let source_uri = uri(TRUST_SOURCE, "ten_a", &[("source", &source_id)]);
-    assert_eq!(stage.read(TRUST_A, &source_uri).await, source);
-
-    let principal_body = json!({"name": "a48-deployer", "status": "enabled"});
-    let answer = stage
-        .once(
+    let source = stage
+        .created(
             TRUST_A,
-            send("POST", &uri(PRINCIPALS, "ten_a", &[]), &principal_body),
+            send("POST", &sources, &source_body),
+            &sources,
+            &written(&["trust_source"]),
+            "the trust source",
         )
         .await;
-    let principal = assert_applied(&answer, created, "the workload principal");
+    let source_id = id(&source);
+
+    let principal_body = json!({"name": "a48-deployer", "status": "enabled"});
+    let principals = uri(PRINCIPALS, "ten_a", &[]);
+    let principal = stage
+        .created(
+            TRUST_A,
+            send("POST", &principals, &principal_body),
+            &principals,
+            &written(&["principal"]),
+            "the workload principal",
+        )
+        .await;
     let principal_id = id(&principal);
-    let principal_uri = uri(PRINCIPAL, "ten_a", &[("principal", &principal_id)]);
     assert_eq!(
         principal,
         json!({
@@ -705,7 +741,6 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "the workload principal"
     );
     assert!(principal["created_at"].is_i64(), "{principal}");
-    assert_eq!(stage.read(TRUST_A, &principal_uri).await, principal);
 
     let service_body = json!({
         "name": "a48-api",
@@ -714,13 +749,20 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "resource_server_ids": [server_id],
         "status": "enabled",
     });
-    let answer = stage
-        .once(
+    let services = uri(SERVICES, "ten_a", &[]);
+    let service = stage
+        .created(
             TRUST_A,
-            send("POST", &uri(SERVICES, "ten_a", &[]), &service_body),
+            send("POST", &services, &service_body),
+            &services,
+            &written(&[
+                "principal",
+                "service_identity",
+                "service_identity_resource_server",
+            ]),
+            "the service identity",
         )
         .await;
-    let service = assert_applied(&answer, created, "the service identity");
     let service_id = id(&service);
     let service_object = |audiences: &[&str], revision: i64| {
         json!({
@@ -735,7 +777,6 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "the service identity"
     );
     let service_uri = uri(SERVICE, "ten_a", &[("service", &service_id)]);
-    assert_eq!(stage.read(TRUST_A, &service_uri).await, service);
 
     let mark = stage.mark().await;
     let audience = uri(

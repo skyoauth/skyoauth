@@ -60,8 +60,8 @@ use super::a22_tls_writes::assert_ok;
 use super::a48_grants_fixture::{
     APPROVER, AUDITOR, BOTH, Provisioned, SEC, Stage, TRUST_A, TRUST_B, admin, approved_events,
     assert_applied, assert_changed, binding_body, binding_uri, bindings_uri, event, grant_body,
-    grant_object, grant_uri, grants_uri, id, operation_uri, provision, send, stage, tenant_approve,
-    uri,
+    grant_object, grant_uri, grants_uri, id, operation_uri, planned_id, provision, send, stage,
+    tenant_approve, uri,
 };
 use super::ledger::ledger;
 use crate::harness::admin_tls::Request;
@@ -119,7 +119,7 @@ async fn approved_binding(stage: &Stage, chain: &Provisioned, name: &str) -> Val
     let binding = stage
         .approved(APPROVER, &operation, &BINDING_APPROVED, name)
         .await;
-    let binding_id = id(&binding);
+    let binding_id = planned_id(&operation, "binding_id");
     assert_eq!(binding, binding_object(&binding_id, name, chain), "{name}");
     assert_eq!(
         stage.read(TRUST_A, &binding_uri(&binding_id)).await,
@@ -203,7 +203,7 @@ async fn a48_pos_a_grant_created_over_tls_waits_for_a_distinct_approver_then_rea
     let grant = stage
         .approved(APPROVER, &operation, &GRANT_APPROVED, "the grant's approve")
         .await;
-    let grant_id = id(&grant);
+    let grant_id = planned_id(&operation, "grant_id");
     let expected = grant_object(&grant_id, &body, &[&binding_id], &[&chain.server], 1);
     assert_eq!(grant, expected, "the approved grant");
     assert_eq!(stage.read(TRUST_A, &grant_uri(&grant_id)).await, expected);
@@ -485,7 +485,9 @@ async fn a48_pos_grant_list_additions_over_tls_wait_for_a_distinct_approver_and_
 /// instance `security_admin`'s approve and writes nothing. Control:
 /// `adm_approver` approves `adm_both`'s create, 200 `applied`, and the
 /// grant reads back, with the events of `adm_both`'s request, the approve
-/// and `adm_both`'s `service_grant.create`.
+/// and `adm_both`'s `service_grant.create`. Control of `adm_both`'s second
+/// role: it approves `adm_trust_a`'s grant create, 200 `applied`, and the
+/// approve's event names it.
 #[tokio::test]
 async fn a48_neg_a_pending_grant_create_over_tls_is_never_applied_by_its_requester_or_a_role_less_approver()
  {
@@ -591,6 +593,27 @@ async fn a48_neg_a_pending_grant_create_over_tls_is_never_applied_by_its_request
     events.extend(revocations);
     events.extend([approve, created]);
     assert_eq!(stage.events_after(mark).await, events, "the events");
+
+    let mark = stage.mark().await;
+    let (request, body) = create("a48-peer");
+    let peer = stage
+        .pending(TRUST_A, request, "service_grant_create", "a peer's create")
+        .await;
+    let grant = stage
+        .approved(BOTH, &peer, &GRANT_APPROVED, "adm_both's approve of it")
+        .await;
+    let grant_id = planned_id(&peer, "grant_id");
+    let expected = grant_object(&grant_id, &body, &[&binding_id], &[&chain.server], 1);
+    assert_eq!(grant, expected, "adm_both's approve of a peer's grant");
+    let events = approved_events(
+        "adm_trust_a",
+        "adm_both",
+        &peer,
+        "service_grant.create",
+        &grant_id,
+        (None, Some(1)),
+    );
+    assert_eq!(stage.events_after(mark).await, events, "adm_both approves");
     stage.assert_chain_intact().await;
     stage.finish().await;
 }
