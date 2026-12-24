@@ -46,7 +46,7 @@
 //! is a helper module of the A22, A32, A48 and A49 tests over real mutual TLS
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
-//! `security::a48_tls`,
+//! `security::a48_tls`, `security::a48_grants_tls`,
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
@@ -509,6 +509,12 @@ mod security {
     ))]
     #[path = "a48_chain_policy.rs"]
     mod a48_chain_policy;
+    // The A48 grant chain over the served workload routes, over real mutual
+    // TLS; its stage is `a48_grants_fixture`, a helper module with no tests.
+    #[path = "a48_grants_fixture.rs"]
+    mod a48_grants_fixture;
+    #[path = "a48_grants_tls.rs"]
+    mod a48_grants_tls;
     #[path = "a48_tls.rs"]
     mod a48_tls;
     #[path = "a49.rs"]
