@@ -877,7 +877,8 @@ pub async fn create_tenant(
 /// Changes the columns set in `patch` of the tenant `id` at
 /// `expected_revision`, and appends `tenant.update`, or `tenant.enable` or
 /// `tenant.disable` for a status-only change. An empty patch is the
-/// registry's encode error.
+/// registry's encode error. Served by `PATCH /admin/v1/tenants/{tenant}`'s
+/// full replace, with both columns set (S10a-5).
 pub async fn update_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -907,7 +908,8 @@ pub async fn update_tenant(
 }
 
 /// Disables the tenant `id` at `expected_revision` and appends
-/// `tenant.disable`.
+/// `tenant.disable`. Served by `PATCH /admin/v1/tenants/{tenant}`'s short
+/// disable, `{"status":"disabled","expected_revision":n}` (S10a-5).
 pub async fn disable_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,

@@ -56,6 +56,23 @@ pub async fn get_instance_security_policy<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// The two mirrors of the instance security policy that the admin API's
+/// tenant object carries: `single_actor_mode` and
+/// `widening_second_approver`, in that order, read from the table's single
+/// row and nothing else of it, so no other column (a stored time, say)
+/// can fail the read. [`RegistryError::NotFound`] before bootstrap has
+/// inserted the row.
+pub(crate) async fn get_tenant_policy_mirrors<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<(bool, bool), RegistryError> {
+    sqlx::query_as(
+        "SELECT single_actor_mode, widening_second_approver FROM instance_security_policy",
+    )
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Reads an egress allowlist entry by ID.
 pub async fn get_egress_allowlist_entry<'e>(
     executor: impl PgExecutor<'e>,

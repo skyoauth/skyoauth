@@ -1087,6 +1087,15 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
+    // A tenant of its own to disable (at revision 1, as the request expects
+    // in both passes), so that `ten_a` stays enabled.
+    sqlx::query(
+        "INSERT INTO tenant (id, name, secret_namespace, status) \
+         VALUES ('ten_t', 'Tenant T', 'ns_t', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // The gate off: a source and a keyset version to disable.
     let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
     let source = applied(&created, StatusCode::CREATED)["id"]
@@ -1118,7 +1127,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 29] = [
+    let cases: [(Method, &str, &str, String, Value); 30] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1342,6 +1351,13 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_w/tenants/ten_a".to_owned(),
             json!({"expected_revision": 1}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::TENANT,
+            KEY_SEC,
+            "/admin/v1/tenants/ten_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

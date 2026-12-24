@@ -18,7 +18,8 @@
 //! page by resource server and single read (S10a-2), the resource actions'
 //! create, update, page by resource server and single read (S10a-3), the
 //! resource-server checkers' create, update, tenant set add and remove,
-//! page by resource server and single read (S10a-4), and the mapping
+//! page by resource server and single read (S10a-4), the tenants' update,
+//! page and single read (S10a-5), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -50,9 +51,10 @@
 //! ([`EGRESS_READ_ROUTES`]), the resource server reads
 //! ([`RESOURCE_SERVER_READ_ROUTES`]), the tenant assignment reads
 //! ([`ASSIGNMENT_READ_ROUTES`]), the resource action reads
-//! ([`ACTION_READ_ROUTES`]), the checker reads ([`CHECKER_READ_ROUTES`])
-//! and the writes of S4-1, S4-2, S4-3, S5d, the egress allowlist, S10a-1,
-//! S10a-2, S10a-3 and S10a-4 ([`ADMIN_WRITE_ROUTES`]):
+//! ([`ACTION_READ_ROUTES`]), the checker reads ([`CHECKER_READ_ROUTES`]),
+//! the tenant reads ([`TENANT_READ_ROUTES`]) and the writes of S4-1, S4-2,
+//! S4-3, S5d, the egress allowlist, S10a-1, S10a-2, S10a-3, S10a-4 and
+//! S10a-5 ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -111,27 +113,32 @@
 //! | `PATCH` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants` | instance `security_admin` | 200 |
 //! | `DELETE` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants/{tenant}` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/tenants` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/tenants/{tenant}` | instance `security_admin`, every tenant role of `{tenant}` (`trust_admin`, `client_admin`, `provider_admin`, `auditor`) | 200 |
+//! | `PATCH` | `/admin/v1/tenants/{tenant}` | instance `security_admin` | 200 |
 //!
 //! No other write is exposed: none of the audited workload writes of
 //! [`crate::admin`] (S3a) but the resource server's create, update and
 //! disable (S10a-1), the audience tenant assignment's (S10a-2), the
 //! resource action's create and update (S10a-3; its disable has no route,
-//! the action `PATCH` having no short form) and the checker's create,
+//! the action `PATCH` having no short form), the checker's create,
 //! update and tenant set add and remove (S10a-4; its disable has no route
-//! either, the checker `PATCH` having no short form; the other
+//! either, the checker `PATCH` having no short form) and the tenant's
+//! update and disable (S10a-5; the other
 //! workload routes are the later slices of
 //! `docs/proposals/workload-admin-routes.md`), not the tenant create, which needs
-//! the IR-034 generator, not a keyset
+//! the IR-034 generator (S10a-6), not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists). The tenant-scope
 //! egress allowlist read (`GET /admin/v1/tenants/{tenant}/egress-allowlist`,
 //! a tenant `trust_admin`'s or `auditor`'s) is not served either: it waits
-//! for a tenant read class of those two roles (tasks section 13). The
+//! for its own read class of those two roles, which will pass them to the
+//! tenant read's lookup (tasks section 13; the proposal, OQ-WR-6). The
 //! single-object
 //! `GET`s served are an operation's, a trust source's, a keyset version's,
 //! an operator's, a credential's, a role binding's, an egress allowlist
 //! entry's, a resource server's, a tenant assignment's, a resource action's,
-//! a checker's and the instance
+//! a checker's, a tenant's and the instance
 //! security policy's, the one row of its table; each answers the bare
 //! object the family's writes answer. The instance-identity read answers
 //! the one member `instance_id` of that row, which no write answers alone. Later slices add their routes in [`admin_router`]
@@ -203,8 +210,8 @@
 //! an operator's, the keyset versions path, a version's, a trust source's,
 //! the egress allowlist, an entry's, the resource servers, a resource
 //! server's, a server's tenant assignments, an assignment's, a server's
-//! actions, an action's, a server's checkers, a checker's or the instance
-//! security policy's, has that write's one method too):
+//! actions, an action's, a server's checkers, a checker's, a tenant's or
+//! the instance security policy's, has that write's one method too):
 //! `HEAD`,
 //! which `axum` would otherwise answer with the `GET` handler, goes to that
 //! same fallback (inferred: a `HEAD` would run the whole read for no body).
@@ -213,15 +220,16 @@
 //!
 //! The request layer every write route is built on (S4-0; the contract's
 //! write conventions, public-api section 7.1). The routes of S4-1, S4-2,
-//! S4-3, S5d, the egress allowlist, S10a-1, S10a-2, S10a-3 and S10a-4 use it;
+//! S4-3, S5d, the egress allowlist, S10a-1, S10a-2, S10a-3, S10a-4 and
+//! S10a-5 use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
 //! list or single-object read, a keyset version read, a trust sources
 //! read, an egress allowlist read, a resource server read, a tenant
-//! assignment read, a resource action read, a checker read, the instance
-//! security policy's read).
+//! assignment read, a resource action read, a checker read, a tenant read,
+//! the instance security policy's read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -1125,6 +1133,68 @@
 //! byte-wise, disabled ones included, under the same 1 MiB page budget and
 //! `next` rule; the single read answers the bare object.
 //!
+//! # Tenants
+//!
+//! In `tenants` (S10a-5 of `docs/proposals/workload-admin-routes.md`;
+//! public-api API-163), on the [`crate::admin`] tenant writes
+//! (`update_tenant` and `disable_tenant`), which authorize (instance
+//! `security_admin`), check the revision, apply the disabled tenant's rule
+//! and audit; a route adds the request layer and nothing else. The create
+//! (`POST /admin/v1/tenants`) is not served: it needs the IR-034 generator
+//! (S10a-6). No write is gated (a tenant enable is in D3's open group,
+//! OQ-WR-10, and a disable narrows), so no body takes
+//! `acknowledge_widening`.
+//!
+//! **The update** (`PATCH /admin/v1/tenants/{tenant}`) takes exactly
+//! `{"name","status","expected_revision"}`, replacing both mutable members
+//! (the ID, `secret_namespace`, `created_at`, `revision` and the policy's
+//! two mirrors are read-only, so naming one is 400), or the short disable
+//! of public-api API-157, exactly `{"status":"disabled","expected_revision":n}`,
+//! which writes `status` and the revision alone (`disable_tenant`; a pick
+//! of S10a-5, OQ-WR-12: the full body names the stored name); a body with
+//! any member more is the full replace (400 for the members it lacks).
+//! Both answer 200 with the tenant at its new revision: `tenant.update`,
+//! or `tenant.enable` or `tenant.disable` when only the status changes (the
+//! short disable is always `tenant.disable`, on a disabled tenant too).
+//! The library's order: the caller's role (403), then the tenant (404 for
+//! one that does not exist), then the revision (409 `stale_revision`),
+//! then, for a full replace, the disabled tenant's rule: in a disabled
+//! tenant only a write that keeps the stored name applies (an enable, a
+//! disable or no change), and a rename is 409
+//! `tenant_disabled`, so a stale rename of a disabled tenant is
+//! `stale_revision`. An empty name is 400 (the `0002` check); a name has
+//! no other bound but the write's 64 KiB body.
+//!
+//! **The reads** (`GET /admin/v1/tenants` and `GET
+//! /admin/v1/tenants/{tenant}`, [`TENANT_READ_ROUTES`]) read in one
+//! `REPEATABLE READ`, `READ ONLY` transaction: the binding (401, 403), then
+//! the page or the row, then the policy's two mirrors. The page is
+//! `{"tenants":[...],"next":...}` by ID byte-wise, disabled ones included,
+//! an instance `security_admin`'s only, under the same 1 MiB page budget
+//! and `next` rule as the resource server list. The single read is the
+//! tenant read class's (proposal, "The tenant read class", OQ-WR-6): an
+//! instance `security_admin`, or an operator with an enabled binding of
+//! any tenant role of `{tenant}` (`trust_admin`, `client_admin`,
+//! `provider_admin`, `auditor`), a binding on a disabled tenant counting,
+//! whatever the tenant's status; an instance `auditor` is not in it. The
+//! bindings are looked up before any row is read, so a tenant role of
+//! another tenant is 403 whether `{tenant}` exists or not, and only an
+//! instance `security_admin` gets 404 for one that does not exist. The
+//! single read answers the bare object; a query is ignored there.
+//!
+//! **The policy's mirrors.** Every answer of a tenant, the list's elements
+//! and the update's included, carries `single_actor_mode` and
+//! `widening_second_approver`, read from the policy row with the tenant (in
+//! the read's snapshot, or in the write's transaction after its library
+//! call), those two columns alone. A missing policy row (before bootstrap,
+//! effectively unreachable after the authorization) is 503
+//! `auth_unavailable` with `Retry-After: 1`, as the policy's own read
+//! answers it, never a 404. A tenant's columns are text within their
+//! `CHECK`s and its creation time within the `0007` range check, so a
+//! stored tenant always renders; with that check dropped, a time an `i64`
+//! of microseconds cannot hold is 500 on every route that answers the
+//! tenant.
+//!
 //! # Objects
 //!
 //! An object body (in `objects`) is built member by member from the
@@ -1157,11 +1227,14 @@
 //! render the stored value), a resource action
 //! `{"id","resource_server_id","action_name","required_scopes",
 //! "accepted_profiles","required_resource_dimensions",
-//! "live_check_required","status","revision"}` (never a `null` member) and
+//! "live_check_required","status","revision"}` (never a `null` member),
 //! a checker `{"id","resource_server_id","public_mtls_identity",
 //! "key_algorithm","allowed_tenant_ids","status","revision"}` (its public
 //! identity the `spki-sha256:` digest the server derived, as a
-//! credential's, never the key's bytes; its tenant set by tenant ID).
+//! credential's, never the key's bytes; its tenant set by tenant ID) and a
+//! tenant `{"id","name","secret_namespace","status","created_at",
+//! "revision","single_actor_mode","widening_second_approver"}` (the last
+//! two the policy's read-only mirrors, see "Tenants").
 //!
 //! # Errors
 //!
@@ -1190,7 +1263,7 @@
 //! passes, before the credential's state or any binding is read, at every
 //! entry of a request: `run_write`'s transaction, and `bounded_read`, the
 //! one transaction of every read path, which checks before handing it to
-//! its caller: `read_as`, `read_as_any_binding` and the
+//! its caller: `read_as`, `read_as_one_of`, `read_as_any_binding` and the
 //! operation reads' transaction, the approve's and a keyset version
 //! create's credential check, and the approve's approval reads), and a
 //! verified identity that names no usable credential: none that is enabled
@@ -1224,7 +1297,7 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read, an operator read, an egress allowlist read, a resource server read, a tenant assignment read, a resource action read or a checker read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read, an operator read, an egress allowlist read, a resource server read, a tenant assignment read, a resource action read, a checker read or a tenant read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
@@ -1238,6 +1311,8 @@
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
 //! | (read) | the instance-identity read: a peer that names no usable credential (after the anchored check) | 401 | `unauthenticated` |
 //! | (read) | the instance-identity read: a usable credential whose operator holds no enabled binding of any role, instance or on an enabled tenant (a binding on a disabled tenant does not count) | 403 | `forbidden` |
+//! | (read) | a tenant's read: a usable credential whose operator holds neither an enabled instance `security_admin` binding nor an enabled binding of a tenant role of `{tenant}` (a binding on a disabled tenant counts), before the tenant is read, so for a `{tenant}` that does not exist too; only an instance `security_admin` gets 404 for one | 403 | `forbidden` |
+//! | (read, write) | a tenant's answer: no instance security policy row for the tenant's two mirrors (after the authorization; never a 404) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | (read) | the instance-identity read: no instance security policy row, or a stored `instance_id` that is not a lowercase hyphenated UUIDv7 (after the authorization; never a 404) | 500 | `server_error` |
 //! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
 //! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; `55P03`, `57014` (the write's lock or statement timeout, a deferred trigger's wait at `COMMIT` say) 503 + `Retry-After: 1`, rolled back; any other as its row | |
@@ -1355,7 +1430,9 @@
 //! trust source create reads its tenant before that policy, so in a
 //! disabled tenant it is 409 `tenant_disabled` instead; a widening update
 //! and every approve read the policy before the tenant, so the 503 comes
-//! first there (see "Trust sources").
+//! first there (see "Trust sources"). A tenant's answer reads the policy's
+//! two mirrors after its library call or its row, so a missing row is that
+//! 503 there too (see "Tenants").
 //!
 //! This is the proposed mapping of the S4 PR (lead decision, 2026-11-24,
 //! "the admin error-to-HTTP mapping is proposed in the S4 PR"); every row
@@ -1397,6 +1474,7 @@ mod resource_servers;
 // (`serve::tls`, S7b-3, the one production `Accepted`), run by `listen`.
 mod serve;
 mod sources;
+mod tenants;
 mod write;
 
 use std::{
@@ -1617,10 +1695,23 @@ pub const CHECKER_TENANT: &str =
 /// stays the operation reads'.
 pub const CHECKER_READ_ROUTES: [&str; 2] = [CHECKER_IDENTITIES, CHECKER_IDENTITY];
 
+/// `GET`: one page of tenants (the create, `POST`, is not served until
+/// S10a-6).
+pub const TENANTS: &str = "/admin/v1/tenants";
+/// `PATCH`: update or disable the tenant `{tenant}`; `GET`: read it (the
+/// tenant read class).
+pub const TENANT: &str = "/admin/v1/tenants/{tenant}";
+
+/// The tenant reads of [`admin_router`], all `GET` (see the module docs,
+/// "Tenants"): the page of tenants and one. A table of its own, beside
+/// [`CHECKER_READ_ROUTES`]; not in [`ADMIN_ROUTES`], which stays the
+/// operation reads'.
+pub const TENANT_READ_ROUTES: [&str; 2] = [TENANTS, TENANT];
+
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 29] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 30] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -1650,6 +1741,7 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 29] = [
     (Method::PATCH, CHECKER_IDENTITY),
     (Method::POST, CHECKER_TENANTS),
     (Method::DELETE, CHECKER_TENANT),
+    (Method::PATCH, TENANT),
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
@@ -1736,9 +1828,9 @@ pub fn admin_router(state: AdminState) -> Router {
 /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
 /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
-/// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`] or
-/// [`CHECKER_READ_ROUTES`], its one method for a write of
-/// [`ADMIN_WRITE_ROUTES`]), its path, the route class of its handler's
+/// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
+/// [`CHECKER_READ_ROUTES`] or [`TENANT_READ_ROUTES`], its one method for a
+/// write of [`ADMIN_WRITE_ROUTES`]), its path, the route class of its handler's
 /// phases (which picks the serve loop's request deadline D, see
 /// `serve`'s module docs, "The request deadline D") and its method
 /// router. A path that is a read and a write is two routes, whose method
@@ -1753,11 +1845,12 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
 /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
 /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
-/// [`CHECKER_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
+/// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`] and
+/// [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
 /// its own.
-fn registered() -> [Route; 55] {
+fn registered() -> [Route; 58] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -1838,6 +1931,9 @@ fn registered() -> [Route; 55] {
         write_patch(CHECKER_IDENTITY, RouteClass::Write, checkers::update),
         write_post(CHECKER_TENANTS, RouteClass::Write, checkers::add_tenant),
         write_delete(CHECKER_TENANT, RouteClass::Write, checkers::remove_tenant),
+        read(TENANTS, tenants::list),
+        read(TENANT, tenants::read),
+        write_patch(TENANT, RouteClass::Write, tenants::update),
     ]
 }
 
@@ -2020,18 +2116,19 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the twelve tables, each
+    /// The router registers exactly the routes of the thirteen tables, each
     /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
     /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
     /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
     /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
-    /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`] and
-    /// [`CHECKER_READ_ROUTES`] on `GET` and every write of
+    /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
+    /// [`CHECKER_READ_ROUTES`] and [`TENANT_READ_ROUTES`] on `GET` and every
+    /// write of
     /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
     /// table-driven tests (`write::tests`) prove every listed route 401
     /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_twelve_tables() {
+    fn the_router_registers_exactly_the_thirteen_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
@@ -2045,6 +2142,7 @@ mod tests {
                 .chain(ASSIGNMENT_READ_ROUTES)
                 .chain(ACTION_READ_ROUTES)
                 .chain(CHECKER_READ_ROUTES)
+                .chain(TENANT_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
                 .collect(),
@@ -2074,8 +2172,8 @@ mod tests {
                 "/admin",
                 "/admin/",
                 "/admin/v1",
-                "/admin/v1/tenants",
-                "/admin/v1/tenants/ten_a",
+                "/admin/v1/tenants/",
+                "/admin/v1/tenants/ten_a/x",
                 "/admin/v1/operations/op_1/approve",
                 "/admin/v1/tenants/ten_a/operations/op_1/approve",
                 "/admin/v1/tenants/ten_a/operations/op_1/cancel",
@@ -2096,12 +2194,13 @@ mod tests {
         paths
     }
 
-    /// Every read route, of the eleven read tables ([`ADMIN_ROUTES`],
+    /// Every read route, of the twelve read tables ([`ADMIN_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
     /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
     /// [`OPERATOR_READ_ROUTES`], [`EGRESS_READ_ROUTES`],
     /// [`RESOURCE_SERVER_READ_ROUTES`], [`ASSIGNMENT_READ_ROUTES`],
-    /// [`ACTION_READ_ROUTES`], [`CHECKER_READ_ROUTES`]), with
+    /// [`ACTION_READ_ROUTES`], [`CHECKER_READ_ROUTES`],
+    /// [`TENANT_READ_ROUTES`]), with
     /// its parameters filled in ([`filled`]); for the read tests of
     /// `write::tests` too.
     pub(super) fn read_paths() -> Vec<String> {
@@ -2117,6 +2216,7 @@ mod tests {
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
             .chain(CHECKER_READ_ROUTES)
+            .chain(TENANT_READ_ROUTES)
             .map(filled)
             .collect()
     }
@@ -2131,9 +2231,9 @@ mod tests {
             .collect()
     }
 
-    /// [`read_paths`], the eleven read tables, is exactly the router's `GET`
+    /// [`read_paths`], the twelve read tables, is exactly the router's `GET`
     /// routes, each once: a read route added to the router but to no table
-    /// read here (a twelfth read table, say) fails this, so the tests driven
+    /// read here (a thirteenth read table, say) fails this, so the tests driven
     /// by [`read_paths`] (the held table lock of `write::tests` among them)
     /// cannot miss it.
     #[test]
@@ -2248,7 +2348,20 @@ mod tests {
     async fn unknown_paths_and_bad_queries_need_no_store() {
         let unknown = [
             (Method::GET, "/admin"),
-            (Method::GET, "/admin/v1/tenants/ten_a"),
+            // A tenant is not created (until S10a-6), replaced or deleted,
+            // the collection is not patched, and nothing is read under one
+            // but the routes of its objects.
+            (Method::POST, "/admin/v1/tenants"),
+            (Method::PATCH, "/admin/v1/tenants"),
+            (Method::PUT, "/admin/v1/tenants"),
+            (Method::DELETE, "/admin/v1/tenants"),
+            (Method::POST, "/admin/v1/tenants/ten_a"),
+            (Method::PUT, "/admin/v1/tenants/ten_a"),
+            (Method::DELETE, "/admin/v1/tenants/ten_a"),
+            (Method::GET, "/admin/v1/tenants/"),
+            (Method::GET, "/admin/v1/tenants/ten_a/"),
+            (Method::GET, "/admin/v1/tenants/ten_a/x"),
+            (Method::PATCH, "/admin/v1/tenants/ten_a/x"),
             (Method::GET, "/admin/v1/operations/op_1/approve"),
             (
                 Method::PUT,
@@ -2482,6 +2595,7 @@ mod tests {
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
             .chain(CHECKER_READ_ROUTES)
+            .chain(TENANT_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
         for (method, path) in heads {
@@ -2669,7 +2783,7 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the twelve route tables
+        // The paths probed are exactly those of the thirteen route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
@@ -2683,6 +2797,7 @@ mod tests {
             .chain(&ASSIGNMENT_READ_ROUTES)
             .chain(&ACTION_READ_ROUTES)
             .chain(&CHECKER_READ_ROUTES)
+            .chain(&TENANT_READ_ROUTES)
             .copied()
             .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
             .map(filled)
@@ -2729,6 +2844,7 @@ mod tests {
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
             .chain(CHECKER_READ_ROUTES)
+            .chain(TENANT_READ_ROUTES)
             .filter(|route| !route.ends_with('}'))
             .chain([TRUST_SOURCES])
         {
