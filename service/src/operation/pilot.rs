@@ -733,6 +733,8 @@ pub(super) async fn stage(
     let principal = match &plan.target_service_id {
         None => None,
         Some(target) => match lock_principal_shared(&mut **transaction, &tenant, target).await {
+            // As the service: a principal of another kind is none.
+            Ok(row) if row.kind != PrincipalKind::Service => None,
             Ok(row) => Some(ObjectRead {
                 id: opaque(&row.id),
                 revision: Revision(row.revision),

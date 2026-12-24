@@ -2011,9 +2011,27 @@ async fn check_created_parents(
 ) -> Result<(), AdminWriteError> {
     let child = TenantChild::Grant;
     match check_tenant_child(&mut **transaction, child, &row.tenant_id, &row.id).await {
-        Err(RegistryError::NotFound) => Err(foreign_key("service_grant_target_service_id_fkey")),
-        other => Ok(other?),
+        Err(RegistryError::NotFound) => {
+            return Err(foreign_key("service_grant_target_service_id_fkey"));
+        }
+        other => other?,
     }
+    // Nor do the audiences' foreign keys require the resource server behind
+    // an assignment (a disabled server that is there stays valid).
+    let ids = &row.resource_server_ids;
+    let servers = registry::read_resource_servers(&mut **transaction, ids, false).await?;
+    check_servers_there(&servers, ids)
+}
+
+/// Refuses a create naming an assigned resource server that is not there, as
+/// the assignment's foreign key; `ids` name no server twice.
+fn check_servers_there(servers: &[ResourceServer], ids: &[String]) -> Result<(), AdminWriteError> {
+    if servers.len() != ids.len() {
+        return Err(foreign_key(
+            "audience_tenant_assignment_resource_server_id_fkey",
+        ));
+    }
+    Ok(())
 }
 
 /// The grant `new` describes, with the generated `id`, in `tenant_id`.
@@ -2435,8 +2453,8 @@ pub(crate) async fn check_grant_references(
     // A request only: an assignment whose resource server a restore lost
     // would queue a plan short of it, which no approve can read. The approve
     // compares each server with its plan.
-    if !approve && resource_servers.len() != names.resource_server_ids.len() {
-        return Err(foreign_key("service_grant_resource_server_server_id_fkey"));
+    if !approve {
+        check_servers_there(&resource_servers, names.resource_server_ids)?;
     }
     Ok(GrantReferences {
         bindings,

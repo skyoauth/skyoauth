@@ -447,8 +447,8 @@ its actor or target (written past the foreign keys) is 404 on its paths
 and left out of the list, a page of one included. Each is 404, writing
 nothing, before every refusal of the library. A create holds what it
 writes to the same: one whose target identity lacks its service principal
-is 409 `conflict`, gate on or off, and a pending one naming an assigned
-resource server that is not there is 409 `conflict`, nothing queued. Picks of the slice: the list
+is 409 `conflict`, and so is one naming an assigned resource server that
+is not there, gate on or off, nothing written. Picks of the slice: the list
 is `{"grants":[...],"next":...}` by ID byte-wise under the 1 MiB budget of
 OQ-WR-9; the object is `{"id","tenant_id","name","actor_principal_id",
 "target_service_id","mode","scopes","default_scopes",

@@ -1092,15 +1092,17 @@ async fn a_create_on_a_damaged_reference_writes_nothing() {
             }
         }
     }
-    set_policy(&pool, true, false).await;
     let body = with(
         create_body("damaged"),
         "resource_server_ids",
         json!(["rs_1", "rs_ghost"]),
     );
-    let answer = post(&router, KEY_TRUST, &a, &body).await;
-    assert_error(&answer, StatusCode::CONFLICT, "conflict");
-    assert_eq!(snapshot(&pool).await, before);
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        let answer = post(&router, KEY_TRUST, &a, &body).await;
+        assert_error(&answer, StatusCode::CONFLICT, "conflict");
+        assert_eq!(snapshot(&pool).await, before, "{gate}");
+    }
     db.drop([pool]).await;
 }
 
