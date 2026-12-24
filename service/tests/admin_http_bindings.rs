@@ -1997,15 +1997,17 @@ async fn a_bad_name_is_refused_before_the_gate() {
 }
 
 /// The name check agrees with the database's, character by character over
-/// U+0001 to U+00A0 (U+0000 is not `text`): a create is 400 exactly when
-/// `[[:space:][:cntrl:]]` under `"C"` matches the character, and applies
-/// (201) otherwise.
+/// U+0001 to U+00A0 (U+0000 is not `text`): an unacknowledged create is 400
+/// exactly when `[[:space:][:cntrl:]]` under `"C"` matches the character,
+/// and 422 otherwise. The name check precedes the acknowledgement, so the
+/// answer is the service's check, never the insert's, and nothing is
+/// written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_name_check_agrees_with_the_database() {
     let (db, pool) = seeded().await;
     let router = router(&pool);
-    set_policy(&pool, false, false).await;
+    let before = snapshot(&pool).await;
     let mut refused_count = 0;
     for code in 1..=0xa0_u32 {
         let c = char::from_u32(code).unwrap();
@@ -2019,18 +2021,20 @@ async fn the_name_check_agrees_with_the_database() {
         let body = json!({
             "name": name, "trust_source_id": "tsrc_a", "profile": "generic_production",
             "claim_match_policy": {"sub": "n"}, "workload_principal_id": "wld_a",
-            "status": "disabled", "acknowledge_widening": true,
+            "status": "disabled",
         });
         let answer = post(&router, KEY_TRUST, &list_uri("ten_a"), &body).await;
-        if refused {
-            assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+        let expected = if refused {
             refused_count += 1;
+            StatusCode::BAD_REQUEST
         } else {
-            assert_eq!(answer.status, StatusCode::CREATED, "U+{code:04X}");
-        }
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        assert_eq!(answer.status, expected, "U+{code:04X}");
     }
     // U+0001 to U+0020, U+007F to U+009F.
     assert_eq!(refused_count, 32 + 33);
+    assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }
 
