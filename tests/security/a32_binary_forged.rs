@@ -222,6 +222,9 @@ fn with_headers(
         "GET" => Request::get(target),
         "POST" => Request::post(target, body.to_vec()).header("Content-Type", "application/json"),
         "PATCH" => Request::patch(target, body.to_vec()).header("Content-Type", "application/json"),
+        "DELETE" => {
+            Request::delete(target, body.to_vec()).header("Content-Type", "application/json")
+        }
         other => panic!("method {other}"),
     };
     for (name, value) in headers {

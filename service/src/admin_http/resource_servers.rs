@@ -11,8 +11,8 @@
 //! check, the class of an update (status-only or not, from the stored row)
 //! and the audit event. None is gated (a create is not in IR-052, and a
 //! re-enable is in D3's open group). A route adds no check of its own.
-//! The writes under a resource server's path (`assignments`, `actions`)
-//! share this module's [`parent`] check of the path.
+//! The writes under a resource server's path (`assignments`, `actions`,
+//! `checkers`) share this module's [`parent`] check of the path.
 //!
 //! A list, and a single-object read, reads in one `REPEATABLE READ`,
 //! `READ ONLY` transaction: the caller's instance `security_admin` binding,
@@ -141,7 +141,8 @@ const PAGE_ENVELOPE: usize = 31;
 const NO_IDS: [IdKind; 0] = [];
 
 /// The checks a write under the path of the resource server `server_id`
-/// (an assignment's or an action's) makes before its library call, in its
+/// (an assignment's, an action's or a checker's, its tenant set's
+/// included) makes before its library call, in its
 /// transaction: the caller is an instance `security_admin` (403
 /// otherwise), then, for a create (`child` `None`), the resource server
 /// exists, and for an update, the child `child` exists, is of that resource

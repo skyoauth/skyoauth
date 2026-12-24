@@ -461,8 +461,8 @@ fn operation_uri(id: &str, action: &str) -> String {
 /// What a write could change: the operation rows, the audit events, the
 /// trust sources, the keyset versions, the policy and tenant rows, the
 /// egress allowlist entries, the resource servers, the tenant assignments,
-/// the resource actions and the operators' identities, credentials and
-/// bindings.
+/// the resource actions, the checkers with their tenant sets and the
+/// operators' identities, credentials and bindings.
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut rows = Vec::new();
     for statement in [
@@ -485,6 +485,10 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
            || revision FROM audience_tenant_assignment ORDER BY id",
         "SELECT id || ':' || resource_server_id || ':' || action_name || ':' || status || ':' \
            || revision FROM resource_action ORDER BY id",
+        "SELECT id || ':' || resource_server_id || ':' || public_mtls_identity || ':' \
+           || status || ':' || revision FROM resource_server_checker ORDER BY id",
+        "SELECT checker_id || ':' || tenant_id FROM resource_server_checker_tenant \
+           ORDER BY checker_id, tenant_id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -1063,6 +1067,26 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
+    // Checkers of `rsrv_u`: one to disable, one to give `ten_a`, one to take
+    // `ten_a` from (each at revision 1, as each request expects in both
+    // passes).
+    sqlx::query(
+        "INSERT INTO resource_server_checker \
+           (id, resource_server_id, public_mtls_identity, key_algorithm, status) \
+         VALUES ('chk_u', 'rsrv_u', 'spki-sha256:chk_u', 'ed25519', 'enabled'), \
+           ('chk_v', 'rsrv_u', 'spki-sha256:chk_v', 'ed25519', 'enabled'), \
+           ('chk_w', 'rsrv_u', 'spki-sha256:chk_w', 'ed25519', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO resource_server_checker_tenant (checker_id, resource_server_id, tenant_id) \
+         VALUES ('chk_w', 'rsrv_u', 'ten_a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // The gate off: a source and a keyset version to disable.
     let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
     let source = applied(&created, StatusCode::CREATED)["id"]
@@ -1094,7 +1118,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 25] = [
+    let cases: [(Method, &str, &str, String, Value); 29] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1290,6 +1314,34 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
                 "required_resource_dimensions": [], "live_check_required": false,
                 "status": "disabled", "expected_revision": 1,
             }),
+        ),
+        (
+            Method::POST,
+            admin_http::CHECKER_IDENTITIES,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t/checker-identities".to_owned(),
+            json!({"public_key_der": base64url(&spki(20)), "status": "enabled"}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::CHECKER_IDENTITY,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_u".to_owned(),
+            json!({"public_key_der": null, "status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::CHECKER_TENANTS,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_v/tenants".to_owned(),
+            json!({"tenant_id": "ten_a", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::CHECKER_TENANT,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_w/tenants/ten_a".to_owned(),
+            json!({"expected_revision": 1}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

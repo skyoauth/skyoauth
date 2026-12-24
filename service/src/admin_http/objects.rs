@@ -3,8 +3,8 @@
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
 //! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does, and, since S10a-1, S10a-2 and S10a-3, a resource
-//! server, an audience tenant assignment and a resource action, which no
+//! direct write does, and, since S10a-1 to S10a-4, a resource server, an
+//! audience tenant assignment, a resource action and a checker, which no
 //! approval returns (their writes are never gated); a keyset's versions
 //! read lists each version as the same [`KeysetVersionObject`], and each
 //! single-object read answers its row as the same type its writes answer.
@@ -20,9 +20,10 @@
 //! `skyoauth.audit-sink.v1` and one 0x00 byte, then the canonical JSON of
 //! the sink's endpoint, its effective `server_name` and its CA and client
 //! certificate digests, never a key or a file path; see
-//! `crate::audit_sink`), and an operator credential is
+//! `crate::audit_sink`), an operator credential is
 //! given by its public identity (`spki-sha256:`, the digest of the public
-//! key) and its trust anchor reference, never by the key's bytes.
+//! key) and its trust anchor reference, never by the key's bytes, and a
+//! checker by its public mTLS identity, the same digest.
 
 use std::{collections::BTreeMap, time::SystemTime};
 
@@ -33,7 +34,8 @@ use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject,
     PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
-    ServiceGrant, TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
+    ResourceServerChecker, ServiceGrant, TrustKeysetVersion, TrustKeysetVersionSummary,
+    TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -556,6 +558,45 @@ impl From<ResourceAction> for ActionObject {
 
 impl ActionObject {
     /// The action's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A checker (identity-registry section 7.3, `ResourceServerChecker`):
+/// every member of the model in its order, `key_algorithm` and `status` by
+/// their stored names, `public_mtls_identity` the `spki-sha256:` identity
+/// the server derived from the key (never the key's bytes) and
+/// `allowed_tenant_ids` its tenant set, sorted byte-wise. Every column is
+/// text within its `CHECK` or a text row of its tenant set (`0003`), so
+/// every stored row renders and no member is ever `null`.
+#[derive(Debug, Serialize)]
+pub(super) struct CheckerObject {
+    id: String,
+    resource_server_id: String,
+    public_mtls_identity: String,
+    key_algorithm: &'static str,
+    allowed_tenant_ids: Vec<String>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ResourceServerChecker> for CheckerObject {
+    fn from(checker: ResourceServerChecker) -> Self {
+        Self {
+            id: checker.id,
+            resource_server_id: checker.resource_server_id,
+            public_mtls_identity: checker.public_mtls_identity,
+            key_algorithm: checker.key_algorithm.as_str(),
+            allowed_tenant_ids: checker.allowed_tenant_ids,
+            status: checker.status.as_str(),
+            revision: checker.revision,
+        }
+    }
+}
+
+impl CheckerObject {
+    /// The checker's ID, a page's cursor.
     pub(super) fn id(&self) -> &str {
         &self.id
     }

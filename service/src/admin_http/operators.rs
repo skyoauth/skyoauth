@@ -82,8 +82,8 @@ impl KeyBody {
 
 /// A key's bytes: canonical unpadded base64url, anything else a malformed
 /// body (400). Whether they are a key the server accepts is the write's
-/// check (also 400).
-fn der<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+/// check (also 400). Also a checker create's key (`checkers`).
+pub(super) fn der<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
     let text = String::deserialize(deserializer)?;
     base64url::decode(&text)
         .map_err(|_| de::Error::invalid_value(Unexpected::Str("..."), &"unpadded base64url"))

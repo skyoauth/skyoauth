@@ -626,12 +626,13 @@ pub(crate) use tenant::{create_principal, create_tenant, update_principal, updat
 // Crate-private: the locked reads of the gated grant writes of
 // `crate::admin` and their approve (`crate::operation`).
 pub(crate) use audience::{lock_audience_tenant_assignment_shared, read_resource_servers};
-// Crate-private: the admin API's resource server, assignment and action
-// lists read with them, and its routes under a resource server's path check
-// the path's resource server and its child with the checks.
+// Crate-private: the admin API's resource server, assignment, action and
+// checker lists read with them, and its routes under a resource server's
+// path check the path's resource server and its child with the checks.
 pub(crate) use audience::{
-    ActionPage, AssignmentPage, ResourceServerPage, ServerChild, check_resource_server,
-    check_server_child, list_action_page, list_assignment_page, list_resource_server_page,
+    ActionPage, AssignmentPage, CheckerPage, ResourceServerPage, ServerChild,
+    check_resource_server, check_server_child, list_action_page, list_assignment_page,
+    list_checker_page, list_resource_server_page,
 };
 pub(crate) use grant::lock_principal_bindings_shared;
 pub(crate) use tenant::lock_principal_shared;

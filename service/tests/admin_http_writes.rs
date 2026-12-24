@@ -40,8 +40,8 @@ use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
         ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState,
-        EGRESS_READ_ROUTES, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
-        RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, admin_router,
+        CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
+        POLICY_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, admin_router,
         test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
@@ -1091,8 +1091,8 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 /// credential (401 without), but the `GET` of an operator list, of the
 /// instance security policy, of the egress allowlist and of the resource
 /// server list on the same path (200; a resource server that does not
-/// exist 404, and so are the tenant assignment and resource action reads
-/// under it) and the
+/// exist 404, and so are the tenant assignment, resource action and checker
+/// reads under it) and the
 /// `GET` of the
 /// keyset versions read and of the trust
 /// source reads (403 for an instance `security_admin` without the tenant's
@@ -1117,7 +1117,8 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{entry}", "egr_disc")
             .replace("{rs}", "rsrv_1")
             .replace("{assignment}", "asgn_1")
-            .replace("{action}", "act_1");
+            .replace("{action}", "act_1")
+            .replace("{checker}", "chk_1");
         let operator_key = json!({
             "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
             "trust_anchor_ref": "deployment/operator-ca",
@@ -1208,6 +1209,20 @@ async fn every_write_route_needs_a_usable_credential() {
                 "constraint_versions": [], "status": "enabled",
             })
             .to_string()
+        } else if route.ends_with("/checker-identities") {
+            json!({
+                "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+                "status": "enabled",
+            })
+            .to_string()
+        } else if route.ends_with("/checker-identities/{checker}") {
+            // A checker has no short form either: a `null` key keeps the
+            // stored one.
+            r#"{"public_key_der":null,"status":"disabled","expected_revision":1}"#.to_owned()
+        } else if route.ends_with("/checker-identities/{checker}/tenants") {
+            r#"{"tenant_id":"ten_a","expected_revision":1}"#.to_owned()
+        } else if route.ends_with("/checker-identities/{checker}/tenants/{tenant}") {
+            r#"{"expected_revision":1}"#.to_owned()
         } else {
             r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
         };
@@ -1247,11 +1262,13 @@ async fn every_write_route_needs_a_usable_credential() {
                     StatusCode::OK
                 }
             } else if other == Method::GET
-                && (ASSIGNMENT_READ_ROUTES.contains(&route) || ACTION_READ_ROUTES.contains(&route))
+                && (ASSIGNMENT_READ_ROUTES.contains(&route)
+                    || ACTION_READ_ROUTES.contains(&route)
+                    || CHECKER_READ_ROUTES.contains(&route))
             {
-                // The tenant assignment and resource action reads are an
-                // instance `security_admin`'s too, under a resource server
-                // the seeded database does not hold (404, the lists
+                // The tenant assignment, resource action and checker reads
+                // are an instance `security_admin`'s too, under a resource
+                // server the seeded database does not hold (404, the lists
                 // included).
                 StatusCode::NOT_FOUND
             } else if other == Method::GET

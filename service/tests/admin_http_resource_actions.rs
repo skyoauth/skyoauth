@@ -836,6 +836,11 @@ async fn a_create_is_applied_and_the_path_server_is_checked_first() {
         let answer = post(&router, KEY_SEC1, &none, &body).await;
         assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     }
+    // A body the request layer refuses is 400 first, before the store: the
+    // empty scope above is the database's refusal, so the server's 404
+    // wins over it, but `{}` lacks every member.
+    let answer = post(&router, KEY_SEC1, &none, &json!({})).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(snapshot(&pool).await, before);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
@@ -1026,7 +1031,6 @@ async fn an_action_of_a_missing_server_is_404() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn raw_sql_stores_no_action_list_the_update_cannot_read() {
     let (db, pool) = seeded().await;
-    let before = snapshot(&pool).await;
     let elements = [
         r#"[["x"]]"#,
         "[1]",
@@ -1036,13 +1040,16 @@ async fn raw_sql_stores_no_action_list_the_update_cannot_read() {
         r#""x""#,
         "{}",
     ];
-    for (at, column, update, refused) in [
+    // Each column's refused values, then its control: the same insert and
+    // the same update statement take a list of the domain.
+    for (at, column, update, refused, control) in [
         (
             0,
             "required_scopes",
             "UPDATE resource_action SET required_scopes = $1::jsonb, revision = revision + 1 \
              WHERE id = 'act_a1'",
             vec![r#"["a b"]"#, r#"[""]"#],
+            r#"["write"]"#,
         ),
         (
             1,
@@ -1050,6 +1057,7 @@ async fn raw_sql_stores_no_action_list_the_update_cannot_read() {
             "UPDATE resource_action SET accepted_profiles = $1::jsonb, revision = revision + 1 \
              WHERE id = 'act_a1'",
             vec![r#"["other"]"#, r#"["WIF"]"#],
+            r#"["human_cli"]"#,
         ),
         (
             2,
@@ -1057,49 +1065,34 @@ async fn raw_sql_stores_no_action_list_the_update_cannot_read() {
             "UPDATE resource_action SET required_resource_dimensions = $1::jsonb, \
              revision = revision + 1 WHERE id = 'act_a1'",
             vec![r#"[""]"#],
+            r#"["region"]"#,
         ),
     ] {
-        for value in elements.iter().copied().chain(refused) {
+        let before = snapshot(&pool).await;
+        let insert = |value| {
             let mut lists = [r#"["read"]"#, r#"["wif"]"#, "[]"];
             lists[at] = value;
-            let inserted = sqlx::query(INSERT_ACTION)
-                .bind("act_raw")
+            sqlx::query(INSERT_ACTION)
+                .bind(format!("act_raw{at}"))
                 .bind("rsrv_a")
-                .bind("raw")
+                .bind(format!("raw{at}"))
                 .bind(lists[0])
                 .bind(lists[1])
                 .bind(lists[2])
                 .bind(false)
                 .bind("enabled")
                 .execute(&pool)
-                .await;
-            assert_check_violation(inserted, column, value);
+        };
+        for value in elements.iter().copied().chain(refused) {
+            assert_check_violation(insert(value).await, column, value);
             let updated = sqlx::query(update).bind(value).execute(&pool).await;
             assert_check_violation(updated, column, value);
         }
-    }
-    assert_eq!(snapshot(&pool).await, before);
-    // The control: the same statements take a list of the domain.
-    let replacements = [
-        (
-            "UPDATE resource_action SET required_scopes = $1::jsonb, revision = revision + 1 \
-             WHERE id = 'act_a1'",
-            r#"["write"]"#,
-        ),
-        (
-            "UPDATE resource_action SET accepted_profiles = $1::jsonb, revision = revision + 1 \
-             WHERE id = 'act_a1'",
-            r#"["human_cli"]"#,
-        ),
-        (
-            "UPDATE resource_action SET required_resource_dimensions = $1::jsonb, \
-             revision = revision + 1 WHERE id = 'act_a1'",
-            r#"["region"]"#,
-        ),
-    ];
-    for (update, value) in replacements {
-        let updated = sqlx::query(update).bind(value).execute(&pool).await;
-        assert_eq!(updated.unwrap().rows_affected(), 1, "{value}");
+        assert_eq!(snapshot(&pool).await, before, "{column}");
+        let inserted = insert(control).await;
+        assert_eq!(inserted.unwrap().rows_affected(), 1, "{column} {control}");
+        let updated = sqlx::query(update).bind(control).execute(&pool).await;
+        assert_eq!(updated.unwrap().rows_affected(), 1, "{column} {control}");
     }
     db.drop([pool]).await;
 }

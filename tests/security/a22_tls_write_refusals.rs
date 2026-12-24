@@ -6,8 +6,8 @@
 //! 400 in disguise: each route's case ([`cases`]) is a well-formed request
 //! whose body and URI are the wire tests' (`a49_wire`'s `write_uri`,
 //! `write_body`, `keyset_writes`, `source_writes` and `operator_writes`;
-//! the egress allowlist, resource server, tenant assignment and resource
-//! action bodies are this module's), and an instance
+//! the egress allowlist, resource server, tenant assignment, resource
+//! action and checker bodies are this module's), and an instance
 //! `security_admin` sending them gets no 400 and no 401 (the control of
 //! [`a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls`]).
 //!
@@ -22,7 +22,8 @@
 //! `adm_target` (an instance `auditor` keyed by `wire_fixture::key`, the
 //! operator routes' target), the keysets of `a49_wire`'s `seed_keysets`, the
 //! egress allowlist entry `egr_x`, the resource server `rsrv_x` with the
-//! assignment `asgn_x` of `ten_a` and the action `act_x`, and the pending
+//! assignment `asgn_x` of `ten_a`, the action `act_x` and the checkers
+//! `chk_x`, `chk_y` and `chk_z` (`chk_z`'s set holding `ten_a`), and the pending
 //! operations `op_i1` (the
 //! instance's, by `adm_first`) and `op_a1` (`ten_a`'s, by `adm_trust_a`),
 //! `a49_wire`'s, seeded with its `seed_op`; an approve echoes the digest
@@ -68,29 +69,32 @@ use serde_json::json;
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL,
-        INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
-        KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
-        OPERATOR_ROLES, OPERATORS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
-        RESOURCE_SERVERS, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL,
-        TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES,
+        ADMIN_WRITE_ROUTES, CHECKER_IDENTITIES, CHECKER_IDENTITY, CHECKER_TENANT, CHECKER_TENANTS,
+        EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_IDENTITY,
+        INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR,
+        OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
+        RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT_APPROVE,
+        TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT, TRUST_SOURCE,
+        TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, EgressPurpose, NewAudienceTenantAssignment,
-            NewEgressAllowlistEntry, NewResourceAction, NewResourceServer, NewTenant, Profile,
-            Status, bootstrap_instance,
+            self, AdminRole, BootstrapRequest, EgressPurpose, KeyAlgorithm,
+            NewAudienceTenantAssignment, NewEgressAllowlistEntry, NewResourceAction,
+            NewResourceServer, NewResourceServerChecker, NewTenant, Profile, Status,
+            bootstrap_instance,
         },
     },
 };
 
 use super::a49_wire::{
-    OPS, assert_operation, keyset_writes, operator_writes, seed_keysets, seed_op, source_writes,
-    write_body, write_uri,
+    OPS, assert_operation, base64url, keyset_writes, operator_writes, seed_keysets, seed_op,
+    source_writes, write_body, write_uri,
 };
 use super::ledger::{Ledger, assert_unchanged, ledger};
+use super::local_fixture::spki;
 use super::tls_fixture::{
     CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, oneshot_router,
     same_answer_modulo_date,
@@ -158,6 +162,17 @@ pub(super) const ASSIGNMENT_ID: &str = "asgn_x";
 /// The seeded action `read` of [`RESOURCE_SERVER_ID`], enabled at revision
 /// 1.
 pub(super) const ACTION_ID: &str = "act_x";
+
+/// The seeded checkers of [`RESOURCE_SERVER_ID`], each enabled, of the
+/// Ed25519 key of its seed (`wire_fixture::key`): the one the `PATCH`
+/// disables and the one `ten_a` is added to, both at revision 1, and the
+/// one whose set holds `ten_a`, at revision 2, which the `DELETE` removes
+/// it from. Three, so that no write of one route moves another's revision.
+pub(super) const CHECKERS: [(&str, u8); 3] = [("chk_x", 0x63), ("chk_y", 0x64), ("chk_z", 0x65)];
+
+/// The key of the checker the create registers ([`spki`]), which no seeded
+/// checker has.
+const NEW_CHECKER_KEY: u8 = 0x66;
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -312,6 +327,29 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
     )
     .await
     .unwrap();
+    for (id, seed) in CHECKERS {
+        registry::test_support::create_resource_server_checker(
+            &pool,
+            &NewResourceServerChecker {
+                id: id.into(),
+                resource_server_id: RESOURCE_SERVER_ID.into(),
+                public_mtls_identity: key(seed),
+                key_algorithm: KeyAlgorithm::Ed25519,
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let revision = registry::test_support::add_resource_server_checker_tenant(
+        &pool,
+        CHECKERS[2].0,
+        1,
+        "ten_a",
+    )
+    .await
+    .unwrap();
+    assert_eq!(revision, 2, "{}", CHECKERS[2].0);
 
     let router = oneshot_router(&pool);
     let sec = credential_identity(&tls, SEC);
@@ -422,6 +460,7 @@ impl Case {
         let request = match self.method {
             Method::POST => Request::post(&self.uri, body),
             Method::PATCH => Request::patch(&self.uri, body),
+            Method::DELETE => Request::delete(&self.uri, body),
             ref other => panic!("no write method {other}"),
         };
         headers.iter().fold(
@@ -434,8 +473,10 @@ impl Case {
         format!("{} {}", self.method, self.uri)
     }
 
+    /// A route on a tenant's path (`/admin/v1/tenants/{tenant}/...`); a
+    /// checker's tenant route names a `{tenant}` too, but on the instance's.
     fn is_tenant(&self) -> bool {
-        self.route.contains("{tenant}")
+        self.route.starts_with("/admin/v1/tenants/{tenant}/")
     }
 }
 
@@ -452,8 +493,10 @@ impl Case {
 /// server routes create one or disable [`RESOURCE_SERVER_ID`], the tenant
 /// assignment routes assign `ten_b` to it or disable [`ASSIGNMENT_ID`], and
 /// the action routes create the action `write` of it or disable
-/// [`ACTION_ID`] (a full replace). Panics for a route it does not know: a
-/// new write route needs a case here.
+/// [`ACTION_ID`] (a full replace), and the checker routes create a checker
+/// of it, disable `chk_x` (a full body with a null key), add `ten_a` to
+/// `chk_y` and remove `ten_a` from `chk_z` ([`CHECKERS`]). Panics for a
+/// route it does not know: a new write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -567,6 +610,38 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 "expected_revision": 1,
             })
             .to_string(),
+        ),
+        CHECKER_IDENTITIES => (
+            route.replace("{rs}", RESOURCE_SERVER_ID),
+            json!({
+                "public_key_der": base64url(&spki(NEW_CHECKER_KEY)),
+                "status": "enabled",
+            })
+            .to_string(),
+        ),
+        // A checker has no short form either: the full body whose null key
+        // keeps the identity, disabling it.
+        CHECKER_IDENTITY => (
+            route
+                .replace("{rs}", RESOURCE_SERVER_ID)
+                .replace("{checker}", CHECKERS[0].0),
+            json!({"public_key_der": null, "status": "disabled", "expected_revision": 1})
+                .to_string(),
+        ),
+        CHECKER_TENANTS => (
+            route
+                .replace("{rs}", RESOURCE_SERVER_ID)
+                .replace("{checker}", CHECKERS[1].0),
+            json!({"tenant_id": "ten_a", "expected_revision": 1}).to_string(),
+        ),
+        // The tenant of the path is the set's, `ten_a`, on every caller's
+        // path: this is an instance route.
+        CHECKER_TENANT => (
+            route
+                .replace("{rs}", RESOURCE_SERVER_ID)
+                .replace("{checker}", CHECKERS[2].0)
+                .replace("{tenant}", "ten_a"),
+            json!({"expected_revision": 2}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };

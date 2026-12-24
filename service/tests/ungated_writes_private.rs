@@ -953,6 +953,14 @@ admin_http/actions.rs | use crate::admin::{ActionCreate, AdminWriteError, create
 admin_http/actions.rs | use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action}; | update_resource_action | 1
 admin_http/actions.rs | pub(super) async fn create( | create_resource_action | 1
 admin_http/actions.rs | pub(super) async fn update( | update_resource_action | 1
+admin_http/checkers.rs | use crate::admin::{ | add_resource_server_checker_tenant | 1
+admin_http/checkers.rs | use crate::admin::{ | create_resource_server_checker | 1
+admin_http/checkers.rs | use crate::admin::{ | remove_resource_server_checker_tenant | 1
+admin_http/checkers.rs | use crate::admin::{ | update_resource_server_checker | 1
+admin_http/checkers.rs | pub(super) async fn create( | create_resource_server_checker | 1
+admin_http/checkers.rs | pub(super) async fn update( | update_resource_server_checker | 1
+admin_http/checkers.rs | pub(super) async fn add_tenant( | add_resource_server_checker_tenant | 1
+admin_http/checkers.rs | pub(super) async fn remove_tenant( | remove_resource_server_checker_tenant | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1

@@ -16,8 +16,9 @@
 //! single read (S10a-1 of `docs/proposals/workload-admin-routes.md`;
 //! public-api API-163), the audience tenant assignments' create, update,
 //! page by resource server and single read (S10a-2), the resource actions'
-//! create, update, page by resource server and single read (S10a-3), and
-//! the mapping
+//! create, update, page by resource server and single read (S10a-3), the
+//! resource-server checkers' create, update, tenant set add and remove,
+//! page by resource server and single read (S10a-4), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -49,8 +50,9 @@
 //! ([`EGRESS_READ_ROUTES`]), the resource server reads
 //! ([`RESOURCE_SERVER_READ_ROUTES`]), the tenant assignment reads
 //! ([`ASSIGNMENT_READ_ROUTES`]), the resource action reads
-//! ([`ACTION_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3, S5d,
-//! the egress allowlist, S10a-1, S10a-2 and S10a-3 ([`ADMIN_WRITE_ROUTES`]):
+//! ([`ACTION_READ_ROUTES`]), the checker reads ([`CHECKER_READ_ROUTES`])
+//! and the writes of S4-1, S4-2, S4-3, S5d, the egress allowlist, S10a-1,
+//! S10a-2, S10a-3 and S10a-4 ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -103,15 +105,22 @@
 //! | `POST` | `/admin/v1/resource-servers/{rs}/actions` | instance `security_admin` | 201 |
 //! | `GET` | `/admin/v1/resource-servers/{rs}/actions/{action}` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/resource-servers/{rs}/actions/{action}` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/resource-servers/{rs}/checker-identities` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/resource-servers/{rs}/checker-identities` | instance `security_admin` | 201 |
+//! | `GET` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}` | instance `security_admin` | 200 |
+//! | `PATCH` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants` | instance `security_admin` | 200 |
+//! | `DELETE` | `/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants/{tenant}` | instance `security_admin` | 200 |
 //!
 //! No other write is exposed: none of the audited workload writes of
 //! [`crate::admin`] (S3a) but the resource server's create, update and
-//! disable (S10a-1), the audience tenant assignment's (S10a-2) and the
+//! disable (S10a-1), the audience tenant assignment's (S10a-2), the
 //! resource action's create and update (S10a-3; its disable has no route,
-//! the action `PATCH` having no short form; the other
+//! the action `PATCH` having no short form) and the checker's create,
+//! update and tenant set add and remove (S10a-4; its disable has no route
+//! either, the checker `PATCH` having no short form; the other
 //! workload routes are the later slices of
-//! `docs/proposals/workload-admin-routes.md`), not the checker writes
-//! ([`crate::admin`], "Not done here"), not the tenant create, which needs
+//! `docs/proposals/workload-admin-routes.md`), not the tenant create, which needs
 //! the IR-034 generator, not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists). The tenant-scope
@@ -121,8 +130,8 @@
 //! single-object
 //! `GET`s served are an operation's, a trust source's, a keyset version's,
 //! an operator's, a credential's, a role binding's, an egress allowlist
-//! entry's, a resource server's, a tenant assignment's, a resource action's
-//! and the instance
+//! entry's, a resource server's, a tenant assignment's, a resource action's,
+//! a checker's and the instance
 //! security policy's, the one row of its table; each answers the bare
 //! object the family's writes answer. The instance-identity read answers
 //! the one member `instance_id` of that row, which no write answers alone. Later slices add their routes in [`admin_router`]
@@ -194,7 +203,7 @@
 //! an operator's, the keyset versions path, a version's, a trust source's,
 //! the egress allowlist, an entry's, the resource servers, a resource
 //! server's, a server's tenant assignments, an assignment's, a server's
-//! actions, an action's or the instance
+//! actions, an action's, a server's checkers, a checker's or the instance
 //! security policy's, has that write's one method too):
 //! `HEAD`,
 //! which `axum` would otherwise answer with the `GET` handler, goes to that
@@ -204,14 +213,15 @@
 //!
 //! The request layer every write route is built on (S4-0; the contract's
 //! write conventions, public-api section 7.1). The routes of S4-1, S4-2,
-//! S4-3, S5d, the egress allowlist, S10a-1, S10a-2 and S10a-3 use it;
+//! S4-3, S5d, the egress allowlist, S10a-1, S10a-2, S10a-3 and S10a-4 use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
 //! list or single-object read, a keyset version read, a trust sources
 //! read, an egress allowlist read, a resource server read, a tenant
-//! assignment read, the instance security policy's read).
+//! assignment read, a resource action read, a checker read, the instance
+//! security policy's read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -1052,6 +1062,69 @@
 //! disabled ones included, under the same 1 MiB page budget and `next`
 //! rule; the single read answers the bare object.
 //!
+//! # Checkers
+//!
+//! In `checkers` (S10a-4 of `docs/proposals/workload-admin-routes.md`;
+//! public-api API-163), under a resource server's path, for an instance
+//! `security_admin` only, on the [`crate::admin`] checker writes
+//! (`create_resource_server_checker`, `update_resource_server_checker`,
+//! `add_resource_server_checker_tenant` and
+//! `remove_resource_server_checker_tenant`), which authorize, check the key,
+//! the tenant, the revision and the signature algorithm policy, class an
+//! update and audit. No write is gated (a checker write is in D3's open
+//! group), so no body takes `acknowledge_widening`, and the ID is
+//! generated. The path's resource server is checked as for the tenant
+//! assignments, before the page, the row or the library call, and a checker
+//! of another resource server is 404, the same answer as a missing one,
+//! writing nothing: a tenant set change under a missing server is 404
+//! whatever its tenant (a missing or disabled one included).
+//!
+//! **The create** (`POST .../checker-identities`) takes exactly
+//! `{"public_key_der","status"}`, the key the DER `SubjectPublicKeyInfo` as
+//! canonical unpadded base64url (as an operator enrollment's; another form
+//! is 400 from the request alone): 201 with the checker and an empty tenant
+//! set. A key the server does not accept, or whose algorithm the signature
+//! algorithm policy refuses, is 400 `invalid_request` (after the path's
+//! server); a key another checker has is 409 `conflict`.
+//!
+//! **The update** (`PATCH .../checker-identities/{checker}`) takes exactly
+//! `{"public_key_der","status","expected_revision"}`: a `null` key keeps
+//! the stored one, a key rotates to it. 200 at the new revision, the tenant
+//! set unchanged; `resource_server_checker.update`, or `.enable` or
+//! `.disable` when only the status changes. The order is the library's
+//! after the path's checks (tasks A65): a key it does not accept is
+//! 400 before the stored row is read, a moved revision 409
+//! `stale_revision`, and the policy is checked last, for a rotation to
+//! another identity or a re-enable of the stored key (400). It has no short
+//! form: `{"status":"disabled","expected_revision":n}` lacks a member and is
+//! 400, and the full body with a `null` key disables without naming a stored
+//! value, so `disable_resource_server_checker` is served by no route. The
+//! update reads the stored row strictly, which never fails on a stored row:
+//! its algorithm and status are text within their `CHECK`s and its tenant
+//! set text rows (`0003`).
+//!
+//! **The tenant set** is written one tenant at a time. `POST
+//! .../checker-identities/{checker}/tenants` takes exactly
+//! `{"tenant_id","expected_revision"}`; `DELETE
+//! .../tenants/{tenant}` takes exactly `{"expected_revision"}`. Each answers
+//! 200 with the checker at the next revision (`resource_server_checker.update`).
+//! An addition of a tenant that does not exist is 404, of a disabled one
+//! 409 `tenant_disabled`, of one without an assignment of `{rs}`, of one
+//! already in the set and to a full set (1,024 tenants) 409 `conflict`; a
+//! removal applies in a disabled tenant (it narrows), and a tenant not in
+//! the set is 404. A moved revision is 409 `stale_revision`; on a removal
+//! the tenant's existence is checked first (404), then the revision, then
+//! membership, so a repeated removal that applied is 409. A member whose
+//! tenant row is gone (written past the foreign key) is 404 and cannot be
+//! removed.
+//!
+//! **The reads** (`GET .../checker-identities` and `GET
+//! .../checker-identities/{checker}`, [`CHECKER_READ_ROUTES`]) are the
+//! tenant assignment reads': the page is
+//! `{"checker_identities":[...],"next":...}`, the server's checkers by ID
+//! byte-wise, disabled ones included, under the same 1 MiB page budget and
+//! `next` rule; the single read answers the bare object.
+//!
 //! # Objects
 //!
 //! An object body (in `objects`) is built member by member from the
@@ -1081,10 +1154,14 @@
 //! `{"id","resource_server_id","tenant_id","allowed_profiles",
 //! "allowed_scopes","constraint_versions","status","revision"}` (each
 //! `constraint_versions` `null` where a read or the short disable cannot
-//! render the stored value) and a resource action
+//! render the stored value), a resource action
 //! `{"id","resource_server_id","action_name","required_scopes",
 //! "accepted_profiles","required_resource_dimensions",
-//! "live_check_required","status","revision"}` (never a `null` member).
+//! "live_check_required","status","revision"}` (never a `null` member) and
+//! a checker `{"id","resource_server_id","public_mtls_identity",
+//! "key_algorithm","allowed_tenant_ids","status","revision"}` (its public
+//! identity the `spki-sha256:` digest the server derived, as a
+//! credential's, never the key's bytes; its tenant set by tenant ID).
 //!
 //! # Errors
 //!
@@ -1147,15 +1224,15 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read, an operator read, an egress allowlist read, a resource server read, a tenant assignment read or a resource action read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read, an operator read, an egress allowlist read, a resource server read, a tenant assignment read, a resource action read or a checker read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
 //! | (request) | a keyset version create's time outside the registry's range, or an `expires_at` not after its `effective_at` | 400 | `invalid_request` |
-//! | (request) | an operator key's `public_key_der` that is not canonical unpadded base64url; a `role` that is not a stored role name; a disable's or revocation's `status` other than `"disabled"`; an egress entry create's `purpose` that is not a stored purpose name | 400 | `invalid_request` |
+//! | (request) | an operator key's or a checker key's `public_key_der` that is not canonical unpadded base64url; a `role` that is not a stored role name; a disable's or revocation's `status` other than `"disabled"`; an egress entry create's `purpose` that is not a stored purpose name | 400 | `invalid_request` |
 //! | (operator credential) | a credential that is not the path operator's (after the library call authorized the caller; on its `Ok`, and on `StaleRevision` and `LastSecurityAdmin`) | 404 | `not_found` |
 //! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller; on its `Ok`, and on the errors only a read of the version can give: `StaleRevision`, `Overlap`, `TooManyEnabledVersions`, `StoredVersion`, `StoredFingerprintMismatch`) | 404 | `not_found` |
-//! | (tenant assignment, resource action) | a resource server `{rs}` that does not exist, or an assignment or action of another resource server (after the caller's role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
+//! | (tenant assignment, resource action, checker) | a resource server `{rs}` that does not exist, or an assignment, action or checker of another resource server (after the caller's role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (read, write) | a checked peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under, or that has no credential row (the anchored check, in the request's first transaction, after the request's bytes are checked and before the credential and the binding are read: a binding that would answer 200 or 403 is never reached; a malformed body is still 400 first) | 401 | `unauthenticated` |
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
@@ -1302,6 +1379,7 @@
 mod actions;
 mod approvals;
 mod assignments;
+mod checkers;
 mod config;
 mod egress;
 mod error;
@@ -1332,7 +1410,7 @@ use axum::{
     http::{HeaderValue, Method, header},
     middleware::map_response,
     response::Response,
-    routing::{MethodRouter, get, patch, post},
+    routing::{MethodRouter, delete, get, patch, post},
 };
 
 #[cfg(test)]
@@ -1518,10 +1596,31 @@ pub const RESOURCE_ACTION: &str = "/admin/v1/resource-servers/{rs}/actions/{acti
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
 pub const ACTION_READ_ROUTES: [&str; 2] = [RESOURCE_ACTIONS, RESOURCE_ACTION];
 
+/// `GET`: one page of the checkers of the resource server `{rs}`; `POST`:
+/// create one.
+pub const CHECKER_IDENTITIES: &str = "/admin/v1/resource-servers/{rs}/checker-identities";
+/// `PATCH`: rotate the key of the checker `{checker}` of `{rs}` or change
+/// its status (no short form); `GET`: read it.
+pub const CHECKER_IDENTITY: &str = "/admin/v1/resource-servers/{rs}/checker-identities/{checker}";
+/// `POST`: add one tenant to the tenant set of the checker `{checker}` of
+/// `{rs}`.
+pub const CHECKER_TENANTS: &str =
+    "/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants";
+/// `DELETE`: remove the tenant `{tenant}` from the tenant set of the
+/// checker `{checker}` of `{rs}`.
+pub const CHECKER_TENANT: &str =
+    "/admin/v1/resource-servers/{rs}/checker-identities/{checker}/tenants/{tenant}";
+
+/// The checker reads of [`admin_router`], all `GET` (see the module docs,
+/// "Checkers"): the page of a resource server's checkers and one. A table
+/// of its own, beside [`ACTION_READ_ROUTES`]; not in [`ADMIN_ROUTES`], which
+/// stays the operation reads'.
+pub const CHECKER_READ_ROUTES: [&str; 2] = [CHECKER_IDENTITIES, CHECKER_IDENTITY];
+
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 25] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 29] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -1547,6 +1646,10 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 25] = [
     (Method::PATCH, TENANT_ASSIGNMENT),
     (Method::POST, RESOURCE_ACTIONS),
     (Method::PATCH, RESOURCE_ACTION),
+    (Method::POST, CHECKER_IDENTITIES),
+    (Method::PATCH, CHECKER_IDENTITY),
+    (Method::POST, CHECKER_TENANTS),
+    (Method::DELETE, CHECKER_TENANT),
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
@@ -1633,8 +1736,8 @@ pub fn admin_router(state: AdminState) -> Router {
 /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
 /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
-/// [`ASSIGNMENT_READ_ROUTES`] or [`ACTION_READ_ROUTES`], its one method for
-/// a write of
+/// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`] or
+/// [`CHECKER_READ_ROUTES`], its one method for a write of
 /// [`ADMIN_WRITE_ROUTES`]), its path, the route class of its handler's
 /// phases (which picks the serve loop's request deadline D, see
 /// `serve`'s module docs, "The request deadline D") and its method
@@ -1649,12 +1752,12 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
 /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
-/// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`] and
-/// [`ADMIN_WRITE_ROUTES`], so a route missing
+/// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
+/// [`CHECKER_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
 /// its own.
-fn registered() -> [Route; 49] {
+fn registered() -> [Route; 55] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -1729,6 +1832,12 @@ fn registered() -> [Route; 49] {
         read(RESOURCE_ACTION, actions::read),
         write_post(RESOURCE_ACTIONS, RouteClass::Write, actions::create),
         write_patch(RESOURCE_ACTION, RouteClass::Write, actions::update),
+        read(CHECKER_IDENTITIES, checkers::list),
+        read(CHECKER_IDENTITY, checkers::read),
+        write_post(CHECKER_IDENTITIES, RouteClass::Write, checkers::create),
+        write_patch(CHECKER_IDENTITY, RouteClass::Write, checkers::update),
+        write_post(CHECKER_TENANTS, RouteClass::Write, checkers::add_tenant),
+        write_delete(CHECKER_TENANT, RouteClass::Write, checkers::remove_tenant),
     ]
 }
 
@@ -1763,6 +1872,15 @@ where
     T: 'static,
 {
     (Method::PATCH, path, class, patch(handler))
+}
+
+/// A write of `class`: `handler` on `DELETE` alone.
+fn write_delete<H, T>(path: &'static str, class: RouteClass, handler: H) -> Route
+where
+    H: Handler<T, AdminState>,
+    T: 'static,
+{
+    (Method::DELETE, path, class, delete(handler))
 }
 
 /// The routes of [`admin_router`]: those of [`registered`], and no other.
@@ -1902,18 +2020,18 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the eleven tables, each
+    /// The router registers exactly the routes of the twelve tables, each
     /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
     /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
     /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
     /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
-    /// [`ASSIGNMENT_READ_ROUTES`] and [`ACTION_READ_ROUTES`] on `GET` and
-    /// every write of
+    /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`] and
+    /// [`CHECKER_READ_ROUTES`] on `GET` and every write of
     /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
     /// table-driven tests (`write::tests`) prove every listed route 401
     /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_eleven_tables() {
+    fn the_router_registers_exactly_the_twelve_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
@@ -1926,6 +2044,7 @@ mod tests {
                 .chain(RESOURCE_SERVER_READ_ROUTES)
                 .chain(ASSIGNMENT_READ_ROUTES)
                 .chain(ACTION_READ_ROUTES)
+                .chain(CHECKER_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
                 .collect(),
@@ -1960,7 +2079,8 @@ mod tests {
                 "/admin/v1/operations/op_1/approve",
                 "/admin/v1/tenants/ten_a/operations/op_1/approve",
                 "/admin/v1/tenants/ten_a/operations/op_1/cancel",
-                "/admin/v1/resource-servers/rsrv_1/checker-identities",
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/x",
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/tenants/ten_a/x",
                 "/admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_1/x",
                 "/admin/v1/resource-servers/rsrv_1/actions/act_1/x",
                 "/admin/v1/instance-security-policy",
@@ -1976,12 +2096,12 @@ mod tests {
         paths
     }
 
-    /// Every read route, of the ten read tables ([`ADMIN_ROUTES`],
+    /// Every read route, of the eleven read tables ([`ADMIN_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
     /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
     /// [`OPERATOR_READ_ROUTES`], [`EGRESS_READ_ROUTES`],
     /// [`RESOURCE_SERVER_READ_ROUTES`], [`ASSIGNMENT_READ_ROUTES`],
-    /// [`ACTION_READ_ROUTES`]), with
+    /// [`ACTION_READ_ROUTES`], [`CHECKER_READ_ROUTES`]), with
     /// its parameters filled in ([`filled`]); for the read tests of
     /// `write::tests` too.
     pub(super) fn read_paths() -> Vec<String> {
@@ -1996,6 +2116,7 @@ mod tests {
             .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
+            .chain(CHECKER_READ_ROUTES)
             .map(filled)
             .collect()
     }
@@ -2010,9 +2131,9 @@ mod tests {
             .collect()
     }
 
-    /// [`read_paths`], the ten read tables, is exactly the router's `GET`
+    /// [`read_paths`], the eleven read tables, is exactly the router's `GET`
     /// routes, each once: a read route added to the router but to no table
-    /// read here (an eleventh read table, say) fails this, so the tests driven
+    /// read here (a twelfth read table, say) fails this, so the tests driven
     /// by [`read_paths`] (the held table lock of `write::tests` among them)
     /// cannot miss it.
     #[test]
@@ -2042,6 +2163,7 @@ mod tests {
             .replace("{rs}", "rsrv_1")
             .replace("{assignment}", "ata_1")
             .replace("{action}", "act_1")
+            .replace("{checker}", "chk_1")
     }
 
     const METHODS: [Method; 6] = [
@@ -2253,8 +2375,7 @@ mod tests {
             (Method::GET, "/admin/v1/tenants/ten_a/egress-allowlist"),
             // A resource server is not replaced or deleted, the collection
             // is not patched, and nothing under one but its tenant
-            // assignments and actions is served until its slice (S10a-4)
-            // serves it.
+            // assignments, actions and checkers is served.
             (Method::PATCH, "/admin/v1/resource-servers"),
             (Method::PUT, "/admin/v1/resource-servers"),
             (Method::DELETE, "/admin/v1/resource-servers"),
@@ -2313,9 +2434,40 @@ mod tests {
                 Method::GET,
                 "/admin/v1/resource-servers/rsrv_1/actions/act_1/x",
             ),
+            // A checker is not replaced or deleted (no delete exists), the
+            // collection is not patched, its tenant set is not read, and a
+            // tenant of the set is only removed.
+            (
+                Method::PATCH,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities",
+            ),
+            (
+                Method::DELETE,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1",
+            ),
+            (
+                Method::PUT,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1",
+            ),
             (
                 Method::GET,
-                "/admin/v1/resource-servers/rsrv_1/checker-identities",
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/tenants",
+            ),
+            (
+                Method::DELETE,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/tenants",
+            ),
+            (
+                Method::GET,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/tenants/ten_a",
+            ),
+            (
+                Method::PATCH,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/tenants/ten_a",
+            ),
+            (
+                Method::GET,
+                "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1/x",
             ),
         ];
         let heads = ADMIN_ROUTES
@@ -2329,6 +2481,7 @@ mod tests {
             .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
+            .chain(CHECKER_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
         for (method, path) in heads {
@@ -2516,7 +2669,7 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the eleven route tables
+        // The paths probed are exactly those of the twelve route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
@@ -2529,6 +2682,7 @@ mod tests {
             .chain(&RESOURCE_SERVER_READ_ROUTES)
             .chain(&ASSIGNMENT_READ_ROUTES)
             .chain(&ACTION_READ_ROUTES)
+            .chain(&CHECKER_READ_ROUTES)
             .copied()
             .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
             .map(filled)
@@ -2574,6 +2728,7 @@ mod tests {
             .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
+            .chain(CHECKER_READ_ROUTES)
             .filter(|route| !route.ends_with('}'))
             .chain([TRUST_SOURCES])
         {

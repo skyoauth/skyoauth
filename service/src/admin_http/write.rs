@@ -729,9 +729,9 @@ mod tests {
     use super::*;
     use crate::admin_http::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
-        EGRESS_READ_ROUTES, ErrorCode, IDENTITY_READ_ROUTES, INSTANCE_OPERATIONS,
-        KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES,
-        SOURCE_READ_ROUTES, admin_router, finish, routes,
+        CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, ErrorCode, IDENTITY_READ_ROUTES,
+        INSTANCE_OPERATIONS, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
+        RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1523,14 +1523,15 @@ mod tests {
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
     /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
     /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
-    /// [`ASSIGNMENT_READ_ROUTES`] or [`ACTION_READ_ROUTES`] (`Some(false)`),
-    /// the fallback (404) for any other method (`None`). Built from the
-    /// tables, so a path that is a read and a write (an operator list and
-    /// its create, the keyset versions read and their create, a trust
-    /// source read and its write, an egress allowlist read and its write, a
-    /// resource server read and its write, a tenant assignment read and its
-    /// write, a resource action read and its write, the policy's read and
-    /// its toggle) expects both handlers.
+    /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`] or
+    /// [`CHECKER_READ_ROUTES`] (`Some(false)`), the fallback (404) for any
+    /// other method (`None`). Built from the tables, so a path that is a
+    /// read and a write (an operator list and its create, the keyset
+    /// versions read and their create, a trust source read and its write,
+    /// an egress allowlist read and its write, a resource server read and
+    /// its write, a tenant assignment read and its write, a resource action
+    /// read and its write, a checker read and its write, the policy's read
+    /// and its toggle) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
         let read = ADMIN_ROUTES.contains(&route)
             || OPERATOR_READ_ROUTES.contains(&route)
@@ -1541,7 +1542,8 @@ mod tests {
             || EGRESS_READ_ROUTES.contains(&route)
             || RESOURCE_SERVER_READ_ROUTES.contains(&route)
             || ASSIGNMENT_READ_ROUTES.contains(&route)
-            || ACTION_READ_ROUTES.contains(&route);
+            || ACTION_READ_ROUTES.contains(&route)
+            || CHECKER_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
@@ -1670,6 +1672,16 @@ mod tests {
             // An action has no short form: its update replaces every
             // mutable column.
             r#"{"required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"status":"disabled","expected_revision":1}"#
+        } else if route == crate::admin_http::CHECKER_IDENTITIES {
+            r#"{"public_key_der":"MCowBQYDK2VwAyEA","status":"enabled"}"#
+        } else if route == crate::admin_http::CHECKER_IDENTITY {
+            // A checker has no short form either: a `null` key keeps the
+            // stored one.
+            r#"{"public_key_der":null,"status":"disabled","expected_revision":1}"#
+        } else if route == crate::admin_http::CHECKER_TENANTS {
+            r#"{"tenant_id":"ten_a","expected_revision":1}"#
+        } else if route == crate::admin_http::CHECKER_TENANT {
+            r#"{"expected_revision":1}"#
         } else if route == crate::admin_http::TRUST_SOURCES {
             r#"{"name":"s","kind":"uploaded_jwks","exact_issuer":"https://i.example","discovery_url":null,"jwks_keyset_id":"ks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a"],"algorithms":["ES256"],"proof_bounds":{},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"reusable","status":"enabled"}"#
         } else if route == crate::admin_http::TRUST_SOURCE {
@@ -1703,6 +1715,7 @@ mod tests {
                 ("xrs", "xr%00s"),
                 ("xassignment", "xassign%00ment"),
                 ("xaction", "xac%00tion"),
+                ("xchecker", "xche%00cker"),
             ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));
@@ -2669,8 +2682,8 @@ mod tests {
         /// Every `GET` reads in a bounded transaction: a session that holds
         /// a lock the read's credential lookup waits for (an `ACCESS
         /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
-        /// every path of the ten read tables
-        /// (`crate::admin_http::tests::read_paths`, the twenty-four read
+        /// every path of the eleven read tables
+        /// (`crate::admin_http::tests::read_paths`, the twenty-six read
         /// routes, checked to be exactly the router's `GET` routes) by the
         /// `lock_timeout`, or by the `statement_timeout` when that is the
         /// shorter, within [200 ms, 2 s) (the S7 note, 2(c)), 503
@@ -2699,7 +2712,7 @@ mod tests {
             let mut routed = crate::admin_http::tests::registered_read_paths();
             routed.sort();
             assert_eq!(covered, routed, "a GET route this test does not read");
-            assert_eq!(paths.len(), 24, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 26, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let state_with = |lock, statement| {
                 AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -4073,7 +4086,7 @@ mod tests {
             let ceiling = Duration::from_secs(2);
             let long = Duration::from_secs(30);
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 24, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 26, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
