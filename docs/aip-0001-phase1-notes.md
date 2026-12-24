@@ -258,6 +258,9 @@ check (document an outside directory or check early). Temporary branch
   POST {} to a missing server; optional test tidy; IR-103 write-time rejection
   tracked on T14.4.
 
+- 12-24 07:30: S10a-4 merged (#492). CODING on S10a-5. Carried (T14.3): a
+  checker set member with no tenant row cannot be removed via DELETE.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
