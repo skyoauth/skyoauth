@@ -82,6 +82,10 @@
 //!   public included, must compile, so a probe that fails for an unrelated
 //!   reason (a toolchain mismatch, a missing crate) or a narrowing of what
 //!   must stay public fails this test instead of passing it.
+//! - The same library takes no given tenant namespace (IR-034): a probe
+//!   that calls `admin::create_tenant` with a `&str` must fail as an
+//!   unimplemented `SecretNamespace` (E0277), and the same call with
+//!   `GeneratedNamespace` must compile.
 //!
 //! The registry writers but those of [`REGISTRY_DEAD`] are called in every
 //! build, and so are the six crate-private steps of `trust` that apply a
@@ -1888,6 +1892,37 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
             text(&sealed)
         );
     }
+
+    // A tenant create takes the generated secret namespace only: a given
+    // one, a `&str`, is `test-support`'s (IR-034). The control makes the
+    // same call with `GeneratedNamespace`, so the probe fails for its
+    // argument alone.
+    let create = |namespace: &str| {
+        format!(
+            "pub async fn create() {{\n\
+             \x20   let _ = skyoauth_service::admin::create_tenant(\n\
+             \x20       todo!(), todo!(), {namespace}, todo!(),\n\
+             \x20   )\n\
+             \x20   .await;\n\
+             }}\n"
+        )
+    };
+    let generated = create("skyoauth_service::admin::GeneratedNamespace");
+    let control = compile_probe(&library, &probes, "control_namespace", &generated);
+    assert!(
+        control.status.success(),
+        "a create with `GeneratedNamespace` failed to compile:\n{}",
+        text(&control)
+    );
+    let given = compile_probe(&library, &probes, "probe_namespace", &create("\"ns\""));
+    let given_text = text(&given);
+    assert!(
+        !given.status.success()
+            && given_text.contains("error[E0277]")
+            && given_text.contains("SecretNamespace"),
+        "a create with a `&str` namespace did not fail as unimplemented \
+         (E0277):\n{given_text}"
+    );
 }
 
 /// The seal of `BootstrapInput` stays private to its module. The sealed

@@ -21,11 +21,9 @@
 //! Library level, with captioned library calls as `command` records,
 //! against a fresh test database, with `widening_second_approver` off. No
 //! `psql` and no SQL by the viewer: every row comes from a service library
-//! writer. The admin router (`skyoauth_service::admin_http`) registers
-//! write handlers for trust sources, keyset versions and operators, but no
-//! route yet for the tenant, workload principal, service principal,
-//! binding, grant, resource server, audience assignment or egress entry
-//! writes this journey makes, and no listener serves the router until S7b:
+//! writer. These are library calls, not requests to the admin router
+//! (`skyoauth_service::admin_http`), which has no route yet for the workload
+//! principal, service principal, binding or grant writes:
 //!
 //! 1. the empty database: no recovery state (bootstrap open), an empty
 //!    audit chain, and rows only in the four tables the migrations fill
@@ -41,8 +39,9 @@
 //! 3. the egress allowlist entry of the trust source's discovery document,
 //!    by the `security_admin` (`admin::create_egress_entry`; the gate is
 //!    off, so it applies at once);
-//! 4. a tenant through the bare tenant writer (the `secret_namespace`
-//!    generator awaits a ruling, IR-034) and its `trust_admin` through the
+//! 4. a tenant through the bare tenant writer (with a fixed
+//!    `secret_namespace`, not the generated one of the audited create,
+//!    IR-034) and its `trust_admin` through the
 //!    bare operator writers (`demo::helpers::operator`), as `demo::m1a_2`
 //!    and `demo::m1a_3` write theirs;
 //! 5. an audience: a resource server and its assignment to the tenant,
@@ -100,7 +99,8 @@
 //! the audited operator enrollment's route of S5, and the admin listener of
 //! S7b, into which S6 is folded), the presented key's canonicalization
 //! (S7), the remote mTLS client (S9) and the workstation binary's admin
-//! commands (T13.3); an audited tenant write (IR-034), an audited binding
+//! commands (T13.3); the audited tenant create (`admin::create_tenant`,
+//! served by `POST /admin/v1/tenants`), an audited binding
 //! write (none exists) and the audited operator enrollment
 //! (`admin::enroll_operator`, which `security::a48` drives; the
 //! `trust_admin` here comes from the bare writers); a keyset (the trust
@@ -269,10 +269,9 @@ async fn journey(pool: &PgPool) -> Transcript {
     );
     t.note(
         "Captioned library calls on a fresh test database: no psql, no SQL by the viewer\n\
-         Library level only: the admin router has trust source, keyset and operator write \
-         handlers, but no route yet\nfor the tenant, principal, binding, grant, resource \
-         server, assignment or egress writes made here,\nand no listener serves the router \
-         until S7b; the bootstrap is the library call, not the local socket\n\
+         Library level only: library calls, not requests to the admin router, which has no \
+         route yet\nfor a principal, binding or grant write; the bootstrap is the library \
+         call, not the local socket\n\
          Each object is read back with its get_* reader, and the audit chain is verified at \
          library level only:\nno audit read is served or listed yet (the served audit read \
          blocks M1a-7)",
@@ -449,7 +448,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     // 4. The tenant and its trust_admin.
     t.caption("A tenant and its trust_admin: the bare writers, as M1a-2 and M1a-3 write theirs");
     t.note(
-        "The bare tenant writer: the secret_namespace generator awaits a ruling (IR-034)\n\
+        "The bare tenant writer: a fixed secret_namespace, not the generated one of POST /admin/v1/tenants\n\
          The bare operator writers: identity, credential and role binding, with no audit event",
     );
     t.command(format!(

@@ -16,8 +16,8 @@
 //! M2 exchange), against a fresh test database, with
 //! `widening_second_approver` off:
 //!
-//! 1. the setup: two tenants (A and B) through the bare tenant writer (the
-//!    `secret_namespace` generator awaits a ruling, IR-034), the instance
+//! 1. the setup: two tenants (A and B) through the bare tenant writer (with a
+//!    fixed `secret_namespace`, not a generated one, IR-034), the instance
 //!    bootstrapped with the committed test recovery key (its public key;
 //!    the seed is never shown), the egress allowlist entry of the sources'
 //!    discovery document, and each tenant's `trust_admin`;

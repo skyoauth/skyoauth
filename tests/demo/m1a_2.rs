@@ -15,15 +15,13 @@
 //! lists them; A29's, A43's and A49's own tests stay the proof.
 //!
 //! Library level, with captioned library calls as `command` records,
-//! against a fresh test database, with `widening_second_approver` off. The
-//! admin router (`skyoauth_service::admin_http`) registers write handlers
-//! for trust sources, keyset versions and operators, but no route yet for
-//! the tenant, workload principal, service principal, binding, grant,
-//! resource server, audience assignment or egress entry writes this
-//! journey makes, and no listener serves the router until S7b:
+//! against a fresh test database, with `widening_second_approver` off. These
+//! are library calls, not requests to the admin router
+//! (`skyoauth_service::admin_http`), which has no route yet for the workload
+//! principal, service principal, binding or grant writes:
 //!
-//! 1. the setup: two tenants (A and B) through the bare tenant writer (the
-//!    `secret_namespace` generator awaits a ruling, IR-034), the instance
+//! 1. the setup: two tenants (A and B) through the bare tenant writer (with a
+//!    fixed `secret_namespace`, not a generated one, IR-034), the instance
 //!    bootstrapped with the committed test recovery key (its public key;
 //!    the seed is never shown), the egress allowlist entry of the sources'
 //!    discovery document, and each tenant's `trust_admin` (the bare
@@ -420,10 +418,8 @@ async fn journey(pool: &PgPool) -> Transcript {
     let mut t = Transcript::new(&JOURNEY);
     t.caption("Two tenants, the same labels: each object its own generated ID, each crossed reference refused");
     t.note(
-        "Captioned library calls, not the wire: the admin router has trust source, keyset and \
-         operator write handlers,\nbut no route yet for the tenant, principal, binding, grant, \
-         resource server, assignment or egress writes made here,\nand no listener serves the \
-         router until S7b",
+        "Captioned library calls, not the wire: the admin router has no route yet for a \
+         principal, binding or grant write",
     );
 
     // 1. The setup.
