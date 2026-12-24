@@ -23,10 +23,11 @@
 //! operator's write is not either. A
 //! `FOR SHARE` holder of the tenant and policy rows blocks no write. Once
 //! the holder ends, the same requests apply. With the audit chain head held,
-//! one valid request of each of the twenty-one write routes
+//! one valid request of each of the twenty-three write routes
 //! (`ADMIN_WRITE_ROUTES`, the test's list checked against it), the operator
-//! routes, the egress allowlist routes, the resource server routes and the
-//! keyset version disable among them, times out the same
+//! routes, the egress allowlist routes, the resource server routes, the
+//! tenant assignment routes and the keyset version disable among them,
+//! times out the same
 //! way. That the bounds are set for
 //! the transaction only, before the credential check, and that a
 //! statement past the `statement_timeout` is cut while one past the
@@ -459,8 +460,8 @@ fn operation_uri(id: &str, action: &str) -> String {
 
 /// What a write could change: the operation rows, the audit events, the
 /// trust sources, the keyset versions, the policy and tenant rows, the
-/// egress allowlist entries and the operators' identities, credentials and
-/// bindings.
+/// egress allowlist entries, the resource servers, the tenant assignments
+/// and the operators' identities, credentials and bindings.
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut rows = Vec::new();
     for statement in [
@@ -479,6 +480,8 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
         "SELECT id || ':' || status || ':' || revision FROM egress_allowlist_entry ORDER BY id",
         "SELECT id || ':' || audience || ':' || status || ':' || revision \
            FROM resource_server ORDER BY id",
+        "SELECT id || ':' || resource_server_id || ':' || tenant_id || ':' || status || ':' \
+           || revision FROM audience_tenant_assignment ORDER BY id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -1025,12 +1028,24 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     .execute(&pool)
     .await
     .unwrap();
-    // A resource server to disable.
+    // A resource server to disable and one to assign `ten_a` to; another,
+    // with an assignment of `ten_a` to disable.
     sqlx::query(
         "INSERT INTO resource_server \
            (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
          VALUES ('rsrv_t', 'https://api-t.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
+           '[]', 'enabled'), \
+           ('rsrv_u', 'https://api-u.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
            '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audience_tenant_assignment \
+           (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+            constraint_versions, status) \
+         VALUES ('ata_u', 'rsrv_u', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', 'enabled')",
     )
     .execute(&pool)
     .await
@@ -1066,7 +1081,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 21] = [
+    let cases: [(Method, &str, &str, String, Value); 23] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1222,6 +1237,23 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             admin_http::RESOURCE_SERVER,
             KEY_SEC,
             "/admin/v1/resource-servers/rsrv_t".to_owned(),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANT_ASSIGNMENTS,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t/tenant-assignments".to_owned(),
+            json!({
+                "tenant_id": "ten_a", "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
+                "constraint_versions": [], "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::TENANT_ASSIGNMENT,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/tenant-assignments/ata_u".to_owned(),
             short_disable(1),
         ),
     ];

@@ -369,6 +369,92 @@ pub async fn list_audience_tenant_assignments<'e>(
     .await?)
 }
 
+/// The assignments of one resource server [`list_assignment_page`] fetched,
+/// by ID, each with its `constraint_versions` rendered ([`Rendered`]), and
+/// whether an assignment of that server follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AssignmentPage {
+    pub(crate) assignments: Vec<Rendered<AudienceTenantAssignment>>,
+    /// A further assignment of the server exists after the last one
+    /// fetched: the fetch was cut by its budget, or it is full and one
+    /// follows. Never set on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_assignment_page`]: the assignments of the resource
+/// server `$1` after the ID `$2` (`NULL`: from the first), at most `$3`, by
+/// ID byte-wise, each row only its ID and its size, measured as
+/// [`RESOURCE_SERVER_PROBE`] measures a resource server (`row_to_json` of
+/// every column of [`AudienceTenantAssignment`], plus its ID as a JSON
+/// string). An estimate: it only bounds what is fetched.
+const ASSIGNMENT_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    assignment_columns!(),
+    " FROM audience_tenant_assignment WHERE resource_server_id = $1 \
+     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_assignment_page`]: every column of the assignments of
+/// the resource server `$2` whose IDs are in `$1`, by ID byte-wise,
+/// `constraint_versions` as its text ([`Rendered`]).
+const ASSIGNMENT_ROWS: &str = concat!(
+    "SELECT ",
+    assignment_columns!(constraint_versions_text!()),
+    " FROM audience_tenant_assignment WHERE id = ANY($1) AND resource_server_id = $2 \
+     ORDER BY id COLLATE \"C\""
+);
+
+/// The leading assignments of the resource server `resource_server_id` by
+/// ID byte-wise that a page of the admin API may hold, each row whole, its
+/// `constraint_versions` rendered ([`Rendered`], so a stored value that
+/// cannot be rendered fails no page): at most `page.limit()`, and while the
+/// running sum of their sizes as [`ASSIGNMENT_PROBE`] estimates them stays
+/// at most `fetch_budget`, but always the first, whatever its size, as
+/// [`list_resource_server_page`] reads resource servers.
+/// [`AssignmentPage::more`] says whether an assignment of the server
+/// follows the last one fetched. A server with no assignment, or none that
+/// exists, is an empty page: the caller checks the server.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// assignment list does). Takes no lock and writes nothing.
+pub(crate) async fn list_assignment_page(
+    connection: &mut PgConnection,
+    resource_server_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<AssignmentPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(ASSIGNMENT_PROBE)
+        .bind(resource_server_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(AssignmentPage {
+            assignments: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let assignments = sqlx::query_as(ASSIGNMENT_ROWS)
+        .bind(&ids)
+        .bind(resource_server_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(AssignmentPage {
+        assignments,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of an assignment at `expected_revision` and
 /// advances its revision by one.
 ///
@@ -632,7 +718,42 @@ pub(crate) async fn update_resource_action<'e>(
 
 #[cfg(test)]
 mod tests {
-    use super::{RESOURCE_SERVER_PROBE, RESOURCE_SERVER_ROWS};
+    use super::{ASSIGNMENT_PROBE, ASSIGNMENT_ROWS, RESOURCE_SERVER_PROBE, RESOURCE_SERVER_ROWS};
+
+    /// The assignment probe measures each row as the resource server probe
+    /// does, over every column of `AudienceTenantAssignment`, of the one
+    /// resource server `$1` after the cursor `$2` byte-wise, at most `$3`;
+    /// the rows statement reads the probed IDs of that server,
+    /// `constraint_versions` as text, in the same order.
+    #[test]
+    fn the_assignment_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            ASSIGNMENT_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{ASSIGNMENT_PROBE}"
+        );
+        assert!(
+            ASSIGNMENT_PROBE.contains(concat!(
+                "(SELECT ",
+                assignment_columns!(),
+                " FROM audience_tenant_assignment WHERE resource_server_id = $1 \
+                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{ASSIGNMENT_PROBE}"
+        );
+        assert_eq!(
+            ASSIGNMENT_ROWS,
+            concat!(
+                "SELECT ",
+                assignment_columns!(constraint_versions_text!()),
+                " FROM audience_tenant_assignment WHERE id = ANY($1) AND resource_server_id = $2 \
+                 ORDER BY id COLLATE \"C\""
+            )
+        );
+    }
 
     /// The resource server probe measures each row by its `row_to_json`
     /// text and its ID's JSON string, over every column of

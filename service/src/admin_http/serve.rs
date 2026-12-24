@@ -1999,8 +1999,8 @@ mod tests {
 
     /// The route registration the router is built from (`registered`, the
     /// one place a route and its class are given, so a route without a
-    /// class does not compile) holds 41 routes, each method and path once,
-    /// and every class has routes: 20 reads, 18 other writes, the keyset
+    /// class does not compile) holds 45 routes, each method and path once,
+    /// and every class has routes: 22 reads, 20 other writes, the keyset
     /// version create and the two approves. Each route's filled path
     /// classifies as registered ([`route_class`], which reads the same
     /// registration); a path no route matches, a route's `HEAD` included,
@@ -2016,7 +2016,7 @@ mod tests {
         let mut once = routes.clone();
         once.dedup();
         assert_eq!(once, routes, "a route registered twice");
-        assert_eq!(routes.len(), 41);
+        assert_eq!(routes.len(), 45);
         let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
         for (method, route, class, _) in registered() {
             *by_class.entry(class.name()).or_default() += 1;
@@ -2031,8 +2031,8 @@ mod tests {
             BTreeMap::from([
                 ("approve", 2),
                 ("keyset_create", 1),
-                ("read", 20),
-                ("write", 18)
+                ("read", 22),
+                ("write", 20)
             ])
         );
         for (method, target) in [

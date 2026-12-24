@@ -3,8 +3,9 @@
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
 //! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does, and, since S10a-1, a resource server, which no
-//! approval returns (its writes are never gated); a keyset's versions
+//! direct write does, and, since S10a-1 and S10a-2, a resource server and
+//! an audience tenant assignment, which no approval returns (their writes
+//! are never gated); a keyset's versions
 //! read lists each version as the same [`KeysetVersionObject`], and each
 //! single-object read answers its row as the same type its writes answer.
 //! The registry models derive no `Serialize`, so each body is built here,
@@ -29,9 +30,10 @@ use serde::Serialize;
 
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
-    AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding, EgressAllowlistEntry,
-    InstanceSecurityPolicy, JsonObject, PrincipalBinding, Profile, RegistryError, Rendered,
-    ResourceServer, ServiceGrant, TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
+    AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
+    AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject,
+    PrincipalBinding, Profile, RegistryError, Rendered, ResourceServer, ServiceGrant,
+    TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -456,6 +458,62 @@ impl From<Rendered<ResourceServer>> for ResourceServerObject {
 
 impl ResourceServerObject {
     /// The resource server's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// An audience tenant assignment (identity-registry section 7.2): every
+/// column of its row, `allowed_profiles` and `status` by their stored names
+/// and `constraint_versions` the stored list, each element any JSON value.
+#[derive(Debug, Serialize)]
+pub(super) struct AssignmentObject {
+    id: String,
+    resource_server_id: String,
+    tenant_id: String,
+    allowed_profiles: Vec<&'static str>,
+    allowed_scopes: Vec<String>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list) or the short disable's answer holds a stored value that cannot
+    /// be rendered (`null`; [`Rendered`]): an assignment never stores `null`
+    /// there.
+    constraint_versions: Option<Vec<serde_json::Value>>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<AudienceTenantAssignment> for AssignmentObject {
+    fn from(assignment: AudienceTenantAssignment) -> Self {
+        Self {
+            id: assignment.id,
+            resource_server_id: assignment.resource_server_id,
+            tenant_id: assignment.tenant_id,
+            allowed_profiles: (assignment.allowed_profiles.into_iter())
+                .map(Profile::as_str)
+                .collect(),
+            allowed_scopes: assignment.allowed_scopes,
+            constraint_versions: Some(assignment.constraint_versions),
+            status: assignment.status.as_str(),
+            revision: assignment.revision,
+        }
+    }
+}
+
+/// A read's answer, and the short disable's: the row as read or written,
+/// its `constraint_versions` `null` when the stored value cannot be
+/// rendered (the placeholder of [`Rendered`] is never answered).
+impl From<Rendered<AudienceTenantAssignment>> for AssignmentObject {
+    fn from(read: Rendered<AudienceTenantAssignment>) -> Self {
+        let mut object = Self::from(read.row);
+        if !read.rendered {
+            object.constraint_versions = None;
+        }
+        object
+    }
+}
+
+impl AssignmentObject {
+    /// The assignment's ID, a page's cursor.
     pub(super) fn id(&self) -> &str {
         &self.id
     }

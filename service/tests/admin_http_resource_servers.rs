@@ -565,9 +565,10 @@ async fn the_list_pages_and_the_single_read_answers_the_resource_server() {
         let answer = get(&router, KEY_SEC1, &format!("{SERVERS}?{query}")).await;
         assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     }
-    // U+FFFD sent as itself is a cursor like any other.
-    let answer = get(&router, KEY_SEC1, &format!("{SERVERS}?after=%EF%BF%BD")).await;
-    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    // U+FFFD sent as itself is a cursor like any other: byte-wise after
+    // every seeded ID, so its page is empty.
+    let (listed, next, _) = page(&router, "after=%EF%BF%BD").await;
+    assert_eq!((listed, next), (Vec::<String>::new(), Value::Null));
     let answer = get(&router, KEY_SEC1, &server_uri("rsrv%00a")).await;
     assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(snapshot(&pool).await, before);

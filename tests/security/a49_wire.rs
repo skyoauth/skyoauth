@@ -570,8 +570,9 @@ use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, AdminState, EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_SECURITY_POLICY,
         KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
-        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT_CANCEL,
-        TRUST_SOURCE, TRUST_SOURCES, admin_router, test_support::with_admin_peer,
+        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, RESOURCE_SERVER, RESOURCE_SERVERS,
+        TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TRUST_SOURCE, TRUST_SOURCES,
+        admin_router, test_support::with_admin_peer,
     },
     jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::{
@@ -4189,11 +4190,12 @@ async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
 /// is checked before the path or the body is read) and with a verified key
 /// that names no credential (a well-formed body). Every write route of
 /// `ADMIN_WRITE_ROUTES` is probed here or by the keyset 401 test, except the
-/// egress allowlist and resource server routes, which
+/// egress allowlist, resource server and tenant assignment routes, which
 /// `service/tests/admin_http_writes.rs`
 /// (`every_write_route_needs_a_usable_credential`),
-/// `service/tests/admin_http_egress.rs` and
-/// `service/tests/admin_http_resource_servers.rs` probe. None of
+/// `service/tests/admin_http_egress.rs`,
+/// `service/tests/admin_http_resource_servers.rs` and
+/// `service/tests/admin_http_audience_tenant_assignments.rs` probe. None of
 /// them writes anything. The controls: a usable credential is not 401 on
 /// the operator routes: `ten_a`'s `trust_admin` gets the 403 of its role,
 /// and the instance `security_admin` the 404 of a missing target, writing
@@ -4213,7 +4215,13 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
         let keyset = [KEYSET_VERSIONS, KEYSET_VERSION].contains(route);
         let source = [TRUST_SOURCES, TRUST_SOURCE].contains(route);
         let egress = [EGRESS_ALLOWLIST, EGRESS_ENTRY].contains(route);
-        let resource = [RESOURCE_SERVERS, RESOURCE_SERVER].contains(route);
+        let resource = [
+            RESOURCE_SERVERS,
+            RESOURCE_SERVER,
+            TENANT_ASSIGNMENTS,
+            TENANT_ASSIGNMENT,
+        ]
+        .contains(route);
         assert!(
             here || keyset || source || egress || resource,
             "{method} {route}: no 401 test probes it"
