@@ -16,8 +16,8 @@
 //! M2 exchange), against a fresh test database, with
 //! `widening_second_approver` off:
 //!
-//! 1. the setup: two tenants (A and B) through the bare tenant writer (the
-//!    `secret_namespace` generator awaits a ruling, IR-034), the instance
+//! 1. the setup: two tenants (A and B) through the bare tenant writer (with a
+//!    fixed `secret_namespace`, not a generated one, IR-034), the instance
 //!    bootstrapped with the committed test recovery key (its public key;
 //!    the seed is never shown), the egress allowlist entry of the sources'
 //!    discovery document, and each tenant's `trust_admin`;
@@ -75,7 +75,8 @@
 //! Not shown: verifying a proof at the selected source, a subject or
 //! target override (`select_grant` takes none), the wire `invalid_grant`
 //! of a miss and the generated selector handed to a client (all M2), and
-//! the served form: the S4 grant routes and the admin listener (S7b).
+//! the served form, through the admin listener (this journey calls the
+//! library).
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
@@ -1185,7 +1186,7 @@ async fn journey(pool: &PgPool) -> Transcript {
 
     t.note(
         "Not shown: proof verification at the source, a subject or target override and the wire \
-         invalid_grant (M2)\nNot served yet: the grant routes (S4) and the admin listener (S7b)",
+         invalid_grant (M2)\nNot driven here: the served form, through the admin listener",
     );
     t.caption("Each generated grant ID selects its own actor; another mode, a name or the wrong tenant selects nothing");
     t

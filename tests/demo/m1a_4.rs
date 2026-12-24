@@ -17,7 +17,7 @@
 //! `reject_operation`) and of its gated requests
 //! ([`skyoauth_service::trust`]: `validate_upload`,
 //! `submit_create_version`, `submit_create_source`), plus two reads of the
-//! admin router (`admin_http::admin_router`, served nowhere until S7b): the
+//! admin router (`admin_http::admin_router`, which this journey drives without the listener): the
 //! S4a operation reads and the instance security policy's read, driven
 //! through `security::wire_fixture::get_with`, which hands the router an
 //! *already-verified* peer identity. Against a fresh test database:
@@ -89,8 +89,8 @@
 //! Not shown: `single_actor_mode` (a deployment setting mirrored at start,
 //! under which one `security_admin` acts alone; `security::a48`), the
 //! approve, cancel, reject and write routes on the wire (they exist on the
-//! admin router, S4-1 to S4-3, but no listener serves it until S7b, and
-//! this journey calls the library), an audited operator write and a keyset
+//! admin router, S4-1 to S4-3, but this journey calls the library for
+//! them), an audited operator write and a keyset
 //! parent's create (no writer exists for the parent; operators come from
 //! the bare writers here), and the egress allowlist writes' own gate (with
 //! the gate on, a create or an enable goes pending as an egress operation
@@ -785,7 +785,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.caption("A widening write waits for a second approver: pending first, applied by another");
     t.note(
         "Captioned library calls, and the admin router's reads with an already-verified peer \
-         (no listener serves it yet, S7b)",
+         (not through the admin listener)",
     );
 
     // 1. The setup.
@@ -1608,7 +1608,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         "Not shown: single_actor_mode, a deployment setting under which one security_admin acts \
          alone;\nthe operators come from the bare writers, and so does the keyset (no writer \
          exists for it yet);\nthe approve, cancel and reject routes exist on the admin router \
-         (S4), which no listener serves yet (S7b)",
+         (S4), which this journey does not drive",
     );
     t.caption(
         "Gated requests left their targets unchanged until a distinct approver approved them",
