@@ -790,7 +790,11 @@
 //!   service identity has no key column (IR-044), so no public identity is
 //!   derived for it. A service principal is disabled through
 //!   [`workload::disable_principal`], its identity through
-//!   [`workload::disable_service_identity`]; neither cascades.
+//!   [`workload::disable_service_identity`]; neither cascades. The admin
+//!   HTTP layer serves the workload principal's create, the principal
+//!   update and disable, the service create, the service identity update
+//!   and disable and its audience add and remove (S10a-7;
+//!   [`crate::admin_http`], "Principals and service identities").
 //! - An operator identity without a credential: the user's gate ruling
 //!   (2026-12-04) names it, but an enrollment ([`operator::enroll_operator`])
 //!   creates the identity and its first credential together (R3), so no

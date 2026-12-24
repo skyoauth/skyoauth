@@ -1,4 +1,5 @@
-//! Tenants and principals (`0002`), with the revisions `0007` adds.
+//! Tenants and principals (`0002`), with the revisions `0007` adds, and the
+//! checks of the admin API's routes under a tenant's path.
 
 use sqlx::{PgConnection, PgExecutor};
 
@@ -337,9 +338,221 @@ pub async fn list_principals<'e>(
     .await?)
 }
 
+/// Checks that the tenant `id` exists ([`RegistryError::NotFound`]
+/// otherwise), reading no column of its row. Takes no lock: the admin API's
+/// principal and service routes check the path's tenant with this after
+/// the caller's role and before they read or write under it (a list
+/// before its page, a create before its library call), and a tenant is
+/// never deleted. A binding names an existing tenant through its foreign
+/// key, so only a binding written past the key reaches a missing one.
+pub(crate) async fn check_tenant_row<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<(), RegistryError> {
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tenant WHERE id = $1")
+        .bind(id)
+        .fetch_optional(executor)
+        .await?;
+    found.map(drop).ok_or(RegistryError::NotFound)
+}
+
+/// A row a tenant holds by its `tenant_id`, as an admin path names it under
+/// the tenant's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantChild {
+    /// A workload or service principal: never a human principal, which no
+    /// route under the tenant's path reads or writes (IR-043).
+    Principal,
+    /// A service identity.
+    ServiceIdentity,
+}
+
+impl TenantChild {
+    /// The statement of [`check_tenant_child`]: one row of the child's table
+    /// whose ID is `$1` and whose tenant is `$2`, joined with that tenant's
+    /// row, no column of either.
+    const fn statement(self) -> &'static str {
+        match self {
+            Self::Principal => {
+                "SELECT 1 FROM principal AS c JOIN tenant AS t ON t.id = c.tenant_id \
+                 WHERE c.id = $1 AND c.tenant_id = $2 AND c.kind IN ('workload', 'service')"
+            }
+            Self::ServiceIdentity => {
+                "SELECT 1 FROM service_identity AS c JOIN tenant AS t ON t.id = c.tenant_id \
+                 WHERE c.id = $1 AND c.tenant_id = $2"
+            }
+        }
+    }
+}
+
+/// Checks that the row `id` of `child`'s table exists, is of the tenant
+/// `tenant_id` (and, for a principal, is a workload or service principal),
+/// and that this tenant exists ([`RegistryError::NotFound`] otherwise, the
+/// same for each), reading no column of either row. The tenant is joined,
+/// not inferred from the child's foreign key: a row written past the key (a
+/// replica-mode session, a restore) names a tenant that is not there. So it
+/// stands for [`check_tenant_row`] too. Takes no lock: a child's tenant and
+/// a principal's kind are immutable (`0002`, `0004`), and the writes read
+/// the row again.
+pub(crate) async fn check_tenant_child<'e>(
+    executor: impl PgExecutor<'e>,
+    child: TenantChild,
+    tenant_id: &str,
+    id: &str,
+) -> Result<(), RegistryError> {
+    let found: Option<i32> = sqlx::query_scalar(child.statement())
+        .bind(id)
+        .bind(tenant_id)
+        .fetch_optional(executor)
+        .await?;
+    found.map(drop).ok_or(RegistryError::NotFound)
+}
+
+/// The workload and service principals of one tenant
+/// [`list_principal_page`] fetched, by ID, and whether one follows the last
+/// of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrincipalPage {
+    pub(crate) principals: Vec<Principal>,
+    /// A further workload or service principal of the tenant exists after
+    /// the last one fetched: the fetch was cut by its budget, or it is full
+    /// and one follows. Never set on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_principal_page`]: the workload and service
+/// principals of the tenant `$1` after the ID `$2` (`NULL`: from the
+/// first), at most `$3`, by ID byte-wise, each row only its ID and its
+/// size, measured as [`TENANT_PROBE`] measures a tenant (`row_to_json` of
+/// every column of [`Principal`], its creation time as integer
+/// microseconds, plus its ID as a JSON string). An estimate: it only bounds
+/// what is fetched. A principal's `name` is at most 2,048 bytes (`0002`).
+const PRINCIPAL_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    principal_columns!(),
+    " FROM principal WHERE tenant_id = $1 AND kind IN ('workload', 'service') \
+     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_principal_page`]: every column of the workload and
+/// service principals of the tenant `$2` whose IDs are in `$1`, by ID
+/// byte-wise, read as [`get_principal`] reads one.
+const PRINCIPAL_ROWS: &str = concat!(
+    "SELECT ",
+    principal_columns!(),
+    " FROM principal WHERE id = ANY($1) AND tenant_id = $2 \
+     AND kind IN ('workload', 'service') ORDER BY id COLLATE \"C\""
+);
+
+/// The leading workload and service principals of the tenant `tenant_id`
+/// by ID byte-wise that a page of the admin API may hold, never a human
+/// principal: at most `page.limit()`, and while the running sum of their
+/// sizes as [`PRINCIPAL_PROBE`] estimates them stays at most
+/// `fetch_budget`, but always the first, whatever its size, as
+/// [`list_tenant_page`] reads tenants. [`PrincipalPage::more`] says whether
+/// one follows the last one fetched. A tenant with none, or one that does
+/// not exist, is an empty page: the caller checks the tenant.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// principal list does). Takes no lock and writes nothing.
+pub(crate) async fn list_principal_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<PrincipalPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(PRINCIPAL_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(PrincipalPage {
+            principals: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let principals = sqlx::query_as(PRINCIPAL_ROWS)
+        .bind(&ids)
+        .bind(tenant_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(PrincipalPage {
+        principals,
+        more: taken < probe.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{TENANT_PROBE, TENANT_ROWS, micros};
+    use super::{PRINCIPAL_PROBE, PRINCIPAL_ROWS, TENANT_PROBE, TENANT_ROWS, TenantChild, micros};
+
+    /// The principal probe measures each row as the tenant probe does, over
+    /// every column of `Principal`, of the workload and service principals
+    /// of the one tenant `$1` after the cursor `$2` byte-wise, at most `$3`;
+    /// the rows statement reads the probed IDs of that tenant and of those
+    /// kinds, every column as `get_principal` reads it, in the same order.
+    #[test]
+    fn the_principal_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            PRINCIPAL_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{PRINCIPAL_PROBE}"
+        );
+        assert!(
+            PRINCIPAL_PROBE.contains(concat!(
+                "(SELECT ",
+                principal_columns!(),
+                " FROM principal WHERE tenant_id = $1 AND kind IN ('workload', 'service') \
+                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{PRINCIPAL_PROBE}"
+        );
+        assert_eq!(
+            PRINCIPAL_ROWS,
+            concat!(
+                "SELECT ",
+                principal_columns!(),
+                " FROM principal WHERE id = ANY($1) AND tenant_id = $2 \
+                 AND kind IN ('workload', 'service') ORDER BY id COLLATE \"C\""
+            )
+        );
+    }
+
+    /// Each child check joins the tenant row and binds the child's ID first;
+    /// a principal's leaves out the human kind.
+    #[test]
+    fn a_tenant_child_check_joins_its_tenant() {
+        for child in [TenantChild::Principal, TenantChild::ServiceIdentity] {
+            let statement = child.statement();
+            assert!(
+                statement.contains(" AS c JOIN tenant AS t ON t.id = c.tenant_id "),
+                "{statement}"
+            );
+            assert!(
+                statement.contains("WHERE c.id = $1 AND c.tenant_id = $2"),
+                "{statement}"
+            );
+        }
+        assert!(
+            TenantChild::Principal
+                .statement()
+                .ends_with(" AND c.kind IN ('workload', 'service')")
+        );
+    }
 
     /// The tenant probe measures each row as the resource server probe
     /// does, over every column of `Tenant`, after the cursor `$1` byte-wise,

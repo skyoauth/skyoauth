@@ -641,6 +641,13 @@ pub(crate) use grant::lock_principal_bindings_shared;
 pub(crate) use tenant::lock_principal_shared;
 // Crate-private: the admin API's tenant list reads with it (S10a-5).
 pub(crate) use tenant::{TenantPage, list_tenant_page};
+// Crate-private: the admin API's principal and service lists read with them,
+// and its routes under a tenant's path check the path's tenant and its child
+// with the checks (S10a-7).
+pub(crate) use grant::{ServiceIdentityPage, list_service_identity_page};
+pub(crate) use tenant::{
+    PrincipalPage, TenantChild, check_tenant_child, check_tenant_row, list_principal_page,
+};
 pub use trust::{
     IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
     count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,

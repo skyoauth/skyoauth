@@ -3,8 +3,9 @@
 //! tenant-owned, so every read, update and list-set change names the
 //! tenant.
 
-use sqlx::{PgExecutor, types::Json};
+use sqlx::{PgConnection, PgExecutor, types::Json};
 
+use super::trust::within;
 use super::{
     JsonObject, NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
     PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant, ServiceGrantChanges,
@@ -430,6 +431,100 @@ pub async fn list_service_identities<'e>(
             .fetch_all(executor)
             .await?,
     )
+}
+
+/// The service identities of one tenant [`list_service_identity_page`]
+/// fetched, by ID, each with its audiences and its
+/// `max_resource_constraints` rendered ([`Rendered`]), and whether one
+/// follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServiceIdentityPage {
+    pub(crate) identities: Vec<Rendered<ServiceIdentity>>,
+    /// A further service identity of the tenant exists after the last one
+    /// fetched: the fetch was cut by its budget, or it is full and one
+    /// follows. Never set on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_service_identity_page`]: the service identities of
+/// the tenant `$1` after the ID `$2` (`NULL`: from the first), at most
+/// `$3`, by ID byte-wise, each row only its ID and its size: the length in
+/// bytes of the row as PostgreSQL writes it as a JSON object (`row_to_json`
+/// of every column of [`ServiceIdentity`], its audiences included, so the
+/// members of the admin API's service identity object, by the same names),
+/// plus the length of its ID as a JSON string, as the resource server
+/// probe measures a resource server. An estimate: it only bounds what is
+/// fetched. No row's `jsonb` reaches the caller.
+const SERVICE_IDENTITY_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    service_columns!(),
+    " FROM service_identity WHERE tenant_id = $1 \
+     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_service_identity_page`]: every column of the service
+/// identities of the tenant `$2` whose IDs are in `$1`, by ID byte-wise,
+/// each with its audiences, `max_resource_constraints` as its text
+/// ([`Rendered`], as [`get_service_identity_rendered`] reads one).
+const SERVICE_IDENTITY_ROWS: &str = concat!(
+    "SELECT ",
+    service_columns!(
+        "'{}'::jsonb AS max_resource_constraints, \
+         max_resource_constraints::text AS max_resource_constraints_text"
+    ),
+    " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2 ORDER BY id COLLATE \"C\""
+);
+
+/// The leading service identities of the tenant `tenant_id` by ID
+/// byte-wise that a page of the admin API may hold, each row whole with its
+/// audiences, its `max_resource_constraints` rendered ([`Rendered`], so a
+/// stored value that cannot be rendered fails no page): at most
+/// `page.limit()`, and while the running sum of their sizes as
+/// [`SERVICE_IDENTITY_PROBE`] estimates them stays at most `fetch_budget`,
+/// but always the first, whatever its size, as the admin API's other pages
+/// read theirs. [`ServiceIdentityPage::more`] says whether a service
+/// identity of the tenant follows the last one fetched. A tenant with none,
+/// or one that does not exist, is an empty page: the caller checks the
+/// tenant.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// service list does). Takes no lock and writes nothing.
+pub(crate) async fn list_service_identity_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<ServiceIdentityPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(SERVICE_IDENTITY_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(ServiceIdentityPage {
+            identities: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let identities = sqlx::query_as(SERVICE_IDENTITY_ROWS)
+        .bind(&ids)
+        .bind(tenant_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(ServiceIdentityPage {
+        identities,
+        more: taken < probe.len(),
+    })
 }
 
 /// Replaces the mutable columns of a service identity of `tenant_id` at
@@ -891,6 +986,43 @@ pub(crate) async fn remove_service_grant_resource_server<'e>(
 
 #[cfg(test)]
 mod tests {
+    use super::{SERVICE_IDENTITY_PROBE, SERVICE_IDENTITY_ROWS};
+
+    /// The service identity probe measures each row as the resource server
+    /// probe does, over every column of `ServiceIdentity`, its audiences
+    /// included, of the one tenant `$1` after the cursor `$2` byte-wise, at
+    /// most `$3`; the rows statement reads the probed IDs of that tenant in
+    /// the same order, `max_resource_constraints` as text.
+    #[test]
+    fn the_service_identity_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            SERVICE_IDENTITY_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{SERVICE_IDENTITY_PROBE}"
+        );
+        assert!(
+            SERVICE_IDENTITY_PROBE.contains(concat!(
+                "(SELECT ",
+                service_columns!(),
+                " FROM service_identity WHERE tenant_id = $1 \
+                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{SERVICE_IDENTITY_PROBE}"
+        );
+        assert!(SERVICE_IDENTITY_PROBE.contains(" AS resource_server_ids FROM "));
+        assert!(
+            SERVICE_IDENTITY_ROWS
+                .contains("max_resource_constraints::text AS max_resource_constraints_text")
+        );
+        assert!(SERVICE_IDENTITY_ROWS.ends_with(
+            " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2 \
+             ORDER BY id COLLATE \"C\""
+        ));
+    }
+
     #[test]
     fn list_add_bumps_the_owner_revision_and_copies_its_columns() {
         assert_eq!(

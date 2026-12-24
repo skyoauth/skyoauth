@@ -3,9 +3,10 @@
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
 //! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does, and, since S10a-1 to S10a-5, a resource server, an
-//! audience tenant assignment, a resource action, a checker and a tenant,
-//! which no approval returns (their writes are never gated); a keyset's versions
+//! direct write does, and, since S10a-1 to S10a-5 and S10a-7, a resource
+//! server, an audience tenant assignment, a resource action, a checker, a
+//! tenant, a workload or service principal and a service identity, which no
+//! approval returns (their writes are never gated); a keyset's versions
 //! read lists each version as the same [`KeysetVersionObject`], and each
 //! single-object read answers its row as the same type its writes answer.
 //! The registry models derive no `Serialize`, so each body is built here,
@@ -32,10 +33,10 @@ use serde::Serialize;
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
-    AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject,
+    AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject, Principal,
     PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
-    ResourceServerChecker, ServiceGrant, Tenant, TrustKeysetVersion, TrustKeysetVersionSummary,
-    TrustSource,
+    ResourceServerChecker, ServiceGrant, ServiceIdentity, Tenant, TrustKeysetVersion,
+    TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -645,6 +646,111 @@ impl TenantObject {
     }
 
     /// The tenant's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A workload or service principal (identity-registry section 5.1): every
+/// column of its row, `kind` and `status` by their stored names and
+/// `created_at` in whole microseconds. A human principal is never answered
+/// (no route under a tenant's path reads one). Its columns are text within
+/// their `CHECK`s and its creation time within the `0007` range check, so a
+/// stored principal always renders; with that check dropped, a time an
+/// `i64` of microseconds cannot hold is [`RegistryError::UnreadableTimestamp`].
+#[derive(Debug, Serialize)]
+pub(super) struct PrincipalObject {
+    id: String,
+    tenant_id: String,
+    kind: &'static str,
+    name: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch.
+    created_at: i64,
+    revision: i64,
+}
+
+impl TryFrom<Principal> for PrincipalObject {
+    type Error = RegistryError;
+
+    fn try_from(principal: Principal) -> Result<Self, RegistryError> {
+        let created_at = microseconds(
+            principal.created_at,
+            "principal",
+            "created_at",
+            &principal.id,
+        )?;
+        Ok(Self {
+            id: principal.id,
+            tenant_id: principal.tenant_id,
+            kind: principal.kind.as_str(),
+            name: principal.name,
+            status: principal.status.as_str(),
+            created_at,
+            revision: principal.revision,
+        })
+    }
+}
+
+impl PrincipalObject {
+    /// The principal's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A service identity (identity-registry section 5.1, `ServiceIdentity`):
+/// every column of its row and its audiences, `status` by its stored name,
+/// `max_scopes` the stored list and `max_resource_constraints` the stored
+/// object. Its ID is its service principal's.
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    max_scopes: Vec<String>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list), the short disable's answer or an audience removal's holds a
+    /// stored value that cannot be rendered (`null`; [`Rendered`]): an
+    /// identity never stores `null` there.
+    max_resource_constraints: Option<JsonObject>,
+    /// Sorted byte-wise.
+    resource_server_ids: Vec<String>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ServiceIdentity> for ServiceObject {
+    fn from(identity: ServiceIdentity) -> Self {
+        Self {
+            id: identity.id,
+            tenant_id: identity.tenant_id,
+            name: identity.name,
+            max_scopes: identity.max_scopes,
+            max_resource_constraints: Some(identity.max_resource_constraints),
+            resource_server_ids: identity.resource_server_ids,
+            status: identity.status.as_str(),
+            revision: identity.revision,
+        }
+    }
+}
+
+/// A read's answer, the short disable's and an audience removal's: the row
+/// as read or written, its `max_resource_constraints` `null` when the
+/// stored value cannot be rendered (the placeholder of [`Rendered`] is never
+/// answered).
+impl From<Rendered<ServiceIdentity>> for ServiceObject {
+    fn from(read: Rendered<ServiceIdentity>) -> Self {
+        let mut object = Self::from(read.row);
+        if !read.rendered {
+            object.max_resource_constraints = None;
+        }
+        object
+    }
+}
+
+impl ServiceObject {
+    /// The service identity's ID, a page's cursor.
     pub(super) fn id(&self) -> &str {
         &self.id
     }

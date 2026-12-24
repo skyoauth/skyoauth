@@ -41,8 +41,10 @@ use skyoauth_service::{
     admin_http::{
         ACTION_READ_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES, AdminState,
         CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
-        POLICY_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES, SOURCE_READ_ROUTES, TENANT,
-        TENANT_READ_ROUTES, TENANTS, admin_router, test_support::with_admin_peer,
+        POLICY_READ_ROUTES, PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS,
+        RESOURCE_SERVER_READ_ROUTES, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES,
+        SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES, TENANT, TENANT_READ_ROUTES, TENANTS,
+        admin_router, test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -1093,9 +1095,10 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 /// a tenant and of the resource server list on the same path (200; a
 /// resource server that does not exist 404, and so are the tenant
 /// assignment, resource action and checker reads under it) and the `GET` of
-/// the keyset versions read and of the trust
-/// source reads (403 for an instance `security_admin` without the tenant's
-/// `trust_admin`); nothing is written.
+/// the keyset versions read, of the trust
+/// source reads and of the principal and service identity reads (403 for an
+/// instance `security_admin` without the tenant's `trust_admin`); nothing is
+/// written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_needs_a_usable_credential() {
@@ -1117,7 +1120,9 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{rs}", "rsrv_1")
             .replace("{assignment}", "asgn_1")
             .replace("{action}", "act_1")
-            .replace("{checker}", "chk_1");
+            .replace("{checker}", "chk_1")
+            .replace("{principal}", "wld_1")
+            .replace("{service}", "svc_1");
         let operator_key = json!({
             "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
             "trust_anchor_ref": "deployment/operator-ca",
@@ -1175,12 +1180,24 @@ async fn every_write_route_needs_a_usable_credential() {
                 "status": "enabled", "acknowledge_widening": true,
             })
             .to_string()
-        } else if route == TENANTS {
+        } else if route == TENANTS || route == PRINCIPALS {
             r#"{"name":"t","status":"enabled"}"#.to_owned()
+        } else if route == SERVICES {
+            json!({
+                "name": "s", "max_scopes": ["read"], "max_resource_constraints": {},
+                "resource_server_ids": [], "status": "enabled",
+            })
+            .to_string()
+        } else if route == SERVICE_AUDIENCES {
+            r#"{"resource_server_id":"rsrv_1","expected_revision":1}"#.to_owned()
+        } else if route == SERVICE_AUDIENCE {
+            r#"{"expected_revision":1}"#.to_owned()
         } else if route.ends_with("/egress-allowlist/{entry}")
             || route.ends_with("/resource-servers/{rs}")
             || route.ends_with("/tenant-assignments/{assignment}")
             || route == TENANT
+            || route == PRINCIPAL
+            || route == SERVICE
         {
             r#"{"status":"disabled","expected_revision":1}"#.to_owned()
         } else if route.ends_with("/actions/{action}") {
@@ -1276,11 +1293,15 @@ async fn every_write_route_needs_a_usable_credential() {
                 // included).
                 StatusCode::NOT_FOUND
             } else if other == Method::GET
-                && (KEYSET_READ_ROUTES.contains(&route) || SOURCE_READ_ROUTES.contains(&route))
+                && (KEYSET_READ_ROUTES.contains(&route)
+                    || SOURCE_READ_ROUTES.contains(&route)
+                    || PRINCIPAL_READ_ROUTES.contains(&route)
+                    || SERVICE_READ_ROUTES.contains(&route))
             {
-                // The keyset versions path and the trust source paths are
-                // also reads, which an instance `security_admin` without the
-                // tenant's `trust_admin` may not do.
+                // The keyset versions path, the trust source paths and the
+                // principal and service identity paths are also reads, which
+                // an instance `security_admin` without the tenant's
+                // `trust_admin` may not do.
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::NOT_FOUND
