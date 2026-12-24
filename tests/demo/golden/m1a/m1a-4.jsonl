@@ -1,6 +1,6 @@
 {"step":0,"type":"chapter","text":"M1a-4: A widening write needs a second approver: toggle, keyset, trust source"}
 {"step":1,"type":"caption","text":"A widening write waits for a second approver: pending first, applied by another"}
-{"step":2,"type":"note","text":"Captioned library calls, and the admin router's reads with an already-verified peer (no listener serves it yet, S7b)"}
+{"step":2,"type":"note","text":"Captioned library calls, and the admin router's reads with an already-verified peer (not through the admin listener)"}
 {"step":3,"type":"caption","text":"Setup: the instance, a tenant, three operators, egress entries and a keyset"}
 {"step":4,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
 {"step":5,"type":"output","text":"security_admin: adm_00000000000000000000000001 (the first)\nrecovery key: the public key of recovery.test-key.json (its seed is never shown)"}
@@ -66,5 +66,5 @@
 {"step":65,"type":"output","text":"pending: operation oper_0000000000000000000000000b, trust_source_create, expected revision 0\nsource tsrc_00000000000000000000000002: not found\ntables changed, and no other:\n  administrative_operation: rows 8 -> 9\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 15 -> 16"}
 {"step":66,"type":"command","text":"operation::prepare_approval, approve_operation(the second security_admin's key, oper_0000000000000000000000000b)"}
 {"step":67,"type":"output","text":"source tsrc_00000000000000000000000002 (release-ci): oidc_discovery, enabled, revision 1\n  operation oper_0000000000000000000000000b: outcome applied\n  sequence 17: administrative_operation.approve, actor adm_00000000000000000000000002, outcome success\n  sequence 18: trust_source.create, actor adm_00000000000000000000000003, outcome success\ntables changed, and no other:\n  administrative_operation: rows 9 -> 10\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 16 -> 18\n  trust_source: rows 0 -> 1"}
-{"step":68,"type":"note","text":"Not shown: single_actor_mode, a deployment setting under which one security_admin acts alone;\nthe operators come from the bare writers, and so does the keyset (no writer exists for it yet);\nthe approve, cancel and reject routes exist on the admin router (S4), which no listener serves yet (S7b)"}
+{"step":68,"type":"note","text":"Not shown: single_actor_mode, a deployment setting under which one security_admin acts alone;\nthe operators come from the bare writers, and so does the keyset (no writer exists for it yet);\nthe approve, cancel and reject routes exist on the admin router (S4), which this journey does not drive"}
 {"step":69,"type":"caption","text":"Gated requests left their targets unchanged until a distinct approver approved them"}

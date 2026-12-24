@@ -21,9 +21,8 @@
 //! Library level, with captioned library calls as `command` records,
 //! against a fresh test database, with `widening_second_approver` off. No
 //! `psql` and no SQL by the viewer: every row comes from a service library
-//! writer. These are library calls, not requests to the admin router
-//! (`skyoauth_service::admin_http`), which has no route yet for the workload
-//! principal, service principal, binding or grant writes:
+//! writer. This journey calls the library, not the admin router
+//! (`skyoauth_service::admin_http`):
 //!
 //! 1. the empty database: no recovery state (bootstrap open), an empty
 //!    audit chain, and rows only in the four tables the migrations fill
@@ -95,9 +94,8 @@
 //!
 //! Not shown: library level only, so not the bootstrap on the
 //! deployment-local socket as raw JSON lines (`demo::m1a_5` drives that
-//! socket for recovery), the served writes (the remaining S4 write routes,
-//! the audited operator enrollment's route of S5, and the admin listener of
-//! S7b, into which S6 is folded), the presented key's canonicalization
+//! socket for recovery), the served form (the admin listener and its routes;
+//! this journey calls the library), the presented key's canonicalization
 //! (S7), the remote mTLS client (S9) and the workstation binary's admin
 //! commands (T13.3); the audited tenant create (`admin::create_tenant`,
 //! served by `POST /admin/v1/tenants`), an audited binding
@@ -269,9 +267,8 @@ async fn journey(pool: &PgPool) -> Transcript {
     );
     t.note(
         "Captioned library calls on a fresh test database: no psql, no SQL by the viewer\n\
-         Library level only: library calls, not requests to the admin router, which has no \
-         route yet\nfor a principal, binding or grant write; the bootstrap is the library \
-         call, not the local socket\n\
+         Library level only: library calls, not requests to the admin listener;\n\
+         the bootstrap is the library call, not the local socket\n\
          Each object is read back with its get_* reader, and the audit chain is verified at \
          library level only:\nno audit read is served or listed yet (the served audit read \
          blocks M1a-7)",
@@ -1216,9 +1213,9 @@ async fn journey(pool: &PgPool) -> Transcript {
 
     t.note(
         "Not shown (library level): the bootstrap on the deployment-local socket as raw JSON \
-         lines, and an audit event list\nThe served form needs the remaining S4 write routes, \
-         the admin listener (S7b), the remote mTLS client (S9)\nand the workstation binary's \
-         admin commands (T13.3); the audited operator enrollment exists, unused here",
+         lines, an audit event list,\nthe served form through the admin listener, the remote \
+         mTLS client (S9) and the workstation\nbinary's admin commands (T13.3); the audited \
+         operator enrollment exists, unused here",
     );
     t.caption("Provisioned with no SQL: each object reads back as written, the chain intact (both read at library level)");
     t

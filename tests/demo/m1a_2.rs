@@ -15,10 +15,9 @@
 //! lists them; A29's, A43's and A49's own tests stay the proof.
 //!
 //! Library level, with captioned library calls as `command` records,
-//! against a fresh test database, with `widening_second_approver` off. These
-//! are library calls, not requests to the admin router
-//! (`skyoauth_service::admin_http`), which has no route yet for the workload
-//! principal, service principal, binding or grant writes:
+//! against a fresh test database, with `widening_second_approver` off. This
+//! journey calls the library, not the admin router
+//! (`skyoauth_service::admin_http`):
 //!
 //! 1. the setup: two tenants (A and B) through the bare tenant writer (with a
 //!    fixed `secret_namespace`, not a generated one, IR-034), the instance
@@ -93,10 +92,8 @@
 //! revocation naming another tenant's operation), which only the
 //! registry's test-support operation insert reaches, the second-approver
 //! flow refusing another tenant's operation as not found first; and the
-//! served form, which needs the remaining S4 write routes (those of the
-//! writes above other than the source create; the source, keyset and
-//! operator write handlers exist) and the admin listener (S7b, into which
-//! S6 is folded).
+//! served form, through the admin listener and its routes (this journey
+//! calls the library).
 
 use std::collections::BTreeSet;
 use std::fmt::{Debug, Display};
@@ -417,10 +414,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     let ids = SequentialIds::new();
     let mut t = Transcript::new(&JOURNEY);
     t.caption("Two tenants, the same labels: each object its own generated ID, each crossed reference refused");
-    t.note(
-        "Captioned library calls, not the wire: the admin router has no route yet for a \
-         principal, binding or grant write",
-    );
+    t.note("Captioned library calls, not the wire: no request goes through the admin listener");
 
     // 1. The setup.
     t.caption(
@@ -1311,8 +1305,7 @@ async fn journey(pool: &PgPool) -> Transcript {
 
     t.note(
         "Not shown: the exchange side (M2), export and reapply (not built), and the operation \
-         guards of A29\nNot served yet: the remaining write routes (S4) and the admin listener \
-         (S7b)",
+         guards of A29\nNot driven here: the served form, through the admin listener",
     );
     t.caption("The same names, distinct IDs; a crossed reference is refused as if the object were never written");
     t

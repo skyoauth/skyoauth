@@ -11,8 +11,8 @@
 //! stay the proof.
 //!
 //! Library level, with captioned library calls as `command` records, plus
-//! the admin read router of S4 (`admin_http::admin_router`, served nowhere
-//! until S7) driven through `admin_http::test_support::with_admin_peer`,
+//! the admin read router of S4 (`admin_http::admin_router`, without the
+//! listener) driven through `admin_http::test_support::with_admin_peer`,
 //! the tests' fake acceptor, which hands it an *already-verified* peer
 //! identity (`security::wire_fixture::get_with`). Against a fresh test
 //! database:
@@ -28,7 +28,7 @@
 //!    created by the instance `auditor`; each its family's typed
 //!    `Unauthorized`, each 403 `forbidden` through the admin error mapping
 //!    (`admin_http::from_approval`, `from_admin_write`,
-//!    `from_source_write`; no write route is served yet);
+//!    `from_source_write`; this journey drives no write route);
 //! 3. a missing role, on the wire: the instance `auditor` (also with an ID
 //!    token and user, email and role headers naming the admin), the
 //!    tenant's `trust_admin` on the instance path, and the second
@@ -79,7 +79,7 @@
 //! shown only through [`redaction::token`], which registers it as a
 //! secret, and no key is printed.
 //!
-//! Not shown, because nothing reaches it yet: the mTLS handshake and the
+//! Not shown here: the mTLS handshake and the
 //! chain against the trust anchor (S6), the canonicalization of a
 //! presented key (S7), any write route, an upstream IdP session (A22's M3
 //! stage), and the bootstrap's own command on the local socket.
@@ -482,7 +482,7 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
     t.caption("Fail closed: each lever refused with its typed error, one status per class, nothing written");
     t.note(
         "Captioned library calls, and the admin read router with an already-verified peer \
-         (no TLS acceptor serves it yet, S7)",
+         (not through the listener's TLS)",
     );
 
     // 1. The setup.
