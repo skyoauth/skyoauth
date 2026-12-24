@@ -246,6 +246,10 @@ check (document an outside directory or check early). Temporary branch
   S10a-1. OQ-WR-10: vicaya also favours no second approver in M1a, with a
   test of a direct assignment enable beside a pending grant audience add.
 
+- 12-24 01:30: S10a-1 merged (#489, 14224d3). CODING on S10a-2. Carried:
+  U+FFFD empty-page assertion; full replace over undecodable
+  constraint_versions (task row in skyoauth-tasks.md).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
