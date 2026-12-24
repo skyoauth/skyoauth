@@ -73,9 +73,9 @@ use skyoauth_service::{
         EGRESS_ALLOWLIST, EGRESS_ENTRY, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_IDENTITY,
         INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR,
         OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
-        RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT_APPROVE,
-        TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT, TRUST_SOURCE,
-        TRUST_SOURCES,
+        RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, TENANT,
+        TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT,
+        TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
@@ -474,7 +474,9 @@ impl Case {
     }
 
     /// A route on a tenant's path (`/admin/v1/tenants/{tenant}/...`); a
-    /// checker's tenant route names a `{tenant}` too, but on the instance's.
+    /// checker's tenant route names a `{tenant}` too, but on the instance's,
+    /// and the tenant's own `PATCH` (`/admin/v1/tenants/{tenant}`) is an
+    /// instance `security_admin`'s.
     fn is_tenant(&self) -> bool {
         self.route.starts_with("/admin/v1/tenants/{tenant}/")
     }
@@ -495,8 +497,12 @@ impl Case {
 /// the action routes create the action `write` of it or disable
 /// [`ACTION_ID`] (a full replace), and the checker routes create a checker
 /// of it, disable `chk_x` (a full body with a null key), add `ten_a` to
-/// `chk_y` and remove `ten_a` from `chk_z` ([`CHECKERS`]). Panics for a
-/// route it does not know: a new write route needs a case here.
+/// `chk_y` and remove `ten_a` from `chk_z` ([`CHECKERS`]), and the tenant
+/// route sends `ten_b` the short disable at a revision it is not at (409
+/// `stale_revision` for the instance `security_admin`: an applied write
+/// would answer the tenant's `created_at`, the time of its seeding, which
+/// differs between the control's two stages). Panics for a route it does
+/// not know: a new write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -642,6 +648,11 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{checker}", CHECKERS[2].0)
                 .replace("{tenant}", "ten_a"),
             json!({"expected_revision": 2}).to_string(),
+        ),
+        // An instance route: `ten_b` on every caller's path, at revision 1.
+        TENANT => (
+            route.replace("{tenant}", "ten_b"),
+            json!({"status": "disabled", "expected_revision": 2}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };
