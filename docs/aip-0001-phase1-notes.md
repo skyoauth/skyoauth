@@ -309,6 +309,9 @@ check (document an outside directory or check early). Temporary branch
   keyset-versions duplicate-create tasks line). Follow-up in tasks: service
   byte bound on tenant names.
 
+- 12-25 10:40: #506 (S10b-6 remote principals) merged. Next S10b-7 (carries
+  distinct workload names in two fixtures).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
