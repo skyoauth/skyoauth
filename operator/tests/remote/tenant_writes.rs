@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use skyoauth_operator::remote::{
     Endpoint, ExpectedRevision, InstanceId, PathValue, ReadFailure, Remote, RemoteError,
-    ServerName, Step, TenantVerb, TenantWrite, Waits, Written, write_tenant,
+    ServerName, Step, TenantBodyTooLarge, TenantVerb, TenantWrite, Waits, Written, write_tenant,
 };
 
 use super::{
@@ -325,6 +325,57 @@ fn an_answer_of_another_tenant_or_state_is_exit_5() {
         "{:?}",
         wrote.result
     );
+}
+
+// Mutants: the guard of a create dropped, or its widest update narrower
+// than the service's (the status `enabled`, a shorter revision), so that a
+// name the create takes leaves a tenant no update can enable again; the
+// guard applied to an enabling update, so that the enable of the stored
+// name is refused.
+#[test]
+fn the_longest_name_a_create_takes_can_be_disabled_and_enabled_again() {
+    // The widest update around a name: `disabled`, at 2^63 - 1.
+    let widest = r#"{"name":"","status":"disabled","expected_revision":9223372036854775807}"#;
+    let longest = "n".repeat(65_536 - widest.len());
+    let with = |object: &str, name: &str| object.replacen(name, &longest, 1);
+    let first = with(&shared_body("tenant"), "Tenant \\\"A\\\" \u{e9}");
+    let wrote = write_answered(
+        &TenantWrite::create(&longest, true).unwrap(),
+        response("201 Created", &applied(&first)),
+    );
+    assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+    let disabled = with(&shared_body("tenant_disabled"), "Tenant B")
+        .replace(r#""revision":3"#, r#""revision":9223372036854775806"#);
+    let wrote = write_answered(
+        &TenantWrite::disable(id("ten_1"), revision("9223372036854775805")),
+        response("200 OK", &applied(&disabled)),
+    );
+    assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+    // The enable: an update carrying the stored name at the widest revision
+    // one can apply at, its body within the service's 64 KiB.
+    let enable =
+        TenantWrite::update(id("ten_1"), &longest, true, revision("9223372036854775806")).unwrap();
+    let enabled = disabled.replace(r#""disabled""#, r#""enabled""#).replace(
+        r#""revision":9223372036854775806"#,
+        r#""revision":9223372036854775807"#,
+    );
+    let wrote = write_answered(&enable, response("200 OK", &applied(&enabled)));
+    assert!(matches!(wrote.result, Ok(Written::Applied(_))));
+    let sent = &wrote.seen.requests[1];
+    let at = sent.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(sent.len() - at <= 65_536, "{}", sent.len() - at);
+    // A name one longer is refused before any connection, a create or a
+    // disabling update; an enabling update of it is still built.
+    let over = format!("{longest}n");
+    assert_eq!(
+        TenantWrite::create(&over, true).err(),
+        Some(TenantBodyTooLarge::Enable)
+    );
+    assert_eq!(
+        TenantWrite::update(id("ten_1"), &over, false, revision("2")).err(),
+        Some(TenantBodyTooLarge::Enable)
+    );
+    assert!(TenantWrite::update(id("ten_1"), &over, true, revision("2")).is_ok());
 }
 
 /// Answers of `status` (a 2xx) that fail after their status line.

@@ -18,8 +18,15 @@
 //!
 //! The name is written as a JSON string with the service's escapes
 //! (`push_string`), every other character as is, the body at most
-//! [`MAX_BODY_BYTES`] in all ([`TenantBodyTooLarge`], exit 3, nothing
-//! sent).
+//! [`MAX_BODY_BYTES`] in all ([`TenantBodyTooLarge::Body`], exit 3,
+//! nothing sent). A create, and an update that disables, also hold the
+//! name to the widest update that could carry it (`disabled`, at the
+//! widest revision, 2^63 - 1): the service caps every body at 64 KiB but
+//! the column bounds no name, a disabled tenant takes no new name and
+//! there is no short enable, so a longer name would leave a tenant no
+//! update could enable again ([`TenantBodyTooLarge::Enable`], exit 3,
+//! nothing sent). An update that enables is held to its own body only
+//! ([`TenantWrite::update`]).
 //!
 //! None is gated (`service/src/admin_http/tenants.rs`: a tenant create is
 //! not in IR-052, an enable is in D3's open group, a disable narrows), so
@@ -76,20 +83,41 @@ pub enum TenantVerb {
     Disable,
 }
 
-/// A create's or an update's body, built from its flags, is larger than
-/// [`MAX_BODY_BYTES`], the route's bound: exit 3, nothing sent. The
-/// message names the flag, never its value.
+/// A create's or an update's `--name` the client refuses, by the route's
+/// bound, [`MAX_BODY_BYTES`]: exit 3, nothing sent. The message names the
+/// flag, never its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TenantBodyTooLarge;
+#[non_exhaustive]
+pub enum TenantBodyTooLarge {
+    /// The body built from the flags is larger than the bound.
+    Body,
+    /// The body fits, but the widest update that carries the name
+    /// (`disabled`, at revision 2^63 - 1) would not: a tenant of that name,
+    /// once disabled, could never be enabled again, since an enable is an
+    /// update that carries the stored name (the service has no short
+    /// enable, and a disabled tenant takes no new name).
+    Enable,
+}
 
 impl fmt::Display for TenantBodyTooLarge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "--name: the body built from the flags is larger than {MAX_BODY_BYTES} bytes"
-        )
+        match self {
+            Self::Body => write!(
+                f,
+                "--name: the body built from the flags is larger than {MAX_BODY_BYTES} bytes"
+            ),
+            Self::Enable => write!(
+                f,
+                "--name: an update that carries this name (the one way to enable a disabled \
+                 tenant) could be larger than {MAX_BODY_BYTES} bytes, so a tenant of this name \
+                 could not be enabled again once disabled"
+            ),
+        }
     }
 }
+
+/// The widest `expected_revision` an update can send: 2^63 - 1, 19 digits.
+const WIDEST_REVISION: i64 = i64::MAX;
 
 impl std::error::Error for TenantBodyTooLarge {}
 
@@ -141,24 +169,34 @@ impl Sent {
         self.name.is_empty() || self.name.contains('\0')
     }
 
-    /// The body: exactly `{"name":"<N>","status":"<S>"}`, with
-    /// `,"expected_revision":N` before its `}` for an update.
+    /// The body of the name with `status`: exactly
+    /// `{"name":"<N>","status":"<S>"}`, with `,"expected_revision":N` before
+    /// its `}` for an update.
+    fn encoded(&self, status: &str, expected_revision: Option<i64>) -> String {
+        let mut body = String::from("{\"name\":");
+        push_string(&mut body, &self.name);
+        body.push_str(&format!(",\"status\":\"{status}\""));
+        if let Some(expected_revision) = expected_revision {
+            body.push_str(&format!(",\"expected_revision\":{expected_revision}"));
+        }
+        body.push('}');
+        body
+    }
+
+    /// The body sent ([`Self::encoded`] of the status sent), at most the
+    /// route's bound; and, when `guarded`, the name such that the widest
+    /// update carrying it (`disabled`, at [`WIDEST_REVISION`]) fits it too.
     fn body(
         &self,
         expected_revision: Option<ExpectedRevision>,
+        guarded: bool,
     ) -> Result<Vec<u8>, TenantBodyTooLarge> {
-        let mut body = String::from("{\"name\":");
-        push_string(&mut body, &self.name);
-        body.push_str(&format!(",\"status\":\"{}\"", self.status()));
-        if let Some(expected_revision) = expected_revision {
-            body.push_str(&format!(
-                ",\"expected_revision\":{}",
-                expected_revision.get()
-            ));
-        }
-        body.push('}');
+        let body = self.encoded(self.status(), expected_revision.map(ExpectedRevision::get));
         if body.len() > MAX_BODY_BYTES {
-            return Err(TenantBodyTooLarge);
+            return Err(TenantBodyTooLarge::Body);
+        }
+        if guarded && self.encoded("disabled", Some(WIDEST_REVISION)).len() > MAX_BODY_BYTES {
+            return Err(TenantBodyTooLarge::Enable);
         }
         Ok(body.into_bytes())
     }
@@ -169,13 +207,14 @@ impl TenantWrite {
     ///
     /// # Errors
     ///
-    /// [`TenantBodyTooLarge`]: nothing is sent.
+    /// [`TenantBodyTooLarge`]: nothing is sent. A create is always guarded
+    /// ([`TenantBodyTooLarge::Enable`]): its name is new.
     pub fn create(name: &str, enabled: bool) -> Result<Self, TenantBodyTooLarge> {
         let sent = Sent {
             name: name.to_owned(),
             enabled,
         };
-        let body = sent.body(None)?;
+        let body = sent.body(None, true)?;
         Ok(Self {
             target: Target::Create { body, sent },
         })
@@ -188,7 +227,17 @@ impl TenantWrite {
     ///
     /// # Errors
     ///
-    /// [`TenantBodyTooLarge`]: nothing is sent.
+    /// [`TenantBodyTooLarge`]: nothing is sent. An update that disables
+    /// (`enabled` false) is guarded ([`TenantBodyTooLarge::Enable`]): it
+    /// may rename the tenant and leave it disabled, and a full replace
+    /// that only disables has the short disable instead. An update that
+    /// enables is held to its own body only: it is the one way to enable a
+    /// disabled tenant, which takes it only with its stored name (409
+    /// `tenant_disabled` otherwise), so a stored name its body still fits
+    /// is never refused here. It can also rename an enabled tenant to a
+    /// name the guard would refuse; that tenant stays enabled and can be
+    /// renamed again, and the service's own bound on a name is the fix
+    /// (docs/skyoauth-tasks.md).
     pub fn update(
         tenant: PathValue,
         name: &str,
@@ -199,7 +248,7 @@ impl TenantWrite {
             name: name.to_owned(),
             enabled,
         };
-        let body = sent.body(Some(expected_revision))?;
+        let body = sent.body(Some(expected_revision), !enabled)?;
         Ok(Self {
             target: Target::Update {
                 tenant,

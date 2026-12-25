@@ -1033,8 +1033,15 @@ sends {\"name\":NAME,\"status\":S,\"expected_revision\":N} to --tenant
 exactly {\"status\":\"disabled\",\"expected_revision\":N} to --tenant.
 --name is UTF-8 and not empty (else exit 2), any other text: a name may
 repeat another tenant's, and an update may change it; a body over 65536
-bytes is exit 3, nothing sent. --tenant is an ID as --after is;
---expected-revision is from 1 (0: exit 2, before any connection). None
+bytes is exit 3, nothing sent. So is a create, or an update with
+--status disabled, whose --name the widest update could not carry within
+65536 bytes (disabled, at --expected-revision 2^63 - 1: at most 65465
+bytes of name as JSON writes it): a disabled tenant takes no new name and
+the service has no short enable, so such a tenant could never be enabled
+again. An update with --status enabled is held to its own body only, so
+that the enable of a stored name its body fits is never refused here.
+--tenant is an ID as --after is; --expected-revision is from 1 (0: exit
+2, before any connection). None
 is ever gated, and none takes --acknowledge-widening. The answer must be
 201 (create) or 200 (update, disable) applied, the tenant printed as get
 prints it, then result: applied: a created one with the name and status

@@ -538,7 +538,18 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the checker write, but its output cannot be written: read the \
              resource server's checkers (remote checkers list or get) before writing again",
         ),
-        // Never pending, as a resource server write.
+        // Never pending, as a resource server write. An applied create is
+        // never to be repeated: a tenant's name is not unique, so a repeat
+        // makes a second tenant (a resource server's audience, an action's
+        // name or a checker's key refuses theirs, `conflict`).
+        Command::RemoteTenantWrite(args::RemoteTenantWrite {
+            write: args::TenantWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the tenant create applied, but its output cannot be written: do not run it again (a \
+             tenant's name is not unique, so a repeat makes a second tenant); find the new \
+             tenant's id with remote tenants list --json",
+        ),
         Command::RemoteTenantWrite(_) => Some(
             "the server answered the tenant write, but its output cannot be written: read the \
              tenants (remote tenants list or get) before writing again",

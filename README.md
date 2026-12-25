@@ -805,7 +805,10 @@ have the same exit codes; none is gated or takes `--acknowledge-widening`,
 a disabled tenant takes only a write that keeps its name
 (`tenant_disabled`), and since a name is neither unique nor fixed, an
 unknown create is reconciled by reviewing the list with independent
-confirmation, never by a name found or not. Two narrowings (Unix
+confirmation, never by a name found or not. A create, or an update to
+`disabled`, refuses a name that the widest update could not carry within
+the service's 64 KiB body (exit 3, nothing sent), since the one way to
+enable a disabled tenant is an update carrying its name. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither

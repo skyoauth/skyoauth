@@ -240,6 +240,10 @@ fn the_help_shows_the_tenant_writes() {
         "exactly {\"status\":\"disabled\",\"expected_revision\":N} to --tenant.",
         "--name is UTF-8 and not empty (else exit 2), any other text",
         "a body over 65536\nbytes is exit 3, nothing sent.",
+        "So is a create, or an update with\n--status disabled, whose --name the widest update \
+         could not carry within\n65536 bytes",
+        "An update with --status enabled is held to its own body only, so\nthat the enable of \
+         a stored name its body fits is never refused here.",
         "None\nis ever gated, and none takes --acknowledge-widening.",
         "tenant_disabled: an update that changes a\ndisabled tenant's name",
         "a create has no idempotency key, and a name is neither unique nor\nfixed, so neither \
@@ -276,7 +280,7 @@ mod unix {
         cli::{
             Run,
             remote::{
-                INSTANCE, remote, remote_command,
+                INSTANCE, parsed, remote, remote_command,
                 unix::{Files, failed, shared, tls_fixture},
                 unread, usage,
             },
@@ -476,51 +480,73 @@ mod unix {
     }
 
     // Mutants: the body's bound not checked, or checked after the
-    // credential files are read, or its failure not exit 3; a `--name` that
-    // is not UTF-8 taken.
+    // credential files are read, or its failure not exit 3; the guard of a
+    // create or a disabling update (the widest update carrying the name)
+    // dropped, or applied to an enabling update; a `--name` that is not
+    // UTF-8 taken.
     #[test]
     fn a_body_over_its_bound_or_a_name_not_utf8_is_never_sent() {
-        // `{"name":"` and `","status":"enabled"}` around the name: 30 bytes.
-        let name = "a".repeat(65_536 - 30 + 1);
-        for (command, more) in [
-            ("create", vec!["--name", &name, "--status", "enabled"]),
+        fn update<'a>(name: &'a str, status: &'a str) -> Vec<&'a str> {
+            vec![
+                "--tenant",
+                "ten_1",
+                "--name",
+                name,
+                "--status",
+                status,
+                "--expected-revision",
+                "2",
+            ]
+        }
+        // The widest update around a name (`disabled`, at 2^63 - 1) is 71
+        // bytes: 65,465 is the longest name a create takes.
+        let longest = "a".repeat(65_465);
+        let longest = longest.as_str();
+        let over = "a".repeat(65_466);
+        let over = over.as_str();
+        // `{"name":"` and `","status":"enabled","expected_revision":2}` around
+        // the name: 52 bytes.
+        let huge = "a".repeat(65_536 - 52 + 1);
+        let huge = huge.as_str();
+        let body = "--name: the body built from the flags is larger than 65536 bytes";
+        let enable = "--name: an update that carries this name (the one way to enable a disabled \
+                      tenant) could be larger than 65536 bytes, so a tenant of this name could \
+                      not be enabled again once disabled";
+        for (command, more, refused) in [
             (
-                "update",
-                vec![
-                    "--tenant",
-                    "ten_1",
-                    "--name",
-                    &name,
-                    "--status",
-                    "enabled",
-                    "--expected-revision",
-                    "2",
-                ],
+                "create",
+                vec!["--name", over, "--status", "enabled"],
+                enable,
             ),
+            (
+                "create",
+                vec!["--name", over, "--status", "disabled"],
+                enable,
+            ),
+            ("update", update(over, "disabled"), enable),
+            ("update", update(huge, "enabled"), body),
         ] {
-            // Unread files at an endpoint never reached: the body is
+            // Unread files at an endpoint never reached: the name is
             // refused first.
-            let printed = remote(&unread(FAMILY, command, &more), std::slice::from_ref(&name));
+            let printed = remote(&unread(FAMILY, command, &more), &[over.to_owned()]);
             assert_eq!(
                 printed,
-                failed(
-                    3,
-                    &format!(
-                        "remote tenants {command}: --name: the body built from the flags is \
-                         larger than 65536 bytes"
-                    )
-                ),
-                "{command}"
+                failed(3, &format!("remote tenants {command}: {refused}")),
+                "{command} {refused}"
             );
         }
-        // At the bound exactly, the body is built: the files are read.
-        let name = "a".repeat(65_536 - 30);
-        let printed = remote(
-            &unread(FAMILY, "create", &["--name", &name, "--status", "enabled"]),
-            &[],
-        );
-        assert_eq!(printed.code, 3, "{printed:?}");
-        assert!(printed.stderr.contains("--ca: "), "{printed:?}");
+        // Within both bounds the write is built, and so is an enabling
+        // update past the guard (an enable of a stored name it fits): the
+        // files are read.
+        for (command, more) in [
+            ("create", vec!["--name", longest, "--status", "enabled"]),
+            ("create", vec!["--name", longest, "--status", "disabled"]),
+            ("update", update(longest, "disabled")),
+            ("update", update(over, "enabled")),
+        ] {
+            let printed = remote(&unread(FAMILY, command, &more), &[]);
+            assert_eq!(printed, parsed(FAMILY, command), "{command}");
+        }
         for command in ["create", "update"] {
             let flags = flags_of(command);
             let at = flags.iter().position(|flag| *flag == "--name").unwrap() + 1;
@@ -839,31 +865,45 @@ mod unix {
                             written: read the tenants (remote tenants list or get) before \
                             writing again\n";
 
+    /// The line after an applied create's output that cannot be written.
+    const CREATED: &str = "the tenant create applied, but its output cannot be written: do not \
+                           run it again (a tenant's name is not unique, so a repeat makes a \
+                           second tenant); find the new tenant's id with remote tenants list \
+                           --json\n";
+
     // Mutants: a tenant write the server answered whose output cannot be
     // written not exit 3, or without the line that says what to read (or
-    // with a checker write's).
+    // with a checker write's); an applied create's line not saying it
+    // applied and must not be run again, or an update's or a disable's
+    // saying so.
     #[test]
     fn a_tenant_write_whose_output_is_read_only_is_exit_3() {
         let fixture = tls_fixture();
-        let files = Files::new(&fixture, "client_ed25519");
-        let read_only = files.ca.with_file_name("read-only.txt");
-        fs::write(&read_only, b"").unwrap();
-        let server = Server::start(Script::Tls(
-            good_server(&fixture),
-            Reply::Exchanges(vec![kept_identity(INSTANCE), created()]),
-        ));
-        let host = server.endpoint();
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
-            .args(arguments(&CREATE, &host, &files))
-            .stdin(std::process::Stdio::null())
-            .stdout(fs::File::open(&read_only).unwrap())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        assert_eq!(server.seen().requests.len(), 2);
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(3), "{stderr}");
-        assert!(stderr.ends_with(&format!(")\n{ANSWERED}")), "{stderr}");
-        assert!(!stderr.contains(&host), "{stderr}");
+        for (write, answer, line) in [
+            (&CREATE, created(), CREATED),
+            (&UPDATE, at_3(), ANSWERED),
+            (&DISABLE, at_3(), ANSWERED),
+        ] {
+            let files = Files::new(&fixture, "client_ed25519");
+            let read_only = files.ca.with_file_name("read-only.txt");
+            fs::write(&read_only, b"").unwrap();
+            let server = Server::start(Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+            ));
+            let host = server.endpoint();
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+                .args(arguments(write, &host, &files))
+                .stdin(std::process::Stdio::null())
+                .stdout(fs::File::open(&read_only).unwrap())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            assert_eq!(server.seen().requests.len(), 2);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            assert!(stderr.ends_with(&format!(")\n{line}")), "{stderr}");
+            assert!(!stderr.contains(&host), "{stderr}");
+        }
     }
 }

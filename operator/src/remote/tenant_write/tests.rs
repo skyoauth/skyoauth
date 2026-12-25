@@ -103,36 +103,78 @@ fn each_write_sends_its_route_and_body() {
     }
 }
 
+/// The widest update body around a name: `disabled`, at 2^63 - 1.
+const WIDEST: &str = r#"{"name":"","status":"disabled","expected_revision":9223372036854775807}"#;
+
 // Mutants: the bound not the route's, off by one, or not applied to an
 // update (its revision not counted); an escape counted as its character;
-// the message naming the value or another flag.
+// the guard of a create or a disabling update dropped, its revision or
+// status not the widest, or off by one; the guard applied to an enabling
+// update (an enable of a stored name its body fits refused); the guard's
+// failure reported as the body's; a message naming the value or another
+// flag.
 #[test]
-fn a_body_is_at_most_the_routes_bound() {
-    let around = r#"{"name":"","status":"disabled"}"#.len();
-    let fits = "n".repeat(MAX_BODY_BYTES - around);
-    assert!(TenantWrite::create(&fits, false).is_ok());
-    let over = "n".repeat(MAX_BODY_BYTES - around + 1);
+fn a_name_is_held_to_the_routes_bound_and_the_widest_update() {
+    let enable = Some(TenantBodyTooLarge::Enable);
+    let body = Some(TenantBodyTooLarge::Body);
+    // The longest name a create takes: the widest update carrying it fits.
+    let longest = "n".repeat(MAX_BODY_BYTES - WIDEST.len());
+    assert_eq!(longest.len(), 65_465);
+    let over = format!("{longest}n");
+    for enabled in [true, false] {
+        assert!(TenantWrite::create(&longest, enabled).is_ok());
+        assert_eq!(TenantWrite::create(&over, enabled).err(), enable);
+    }
+    // A disabling update is guarded whatever its revision (at the widest,
+    // its own body is the widest, so past the bound); an enabling one is
+    // held to its own body (an enable of a stored name it fits).
+    for (at, disabling) in [("1", enable), ("9223372036854775806", body)] {
+        let update = |name: &str, enabled| {
+            TenantWrite::update(value("ten_2"), name, enabled, revision(at)).err()
+        };
+        assert_eq!(update(&longest, false), None, "{at}");
+        assert_eq!(update(&longest, true), None, "{at}");
+        assert_eq!(update(&over, false), disabling, "{at}");
+    }
+    assert!(TenantWrite::update(value("ten_2"), &over, true, revision("1")).is_ok());
+    // An escaped character counts as its escape, in the guard too.
+    let quotes = "\"".repeat((MAX_BODY_BYTES - WIDEST.len()) / 2);
+    assert!(TenantWrite::create(&quotes, false).is_ok());
     assert_eq!(
-        TenantWrite::create(&over, false).err(),
-        Some(TenantBodyTooLarge)
+        TenantWrite::create(&format!("{quotes}\""), false).err(),
+        enable
     );
-    // `enabled` is one byte shorter than `disabled`.
-    assert!(TenantWrite::create(&over, true).is_ok());
-    // An escaped character counts as its escape.
-    let quotes = "\"".repeat((MAX_BODY_BYTES - around) / 2 + 1);
-    assert!(TenantWrite::create(&quotes, false).is_err());
-    assert!(TenantWrite::create(&quotes[1..], false).is_ok());
+    // An enabling update's own body at the route's bound.
     let around = r#"{"name":"","status":"enabled","expected_revision":4}"#.len();
     let fits = "n".repeat(MAX_BODY_BYTES - around);
     assert!(TenantWrite::update(value("ten_2"), &fits, true, revision("4")).is_ok());
-    let over = format!("{fits}n");
+    let past = format!("{fits}n");
     assert_eq!(
-        TenantWrite::update(value("ten_2"), &over, true, revision("4")).err(),
-        Some(TenantBodyTooLarge)
+        TenantWrite::update(value("ten_2"), &past, true, revision("4")).err(),
+        body
+    );
+    // A body over the bound is the body's failure, not the guard's.
+    let create_around = r#"{"name":"","status":"disabled"}"#.len();
+    let huge = "n".repeat(MAX_BODY_BYTES - create_around + 1);
+    assert_eq!(TenantWrite::create(&huge, false).err(), body);
+    assert_eq!(
+        TenantWrite::create(&huge[1..], false).err(),
+        enable,
+        "a body at the bound"
     );
     assert_eq!(
-        TenantBodyTooLarge.to_string(),
+        TenantWrite::update(value("ten_2"), &past, false, revision("4")).err(),
+        body
+    );
+    assert_eq!(
+        TenantBodyTooLarge::Body.to_string(),
         "--name: the body built from the flags is larger than 65536 bytes"
+    );
+    assert_eq!(
+        TenantBodyTooLarge::Enable.to_string(),
+        "--name: an update that carries this name (the one way to enable a disabled tenant) \
+         could be larger than 65536 bytes, so a tenant of this name could not be enabled again \
+         once disabled"
     );
 }
 

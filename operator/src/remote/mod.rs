@@ -187,8 +187,11 @@
 //!   (`remote tenants create`, `update` and `disable`, a [`TenantWrite`]),
 //!   one connection and one rule as [`write_resource_server`]'s, each body
 //!   the client's own, built from its flags ([`TenantBodyTooLarge`] past
-//!   [`MAX_BODY_BYTES`]). Never gated: the answer is the applied tenant
-//!   ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
+//!   [`MAX_BODY_BYTES`], or, on a create or a disabling update, for a
+//!   name the widest update could not carry within it, which would leave
+//!   a tenant no update could enable again). Never gated: the answer is
+//!   the applied tenant ([`Written::Applied`]) only, a 202 a
+//!   contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
