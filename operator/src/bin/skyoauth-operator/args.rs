@@ -26,12 +26,12 @@
 //! `get`, `remote keyset-versions list` and `get`, `remote egress-allowlist
 //! list` and `get`, `remote operators`, `remote credentials`, `remote
 //! operator-roles`, `remote resource-servers list` and `get`, `remote
-//! tenant-assignments list` and `get` and `remote actions list` and `get`)
-//! take CONN
+//! tenant-assignments list` and `get`, `remote actions list` and `get` and
+//! `remote checkers list` and `get`) take CONN
 //! and their IDs (`--tenant`, `--operation`, `--source`, `--keyset`,
 //! `--version`, `--entry`, `--operator`, `--credential`, `--binding`,
-//! `--resource-server`, `--assignment`, `--action`, `--after`), each a path
-//! value (`PathValue`), refused here when it is
+//! `--resource-server`, `--assignment`, `--action`, `--checker`,
+//! `--after`), each a path value (`PathValue`), refused here when it is
 //! not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
 //! `--request-digest` and `--expected-revision`, each refused here when it
@@ -76,7 +76,15 @@
 //! (`remote actions create` and `update`; no `disable`, the service having
 //! no short disable of an action) take CONN, `--resource-server`,
 //! `--body`, and for an update `--action` and `--expected-revision`, and
-//! no switch of their own, with the write class's waits.
+//! no switch of their own, with the write class's waits. The checker
+//! writes (`remote checkers create` and `update`, and `remote checkers
+//! tenants add` and `remove`, a group one argument deeper; no `disable`,
+//! the service having no short disable of a checker) take CONN,
+//! `--resource-server`, for a create `--public-key` (a file, read by the
+//! command) and `--status`, for an update `--checker`, an optional
+//! `--public-key`, `--status` and `--expected-revision`, for a tenant write
+//! `--checker`, `--tenant` and `--expected-revision`, and no switch of
+//! their own, with the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -220,6 +228,18 @@ Usage:
       --body FILE                                                  (Unix only)
   skyoauth-operator remote actions update CONN --resource-server ID
       --action ID --body FILE --expected-revision N                (Unix only)
+  skyoauth-operator remote checkers list CONN --resource-server ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote checkers get CONN --resource-server ID
+      --checker ID                                                 (Unix only)
+  skyoauth-operator remote checkers create CONN --resource-server ID
+      --public-key FILE --status enabled|disabled                  (Unix only)
+  skyoauth-operator remote checkers update CONN --resource-server ID
+      --checker ID [--public-key FILE] --status enabled|disabled
+      --expected-revision N                                        (Unix only)
+  skyoauth-operator remote checkers tenants add|remove CONN
+      --resource-server ID --checker ID --tenant ID
+      --expected-revision N                                        (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -390,11 +410,11 @@ remote operations list and get, remote trust-sources list and get,
 remote keyset-versions list and get, remote egress-allowlist list
 and get, remote operators list and get, remote credentials list and get,
 remote operator-roles list and get, remote resource-servers list and
-get, remote tenant-assignments list and get and remote actions list and
-get are reads of the admin API: each makes one connection as remote
-status does, reads and compares the instance identity on it, then sends
-its one GET on the same connection, after the identity's response. remote
-operations reads the instance's operations, or with --tenant the tenant's;
+get, remote tenant-assignments list and get, remote actions list and get
+and remote checkers list and get are reads of the admin API: each makes
+one connection as remote status does, reads and compares the instance
+identity on it, then sends its one GET on the same connection, after the
+identity's response. remote operations reads the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
 required; remote keyset-versions reads the versions of a tenant's keyset
 (--tenant and --keyset required), each version's fingerprint, window,
@@ -421,14 +441,18 @@ resource server's), status and revision, and get takes its ID as
 --resource-server (required), each one's id, resource_server_id,
 action_name, required_scopes, accepted_profiles,
 required_resource_dimensions, live_check_required, status and revision,
-and get takes its ID as --action (an ID as --after is).
+and get takes its ID as --action (an ID as --after is); remote checkers
+reads the checker identities of --resource-server (required), each one's
+id, resource_server_id, public_mtls_identity, key_algorithm,
+allowed_tenant_ids, status and revision (never its key), and get takes
+its ID as --checker (an ID as --after is).
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, versions: N, egress_allowlist: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
-tenant_assignments: N, actions: N), the
+tenant_assignments: N, actions: N, checker_identities: N), the
 page's length, then each element's members as operations[I].NAME:
 (sources[I].NAME: and so on, by the page's name), then
 next:,
@@ -436,7 +460,7 @@ the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
 entries, operators, credentials, role bindings, resource servers, tenant
-assignments or actions carries null). A get
+assignments, actions or checkers carries null). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -445,11 +469,11 @@ character but printable ASCII escaped. The response must be exactly its
 route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
 above --after, so that paging advances; an entries, operators,
-credentials, role bindings, resource servers, tenant assignments or
-actions page's the same), and
+credentials, role bindings, resource servers, tenant assignments,
+actions or checkers page's the same), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
-a tenant assignment or an action of the --resource-server (its
+a tenant assignment, an action or a checker of the --resource-server (its
 resource_server_id);
 a version's expires_at, when set,
 after its effective_at, both in the service's range of times; an entry's
@@ -467,7 +491,10 @@ server's allowed_profiles and scopes; an action's action_name as an
 entry's exact_destination, its required_scopes and accepted_profiles as a
 resource server's scopes and allowed_profiles, its
 required_resource_dimensions each not empty, its live_check_required true
-or false, no member null.
+or false, no member null; a checker's public_mtls_identity as a
+credential's public_identity, its key_algorithm ed25519 or p256, its
+allowed_tenant_ids each 1 to 255 bytes without a NUL, in strictly
+increasing byte order, no member null.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -917,6 +944,54 @@ idempotency key, and a repeat after it applied is refused (conflict), so
 run it again only once no action of that action_name exists on the
 resource server.
 
+remote checkers create, update, tenants add and tenants remove write a
+checker identity of --resource-server (required) over one connection, as
+action writes do, each body the command's own. create sends
+{\"public_key_der\":K,\"status\":S} (POST to the resource server's
+checker-identities), K the --public-key file's DER as unpadded base64url,
+read as an enrollment's (DER or one PUBLIC KEY PEM section, at most 64
+KiB, else exit 3 and nothing is sent), S the --status. update sends
+{\"public_key_der\":K,\"status\":S,\"expected_revision\":N} to --checker
+(PATCH), K null without --public-key (the stored key kept) or the new key
+(a rotation); there is no disable: the service has no short disable of a
+checker, so a checker is disabled by an update with --status disabled and
+no --public-key. tenants add sends
+{\"tenant_id\":T,\"expected_revision\":N} (POST to the checker's tenants),
+T the --tenant, and tenants remove sends {\"expected_revision\":N} to the
+--tenant of the checker's tenants (DELETE); each changes the checker's
+tenant set, which only these two write. --checker and --tenant are IDs as
+--after is; --expected-revision is from 1 (0: exit 2, before any
+connection). None is ever gated, and none takes --acknowledge-widening.
+The answer must be 201 (create) or 200 (the others) applied, the checker
+printed as get prints it, then result: applied: a created one of the
+--resource-server with the status sent, no tenant and revision 1, an
+updated one the --checker at the revision after --expected-revision with
+the status sent, a tenant write's the --checker at that revision with
+the --tenant in its allowed_tenant_ids (add) or not (remove), and where a
+key was sent, its public_mtls_identity the key's (spki-sha256: and the
+key DER's SHA-256 in lowercase hex) and its key_algorithm the key's
+(ed25519 or p256), else exit 5. The server takes a key only as the 44
+bytes of an Ed25519 SubjectPublicKeyInfo or the 91 of a P-256 one with
+an uncompressed point, a valid point either way, and an algorithm its
+signature algorithm policy takes; a key of another form is sent all the
+same, and a 2xx to it is exit 5, as is any other unknown outcome of it
+(check the --public-key file before writing again). The exit codes are
+those of the role binding writes (not_found: no such resource server,
+checker of it or tenant, or, for remove, the tenant is not in the
+checker's set; invalid_request: a key the server does not take;
+stale_revision: read it again with remote checkers get --json;
+tenant_disabled: tenants add of a disabled tenant; conflict: the key is
+registered to a checker already, of any resource server, enabled or not
+(a create or a rotation), or (tenants add) the tenant is in the set
+already, has no assignment of the resource server, or the set holds
+1,024 tenants). Exit 5: wait until the request has settled (a minimum,
+not proof), then read the checker (remote checkers get --json, to compare
+its revision, status, tenant set and key with what was sent as JSON
+values) or, after a create, look for the key's public_mtls_identity among
+the --resource-server's checkers (remote checkers list --json, every
+page): a create has no idempotency key, and a repeat after it applied is
+refused (conflict), so run it again only once no checker holds the key.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -925,7 +1000,7 @@ read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist or role binding write, an
 enrollment or a credential add: the same; a resource server, tenant
-assignment or action write: applied; an operator disable or a
+assignment, action or checker write: applied; an operator disable or a
 credential revocation: applied, or already so after stale_revision),
 or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
@@ -942,14 +1017,14 @@ confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
 allowlist or role binding write, an operator disable or a credential
 revocation, an enrollment or a credential add, a resource server,
-tenant assignment or action write) is unknown: do not repeat
+tenant assignment, action or checker write) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
 egress allowlist or role binding write, an operator disable or a
 credential revocation, an enrollment or a credential add, a resource
-server, tenant assignment or action write: the write
+server, tenant assignment, action or checker write: the write
 was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
@@ -1032,6 +1107,10 @@ pub enum Command {
     /// only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteActionWrite(RemoteActionWrite),
+    /// `remote checkers create`, `update`, `tenants add` or `tenants
+    /// remove` (their flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteCheckerWrite(RemoteCheckerWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1310,6 +1389,17 @@ pub enum Read {
         server: PathValue,
         action: PathValue,
     },
+    /// `remote checkers list`: the checker identities of
+    /// `--resource-server`, the page after `--after`.
+    Checkers {
+        server: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote checkers get`: `--checker` of `--resource-server`.
+    Checker {
+        server: PathValue,
+        checker: PathValue,
+    },
 }
 
 impl Read {
@@ -1338,6 +1428,8 @@ impl Read {
             Self::TenantAssignment { .. } => "remote tenant-assignments get",
             Self::Actions { .. } => "remote actions list",
             Self::Action { .. } => "remote actions get",
+            Self::Checkers { .. } => "remote checkers list",
+            Self::Checker { .. } => "remote checkers get",
         }
     }
 }
@@ -1749,6 +1841,55 @@ impl ActionWriteFlags {
     }
 }
 
+/// The flags of `remote checkers create`, `update`, `tenants add` or
+/// `tenants remove`: a write of a checker identity of `--resource-server`.
+/// None is gated, so none takes `--acknowledge-widening`; there is no
+/// disable (the service has no short disable of a checker: an update sets
+/// the status).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteCheckerWrite {
+    pub conn: Conn,
+    pub server: PathValue,
+    pub write: CheckerWriteFlags,
+}
+
+/// Which checker write, with its flags beside `--resource-server`. The
+/// `--public-key` file is read by the command, not here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum CheckerWriteFlags {
+    /// `create`: `--public-key`, `--status` (`enabled`: true).
+    Create { public_key: PathBuf, enabled: bool },
+    /// `update`: `--checker`, `--public-key` (none: the stored key kept),
+    /// `--status`, `--expected-revision`.
+    Update {
+        checker: PathValue,
+        public_key: Option<PathBuf>,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+    },
+    /// `tenants add` (`added`) or `tenants remove`: `--checker`,
+    /// `--tenant`, `--expected-revision`.
+    Tenant {
+        checker: PathValue,
+        tenant: PathValue,
+        added: bool,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl CheckerWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote checkers create",
+            Self::Update { .. } => "remote checkers update",
+            Self::Tenant { added: true, .. } => "remote checkers tenants add",
+            Self::Tenant { added: false, .. } => "remote checkers tenants remove",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -1775,7 +1916,8 @@ impl Command {
             | Self::RemoteEnrollWrite(_)
             | Self::RemoteServerWrite(_)
             | Self::RemoteAssignmentWrite(_)
-            | Self::RemoteActionWrite(_) => None,
+            | Self::RemoteActionWrite(_)
+            | Self::RemoteCheckerWrite(_) => None,
         }
     }
 }
@@ -1802,6 +1944,9 @@ const OPERATOR_ROLES: &str = "operator-roles";
 const RESOURCE_SERVERS: &str = "resource-servers";
 const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 const ACTIONS: &str = "actions";
+const CHECKERS: &str = "checkers";
+/// `tenants`, the group of `remote checkers tenants add` and `remove`.
+const TENANTS: &str = "tenants";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -1814,6 +1959,7 @@ const DISABLE: &str = "disable";
 const REVOKE: &str = "revoke";
 const ENROLL: &str = "enroll";
 const ADD: &str = "add";
+const REMOVE: &str = "remove";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -1853,6 +1999,7 @@ const BINDING: &str = "--binding";
 const RESOURCE_SERVER: &str = "--resource-server";
 const ASSIGNMENT: &str = "--assignment";
 const ACTION: &str = "--action";
+const CHECKER: &str = "--checker";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
@@ -2159,6 +2306,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(RESOURCE_SERVERS) => remote_read(RESOURCE_SERVERS, flags),
         Some(TENANT_ASSIGNMENTS) => remote_read(TENANT_ASSIGNMENTS, flags),
         Some(ACTIONS) => remote_read(ACTIONS, flags),
+        Some(CHECKERS) => remote_read(CHECKERS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -2166,8 +2314,8 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// A remote read of `family` (`operations`, `trust-sources`,
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
-/// `resource-servers`, `tenant-assignments` or `actions`), from the
-/// arguments after the family: its command, `list` or `get` (where the
+/// `resource-servers`, `tenant-assignments`, `actions` or `checkers`),
+/// from the arguments after the family: its command, `list` or `get` (where the
 /// help may also be asked for), then its flags, the connection flags first
 /// and the IDs after them, each a path value. Nothing here reads a file.
 fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure> {
@@ -2224,6 +2372,12 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (ACTIONS, Some(write @ (CREATE | UPDATE))) = (family, command.to_str()) {
         return remote_action_write(write, flags);
     }
+    if let (CHECKERS, Some(write @ (CREATE | UPDATE))) = (family, command.to_str()) {
+        return remote_checker_write(write, flags, REMOTE_READ_FIRST_POSITION);
+    }
+    if let (CHECKERS, Some(TENANTS)) = (family, command.to_str()) {
+        return remote_checker_tenants(flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -2252,6 +2406,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         ),
         (ACTIONS, Some(LIST)) => ("remote actions list", &[RESOURCE_SERVER, AFTER]),
         (ACTIONS, Some(GET)) => ("remote actions get", &[RESOURCE_SERVER, ACTION]),
+        (CHECKERS, Some(LIST)) => ("remote checkers list", &[RESOURCE_SERVER, AFTER]),
+        (CHECKERS, Some(GET)) => ("remote checkers get", &[RESOURCE_SERVER, CHECKER]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -2337,6 +2493,14 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (ACTIONS, false) => Read::Action {
             server: given.required_path_value(RESOURCE_SERVER)?,
             action: given.required_path_value(ACTION)?,
+        },
+        (CHECKERS, true) => Read::Checkers {
+            server: given.required_path_value(RESOURCE_SERVER)?,
+            after: given.path_value(AFTER)?,
+        },
+        (CHECKERS, false) => Read::Checker {
+            server: given.required_path_value(RESOURCE_SERVER)?,
+            checker: given.required_path_value(CHECKER)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -2621,6 +2785,116 @@ fn remote_action_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         server,
         write,
     }))
+}
+
+/// `remote checkers tenants add` or `remove`, from the arguments after
+/// `tenants`: the command (where the help may also be asked for), then its
+/// flags, one position later than a checker write's.
+fn remote_checker_tenants(arguments: &[OsString]) -> Result<Command, Failure> {
+    let Some((command, flags)) = arguments.split_first() else {
+        return Err(usage(
+            "remote checkers tenants needs a command (argument 4)",
+        ));
+    };
+    if is_help(command) || command == "help" {
+        return if flags.is_empty() {
+            Ok(Command::Help)
+        } else {
+            Err(usage("the help takes no other argument"))
+        };
+    }
+    match command.to_str() {
+        Some(write @ (ADD | REMOVE)) => {
+            remote_checker_write(write, flags, REMOTE_READ_FIRST_POSITION + 1)
+        }
+        _ => Err(usage(
+            "unknown remote checkers tenants command (argument 4)",
+        )),
+    }
+}
+
+/// A checker write (`create`, `update`, `add` or `remove` of `tenants`,
+/// `write`), from its flags, the first at `first_position`: CONN,
+/// `--resource-server`; for a create `--public-key` (a file, read by the
+/// command, not here) and `--status` (`enabled` or `disabled` exactly, else
+/// exit 2); for an update `--checker`, an optional `--public-key`,
+/// `--status` and `--expected-revision` (from 1: [`Given::stored_revision`]);
+/// for a tenant add or removal `--checker`, `--tenant` (a path value) and
+/// `--expected-revision`. No switch of its own: none is gated. Its waits
+/// are the write class's.
+fn remote_checker_write(
+    write: &str,
+    arguments: &[OsString],
+    first_position: usize,
+) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => (
+            "remote checkers create",
+            &[RESOURCE_SERVER, PUBLIC_KEY, STATUS_FLAG],
+        ),
+        UPDATE => (
+            "remote checkers update",
+            &[
+                RESOURCE_SERVER,
+                CHECKER,
+                PUBLIC_KEY,
+                STATUS_FLAG,
+                EXPECTED_REVISION,
+            ],
+        ),
+        ADD => (
+            "remote checkers tenants add",
+            &[RESOURCE_SERVER, CHECKER, TENANT, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote checkers tenants remove",
+            &[RESOURCE_SERVER, CHECKER, TENANT, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) =
+        Given::read_at(name, &allowed, &CONN_SWITCHES, arguments, first_position)?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--resource-server`,
+    // `--checker`, `--public-key` or `--tenant`, `--status`,
+    // `--expected-revision`.
+    let server = given.required_path_value(RESOURCE_SERVER)?;
+    let write = match write {
+        CREATE => CheckerWriteFlags::Create {
+            public_key: given.required_text(PUBLIC_KEY)?.into(),
+            enabled: checker_status(&mut given)?,
+        },
+        UPDATE => CheckerWriteFlags::Update {
+            checker: given.required_path_value(CHECKER)?,
+            public_key: given.text(PUBLIC_KEY)?.map(PathBuf::from),
+            enabled: checker_status(&mut given)?,
+            expected_revision: given.stored_revision()?,
+        },
+        _ => CheckerWriteFlags::Tenant {
+            checker: given.required_path_value(CHECKER)?,
+            tenant: given.required_path_value(TENANT)?,
+            added: write == ADD,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteCheckerWrite(RemoteCheckerWrite {
+        conn,
+        server,
+        write,
+    }))
+}
+
+/// A checker's `--status`: `enabled` (true) or `disabled` exactly, else a
+/// usage error.
+fn checker_status(given: &mut Given) -> Result<bool, Failure> {
+    match given.required_text(STATUS_FLAG)?.as_str() {
+        "enabled" => Ok(true),
+        "disabled" => Ok(false),
+        _ => Err(usage(format!("{STATUS_FLAG} must be enabled or disabled"))),
+    }
 }
 
 /// The instance security policy's toggle, from its flags: CONN,

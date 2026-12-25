@@ -2022,3 +2022,144 @@ fn an_actions_page_is_of_its_server_and_advances() {
     let another_name = with(&body, r#"{"actions""#, r#"{"tenant_assignments""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }
+
+/// A checker of `rsrv_1`, as the service's `CheckerObject` writes it
+/// (`service/src/admin_http/objects.rs`).
+fn checker(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","resource_server_id":"rsrv_1","public_mtls_identity":"spki-sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9","key_algorithm":"ed25519","allowed_tenant_ids":["ten_a","ten_b"],"status":"disabled","revision":3}}"#
+    )
+}
+
+/// The checker `checker` of `server`, read from `body`.
+fn read_checker(body: &str, server: &str, checker: &str) -> Result<Object, RemoteError> {
+    Object::checker(body.as_bytes(), &id(server), &id(checker))
+}
+
+/// A checker is exactly its seven members, in the service's order: `id`
+/// and `resource_server_id` each 1 to 255 bytes, `public_mtls_identity` a
+/// credential's `public_identity` form, `key_algorithm` `ed25519` or
+/// `p256`, `allowed_tenant_ids` stored tenant IDs (1 to 255 bytes, no NUL)
+/// strictly increasing byte-wise, `status` `enabled` or `disabled`,
+/// `revision` an integer of at least 1, no member `null`; a get's `id` the
+/// `--checker` and its `resource_server_id` the `--resource-server`.
+// Mutants: a member's name, place or type not checked, or the count (an
+// action's members taken); an identity of another form taken; an
+// algorithm the column refuses taken; a tenant set out of byte order, with
+// a repeat, an empty, a NUL or an over-long ID, or `null` taken; the `id`
+// or the `resource_server_id` not compared with the one asked for.
+#[test]
+fn a_checker_is_exactly_its_shape() {
+    let good = checker("rsck_1");
+    let object = read_checker(&good, "rsrv_1", "rsck_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "resource_server_id",
+            "public_mtls_identity",
+            "key_algorithm",
+            "allowed_tenant_ids",
+            "status",
+            "revision",
+        ]
+    );
+    let longest = "t".repeat(255);
+    let tenants = r#"["ten_a","ten_b"]"#;
+    for body in [
+        with(&good, "ed25519", "p256"),
+        with(&good, tenants, "[]"),
+        with(&good, tenants, r#"["ten_a"]"#),
+        // Byte order: an uppercase letter sorts before a lowercase one, and
+        // a prefix before its extensions.
+        with(&good, tenants, r#"["Z","a","ab","é"]"#),
+        with(&good, tenants, &format!(r#"["{longest}"]"#)),
+        with(&good, r#""disabled""#, r#""enabled""#),
+    ] {
+        assert!(read_checker(&body, "rsrv_1", "rsck_1").is_ok(), "{body}");
+    }
+    for body in [
+        with(&good, tenants, r#"["ten_b","ten_a"]"#),
+        with(&good, tenants, r#"["ten_a","ten_a"]"#),
+        with(&good, tenants, r#"["a","Z"]"#),
+        with(&good, tenants, r#"["ten_a",""]"#),
+        with(&good, tenants, r#"["ten_a\u0000"]"#),
+        with(&good, tenants, &format!(r#"["{longest}t"]"#)),
+        with(&good, tenants, r#"["ten_a",1]"#),
+        with(&good, tenants, "null"),
+        with(&good, "ed25519", "rsa"),
+        with(&good, "ed25519", "Ed25519"),
+        with(&good, "spki-sha256:06e3", "spki-sha256:06E3"),
+        with(&good, "spki-sha256:", "sha256:"),
+        with(&good, "792fa9", "792fa"),
+        with(
+            &good,
+            r#""public_mtls_identity":"spki-sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9""#,
+            r#""public_mtls_identity":null"#,
+        ),
+        with(&good, r#""disabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""allowed_tenant_ids""#, r#""tenant_ids""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(
+            &good,
+            r#""id":"rsck_1","resource_server_id":"rsrv_1""#,
+            r#""resource_server_id":"rsrv_1","id":"rsck_1""#,
+        ),
+        format!(r#"{{"checker":{good}}}"#),
+        action("rsck_1"),
+    ] {
+        assert_eq!(
+            read_checker(&body, "rsrv_1", "rsck_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        read_checker(&good, "rsrv_1", "rsck_2").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+    assert_eq!(
+        read_checker(&good, "rsrv_2", "rsck_1").unwrap_err(),
+        SHAPE,
+        "the resource server asked for"
+    );
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_checker(&value, &id("rsrv_1")));
+    assert!(!Object::is_checker(&value, &id("rsrv_2")));
+    assert!(!Object::is_action(&value, &id("rsrv_1")));
+}
+
+/// A checkers page: `checker_identities` then `next`, each element a
+/// checker of the `--resource-server`, the page rule of an actions page.
+// Mutants: the array's name; an element not checked, or its
+// `resource_server_id` not compared; the page rule not applied.
+#[test]
+fn a_checkers_page_is_of_its_server_and_advances() {
+    let read_of = |server: &str, body: &str, after: Option<&str>| {
+        Page::checkers(body.as_bytes(), &id(server), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("rsrv_1", body, after);
+    advances_and_ends_at_next("checker_identities", &checker, &read);
+    let body = format!(
+        r#"{{"checker_identities":[{},{}],"next":null}}"#,
+        checker("rsck_1"),
+        checker("rsck_2")
+    );
+    let page = Page::checkers(body.as_bytes(), &id("rsrv_1"), None).unwrap();
+    assert_eq!(page.name(), "checker_identities");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("rsrv_2", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"checker_identities":[{},{}],"next":null}}"#,
+        checker("rsck_1"),
+        with(&checker("rsck_2"), "rsrv_1", "rsrv_2")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let bad = with(&body, r#""ten_b""#, r#""ten_0""#);
+    assert_eq!(read(&bad, None), Err(SHAPE));
+    let another_name = with(&body, r#"{"checker_identities""#, r#"{"actions""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

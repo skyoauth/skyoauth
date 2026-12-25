@@ -23,7 +23,9 @@
 //! [`remote_resource_server_writes`] (S10b-1); the tenant assignment reads
 //! and writes in [`remote_tenant_assignments`] and
 //! [`remote_tenant_assignment_writes`] (S10b-2); the action reads and
-//! writes in [`remote_actions`] and [`remote_action_writes`] (S10b-3).
+//! writes in [`remote_actions`] and [`remote_action_writes`] (S10b-3); the
+//! checker identity reads and writes in [`remote_checkers`] and
+//! [`remote_checker_writes`] (S10b-4).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -37,6 +39,8 @@ mod online;
 mod remote;
 mod remote_action_writes;
 mod remote_actions;
+mod remote_checker_writes;
+mod remote_checkers;
 mod remote_decisions;
 mod remote_egress;
 mod remote_egress_writes;

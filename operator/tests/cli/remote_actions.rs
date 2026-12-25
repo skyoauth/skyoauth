@@ -185,11 +185,13 @@ fn the_help_shows_the_action_reads() {
     for text in [
         list.as_str(),
         get.as_str(),
-        "remote tenant-assignments list and get and remote actions list and\nget are reads",
+        "remote tenant-assignments list and get, remote actions list and get\nand remote checkers \
+         list and get are reads",
         "remote actions reads the actions of\n--resource-server (required)",
-        "get takes its ID as --action (an ID as --after is).",
-        "tenant_assignments: N, actions: N), the",
-        "a tenant assignment or an action of the --resource-server (its\nresource_server_id);",
+        "get takes its ID as --action (an ID as --after is);",
+        "tenant_assignments: N, actions: N, checker_identities: N), the",
+        "a tenant assignment, an action or a checker of the --resource-server (its\n\
+         resource_server_id);",
         "an action's action_name as an\nentry's exact_destination",
         "its live_check_required true\nor false",
     ] {

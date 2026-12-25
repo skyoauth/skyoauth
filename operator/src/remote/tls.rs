@@ -127,6 +127,17 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
     })
 }
 
+/// The kind whose canonical form `spki` is, byte for byte, if any: the
+/// only two layouts of a `SubjectPublicKeyInfo` the service accepts as a
+/// checker's key (`check_accepted_key`, `service/src/identity.rs`; a
+/// checker write's `--public-key`, `super::checker_write`). The point's
+/// validity is not checked here.
+pub(super) fn canonical_kind(spki: &[u8]) -> Option<KeyKind> {
+    [KeyKind::Ed25519, KeyKind::EcdsaP256]
+        .into_iter()
+        .find(|kind| check_public_key(*kind, spki))
+}
+
 /// Whether `spki`, the public key the provider derived from a key of
 /// `kind`, is that kind's canonical form, byte for byte (step 4).
 fn check_public_key(kind: KeyKind, spki: &[u8]) -> bool {

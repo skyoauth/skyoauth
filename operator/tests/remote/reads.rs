@@ -241,6 +241,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::action(&id("rsrv_1"), &id("act_1")),
             "/admin/v1/resource-servers/rsrv_1/actions/act_1",
         ),
+        (
+            Request::checkers_list(&id("rsrv_1"), None),
+            "/admin/v1/resource-servers/rsrv_1/checker-identities",
+        ),
+        (
+            Request::checkers_list(&id("rsrv_1"), Some(&id("chk_9"))),
+            "/admin/v1/resource-servers/rsrv_1/checker-identities?after=chk_9",
+        ),
+        (
+            Request::checker(&id("rsrv_1"), &id("chk_1")),
+            "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -1009,4 +1021,61 @@ fn the_services_action_bodies_are_read() {
     assert_eq!(read.name(), "actions");
     assert_eq!(read.objects().len(), 1);
     assert!(Page::actions(page.as_bytes(), &id("rsrv_2"), None).is_err());
+}
+
+// Mutants: a checker's shape drifting from the service's (a member given
+// another name, reordered, missing or one more; an algorithm the service
+// writes, an empty tenant set or a sorted one refused); its
+// `resource_server_id` or its `id` not compared with the one asked for;
+// a page not read under `checker_identities`, or of another resource
+// server taken.
+#[test]
+fn the_services_checker_bodies_are_read() {
+    let server = id("rsrv_1");
+    let checker = id("chk_1");
+    for name in ["checker", "checker_tenants"] {
+        let body = received(&Request::checker(&server, &checker), name);
+        let object = Object::checker(body.as_bytes(), &server, &checker).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "resource_server_id",
+                "public_mtls_identity",
+                "key_algorithm",
+                "allowed_tenant_ids",
+                "status",
+                "revision"
+            ],
+            "{name}"
+        );
+        assert!(Object::checker(body.as_bytes(), &id("rsrv_2"), &checker).is_err());
+        assert!(Object::checker(body.as_bytes(), &server, &id("chk_2")).is_err());
+        let page = format!(r#"{{"checker_identities":[{body}],"next":null}}"#);
+        let read = Page::checkers(page.as_bytes(), &server, None).unwrap();
+        assert_eq!(read.name(), "checker_identities");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::checkers(page.as_bytes(), &id("rsrv_2"), None).is_err());
+    }
+    let body = shared_body("checker");
+    let created = Object::checker(body.as_bytes(), &server, &checker).unwrap();
+    assert_eq!(*member(&created, "key_algorithm"), text("ed25519"));
+    assert_eq!(
+        *member(&created, "allowed_tenant_ids"),
+        Value::Array(vec![])
+    );
+    assert_eq!(*member(&created, "status"), text("enabled"));
+    let body = shared_body("checker_tenants");
+    let listed = Object::checker(body.as_bytes(), &server, &checker).unwrap();
+    assert_eq!(
+        *member(&listed, "public_mtls_identity"),
+        text("spki-sha256:5a7a78cca4a0f420d9bc62bb669c3c2759e39f723d3ae10dcbe0f0815a07ecd4")
+    );
+    assert_eq!(*member(&listed, "key_algorithm"), text("p256"));
+    assert_eq!(
+        *member(&listed, "allowed_tenant_ids"),
+        Value::Array(vec![text("ten_a"), text("ten_b")])
+    );
+    assert_eq!(*member(&listed, "status"), text("disabled"));
+    assert_eq!(*member(&listed, "revision"), Value::Number("4".to_owned()));
 }

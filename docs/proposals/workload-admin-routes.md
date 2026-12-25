@@ -146,7 +146,7 @@ until this proposal merges):
 | S8 | the policy mirror (#259 and the writer) | merged | tasks:1034 |
 | S9 | the remote client: S9a (#403, #406), S9b (#412 to #432, hardening #435 to #443), S9c not built | S9a, S9b merged | [remote client](operator-cli-remote.md) |
 | **S10a** | **defined here:** the served routes of the workload objects (service) | S10a-1 to S10a-9 merged | tasks:1038; demo :82 |
-| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`) and S10b-3 (`remote actions`) built | tasks:1038; demo :82 |
+| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`) and S10b-4 (`remote checkers`) built | tasks:1038; demo :82 |
 
 S10 is "the T13.8 chain", as the demo proposal guessed (demo :82): S10a
 serves the workload provisioning routes, S10b drives them. A slice's PRs

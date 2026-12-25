@@ -83,14 +83,22 @@
 //!   `required_resource_dimensions` (an array of non-empty strings),
 //!   `live_check_required` (`true` or `false`), `status` and `revision` (an
 //!   integer of at least 1). No member is ever `null`.
+//! - A checker identity (S10b-4): `id` and `resource_server_id` (the
+//!   resource server asked for; each 1 to [`MAX_ID_BYTES`] bytes),
+//!   `public_mtls_identity` (as a credential's `public_identity`,
+//!   [`is_public_identity`]), `key_algorithm` (`ed25519` or `p256`),
+//!   `allowed_tenant_ids` (an array of stored tenant IDs, strictly
+//!   increasing byte-wise, as the service reads them), `status` and
+//!   `revision` (an integer of at least 1). No member is ever `null`.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
 //!   "next":...}`, `{"credentials":[...],"next":...}`,
 //!   `{"operator_roles":[...],"next":...}`,
 //!   `{"resource_servers":[...],"next":...}`,
-//!   `{"tenant_assignments":[...],"next":...}` or
-//!   `{"actions":[...],"next":...}`,
+//!   `{"tenant_assignments":[...],"next":...}`,
+//!   `{"actions":[...],"next":...}` or
+//!   `{"checker_identities":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -172,6 +180,10 @@ enum Kind {
     /// `skyoauth_string_list` (`service/migrations/0003_resource_servers.sql`
     /// l.41-44).
     Names,
+    /// An array of stored IDs ([`is_stored_id`], at most [`MAX_ID_BYTES`]
+    /// bytes each), strictly increasing byte-wise: a checker's tenant set
+    /// ([`CHECKER`]).
+    SortedIds,
     /// An array of any values, or `null`.
     ArrayOrNull,
     /// An object of any members, or `null`.
@@ -367,6 +379,31 @@ const ACTION: [(&str, Kind); 9] = [
     ("revision", Kind::Positive),
 ];
 
+/// The checker identity object's members (`service/src/admin_http/objects.rs`,
+/// `CheckerObject`; `service/migrations/0003_resource_servers.sql`
+/// l.135-193): its `resource_server_id` a stored row's ID; its
+/// `public_mtls_identity` the identity the service derives from the key
+/// (`spki-sha256:` and 64 lowercase hexadecimal digits, the only form it
+/// stores, [`is_public_identity`]); its `key_algorithm` one the column
+/// takes; its `allowed_tenant_ids` the tenant rows of the checker, each a
+/// stored tenant ID, read `ORDER BY tenant_id COLLATE "C"` under a primary
+/// key, so strictly increasing byte-wise ([`Kind::SortedIds`]). No member
+/// is ever `null`, and the object holds no key: the identity names it.
+const CHECKER: [(&str, Kind); 7] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("resource_server_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("public_mtls_identity", Kind::PublicIdentity),
+    ("key_algorithm", Kind::OneOf(&KEY_ALGORITHMS)),
+    ("allowed_tenant_ids", Kind::SortedIds),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
+/// The stored names of a checker key's algorithm: the column's check
+/// `resource_server_checker_key_algorithm_check`
+/// (`service/migrations/0003_resource_servers.sql` l.157-159).
+pub(super) const KEY_ALGORITHMS: [&str; 2] = ["ed25519", "p256"];
+
 /// The stored credential profile names: the domain
 /// `skyoauth_profile_list` (`service/migrations/0003_resource_servers.sql`
 /// l.35-39).
@@ -459,8 +496,10 @@ const RESOURCE_SERVERS: &str = "resource_servers";
 const TENANT_ASSIGNMENTS: &str = "tenant_assignments";
 /// The name of a resource server's actions page's array.
 const ACTIONS: &str = "actions";
-/// The member that names a tenant assignment's or an action's resource
-/// server.
+/// The name of a resource server's checker identities page's array.
+const CHECKER_IDENTITIES: &str = "checker_identities";
+/// The member that names a tenant assignment's, an action's or a checker's
+/// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
 /// The member that names a credential's operator.
 const ADMIN_ID: &str = "admin_id";
@@ -655,6 +694,24 @@ impl Object {
         one(body, &ACTION, &pinned, action, |_| true)
     }
 
+    /// The checker identity `checker` of the resource server `server`, from
+    /// the body of
+    /// `GET /admin/v1/resource-servers/{rs}/checker-identities/{checker}`:
+    /// its `resource_server_id` the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that checker's object.
+    pub fn checker(
+        body: &[u8],
+        server: &PathValue,
+        checker: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        one(body, &CHECKER, &pinned, checker, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -771,6 +828,14 @@ impl Object {
     pub(crate) fn is_action(value: &Value, server: &PathValue) -> bool {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
         matches!(value, Value::Object(members) if fits(members, &ACTION, &pinned))
+    }
+
+    /// Whether `value` is a checker identity object of the resource server
+    /// `server`, as a `get` reads one (a checker write's applied `object`,
+    /// [`super::checker_write`]); checked borrowed.
+    pub(crate) fn is_checker(value: &Value, server: &PathValue) -> bool {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        matches!(value, Value::Object(members) if fits(members, &CHECKER, &pinned))
     }
 
     /// The object's `id`, its first member.
@@ -971,9 +1036,31 @@ impl Page {
         advancing(body, ACTIONS, &ACTION, &pinned, after, |_| true)
     }
 
+    /// A page of the checker identities of the resource server `server`
+    /// after the cursor `after`, from the body of
+    /// `GET /admin/v1/resource-servers/{rs}/checker-identities`: each of
+    /// that resource server (its `resource_server_id`), with an actions
+    /// page's rule (`advances`; the service lists the server's checkers
+    /// `id > after` by ID, byte-wise, and sets `next` to the last ID exactly
+    /// when one of them follows it).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn checkers(
+        body: &[u8],
+        server: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        advancing(body, CHECKER_IDENTITIES, &CHECKER, &pinned, after, |_| true)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
-    /// `resource_servers`, `tenant_assignments` or `actions`.
+    /// `resource_servers`, `tenant_assignments`, `actions` or
+    /// `checker_identities`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -1325,6 +1412,19 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::Names, Value::Array(elements)) => elements
             .iter()
             .all(|element| matches!(element, Value::String(text) if is_name(text))),
+        (Kind::SortedIds, Value::Array(elements)) => {
+            let mut previous: Option<&str> = None;
+            elements.iter().all(|element| match element {
+                Value::String(text)
+                    if is_stored_id(text, MAX_ID_BYTES)
+                        && previous.is_none_or(|previous| previous < text.as_str()) =>
+                {
+                    previous = Some(text);
+                    true
+                }
+                _ => false,
+            })
+        }
         (Kind::ArrayOrNull, Value::Array(_) | Value::Null) => true,
         _ => false,
     }

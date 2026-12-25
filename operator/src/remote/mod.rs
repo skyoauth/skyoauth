@@ -167,6 +167,18 @@
 //!   service does not take for an action: an update is always the full
 //!   replacement. Never gated: the answer is the applied action
 //!   ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
+//! - S10b-4, the checker identities of a resource server: its routes
+//!   ([`Request::checkers_list`], [`Request::checker`]) and their shapes
+//!   ([`Object::checker`], [`Page::checkers`]: the checker's seven members,
+//!   its `resource_server_id` the one asked for, its tenant set sorted, a
+//!   page as an actions page), read by [`read_route`] as the others; and
+//!   their writes, [`write_checker`] (`remote checkers create`, `update`,
+//!   `tenants add` and `tenants remove`, a [`CheckerWrite`]), one
+//!   connection and one rule as [`write_action`]'s, each body the client's
+//!   own: a create's and an update's key the `--public-key` file read as an
+//!   enrollment's ([`read_public_key`]), a tenant removal the client's one
+//!   `DELETE` ([`Method::Delete`]). Never gated: the answer is the applied
+//!   checker ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -177,6 +189,8 @@ mod action_write;
 mod assignment_write;
 #[cfg(unix)]
 mod body;
+#[cfg(unix)]
+mod checker_write;
 #[cfg(unix)]
 mod client;
 pub mod config;
@@ -224,6 +238,8 @@ pub use assignment_write::{AssignmentVerb, AssignmentWrite, write_tenant_assignm
 pub use body::{
     BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, MAX_KEYSET_BODY_BYTES, Syntax,
 };
+#[cfg(unix)]
+pub use checker_write::{CheckerVerb, CheckerWrite, write_checker};
 #[cfg(unix)]
 pub use client::{
     Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,

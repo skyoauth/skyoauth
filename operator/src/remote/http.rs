@@ -5,11 +5,11 @@
 //!
 //! # The request
 //!
-//! `GET <target> HTTP/1.1` (a read), `POST` or `PATCH <target> HTTP/1.1` (a
-//! write), then `Host` (the server name and the port), `Accept:
-//! application/json`, for a write `Content-Type: application/json` and
-//! `Content-Length` (its
-//! body follows the head) and, on the connection's last request,
+//! `GET <target> HTTP/1.1` (a read), `POST`, `PATCH` or `DELETE <target>
+//! HTTP/1.1` (a write, each with a JSON body), then `Host` (the server name
+//! and the port), `Accept: application/json`, for a write `Content-Type:
+//! application/json` and `Content-Length` (its body follows the head) and,
+//! on the connection's last request,
 //! `Connection: close`; no `Expect`, no `Transfer-Encoding`, no
 //! `Accept-Encoding`, no cookie, no proxy. The target ([`Request`]) is
 //! built from the client's constants ([`INSTANCE_IDENTITY_PATH`], the
@@ -112,6 +112,9 @@ pub enum Method {
     Post,
     /// `PATCH` with a JSON body: a write.
     Patch,
+    /// `DELETE` with a JSON body: a write (S10b-4, a checker's tenant
+    /// removal, whose body carries the revision; OQ-WR-8).
+    Delete,
 }
 
 /// A segment of a path under `/admin/v1`.
@@ -171,6 +174,12 @@ impl Request {
         Self::write(Method::Patch, segments, body, success_cap)
     }
 
+    /// A `DELETE` of `/admin/v1` and `segments` with the JSON `body`, sent
+    /// as a `PATCH` is, whose 2xx body is at most `success_cap` bytes.
+    pub(crate) fn delete(segments: &[Segment<'_>], body: Vec<u8>, success_cap: usize) -> Self {
+        Self::write(Method::Delete, segments, body, success_cap)
+    }
+
     fn write(method: Method, segments: &[Segment<'_>], body: Vec<u8>, success_cap: usize) -> Self {
         Self {
             method,
@@ -205,29 +214,25 @@ impl Request {
     /// `Host` takes them), with `Connection: close` when `last`: a write's
     /// head then its body.
     pub(crate) fn bytes(&self, host: &str, last: bool) -> Vec<u8> {
-        match self.method {
-            Method::Get => get_request(host, &self.target, last),
-            Method::Post | Method::Patch => {
-                let method = if self.method == Method::Post {
-                    "POST"
-                } else {
-                    "PATCH"
-                };
-                let mut request = format!(
-                    "{method} {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n\
-                     Content-Type: application/json\r\nContent-Length: {}\r\n",
-                    self.target,
-                    self.body.len()
-                );
-                if last {
-                    request.push_str("Connection: close\r\n");
-                }
-                request.push_str("\r\n");
-                let mut request = request.into_bytes();
-                request.extend_from_slice(&self.body);
-                request
-            }
+        let method = match self.method {
+            Method::Get => return get_request(host, &self.target, last),
+            Method::Post => "POST",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+        };
+        let mut request = format!(
+            "{method} {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n",
+            self.target,
+            self.body.len()
+        );
+        if last {
+            request.push_str("Connection: close\r\n");
         }
+        request.push_str("\r\n");
+        let mut request = request.into_bytes();
+        request.extend_from_slice(&self.body);
+        request
     }
 }
 
