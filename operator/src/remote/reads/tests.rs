@@ -2169,3 +2169,179 @@ fn a_checkers_page_is_of_its_server_and_advances() {
     let another_name = with(&body, r#"{"checker_identities""#, r#"{"actions""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }
+
+/// A tenant, as the service's `TenantObject` writes it
+/// (`service/src/admin_http/objects.rs`).
+fn tenant(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"Tenant A","secret_namespace":"tns-0123456789abcdefghjkmnpqrs","status":"disabled","created_at":1767225600000000,"revision":3,"single_actor_mode":false,"widening_second_approver":true}}"#
+    )
+}
+
+/// The tenant `tenant`, read from `body`.
+fn read_tenant(body: &str, tenant: &str) -> Result<Object, RemoteError> {
+    Object::tenant(body.as_bytes(), &id(tenant))
+}
+
+/// A tenant is exactly its eight members, in the service's order: `id` and
+/// `secret_namespace` each 1 to 255 bytes with no NUL (the namespace's form
+/// not read), `name` non-empty with no NUL and no bound, `status` `enabled`
+/// or `disabled`, `created_at` a stored time, `revision` an integer of at
+/// least 1, `single_actor_mode` and `widening_second_approver` each `true`
+/// or `false`, no member `null`; a get's `id` the `--tenant`.
+// Mutants: a member's name, place or type not checked, or the count (a
+// resource server's members taken); an empty, a NUL or an over-long ID or
+// namespace taken, or a namespace of another form refused; an empty name or
+// one with a NUL taken, or a long one refused; a time out of range or not
+// an integer taken; a mirror `null` taken; the `id` not compared with the
+// one asked for.
+#[test]
+fn a_tenant_is_exactly_its_shape() {
+    let good = tenant("ten_a");
+    let object = read_tenant(&good, "ten_a").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "name",
+            "secret_namespace",
+            "status",
+            "created_at",
+            "revision",
+            "single_actor_mode",
+            "widening_second_approver",
+        ]
+    );
+    let namespace = "tns-0123456789abcdefghjkmnpqrs";
+    let longest = "n".repeat(255);
+    let long_name = "x".repeat(70_000);
+    for body in [
+        with(&good, r#""disabled""#, r#""enabled""#),
+        with(&good, r#""name":"Tenant A""#, r#""name":" ""#),
+        with(&good, "Tenant A", "\\u0007 \u{e9}\u{7f}"),
+        with(&good, "Tenant A", &long_name),
+        with(&good, namespace, "ns_a"),
+        with(&good, namespace, &longest),
+        with(&good, "1767225600000000", "-210866803200000000"),
+        with(&good, "1767225600000000", "9223372036854775806"),
+        with(
+            &good,
+            r#""single_actor_mode":false"#,
+            r#""single_actor_mode":true"#,
+        ),
+        with(
+            &good,
+            r#""widening_second_approver":true"#,
+            r#""widening_second_approver":false"#,
+        ),
+        with(
+            &good,
+            r#""revision":3"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_tenant(&body, "ten_a").is_ok(), "{body}");
+    }
+    for body in [
+        // The name: non-empty, no NUL.
+        with(&good, r#""name":"Tenant A""#, r#""name":"""#),
+        with(&good, "Tenant A", r"Tenant\u0000A"),
+        with(&good, r#""name":"Tenant A""#, r#""name":null"#),
+        with(&good, r#""name":"Tenant A""#, r#""name":1"#),
+        // The namespace: a stored value of 1 to 255 bytes.
+        with(&good, namespace, ""),
+        with(&good, namespace, &format!("{longest}n")),
+        with(&good, namespace, r"tns\u0000"),
+        with(
+            &good,
+            &format!(r#""secret_namespace":"{namespace}""#),
+            r#""secret_namespace":null"#,
+        ),
+        // The time: an integer in the stored range.
+        with(&good, "1767225600000000", "-210866803200000001"),
+        with(&good, "1767225600000000", "9223372036854775807"),
+        with(&good, "1767225600000000", "1767225600000000.5"),
+        with(&good, "1767225600000000", r#""1767225600000000""#),
+        with(&good, "1767225600000000", "null"),
+        // The mirrors: `true` or `false`.
+        with(
+            &good,
+            r#""single_actor_mode":false"#,
+            r#""single_actor_mode":null"#,
+        ),
+        with(
+            &good,
+            r#""widening_second_approver":true"#,
+            r#""widening_second_approver":"true""#,
+        ),
+        // The status, the revision, the id.
+        with(&good, r#""disabled""#, r#""retired""#),
+        with(&good, r#""disabled""#, r#""Disabled""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""id":"ten_a""#, r#""id":"""#),
+        // The names, the order and the count.
+        with(&good, r#""secret_namespace""#, r#""namespace""#),
+        with(&good, r#","widening_second_approver":true}"#, "}"),
+        with(&good, "true}", r#"true,"tenant_id":"ten_a"}"#),
+        with(
+            &good,
+            r#""status":"disabled","created_at":1767225600000000"#,
+            r#""created_at":1767225600000000,"status":"disabled""#,
+        ),
+        with(
+            &good,
+            r#""id":"ten_a","name":"Tenant A""#,
+            r#""name":"Tenant A","id":"ten_a""#,
+        ),
+        format!(r#"{{"tenant":{good}}}"#),
+        resource_server("ten_a"),
+    ] {
+        assert_eq!(read_tenant(&body, "ten_a").unwrap_err(), SHAPE, "{body}");
+    }
+    // An `id` of 255 bytes, the column's bound, read on a page (a get's ID
+    // is a path value); one of 256 bytes refused.
+    let longer = format!("{longest}n");
+    for (tenant_id, fits) in [(&longest, true), (&longer, false)] {
+        let body = format!(r#"{{"tenants":[{}],"next":null}}"#, tenant(tenant_id));
+        let read = Page::tenants(body.as_bytes(), None);
+        assert_eq!(read.is_ok(), fits, "{}", tenant_id.len());
+    }
+    assert_eq!(
+        read_tenant(&good, "ten_b").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_tenant(&value));
+    let server = crate::remote::json::parse(resource_server("ten_a").as_bytes()).unwrap();
+    assert!(!Object::is_tenant(&server));
+}
+
+/// A tenants page: `tenants` then `next`, each element a tenant, the page
+/// rule of a resource servers page (the service sets `next` exactly when a
+/// tenant follows the page's last).
+// Mutants: the array's name; an element not checked; the page rule not
+// applied (`advances`).
+#[test]
+fn a_tenants_page_advances_and_ends_at_next() {
+    let read = |body: &str, after: Option<&str>| {
+        Page::tenants(body.as_bytes(), after.map(id).as_ref()).map(|page| page.objects().len())
+    };
+    advances_and_ends_at_next("tenants", &tenant, &read);
+    let body = format!(
+        r#"{{"tenants":[{},{}],"next":null}}"#,
+        tenant("ten_a"),
+        tenant("ten_b")
+    );
+    let page = Page::tenants(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "tenants");
+    assert_eq!(page.objects().len(), 2);
+    let bad = with(
+        &body,
+        r#""single_actor_mode":false"#,
+        r#""single_actor_mode":0"#,
+    );
+    assert_eq!(read(&bad, None), Err(SHAPE));
+    let another_name = with(&body, r#"{"tenants""#, r#"{"resource_servers""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

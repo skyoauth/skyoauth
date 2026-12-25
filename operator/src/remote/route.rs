@@ -53,6 +53,11 @@
 //!   service has no short disable of a checker), `POST .../{checker}/
 //!   tenants` (a tenant add) and `DELETE .../{checker}/tenants/{tenant}`
 //!   (a tenant removal, its revision in its body).
+//! - the instance's tenants (S10b-5): `GET /admin/v1/tenants` and
+//!   `.../tenants/{tenant}`; and their writes, crate-internal, each body
+//!   the client's own: `POST /admin/v1/tenants` (a create) and `PATCH
+//!   .../tenants/{tenant}` (an update, a full replace, and the short
+//!   disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -306,6 +311,23 @@ impl Request {
         let mut segments = checkers(server);
         segments.push(Segment::Value(checker));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the instance's tenants, after the cursor `after`, if
+    /// given.
+    #[must_use]
+    pub fn tenants_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(TENANTS)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The tenant `tenant`.
+    #[must_use]
+    pub fn tenant(tenant: &PathValue) -> Self {
+        Self::get(&scope(Some(tenant)), &[], MAX_OBJECT_BODY_BYTES)
     }
 
     /// The approve of the pending operation `operation` (the instance's
@@ -649,6 +671,27 @@ impl Request {
         let mut segments = checker_tenants(server, checker);
         segments.push(Segment::Value(tenant));
         Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The create of a tenant: `POST /admin/v1/tenants` with `body`, the
+    /// client's own ([`TenantWrite::create`](super::TenantWrite::create)).
+    pub(crate) fn tenant_create(body: Vec<u8>) -> Self {
+        Self::post(&[Segment::Fixed(TENANTS)], body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the tenant `tenant`: `PATCH /admin/v1/tenants/
+    /// {tenant}` with `body`, the client's own
+    /// ([`TenantWrite::update`](super::TenantWrite::update)).
+    pub(crate) fn tenant_update(tenant: &PathValue, body: Vec<u8>) -> Self {
+        Self::patch(&scope(Some(tenant)), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the tenant `tenant` (served since S10a-6): the
+    /// update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, as a resource
+    /// server's ([`Self::resource_server_disable`]).
+    pub(crate) fn tenant_disable(tenant: &PathValue, expected_revision: ExpectedRevision) -> Self {
+        Self::tenant_update(tenant, status_body(false, expected_revision, false))
     }
 
     /// The instance security policy, a single row with no ID:
@@ -1018,6 +1061,21 @@ mod tests {
             (
                 Request::checker(&value("rsrv_1"), &value("rsck_0-x")),
                 "GET /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::tenants_list(None),
+                "GET /admin/v1/tenants HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::tenants_list(Some(&after)),
+                "GET /admin/v1/tenants?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::tenant(&value("ten_0-x")),
+                "GET /admin/v1/tenants/ten_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -1421,6 +1479,21 @@ mod tests {
                 ),
                 "DELETE /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_0-x/tenants/ten_a-1",
                 r#"{"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::tenant_create(br#"{"m":1}"#.to_vec()),
+                "POST /admin/v1/tenants",
+                r#"{"m":1}"#,
+            ),
+            (
+                Request::tenant_update(&value("ten_0-x"), br#"{"n":2}"#.to_vec()),
+                "PATCH /admin/v1/tenants/ten_0-x",
+                r#"{"n":2}"#,
+            ),
+            (
+                Request::tenant_disable(&value("ten_0-x"), max),
+                "PATCH /admin/v1/tenants/ten_0-x",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
             ),
         ] {
             assert_eq!(

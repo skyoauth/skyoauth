@@ -152,11 +152,12 @@ fn the_help_shows_the_checker_reads() {
     for text in [
         list.as_str(),
         get.as_str(),
-        "remote checkers list and get are reads of the admin API",
+        "remote checkers list and get and remote tenants list and get are reads of\nthe admin \
+         API",
         "remote checkers\nreads the checker identities of --resource-server (required)",
         "allowed_tenant_ids, status and revision (never its key), and get takes\nits ID as \
-         --checker (an ID as --after is).",
-        "checker_identities: N), the",
+         --checker (an ID as --after is);",
+        "checker_identities: N, tenants: N),\nthe",
         "a checker's public_mtls_identity as a\ncredential's public_identity, its key_algorithm \
          ed25519 or p256",
         "allowed_tenant_ids each 1 to 255 bytes without a NUL, in strictly\nincreasing byte \

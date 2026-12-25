@@ -179,6 +179,16 @@
 //!   enrollment's ([`read_public_key`]), a tenant removal the client's one
 //!   `DELETE` ([`Method::Delete`]). Never gated: the answer is the applied
 //!   checker ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
+//! - S10b-5, the instance's tenants: its routes ([`Request::tenants_list`],
+//!   [`Request::tenant`]) and their shapes ([`Object::tenant`],
+//!   [`Page::tenants`]: the tenant's eight members, the policy's two
+//!   mirrors among them, a page as a resource servers page), read by
+//!   [`read_route`] as the others; and their writes, [`write_tenant`]
+//!   (`remote tenants create`, `update` and `disable`, a [`TenantWrite`]),
+//!   one connection and one rule as [`write_resource_server`]'s, each body
+//!   the client's own, built from its flags ([`TenantBodyTooLarge`] past
+//!   [`MAX_BODY_BYTES`]). Never gated: the answer is the applied tenant
+//!   ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -227,6 +237,8 @@ mod role_write;
 mod route;
 #[cfg(unix)]
 mod source_write;
+#[cfg(unix)]
+mod tenant_write;
 #[cfg(unix)]
 mod tls;
 
@@ -295,5 +307,7 @@ pub use resource_server_write::{ServerVerb, ServerWrite, write_resource_server};
 pub use role_write::{ROLE_CREATE_KIND, ROLE_ENABLE_KIND, RoleWrite, write_role};
 #[cfg(unix)]
 pub use source_write::{CREATE_KIND, SourceVerb, SourceWrite, UPDATE_KIND, Written, write_source};
+#[cfg(unix)]
+pub use tenant_write::{TenantBodyTooLarge, TenantVerb, TenantWrite, write_tenant};
 #[cfg(unix)]
 pub use tls::{ALPN_HTTP_1_1, ClientTls, KX_GROUPS};

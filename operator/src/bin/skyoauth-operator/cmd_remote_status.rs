@@ -128,6 +128,14 @@
 //! is printed as an action write's; their exit 5 names the checker's read
 //! alone (a create's: the resource server's list, by the key's
 //! `public_mtls_identity`).
+//!
+//! The tenants (S10b-5: `remote tenants list` and `get`) are two more
+//! reads, and their writes (`create`, `update` and `disable`) are
+//! [`run_tenant_write`] ([`write_tenant`]): every body is the command's
+//! own, built from `--name` and `--status`, and the answer is printed as a
+//! resource server write's; their exit 5 names the tenant's read alone (a
+//! create's: the instance's list, reviewed, since a tenant's name is
+//! neither unique nor fixed, with independent confirmation).
 
 use std::io::{self, Write as _};
 
@@ -135,10 +143,11 @@ use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BodyError, CertificateChain, CheckerWrite, ClientKey, ClientTls,
     CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite,
     Object, OperatorWrite, Page, PolicyWrite, ReadFailure, Remote, RemoteError, Request, Reread,
-    RoleWrite, ServerWrite, SourceWrite, Step, Value, Waits, Written, decide, read_body,
-    read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
-    write_action, write_checker, write_egress, write_enroll, write_keyset, write_operator,
-    write_policy, write_resource_server, write_role, write_source, write_tenant_assignment,
+    RoleWrite, ServerWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written, decide,
+    read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
+    reread_operator, write_action, write_checker, write_egress, write_enroll, write_keyset,
+    write_operator, write_policy, write_resource_server, write_role, write_source, write_tenant,
+    write_tenant_assignment,
 };
 
 use crate::{
@@ -148,7 +157,8 @@ use crate::{
         KeysetWriteFlags, OperatorWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite,
         RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite,
         RemoteOperatorWrite, RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
-        RemoteSourceWrite, RemoteStatus, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
+        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
+        SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -238,6 +248,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Action { server, action } => Request::action(server, action),
         Read::Checkers { server, after } => Request::checkers_list(server, after.as_ref()),
         Read::Checker { server, checker } => Request::checker(server, checker),
+        Read::Tenants { after } => Request::tenants_list(after.as_ref()),
+        Read::Tenant { tenant } => Request::tenant(tenant),
     };
     let shown = read_route(
         &tls,
@@ -343,6 +355,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::Checker { server, checker } => {
                 object(&Object::checker(body, server, checker)?, conn.json)
             }
+            Read::Tenants { after } => page(&Page::tenants(body, after.as_ref())?, conn.json, size),
+            Read::Tenant { tenant } => object(&Object::tenant(body, tenant)?, conn.json),
         })
     });
     match shown {
@@ -3033,6 +3047,218 @@ fn checker_written(write: &CheckerWriteFlags, sent: &CheckerWrite, error: Remote
              checker's set: read the checker with remote checkers get --json (the same \
              --resource-server and --checker) and look for --tenant in its allowed_tenant_ids, \
              comparing each with it as a JSON string"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A tenant write: the body built from the flags (one over the route's
+/// bound is exit 3, nothing sent), then the credential files, then the
+/// instance read and the write on one connection; its answer printed as a
+/// resource server write's, the applied tenant as `get` prints it.
+pub fn run_tenant_write(flags: &RemoteTenantWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let built = match &flags.write {
+        TenantWriteFlags::Create {
+            name: tenant_name,
+            enabled,
+        } => TenantWrite::create(tenant_name, *enabled),
+        TenantWriteFlags::Update {
+            tenant,
+            name: tenant_name,
+            enabled,
+            expected_revision,
+        } => TenantWrite::update(tenant.clone(), tenant_name, *enabled, *expected_revision),
+        TenantWriteFlags::Disable {
+            tenant,
+            expected_revision,
+        } => Ok(TenantWrite::disable(tenant.clone(), *expected_revision)),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_tenant(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(tenant)) => Outcome {
+            output: shown(&tenant, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a tenant write (its 202 is an error,
+        // `TenantWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => tenant_written(
+            &flags.write,
+            &write,
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => tenant_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How the instance's tenants are read whole: with `--json`, page by page.
+macro_rules! tenants_listed {
+    () => {
+        "remote tenants list --json, every page (run it again with --after set to each page's \
+         next until next is null)"
+    };
+}
+
+/// [`contradicted!`] for a tenant create or update whose name the service
+/// never stores ([`ReadFailure::UnacceptedBody`]). The command line sends
+/// none (a flag's value is never empty, and an argument holds no NUL): it
+/// and [`REFUSED_NAME`] are kept as defence, so that every failure of
+/// [`write_tenant`] has its reconcile.
+const TENANT_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its name is one the service never stores (an \
+     empty one, or one holding a NUL; it cannot apply such a body as sent)",
+    "the instance's tenants with remote tenants list --json (every page, following next with \
+     --after)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a tenant write, which
+/// the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const TENANT_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every tenant write \
+     at once)",
+    "the instance's tenants with remote tenants list --json (every page, following next with \
+     --after)",
+    "instance's",
+    ""
+);
+
+/// What to do after the unknown outcome of a tenant create or update whose
+/// name the service never stores (`sends_unaccepted_body`) when no 2xx was
+/// seen, as [`REFUSED_BODY`]: the name is to be corrected before any write.
+/// It claims no answer: which refusal comes first depends on more than the
+/// name (a missing tenant or a stale revision is answered before a name the
+/// database refuses).
+const REFUSED_NAME: &str = "Reconcile first: this write's name is one the service never stores \
+                            (an empty one, or one holding a NUL); the service cannot apply such \
+                            a body as sent, so correct --name before writing again.";
+
+/// What to run, after a tenant write's exit 5, before it is run again, as
+/// [`server_reconcile`]: no write is ever gated. A create has no natural
+/// key: a tenant's name is neither unique (two tenants may share one) nor
+/// fixed (an update changes it), and its ID and `secret_namespace` are the
+/// service's, so neither a tenant of that name in the list nor none is
+/// proof; the tenants not known before are reviewed and independent
+/// confirmation is asked for, as for a checker create. An update or a
+/// disable is checked against the stored revision, one below
+/// `--expected-revision` read as for a resource server (not applied,
+/// written afresh at the stored revision, never repeated as it is); past
+/// it, an update's name and status are compared as JSON values, read with
+/// `--json` (the default output's `\u{..}` escapes are not JSON), a
+/// disable's status. A repeat of an applied one is refused
+/// (`stale_revision`), so the read is enough.
+const fn tenant_reconcile(write: &TenantWriteFlags) -> &'static str {
+    match write {
+        TenantWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "read the instance's tenants with ",
+            tenants_listed!(),
+            ". A create has no idempotency key, and a tenant's name is neither unique (another \
+             tenant may hold the same) nor fixed (an update can change it), so neither a tenant \
+             whose name equals --name as a JSON string nor none is proof of what this create \
+             did: review each tenant of that list not known before (its id, name, status and \
+             created_at, against when this command ran), and get independent confirmation \
+             outside this command (from the instance's other operators) that no tenant was \
+             created by this write before running it again. A create is never gated: no pending \
+             operation is from it."
+        ),
+        TenantWriteFlags::Update { .. } => concat!(
+            settled!(),
+            "read the tenant with remote tenants get --json (the same --tenant): its revision \
+             still --expected-revision means the update was not applied and may be run again; \
+             below it, --expected-revision was too high, so the update was not applied (the \
+             service refuses it, stale_revision), but do not simply run it again: check that \
+             --tenant is the tenant intended, review its current state and write afresh at its \
+             actual revision; past it, compare its name with --name and its status with \
+             --status, each as a JSON value: both equal, it holds what was sent (this write or \
+             another committed it): do not run it again; either differing, another write \
+             intervened: review before writing. An update is never gated: no pending operation \
+             is from it, and a repeat of an applied update is refused (stale_revision), so this \
+             read is enough."
+        ),
+        TenantWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the tenant with remote tenants get (the same --tenant): its revision still \
+             --expected-revision means the disable was not applied and may be run again; below \
+             it, --expected-revision was too high, so the disable was not applied (the service \
+             refuses it, stale_revision), but do not simply run it again: check that --tenant is \
+             the tenant intended, review its current state and write afresh at its actual \
+             revision; past it and disabled, the write committed (this one or another): do not \
+             run it again; past it otherwise, another write intervened: review before writing. \
+             A disable is never gated: no pending operation is from it, and a repeat of an \
+             applied disable is refused (stale_revision), so this read is enough."
+        ),
+    }
+}
+
+/// The failure of a tenant write, as [`server_written`]'s: exit 1 for a
+/// refusal, with the hint of a `stale_revision` (an update, a disable) or a
+/// `tenant_disabled` (an update that changes a disabled tenant's name);
+/// exit 5 when it was sent and its outcome is unknown, with the reads that
+/// reconcile it ([`TENANT_PENDING`], [`TENANT_UNACCEPTED`], [`REFUSED_NAME`]
+/// for another unknown outcome of a name the service refuses, else
+/// [`tenant_reconcile`]); else 6. No hint repeats an ID or a value.
+fn tenant_written(write: &TenantWriteFlags, sent: &TenantWrite, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(TENANT_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(TENANT_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_NAME
+        } else {
+            tenant_reconcile(write)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The restrictions by kind are kept as defence, as a resource server
+    // write's: the service answers no `stale_revision` to a create and no
+    // `tenant_disabled` but to a full replace.
+    let hint = match (write, &error) {
+        (TenantWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the tenant with remote \
+             tenants get --json (the same --tenant) and compare its revision with \
+             --expected-revision, its name with --name and its status with --status, each as a \
+             JSON value, before writing again: equal values show what the tenant holds now, not \
+             which write set them"
+        }
+        (TenantWriteFlags::Disable { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the tenant with remote \
+             tenants get (the same --tenant) and compare its revision with --expected-revision \
+             and its status with disabled before writing again: a disabled tenant shows its \
+             state now, not which write disabled it"
+        }
+        (TenantWriteFlags::Update { .. }, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and a disabled tenant takes only a write that keeps its \
+             name (a disable, or an update naming its stored name, which may enable it): read it \
+             with remote tenants get --json (the same --tenant) and compare its name with --name \
+             as a JSON value"
         }
         _ => return refused(name, error),
     };

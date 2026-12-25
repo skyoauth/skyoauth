@@ -684,7 +684,10 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Twenty-two remote reads (Unix only), `remote operations list` and `get`,
+5. Twenty-four remote reads (Unix only), `remote operations list` and `get`,
+`remote tenants list` and `get` (the instance's tenants, each one's name,
+`secret_namespace`, status and the instance policy's two mirrors; a get's
+`--tenant`),
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
@@ -792,7 +795,17 @@ disable of a checker: an update with `--status disabled` and no
 `--public-key` disables it. A key the service never takes (other than
 an Ed25519 or uncompressed P-256 `SubjectPublicKeyInfo` with a valid
 point) is still sent,
-and a success to it is exit 5. Two narrowings (Unix
+and a success to it is exit 5. Three tenant writes (Unix only), `remote
+tenants create`, `update` and `disable`, write the instance's tenants the
+same way, each body the command's own: a create sends `--name` and
+`--status` (the tenant's ID and `secret_namespace` are the service's); an
+update of a `--tenant` at an `--expected-revision` sends both (a full
+replace); a disable sends `{"status":"disabled"}` with the revision. They
+have the same exit codes; none is gated or takes `--acknowledge-widening`,
+a disabled tenant takes only a write that keeps its name
+(`tenant_disabled`), and since a name is neither unique nor fixed, an
+unknown create is reconciled by reviewing the list with independent
+confirmation, never by a name found or not. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -812,8 +825,8 @@ reported (exit 1), and no message shows the key, the file or the
 reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. Every S9b remote family is
 built (the workload object families follow as S10b, of which
-`resource-servers`, `tenant-assignments`, `actions` and `checkers` are
-built); S9b's are in
+`resource-servers`, `tenant-assignments`, `actions`, `checkers` and
+`tenants` are built); S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.

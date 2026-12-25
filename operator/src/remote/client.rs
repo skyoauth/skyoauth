@@ -324,9 +324,12 @@ pub enum ReadFailure {
     /// each member required, every other one refused, and for an action a
     /// value its table refuses), or a checker create or update whose key
     /// the service never takes (`service/src/identity.rs`,
-    /// `check_accepted_key`): the service never applies such a body as
-    /// sent, so a 2xx (success) status to it contradicts it (S10b-1,
-    /// S10b-2, S10b-3, S10b-4).
+    /// `check_accepted_key`), or a tenant create or update whose name the
+    /// service never stores (empty, which the column's check refuses, or
+    /// holding a NUL, which it refuses in any string of a body): the
+    /// service never applies such a body as sent, so a 2xx (success)
+    /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
+    /// S10b-5).
     UnacceptedBody,
 }
 

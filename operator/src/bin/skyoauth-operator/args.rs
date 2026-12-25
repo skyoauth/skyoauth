@@ -26,8 +26,9 @@
 //! `get`, `remote keyset-versions list` and `get`, `remote egress-allowlist
 //! list` and `get`, `remote operators`, `remote credentials`, `remote
 //! operator-roles`, `remote resource-servers list` and `get`, `remote
-//! tenant-assignments list` and `get`, `remote actions list` and `get` and
-//! `remote checkers list` and `get`) take CONN
+//! tenant-assignments list` and `get`, `remote actions list` and `get`,
+//! `remote checkers list` and `get` and `remote tenants list` and `get`)
+//! take CONN
 //! and their IDs (`--tenant`, `--operation`, `--source`, `--keyset`,
 //! `--version`, `--entry`, `--operator`, `--credential`, `--binding`,
 //! `--resource-server`, `--assignment`, `--action`, `--checker`,
@@ -84,7 +85,12 @@
 //! command) and `--status`, for an update `--checker`, an optional
 //! `--public-key`, `--status` and `--expected-revision`, for a tenant write
 //! `--checker`, `--tenant` and `--expected-revision`, and no switch of
-//! their own, with the write class's waits.
+//! their own, with the write class's waits. The tenant writes (`remote
+//! tenants create`, `update` and `disable`) take CONN, `--tenant` (but a
+//! create), `--name` (UTF-8 and, as every value, not empty, else a usage
+//! error) and `--status` (`enabled` or `disabled`) (but a disable), and
+//! `--expected-revision` (but a create), and no switch of their own, with
+//! the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -239,6 +245,14 @@ Usage:
       --expected-revision N                                        (Unix only)
   skyoauth-operator remote checkers tenants add|remove CONN
       --resource-server ID --checker ID --tenant ID
+      --expected-revision N                                        (Unix only)
+  skyoauth-operator remote tenants list CONN [--after ID]          (Unix only)
+  skyoauth-operator remote tenants get CONN --tenant ID            (Unix only)
+  skyoauth-operator remote tenants create CONN --name NAME
+      --status enabled|disabled                                    (Unix only)
+  skyoauth-operator remote tenants update CONN --tenant ID --name NAME
+      --status enabled|disabled --expected-revision N              (Unix only)
+  skyoauth-operator remote tenants disable CONN --tenant ID
       --expected-revision N                                        (Unix only)
   skyoauth-operator --help
 
@@ -410,12 +424,12 @@ remote operations list and get, remote trust-sources list and get,
 remote keyset-versions list and get, remote egress-allowlist list
 and get, remote operators list and get, remote credentials list and get,
 remote operator-roles list and get, remote resource-servers list and
-get, remote tenant-assignments list and get, remote actions list and get
-and remote checkers list and get are reads of the admin API: each makes
-one connection as remote status does, reads and compares the instance
-identity on it, then sends its one GET on the same connection, after the
-identity's response. remote operations reads the instance's operations,
-or with --tenant the tenant's;
+get, remote tenant-assignments list and get, remote actions list and get,
+remote checkers list and get and remote tenants list and get are reads of
+the admin API: each makes one connection as remote status does, reads
+and compares the instance identity on it, then sends its one GET on the
+same connection, after the identity's response. remote operations reads
+the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
 required; remote keyset-versions reads the versions of a tenant's keyset
 (--tenant and --keyset required), each version's fingerprint, window,
@@ -446,22 +460,26 @@ and get takes its ID as --action (an ID as --after is); remote checkers
 reads the checker identities of --resource-server (required), each one's
 id, resource_server_id, public_mtls_identity, key_algorithm,
 allowed_tenant_ids, status and revision (never its key), and get takes
-its ID as --checker (an ID as --after is).
+its ID as --checker (an ID as --after is); remote tenants reads the
+instance's tenants, each one's id, name, secret_namespace, status,
+created_at, revision, single_actor_mode and widening_second_approver
+(these two the instance security policy's, as every tenant carries them),
+and get takes its ID as --tenant.
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, versions: N, egress_allowlist: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
-tenant_assignments: N, actions: N, checker_identities: N), the
-page's length, then each element's members as operations[I].NAME:
+tenant_assignments: N, actions: N, checker_identities: N, tenants: N),
+the page's length, then each element's members as operations[I].NAME:
 (sources[I].NAME: and so on, by the page's name), then
 next:,
 the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
 entries, operators, credentials, role bindings, resource servers, tenant
-assignments, actions or checkers carries null). A get
+assignments, actions, checkers or tenants carries null). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -471,7 +489,7 @@ route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
 above --after, so that paging advances; an entries, operators,
 credentials, role bindings, resource servers, tenant assignments,
-actions or checkers page's the same), and
+actions, checkers or tenants page's the same), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
 a tenant assignment, an action or a checker of the --resource-server (its
@@ -495,7 +513,10 @@ required_resource_dimensions each not empty, its live_check_required true
 or false, no member null; a checker's public_mtls_identity as a
 credential's public_identity, its key_algorithm ed25519 or p256, its
 allowed_tenant_ids each 1 to 255 bytes without a NUL, in strictly
-increasing byte order, no member null.
+increasing byte order, no member null; a tenant's name not empty, its
+secret_namespace 1 to 255 bytes (its form not checked), neither with a
+NUL, its created_at in that range, its single_actor_mode and
+widening_second_approver true or false, no member null.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -1002,6 +1023,39 @@ known before and get independent confirmation outside this command (from
 the instance's other operators) that no checker was created by this write
 before running it again.
 
+remote tenants create, update and disable write one of the instance's
+tenants over one connection, as resource server writes do, each body the
+command's own. create sends {\"name\":NAME,\"status\":S} (POST to the
+instance's tenants), NAME the --name as a JSON string, S the --status;
+the tenant's id and secret_namespace are the server's, never sent. update
+sends {\"name\":NAME,\"status\":S,\"expected_revision\":N} to --tenant
+(PATCH, a full replace of the name and the status), and disable sends
+exactly {\"status\":\"disabled\",\"expected_revision\":N} to --tenant.
+--name is UTF-8 and not empty (else exit 2), any other text: a name may
+repeat another tenant's, and an update may change it; a body over 65536
+bytes is exit 3, nothing sent. --tenant is an ID as --after is;
+--expected-revision is from 1 (0: exit 2, before any connection). None
+is ever gated, and none takes --acknowledge-widening. The answer must be
+201 (create) or 200 (update, disable) applied, the tenant printed as get
+prints it, then result: applied: a created one with the name and status
+sent at revision 1, an updated one the --tenant at the revision after
+--expected-revision with the name and status sent, a disabled one the
+--tenant at that revision, disabled, else exit 5. A 202, whole or failed
+after its status line, contradicts the service: exit 5. The waits are
+those of cancel and reject, the exit codes those of the role binding
+writes (not_found: no such tenant; stale_revision: read it again with
+remote tenants get --json; tenant_disabled: an update that changes a
+disabled tenant's name, where only a write keeping the name applies).
+Exit 5: wait until the request has settled (a minimum, not proof), then
+read the tenant (update, disable: remote tenants get --json, to compare
+an update's name and status with those sent as JSON values) or, after a
+create, read the instance's tenants (remote tenants list --json, every
+page): a create has no idempotency key, and a name is neither unique nor
+fixed, so neither a tenant of that name nor none is proof; review each
+tenant of that list not known before and get independent confirmation
+outside this command (from the instance's other operators) that no
+tenant was created by this write before running it again.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -1010,7 +1064,7 @@ read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist or role binding write, an
 enrollment or a credential add: the same; a resource server, tenant
-assignment, action or checker write: applied; an operator disable or a
+assignment, action, checker or tenant write: applied; an operator disable or a
 credential revocation: applied, or already so after stale_revision),
 or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
@@ -1027,14 +1081,14 @@ confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
 allowlist or role binding write, an operator disable or a credential
 revocation, an enrollment or a credential add, a resource server,
-tenant assignment, action or checker write) is unknown: do not repeat
+tenant assignment, action, checker or tenant write) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
 egress allowlist or role binding write, an operator disable or a
 credential revocation, an enrollment or a credential add, a resource
-server, tenant assignment, action or checker write: the write
+server, tenant assignment, action, checker or tenant write: the write
 was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
@@ -1121,6 +1175,10 @@ pub enum Command {
     /// remove` (their flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteCheckerWrite(RemoteCheckerWrite),
+    /// `remote tenants create`, `update` or `disable` (their flags are read
+    /// on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteTenantWrite(RemoteTenantWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1410,6 +1468,11 @@ pub enum Read {
         server: PathValue,
         checker: PathValue,
     },
+    /// `remote tenants list`: the instance's tenants, the page after
+    /// `--after`.
+    Tenants { after: Option<PathValue> },
+    /// `remote tenants get`: `--tenant`.
+    Tenant { tenant: PathValue },
 }
 
 impl Read {
@@ -1440,6 +1503,8 @@ impl Read {
             Self::Action { .. } => "remote actions get",
             Self::Checkers { .. } => "remote checkers list",
             Self::Checker { .. } => "remote checkers get",
+            Self::Tenants { .. } => "remote tenants list",
+            Self::Tenant { .. } => "remote tenants get",
         }
     }
 }
@@ -1900,6 +1965,48 @@ impl CheckerWriteFlags {
     }
 }
 
+/// The flags of `remote tenants create`, `update` or `disable`: a write of
+/// one of the instance's tenants. None is gated, so none takes
+/// `--acknowledge-widening`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteTenantWrite {
+    pub conn: Conn,
+    pub write: TenantWriteFlags,
+}
+
+/// Which tenant write, with its flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum TenantWriteFlags {
+    /// `create`: `--name`, `--status` (`enabled`: true).
+    Create { name: String, enabled: bool },
+    /// `update`: `--tenant`, `--name`, `--status`, `--expected-revision`
+    /// (the service's full replace).
+    Update {
+        tenant: PathValue,
+        name: String,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+    },
+    /// `disable`: `--tenant`, `--expected-revision` (the service's short
+    /// disable).
+    Disable {
+        tenant: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl TenantWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote tenants create",
+            Self::Update { .. } => "remote tenants update",
+            Self::Disable { .. } => "remote tenants disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -1927,7 +2034,8 @@ impl Command {
             | Self::RemoteServerWrite(_)
             | Self::RemoteAssignmentWrite(_)
             | Self::RemoteActionWrite(_)
-            | Self::RemoteCheckerWrite(_) => None,
+            | Self::RemoteCheckerWrite(_)
+            | Self::RemoteTenantWrite(_) => None,
         }
     }
 }
@@ -1955,7 +2063,8 @@ const RESOURCE_SERVERS: &str = "resource-servers";
 const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 const ACTIONS: &str = "actions";
 const CHECKERS: &str = "checkers";
-/// `tenants`, the group of `remote checkers tenants add` and `remove`.
+/// `tenants`, the family of `remote tenants`, and the group of `remote
+/// checkers tenants add` and `remove`.
 const TENANTS: &str = "tenants";
 const LIST: &str = "list";
 const GET: &str = "get";
@@ -2018,6 +2127,7 @@ const WIDENING_SECOND_APPROVER: &str = "--widening-second-approver";
 const PURPOSE: &str = "--purpose";
 const EXACT_DESTINATION: &str = "--exact-destination";
 const STATUS_FLAG: &str = "--status";
+const NAME_FLAG: &str = "--name";
 const ROLE: &str = "--role";
 const PUBLIC_KEY: &str = "--public-key";
 const TRUST_ANCHOR_REF: &str = "--trust-anchor-ref";
@@ -2317,6 +2427,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(TENANT_ASSIGNMENTS) => remote_read(TENANT_ASSIGNMENTS, flags),
         Some(ACTIONS) => remote_read(ACTIONS, flags),
         Some(CHECKERS) => remote_read(CHECKERS, flags),
+        Some(TENANTS) => remote_read(TENANTS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -2324,10 +2435,11 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// A remote read of `family` (`operations`, `trust-sources`,
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
-/// `resource-servers`, `tenant-assignments`, `actions` or `checkers`),
-/// from the arguments after the family: its command, `list` or `get` (where the
-/// help may also be asked for), then its flags, the connection flags first
-/// and the IDs after them, each a path value. Nothing here reads a file.
+/// `resource-servers`, `tenant-assignments`, `actions`, `checkers` or
+/// `tenants`), from the arguments after the family: its command, `list` or
+/// `get` (where the help may also be asked for), then its flags, the
+/// connection flags first and the IDs after them, each a path value.
+/// Nothing here reads a file.
 fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let Some((command, flags)) = arguments.split_first() else {
         return Err(usage(format!(
@@ -2388,6 +2500,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (CHECKERS, Some(TENANTS)) = (family, command.to_str()) {
         return remote_checker_tenants(flags);
     }
+    if let (TENANTS, Some(write @ (CREATE | UPDATE | DISABLE))) = (family, command.to_str()) {
+        return remote_tenant_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -2418,6 +2533,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (ACTIONS, Some(GET)) => ("remote actions get", &[RESOURCE_SERVER, ACTION]),
         (CHECKERS, Some(LIST)) => ("remote checkers list", &[RESOURCE_SERVER, AFTER]),
         (CHECKERS, Some(GET)) => ("remote checkers get", &[RESOURCE_SERVER, CHECKER]),
+        (TENANTS, Some(LIST)) => ("remote tenants list", &[AFTER]),
+        (TENANTS, Some(GET)) => ("remote tenants get", &[TENANT]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -2511,6 +2628,12 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (CHECKERS, false) => Read::Checker {
             server: given.required_path_value(RESOURCE_SERVER)?,
             checker: given.required_path_value(CHECKER)?,
+        },
+        (TENANTS, true) => Read::Tenants {
+            after: given.path_value(AFTER)?,
+        },
+        (TENANTS, false) => Read::Tenant {
+            tenant: given.required_path_value(TENANT)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -2897,14 +3020,66 @@ fn remote_checker_write(
     }))
 }
 
-/// A checker's `--status`: `enabled` (true) or `disabled` exactly, else a
-/// usage error.
+/// A checker's or a tenant's `--status`: `enabled` (true) or `disabled`
+/// exactly, else a usage error.
 fn checker_status(given: &mut Given) -> Result<bool, Failure> {
     match given.required_text(STATUS_FLAG)?.as_str() {
         "enabled" => Ok(true),
         "disabled" => Ok(false),
         _ => Err(usage(format!("{STATUS_FLAG} must be enabled or disabled"))),
     }
+}
+
+/// A tenant write (`create`, `update` or `disable`, `write`), from its
+/// flags: CONN; `--tenant` for an update and a disable; `--name` (UTF-8,
+/// else exit 2; any other text, the service's to take) and `--status` for
+/// a create and an update; `--expected-revision` for an update and a
+/// disable, from 1 ([`Given::stored_revision`]); no switch of its own
+/// (none is gated). Its waits are the write class's. Nothing here reads a
+/// file.
+fn remote_tenant_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => ("remote tenants create", &[NAME_FLAG, STATUS_FLAG]),
+        UPDATE => (
+            "remote tenants update",
+            &[TENANT, NAME_FLAG, STATUS_FLAG, EXPECTED_REVISION],
+        ),
+        _ => ("remote tenants disable", &[TENANT, EXPECTED_REVISION]),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--tenant`, `--name`,
+    // `--status`, `--expected-revision`.
+    let write = match write {
+        CREATE => TenantWriteFlags::Create {
+            name: given.required_text(NAME_FLAG)?,
+            enabled: checker_status(&mut given)?,
+        },
+        UPDATE => TenantWriteFlags::Update {
+            tenant: given.required_path_value(TENANT)?,
+            name: given.required_text(NAME_FLAG)?,
+            enabled: checker_status(&mut given)?,
+            expected_revision: given.stored_revision()?,
+        },
+        _ => TenantWriteFlags::Disable {
+            tenant: given.required_path_value(TENANT)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteTenantWrite(RemoteTenantWrite {
+        conn,
+        write,
+    }))
 }
 
 /// The instance security policy's toggle, from its flags: CONN,

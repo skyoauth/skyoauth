@@ -25,7 +25,8 @@
 //! [`remote_tenant_assignment_writes`] (S10b-2); the action reads and
 //! writes in [`remote_actions`] and [`remote_action_writes`] (S10b-3); the
 //! checker identity reads and writes in [`remote_checkers`] and
-//! [`remote_checker_writes`] (S10b-4).
+//! [`remote_checker_writes`] (S10b-4); the tenant reads and writes in
+//! [`remote_tenants`] and [`remote_tenant_writes`] (S10b-5).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -56,6 +57,8 @@ mod remote_role_writes;
 mod remote_source_writes;
 mod remote_tenant_assignment_writes;
 mod remote_tenant_assignments;
+mod remote_tenant_writes;
+mod remote_tenants;
 mod sign;
 
 use std::{

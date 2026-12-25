@@ -90,6 +90,12 @@
 //!   `allowed_tenant_ids` (an array of stored tenant IDs, strictly
 //!   increasing byte-wise, as the service reads them), `status` and
 //!   `revision` (an integer of at least 1). No member is ever `null`.
+//! - A tenant (S10b-5): `id` and `secret_namespace` (each 1 to
+//!   [`MAX_ID_BYTES`] bytes; the namespace's form is not read), `name`
+//!   (non-empty, of any length), `status`, `created_at` (a stored time),
+//!   `revision` (an integer of at least 1), and `single_actor_mode` and
+//!   `widening_second_approver` (each `true` or `false`, the instance
+//!   security policy's). No member is ever `null`.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
@@ -97,8 +103,9 @@
 //!   `{"operator_roles":[...],"next":...}`,
 //!   `{"resource_servers":[...],"next":...}`,
 //!   `{"tenant_assignments":[...],"next":...}`,
-//!   `{"actions":[...],"next":...}` or
-//!   `{"checker_identities":[...],"next":...}`,
+//!   `{"actions":[...],"next":...}`,
+//!   `{"checker_identities":[...],"next":...}` or
+//!   `{"tenants":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -399,6 +406,27 @@ const CHECKER: [(&str, Kind); 7] = [
     ("revision", Kind::Positive),
 ];
 
+/// The tenant object's members (`service/src/admin_http/objects.rs`,
+/// `TenantObject`; `service/migrations/0002_foundation.sql` l.71-79, the
+/// bounds `service/migrations/0003_resource_servers.sql` l.69-72, the
+/// revision and the time's range `service/migrations/0007_registry_shape.sql`
+/// l.45-50): its `id` and `secret_namespace` each non-empty and at most
+/// [`MAX_ID_BYTES`] bytes (the namespace's form is the generator's, not
+/// read: a stored row may hold another); its `name` non-empty, with no
+/// bound (only a write's body bounds it); its `created_at` a stored time;
+/// and the instance security policy's two mirrors, each `true` or `false`,
+/// which every tenant object carries. No member is ever `null`.
+const TENANT: [(&str, Kind); 8] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::NonEmptyUpTo(usize::MAX)),
+    ("secret_namespace", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("created_at", Kind::Time),
+    ("revision", Kind::Positive),
+    ("single_actor_mode", Kind::Bool),
+    ("widening_second_approver", Kind::Bool),
+];
+
 /// The stored names of a checker key's algorithm: the column's check
 /// `resource_server_checker_key_algorithm_check`
 /// (`service/migrations/0003_resource_servers.sql` l.157-159).
@@ -498,6 +526,8 @@ const TENANT_ASSIGNMENTS: &str = "tenant_assignments";
 const ACTIONS: &str = "actions";
 /// The name of a resource server's checker identities page's array.
 const CHECKER_IDENTITIES: &str = "checker_identities";
+/// The name of the tenants page's array.
+const TENANTS: &str = "tenants";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -712,6 +742,17 @@ impl Object {
         one(body, &CHECKER, &pinned, checker, |_| true)
     }
 
+    /// The tenant `tenant`, from the body of `GET /admin/v1/tenants/
+    /// {tenant}`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that tenant's object.
+    pub fn tenant(body: &[u8], tenant: &PathValue) -> Result<Self, RemoteError> {
+        one(body, &TENANT, &[], tenant, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -836,6 +877,12 @@ impl Object {
     pub(crate) fn is_checker(value: &Value, server: &PathValue) -> bool {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
         matches!(value, Value::Object(members) if fits(members, &CHECKER, &pinned))
+    }
+
+    /// Whether `value` is a tenant object, as a `get` reads one (a tenant
+    /// write's applied `object`, [`super::tenant_write`]); checked borrowed.
+    pub(crate) fn is_tenant(value: &Value) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &TENANT, &[]))
     }
 
     /// The object's `id`, its first member.
@@ -1057,10 +1104,24 @@ impl Page {
         advancing(body, CHECKER_IDENTITIES, &CHECKER, &pinned, after, |_| true)
     }
 
+    /// A page of the instance's tenants after the cursor `after`, from the
+    /// body of `GET /admin/v1/tenants`, with a resource servers page's rule
+    /// (`advances`: the service lists `id > after` by ID, byte-wise,
+    /// enabled and disabled alike, and sets `next` to the last ID exactly
+    /// when a tenant follows it, whatever cut the page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn tenants(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
+        advancing(body, TENANTS, &TENANT, &[], after, |_| true)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
-    /// `resource_servers`, `tenant_assignments`, `actions` or
-    /// `checker_identities`.
+    /// `resource_servers`, `tenant_assignments`, `actions`,
+    /// `checker_identities` or `tenants`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
