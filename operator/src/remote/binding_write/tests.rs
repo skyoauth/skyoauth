@@ -11,7 +11,7 @@ fn revision(text: &str) -> ExpectedRevision {
 
 /// A create's `--body` file: its policy's claims unsorted, an escape in a
 /// value.
-const CREATE_FILE: &[u8] = br#"{"name":"deploy-main","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{"sub":"repo:o/r","aud":"\u0078"},"workload_principal_id":"wp_1","status":"enabled"}"#;
+const CREATE_FILE: &[u8] = br#"{"name":"deploy-main","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{"sub":"repo:o/r","aud":"\u0078"},"workload_principal_id":"wld_1","status":"enabled"}"#;
 
 /// The policy [`CREATE_FILE`] sends, as the service answers it (sorted).
 const CREATED_POLICY: &str = r#"{"aud":"x","sub":"repo:o/r"}"#;
@@ -23,13 +23,13 @@ const UPDATE_FILE: &[u8] = br#"{"name":"deploy-2","profile":"generic_production"
 const SHORT_FILE: &[u8] = br#" {"status":"disabled"} "#;
 
 fn create(file: &[u8], acknowledge_widening: bool) -> BindingWrite {
-    BindingWrite::create(value("ten_1"), file, acknowledge_widening).unwrap()
+    BindingWrite::create(value("ten_a"), file, acknowledge_widening).unwrap()
 }
 
-/// The update of `bnd_2` of `ten_1` at revision 4 from `file`.
+/// The update of `bnd_2` of `ten_a` at revision 4 from `file`.
 fn update(file: &[u8], acknowledge_widening: bool) -> BindingWrite {
     BindingWrite::update(
-        value("ten_1"),
+        value("ten_a"),
         value("bnd_2"),
         file,
         revision("4"),
@@ -38,25 +38,25 @@ fn update(file: &[u8], acknowledge_widening: bool) -> BindingWrite {
     .unwrap()
 }
 
-/// The disable of `bnd_2` of `ten_1` at revision 4.
+/// The disable of `bnd_2` of `ten_a` at revision 4.
 fn disable() -> BindingWrite {
-    BindingWrite::disable(value("ten_1"), value("bnd_2"), revision("4"))
+    BindingWrite::disable(value("ten_a"), value("bnd_2"), revision("4"))
 }
 
-/// The delete of `bnd_2` of `ten_1` at revision 4.
+/// The delete of `bnd_2` of `ten_a` at revision 4.
 fn delete(acknowledge_widening: bool) -> BindingWrite {
     BindingWrite::delete(
-        value("ten_1"),
+        value("ten_a"),
         value("bnd_2"),
         revision("4"),
         acknowledge_widening,
     )
 }
 
-/// A `generic_production` binding of `ten_1` as a `get` reads it.
+/// A `generic_production` binding of `ten_a` as a `get` reads it.
 fn binding(id: &str, name: &str, status: &str, policy: &str, revision: u32) -> String {
     format!(
-        r#"{{"id":"{id}","tenant_id":"ten_1","name":"{name}","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{policy},"workload_principal_id":"wp_1","status":"{status}","revision":{revision}}}"#
+        r#"{{"id":"{id}","tenant_id":"ten_a","name":"{name}","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{policy},"workload_principal_id":"wld_1","status":"{status}","revision":{revision}}}"#
     )
 }
 
@@ -69,12 +69,12 @@ fn quoted(plan: &str) -> String {
     plan.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
-/// A pending operation of `ten_1` of `kind` at `expected_revision`, its
+/// A pending operation of `ten_a` of `kind` at `expected_revision`, its
 /// plan `plan`.
 fn operation(kind: &str, expected_revision: u32, plan: &str) -> String {
     let plan = quoted(plan);
     format!(
-        "{{\"id\":\"op_1\",\"tenant_id\":\"ten_1\",\"actor_id\":\"adm_1\",\"kind\":\"{kind}\",\
+        "{{\"id\":\"op_1\",\"tenant_id\":\"ten_a\",\"actor_id\":\"adm_1\",\"kind\":\"{kind}\",\
          \"request_digest\":\"KdhlAvrlHud3YjoWXwmgQ4H3QueXYfbQ0U0leG13PZI\",\
          \"expected_revision\":{expected_revision},\"expires_at\":1790086400123456,\
          \"plan\":\"{plan}\",\"outcome\":\"pending\",\"revision\":1}}"
@@ -85,19 +85,40 @@ fn pending(operation: &str) -> Vec<u8> {
     format!(r#"{{"result":"pending","operation":{operation}}}"#).into_bytes()
 }
 
-/// The plan of [`CREATE_FILE`]'s pending create, in its canonical text
-/// (`CreateBindingPlan::to_plan`, `service/src/operation/binding_plan.rs`),
-/// its stored rows cut to their ids and revisions (the client compares no
-/// more of them).
-const CREATE_PLAN_TEXT: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"id":"tsrc_1","revision":3},"trust_source_id":"tsrc_1","workload_principal":{"id":"wp_1","revision":2},"workload_principal_id":"wp_1"}"#;
+/// The plan of [`CREATE_FILE`]'s pending create, in its canonical text: the
+/// plan of the shared fixture's pending create
+/// (`tests/fixtures/admin_bodies.v1.json`,
+/// `operation_principal_binding_create`, the service's serializer's text,
+/// `CreateBindingPlan::to_plan`, of `ten_a`), copied here as this file
+/// reads no file. Its stored trust source and workload principal are
+/// complete, the source's `proof_bounds` the stored `jsonb` text.
+const CREATE_PLAN_TEXT: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"algorithms":["EdDSA","ES256"],"assertion_profile":"reusable_jwt","audiences":["aud_a","aud\u001fb"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks é\t\"q\"","proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}","replay_mode":"single_use","review_timeout_ms":null,"reviewer_credential_ref":null,"revision":4,"stale_revocation_acknowledged":false,"status":"disabled","tenant_id":"ten_a","token_review_endpoint":null},"trust_source_id":"tsrc_1","workload_principal":{"created_at":1790000000123456,"id":"wld_1","kind":"workload","name":"deployer \"A\" é","revision":1,"status":"enabled","tenant_id":"ten_a"},"workload_principal_id":"wld_1"}"#;
+
+/// [`CREATE_PLAN_TEXT`] with its stored rows cut to their ids and
+/// revisions: a plan the service never writes and cannot approve (its
+/// approve reads each row back from the plan whole).
+const ABBREVIATED_CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"id":"tsrc_1","revision":4},"trust_source_id":"tsrc_1","workload_principal":{"id":"wld_1","revision":1},"workload_principal_id":"wld_1"}"#;
 
 /// The plan of [`UPDATE_FILE`]'s pending update of `bnd_2`
 /// (`UpdateBindingPlan::to_plan`).
 const UPDATE_PLAN_TEXT: &str = r#"{"binding_id":"bnd_2","changed":["claim_match_policy","name"],"claim_match_policy":{"sub":"s2"},"name":"deploy-2","prior":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main"},"profile":"generic_production","requester_credential_id":"crd_1","status":"enabled"}"#;
 
+/// A disable-only update's plan: `status` alone changed, from `enabled` to
+/// `disabled`. The service applies such an update at once and never
+/// writes this plan.
+const DISABLE_ONLY_PLAN: &str = r#"{"binding_id":"bnd_2","changed":["status"],"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","prior":{"status":"enabled"},"profile":"generic_production","requester_credential_id":"crd_1","status":"disabled"}"#;
+
+/// The update plan of a disabled binding left as it is: nothing changed,
+/// `disabled`, also disable-only (never written).
+const UNCHANGED_DISABLED_PLAN: &str = r#"{"binding_id":"bnd_2","changed":[],"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","prior":{},"profile":"generic_production","requester_credential_id":"crd_1","status":"disabled"}"#;
+
+/// The plan of an update to `disabled` that changes the name too, which
+/// the service queues.
+const DISABLED_WITH_NAME_PLAN: &str = r#"{"binding_id":"bnd_2","changed":["name","status"],"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-2","prior":{"name":"deploy-main","status":"enabled"},"profile":"generic_production","requester_credential_id":"crd_1","status":"disabled"}"#;
+
 /// The plan of the pending delete of `bnd_2` at revision 4
 /// (`DeleteBindingPlan::to_plan`), the binding's members sorted.
-const DELETE_PLAN_TEXT: &str = r#"{"binding":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_2","name":"deploy-main","profile":"generic_production","revision":4,"status":"disabled","tenant_id":"ten_1","trust_source_id":"tsrc_1","workload_principal_id":"wp_1"},"binding_id":"bnd_2","requester_credential_id":"crd_1"}"#;
+const DELETE_PLAN_TEXT: &str = r#"{"binding":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_2","name":"deploy-main","profile":"generic_production","revision":4,"status":"disabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"},"binding_id":"bnd_2","requester_credential_id":"crd_1"}"#;
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const UNACKNOWLEDGED: RemoteError = RemoteError::WriteFailed(ReadFailure::Unacknowledged);
@@ -141,19 +162,19 @@ fn each_write_sends_its_route_and_body() {
         "{},\"expected_revision\":4,\"acknowledge_widening\":true}}",
         open(&update_file)
     );
-    let path = "/admin/v1/tenants/ten_1/bindings/bnd_2";
+    let path = "/admin/v1/tenants/ten_a/bindings/bnd_2";
     for (write, method, target, body, verb) in [
         (
             create(CREATE_FILE, false),
             Method::Post,
-            "POST /admin/v1/tenants/ten_1/bindings HTTP/1.1\r\n".to_owned(),
+            "POST /admin/v1/tenants/ten_a/bindings HTTP/1.1\r\n".to_owned(),
             file.as_str(),
             BindingVerb::Create,
         ),
         (
             create(CREATE_FILE, true),
             Method::Post,
-            "POST /admin/v1/tenants/ten_1/bindings HTTP/1.1\r\n".to_owned(),
+            "POST /admin/v1/tenants/ten_a/bindings HTTP/1.1\r\n".to_owned(),
             acknowledged.as_str(),
             BindingVerb::Create,
         ),
@@ -245,9 +266,9 @@ fn an_applied_create_is_the_binding_sent() {
         binding("bnd_9", "deploy-mai", "enabled", CREATED_POLICY, 1),
         binding("bnd_9", "deploy-main", "disabled", CREATED_POLICY, 1),
         binding("bnd_9", "deploy-main", "enabled", CREATED_POLICY, 2),
-        good.replace("ten_1", "ten_2"),
+        good.replace("ten_a", "ten_2"),
         good.replace("tsrc_1", "tsrc_2"),
-        good.replace("wp_1", "wp_2"),
+        good.replace("wld_1", "wp_2"),
         good.replace("generic_production", "github_production"),
         good.replace(r#""revision":1"#, r#""revision":1,"extra":1"#),
         // Policies the store never keeps: unsorted, a value not a string, a
@@ -282,7 +303,7 @@ fn a_file_in_any_json_form_is_read_as_the_service_reads_it() {
     let pretty = b"{ \"name\" : \"deploy-main\",\n \"trust_source_id\": \"tsrc_1\",\n \
                    \"profile\": \"generic_production\",\n \"claim_match_policy\": \
                    {\n  \"sub\" : \"repo:o\\/r\" ,\t\"aud\": \"\\u0078\"\n },\n \
-                   \"workload_principal_id\": \"wp_1\", \"status\": \"enabled\" }\n";
+                   \"workload_principal_id\": \"wld_1\", \"status\": \"enabled\" }\n";
     let write = create(pretty, true);
     assert!(!write.sends_unaccepted_body());
     let good = binding("bnd_9", "deploy-main", "enabled", CREATED_POLICY, 1);
@@ -311,14 +332,14 @@ fn an_applied_update_or_disable_is_the_binding_at_the_next_revision() {
             r#"{"aud":"x","sub":"s2"}"#,
             5,
         ),
-        good.replace("ten_1", "ten_2"),
+        good.replace("ten_a", "ten_2"),
     ] {
         assert_eq!(refused_as(&full, 200, &object), Some(SHAPE), "{object}");
     }
     assert_eq!(refused_as(&full, 201, &good), Some(SHAPE));
     // An update never changes the trust source or the workload principal:
     // whichever are stored are taken.
-    let other = good.replace("tsrc_1", "tsrc_7").replace("wp_1", "wp_7");
+    let other = good.replace("tsrc_1", "tsrc_7").replace("wld_1", "wp_7");
     assert!(is_applied(&full, 200, &other));
     for write in [disable(), update(SHORT_FILE, false)] {
         assert!(write.is_short_disable());
@@ -334,11 +355,11 @@ fn an_applied_update_or_disable_is_the_binding_at_the_next_revision() {
         assert_eq!(refused_as(&write, 201, &disabled), Some(SHAPE));
     }
     // No stored revision is 0, and the largest has no successor.
-    let zero = BindingWrite::disable(value("ten_1"), value("bnd_2"), revision("0"));
+    let zero = BindingWrite::disable(value("ten_a"), value("bnd_2"), revision("0"));
     let first = binding("bnd_2", "x", "disabled", r#"{"sub":"s"}"#, 1);
     assert_eq!(refused_as(&zero, 200, &first), Some(SHAPE));
     let largest = BindingWrite::disable(
-        value("ten_1"),
+        value("ten_a"),
         value("bnd_2"),
         revision("9223372036854775807"),
     );
@@ -382,9 +403,21 @@ fn a_pending_answer_is_the_operation_of_the_write() {
         planned("deploy-main", "deploy-maim"),
         planned(r#""aud":"x""#, r#""aud":"y""#),
         planned(r#""status":"enabled""#, r#""status":"disabled""#),
-        planned(r#""id":"wp_1""#, r#""id":"wp_2""#),
+        planned(r#""id":"wld_1""#, r#""id":"wp_2""#),
         planned(r#""requester_credential_id":"crd_1","#, ""),
-        good.replace(r#""tenant_id":"ten_1""#, r#""tenant_id":"ten_2""#),
+        // The stored rows cut short, the principal not a workload one, a
+        // row of another tenant.
+        operation(BINDING_CREATE_KIND, 0, ABBREVIATED_CREATE_PLAN),
+        planned(r#""kind":"workload""#, r#""kind":"service""#),
+        planned(
+            r#""tenant_id":"ten_a"},"workload_principal_id""#,
+            r#""tenant_id":"ten_b"},"workload_principal_id""#,
+        ),
+        planned(
+            r#""tenant_id":"ten_a","token_review_endpoint""#,
+            r#""tenant_id":"ten_b","token_review_endpoint""#,
+        ),
+        good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_2""#),
         good.replace(r#""outcome":"pending""#, r#""outcome":"approved""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
     ] {
@@ -420,6 +453,30 @@ fn a_pending_answer_is_the_operation_of_the_write() {
             "{operation}"
         );
     }
+    // An acknowledged full replace to `disabled`: the service applies a
+    // disable-only one at once (from `enabled` with nothing else changed,
+    // or with nothing changed at all), so no such plan is its pending
+    // answer; with its name changed too, it is queued.
+    let disabling = update(
+        br#"{"name":"deploy-main","profile":"generic_production","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"status":"disabled"}"#,
+        true,
+    );
+    for plan in [DISABLE_ONLY_PLAN, UNCHANGED_DISABLED_PLAN] {
+        let queued = operation(BINDING_UPDATE_KIND, 4, plan);
+        assert_eq!(
+            disabling.answer(202, &pending(&queued)).err(),
+            Some(SHAPE),
+            "{plan}"
+        );
+    }
+    let other_name = update(
+        br#"{"name":"deploy-2","profile":"generic_production","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"status":"disabled"}"#,
+        true,
+    );
+    assert!(is_pending(
+        &other_name,
+        &operation(BINDING_UPDATE_KIND, 4, DISABLED_WITH_NAME_PLAN)
+    ));
     let remove = delete(true);
     let queued = operation(BINDING_DELETE_KIND, 4, DELETE_PLAN_TEXT);
     assert!(is_pending(&remove, &queued));
@@ -429,7 +486,7 @@ fn a_pending_answer_is_the_operation_of_the_write() {
     for operation in [
         operation(BINDING_DELETE_KIND, 3, DELETE_PLAN_TEXT),
         planned(r#""revision":4"#, r#""revision":3"#),
-        planned(r#""tenant_id":"ten_1""#, r#""tenant_id":"ten_2""#),
+        planned(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_2""#),
         planned(r#""status":"disabled""#, r#""status":"enabled""#),
         planned(r#""binding_id":"bnd_2""#, r#""binding_id":"bnd_3""#),
     ] {
@@ -516,7 +573,7 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
     .into_iter()
     .map(|(from, to)| create_file.replacen(from, to, 1))
     .collect();
-    creates.push(create_file.replace(r#""wp_1""#, &format!(r#""{}""#, "w".repeat(256))));
+    creates.push(create_file.replace(r#""wld_1""#, &format!(r#""{}""#, "w".repeat(256))));
     creates.push(create_file.replace(r#""deploy-main""#, &format!(r#""{}""#, "n".repeat(2049))));
     for file in &creates {
         assert_ne!(file, &create_file);
@@ -572,17 +629,17 @@ fn a_body_the_check_refuses_builds_no_write() {
         b"{\"name\":\"\\u0000\"}",
     ] {
         assert!(matches!(
-            BindingWrite::create(value("ten_1"), file, true),
+            BindingWrite::create(value("ten_a"), file, true),
             Err(BodyError::Syntax(_))
         ));
     }
     assert!(matches!(
-        BindingWrite::create(value("ten_1"), br#"{"acknowledge_widening":true}"#, false),
+        BindingWrite::create(value("ten_a"), br#"{"acknowledge_widening":true}"#, false),
         Err(BodyError::FlagMember(_))
     ));
     assert!(matches!(
         BindingWrite::update(
-            value("ten_1"),
+            value("ten_a"),
             value("bnd_2"),
             br#"{"expected_revision":4}"#,
             revision("4"),
@@ -592,19 +649,26 @@ fn a_body_the_check_refuses_builds_no_write() {
     ));
 }
 
-/// A `generic_production` binding of `ten_1`, parsed.
+/// A `generic_production` binding of `ten_a`, parsed.
 fn parsed(id: &str, name: &str, status: &str, policy: &str, revision: u32) -> Value {
     json::parse(binding(id, name, status, policy, revision).as_bytes()).unwrap()
 }
 
+/// [`PrincipalBindingPlan::parse`] of `plan` of `kind` for `ten_a`.
+fn parse(kind: &str, plan: &str) -> Option<PrincipalBindingPlan> {
+    PrincipalBindingPlan::parse(kind, plan, "ten_a")
+}
+
 // Mutants: a plan of another kind's members, out of order, with a member
-// more or fewer, or holding a value the service never queues, parsed; an
-// approve's answer not compared with the plan (an id, a member, the
-// revision for the expected revision, a delete's binding member for
-// member).
+// more or fewer, or holding a value the service never queues (a create's
+// stored row cut short, of another tenant or type, its principal not a
+// workload one; a disable-only update; a delete's binding of another
+// tenant), parsed; an approve's answer not compared with the plan (an id,
+// a member, the revision for the expected revision, a delete's binding
+// member for member).
 #[test]
 fn an_approve_answer_is_the_plan_applied() {
-    let create = PrincipalBindingPlan::parse(BINDING_CREATE_KIND, CREATE_PLAN_TEXT).unwrap();
+    let create = parse(BINDING_CREATE_KIND, CREATE_PLAN_TEXT).unwrap();
     let created = parsed("bnd_9", "deploy-main", "enabled", CREATED_POLICY, 1);
     assert!(create.is_applied(&created, revision("0")));
     assert!(!create.is_applied(&created, revision("1")));
@@ -623,7 +687,7 @@ fn an_approve_answer_is_the_plan_applied() {
     ] {
         assert!(!create.is_applied(&object, revision("0")));
     }
-    let update = PrincipalBindingPlan::parse(BINDING_UPDATE_KIND, UPDATE_PLAN_TEXT).unwrap();
+    let update = parse(BINDING_UPDATE_KIND, UPDATE_PLAN_TEXT).unwrap();
     let updated =
         |revision: u32| parsed("bnd_2", "deploy-2", "enabled", r#"{"sub":"s2"}"#, revision);
     assert!(update.is_applied(&updated(5), revision("4")));
@@ -633,7 +697,7 @@ fn an_approve_answer_is_the_plan_applied() {
         &parsed("bnd_2", "deploy-3", "enabled", r#"{"sub":"s2"}"#, 5),
         revision("4")
     ));
-    let delete = PrincipalBindingPlan::parse(BINDING_DELETE_KIND, DELETE_PLAN_TEXT).unwrap();
+    let delete = parse(BINDING_DELETE_KIND, DELETE_PLAN_TEXT).unwrap();
     let deleted = |revision: u32, status: &str| {
         parsed("bnd_2", "deploy-main", status, CREATED_POLICY, revision)
     };
@@ -649,19 +713,60 @@ fn an_approve_answer_is_the_plan_applied() {
         (BINDING_CREATE_KIND, DELETE_PLAN_TEXT),
         ("trust_source_create", CREATE_PLAN_TEXT),
     ] {
-        assert!(PrincipalBindingPlan::parse(kind, plan).is_none(), "{kind}");
+        assert!(parse(kind, plan).is_none(), "{kind}");
+    }
+    // Each plan is of its operation's tenant only.
+    for (kind, plan) in [
+        (BINDING_CREATE_KIND, CREATE_PLAN_TEXT),
+        (BINDING_DELETE_KIND, DELETE_PLAN_TEXT),
+    ] {
+        assert!(
+            PrincipalBindingPlan::parse(kind, plan, "ten_b").is_none(),
+            "{kind}"
+        );
     }
     let moved = CREATE_PLAN_TEXT
         .replace(r#"{"binding_id":"bnd_9","#, "{")
         .replace(
-            r#""workload_principal_id":"wp_1"}"#,
-            r#""workload_principal_id":"wp_1","binding_id":"bnd_9"}"#,
+            r#""workload_principal_id":"wld_1"}"#,
+            r#""workload_principal_id":"wld_1","binding_id":"bnd_9"}"#,
         );
+    let source = |from: &str, to: &str| {
+        let (head, tail) = CREATE_PLAN_TEXT.split_once(r#""trust_source_id""#).unwrap();
+        format!(r#"{}"trust_source_id"{tail}"#, head.replace(from, to))
+    };
+    let principal = |from: &str, to: &str| {
+        let (head, tail) = CREATE_PLAN_TEXT
+            .split_once(r#""workload_principal""#)
+            .unwrap();
+        format!(r#"{head}"workload_principal"{}"#, tail.replace(from, to))
+    };
     for plan in [
-        CREATE_PLAN_TEXT.replace(
-            r#""trust_source":{"id":"tsrc_1""#,
-            r#""trust_source":{"id":"tsrc_2""#,
+        ABBREVIATED_CREATE_PLAN.to_owned(),
+        // The trust source: another's id, of another tenant, a member
+        // missing or of another type, its bounds an object (not the
+        // stored text), revision 0.
+        source(r#""id":"tsrc_1""#, r#""id":"tsrc_2""#),
+        source(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        source(r#""ca_bundle_ref":null,"#, ""),
+        source(r#""review_timeout_ms":null"#, r#""review_timeout_ms":"1""#),
+        source(
+            r#""proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}""#,
+            r#""proof_bounds":{"max_age_s":60,"n":[true],"ratio":1.5}"#,
         ),
+        source(r#""revision":4"#, r#""revision":0"#),
+        source(r#""kind":"uploaded_jwks""#, r#""kind":"jwks""#),
+        // The principal: another's id, of another tenant, a service
+        // principal, a member missing or of another type.
+        principal(r#""id":"wld_1""#, r#""id":"wld_2""#),
+        principal(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        principal(r#""kind":"workload""#, r#""kind":"service""#),
+        principal(r#""created_at":1790000000123456,"#, ""),
+        principal(
+            r#""created_at":1790000000123456"#,
+            r#""created_at":"1790000000123456""#,
+        ),
+        principal(r#""revision":1"#, r#""revision":0"#),
         CREATE_PLAN_TEXT.replace(r#""generic_production""#, r#""other""#),
         CREATE_PLAN_TEXT.replace(r#""name":"deploy-main""#, r#""name":"a b""#),
         CREATE_PLAN_TEXT.replace(r#""sub":"repo:o/r""#, r#""sub":"""#),
@@ -672,37 +777,39 @@ fn an_approve_answer_is_the_plan_applied() {
         ),
         moved,
     ] {
-        assert!(
-            PrincipalBindingPlan::parse(BINDING_CREATE_KIND, &plan).is_none(),
-            "{plan}"
-        );
+        assert!(parse(BINDING_CREATE_KIND, &plan).is_none(), "{plan}");
     }
     for plan in [
         UPDATE_PLAN_TEXT.replace(r#"["claim_match_policy","name"]"#, r#"["name"]"#),
         UPDATE_PLAN_TEXT.replace(r#"["claim_match_policy","name"]"#, r#"["revision"]"#),
         UPDATE_PLAN_TEXT.replace(r#""status":"enabled""#, r#""status":"on""#),
+        // Disable-only: the service applies it at once, never queued.
+        DISABLE_ONLY_PLAN.to_owned(),
+        UNCHANGED_DISABLED_PLAN.to_owned(),
     ] {
-        assert!(
-            PrincipalBindingPlan::parse(BINDING_UPDATE_KIND, &plan).is_none(),
-            "{plan}"
-        );
+        assert!(parse(BINDING_UPDATE_KIND, &plan).is_none(), "{plan}");
     }
+    // An unchanged enabled binding (the service queues the update, which
+    // may widen), and a disable that changes the name too.
     let unchanged = UPDATE_PLAN_TEXT
         .replace(r#"["claim_match_policy","name"]"#, "[]")
         .replace(
             r#"{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main"}"#,
             "{}",
         );
-    assert!(PrincipalBindingPlan::parse(BINDING_UPDATE_KIND, &unchanged).is_some());
+    assert!(parse(BINDING_UPDATE_KIND, &unchanged).is_some());
+    let disabling = parse(BINDING_UPDATE_KIND, DISABLED_WITH_NAME_PLAN).unwrap();
+    assert!(disabling.is_applied(
+        &parsed("bnd_2", "deploy-2", "disabled", CREATED_POLICY, 5),
+        revision("4")
+    ));
     for plan in [
         DELETE_PLAN_TEXT.replace(r#""status":"disabled""#, r#""status":"enabled""#),
         DELETE_PLAN_TEXT.replace(r#""binding_id":"bnd_2""#, r#""binding_id":"bnd_3""#),
         DELETE_PLAN_TEXT.replace(r#""revision":4"#, r#""revision":0"#),
         DELETE_PLAN_TEXT.replace(r#""sub":"repo:o/r""#, r#""iss":"i""#),
+        DELETE_PLAN_TEXT.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
     ] {
-        assert!(
-            PrincipalBindingPlan::parse(BINDING_DELETE_KIND, &plan).is_none(),
-            "{plan}"
-        );
+        assert!(parse(BINDING_DELETE_KIND, &plan).is_none(), "{plan}");
     }
 }

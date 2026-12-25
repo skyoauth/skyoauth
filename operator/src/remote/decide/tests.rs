@@ -958,6 +958,10 @@ fn a_mismatch_says_the_decision_was_not_sent() {
             Mismatch::Scope,
             "the operation's kind is the instance's alone, and the decision has --tenant",
         ),
+        (
+            Mismatch::TenantScope,
+            "the operation's kind is a tenant's alone, and the decision has no --tenant",
+        ),
     ] {
         assert_eq!(
             RemoteError::Mismatch(mismatch).to_string(),
@@ -1497,29 +1501,40 @@ fn a_role_binding_approves_plan_holds_stored_ids_in_its_roles_scope() {
     );
 }
 
-/// A `generic_production` principal binding `bnd_1` of `tenant` as the
-/// service answers it, named `name`, at `status` and `revision`.
+/// A `generic_production` principal binding `bnd_9` of `tenant` as the
+/// service answers it, named `name`, at `status` and `revision`. Of
+/// `ten_a`, named `deploy-main`, `enabled` at revision 1, it is the shared
+/// fixture's (`tests/fixtures/admin_bodies.v1.json`, `principal_binding`,
+/// the service's serializer's text): the binding the approve of its
+/// pending create answers.
 fn principal_binding_at(tenant: &str, name: &str, status: &str, revision: &str) -> String {
     format!(
-        r#"{{"id":"bnd_1","tenant_id":"{tenant}","name":"{name}","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{{"aud":"x","sub":"repo:o/r"}},"workload_principal_id":"wp_1","status":"{status}","revision":{revision}}}"#
+        r#"{{"id":"bnd_9","tenant_id":"{tenant}","name":"{name}","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{{"aud":"x","sub":"repo:o/r"}},"workload_principal_id":"wld_1","status":"{status}","revision":{revision}}}"#
     )
 }
 
-/// The plan of a principal binding operation of `kind` on `bnd_1` of
+/// The plan of the shared fixture's pending principal binding create
+/// (`tests/fixtures/admin_bodies.v1.json`,
+/// `operation_principal_binding_create`, the service's serializer's text:
+/// `bnd_9` of `ten_a`, `deploy-main`, enabled, its stored trust source and
+/// workload principal complete), copied here as this file reads no file.
+const SHARED_BINDING_CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"algorithms":["EdDSA","ES256"],"assertion_profile":"reusable_jwt","audiences":["aud_a","aud\u001fb"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks é\t\"q\"","proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}","replay_mode":"single_use","review_timeout_ms":null,"reviewer_credential_ref":null,"revision":4,"stale_revocation_acknowledged":false,"status":"disabled","tenant_id":"ten_a","token_review_endpoint":null},"trust_source_id":"tsrc_1","workload_principal":{"created_at":1790000000123456,"id":"wld_1","kind":"workload","name":"deployer \"A\" é","revision":1,"status":"enabled","tenant_id":"ten_a"},"workload_principal_id":"wld_1"}"#;
+
+/// The plan of a principal binding operation of `kind` on `bnd_9` of
 /// `ten_a`, as the service writes it (`service/src/operation/binding_plan.rs`,
-/// its canonical text): a create's and an update's to `deploy-2`, enabled;
-/// a delete's of the binding at revision 3, disabled.
+/// its canonical text): a create's the shared fixture's
+/// ([`SHARED_BINDING_CREATE_PLAN`]), to `deploy-main`, enabled; an
+/// update's to `deploy-2`, enabled; a delete's of the binding at revision
+/// 3, disabled.
 fn principal_binding_plan(kind: &str) -> String {
     let policy = r#"{"aud":"x","sub":"repo:o/r"}"#;
     match kind {
-        BINDING_CREATE_KIND => format!(
-            r#"{{"binding_id":"bnd_1","claim_match_policy":{policy},"name":"deploy-2","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{{"id":"tsrc_1","revision":3}},"trust_source_id":"tsrc_1","workload_principal":{{"id":"wp_1","revision":2}},"workload_principal_id":"wp_1"}}"#
-        ),
+        BINDING_CREATE_KIND => SHARED_BINDING_CREATE_PLAN.to_owned(),
         BINDING_UPDATE_KIND => format!(
-            r#"{{"binding_id":"bnd_1","changed":["name","status"],"claim_match_policy":{policy},"name":"deploy-2","prior":{{"name":"deploy-1","status":"disabled"}},"profile":"generic_production","requester_credential_id":"crd_1","status":"enabled"}}"#
+            r#"{{"binding_id":"bnd_9","changed":["name","status"],"claim_match_policy":{policy},"name":"deploy-2","prior":{{"name":"deploy-1","status":"disabled"}},"profile":"generic_production","requester_credential_id":"crd_1","status":"enabled"}}"#
         ),
         _ => format!(
-            r#"{{"binding":{{"claim_match_policy":{policy},"id":"bnd_1","name":"deploy-1","profile":"generic_production","revision":3,"status":"disabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wp_1"}},"binding_id":"bnd_1","requester_credential_id":"crd_1"}}"#
+            r#"{{"binding":{{"claim_match_policy":{policy},"id":"bnd_9","name":"deploy-1","profile":"generic_production","revision":3,"status":"disabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"}},"binding_id":"bnd_9","requester_credential_id":"crd_1"}}"#
         ),
     }
 }
@@ -1528,7 +1543,9 @@ fn principal_binding_plan(kind: &str) -> String {
 // binding read's shape, its `tenant_id` not against `--tenant`, or not
 // against the plan reviewed (a member, the id, the revision the write
 // leaves: 1 for a create, one past --expected-revision for an update, a
-// delete's binding as it was); a plan of another kind or shape taken.
+// delete's binding as it was); a plan of another kind or shape taken (a
+// create's stored rows cut short, of another tenant, its principal not a
+// workload one); an answer taken without `--tenant`.
 #[test]
 fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
@@ -1544,7 +1561,7 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
         (
             BINDING_CREATE_KIND,
             "0",
-            principal_binding_at("ten_a", "deploy-2", "enabled", "1"),
+            principal_binding_at("ten_a", "deploy-main", "enabled", "1"),
         ),
         (
             BINDING_UPDATE_KIND,
@@ -1564,9 +1581,18 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
                 .map(|_| ())
         };
         assert_eq!(check(&plan, expected, &good), Ok(()), "{kind}");
+        // A binding operation is a tenant's alone: no answer without
+        // `--tenant` is its approve's.
+        assert_eq!(
+            approve(FIRST, expected)
+                .answer_planned(kind, &plan, 200, &approved(&good))
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
         let mut objects = vec![
             good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
-            good.replace(r#""id":"bnd_1""#, r#""id":"bnd_2""#),
+            good.replace(r#""id":"bnd_9""#, r#""id":"bnd_8""#),
             good.replace(r#""aud":"x""#, r#""aud":"y""#),
             good.replace("deploy-", "deploy_"),
             good.replace(r#""sub":"repo:o/r""#, r#""sub":"""#),
@@ -1595,5 +1621,84 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
             "4"
         };
         assert_eq!(check(&plan, past, &good), shape, "{kind}");
+    }
+    // A create's plan the service cannot approve: its stored rows cut to
+    // their ids and revisions, a principal not a workload one, a row of
+    // another tenant.
+    let created = principal_binding_at("ten_a", "deploy-main", "enabled", "1");
+    let check = |plan: &str| {
+        tenant_approve("0")
+            .answer_planned(BINDING_CREATE_KIND, plan, 200, &approved(&created))
+            .map(|_| ())
+    };
+    let abbreviated = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"id":"tsrc_1","revision":4},"trust_source_id":"tsrc_1","workload_principal":{"id":"wld_1","revision":1},"workload_principal_id":"wld_1"}"#;
+    for plan in [
+        abbreviated.to_owned(),
+        SHARED_BINDING_CREATE_PLAN.replace(r#""kind":"workload""#, r#""kind":"service""#),
+        SHARED_BINDING_CREATE_PLAN.replace(
+            r#""tenant_id":"ten_a"},"workload_principal_id""#,
+            r#""tenant_id":"ten_b"},"workload_principal_id""#,
+        ),
+        SHARED_BINDING_CREATE_PLAN.replace(
+            r#""tenant_id":"ten_a","token_review_endpoint""#,
+            r#""tenant_id":"ten_b","token_review_endpoint""#,
+        ),
+    ] {
+        assert_eq!(check(&plan), shape, "{plan}");
+    }
+}
+
+// Mutants: the tenant check of a binding kind dropped, made an approve's
+// only, put after the approve's other checks, or applied to a binding
+// operation with `--tenant` or to an instance kind without it.
+#[test]
+fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
+    let of_kind = |tenant: Option<&str>, kind: &str| {
+        let tenant_id = tenant.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
+        let body = format!(
+            "{{\"id\":\"op_1\",\"tenant_id\":{tenant_id},\"actor_id\":\"adm_1\",\
+             \"kind\":\"{kind}\",\"request_digest\":\"{FIRST}\",\"expected_revision\":3,\
+             \"expires_at\":1790086400123456,\"plan\":\"{{}}\",\"outcome\":\"pending\",\
+             \"revision\":1}}"
+        );
+        Object::operation(body.as_bytes(), tenant.map(value).as_ref(), &value("op_1")).unwrap()
+    };
+    let with_tenant = |kind| Decision {
+        tenant: Some(value("ten_a")),
+        ..revoke(kind)
+    };
+    let tenant_scope = Err(RemoteError::Mismatch(Mismatch::TenantScope));
+    for kind in BINDING_KINDS {
+        for decision in [
+            approve(FIRST, "3").kind,
+            DecisionKind::Cancel,
+            DecisionKind::Reject,
+        ] {
+            assert_eq!(
+                revoke(decision).check(&of_kind(None, kind)),
+                tenant_scope,
+                "{kind}"
+            );
+        }
+        // Before the approve's own checks: of another digest too.
+        assert_eq!(
+            approve(SECOND, "4").check(&of_kind(None, kind)),
+            tenant_scope,
+            "{kind}"
+        );
+        for decision in [DecisionKind::Cancel, DecisionKind::Reject] {
+            assert_eq!(
+                with_tenant(decision).check(&of_kind(Some("ten_a"), kind)),
+                Ok(()),
+                "{kind}"
+            );
+        }
+    }
+    // An instance kind without `--tenant`: checked as before.
+    for decision in [DecisionKind::Cancel, DecisionKind::Reject] {
+        assert_eq!(
+            revoke(decision).check(&of_kind(None, INSTANCE_KINDS[0])),
+            Ok(())
+        );
     }
 }

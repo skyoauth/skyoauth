@@ -807,7 +807,11 @@ mod tests {
     /// answers it, a checker as a create answers it and with a tenant set,
     /// a tenant as a create and as a disable answer it, and a workload
     /// principal as a create and a service principal as a disable answer
-    /// them (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// them, a service identity as a create answers it and unrendered, and
+    /// a pending principal binding create (its plan's stored trust source
+    /// and workload principal complete, the source's `proof_bounds` its
+    /// `jsonb` text) and the binding its approve answers
+    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
     #[test]
@@ -844,7 +848,7 @@ mod tests {
                 "list": [1, -2, null, false, {"z": "", "a": []}],
             }),
         );
-        let source = SourceObject::from(TrustSource {
+        let source_row = TrustSource {
             id: "tsrc_1".into(),
             tenant_id: "ten_a".into(),
             name: "jwks \u{e9}\t\"q\"".into(),
@@ -869,7 +873,8 @@ mod tests {
             replay_mode: ReplayMode::SingleUse,
             status: Status::Disabled,
             revision: 4,
-        });
+        };
+        let source = SourceObject::from(source_row.clone());
         // Two keyset versions, as the versions read and every keyset write
         // answer them (members in the struct's order, byte for byte): one
         // expiring, enabled, its provenance with a non-ASCII character and
@@ -1356,6 +1361,61 @@ mod tests {
         };
         let principal_created =
             crate::admin_http::objects::PrincipalObject::try_from(principal_row.clone()).unwrap();
+        // A pending principal binding create of `ten_a` (S10b-8), its plan
+        // the service's own ten members: the binding, the stored trust
+        // source above (its `proof_bounds` as PostgreSQL writes the `jsonb`
+        // text, keys shortest first, a space after each `:` and `,`) and
+        // the workload principal above, each as the service reads it for
+        // the plan; then the binding its approve answers.
+        let new_binding = crate::persistence::registry::NewPrincipalBinding {
+            id: "bnd_9".into(),
+            tenant_id: "ten_a".into(),
+            name: "deploy-main".into(),
+            trust_source_id: "tsrc_1".into(),
+            profile: crate::persistence::registry::BindingProfile::GenericProduction,
+            claim_match_policy: [("aud", "x"), ("sub", "repo:o/r")]
+                .into_iter()
+                .map(|(claim, value)| (claim.to_owned(), value.to_owned()))
+                .collect(),
+            workload_principal_id: "wld_1".into(),
+            status: Status::Enabled,
+        };
+        let source_text = crate::persistence::registry::TrustSourceText {
+            source: TrustSource {
+                proof_bounds: serde_json::Map::new(),
+                ..source_row
+            },
+            proof_bounds: r#"{"n": [true], "ratio": 1.5, "max_age_s": 60}"#.into(),
+        };
+        let principal_binding_create = shared_operation_at(
+            "op_pbinding_1",
+            Some("ten_a"),
+            OperationKind::PrincipalBindingCreate,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::binding_plan::CreateBindingPlan::new(
+                    "crd_1",
+                    &new_binding,
+                    &source_text,
+                    &principal_row,
+                )
+                .unwrap()
+                .to_plan(),
+            ),
+        );
+        let principal_binding = crate::admin_http::objects::PrincipalBindingObject::from(
+            crate::persistence::registry::PrincipalBinding {
+                id: new_binding.id,
+                tenant_id: new_binding.tenant_id,
+                name: new_binding.name,
+                trust_source_id: new_binding.trust_source_id,
+                profile: new_binding.profile,
+                claim_match_policy: new_binding.claim_match_policy,
+                workload_principal_id: new_binding.workload_principal_id,
+                status: new_binding.status,
+                revision: 1,
+            },
+        );
         let principal_service = crate::admin_http::objects::PrincipalObject::try_from(
             crate::persistence::registry::Principal {
                 id: "svc_1".into(),
@@ -1470,6 +1530,14 @@ mod tests {
             (
                 "service_unrendered",
                 serde_json::to_string(&service_unrendered),
+            ),
+            (
+                "operation_principal_binding_create",
+                serde_json::to_string(&principal_binding_create),
+            ),
+            (
+                "principal_binding",
+                serde_json::to_string(&principal_binding),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");

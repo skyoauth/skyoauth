@@ -55,11 +55,12 @@
 //! `expected_revision` 0 for a create and `--expected-revision` for an
 //! update and a delete, its `plan` exactly the service's members of its
 //! kind ([`PrincipalBindingPlan::parse`]): a create's of the members sent,
-//! an update's of `binding_id` `--binding` and the members sent, a
-//! delete's of `binding_id` `--binding` and its binding at
-//! `--expected-revision`. Any other 2xx, or one of another shape, is
-//! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
-//! write may have been applied.
+//! with complete snapshots of a trust source and a workload principal of
+//! the `--tenant`; an update's of `binding_id` `--binding` and the members
+//! sent, never a disable-only one; a delete's of `binding_id` `--binding`
+//! and its binding of the `--tenant` at `--expected-revision`. Any other
+//! 2xx, or one of another shape, is [`RemoteError::WriteFailed`] with
+//! [`ReadFailure::Shape`]: exit 5, the write may have been applied.
 //!
 //! A create or full replace whose body the service never applies as sent
 //! ([`BindingBody::Unaccepted`]) is still sent
@@ -88,7 +89,8 @@ use super::{
     json::{self, Value},
     reads::{
         BINDING_PROFILES, MAX_ID_BYTES, Object, has_required_claims, is_claim_policy,
-        is_destination, is_planned_binding, is_stored_id,
+        is_destination, is_planned_binding, is_planned_trust_source, is_planned_workload_principal,
+        is_stored_id,
     },
     source_write::{Written, classified, is_integer, stored_successor, text},
 };
@@ -417,7 +419,7 @@ impl BindingWrite {
             && is_integer(value, "revision", 1)
             && is_integer(value, "expected_revision", expected)
             && text(value, "plan")
-                .and_then(|plan| PrincipalBindingPlan::parse(kind, plan))
+                .and_then(|plan| PrincipalBindingPlan::parse(kind, plan, self.tenant.as_str()))
                 .is_some_and(|plan| self.is_planned(&plan))
     }
 
@@ -557,12 +559,15 @@ fn holds(value: &Value, copied: &BindingCopied) -> bool {
 
 /// Whether `value`'s `claim_match_policy` is an object of exactly the
 /// claims of `sent`, each with its value: the service stores a map, so
-/// the claims may come in any order (no claim is sent twice).
+/// the claims may be sent in any order. Both sides are sorted byte-wise
+/// (`sent` once read, [`BindingCopied`]; the stored policy by the shape
+/// every caller checked first, [`is_claim_policy`]), so they are compared
+/// pairwise.
 fn holds_policy(value: &Value, sent: &[(String, String)]) -> bool {
     matches!(value.member("claim_match_policy"), Some(Value::Object(stored))
     if stored.len() == sent.len()
-        && sent.iter().all(|(claim, sent)| {
-            json::member_in(stored, claim).and_then(Value::as_str) == Some(sent.as_str())
+        && stored.iter().zip(sent).all(|((claim, stored), (sent_claim, sent))| {
+            claim == sent_claim && stored.as_str() == Some(sent.as_str())
         }))
 }
 
@@ -631,18 +636,24 @@ impl PrincipalBindingPlan {
     /// ([`is_destination`]), a `profile` of [`BINDING_PROFILES`], a
     /// `status` `enabled` or `disabled`, a `claim_match_policy` as the store
     /// keeps one ([`is_claim_policy`]) holding each claim its profile
-    /// requires ([`has_required_claims`]). A create's `trust_source` and
-    /// `workload_principal` are objects whose `id` is its
-    /// `trust_source_id` and `workload_principal_id` (their other members,
-    /// shown for review, are the approve's to compare with the stored
-    /// rows); an update's `changed` names some of [`CHANGE_MEMBERS`],
-    /// strictly increasing byte-wise, and its `prior` exactly those
-    /// members, each of its type and unlike its new value (the service
-    /// lists only the members that differ); a delete's `binding` is a
-    /// stored binding as the plan renders it ([`is_planned_binding`]), its
-    /// `id` the `binding_id`, `disabled` (the service queues the delete of
-    /// a disabled binding only). Else `None`, and for any other `kind`.
-    pub(super) fn parse(kind: &str, plan: &str) -> Option<Self> {
+    /// requires ([`has_required_claims`]). A create's `trust_source` is a
+    /// complete trust source snapshot as the plan renders it
+    /// ([`is_planned_trust_source`]: every member, of its type, its
+    /// `proof_bounds` the stored text), its `id` the `trust_source_id`, of
+    /// `tenant` (the operation's); its `workload_principal` a complete
+    /// principal snapshot ([`is_planned_workload_principal`]), its `id` the
+    /// `workload_principal_id`, of `tenant`, of kind `workload` (the
+    /// service selects no other: the approve compares both snapshots with
+    /// the stored rows, values unknown here); an update's `changed` names
+    /// some of [`CHANGE_MEMBERS`], strictly increasing byte-wise, and its
+    /// `prior` exactly those members, each of its type and unlike its new
+    /// value (the service lists only the members that differ), and is not
+    /// a disable-only update, which the service applies at once
+    /// ([`is_change`]); a delete's `binding` is a stored binding as the
+    /// plan renders it ([`is_planned_binding`]), its `id` the
+    /// `binding_id`, of `tenant`, `disabled` (the service queues the delete
+    /// of a disabled binding only). Else `None`, and for any other `kind`.
+    pub(super) fn parse(kind: &str, plan: &str, tenant: &str) -> Option<Self> {
         let members = json::parse(plan.as_bytes())?;
         let Value::Object(fields) = &members else {
             return None;
@@ -661,8 +672,15 @@ impl PrincipalBindingPlan {
                     && id("trust_source_id")
                     && id("workload_principal_id")
                     && is_mutable(fields)
-                    && names_its_row(get("trust_source"), get("trust_source_id"))
-                    && names_its_row(get("workload_principal"), get("workload_principal_id")),
+                    && matches!(
+                        (get("trust_source"), get("trust_source_id")),
+                        (Some(source), Some(id)) if is_planned_trust_source(source, tenant, id)
+                    )
+                    && matches!(
+                        (get("workload_principal"), get("workload_principal_id")),
+                        (Some(principal), Some(id))
+                            if is_planned_workload_principal(principal, tenant, id)
+                    ),
             ),
             BINDING_UPDATE_KIND => (
                 PlanKind::Update,
@@ -676,6 +694,7 @@ impl PrincipalBindingPlan {
                     && get("binding").is_some_and(|binding| {
                         is_planned_binding(binding)
                             && binding.member("id") == get("binding_id")
+                            && text(binding, "tenant_id") == Some(tenant)
                             && text(binding, "status") == Some("disabled")
                     }),
             ),
@@ -785,17 +804,13 @@ fn is_mutable(fields: &[(String, Value)]) -> bool {
         )
 }
 
-/// Whether `row` (a create plan's stored trust source or workload
-/// principal) is an object whose `id` is `id`, the plan's reference.
-fn names_its_row(row: Option<&Value>, id: Option<&Value>) -> bool {
-    matches!(row, Some(row @ Value::Object(_)) if id.is_some() && row.member("id") == id)
-}
-
 /// Whether an update plan's `changed` and `prior`, of the plan `fields`,
 /// are the service's: `changed` some of [`CHANGE_MEMBERS`], strictly
 /// increasing byte-wise; `prior` exactly those members in that order (its
 /// canonical order too), each of its type ([`is_member`]) and unlike the
-/// plan's new value.
+/// plan's new value; and not a disable-only update (`changed` empty or
+/// `status` alone, to `disabled`), which the service applies at once and
+/// never queues.
 fn is_change(fields: &[(String, Value)], changed: Option<&Value>, prior: Option<&Value>) -> bool {
     let (Some(Value::Array(changed)), Some(Value::Object(prior))) = (changed, prior) else {
         return false;
@@ -804,7 +819,14 @@ fn is_change(fields: &[(String, Value)], changed: Option<&Value>, prior: Option<
     let Some(names) = names else {
         return false;
     };
-    names.iter().all(|name| CHANGE_MEMBERS.contains(name))
+    // The service applies a disable-only update at once and never queues
+    // it: its `changed` empty or `status` alone, its new `status`
+    // `disabled` (`update_principal_binding`, `disable_only`).
+    let disable_only = names.iter().all(|name| *name == "status")
+        && matches!(json::member_in(fields, "status"),
+            Some(Value::String(status)) if status == "disabled");
+    !disable_only
+        && names.iter().all(|name| CHANGE_MEMBERS.contains(name))
         && names.windows(2).all(|pair| pair[0] < pair[1])
         && is_named(prior, &names)
         && prior.iter().all(|(name, value)| {

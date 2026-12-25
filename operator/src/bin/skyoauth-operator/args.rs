@@ -623,7 +623,9 @@ base64url), its expected_revision must equal --expected-revision (an
 integer from 0, in its shortest form), and its outcome must be pending,
 else the command exits 1 and the decision is not sent (as is any decision
 with --tenant of an operation of the instance's alone: a policy update,
-an egress allowlist create or enable, an operator write); a review that
+an egress allowlist create or enable, an operator write; and any
+decision without --tenant of a principal binding operation, a tenant's
+alone); a review that
 cannot be written is exit 3, the decision not sent. The second
 connection must show the server's same end-entity certificate, byte for
 byte, else exit 6 and nothing is sent on it; it reads the instance
@@ -641,7 +643,9 @@ revisions; for a role binding create or enable, the binding of the
 operation's plan, enabled, at the same revisions; for a principal binding
 create or update, the binding of the operation's plan, of the tenant, at
 the same revisions, and for its delete the binding as the plan holds it,
-at --expected-revision; else exit 5),
+at --expected-revision, each plan as the service writes it for the
+tenant (a create's with complete records of a trust source and a
+workload principal of the tenant); else exit 5),
 printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
@@ -1302,8 +1306,11 @@ deleted one the --binding as it was, at --expected-revision, disabled; or
 pending (202, never for disable), printed as a trust source write's: the
 operation of the --tenant of its kind (principal_binding_create, _update
 or _delete), its expected_revision 0 (create) or --expected-revision, its
-plan the service's members of its kind holding what was sent (a delete's:
-the --binding at --expected-revision); else exit 5. A file the server
+plan the service's members of its kind holding what was sent (a
+create's: with complete records of a trust source and a workload
+principal of the --tenant; an update's: never one that only disables,
+which the service applies at once; a delete's: the --binding of the
+--tenant at --expected-revision); else exit 5. A file the server
 refuses (a member left out, in another form or one it does not take, or
 a value it or its database refuses: a name empty, over 2048 bytes or
 holding a space or a control character, a profile other than

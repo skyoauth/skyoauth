@@ -22,7 +22,11 @@
 //!   of the catalogue is exit 1, `server_error` or a cut-off exit 5.
 //!
 //! The answers are built here, each a binding the service can store (a
-//! `generic_production` binding holds its required `sub`). Each test
+//! `generic_production` binding holds its required `sub`), but for the
+//! pending create, the service's own (`tests/fixtures/admin_bodies.v1.json`,
+//! `operation_principal_binding_create`: its plan's stored trust source and
+//! workload principal complete); a plan with those rows cut short, of
+//! another tenant or naming a service principal is never taken. Each test
 //! names, in a comment, the mutants it kills.
 
 use std::time::{Duration, Instant};
@@ -33,9 +37,12 @@ use skyoauth_operator::remote::{
     ServerName, Step, Waits, Written, write_binding,
 };
 
-use super::exchange::{
-    INSTANCE, OTHER_INSTANCE, Reply, Script, Seen, Server, TEST_WAIT, client, fixture, good_server,
-    kept_identity, response,
+use super::{
+    exchange::{
+        INSTANCE, OTHER_INSTANCE, Reply, Script, Seen, Server, TEST_WAIT, client, fixture,
+        good_server, kept_identity, response,
+    },
+    reads::shared_body,
 };
 
 const WAITS: Waits = Waits {
@@ -107,9 +114,9 @@ fn applied(object: &str) -> String {
 }
 
 /// A pending operation of `ten_a` of `kind` at `expected_revision`, its
-/// plan `plan` (no control character, no backslash).
+/// plan `plan` (no control character).
 fn operation(kind: &str, expected_revision: u32, plan: &str) -> String {
-    let plan = plan.replace('"', "\\\"");
+    let plan = plan.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "{{\"result\":\"pending\",\"operation\":{{\"id\":\"op_1\",\"tenant_id\":\"ten_a\",\
          \"actor_id\":\"adm_1\",\"kind\":\"{kind}\",\
@@ -119,9 +126,23 @@ fn operation(kind: &str, expected_revision: u32, plan: &str) -> String {
     )
 }
 
-/// The plan of [`CREATE_FILE`]'s pending create, the service's canonical
-/// text.
-const CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"id":"tsrc_1","revision":3},"trust_source_id":"tsrc_1","workload_principal":{"id":"wld_1","revision":2},"workload_principal_id":"wld_1"}"#;
+/// The service's own pending create of [`CREATE_FILE`]'s values: the
+/// shared fixture's (`tests/fixtures/admin_bodies.v1.json`,
+/// `operation_principal_binding_create`, its serializer's text), its plan
+/// with the stored trust source and workload principal complete.
+fn shared_create() -> String {
+    shared_body("operation_principal_binding_create")
+}
+
+/// The plan of [`shared_create`], its canonical text.
+fn create_plan() -> String {
+    let operation: serde_json::Value = serde_json::from_str(&shared_create()).unwrap();
+    operation["plan"].as_str().unwrap().to_owned()
+}
+
+/// A create's plan with its stored rows cut to their ids and revisions:
+/// one the service never writes and cannot approve.
+const ABBREVIATED_CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"id":"tsrc_1","revision":4},"trust_source_id":"tsrc_1","workload_principal":{"id":"wld_1","revision":1},"workload_principal_id":"wld_1"}"#;
 
 /// The plan of [`UPDATE_FILE`]'s pending update of `bnd_1`.
 const UPDATE_PLAN: &str = r#"{"binding_id":"bnd_1","changed":["claim_match_policy","name"],"claim_match_policy":{"sub":"s2"},"name":"deploy-2","prior":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main"},"profile":"generic_production","requester_credential_id":"crd_1","status":"enabled"}"#;
@@ -344,24 +365,25 @@ fn an_answer_is_the_binding_or_the_operation_of_the_write() {
             create(true),
             BINDING_CREATE_KIND,
             0,
-            CREATE_PLAN,
+            create_plan(),
             ("deploy-main", "deploy-maim"),
         ),
         (
             update(true),
             BINDING_UPDATE_KIND,
             3,
-            UPDATE_PLAN,
+            UPDATE_PLAN.to_owned(),
             (r#""sub":"s2""#, r#""sub":"s3""#),
         ),
         (
             delete(true),
             BINDING_DELETE_KIND,
             3,
-            DELETE_PLAN,
+            DELETE_PLAN.to_owned(),
             (r#""revision":3"#, r#""revision":2"#),
         ),
     ] {
+        let plan = plan.as_str();
         let wrote = write_answered(
             &write,
             response("202 Accepted", &operation(kind, expected, plan)),
@@ -383,6 +405,33 @@ fn an_answer_is_the_binding_or_the_operation_of_the_write() {
             let wrote = write_answered(&write, response("202 Accepted", &answer));
             assert_eq!(wrote.result.unwrap_err(), SHAPE, "{answer}");
         }
+    }
+    // The service's own pending create, byte for byte, is the create's; its
+    // plan with the stored rows cut short, or naming a service principal or
+    // a row of another tenant, is a plan the service never writes.
+    let shared = format!(r#"{{"result":"pending","operation":{}}}"#, shared_create());
+    let wrote = write_answered(&create(true), response("202 Accepted", &shared));
+    assert!(
+        matches!(wrote.result, Ok(Written::Pending(_))),
+        "{:?}",
+        wrote.result
+    );
+    let plan = create_plan();
+    for plan in [
+        ABBREVIATED_CREATE_PLAN.to_owned(),
+        plan.replace(r#""kind":"workload""#, r#""kind":"service""#),
+        plan.replace(
+            r#""tenant_id":"ten_a"},"workload_principal_id""#,
+            r#""tenant_id":"ten_b"},"workload_principal_id""#,
+        ),
+        plan.replace(
+            r#""tenant_id":"ten_a","token_review_endpoint""#,
+            r#""tenant_id":"ten_b","token_review_endpoint""#,
+        ),
+    ] {
+        let answer = operation(BINDING_CREATE_KIND, 0, &plan);
+        let wrote = write_answered(&create(true), response("202 Accepted", &answer));
+        assert_eq!(wrote.result.unwrap_err(), SHAPE, "{answer}");
     }
 }
 

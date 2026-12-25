@@ -546,6 +546,76 @@ pub(super) fn is_planned_binding(value: &Value) -> bool {
         if fits(members, &PLANNED_BINDING, &[]) && is_bound(members))
 }
 
+/// A trust source as a binding create's plan holds it
+/// (`service/src/operation/binding_plan.rs`, `trust_source_object`):
+/// [`TRUST_SOURCE`]'s members, their names sorted byte-wise as the plan's
+/// canonical text writes every object, its `id` and `tenant_id` stored IDs,
+/// its `proof_bounds` the stored JSON's text (a string, not an object) and
+/// its `revision` from 1, as the service reads it back (`read_trust_source`).
+const PLANNED_TRUST_SOURCE: [(&str, Kind); 21] = [
+    ("algorithms", Kind::TextsOrNull),
+    (
+        "assertion_profile",
+        Kind::OneOf(&["on_demand_jwt", "reusable_jwt", "projected_service_account"]),
+    ),
+    ("audiences", Kind::Texts),
+    ("ca_bundle_ref", Kind::TextOrNull),
+    ("ca_fingerprint", Kind::TextOrNull),
+    ("cluster_id", Kind::TextOrNull),
+    ("discovery_url", Kind::TextOrNull),
+    ("exact_issuer", Kind::Text),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("jwks_keyset_id", Kind::TextOrNull),
+    (
+        "kind",
+        Kind::OneOf(&["oidc_discovery", "uploaded_jwks", "kubernetes_token_review"]),
+    ),
+    ("name", Kind::Text),
+    ("proof_bounds", Kind::Text),
+    ("replay_mode", Kind::OneOf(&["reusable", "single_use"])),
+    ("review_timeout_ms", Kind::IntegerOrNull),
+    ("reviewer_credential_ref", Kind::TextOrNull),
+    ("revision", Kind::Positive),
+    ("stale_revocation_acknowledged", Kind::BoolOrNull),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("token_review_endpoint", Kind::TextOrNull),
+];
+
+/// A principal as a binding create's plan holds it
+/// (`service/src/operation/grant_plan.rs`, `principal_object`):
+/// [`PRINCIPAL`]'s members and kinds, their names sorted byte-wise.
+const PLANNED_PRINCIPAL: [(&str, Kind); 7] = [
+    ("created_at", Kind::Time),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("kind", Kind::OneOf(&["workload", "service"])),
+    ("name", Kind::PrincipalName),
+    ("revision", Kind::Positive),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+];
+
+/// Whether `value` is the trust source `id` of `tenant` as a binding
+/// create's plan holds it ([`PLANNED_TRUST_SOURCE`]: every member, of its
+/// type), the source the service selects for it, of the binding's tenant
+/// (`check_binding_references`, `service/src/admin/workload.rs`).
+pub(super) fn is_planned_trust_source(value: &Value, tenant: &str, id: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let pinned = [(TENANT_ID, &tenant), ("id", id)];
+    matches!(value, Value::Object(members) if fits(members, &PLANNED_TRUST_SOURCE, &pinned))
+}
+
+/// Whether `value` is the principal `id` of `tenant` as a binding create's
+/// plan holds it ([`PLANNED_PRINCIPAL`]: every member, of its type), a
+/// workload principal of the binding's tenant, the only one the service
+/// selects for it (`check_binding_references`).
+pub(super) fn is_planned_workload_principal(value: &Value, tenant: &str, id: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let workload = Value::String("workload".to_owned());
+    let pinned = [(TENANT_ID, &tenant), ("id", id), ("kind", &workload)];
+    matches!(value, Value::Object(members) if fits(members, &PLANNED_PRINCIPAL, &pinned))
+}
+
 /// The stored names of a principal binding's profile: the column's check
 /// (`service/migrations/0004_trust_binding_grant.sql` l.293-294), the
 /// service's `BindingProfile`.

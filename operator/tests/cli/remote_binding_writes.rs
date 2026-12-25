@@ -268,7 +268,7 @@ mod unix {
             Run,
             remote::{
                 ENDPOINT, INSTANCE, remote, remote_command,
-                unix::{Files, failed, tls_fixture},
+                unix::{Files, failed, shared, tls_fixture},
             },
         },
         remote::exchange::{
@@ -307,6 +307,18 @@ mod unix {
         response(status, &format!("{{\"error\":\"{code}\"}}"))
     }
 
+    /// The service's own pending create of [`CREATE_FILE`]'s values, as an
+    /// answer: the shared fixture's (`tests/fixtures/admin_bodies.v1.json`,
+    /// `operation_principal_binding_create`, its serializer's text), its
+    /// plan's stored trust source and workload principal complete.
+    fn queued_create() -> Vec<u8> {
+        let operation = shared("operation_principal_binding_create");
+        response(
+            "202 Accepted",
+            &format!(r#"{{"result":"pending","operation":{operation}}}"#),
+        )
+    }
+
     /// A pending answer of `ten_a` of `kind` at `expected_revision`, its
     /// plan `plan` (no control character, no backslash).
     fn queued(kind: &str, expected_revision: u32, plan: &str) -> Vec<u8> {
@@ -322,9 +334,6 @@ mod unix {
             ),
         )
     }
-
-    /// The plan of [`CREATE_FILE`]'s pending create.
-    const CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"id":"tsrc_1","revision":3},"trust_source_id":"tsrc_1","workload_principal":{"id":"wld_1","revision":2},"workload_principal_id":"wld_1"}"#;
 
     /// The plan of the pending delete of `bnd_1` at revision 3.
     const DELETE_PLAN: &str = r#"{"binding":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_1","name":"deploy-main","profile":"generic_production","revision":3,"status":"disabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"},"binding_id":"bnd_1","requester_credential_id":"crd_1"}"#;
@@ -584,12 +593,12 @@ mod unix {
             sent(&seen, &start, &body);
         }
         // A pending create and delete.
-        let (printed, _) = run(&CREATE, queued("principal_binding_create", 0, CREATE_PLAN));
+        let (printed, _) = run(&CREATE, queued_create());
         assert_eq!(printed.code, 0, "{printed:?}");
         assert!(
             printed.stdout.starts_with(
                 "result: pending, not applied: needs a distinct security_admin's approval\n\
-                 operation_id: \"op_1\"\n"
+                 operation_id: \"op_pbinding_1\"\n"
             ),
             "{printed:?}"
         );
@@ -766,8 +775,13 @@ mod unix {
                 vec![
                     "a pending principal_binding_create whose plan holds the values of this body",
                     "remote bindings list --json (the same --tenant), every page",
+                    "all equal, it holds what was sent (this write or another committed it)",
+                    "any differing, another write intervened (on this create's binding or \
+                     another's)",
                     "None is inconclusive",
                     "a repeat queues another operation whatever the name",
+                    "So in every case, before running this create again, get independent \
+                     confirmation",
                 ],
                 true,
             ),
@@ -782,8 +796,11 @@ mod unix {
                     "a pending principal_binding_update whose expected_revision is \
                      --expected-revision",
                     below,
-                    "past it with the values sent, it committed",
+                    "all equal, it holds what was sent (this write or another committed it, \
+                     perhaps another operator's equivalent proposal approved)",
+                    "any differing, another write intervened",
                     "no such binding, another write deleted it",
+                    "Run it again only with independent confirmation",
                 ],
                 true,
             ),
@@ -1034,11 +1051,7 @@ mod unix {
                 (write, answer, line)
             })
             .collect();
-        cases.push((
-            &CREATE,
-            queued("principal_binding_create", 0, CREATE_PLAN),
-            QUEUED_CREATE,
-        ));
+        cases.push((&CREATE, queued_create(), QUEUED_CREATE));
         cases.push((
             &json_delete,
             queued("principal_binding_delete", 3, DELETE_PLAN),

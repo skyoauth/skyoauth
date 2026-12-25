@@ -861,8 +861,11 @@ short disable; a delete sends `{"expected_revision":N}` (a `DELETE`).
 Every create, delete and update but a disable-only one widens access:
 without `--acknowledge-widening` the service refuses it
 (`widening_not_acknowledged`); with it, the write is applied or left
-pending for a distinct `security_admin`'s approval. A disable is applied
-at once and takes no flag. A body the service refuses is still sent, and
+pending for a distinct `security_admin`'s approval (a pending create's
+plan must hold complete records of its trust source and workload
+principal of the `--tenant`, else exit 5; a decision on a binding
+operation needs its `--tenant`). A disable is applied at once and takes
+no flag. A body the service refuses is still sent, and
 a success to it is exit 5. A create has no idempotency key and a pending
 create reads no name, so a repeat can queue a second operation or, once
 the first binding's name has changed, make a second binding: a binding

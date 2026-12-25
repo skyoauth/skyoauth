@@ -4156,15 +4156,18 @@ const fn binding_reconcile(write: &BindingWriteFlags, short: bool) -> &'static s
             ),
             "Then read the tenant's bindings with ",
             bindings_listed!(),
-            ": a binding whose name equals the body's name as a JSON string, with the body's \
-             other values, may be this create's or another write's (the list does not show \
-             which): do not run this create again; with other values, another write made it: \
-             review before writing. None is inconclusive: an update can have given another name \
-             to a binding this create made, or a delete removed it (the list shows no history), \
-             and a create left pending reads no name, so a repeat queues another operation \
-             whatever the name; so get independent confirmation outside this command (from the \
-             tenant's other operators and approvers) that no binding was created and no \
-             operation queued by this write.",
+            ": a binding whose name equals the body's name as a JSON string may be this \
+             create's or another write's (the list shows neither which nor its history); compare \
+             its profile and status with the body's as JSON strings and its claim_match_policy \
+             with the body's as an object of strings (the same claims and values, in any order): \
+             all equal, it holds what was sent (this write or another committed it): do not run \
+             this create again; any differing, another write intervened (on this create's \
+             binding or another's): review before writing. None is inconclusive: an update can \
+             have given another name to a binding this create made, or a delete removed it, and \
+             a create left pending reads no name, so a repeat queues another operation whatever \
+             the name. So in every case, before running this create again, get independent \
+             confirmation outside this command (from the tenant's other operators and approvers) \
+             that no binding was created and no operation queued by this write.",
             unqueued!("a pending create leaves no binding")
         ),
         BindingWriteFlags::Update { .. } if short => BINDING_DISABLE_RECONCILE,
@@ -4200,9 +4203,14 @@ const fn binding_reconcile(write: &BindingWriteFlags, short: bool) -> &'static s
              --binding): its revision still --expected-revision with no equivalent proposal \
              means the update had not applied when read; ",
             binding_below!("update"),
-            "; past it with the values sent, it committed: do not run it again; past it with \
-             other values, another write intervened: review before writing; no such binding, \
-             another write deleted it: review before writing.",
+            "; past it, compare its name, profile and status with the body's as JSON strings and \
+             its claim_match_policy with the body's as an object of strings (the same claims and \
+             values, in any order): all equal, it holds what was sent (this write or another \
+             committed it, perhaps another operator's equivalent proposal approved): do not run \
+             it again; any differing, another write intervened: review before writing; no such \
+             binding, another write deleted it: review before writing. Run it again only with \
+             independent confirmation outside this command (from the tenant's other operators \
+             and approvers) that this write neither applied nor queued the update.",
             unqueued!("a pending update leaves the revision unchanged")
         ),
         BindingWriteFlags::Delete {
