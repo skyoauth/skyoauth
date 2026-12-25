@@ -3559,9 +3559,8 @@ fn principal_written(
 }
 
 /// A service identity write: the credential files, then (a create, an
-/// update) the `--body` file, read and checked as a resource server's (one
-/// that leaves no room for the update that enables it is exit 3, nothing
-/// sent), then the instance read and the write on one connection; its
+/// update) the `--body` file, read and checked as a resource server's,
+/// then the instance read and the write on one connection; its
 /// answer printed as a resource server write's, the applied service
 /// identity as `get` prints it.
 pub fn run_service_write(flags: &RemoteServiceWrite) -> Outcome {
@@ -3816,22 +3815,26 @@ fn service_written(write: &ServiceWriteFlags, sent: &ServiceWrite, error: Remote
         (ServiceWriteFlags::Create { .. }, RemoteError::Refused("conflict"))
             if sent.sends_audiences() =>
         {
-            "a service identity or a service principal of the tenant holds the body's name \
-             already, enabled or not (a name is unique among each), or an audience the body \
+            "a service identity of the tenant, or a principal of the tenant of kind service, \
+             holds the body's name already, enabled or not (a name is unique among the tenant's \
+             service identities and among its principals of one kind), or an audience the body \
              lists is not assigned to the tenant, is assigned by a disabled assignment, or is \
-             listed twice: look for the name in remote services list --json and remote \
-             principals list --json (the same --tenant, every page), comparing each name with the \
-             body's as a JSON string, and for each audience's assignment in remote \
+             listed twice: look for the name in remote services list --json and, among the \
+             principals of kind service, in remote principals list --json (the same --tenant, \
+             every page), comparing each name with the body's as a JSON string, and for each \
+             audience's assignment in remote \
              tenant-assignments list --json (--resource-server set to the audience, every page), \
              comparing each tenant_id with --tenant as a JSON string and reading its status: the \
              service holding the name now does not show which write created it"
         }
         (ServiceWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
-            "a service identity or a service principal of the tenant holds the body's name \
-             already, enabled or not (a name is unique among each); if an earlier create may have \
-             committed, look for it in remote services list --json and remote principals list \
-             --json (the same --tenant, every page), comparing each name with the body's as a \
-             JSON string: the service holding the name now does not show which write created it"
+            "a service identity of the tenant, or a principal of the tenant of kind service, \
+             holds the body's name already, enabled or not (a name is unique among the tenant's \
+             service identities and among its principals of one kind); if an earlier create may \
+             have committed, look for it in remote services list --json and, among the \
+             principals of kind service, in remote principals list --json (the same --tenant, \
+             every page), comparing each name with the body's as a JSON string: the service \
+             holding the name now does not show which write created it"
         }
         (ServiceWriteFlags::Update { .. }, RemoteError::Refused("conflict")) if !short => {
             "another service identity of the tenant holds the body's name, enabled or not: find \

@@ -9,9 +9,9 @@
 //! write, `--expected-revision` but for a create), no
 //! `--acknowledge-widening`, a stored `--expected-revision`, the write
 //! class's shortest waits, and the help. Unix: the `--body` file's
-//! refusals before any connection (3 for the file, or for a body that
-//! leaves no room for the update that enables it, 1 for its syntax, 2 for
-//! a member a flag gives); against `exchange`'s in-process TLS server,
+//! refusals before any connection (3 for the file or a body over the
+//! route's 64 KiB bound, 1 for its syntax, 2 for a member a flag gives);
+//! against `exchange`'s in-process TLS server,
 //! each write's exact request, the applied service and `result: applied`
 //! (`--json` too); a 202 exit 5; each refusal's hint; each unknown
 //! outcome's reconcile; an answer of another service or state exit 5; a
@@ -312,10 +312,9 @@ fn the_help_shows_the_service_writes() {
         "remote services create, update, disable, audiences add and audiences\nremove write a \
          service identity of --tenant (required) over one\nconnection, as principal writes do.",
         "disable sends exactly\n{\"status\":\"disabled\",\"expected_revision\":N} to --service.",
-        "The service has no short enable, so a disabled service is enabled\nby an update that \
-         carries its name, max_scopes and\nmax_resource_constraints back",
-        "(written with no whitespace, the fewest escapes and each number in its\nshortest form, \
-         at --expected-revision 2^63 - 1) is exit 3, nothing sent;",
+        "The service has no short enable: a disabled service is enabled by\nan update with \
+         status enabled, which may change its name, max_scopes and\nmax_resource_constraints at \
+         once.",
         "None is\never gated, and none takes --acknowledge-widening.",
         "is sent all the same, and a 2xx to it is exit 5, as is any\nother unknown outcome of it \
          (check the file before writing again).",
@@ -724,27 +723,11 @@ mod unix {
     /// An update's file whose constraints hold a string to pad, disabling.
     const UPDATE_PADDED: &str = r#"{"name":"billing","max_scopes":[],"max_resource_constraints":{"p":"PAD"},"status":"disabled"}"#;
 
-    /// The refusal of a body that leaves no room for the update that
-    /// enables it.
-    fn no_room(command: &str) -> Run {
-        failed(
-            3,
-            &format!(
-                "remote services {command}: --body: an update that sends back the file's name, \
-                 max_scopes and max_resource_constraints (the one way to enable a disabled \
-                 service) could be larger than 65536 bytes even with no whitespace, so a service \
-                 written so could not be enabled again with these values once disabled"
-            ),
-        )
-    }
-
     // Mutants: a `--body` file's syntax fault sent, or not exit 1; a member
     // a flag gives (`expected_revision` on an update,
     // `acknowledge_widening` on any) sent, or not exit 2; a file over 64
-    // KiB read, or with the appended revision over it sent; a create, or
-    // an update that disables, whose values the update enabling it could
-    // not carry within 64 KiB sent, or not exit 3; that rule applied to an
-    // update that enables, or to a body that leaves room.
+    // KiB read, or with the appended revision over it sent; a body the
+    // service takes refused under that bound, or not sent whole.
     #[test]
     fn a_body_the_client_refuses_is_never_sent() {
         let with = |write: &Write<'static>, body: &'static str| Write {
@@ -820,38 +803,33 @@ mod unix {
                  larger than 65536 bytes"
             )
         );
-        // A create grows by 15 bytes into its widest update (its audiences
-        // out, `"expected_revision":9223372036854775807` in), a disabling
-        // update by 39.
-        let crowded = padded(CREATE_PADDED, cap - 14);
-        let crowded_update = padded(UPDATE_PADDED, cap - 38);
-        for (write, body, command) in [
-            (&CREATE, &crowded, "create"),
-            (&UPDATE, &crowded_update, "update"),
+        // A body the service takes, as large as the bound lets it be, is
+        // sent whole: a create of 65536 bytes, and an update of 65536 with
+        // `,"expected_revision":1` (22 bytes) appended, disabling or not.
+        let create = padded(CREATE_PADDED, cap);
+        let disabling = padded(UPDATE_PADDED, cap - 22);
+        let enabling = padded(
+            &UPDATE_PADDED.replace(r#""disabled""#, r#""enabled""#),
+            cap - 22,
+        );
+        for (write, body, whole) in [
+            (&CREATE, &create, create.clone()),
+            (&UPDATE, &disabling, with_revision(&disabling, "1")),
+            (&UPDATE, &enabling, with_revision(&enabling, "1")),
         ] {
-            let run = refused(&Write {
-                body: Some(body),
-                ..*write
-            });
-            assert_eq!(run, no_room(command), "{command}");
-        }
-        // One byte less, each leaves room; an update that enables is held
-        // to its own body only: each is sent.
-        let roomy = padded(CREATE_PADDED, cap - 15);
-        let roomy_update = padded(UPDATE_PADDED, cap - 39);
-        let enabling = crowded_update.replace(r#""disabled""#, r#""enabled""#);
-        for (write, body) in [
-            (&CREATE, &roomy),
-            (&UPDATE, &roomy_update),
-            (&UPDATE, &enabling),
-        ] {
+            assert_eq!(whole.len(), cap);
             let write = Write {
                 body: Some(body),
                 ..*write
             };
             let (printed, seen) = run(&write, error("400 Bad Request", "invalid_request"));
             assert_eq!(printed.code, 1, "{printed:?}");
-            assert_eq!(seen.requests.len(), 2);
+            let start = if write.command == "create" {
+                format!("POST {SERVICES} HTTP/1.1\r\n")
+            } else {
+                format!("PATCH {SERVICES}/svc_1 HTTP/1.1\r\n")
+            };
+            sent(&seen, &start, &whole);
         }
     }
 
@@ -910,24 +888,28 @@ mod unix {
     // 5 or 6; another instance written to.
     #[test]
     fn each_refusal_of_a_service_write_has_its_exit_and_hint() {
-        let create_conflict = "a service identity or a service principal of the tenant holds the \
-                               body's name already, enabled or not (a name is unique among \
-                               each), or an audience the body lists is not assigned to the \
-                               tenant, is assigned by a disabled assignment, or is listed twice: \
-                               look for the name in remote services list --json and remote \
-                               principals list --json (the same --tenant, every page), comparing \
-                               each name with the body's as a JSON string, and for each \
+        let create_conflict = "a service identity of the tenant, or a principal of the tenant of \
+                               kind service, holds the body's name already, enabled or not (a \
+                               name is unique among the tenant's service identities and among \
+                               its principals of one kind), or an audience the body lists is not \
+                               assigned to the tenant, is assigned by a disabled assignment, or \
+                               is listed twice: look for the name in remote services list --json \
+                               and, among the principals of kind service, in remote principals \
+                               list --json (the same --tenant, every page), comparing each name \
+                               with the body's as a JSON string, and for each \
                                audience's assignment in remote tenant-assignments list --json \
                                (--resource-server set to the audience, every page), comparing \
                                each tenant_id with --tenant as a JSON string and reading its \
                                status: the service holding the name now does not show which \
                                write created it";
-        let named_conflict = "a service identity or a service principal of the tenant holds the \
-                              body's name already, enabled or not (a name is unique among each); \
-                              if an earlier create may have committed, look for it in remote \
-                              services list --json and remote principals list --json (the same \
-                              --tenant, every page), comparing each name with the body's as a \
-                              JSON string: the service holding the name now does not show which \
+        let named_conflict = "a service identity of the tenant, or a principal of the tenant of \
+                              kind service, holds the body's name already, enabled or not (a \
+                              name is unique among the tenant's service identities and among its \
+                              principals of one kind); if an earlier create may have committed, \
+                              look for it in remote services list --json and, among the \
+                              principals of kind service, in remote principals list --json (the \
+                              same --tenant, every page), comparing each name with the body's as \
+                              a JSON string: the service holding the name now does not show which \
                               write created it";
         let update_conflict = "another service identity of the tenant holds the body's name, \
                                enabled or not: find it in remote services list --json (the same \

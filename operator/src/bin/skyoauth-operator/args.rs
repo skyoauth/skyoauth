@@ -1176,13 +1176,9 @@ add sends {\"resource_server_id\":R,\"expected_revision\":N} (POST to the
 service's audiences), R the --resource-server, and audiences remove sends
 {\"expected_revision\":N} to the --resource-server of the service's
 audiences (DELETE). --body is read and sent as for a resource server
-write. The service has no short enable, so a disabled service is enabled
-by an update that carries its name, max_scopes and
-max_resource_constraints back: a create, or an update with status
-disabled, whose values that update could not carry within 65536 bytes
-(written with no whitespace, the fewest escapes and each number in its
-shortest form, at --expected-revision 2^63 - 1) is exit 3, nothing sent;
-an update with status enabled is held to its own body only. --tenant,
+write. The service has no short enable: a disabled service is enabled by
+an update with status enabled, which may change its name, max_scopes and
+max_resource_constraints at once. --tenant,
 --service and --resource-server are IDs as --after is;
 --expected-revision is from 1 (0: exit 2, before any connection). None is
 ever gated, and none takes --acknowledge-widening. The answer must be 201

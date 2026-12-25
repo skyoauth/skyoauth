@@ -1337,121 +1337,48 @@ fn a_service_body_127_deep_is_read_on_a_256_kib_stack() {
     assert_eq!(service_nested(127).matches(['{', '[']).count(), 130);
 }
 
-// Mutants: a number's shortest form miscounted (its sign, a dot, an
-// exponent, its zeros); an integer the reader keeps whole counted in
-// another form; the file's form not taken when shorter.
-#[test]
-fn a_number_is_counted_in_its_shortest_form() {
-    for (text, shortest) in [
-        ("0", 1),
-        ("-7", 2),
-        ("18446744073709551615", 20),
-        ("100000", 6),
-        ("1e2", 3),
-        ("100.0", 3),
-        ("1.0E+2", 3),
-        ("0.5", 3),
-        ("-0.5", 4),
-        ("5e-1", 3),
-        ("0.000001", 4),
-        ("1234.5", 6),
-        ("123e4", 5),
-        ("1.23e6", 5),
-        ("-0", 2),
-        ("-0.0", 4),
-        ("1e300", 5),
-        // Read as 1.8446744073709552e19: `18446744073709552e3`.
-        ("18446744073709551616", 19),
-        ("1e-400", 3),
-    ] {
-        assert_eq!(number_len(text), shortest, "{text}");
-    }
-}
-
-/// A service create's file of `name`, the scopes `["read"]`, the
-/// constraints `{"p":"<pad>"}`, no audiences and `status`.
-fn service_padded(name: &str, pad: usize, status: &str) -> String {
-    format!(
-        r#"{{"name":"{name}","max_scopes":["read"],"max_resource_constraints":{{"p":"{}"}},"resource_server_ids":[],"status":"{status}"}}"#,
-        "x".repeat(pad)
-    )
-}
-
-// Mutants: the room check off (a create or disabling update left with no
-// enable), off by one, counting the file's whitespace or its escapes as
-// written, or the revision's width at the flag's; an enabling update or
-// the short disable held to it.
-#[test]
-fn a_service_body_leaves_room_for_the_update_that_enables_it() {
-    let copied_of = |file: &str| match service_create_body(file.as_bytes()) {
-        Ok((_, ServiceBody::Copied(copied))) => copied,
-        other => panic!("{other:?}"),
+/// A service create's file of the scopes `["read"]`, the constraints
+/// `{"p":"<pad>"}`, no audiences and `status`, `bytes` long in all.
+fn service_padded(bytes: usize, status: &str) -> String {
+    let frame = |pad: usize| {
+        format!(
+            r#"{{"name":"n","max_scopes":["read"],"max_resource_constraints":{{"p":"{}"}},"resource_server_ids":[],"status":"{status}"}}"#,
+            "x".repeat(pad)
+        )
     };
-    // The widest update of the padding 0, and the padding that fills the
-    // bound exactly.
-    let base = widest_update(&copied_of(&service_padded("n", 0, "enabled")));
-    assert_eq!(
-        base,
-        r#"{"name":"n","max_scopes":["read"],"max_resource_constraints":{"p":""},"status":"enabled","expected_revision":9223372036854775807}"#.len()
-    );
-    let fill = MAX_BODY_BYTES - base;
-    let fits = service_padded("n", fill, "enabled");
+    frame(bytes - frame(0).len())
+}
+
+// Mutants: a service body held to another bound than the route's 64 KiB
+// (off by one, or the update's appended revision not counted), or a body
+// the service takes refused under it.
+#[test]
+fn a_service_body_is_held_to_the_routes_bound_only() {
+    let fits = service_padded(MAX_BODY_BYTES, "disabled");
     assert!(matches!(
         service_create_body(fits.as_bytes()),
-        Ok((_, ServiceBody::Copied(_)))
+        Ok((body, ServiceBody::Copied(_))) if body == fits.as_bytes()
     ));
-    let over = service_padded("n", fill + 1, "enabled");
+    let over = service_padded(MAX_BODY_BYTES + 1, "disabled");
     assert_eq!(
         service_create_body(over.as_bytes()),
-        Err(BodyError::NoRoomToEnable(MAX_BODY_BYTES))
+        Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
     );
-    // The file's whitespace and escapes are not counted as written: `\u0078`
-    // as `x`, `\/` as `/`; a control character as its fewest bytes.
-    let spaced = fits.replacen("xx", r"\u0078\/", 1).replacen(',', " ,\n", 2);
-    assert_eq!(widest_update(&copied_of(&spaced)), MAX_BODY_BYTES);
-    let pad = r#""p":"x"#;
-    let tab = service_padded("n", fill - 1, "enabled").replacen(pad, r#""p":"\t"#, 1);
-    assert_eq!(widest_update(&copied_of(&tab)), MAX_BODY_BYTES);
-    let control = service_padded("n", fill - 5, "enabled").replacen(pad, r#""p":"\u0001"#, 1);
-    assert_eq!(widest_update(&copied_of(&control)), MAX_BODY_BYTES);
-    // An update: a disabling one held to the bound, an enabling one to its
-    // own body only.
-    let without_audiences = |file: &str| file.replace(r#","resource_server_ids":[]"#, "");
+    // An update, `,"expected_revision":4` appended: 22 bytes.
+    let update = |bytes: usize, status: &str| {
+        service_padded(bytes + 25, status).replace(r#","resource_server_ids":[]"#, "")
+    };
     let revision = revision("4").unwrap();
-    assert_eq!(
-        service_update_body(
-            without_audiences(&service_padded("n", fill + 1, "disabled")).as_bytes(),
-            revision
-        )
-        .map(|_| ()),
-        Err(BodyError::NoRoomToEnable(MAX_BODY_BYTES))
-    );
-    assert!(
-        service_update_body(
-            without_audiences(&service_padded("n", fill, "disabled")).as_bytes(),
-            revision
-        )
-        .is_ok()
-    );
-    assert!(matches!(
-        service_update_body(
-            without_audiences(&service_padded("n", fill + 1, "enabled")).as_bytes(),
-            revision
-        ),
-        Ok((_, ServiceBody::Copied(_)))
-    ));
-    // A body the service refuses is sent whatever its size.
-    let refused = over.replace(r#""status":"enabled""#, r#""status":"x""#);
-    assert!(matches!(
-        service_create_body(refused.as_bytes()),
-        Ok((_, ServiceBody::Unaccepted))
-    ));
-    assert_eq!(
-        BodyError::NoRoomToEnable(MAX_BODY_BYTES).to_string(),
-        "--body: an update that sends back the file's name, max_scopes and \
-         max_resource_constraints \
-         (the one way to enable a disabled service) could be larger than 65536 bytes even with \
-         no whitespace, so a service written so could not be enabled again with these values once \
-         disabled"
-    );
+    for status in ["enabled", "disabled"] {
+        let fits = update(MAX_BODY_BYTES - 22, status);
+        let (body, read) = service_update_body(fits.as_bytes(), revision).unwrap();
+        assert_eq!(body.len(), MAX_BODY_BYTES, "{status}");
+        assert!(matches!(read, ServiceBody::Copied(_)), "{status}");
+        let over = update(MAX_BODY_BYTES - 21, status);
+        assert_eq!(
+            service_update_body(over.as_bytes(), revision).map(|_| ()),
+            Err(BodyError::TooLarge(MAX_BODY_BYTES)),
+            "{status}"
+        );
+    }
 }

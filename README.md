@@ -841,10 +841,9 @@ audiences, or `{"status":"disabled"}` alone, the short disable); a
 disable sends the short disable; `audiences add` and `audiences remove`
 add or remove a `--resource-server` (a `DELETE`) at an
 `--expected-revision`. A body the service refuses is still sent, and a
-success to it is exit 5. Since the one way to enable a disabled service
-is an update carrying its name, scopes and constraints back, a create or
-an update to `disabled` whose values that update could not carry within
-the service's 64 KiB body is exit 3, nothing sent. After an unknown
+success to it is exit 5. There is no short enable: an update to
+`enabled` enables a disabled service, and may change its name, scopes and
+constraints at once. After an unknown
 create, a service or a service principal of that name means the name is
 held (do not run it again), and none is reconciled by reviewing the list
 with independent confirmation. Two narrowings (Unix

@@ -113,12 +113,6 @@ pub enum BodyError {
     /// The file itself is larger than the route's cap, the bytes held,
     /// checked before it is scanned (whoever read it): exit 3.
     FileTooLarge(usize),
-    /// A service identity's create or disabling full replace (S10b-7) fits
-    /// the route's cap, the bytes held, but the widest update that carries
-    /// its `name`, `max_scopes` and `max_resource_constraints` back would
-    /// not (written with no whitespace, the fewest escapes and each number
-    /// in its shortest form, `disabled`, at revision 2^63 - 1): exit 3.
-    NoRoomToEnable(usize),
 }
 
 impl fmt::Display for BodyError {
@@ -148,13 +142,6 @@ impl fmt::Display for BodyError {
                 "with the members its flags add, the body is larger than {cap} bytes"
             ),
             Self::FileTooLarge(cap) => write!(f, "the file is larger than {cap} bytes"),
-            Self::NoRoomToEnable(cap) => write!(
-                f,
-                "an update that sends back the file's name, max_scopes and \
-                 max_resource_constraints (the one way to enable a disabled service) could be \
-                 larger than {cap} bytes even with no whitespace, so a service written so could \
-                 not be enabled again with these values once disabled"
-            ),
         }
     }
 }
@@ -708,9 +695,6 @@ pub(crate) const MAX_SERVICE_AUDIENCES: usize = 1_024;
 /// (`serde_json`'s recursion limit of 128 refuses the 128th).
 const SERVICE_READ_DEPTH: usize = MAX_BODY_DEPTH - 1;
 
-/// The widest `expected_revision` an update can send: 2^63 - 1, 19 digits.
-const WIDEST_REVISION: i64 = i64::MAX;
-
 /// What a service identity write's `--body` file sends, as the service
 /// reads it (S10b-7).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,32 +744,25 @@ pub(crate) struct ServiceCopied {
 /// of it ([`ServiceBody::Copied`] or [`ServiceBody::Unaccepted`]).
 ///
 /// The service has no short enable: a disabled service identity is enabled
-/// by a full replace, which carries its `name`, `max_scopes` and
-/// `max_resource_constraints` back. So a body the service takes is refused
-/// here when the widest such update could not fit the route's bound
-/// ([`widest_update`]), or a service written so could not be enabled again
-/// with those values once disabled.
+/// by a full replace, which may carry any name, `max_scopes` and
+/// `max_resource_constraints` with it, so no value a create sends can leave
+/// a service that cannot be enabled again; the body is held to the route's
+/// bound only.
 ///
 /// # Errors
 ///
-/// [`BodyError`]: the file is not sent; [`BodyError::NoRoomToEnable`] for
-/// a body that leaves no room for that update.
+/// [`BodyError`]: the file is not sent.
 pub(crate) fn service_create_body(file: &[u8]) -> Result<(Vec<u8>, ServiceBody), BodyError> {
     let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, false)?;
     let read = service_body(file, &members, &SERVICE_CREATE_MEMBERS);
-    if let ServiceBody::Copied(copied) = &read {
-        room_to_enable(copied)?;
-    }
     Ok((body, read))
 }
 
 /// [`service_create_body`] for a service identity update,
 /// `"expected_revision":N` appended; the short disable is
 /// [`ServiceBody::ShortDisable`], any other body read as a full replace
-/// (`resource_server_ids` is not among its members). A full replace that
-/// disables is held to the widest update as a create is; one that enables
-/// is held to its own body only, so that the enable of stored values its
-/// body fits is never refused here.
+/// (`resource_server_ids` is not among its members), held to the route's
+/// bound only, as a create is.
 ///
 /// # Errors
 ///
@@ -802,11 +779,6 @@ pub(crate) fn service_update_body(
     } else {
         service_body(file, &members, &SERVICE_UPDATE_MEMBERS)
     };
-    if let ServiceBody::Copied(copied) = &read
-        && copied.status == "disabled"
-    {
-        room_to_enable(copied)?;
-    }
     Ok((body, read))
 }
 
@@ -878,42 +850,6 @@ fn service_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opt
     })
 }
 
-/// The bytes of the widest full replace that carries `copied`'s `name`,
-/// `max_scopes` and `max_resource_constraints` back: `{"name":...,
-/// "max_scopes":...,"max_resource_constraints":...,"status":"enabled",
-/// "expected_revision":9223372036854775807}`, each value written with no
-/// whitespace, each string with the fewest escapes JSON allows (only `"`,
-/// `\` and the control characters escaped, each as `\n` and the like where
-/// JSON has a short escape, else as `\u00XX`) and each number as short as
-/// the service reads it the same ([`number_len`]): the smallest body that
-/// update can send.
-fn widest_update(copied: &ServiceCopied) -> usize {
-    const FRAME: &str = "{\"name\":,\"max_scopes\":,\"max_resource_constraints\":,\"status\":\
-                         \"enabled\",\"expected_revision\":}";
-    let scopes = Value::Array(
-        copied
-            .max_scopes
-            .iter()
-            .map(|scope| Value::String(scope.clone()))
-            .collect(),
-    );
-    FRAME.len()
-        + WIDEST_REVISION.to_string().len()
-        + string_len(&copied.name)
-        + encoded_len(&scopes)
-        + encoded_len(&copied.max_resource_constraints)
-}
-
-/// [`BodyError::NoRoomToEnable`] when [`widest_update`] of `copied` is over
-/// [`MAX_BODY_BYTES`].
-fn room_to_enable(copied: &ServiceCopied) -> Result<(), BodyError> {
-    if widest_update(copied) > MAX_BODY_BYTES {
-        Err(BodyError::NoRoomToEnable(MAX_BODY_BYTES))
-    } else {
-        Ok(())
-    }
-}
-
 /// The integer the number written `text` is, when the service's reader
 /// (`serde_json` without `arbitrary_precision`) keeps it whole: written
 /// with no fraction and no exponent, and from 0 to 2^64 - 1 or from -2^63
@@ -930,87 +866,6 @@ pub(crate) fn whole_number(text: &str) -> Option<i128> {
         u64::try_from(integer).is_ok()
     };
     kept.then_some(integer)
-}
-
-/// The fewest bytes of a JSON number the service reads as it reads the
-/// number written `text` (of a file that passed [`Scanner::service_value`]):
-/// an integer it keeps whole ([`whole_number`]) as written (JSON writes an
-/// integer one way, and any other form is read as a binary64); any other
-/// as the shortest of the file's text and the forms with the fewest
-/// significant digits that read back as the same binary64 (`d.ddde-5`,
-/// `ddde-7`, `0.0000ddd`, `ddd.dd`, `ddd00.0`).
-fn number_len(text: &str) -> usize {
-    if whole_number(text).is_some() {
-        return text.len();
-    }
-    let Ok(value) = text.parse::<f64>() else {
-        return text.len();
-    };
-    // Rust's `{:e}` writes the fewest digits that read back as the value.
-    let scientific = format!("{:e}", value.abs());
-    let Some((mantissa, exponent)) = scientific.split_once('e') else {
-        return text.len();
-    };
-    let Ok(exponent) = exponent.parse::<i64>() else {
-        return text.len();
-    };
-    let digits =
-        i64::try_from(mantissa.bytes().filter(u8::is_ascii_digit).count()).unwrap_or(i64::MAX / 4);
-    let written = |number: i64| i64::try_from(number.to_string().len()).unwrap_or(i64::MAX / 4);
-    // The value is `ddd` times ten to `scale`.
-    let scale = exponent - (digits - 1);
-    let positional = if scale >= 0 {
-        digits + scale + 2
-    } else if -scale < digits {
-        digits + 1
-    } else {
-        2 - scale
-    };
-    let undotted = digits + 1 + written(scale);
-    let dotted = if digits > 1 {
-        digits + 2 + written(exponent)
-    } else {
-        undotted
-    };
-    let shortest = positional.min(undotted).min(dotted);
-    let sign = usize::from(value.is_sign_negative());
-    usize::try_from(shortest).map_or(text.len(), |shortest| (shortest + sign).min(text.len()))
-}
-
-/// The bytes of `value` written with no whitespace, each string as
-/// [`string_len`] counts it, each number as [`number_len`] counts it.
-fn encoded_len(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(true) => 4,
-        Value::Bool(false) => 5,
-        Value::Number(text) => number_len(text),
-        Value::String(text) => string_len(text),
-        Value::Array(elements) => {
-            2 + elements.iter().map(encoded_len).sum::<usize>() + elements.len().saturating_sub(1)
-        }
-        Value::Object(members) => {
-            2 + members
-                .iter()
-                .map(|(name, value)| string_len(name) + 1 + encoded_len(value))
-                .sum::<usize>()
-                + members.len().saturating_sub(1)
-        }
-    }
-}
-
-/// The bytes of `text` as a JSON string with the fewest escapes: its
-/// quotes, `"` and `\` as two bytes each, a control character as two
-/// (`\b`, `\f`, `\n`, `\r`, `\t`) or six (`\u00XX`), any other character
-/// as its UTF-8.
-fn string_len(text: &str) -> usize {
-    2 + text
-        .chars()
-        .map(|character| match character {
-            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
-            '\0'..='\u{1f}' => 6,
-            other => other.len_utf8(),
-        })
-        .sum::<usize>()
 }
 
 /// The members of a keyset version create's body that the service copies

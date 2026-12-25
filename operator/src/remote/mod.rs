@@ -213,12 +213,10 @@
 //!   create`, `update`, `disable`, `audiences add` and `audiences remove`,
 //!   a [`ServiceWrite`]), one connection and one rule as
 //!   [`write_checker`]'s: a create's or an update's `--body` file read and
-//!   checked as a resource server's ([`read_body`]), refused when the
-//!   widest update that sends its values back could not fit the route's
-//!   bound ([`BodyError::NoRoomToEnable`]), an audience write's body the
-//!   client's own, a removal a `DELETE`. Never gated: the answer is the
-//!   applied identity ([`Written::Applied`]) only, a 202 a contradiction
-//!   (exit 5).
+//!   checked as a resource server's ([`read_body`]), an audience write's
+//!   body the client's own, a removal a `DELETE`. Never gated: the answer
+//!   is the applied identity ([`Written::Applied`]) only, a 202 a
+//!   contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.

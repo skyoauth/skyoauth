@@ -21,8 +21,8 @@
 //!   contradiction: no service write is ever gated;
 //! - a body the service refuses still sent, its 400 exit 1, any 2xx to it
 //!   exit 5 of that contradiction;
-//! - a body that leaves no room for the update that enables it never
-//!   built, and the widest update it leaves room for sent whole;
+//! - a body past the route's 64 KiB bound never built, and one of the
+//!   bound sent whole;
 //! - another instance sends no write; after the write was sent, an error
 //!   of the catalogue is exit 1, `server_error` or a cut-off exit 5.
 //!
@@ -399,51 +399,44 @@ fn padded(template: &str, total: usize) -> String {
     template.replace("PAD", &"x".repeat(total - (template.len() - 3)))
 }
 
-// Mutants: the room left for the update that enables a service measured
-// otherwise (the create's audiences counted, the widest revision not
-// counted, the status `disabled` counted), so that a body that leaves it is
-// refused, or one that does not is built; that rule applied to an update
-// that enables; the widest update it leaves room for refused by the
-// route's bound.
+// Mutants: a service body held to another bound than the route's 64 KiB
+// (off by one, the appended revision not counted, a disabling update held
+// to more), so that a body within it is refused, or one past it built; a
+// body of the bound not sent whole.
 #[test]
-fn a_body_leaves_room_for_the_update_that_enables_it() {
-    let create_padded = r#"{"name":"billing","max_scopes":[],"max_resource_constraints":{"p":"PAD"},"resource_server_ids":[],"status":"enabled"}"#;
+fn a_body_is_held_to_the_routes_bound_only() {
+    let create_padded = r#"{"name":"billing","max_scopes":[],"max_resource_constraints":{"p":"PAD"},"resource_server_ids":[],"status":"disabled"}"#;
     let update_padded = r#"{"name":"billing","max_scopes":[],"max_resource_constraints":{"p":"PAD"},"status":"disabled"}"#;
     let cap = 65_536;
-    // A create grows by 15 bytes into its widest update, a disabling
-    // update by 39.
-    assert!(ServiceWrite::create(id("ten_a"), padded(create_padded, cap - 15).as_bytes()).is_ok());
+    assert!(ServiceWrite::create(id("ten_a"), padded(create_padded, cap).as_bytes()).is_ok());
     assert_eq!(
-        ServiceWrite::create(id("ten_a"), padded(create_padded, cap - 14).as_bytes()).err(),
-        Some(BodyError::NoRoomToEnable(cap))
+        ServiceWrite::create(id("ten_a"), padded(create_padded, cap + 1).as_bytes()).err(),
+        Some(BodyError::FileTooLarge(cap))
     );
-    let fits = padded(update_padded, cap - 39);
-    assert!(ServiceWrite::update(id("ten_a"), id("svc_1"), fits.as_bytes(), revision("1")).is_ok());
-    // One byte shorter, so that its own body fits at the widest revision.
-    let room = padded(update_padded, cap - 40);
-    let crowded = padded(update_padded, cap - 38);
-    assert_eq!(
-        ServiceWrite::update(id("ten_a"), id("svc_1"), crowded.as_bytes(), revision("1")).err(),
-        Some(BodyError::NoRoomToEnable(cap))
-    );
-    let enabling = crowded.replace(r#""disabled""#, r#""enabled""#);
-    assert!(
-        ServiceWrite::update(id("ten_a"), id("svc_1"), enabling.as_bytes(), revision("1")).is_ok()
-    );
-    // The widest update it leaves room for: sent whole, 65536 bytes.
-    let widest = ServiceWrite::update(
-        id("ten_a"),
-        id("svc_1"),
-        room.as_bytes(),
-        revision("9223372036854775806"),
-    )
-    .unwrap();
-    let constraints = &room[room.find(r#"{"p""#).unwrap()..room.find(r#","status""#).unwrap()];
+    // `,"expected_revision":9223372036854775806` appended: 40 bytes.
+    let widest = revision("9223372036854775806");
+    for template in [
+        update_padded.to_owned(),
+        update_padded.replace(r#""disabled""#, r#""enabled""#),
+    ] {
+        let over = padded(&template, cap - 39);
+        assert_eq!(
+            ServiceWrite::update(id("ten_a"), id("svc_1"), over.as_bytes(), widest).err(),
+            Some(BodyError::TooLarge(cap))
+        );
+        assert!(
+            ServiceWrite::update(id("ten_a"), id("svc_1"), over.as_bytes(), revision("1")).is_ok()
+        );
+    }
+    // An update of the bound: sent whole, 65536 bytes, and applied.
+    let fits = padded(update_padded, cap - 40);
+    let write = ServiceWrite::update(id("ten_a"), id("svc_1"), fits.as_bytes(), widest).unwrap();
+    let constraints = &fits[fits.find(r#"{"p""#).unwrap()..fits.find(r#","status""#).unwrap()];
     let object = shared_body("service_unrendered")
         .replace(r#"["orders:read","orders:write"]"#, "[]")
         .replace("null", constraints)
         .replace(r#""revision":4"#, r#""revision":9223372036854775807"#);
-    let wrote = write_answered(&widest, response("200 OK", &applied(&object)));
+    let wrote = write_answered(&write, response("200 OK", &applied(&object)));
     assert!(
         matches!(wrote.result, Ok(Written::Applied(_))),
         "{:?}",
