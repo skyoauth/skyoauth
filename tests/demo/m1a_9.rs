@@ -8,8 +8,8 @@
 //! name in them matches `a\d\d_` and no stage lists them; A54's own tests
 //! stay the proof.
 //!
-//! Library level, with captioned library calls as `command` records (no
-//! admin endpoint writes a trust source yet, T13.8), against a fresh test
+//! Library level, with captioned library calls as `command` records (not
+//! the served trust source routes), against a fresh test
 //! database, in one tenant with `widening_second_approver` off:
 //!
 //! 1. the setup: the tenant, the instance bootstrapped with the committed
@@ -318,7 +318,9 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.caption(
         "A TokenReview source is reusable by design: single_use is refused on every write path",
     );
-    t.note("Captioned library calls: no admin endpoint writes a trust source yet (T13.8)");
+    t.note(
+        "Captioned library calls: the trust source is written through the library, not over HTTP",
+    );
 
     // 1. The setup.
     t.caption("Setup: a tenant, the bootstrapped instance, its egress allowlist and a trust_admin");

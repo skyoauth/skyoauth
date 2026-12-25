@@ -32,7 +32,7 @@
 //! 3. the same names in both tenants, each written by its own tenant's
 //!    `trust_admin`: a workload `release-pipeline`, a service `deploy-api`
 //!    on its tenant's audience, a source `ci`, a binding `release-deploy`
-//!    (the bare binding writer: no audited binding write exists yet) and a
+//!    (seeded through the bare registry writer, not the audited path) and a
 //!    grant `release-to-deploy`; ten objects, ten distinct generated IDs,
 //!    none a name;
 //! 4. each ID is found under its own tenant only: under the other tenant
@@ -663,7 +663,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     }
     t.output(&lines);
 
-    t.note("The bare binding writer: no audited binding write exists yet");
+    t.note("This demo seeds bindings through the bare registry writer and skips the audited admin path");
     t.command(format!(
         "registry::test_support::create_principal_binding(tenant A, \"{BINDING}\", {WORKLOAD} on ci), (B, the same)"
     ));

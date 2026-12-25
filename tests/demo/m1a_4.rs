@@ -1607,8 +1607,8 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.note(
         "Not shown: single_actor_mode, a deployment setting under which one security_admin acts \
          alone;\nthe operators come from the bare writers, and so does the keyset (no writer \
-         exists for it yet);\nthe approve, cancel and reject routes exist on the admin router \
-         (S4), which this journey does not drive",
+         exists for it yet);\nonly the reads go through the admin \
+         router (not the listener);\napprove, cancel and reject are library calls here",
     );
     t.caption(
         "Gated requests left their targets unchanged until a distinct approver approved them",
