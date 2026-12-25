@@ -801,10 +801,11 @@ mod tests {
     /// toggle of it, an egress allowlist entry and a page of two, a
     /// pending egress allowlist create and enable, an operator, a
     /// credential, two role bindings and a page of each, a pending role
-    /// binding create and enable, and a resource server and a tenant
+    /// binding create and enable, a resource server and a tenant
     /// assignment each as a create and as the short disable (its
-    /// `constraint_versions` unrendered) answer it
-    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// `constraint_versions` unrendered) answer it, and an action as a
+    /// create answers it (`operator/tests/remote/reads.rs` parses the same
+    /// text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
     #[test]
@@ -1260,6 +1261,30 @@ mod tests {
             },
         );
         let assignment = crate::admin_http::objects::AssignmentObject::from(assignment);
+        // An action as a create answers it: its `action_name` with a
+        // character the writer escapes and a non-ASCII one, its lists with
+        // duplicates out of order (stored as sent).
+        let action = crate::admin_http::objects::ActionObject::from(
+            crate::persistence::registry::ResourceAction {
+                id: "act_1".into(),
+                resource_server_id: "rsrv_1".into(),
+                action_name: "invoices.read\"\u{e9}".into(),
+                required_scopes: vec!["write:all".into(), "read".into(), "read".into()],
+                accepted_profiles: vec![
+                    crate::persistence::registry::Profile::HumanCli,
+                    crate::persistence::registry::Profile::Wif,
+                    crate::persistence::registry::Profile::HumanCli,
+                ],
+                required_resource_dimensions: vec![
+                    "tenant".into(),
+                    "region".into(),
+                    "tenant".into(),
+                ],
+                live_check_required: true,
+                status: Status::Enabled,
+                revision: 1,
+            },
+        );
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1317,6 +1342,7 @@ mod tests {
                 "tenant_assignment_disabled",
                 serde_json::to_string(&assignment_disabled),
             ),
+            ("action", serde_json::to_string(&action)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

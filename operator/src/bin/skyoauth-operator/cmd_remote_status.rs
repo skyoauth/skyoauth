@@ -111,27 +111,34 @@
 //! [`run_assignment_write`] ([`write_tenant_assignment`]), run and printed
 //! as a resource server write's; their exit 5 names the assignment's read
 //! alone (a create's: the resource server's list, by its tenant).
+//!
+//! The actions (S10b-3: `remote actions list` and `get`, of
+//! `--resource-server`) are two more reads, and their writes (`create` and
+//! `update`; the service serves no short disable) are [`run_action_write`]
+//! ([`write_action`]), run and printed as a resource server write's; their
+//! exit 5 names the action's read alone (a create's: the resource server's
+//! list, by its `action_name`).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    AssignmentWrite, BodyError, CertificateChain, ClientKey, ClientTls, CredentialError,
-    CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object,
-    OperatorWrite, Page, PolicyWrite, ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite,
-    ServerWrite, SourceWrite, Step, Value, Waits, Written, decide, read_body,
+    ActionWrite, AssignmentWrite, BodyError, CertificateChain, ClientKey, ClientTls,
+    CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite,
+    Object, OperatorWrite, Page, PolicyWrite, ReadFailure, Remote, RemoteError, Request, Reread,
+    RoleWrite, ServerWrite, SourceWrite, Step, Value, Waits, Written, decide, read_body,
     read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
-    write_egress, write_enroll, write_keyset, write_operator, write_policy, write_resource_server,
-    write_role, write_source, write_tenant_assignment,
+    write_action, write_egress, write_enroll, write_keyset, write_operator, write_policy,
+    write_resource_server, write_role, write_source, write_tenant_assignment,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        AssignmentWriteFlags, Conn, Decide, EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags,
-        Read, RemoteAssignmentWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite,
-        RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite, RemoteRead, RemoteRoleWrite,
-        RemoteServerWrite, RemoteSourceWrite, RemoteStatus, RoleWriteFlags, ServerWriteFlags,
-        SourceWriteFlags,
+        ActionWriteFlags, AssignmentWriteFlags, Conn, Decide, EgressWriteFlags, KeysetWriteFlags,
+        OperatorWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite, RemoteDecide,
+        RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
+        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteSourceWrite,
+        RemoteStatus, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -217,6 +224,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::TenantAssignment { server, assignment } => {
             Request::tenant_assignment(server, assignment)
         }
+        Read::Actions { server, after } => Request::actions_list(server, after.as_ref()),
+        Read::Action { server, action } => Request::action(server, action),
     };
     let shown = read_route(
         &tls,
@@ -306,6 +315,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
                 &Object::tenant_assignment(body, server, assignment)?,
                 conn.json,
             ),
+            Read::Actions { server, after } => page(
+                &Page::actions(body, server, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Action { server, action } => {
+                object(&Object::action(body, server, action)?, conn.json)
+            }
         })
     });
     match shown {
@@ -2154,8 +2171,8 @@ const SERVER_UNACCEPTED: &str = contradicted!(
     ""
 );
 
-/// What to do after the unknown outcome of a resource server or tenant
-/// assignment create or full update whose body the service refuses
+/// What to do after the unknown outcome of a resource server, tenant
+/// assignment or action create or full update whose body the service refuses
 /// (`sends_unaccepted_body`) when no 2xx was seen (the answer lost before
 /// its status, or another failure that leaves the outcome unknown): the
 /// service answers such a body 400 and writes nothing, so the body is to be
@@ -2486,6 +2503,173 @@ fn assignment_written(
         ) => {
             "if an earlier attempt of this write may have committed, read the assignment and \
              compare its revision and values before writing again (remote tenant-assignments get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// An action write: the credential files, then the `--body` file, read and
+/// checked as a resource server's, then the instance read and the write on
+/// one connection; its answer printed as a resource server write's, the
+/// applied action as `get` prints it. There is no disable: an update whose
+/// body has the status `disabled` is one.
+pub fn run_action_write(flags: &RemoteActionWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let server = &flags.server;
+    let built = match &flags.write {
+        ActionWriteFlags::Create { body } => read_body(body).map_err(failure).and_then(|file| {
+            ActionWrite::create(server.clone(), &file).map_err(|error| body_failure(name, error))
+        }),
+        ActionWriteFlags::Update {
+            action,
+            body,
+            expected_revision,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            ActionWrite::update(server.clone(), action.clone(), &file, *expected_revision)
+                .map_err(|error| body_failure(name, error))
+        }),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_action(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(action)) => Outcome {
+            output: shown(&action, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for an action write (its 202 is an error,
+        // `ActionWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => action_written(
+            &flags.write,
+            &write,
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => action_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// [`contradicted!`] for an action create or full update whose body lacks
+/// a member the service requires, holds one in a form it refuses or holds
+/// one it does not take ([`ReadFailure::UnacceptedBody`]).
+const ACTION_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
+     invalid_request)",
+    "the resource server's actions with remote actions list (the same --resource-server, every \
+     page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to an action write, which
+/// the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const ACTION_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every action write \
+     at once)",
+    "the resource server's actions with remote actions list (the same --resource-server, every \
+     page)",
+    "instance's",
+    ""
+);
+
+/// What to run, after an action write's exit 5, before it is run again, as
+/// [`server_reconcile`]: no write is ever gated. A create's natural key is
+/// its `action_name` on its resource server (the table's
+/// `UNIQUE (resource_server_id, action_name)`, the service's `conflict` to
+/// a second action of that name, and an `action_name` no update changes),
+/// so an action of the body's `action_name` in the `--resource-server`'s
+/// list means a create committed; its absence, once the request has
+/// settled, means none did. An update is checked against the stored
+/// revision, one below `--expected-revision` read as for a resource server
+/// (not applied, written afresh at the stored revision, never repeated as
+/// it is); it replaces five members, so all five are compared, each as a
+/// JSON value, read with `--json`. There is no short disable: a disable is
+/// an update, reconciled as one.
+const fn action_reconcile(write: &ActionWriteFlags) -> &'static str {
+    match write {
+        ActionWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "find the action by this body's action_name in remote actions list (the same \
+             --resource-server), every page: an action_name is unique on its resource server and \
+             never changes, so an action of that name means a create committed (this one or \
+             another write's; its other values may have changed since): do not run it again; none \
+             means no create of it committed, and it may be run again. A create is never gated: \
+             no pending operation is from it."
+        ),
+        ActionWriteFlags::Update { .. } => concat!(
+            settled!(),
+            "read the action with remote actions get --json (the same --resource-server and \
+             --action): its revision still --expected-revision means the update was not applied \
+             and may be run again; below it, --expected-revision was too high, so the update was \
+             not applied (the service refuses it, stale_revision), but do not simply run it \
+             again: check that --resource-server and --action name the action intended, review \
+             its current state and write afresh at its actual revision; past it, compare its \
+             required_scopes, accepted_profiles, required_resource_dimensions, \
+             live_check_required and status with the body sent, each as a JSON value: all five \
+             equal, it holds what was sent (this write or another committed it): do not run it \
+             again; any differing, another write intervened: review before writing. An update is \
+             never gated: no pending operation is from it, and a repeat of an applied update is \
+             refused (stale_revision), so this read is enough."
+        ),
+    }
+}
+
+/// The failure of an action write, as [`server_written`]'s: exit 1 for a
+/// refusal, with the hint of a `stale_revision` (an update) or a
+/// `conflict` (a create: an action of that `action_name` exists on the
+/// resource server); exit 5 when it was sent and its outcome is unknown,
+/// with the reads that reconcile it ([`ACTION_PENDING`],
+/// [`ACTION_UNACCEPTED`], [`REFUSED_BODY`] for another unknown outcome of a
+/// body the service refuses, else [`action_reconcile`]); else 6. No hint
+/// repeats an ID or a value.
+fn action_written(write: &ActionWriteFlags, sent: &ActionWrite, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(ACTION_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(ACTION_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_BODY
+        } else {
+            action_reconcile(write)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The restrictions by kind are kept as defence, as a resource server
+    // write's: the service answers no `stale_revision` to a create and no
+    // `conflict` to an update.
+    let hint = match (write, &error) {
+        (ActionWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "an action of this action_name exists on the resource server already, enabled or \
+             not; if an earlier create may have committed, find it by its action_name (remote \
+             actions list)"
+        }
+        (ActionWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the action and compare \
+             its revision and values before writing again (remote actions get)"
         }
         _ => return refused(name, error),
     };

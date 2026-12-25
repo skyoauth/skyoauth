@@ -229,6 +229,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::tenant_assignment(&id("rsrv_1"), &id("ata_1")),
             "/admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_1",
         ),
+        (
+            Request::actions_list(&id("rsrv_1"), None),
+            "/admin/v1/resource-servers/rsrv_1/actions",
+        ),
+        (
+            Request::actions_list(&id("rsrv_1"), Some(&id("act_9"))),
+            "/admin/v1/resource-servers/rsrv_1/actions?after=act_9",
+        ),
+        (
+            Request::action(&id("rsrv_1"), &id("act_1")),
+            "/admin/v1/resource-servers/rsrv_1/actions/act_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -947,4 +959,54 @@ fn the_services_tenant_assignment_bodies_are_read() {
         assert_eq!(read.objects().len(), 1);
         assert!(Page::tenant_assignments(page.as_bytes(), &id("rsrv_2"), None).is_err());
     }
+}
+
+// Mutants: an action's shape drifting from the service's (a member given
+// another name, reordered, missing or one more; a duplicate in a list, a
+// profile the service writes, or `live_check_required` as a boolean,
+// refused); its `action_name` not read as received (its escape, its
+// non-ASCII character); its `resource_server_id` or its `id` not compared
+// with the one asked for.
+#[test]
+fn the_services_action_bodies_are_read() {
+    let server = id("rsrv_1");
+    let action = id("act_1");
+    let body = received(&Request::action(&server, &action), "action");
+    let object = Object::action(body.as_bytes(), &server, &action).unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "resource_server_id",
+            "action_name",
+            "required_scopes",
+            "accepted_profiles",
+            "required_resource_dimensions",
+            "live_check_required",
+            "status",
+            "revision"
+        ]
+    );
+    assert_eq!(
+        *member(&object, "action_name"),
+        text("invoices.read\"\u{e9}")
+    );
+    assert_eq!(
+        *member(&object, "accepted_profiles"),
+        Value::Array(vec![text("human_cli"), text("wif"), text("human_cli")])
+    );
+    assert_eq!(
+        *member(&object, "required_resource_dimensions"),
+        Value::Array(vec![text("tenant"), text("region"), text("tenant")])
+    );
+    assert_eq!(*member(&object, "live_check_required"), Value::Bool(true));
+    assert_eq!(*member(&object, "status"), text("enabled"));
+    assert_eq!(*member(&object, "revision"), Value::Number("1".to_owned()));
+    assert!(Object::action(body.as_bytes(), &id("rsrv_2"), &action).is_err());
+    assert!(Object::action(body.as_bytes(), &server, &id("act_2")).is_err());
+    let page = format!(r#"{{"actions":[{body}],"next":null}}"#);
+    let read = Page::actions(page.as_bytes(), &server, None).unwrap();
+    assert_eq!(read.name(), "actions");
+    assert_eq!(read.objects().len(), 1);
+    assert!(Page::actions(page.as_bytes(), &id("rsrv_2"), None).is_err());
 }

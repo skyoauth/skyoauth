@@ -762,6 +762,173 @@ fn a_tenant_assignment_body_is_read_as_the_service_reads_it() {
     ));
 }
 
+// Mutants: an action's body read as another family's (a tenant
+// assignment's or a resource server's members taken, `action_name` not
+// copied, or taken in an update); a required member not required (each in
+// turn); a member in a form the service refuses taken (a profile not
+// stored, a list not of strings, `live_check_required` not a JSON boolean,
+// a status not stored); a list's escapes not decoded, its order or
+// duplicates not kept; `live_check_required` not taken as sent; a short
+// disable taken, which the service does not have for an action; the body
+// changed, or the update's revision dropped.
+#[test]
+fn an_action_body_is_read_as_the_service_reads_it() {
+    let name = r#""action_name":"orders.\u0072ead""#;
+    let rest = [
+        r#""required_scopes":["b","a\u0021","b"]"#,
+        r#""accepted_profiles":["wif","wif","human_session"]"#,
+        r#""required_resource_dimensions":["region","t\u0065am"]"#,
+        r#""live_check_required" : false"#,
+        r#""status":"enabled""#,
+    ];
+    let whole = |members: &[&str]| members.join(",");
+    let copied = |strings: Sent, live_check_required: bool| {
+        ActionBody::Copied(ActionCopied {
+            strings,
+            lists: vec![
+                (
+                    "required_scopes",
+                    ["b", "a!", "b"].map(str::to_owned).to_vec(),
+                ),
+                (
+                    "accepted_profiles",
+                    ["wif", "wif", "human_session"].map(str::to_owned).to_vec(),
+                ),
+                (
+                    "required_resource_dimensions",
+                    ["region", "team"].map(str::to_owned).to_vec(),
+                ),
+            ],
+            live_check_required,
+        })
+    };
+    let create = |members: &str| {
+        let file = format!("{{{members}}}");
+        let (body, read) = action_create_body(file.as_bytes()).unwrap();
+        assert_eq!(body, file.as_bytes().to_vec(), "{members}");
+        read
+    };
+    let update = |members: &str| {
+        let file = format!("{{{members}}}");
+        let (body, read) = action_update_body(file.as_bytes(), revision("4").unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!(r#"{{{members},"expected_revision":4}}"#),
+            "{members}"
+        );
+        read
+    };
+    assert_eq!(
+        create(&format!("{name},{}", whole(&rest))),
+        copied(
+            vec![
+                ("action_name", "orders.read".to_owned()),
+                ("status", "enabled".to_owned()),
+            ],
+            false
+        )
+    );
+    assert_eq!(
+        update(&whole(&rest)),
+        copied(vec![("status", "enabled".to_owned())], false)
+    );
+    let mut members = rest.to_vec();
+    members[3] = r#""live_check_required":true"#;
+    assert_eq!(
+        update(&whole(&members)),
+        copied(vec![("status", "enabled".to_owned())], true)
+    );
+    // No short disable: the status alone is a body the service refuses.
+    assert_eq!(update(r#""status":"disabled""#), ActionBody::Unaccepted);
+    // The immutable `action_name` in an update, a create without it.
+    assert_eq!(
+        update(&format!("{name},{}", whole(&rest))),
+        ActionBody::Unaccepted
+    );
+    assert_eq!(create(&whole(&rest)), ActionBody::Unaccepted);
+    // Another family's members.
+    for (index, refused) in [
+        (0, r#""allowed_scopes":["a"]"#),
+        (0, r#""scopes":["a"]"#),
+        (1, r#""allowed_profiles":["wif"]"#),
+        (2, r#""constraint_versions":[]"#),
+    ] {
+        let mut members = rest.to_vec();
+        members[index] = refused;
+        assert_eq!(
+            update(&whole(&members)),
+            ActionBody::Unaccepted,
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        create(&format!(
+            r#"{name},{},"resource_server_id":"rsrv_1""#,
+            whole(&rest)
+        )),
+        ActionBody::Unaccepted
+    );
+    // Each member left out, then each in a form the service refuses.
+    for index in 0..rest.len() {
+        let mut members = rest.to_vec();
+        members.remove(index);
+        assert_eq!(update(&whole(&members)), ActionBody::Unaccepted, "{index}");
+        assert_eq!(
+            create(&format!("{name},{}", whole(&members))),
+            ActionBody::Unaccepted,
+            "{index}"
+        );
+    }
+    for (index, refused) in [
+        (0, r#""required_scopes":"read""#),
+        (0, r#""required_scopes":[1]"#),
+        (0, r#""required_scopes":null"#),
+        (1, r#""accepted_profiles":["admin"]"#),
+        (1, r#""accepted_profiles":["WIF"]"#),
+        (1, r#""accepted_profiles":[["wif"]]"#),
+        (2, r#""required_resource_dimensions":"region""#),
+        (2, r#""required_resource_dimensions":[{}]"#),
+        (3, r#""live_check_required":"false""#),
+        (3, r#""live_check_required":0"#),
+        (3, r#""live_check_required":null"#),
+        (3, r#""live_check_required":[false]"#),
+        (4, r#""status":"Disabled""#),
+        (4, r#""status":null"#),
+    ] {
+        let mut members = rest.to_vec();
+        members[index] = refused;
+        assert_eq!(
+            update(&whole(&members)),
+            ActionBody::Unaccepted,
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        create(&format!(r#""action_name":1,{}"#, whole(&rest))),
+        ActionBody::Unaccepted
+    );
+    // Empty lists are taken: the database, not the schema, has the say on
+    // their values.
+    let empty = [
+        r#""required_scopes":[ ]"#,
+        r#""accepted_profiles":[]"#,
+        r#""required_resource_dimensions":[]"#,
+        r#""live_check_required":true"#,
+        r#""status":"disabled""#,
+    ];
+    assert_eq!(
+        update(&whole(&empty)),
+        ActionBody::Copied(ActionCopied {
+            strings: vec![("status", "disabled".to_owned())],
+            lists: ACTION_LISTS
+                .iter()
+                .map(|name| (*name, Vec::new()))
+                .collect(),
+            live_check_required: true,
+        })
+    );
+}
+
 // Mutants: a copied member not taken, or taken from a nested object; a
 // value's span off (its whitespace or the next member's text in it); the
 // status's escape not decoded; a `null` `expires_at` not taken, or a

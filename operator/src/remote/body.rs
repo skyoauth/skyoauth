@@ -1,15 +1,17 @@
 //! The `--body` file of `remote trust-sources create` and `update`, of
 //! `remote keyset-versions create` (`docs/proposals/operator-cli-remote.md`,
 //! "HTTP", JSON bodies, and "Commands"), of `remote resource-servers
-//! create` and `update` (S10b-1) and of `remote tenant-assignments create`
-//! and `update` (S10b-2): checked for JSON syntax only, sent
+//! create` and `update` (S10b-1), of `remote tenant-assignments create`
+//! and `update` (S10b-2) and of `remote actions create` and `update`
+//! (S10b-3): checked for JSON syntax only, sent
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
 //! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
 //! for a trust source write ([`create_body`], [`update_body`]), a
-//! resource server write ([`server_create_body`], [`server_update_body`])
-//! and a tenant assignment write ([`assignment_create_body`],
-//! [`assignment_update_body`]),
+//! resource server write ([`server_create_body`], [`server_update_body`]),
+//! a tenant assignment write ([`assignment_create_body`],
+//! [`assignment_update_body`]) and an action write
+//! ([`action_create_body`], [`action_update_body`]),
 //! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
 //! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
@@ -511,6 +513,144 @@ fn sent_strings(file: &[u8], members: &Members, names: &[&'static str]) -> Sent 
         Some((name, text.flatten()?))
     };
     names.iter().copied().filter_map(string).collect()
+}
+
+/// An action create's members (S10b-3; `CreateBody` in
+/// `service/src/admin_http/actions.rs`, `deny_unknown_fields`), each
+/// required, and no other taken. The first, `action_name`, is immutable: a
+/// full update's members are the others (`UpdateBody`, its
+/// `expected_revision` appended by the command).
+const ACTION_MEMBERS: [&str; 6] = [
+    "action_name",
+    "required_scopes",
+    "accepted_profiles",
+    "required_resource_dimensions",
+    "live_check_required",
+    "status",
+];
+
+/// The lists of an action's body, each an array of strings the service
+/// copies as sent: `required_scopes`, `accepted_profiles` (each element a
+/// stored profile name, its `stored_list` reader) and
+/// `required_resource_dimensions`, in [`ACTION_MEMBERS`]' order.
+const ACTION_LISTS: [&str; 3] = [
+    "required_scopes",
+    "accepted_profiles",
+    "required_resource_dimensions",
+];
+
+/// What an action write's `--body` file sends, as the service reads it
+/// (S10b-3). The service has no short disable of an action: an update's
+/// body is always the full replacement (`UpdateBody`), and
+/// `{"status":"disabled"}` alone is [`ActionBody::Unaccepted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActionBody {
+    /// A body the service takes, with what it copies into the action it
+    /// writes ([`ActionCopied`]).
+    Copied(ActionCopied),
+    /// A body the service refuses before it writes anything (400
+    /// `invalid_request`, its schema): a member it requires left out or
+    /// held in another form, or a member it does not take. It is sent all
+    /// the same: the service's 400 is the caller's answer.
+    Unaccepted,
+}
+
+/// What an action create or full update copies into the action it writes
+/// (`CreateBody::into_create`, `UpdateBody::into_changes`), so an applied
+/// answer holds it as sent: the string members (`action_name`, a create's,
+/// and `status`), decoded ([`Sent`]); each list of [`ACTION_LISTS`], each
+/// element decoded, in the file's order with its duplicates; and
+/// `live_check_required`. The service stores each list as given, as `jsonb`
+/// (`service/src/persistence/registry/audience.rs`, the create and update of
+/// a resource action, each list bound as `Json`), which keeps an array's
+/// elements, their order and their number, and renders it again as the
+/// strings stored. No member is free-form JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActionCopied {
+    pub(crate) strings: Sent,
+    pub(crate) lists: Vec<(&'static str, Vec<String>)>,
+    pub(crate) live_check_required: bool,
+}
+
+/// The body sent for the `--body` file `file` of an action create
+/// (S10b-3): checked, sent as given (the create is never gated, so no flag
+/// adds a member), at most [`MAX_BODY_BYTES`]; with what the service reads
+/// of it ([`ActionBody`]).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn action_create_body(file: &[u8]) -> Result<(Vec<u8>, ActionBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, false)?;
+    Ok((body, action_body(file, &members, &ACTION_MEMBERS)))
+}
+
+/// [`action_create_body`] for an action update, `"expected_revision":N`
+/// appended: always a full replacement (`action_name` is immutable, so not
+/// among its members).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn action_update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+) -> Result<(Vec<u8>, ActionBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, Some(expected_revision), false)?;
+    Ok((body, action_body(file, &members, &ACTION_MEMBERS[1..])))
+}
+
+/// What the service reads of an action body whose top-level members are
+/// `members`, which must be exactly `names` (a create's, or an update's):
+/// `action_name` (when named) a string, `status` `enabled` or `disabled`
+/// (its `status` reader), each list of [`ACTION_LISTS`] an array of
+/// strings, `accepted_profiles`' each a stored profile name (its
+/// `stored_list` reader), and `live_check_required` `true` or `false`;
+/// else [`ActionBody::Unaccepted`]. The values the database refuses (an
+/// empty name, a scope that is not a token, an empty dimension) are the
+/// service's to check.
+fn action_body(file: &[u8], members: &Members, names: &[&'static str]) -> ActionBody {
+    action_copied(file, members, names).map_or(ActionBody::Unaccepted, ActionBody::Copied)
+}
+
+/// [`action_body`]'s [`ActionCopied`], if the service takes the body.
+fn action_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Option<ActionCopied> {
+    if members.len() != names.len() || !names.iter().all(|name| members.contains_key(*name)) {
+        return None;
+    }
+    let value = |name: &str| &file[members[name].clone()];
+    let wanted: Vec<&'static str> = names
+        .iter()
+        .copied()
+        .filter(|name| matches!(*name, "action_name" | "status"))
+        .collect();
+    let strings = sent_strings(file, members, &wanted);
+    let status = strings.iter().find(|(name, _)| *name == "status");
+    if strings.len() != wanted.len()
+        || !status.is_some_and(|(_, status)| matches!(status.as_str(), "enabled" | "disabled"))
+    {
+        return None;
+    }
+    let mut lists = Vec::new();
+    for name in ACTION_LISTS {
+        lists.push((name, string_array(value(name))?));
+    }
+    let profiles = lists.iter().find(|(name, _)| *name == "accepted_profiles");
+    if !profiles.is_some_and(|(_, profiles)| {
+        (profiles.iter()).all(|profile| reads::PROFILES.contains(&profile.as_str()))
+    }) {
+        return None;
+    }
+    let live_check_required = match value("live_check_required") {
+        b"true" => true,
+        b"false" => false,
+        _ => return None,
+    };
+    Some(ActionCopied {
+        strings,
+        lists,
+        live_check_required,
+    })
 }
 
 /// The members of a keyset version create's body that the service copies

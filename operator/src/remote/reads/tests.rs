@@ -1865,3 +1865,156 @@ fn a_tenant_assignments_page_is_of_its_server_and_advances() {
     let bad = with(&body, r#""wif""#, r#""x""#);
     assert_eq!(read(&bad, None), Err(SHAPE));
 }
+
+/// An action of `rsrv_1`, as the service's `ActionObject` writes it
+/// (`service/src/admin_http/objects.rs`).
+fn action(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","resource_server_id":"rsrv_1","action_name":"orders.read","required_scopes":["read"],"accepted_profiles":["human_session","wif"],"required_resource_dimensions":["region"],"live_check_required":true,"status":"disabled","revision":3}}"#
+    )
+}
+
+/// The action `action` of `server`, read from `body`.
+fn read_action(body: &str, server: &str, action: &str) -> Result<Object, RemoteError> {
+    Object::action(body.as_bytes(), &id(server), &id(action))
+}
+
+/// An action is exactly its nine members, in the service's order: `id` and
+/// `resource_server_id` each 1 to 255 bytes, `action_name` an egress
+/// destination's column checks (not empty, at most 2048 bytes, no
+/// whitespace or control character), `required_scopes` the scope tokens the
+/// column takes, `accepted_profiles` the stored profile names,
+/// `required_resource_dimensions` non-empty strings, `live_check_required`
+/// a boolean, `status` `enabled` or `disabled`, `revision` an integer of at
+/// least 1, no member `null`; a get's `id` the `--action` and its
+/// `resource_server_id` the `--resource-server`.
+// Mutants: a member's name, place or type not checked, or the count (a
+// tenant assignment's members taken); a scope, a profile or a dimension
+// the column refuses taken; `live_check_required` other than a boolean
+// taken; an `action_name` the column refuses taken; any member `null`
+// taken; the `id` or the `resource_server_id` not compared with the one
+// asked for.
+#[test]
+fn an_action_is_exactly_its_shape() {
+    let good = action("act_1");
+    let object = read_action(&good, "rsrv_1", "act_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "resource_server_id",
+            "action_name",
+            "required_scopes",
+            "accepted_profiles",
+            "required_resource_dimensions",
+            "live_check_required",
+            "status",
+            "revision",
+        ]
+    );
+    let longest = "a".repeat(2048);
+    for body in [
+        with(&good, r#"["human_session","wif"]"#, r#"["wif","wif"]"#),
+        with(&good, r#"["read"]"#, r#"["!#[]~","read","read"]"#),
+        with(&good, r#"["read"]"#, "[]"),
+        with(&good, r#"["region"]"#, r#"["region","a b","é"]"#),
+        with(&good, r#"["region"]"#, "[]"),
+        with(&good, "true", "false"),
+        with(&good, r#""disabled""#, r#""enabled""#),
+        with(&good, "orders.read", &longest),
+        with(&good, "orders.read", "orders/é"),
+    ] {
+        assert!(read_action(&body, "rsrv_1", "act_1").is_ok(), "{body}");
+    }
+    for body in [
+        with(&good, r#""wif""#, r#""human""#),
+        with(&good, r#""read""#, r#""a b""#),
+        with(&good, r#""read""#, r#""""#),
+        with(&good, r#"["region"]"#, r#"["region",""]"#),
+        with(&good, r#"["region"]"#, r#"["region",1]"#),
+        with(&good, r#"["region"]"#, "null"),
+        with(&good, r#"["read"]"#, "null"),
+        with(&good, r#"["human_session","wif"]"#, "null"),
+        with(&good, "true", "null"),
+        with(&good, "true", r#""true""#),
+        with(&good, "true", "1"),
+        with(&good, "orders.read", ""),
+        with(&good, "orders.read", "orders read"),
+        with(&good, "orders.read", "orders\\tread"),
+        with(&good, "orders.read", &format!("{longest}a")),
+        with(
+            &good,
+            r#""action_name":"orders.read""#,
+            r#""action_name":null"#,
+        ),
+        with(
+            &good,
+            r#""resource_server_id":"rsrv_1""#,
+            r#""resource_server_id":null"#,
+        ),
+        with(&good, r#""disabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""required_scopes""#, r#""scopes""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(
+            &good,
+            r#""id":"act_1","resource_server_id":"rsrv_1""#,
+            r#""resource_server_id":"rsrv_1","id":"act_1""#,
+        ),
+        format!(r#"{{"action":{good}}}"#),
+        tenant_assignment("act_1"),
+    ] {
+        assert_eq!(
+            read_action(&body, "rsrv_1", "act_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        read_action(&good, "rsrv_1", "act_2").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+    assert_eq!(
+        read_action(&good, "rsrv_2", "act_1").unwrap_err(),
+        SHAPE,
+        "the resource server asked for"
+    );
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_action(&value, &id("rsrv_1")));
+    assert!(!Object::is_action(&value, &id("rsrv_2")));
+    assert!(!Object::is_tenant_assignment(&value, &id("rsrv_1")));
+}
+
+/// An actions page: `actions` then `next`, each element an action of the
+/// `--resource-server`, the page rule of a tenant assignments page.
+// Mutants: the array's name; an element not checked, or its
+// `resource_server_id` not compared; the page rule not applied.
+#[test]
+fn an_actions_page_is_of_its_server_and_advances() {
+    let read_of = |server: &str, body: &str, after: Option<&str>| {
+        Page::actions(body.as_bytes(), &id(server), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("rsrv_1", body, after);
+    advances_and_ends_at_next("actions", &action, &read);
+    let body = format!(
+        r#"{{"actions":[{},{}],"next":null}}"#,
+        action("act_1"),
+        action("act_2")
+    );
+    let page = Page::actions(body.as_bytes(), &id("rsrv_1"), None).unwrap();
+    assert_eq!(page.name(), "actions");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("rsrv_2", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"actions":[{},{}],"next":null}}"#,
+        action("act_1"),
+        with(&action("act_2"), "rsrv_1", "rsrv_2")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let bad = with(&body, r#""wif""#, r#""x""#);
+    assert_eq!(read(&bad, None), Err(SHAPE));
+    let another_name = with(&body, r#"{"actions""#, r#"{"tenant_assignments""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

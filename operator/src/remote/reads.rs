@@ -75,13 +75,22 @@
 //!   resource server's `allowed_profiles` and `scopes`),
 //!   `constraint_versions` (as a resource server's), `status` and
 //!   `revision` (an integer of at least 1).
+//! - An action (S10b-3): `id` and `resource_server_id` (the resource
+//!   server asked for; each 1 to [`MAX_ID_BYTES`] bytes), `action_name`
+//!   (the column checks of an egress destination, [`is_destination`]),
+//!   `required_scopes` (as a resource server's `scopes`),
+//!   `accepted_profiles` (as its `allowed_profiles`),
+//!   `required_resource_dimensions` (an array of non-empty strings),
+//!   `live_check_required` (`true` or `false`), `status` and `revision` (an
+//!   integer of at least 1). No member is ever `null`.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
 //!   "next":...}`, `{"credentials":[...],"next":...}`,
 //!   `{"operator_roles":[...],"next":...}`,
-//!   `{"resource_servers":[...],"next":...}` or
-//!   `{"tenant_assignments":[...],"next":...}`,
+//!   `{"resource_servers":[...],"next":...}`,
+//!   `{"tenant_assignments":[...],"next":...}` or
+//!   `{"actions":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -159,6 +168,9 @@ enum Kind {
     Profiles,
     /// An array of scope tokens the column takes ([`is_scope_token`]).
     Scopes,
+    /// An array of non-empty strings: the domain `skyoauth_string_list`
+    /// (`service/migrations/0003_resource_servers.sql` l.41-44).
+    Names,
     /// An array of any values, or `null`.
     ArrayOrNull,
     /// An object of any members, or `null`.
@@ -335,6 +347,25 @@ const TENANT_ASSIGNMENT: [(&str, Kind); 8] = [
     ("revision", Kind::Positive),
 ];
 
+/// The action object's members (`service/src/admin_http/objects.rs`,
+/// `ActionObject`; `service/migrations/0003_resource_servers.sql`
+/// l.201-228): its `resource_server_id` a stored row's ID, its
+/// `action_name` non-empty, at most 2048 bytes and with no whitespace or
+/// control character (an egress destination's column checks,
+/// [`is_destination`]), its three lists those of their domains, and no
+/// member ever `null` (the service renders every stored action).
+const ACTION: [(&str, Kind); 9] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("resource_server_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("action_name", Kind::Destination),
+    ("required_scopes", Kind::Scopes),
+    ("accepted_profiles", Kind::Profiles),
+    ("required_resource_dimensions", Kind::Names),
+    ("live_check_required", Kind::Bool),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
 /// The stored credential profile names: the domain
 /// `skyoauth_profile_list` (`service/migrations/0003_resource_servers.sql`
 /// l.35-39).
@@ -425,7 +456,10 @@ const OPERATOR_ROLES: &str = "operator_roles";
 const RESOURCE_SERVERS: &str = "resource_servers";
 /// The name of a resource server's tenant assignments page's array.
 const TENANT_ASSIGNMENTS: &str = "tenant_assignments";
-/// The member that names a tenant assignment's resource server.
+/// The name of a resource server's actions page's array.
+const ACTIONS: &str = "actions";
+/// The member that names a tenant assignment's or an action's resource
+/// server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
 /// The member that names a credential's operator.
 const ADMIN_ID: &str = "admin_id";
@@ -603,6 +637,23 @@ impl Object {
         one(body, &TENANT_ASSIGNMENT, &pinned, assignment, |_| true)
     }
 
+    /// The action `action` of the resource server `server`, from the body
+    /// of `GET /admin/v1/resource-servers/{rs}/actions/{action}`: its
+    /// `resource_server_id` the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that action's object.
+    pub fn action(
+        body: &[u8],
+        server: &PathValue,
+        action: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        one(body, &ACTION, &pinned, action, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -711,6 +762,14 @@ impl Object {
     pub(crate) fn is_tenant_assignment(value: &Value, server: &PathValue) -> bool {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
         matches!(value, Value::Object(members) if fits(members, &TENANT_ASSIGNMENT, &pinned))
+    }
+
+    /// Whether `value` is an action object of the resource server `server`,
+    /// as a `get` reads one (an action write's applied `object`,
+    /// [`super::action_write`]); checked borrowed.
+    pub(crate) fn is_action(value: &Value, server: &PathValue) -> bool {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        matches!(value, Value::Object(members) if fits(members, &ACTION, &pinned))
     }
 
     /// The object's `id`, its first member.
@@ -890,9 +949,30 @@ impl Page {
         advancing(body, TENANT_ASSIGNMENTS, shape, &pinned, after, |_| true)
     }
 
+    /// A page of the actions of the resource server `server` after the
+    /// cursor `after`, from the body of
+    /// `GET /admin/v1/resource-servers/{rs}/actions`: each of that resource
+    /// server (its `resource_server_id`), with a tenant assignments page's
+    /// rule (`advances`; the service lists the server's actions
+    /// `id > after` by ID, byte-wise, and sets `next` to the last ID exactly
+    /// when one of them follows it).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn actions(
+        body: &[u8],
+        server: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        advancing(body, ACTIONS, &ACTION, &pinned, after, |_| true)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
-    /// `resource_servers` or `tenant_assignments`.
+    /// `resource_servers`, `tenant_assignments` or `actions`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -1241,6 +1321,9 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::Scopes, Value::Array(elements)) => elements
             .iter()
             .all(|element| matches!(element, Value::String(text) if is_scope_token(text))),
+        (Kind::Names, Value::Array(elements)) => elements
+            .iter()
+            .all(|element| matches!(element, Value::String(text) if !text.is_empty())),
         (Kind::ArrayOrNull, Value::Array(_) | Value::Null) => true,
         _ => false,
     }

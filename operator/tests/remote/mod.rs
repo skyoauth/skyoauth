@@ -17,8 +17,11 @@
 //! the enrollment and the credential add, the same way, and their
 //! `--public-key` file, and (`resource_server_writes`, S10b-1) the resource
 //! server writes, the same way, and (`tenant_assignment_writes`, S10b-2)
-//! the tenant assignment writes, the same way.
+//! the tenant assignment writes, the same way, and (`action_writes`,
+//! S10b-3) the action writes, the same way.
 
+#[cfg(unix)]
+mod action_writes;
 #[cfg(unix)]
 mod decisions;
 #[cfg(unix)]
