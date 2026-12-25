@@ -1650,10 +1650,10 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
     }
 }
 
-// Mutants: the tenant check of a binding kind dropped, made an approve's
-// only, put after the approve's other checks, or applied to a binding
-// operation with `--tenant` or to an instance kind without it; the
-// answer's tenant check dropped or made an approve's only.
+// Mutants: the tenant check of a binding or a grant kind dropped, made an
+// approve's only, put after the approve's other checks, or applied to a
+// binding or grant operation with `--tenant` or to an instance kind
+// without it; the answer's tenant check dropped or made an approve's only.
 #[test]
 fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
     let of_kind = |tenant: Option<&str>, kind: &str| {
@@ -1671,7 +1671,7 @@ fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
         ..revoke(kind)
     };
     let tenant_scope = Err(RemoteError::Mismatch(Mismatch::TenantScope));
-    for kind in BINDING_KINDS {
+    for kind in BINDING_KINDS.into_iter().chain(GRANT_KINDS) {
         for decision in [
             approve(FIRST, "3").kind,
             DecisionKind::Cancel,
@@ -1719,10 +1719,174 @@ fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
                 .map(|shown| shown.members()[1].1.clone())
         };
         let fits = Ok(Value::String(outcome.to_owned()));
-        for kind in BINDING_KINDS {
+        for kind in BINDING_KINDS.into_iter().chain(GRANT_KINDS) {
             assert_eq!(answer(revoke(decision.clone()), kind), shape, "{kind}");
             assert_eq!(answer(with_tenant(decision.clone()), kind), fits, "{kind}");
         }
         assert_eq!(answer(revoke(decision), INSTANCE_KINDS[0]), fits);
+    }
+}
+
+/// The service grant `grnt_1` of `ten_a` as a `get` reads it, at revision
+/// 1: the shared fixture's (`tests/fixtures/admin_bodies.v1.json`,
+/// `grant`, the service's serializer's text), the grant the approve of
+/// [`SHARED_GRANT_CREATE_PLAN`] answers.
+const SHARED_GRANT: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":1.5,"n":100,"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
+
+/// The plan of the shared fixture's pending grant create
+/// (`operation_service_grant_create`, `CreateGrantPlan::to_plan`): its
+/// lists as sent, each stored row whole.
+const SHARED_GRANT_CREATE_PLAN: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_9","bnd_1"],"bindings":[{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_1","name":"deploy-bnd_1","profile":"generic_production","revision":3,"status":"enabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"},{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_9","name":"deploy-bnd_9","profile":"generic_production","revision":1,"status":"enabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"}],"default_scopes":["orders:read"],"grant_id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","requester_credential_id":"crd_1","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","resource_server_ids":["rsrv_2","rsrv_1"],"resource_servers":[{"allowed_profiles":["wif"],"audience":"https://one.example","constraint_versions":"[{\"v\":1},1e+20]","id":"rsrv_1","name":"API rsrv_1","revision":1,"scopes":["orders:read","orders:write"],"status":"enabled"},{"allowed_profiles":["wif"],"audience":"https://two.example","constraint_versions":"[{\"v\":1},1e+20]","id":"rsrv_2","name":"API rsrv_2","revision":2,"scopes":["orders:read","orders:write"],"status":"disabled"}],"scopes":["orders:read","orders:write"],"service_principal":{"created_at":1790000000123456,"id":"svc_1","kind":"service","name":"billing","revision":2,"status":"enabled","tenant_id":"ten_a"},"status":"enabled","target_service_id":"svc_1","valid_until":1798761600123456}"#;
+
+/// The grant of [`SHARED_GRANT`] at revision 4 as a plan holds it (its
+/// members sorted, `resource_constraints` its JSON text): the shared
+/// fixture's pending audience addition's (`operation_service_grant_audience_add`).
+const PLANNED_SHARED_GRANT: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_1","bnd_9"],"default_scopes":["orders:read"],"id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","resource_server_ids":["rsrv_1","rsrv_2"],"revision":4,"scopes":["orders:read","orders:write"],"status":"enabled","target_service_id":"svc_1","tenant_id":"ten_a","valid_until":1798761600123456}"#;
+
+/// The plan of a service grant operation of `kind` on `grnt_1` of `ten_a`
+/// at revision 4 (but a create's), as the service writes it
+/// (`service/src/operation/grant_plan.rs`), with the object its approve
+/// answers and the operation's `expected_revision`: a create's the shared
+/// fixture's; an update's to `billing-2`, its scopes, constraints and
+/// window changed; a delete's of the grant disabled; a binding addition's
+/// of `bnd_5`; an audience addition's the shared fixture's, of `rsrv_3`.
+fn grant_plan(kind: &str) -> (String, String, &'static str) {
+    let at_five = SHARED_GRANT.replace(r#""revision":1"#, r#""revision":5"#);
+    match kind {
+        GRANT_CREATE_KIND => (SHARED_GRANT_CREATE_PLAN.to_owned(), SHARED_GRANT.to_owned(), "0"),
+        GRANT_UPDATE_KIND => (
+            r#"{"activation_state":"not_required","changed":["default_scopes","max_ttl","name","resource_constraints","scopes","valid_until"],"default_scopes":null,"grant_id":"grnt_1","max_ttl":60,"name":"billing-2","prior":{"default_scopes":["orders:read"],"max_ttl":300,"name":"billing-delegate","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","scopes":["orders:read","orders:write"],"valid_until":1798761600123456},"requester_credential_id":"crd_1","resource_constraints":"{\"n\":100}","scopes":["orders:read"],"status":"enabled","valid_until":null}"#.to_owned(),
+            at_five
+                .replace("billing-delegate", "billing-2")
+                .replace(r#""scopes":["orders:read","orders:write"]"#, r#""scopes":["orders:read"]"#)
+                .replace(r#""default_scopes":["orders:read"]"#, r#""default_scopes":null"#)
+                .replace(r#"{"limit":1.5,"n":100,"region":["eu"]}"#, r#"{"n":100}"#)
+                .replace(r#""max_ttl":300"#, r#""max_ttl":60"#)
+                .replace(r#""valid_until":1798761600123456"#, r#""valid_until":null"#),
+            "4",
+        ),
+        GRANT_DELETE_KIND => {
+            let planned = PLANNED_SHARED_GRANT.replace(r#""enabled""#, r#""disabled""#);
+            (
+                format!(
+                    r#"{{"grant":{planned},"grant_id":"grnt_1","requester_credential_id":"crd_1"}}"#
+                ),
+                SHARED_GRANT
+                    .replace(r#""enabled""#, r#""disabled""#)
+                    .replace(r#""revision":1"#, r#""revision":4"#),
+                "4",
+            )
+        }
+        GRANT_BINDING_ADD_KIND => (
+            format!(
+                r#"{{"binding":{{"claim_match_policy":{{"sub":"s"}},"id":"bnd_5","name":"deploy-5","profile":"generic_production","revision":2,"status":"disabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"}},"binding_id":"bnd_5","grant":{PLANNED_SHARED_GRANT},"grant_id":"grnt_1","requester_credential_id":"crd_1"}}"#
+            ),
+            at_five.replace(r#"["bnd_1","bnd_9"]"#, r#"["bnd_1","bnd_5","bnd_9"]"#),
+            "4",
+        ),
+        _ => (
+            format!(
+                r#"{{"assignment":{{"allowed_profiles":["wif"],"allowed_scopes":["orders:read"],"constraint_versions":"[{{\"v\":2}}]","id":"ata_3","resource_server_id":"rsrv_3","revision":1,"status":"enabled","tenant_id":"ten_a"}},"grant":{PLANNED_SHARED_GRANT},"grant_id":"grnt_1","requester_credential_id":"crd_1","resource_server_id":"rsrv_3"}}"#
+            ),
+            at_five.replace(r#"["rsrv_1","rsrv_2"]"#, r#"["rsrv_1","rsrv_2","rsrv_3"]"#),
+            "4",
+        ),
+    }
+}
+
+// Mutants: a grant kind's answer not checked against the grant read's
+// shape, its `tenant_id` not against `--tenant`, a row the table never
+// stores taken, or not checked against the plan reviewed (a member, the
+// id, a list, the revision the write leaves: 1 for a create, one past
+// --expected-revision for an update and an addition, a delete's grant as
+// it was); a plan of another kind or shape taken; an answer taken without
+// `--tenant`.
+#[test]
+fn a_grant_approves_object_is_the_grant_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(
+        GRANT_KINDS,
+        [
+            "service_grant_create",
+            "service_grant_update",
+            "service_grant_delete",
+            "service_grant_binding_add",
+            "service_grant_audience_add",
+        ]
+    );
+    for kind in GRANT_KINDS {
+        let (plan, good, expected) = grant_plan(kind);
+        let check = |plan: &str, expected: &str, object: &str| {
+            tenant_approve(expected)
+                .answer_planned(kind, plan, 200, &approved(object))
+                .map(|_| ())
+        };
+        assert_eq!(check(&plan, expected, &good), Ok(()), "{kind}");
+        // A grant operation is a tenant's alone.
+        assert_eq!(
+            approve(FIRST, expected)
+                .answer_planned(kind, &plan, 200, &approved(&good))
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+        let mut objects = vec![
+            good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            good.replace(r#""id":"grnt_1""#, r#""id":"grnt_2""#),
+            good.replace(r#""name":"billing-"#, r#""name":"billing_"#),
+            good.replace(r#","revision":"#, r#","revision":1"#),
+            good.replace(r#""n":100"#, r#""n":101"#),
+            good.replace(r#""n":100"#, r#""n":100.5"#),
+            // No stored grant holds a default scope it does not grant.
+            good.replace(
+                r#""default_scopes":["orders:read"]"#,
+                r#""default_scopes":["a:b"]"#,
+            ),
+        ];
+        // An update's plan holds no reference and no list (an update
+        // changes neither): every other kind's are compared.
+        let others = [
+            good.replace(r#""wld_1""#, r#""wld_2""#),
+            good.replace(r#""bnd_1","#, ""),
+            good.replace(r#""rsrv_1","#, ""),
+        ];
+        if kind == GRANT_UPDATE_KIND {
+            for other in others {
+                assert_eq!(check(&plan, expected, &other), Ok(()), "{other}");
+            }
+        } else {
+            objects.extend(others);
+        }
+        for object in objects {
+            if object != good {
+                assert_eq!(check(&plan, expected, &object), shape, "{kind} {object}");
+            }
+        }
+        for other in GRANT_KINDS.into_iter().filter(|other| *other != kind) {
+            let (other_plan, ..) = grant_plan(other);
+            assert_eq!(check(&other_plan, expected, &good), shape, "{kind} {other}");
+        }
+        assert_eq!(check("{}", expected, &good), shape, "{kind}");
+        let past = if kind == GRANT_CREATE_KIND { "1" } else { "5" };
+        assert_eq!(check(&plan, past, &good), shape, "{kind}");
+    }
+    // A plan the service cannot approve: a stored row cut short, a
+    // principal not a service one, a binding of another actor.
+    let (_, created, _) = grant_plan(GRANT_CREATE_KIND);
+    let check = |plan: &str| {
+        tenant_approve("0")
+            .answer_planned(GRANT_CREATE_KIND, plan, 200, &approved(&created))
+            .map(|_| ())
+    };
+    for plan in [
+        SHARED_GRANT_CREATE_PLAN.replace(r#""kind":"service""#, r#""kind":"workload""#),
+        SHARED_GRANT_CREATE_PLAN.replace(r#","revision":3,"#, ","),
+        SHARED_GRANT_CREATE_PLAN.replacen(
+            r#""workload_principal_id":"wld_1"}"#,
+            r#""workload_principal_id":"wld_2"}"#,
+            1,
+        ),
+    ] {
+        assert_eq!(check(&plan), shape, "{plan}");
     }
 }

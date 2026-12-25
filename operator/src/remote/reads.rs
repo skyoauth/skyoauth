@@ -649,6 +649,18 @@ pub(super) fn is_planned_workload_principal(value: &Value, tenant: &str, id: &Va
     matches!(value, Value::Object(members) if fits(members, &PLANNED_PRINCIPAL, &pinned))
 }
 
+/// Whether `value` is the principal `id` of `tenant` as a grant create's
+/// plan holds it ([`PLANNED_PRINCIPAL`]: every member, of its type), a
+/// service principal of the grant's tenant, the only one the service
+/// selects for its target (`check_grant_references`,
+/// `service/src/admin/workload.rs`).
+pub(super) fn is_planned_service_principal(value: &Value, tenant: &str, id: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let service = Value::String("service".to_owned());
+    let pinned = [(TENANT_ID, &tenant), ("id", id), ("kind", &service)];
+    matches!(value, Value::Object(members) if fits(members, &PLANNED_PRINCIPAL, &pinned))
+}
+
 /// The stored names of a principal binding's profile: the column's check
 /// (`service/migrations/0004_trust_binding_grant.sql` l.293-294), the
 /// service's `BindingProfile`.
@@ -779,8 +791,9 @@ const GRANT_MODES: [&str; 3] = ["direct", "delegation", "impersonation"];
 /// or not empty and each one of `scopes` (`service_grant_default_scopes_check`,
 /// `jsonb` containment); and at least one binding (the deferred
 /// `service_grant_binding_keeps_one` check: no committed grant is without
-/// one).
-fn is_stored_grant(members: &[(String, Value)]) -> bool {
+/// one). A grant create's plan too, whose members of these names are the
+/// grant's ([`super::grant_write`]).
+pub(super) fn is_stored_grant(members: &[(String, Value)]) -> bool {
     let member = |name: &str| json::member_in(members, name);
     let mode = member("mode").and_then(Value::as_str);
     let impersonation = mode == Some("impersonation");
@@ -802,6 +815,162 @@ fn is_stored_grant(members: &[(String, Value)]) -> bool {
         && (disabled || !impersonation)
         && defaults
         && bound
+}
+
+/// A service grant as a plan holds it (`service/src/operation/grant_plan.rs`,
+/// `grant_object`): [`GRANT`]'s members and kinds, their names sorted
+/// byte-wise as the plan's canonical text writes every object, but its
+/// `resource_constraints` the stored object's JSON text (a string, not an
+/// object; [`json_text`]).
+const PLANNED_GRANT: [(&str, Kind); 16] = [
+    (
+        "activation_state",
+        Kind::OneOf(&["not_required", "requires_reapproval"]),
+    ),
+    ("actor_principal_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("allowed_binding_ids", Kind::SortedIds),
+    ("default_scopes", Kind::ScopesOrNull),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("max_ttl", Kind::Ttl),
+    ("mode", Kind::OneOf(&GRANT_MODES)),
+    ("name", Kind::Destination),
+    ("resource_constraints", Kind::Text),
+    ("resource_server_ids", Kind::SortedIds),
+    ("revision", Kind::Positive),
+    ("scopes", Kind::Scopes),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("target_service_id", Kind::NonEmptyUpToOrNull(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("valid_until", Kind::TimeOrNull),
+];
+
+/// Whether `value` is the service grant `id` of `tenant` as a plan holds
+/// it ([`PLANNED_GRANT`]: every member, of its type), a row the table
+/// stores ([`is_stored_grant`]), its `resource_constraints` the JSON text
+/// of an object ([`json_text`]): a stored grant a grant delete's or list
+/// addition's plan carries ([`super::grant_write`]).
+pub(super) fn is_planned_grant(value: &Value, tenant: &str, id: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let pinned = [(TENANT_ID, &tenant), ("id", id)];
+    matches!(value, Value::Object(members)
+        if fits(members, &PLANNED_GRANT, &pinned)
+            && is_stored_grant(members)
+            && json::member_in(members, "resource_constraints")
+                .is_some_and(|text| is_planned_grant_member("resource_constraints", text)))
+}
+
+/// Whether `value` is the grant member `name` as a plan holds it, of its
+/// [`PLANNED_GRANT`] kind, a `resource_constraints` the JSON text of an
+/// object ([`json_text`]): a grant create's or update's new members and an
+/// update's `prior` ([`super::grant_write`]). False for a name the grant
+/// lacks.
+pub(super) fn is_planned_grant_member(name: &str, value: &Value) -> bool {
+    PLANNED_GRANT
+        .iter()
+        .find(|(member, _)| *member == name)
+        .is_some_and(|(_, kind)| is(value, *kind))
+        && (name != "resource_constraints"
+            || value
+                .as_str()
+                .and_then(json_text)
+                .is_some_and(|object| matches!(object, Value::Object(_))))
+}
+
+/// A resource server as a grant create's plan holds it
+/// (`service/src/operation/grant_plan.rs`, `resource_server_object`):
+/// [`RESOURCE_SERVER`]'s members and kinds, their names sorted byte-wise,
+/// its `constraint_versions` the stored array's JSON text ([`json_text`]).
+const PLANNED_RESOURCE_SERVER: [(&str, Kind); 8] = [
+    ("allowed_profiles", Kind::Profiles),
+    ("audience", Kind::Destination),
+    ("constraint_versions", Kind::Text),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::NonEmptyUpTo(usize::MAX)),
+    ("revision", Kind::Positive),
+    ("scopes", Kind::Scopes),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+];
+
+/// Whether `value` is the resource server `id` as a grant create's plan
+/// holds it ([`PLANNED_RESOURCE_SERVER`]: every member, of its type), its
+/// `constraint_versions` the JSON text of an array ([`json_text`]).
+pub(super) fn is_planned_resource_server(value: &Value, id: &Value) -> bool {
+    matches!(value, Value::Object(members)
+        if fits(members, &PLANNED_RESOURCE_SERVER, &[("id", id)]) && has_versions_text(members))
+}
+
+/// A tenant assignment as an audience addition's plan holds it
+/// (`service/src/operation/grant_plan.rs`, `assignment_object`):
+/// [`TENANT_ASSIGNMENT`]'s members and kinds, their names sorted byte-wise,
+/// its `constraint_versions` the stored array's JSON text ([`json_text`]).
+const PLANNED_ASSIGNMENT: [(&str, Kind); 8] = [
+    ("allowed_profiles", Kind::Profiles),
+    ("allowed_scopes", Kind::Scopes),
+    ("constraint_versions", Kind::Text),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("resource_server_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("revision", Kind::Positive),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+];
+
+/// Whether `value` is the assignment of the resource server `server` to
+/// `tenant` as an audience addition's plan holds it
+/// ([`PLANNED_ASSIGNMENT`]: every member, of its type), its
+/// `constraint_versions` the JSON text of an array ([`json_text`]), and
+/// `enabled`: the service queues the addition of an enabled assignment's
+/// resource server only (`check_added_server`,
+/// `service/src/admin/workload.rs`).
+pub(super) fn is_planned_assignment(value: &Value, tenant: &str, server: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let enabled = Value::String("enabled".to_owned());
+    let pinned = [
+        (TENANT_ID, &tenant),
+        ("resource_server_id", server),
+        ("status", &enabled),
+    ];
+    matches!(value, Value::Object(members)
+        if fits(members, &PLANNED_ASSIGNMENT, &pinned) && has_versions_text(members))
+}
+
+/// Whether the `constraint_versions` of `members` is the JSON text of an
+/// array ([`json_text`]).
+fn has_versions_text(members: &[(String, Value)]) -> bool {
+    json::member_in(members, "constraint_versions")
+        .and_then(Value::as_str)
+        .and_then(json_text)
+        .is_some_and(|versions| matches!(versions, Value::Array(_)))
+}
+
+/// The value the JSON text `text` holds, when a plan can hold it as the
+/// service writes one (`serde_json`'s compact form of a value read from
+/// `jsonb`): the service's compact JSON ([`json::parse`]: no whitespace,
+/// its escapes only), every object's member names strictly increasing
+/// byte-wise (`serde_json`'s map is sorted), and no NUL in a name or a
+/// string ([`is_jsonb`]); else `None`. A number is taken in any form the
+/// grammar allows: the client cannot rewrite one as the service does.
+pub(super) fn json_text(text: &str) -> Option<Value> {
+    fn sorted(value: &Value) -> bool {
+        match value {
+            Value::Array(elements) => elements.iter().all(sorted),
+            Value::Object(members) => {
+                members
+                    .windows(2)
+                    .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes())
+                    && members.iter().all(|(_, value)| sorted(value))
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+        }
+    }
+    json::parse(text.as_bytes()).filter(|value| sorted(value) && is_jsonb(value))
+}
+
+/// Whether `micros` is a time the registry stores, in microseconds from
+/// the Unix epoch: from [`EARLIEST_MICROSECONDS`] to
+/// [`LATEST_MICROSECONDS`]. A grant body's `valid_until` too
+/// ([`super::body`]: the service refuses any other, 400).
+pub(super) fn is_stored_micros(micros: i64) -> bool {
+    (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(&micros)
 }
 
 /// Whether no two grants of `page` share a name: the table's
@@ -1384,6 +1553,16 @@ impl Object {
         let pinned = pinned.as_ref().map(|tenant| (TENANT_ID, tenant));
         matches!(value, Value::Object(members)
             if fits(members, &BINDING, pinned.as_slice()) && is_bound(members))
+    }
+
+    /// Whether `value` is a service grant object of `tenant`, as a `get`
+    /// reads one, a row the table stores ([`is_stored_grant`]): a grant
+    /// write's applied `object` ([`super::grant_write`]), an approve's
+    /// ([`super::decide`]); checked borrowed.
+    pub(crate) fn is_grant(value: &Value, tenant: &PathValue) -> bool {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        matches!(value, Value::Object(members)
+            if fits(members, &GRANT, &pinned) && is_stored_grant(members))
     }
 
     /// The object's `id`, its first member.

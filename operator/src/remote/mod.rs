@@ -230,14 +230,24 @@
 //!   applied binding or the pending operation of [`BINDING_CREATE_KIND`],
 //!   [`BINDING_UPDATE_KIND`] or [`BINDING_DELETE_KIND`], whose approve
 //!   answers the binding of its plan.
-//! - S10b-9, a tenant's service grants, read only (their writes are
-//!   S10b-10's): their routes ([`Request::grants_list`],
-//!   [`Request::grant`]) and their shapes ([`Object::grant`],
-//!   [`Page::grants`]: the grant's sixteen members, each a value its
-//!   tables store, its mode, target, activation state and status
-//!   consistent, its default scopes among its scopes, at least one
+//! - S10b-9, a tenant's service grants: their routes
+//!   ([`Request::grants_list`], [`Request::grant`]) and their shapes
+//!   ([`Object::grant`], [`Page::grants`]: the grant's sixteen members,
+//!   each a value its tables store, its mode, target, activation state and
+//!   status consistent, its default scopes among its scopes, at least one
 //!   binding; a page as a bindings page, no two of its grants with one
 //!   name), read by [`read_route`] as the others.
+//! - S10b-10, their writes: [`write_grant`] (`remote grants create`,
+//!   `update`, `disable`, `delete`, `bindings add` and `remove`, and
+//!   `audiences add` and `remove`, a [`GrantWrite`]), one connection as
+//!   [`write_binding`]'s, a create's or an update's `--body` file read and
+//!   checked as a trust source's ([`read_body`]), every other body the
+//!   client's own. Gated but a disable-only update, a list removal and the
+//!   create of a dormant impersonation grant: the answer is [`Written`],
+//!   the applied grant or the pending operation of [`GRANT_CREATE_KIND`],
+//!   [`GRANT_UPDATE_KIND`], [`GRANT_DELETE_KIND`],
+//!   [`GRANT_BINDING_ADD_KIND`] or [`GRANT_AUDIENCE_ADD_KIND`], whose
+//!   approve answers the grant of its plan.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -265,6 +275,8 @@ mod der;
 mod egress_write;
 #[cfg(unix)]
 mod enroll_write;
+#[cfg(unix)]
+mod grant_write;
 #[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
@@ -333,8 +345,8 @@ pub use credential::{
 };
 #[cfg(unix)]
 pub use decide::{
-    BINDING_KINDS, Decision, DecisionKind, INSTANCE_KINDS, KEYSET_VERSION_KINDS, Mismatch, Remote,
-    TRUST_SOURCE_KINDS, decide, recomputed_digest,
+    BINDING_KINDS, Decision, DecisionKind, GRANT_KINDS, INSTANCE_KINDS, KEYSET_VERSION_KINDS,
+    Mismatch, Remote, TRUST_SOURCE_KINDS, decide, recomputed_digest,
 };
 #[cfg(unix)]
 pub use der::KeyKind;
@@ -344,6 +356,11 @@ pub use egress_write::{
 };
 #[cfg(unix)]
 pub use enroll_write::{CREDENTIAL_ADD_KIND, ENROLL_KIND, EnrollWrite, write_enroll};
+#[cfg(unix)]
+pub use grant_write::{
+    GRANT_AUDIENCE_ADD_KIND, GRANT_BINDING_ADD_KIND, GRANT_CREATE_KIND, GRANT_DELETE_KIND,
+    GRANT_UPDATE_KIND, GrantVerb, GrantWrite, write_grant,
+};
 #[cfg(unix)]
 pub use http::{
     MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,

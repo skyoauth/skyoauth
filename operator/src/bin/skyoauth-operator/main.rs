@@ -114,7 +114,15 @@
 //! disable-only update widens access, and with `--acknowledge-widening`
 //! may be left pending for a second approver (exit 0, not applied). Two
 //! more read a tenant's service grants (S10b-9): `remote grants list` and
-//! `get`.
+//! `get`; eight more write one (S10b-10): `create` and `update` (a full
+//! replace of its name, scopes, default scopes, constraints, time to
+//! live, window, status and activation state, or the short disable), each
+//! from a `--body` file, `disable`, `delete`, and `bindings add` and
+//! `remove` and `audiences add` and `remove`, which change its lists;
+//! every one but a disable, a disable-only update, a removal and the
+//! create of a dormant impersonation grant widens access, and with
+//! `--acknowledge-widening` may be left pending for a second approver
+//! (exit 0, not applied).
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -232,9 +240,11 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// `disable`), a principal write (`remote principals create`, `update`,
 /// `disable`), a service identity write (`remote services create`,
 /// `update`, `disable`, `audiences add`, `audiences remove`; also any
-/// answer left pending) and a principal binding write (`remote bindings
-/// create`, `update`, `disable`, `delete`): the next line says what to
-/// read before writing again.
+/// answer left pending), a principal binding write (`remote bindings
+/// create`, `update`, `disable`, `delete`) and a service grant write
+/// (`remote grants create`, `update`, `disable`, `delete`, `bindings add`,
+/// `bindings remove`, `audiences add`, `audiences remove`): the next line
+/// says what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -500,6 +510,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteGrantWrite(flags) => cmd_remote_status::run_grant_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteGrantWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -670,6 +688,27 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the binding write applied, but its output cannot be written: read the tenant's \
              bindings (remote bindings list or get, the same --tenant) before writing again",
         ),
+        // Applied (a pending answer's line is `queued`'s), as a binding
+        // create's: a grant's name fixes nothing, so a name match is only a
+        // candidate.
+        Command::RemoteGrantWrite(args::RemoteGrantWrite {
+            write: args::GrantWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the grant create applied, but its output cannot be written: do not run it again (a \
+             repeat left pending queues another operation whatever the name, and once an update \
+             has changed this grant's name a repeat can make a second grant); to find its id, \
+             read every page of remote grants list --json (the same --tenant): a grant whose \
+             name, actor_principal_id, target_service_id and mode equal the body's, and whose \
+             allowed_binding_ids and resource_server_ids hold the IDs sent, is only a candidate \
+             (an update or a delete can free a name for another grant, and the list shows no \
+             history), so get independent confirmation of the id before using it",
+        ),
+        Command::RemoteGrantWrite(_) => Some(
+            "the grant write applied, but its output cannot be written: do not run it again; \
+             read the tenant's grants (remote grants list or get, the same --tenant) before \
+             writing again",
+        ),
         Command::Help
         | Command::VerifyChallenge(_)
         | Command::Sign(_)
@@ -706,6 +745,27 @@ const fn queued(command: &Command) -> Option<&'static str> {
              binding's revision does not move until one is approved); to find the operation, \
              read every page of remote operations list --tenant --json (the same --tenant): an \
              open operation of the write's kind whose plan names --binding and whose \
+             expected_revision is --expected-revision is only a candidate (an earlier write can \
+             have queued the same), so get independent confirmation of its id before deciding \
+             it",
+        ),
+        Command::RemoteGrantWrite(args::RemoteGrantWrite {
+            write: args::GrantWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the grant create was queued, pending and not applied, but its output cannot be \
+             written: do not run it again (a repeat queues another pending operation); to find \
+             the operation, read every page of remote operations list --tenant --json (the same \
+             --tenant): an open service_grant_create whose plan holds the body's values is only \
+             a candidate (an earlier create can have queued the same), so get independent \
+             confirmation of its id before deciding it",
+        ),
+        Command::RemoteGrantWrite(_) => Some(
+            "the grant write was queued, pending and not applied, but its output cannot be \
+             written: do not run it again (a repeat queues another pending operation, as the \
+             grant's revision does not move until one is approved); to find the operation, read \
+             every page of remote operations list --tenant --json (the same --tenant): an open \
+             operation of the write's kind whose plan's grant_id is --grant and whose \
              expected_revision is --expected-revision is only a candidate (an earlier write can \
              have queued the same), so get independent confirmation of its id before deciding \
              it",

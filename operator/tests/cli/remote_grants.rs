@@ -4,8 +4,8 @@
 //! Portable: their usage errors (exit 2, before any file is read):
 //! `--tenant` required by both, `--grant` by the get, each checked as a
 //! path value with `--after`, each flag of another read refused, each ID
-//! once, no other command (no write: those are not built yet); and the
-//! help. Unix: against `exchange`'s in-process TLS server, the request's
+//! once, no other command (the writes are `remote_grant_writes`'s); and
+//! the help. Unix: against `exchange`'s in-process TLS server, the request's
 //! exact path (the tenant's grants, `after` alone as its query), the
 //! service's own grants printed (`--json` too), a list paged with
 //! `--after` to its last page, the page's `next`, advance and name rules,
@@ -133,10 +133,9 @@ fn a_grant_read_takes_its_own_flags_each_once() {
             );
         }
     }
-    // No other command: the writes are not built yet.
-    for command in [
-        "create", "update", "enable", "disable", "approve", "List", "grants",
-    ] {
+    // No other command (the writes are `remote_grant_writes`'s; the service
+    // has no short enable).
+    for command in ["enable", "approve", "List", "grants", "bindings-add"] {
         assert_eq!(
             remote(&["remote", "grants", command], &[]),
             usage("unknown remote grants command (argument 3)"),
@@ -157,7 +156,7 @@ fn a_grant_read_takes_its_own_flags_each_once() {
 }
 
 // Mutant: the commands' lines or their paragraph dropped from the help;
-// the family's help arms dropped; a write of grants claimed.
+// the family's help arms dropped; an enable of grants claimed.
 #[test]
 fn the_help_shows_the_grant_reads() {
     let help = remote(&["--help"], &[]);
@@ -188,12 +187,7 @@ fn the_help_shows_the_grant_reads() {
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
-    for verb in [
-        "grants create",
-        "grants update",
-        "grants enable",
-        "grants approve",
-    ] {
+    for verb in ["grants enable", "grants approve"] {
         assert!(!help.stdout.contains(verb), "{verb}");
     }
     for arguments in [

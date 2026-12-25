@@ -110,6 +110,14 @@
 //! create and an update; the file is read by the command, not here),
 //! `--expected-revision` (but a create) and the switch
 //! `--acknowledge-widening` (but a disable), with the write class's waits.
+//! The service grant writes (`remote grants create`, `update`, `disable`
+//! and `delete`, and `remote grants bindings add` and `remove` and `remote
+//! grants audiences add` and `remove`, two groups one argument deeper) take
+//! CONN, `--tenant`, `--grant` (but a create), `--body` (a create and an
+//! update; the file is read by the command, not here), `--binding` or
+//! `--resource-server` (a list write), `--expected-revision` (but a
+//! create) and the switch `--acknowledge-widening` (but a disable and a
+//! removal), with the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -315,6 +323,26 @@ Usage:
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote grants get CONN --tenant ID
       --grant ID                                                   (Unix only)
+  skyoauth-operator remote grants create CONN --tenant ID
+      --body FILE [--acknowledge-widening]                         (Unix only)
+  skyoauth-operator remote grants update CONN --tenant ID
+      --grant ID --body FILE --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote grants disable CONN --tenant ID
+      --grant ID --expected-revision N                             (Unix only)
+  skyoauth-operator remote grants delete CONN --tenant ID
+      --grant ID --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote grants bindings add CONN --tenant ID
+      --grant ID --binding ID --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote grants bindings remove CONN --tenant ID
+      --grant ID --binding ID --expected-revision N                (Unix only)
+  skyoauth-operator remote grants audiences add CONN --tenant ID
+      --grant ID --resource-server ID --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote grants audiences remove CONN --tenant ID
+      --grant ID --resource-server ID --expected-revision N        (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -1368,6 +1396,104 @@ members sent is only a candidate, so a create is run again only with
 independent confirmation outside this command that it neither applied
 nor queued.
 
+remote grants create, update, disable and delete, and remote grants
+bindings add and remove and remote grants audiences add and remove,
+write a service grant of --tenant (required) over one connection, as
+binding writes do. create sends the --body file (POST to the --tenant's
+grants), its body exactly name, actor_principal_id, target_service_id
+(null for a direct grant), mode (direct, delegation or impersonation),
+scopes, default_scopes (or null), resource_constraints (an object),
+max_ttl (1 to 300 seconds), valid_until (microseconds since the Unix
+epoch, or null), status, activation_state, allowed_binding_ids (at least
+one) and resource_server_ids; the grant's id is the server's, never sent.
+update sends the file to --grant with \"expected_revision\":N appended
+(PATCH, a full replace of name, scopes, default_scopes,
+resource_constraints, max_ttl, valid_until, status and activation_state;
+the actor, the target, the mode and the two lists never change here),
+or, a file of {\"status\":\"disabled\"} alone without
+--acknowledge-widening, the short disable; disable sends exactly
+{\"status\":\"disabled\",\"expected_revision\":N} to --grant; delete sends
+{\"expected_revision\":N} to --grant (DELETE); bindings add sends
+{\"binding_id\":\"<--binding>\",\"expected_revision\":N} (POST to the
+grant's bindings), audiences add
+{\"resource_server_id\":\"<--resource-server>\",\"expected_revision\":N}
+(POST to its audiences), and bindings remove and audiences remove send
+{\"expected_revision\":N} to the binding or the audience under the grant
+(DELETE). --acknowledge-widening appends \"acknowledge_widening\":true to
+the body of a create, an update, a delete or an add (a body over 65536
+bytes with the appended members: exit 3); disable and the removals take
+none. --body is read and checked as a trust source's. The service has
+no short enable: a disabled grant is enabled by an update with status
+enabled. --tenant, --grant, --binding and --resource-server are IDs as
+--after is; --expected-revision is from 1 (0: exit 2, before any
+connection). Every create, every update but a disable-only one (status
+disabled, every other member the stored one), every delete and every add
+widens access: without --acknowledge-widening the service refuses each
+of them before it writes anything (widening_not_acknowledged; some
+refusals come first: an impersonation grant's update, delete or list
+write, or the delete of an enabled grant, is conflict); with it, the
+write is applied, or pending (202), not applied until a distinct
+security_admin approves it. The create of a dormant impersonation grant
+(mode impersonation, status disabled, activation_state
+requires_reapproval) is applied at once, flag or not; so are a disable,
+a disable-only update and a removal. The answer must be 201 (create) or
+200 (the others) applied, the grant printed as get prints it, then
+result: applied: a created one of the --tenant with the members sent
+(its two lists the IDs sent, sorted; resource_constraints the same
+members and values, in any order), at revision 1; an updated one the
+--grant at the revision after --expected-revision with the members sent
+(the short disable: disabled); a disabled one the --grant at that
+revision, disabled; a deleted one the --grant as it was, at
+--expected-revision, disabled; an added to or removed from one the
+--grant at the revision after --expected-revision, its list with or
+without the ID; or pending (202, never for a disable, a removal or a
+dormant impersonation grant create), printed as a trust source write's:
+the operation of the --tenant of its kind (service_grant_create,
+_update, _delete, _binding_add or _audience_add), its expected_revision
+0 (create) or --expected-revision, its plan the service's members of its
+kind holding what was sent, each record it carries complete (a
+create's: the bindings, the resource servers and the target service
+principal named; an update's: never one that only disables, which the
+service applies at once; a delete's and an add's: the --grant of the
+--tenant at --expected-revision, an add's with the binding or the
+tenant's enabled assignment of the resource server added); else exit 5.
+A file the server refuses (a member left out, in another form or one it
+does not take, or a value it or its database refuses: a name empty, over
+2048 bytes or holding a space or a control character, a scope that is
+not a scope token, default_scopes empty or naming a scope the grant does
+not, max_ttl outside 1 to 300 or not an integer, a target for a direct
+grant or none for another mode, requires_reapproval for a mode other
+than impersonation or not for impersonation, an enabled impersonation
+grant, an ID empty or over 255 bytes, an ID listed twice, no binding,
+more than 1,024 of either list; an update file of status alone with
+--acknowledge-widening, or with activation_state requires_reapproval) is
+sent all the same, and a 2xx to it is exit 5, as is any other unknown
+outcome of it (check the file before writing again). A 2xx, whole or
+failed after its status line, to a create (but a dormant impersonation
+grant's), a delete or an add sent without --acknowledge-widening or to
+an update to status enabled sent without it, a 202 to any other update
+sent without it, or a 202 to a disable, the short disable, a removal or
+a dormant impersonation grant create, contradicts the service: exit 5.
+The waits are those of cancel and reject. Exit 1: another instance ID,
+an error of the catalogue (widening_not_acknowledged: review the write,
+then repeat it with --acknowledge-widening; stale_revision: read it
+again with remote grants get --json; conflict: a name held, a reference
+that is not the tenant's (an actor's binding, a target service, an
+audience not assigned to the tenant by an enabled assignment) or no
+binding (create), an enabled or impersonation grant (delete), an
+impersonation grant's update, disable or list write, an ID listed
+already or a full list (add), the grant's last binding (bindings
+remove); not_found: no such tenant or grant, or the ID is not listed
+(remove); tenant_disabled: a disabled tenant takes only a disable, a
+disable-only update and a removal), or auth_unavailable answered
+with Retry-After: 1 (nothing was applied). Exit 6: the write was not
+sent. Exit 5: the write was sent and its outcome is unknown: reconcile
+as the message says before running the command again. A create has no
+idempotency key, and the service checks no name before it queues one: a
+grant or a pending operation found by the name or the members sent is
+only a candidate, so a create is run again only with independent
+confirmation outside this command that it neither applied nor queued.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -1375,7 +1501,8 @@ answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist, role binding or principal
-binding write, an enrollment or a credential add: the same; a resource
+binding write, an enrollment or a credential add: the same; a service
+grant write: the same; a resource
 server, tenant assignment, action, checker, tenant, principal or service
 write: applied; an operator disable or a credential revocation: applied,
 or already so after stale_revision),
@@ -1392,8 +1519,9 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
-allowlist, role binding or principal binding write, an operator disable
-or a credential revocation, an enrollment or a credential add, a
+allowlist, role binding, principal binding or service grant write, an
+operator disable or a credential revocation, an enrollment or
+a credential add, a
 resource server, tenant assignment, action, checker, tenant, principal
 or service write)
 is unknown: do not repeat a bootstrap, a restore or a remote write,
@@ -1404,7 +1532,8 @@ decision was not sent; a remote trust source, keyset version, policy,
 egress allowlist, role binding or principal binding write, an operator
 disable or a credential revocation, an enrollment or a credential add, a
 resource server, tenant assignment, action, checker, tenant, principal
-or service write: the write was not sent), or the reply of
+or service write: the write was not sent; a service grant write: the
+same), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
 ";
@@ -1506,6 +1635,11 @@ pub enum Command {
     /// flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteBindingWrite(RemoteBindingWrite),
+    /// `remote grants create`, `update`, `disable` or `delete`, or `remote
+    /// grants bindings` or `audiences` `add` or `remove` (their flags are
+    /// read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteGrantWrite(RemoteGrantWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -2533,6 +2667,105 @@ impl BindingWriteFlags {
     }
 }
 
+/// The flags of `remote grants create`, `update`, `disable` or `delete`,
+/// or `remote grants bindings` or `audiences` `add` or `remove`: a write of
+/// one of the service grants of `--tenant`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteGrantWrite {
+    pub conn: Conn,
+    pub tenant: PathValue,
+    pub write: GrantWriteFlags,
+}
+
+/// Which service grant write, with its flags beside `--tenant`. The
+/// `--body` file is read by the command, not here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum GrantWriteFlags {
+    /// `create`: `--body`, `--acknowledge-widening`.
+    Create {
+        body: PathBuf,
+        acknowledge_widening: bool,
+    },
+    /// `update`: `--grant`, `--body`, `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Update {
+        grant: PathValue,
+        body: PathBuf,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `disable`: `--grant`, `--expected-revision` (the service's short
+    /// disable, never gated).
+    Disable {
+        grant: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+    /// `delete`: `--grant`, `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Delete {
+        grant: PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `bindings add` or `audiences add`: `--grant`, `--binding` or
+    /// `--resource-server` (`member`), `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Add {
+        grant: PathValue,
+        list: GrantList,
+        member: PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `bindings remove` or `audiences remove`: `--grant`, `--binding` or
+    /// `--resource-server` (`member`), `--expected-revision` (never gated).
+    Remove {
+        grant: PathValue,
+        list: GrantList,
+        member: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+/// Which list of a service grant a list-set write changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum GrantList {
+    /// `bindings`: its allowed principal bindings, by `--binding`.
+    Bindings,
+    /// `audiences`: its resource servers, by `--resource-server`.
+    Audiences,
+}
+
+impl GrantWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote grants create",
+            Self::Update { .. } => "remote grants update",
+            Self::Disable { .. } => "remote grants disable",
+            Self::Delete { .. } => "remote grants delete",
+            Self::Add {
+                list: GrantList::Bindings,
+                ..
+            } => "remote grants bindings add",
+            Self::Add {
+                list: GrantList::Audiences,
+                ..
+            } => "remote grants audiences add",
+            Self::Remove {
+                list: GrantList::Bindings,
+                ..
+            } => "remote grants bindings remove",
+            Self::Remove {
+                list: GrantList::Audiences,
+                ..
+            } => "remote grants audiences remove",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -2564,7 +2797,8 @@ impl Command {
             | Self::RemoteTenantWrite(_)
             | Self::RemotePrincipalWrite(_)
             | Self::RemoteServiceWrite(_)
-            | Self::RemoteBindingWrite(_) => None,
+            | Self::RemoteBindingWrite(_)
+            | Self::RemoteGrantWrite(_) => None,
         }
     }
 }
@@ -2979,8 +3213,8 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
 /// `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-/// `tenants`, `principals`, `services`, `bindings` or `grants`, whose
-/// writes are not built), from the arguments after the family: its
+/// `tenants`, `principals`, `services`, `bindings` or `grants`), from the
+/// arguments after the family: its
 /// command, `list` or `get` (where the help may also be asked for), then
 /// its flags, the connection flags first and the IDs after them, each a
 /// path value.
@@ -3061,6 +3295,13 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (family, command.to_str())
     {
         return remote_binding_write(write, flags);
+    }
+    if let (GRANTS, Some(write @ (CREATE | UPDATE | DISABLE | DELETE))) = (family, command.to_str())
+    {
+        return remote_grant_write(write, None, flags, REMOTE_READ_FIRST_POSITION);
+    }
+    if let (GRANTS, Some(list @ (BINDINGS | AUDIENCES))) = (family, command.to_str()) {
+        return remote_grant_lists(list, flags);
     }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
@@ -3430,6 +3671,140 @@ fn remote_binding_write(write: &str, arguments: &[OsString]) -> Result<Command, 
         },
     };
     Ok(Command::RemoteBindingWrite(RemoteBindingWrite {
+        conn,
+        tenant,
+        write,
+    }))
+}
+
+/// `remote grants bindings add` or `remove`, or `remote grants audiences
+/// add` or `remove` (`list`), from the arguments after the group: the
+/// command (where the help may also be asked for), then its flags, one
+/// position later than a grant write's.
+fn remote_grant_lists(list: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let Some((command, flags)) = arguments.split_first() else {
+        return Err(usage(format!(
+            "remote grants {list} needs a command (argument 4)"
+        )));
+    };
+    if is_help(command) || command == "help" {
+        return if flags.is_empty() {
+            Ok(Command::Help)
+        } else {
+            Err(usage("the help takes no other argument"))
+        };
+    }
+    let list = if list == BINDINGS {
+        GrantList::Bindings
+    } else {
+        GrantList::Audiences
+    };
+    match command.to_str() {
+        Some(write @ (ADD | REMOVE)) => {
+            remote_grant_write(write, Some(list), flags, REMOTE_READ_FIRST_POSITION + 1)
+        }
+        _ => Err(usage(match list {
+            GrantList::Bindings => "unknown remote grants bindings command (argument 4)",
+            GrantList::Audiences => "unknown remote grants audiences command (argument 4)",
+        })),
+    }
+}
+
+/// A service grant write (`create`, `update`, `disable` or `delete`, or
+/// `add` or `remove` of the list `list`, `write`), from its flags, the
+/// first at `first_position`: CONN; `--tenant`; `--grant` but for a
+/// create; `--body` for a create and an update (the file is read by the
+/// command, after the credential files, not here); `--binding` or
+/// `--resource-server` for a list write; `--expected-revision` but for a
+/// create, from 1 ([`Given::stored_revision`]); the switch
+/// `--acknowledge-widening` for a create, an update, a delete and an add
+/// (a disable and a removal are never gated). Its waits are the write
+/// class's.
+fn remote_grant_write(
+    write: &str,
+    list: Option<GrantList>,
+    arguments: &[OsString],
+    first_position: usize,
+) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match (list, write) {
+        (None, CREATE) => ("remote grants create", &[TENANT, BODY]),
+        (None, UPDATE) => (
+            "remote grants update",
+            &[TENANT, GRANT, BODY, EXPECTED_REVISION],
+        ),
+        (None, DISABLE) => ("remote grants disable", &[TENANT, GRANT, EXPECTED_REVISION]),
+        (None, _) => ("remote grants delete", &[TENANT, GRANT, EXPECTED_REVISION]),
+        (Some(GrantList::Bindings), ADD) => (
+            "remote grants bindings add",
+            &[TENANT, GRANT, BINDING, EXPECTED_REVISION],
+        ),
+        (Some(GrantList::Bindings), _) => (
+            "remote grants bindings remove",
+            &[TENANT, GRANT, BINDING, EXPECTED_REVISION],
+        ),
+        (Some(GrantList::Audiences), ADD) => (
+            "remote grants audiences add",
+            &[TENANT, GRANT, RESOURCE_SERVER, EXPECTED_REVISION],
+        ),
+        (Some(GrantList::Audiences), _) => (
+            "remote grants audiences remove",
+            &[TENANT, GRANT, RESOURCE_SERVER, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let widening: &[&'static str] = if write == DISABLE || write == REMOVE {
+        &[]
+    } else {
+        &[ACKNOWLEDGE_WIDENING]
+    };
+    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let Some(mut given) = Given::read_at(name, &allowed, &switches, arguments, first_position)?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--tenant`, `--grant`,
+    // `--body`, `--binding` or `--resource-server`, `--expected-revision`.
+    let tenant = given.required_path_value(TENANT)?;
+    let member_flag = match list {
+        Some(GrantList::Bindings) => BINDING,
+        _ => RESOURCE_SERVER,
+    };
+    let write = match (list, write) {
+        (None, CREATE) => GrantWriteFlags::Create {
+            body: given.required_text(BODY)?.into(),
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        (None, UPDATE) => GrantWriteFlags::Update {
+            grant: given.required_path_value(GRANT)?,
+            body: given.required_text(BODY)?.into(),
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        (None, DISABLE) => GrantWriteFlags::Disable {
+            grant: given.required_path_value(GRANT)?,
+            expected_revision: given.stored_revision()?,
+        },
+        (None, _) => GrantWriteFlags::Delete {
+            grant: given.required_path_value(GRANT)?,
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        (Some(list), ADD) => GrantWriteFlags::Add {
+            grant: given.required_path_value(GRANT)?,
+            list,
+            member: given.required_path_value(member_flag)?,
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        (Some(list), _) => GrantWriteFlags::Remove {
+            grant: given.required_path_value(GRANT)?,
+            list,
+            member: given.required_path_value(member_flag)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteGrantWrite(RemoteGrantWrite {
         conn,
         tenant,
         write,

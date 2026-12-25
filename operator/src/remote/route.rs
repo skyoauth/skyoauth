@@ -79,8 +79,14 @@
 //!   short disable) and `DELETE .../bindings/{binding}` (a delete, its
 //!   revision and acknowledgement in its body, the client's own).
 //! - the service grants of a tenant (S10b-9): `GET
-//!   /admin/v1/tenants/{tenant}/grants` and `.../grants/{grant}`; their
-//!   writes are not built yet (S10b-10).
+//!   /admin/v1/tenants/{tenant}/grants` and `.../grants/{grant}`; and their
+//!   writes (S10b-10), crate-internal: `POST .../grants` (a create),
+//!   `PATCH .../grants/{grant}` (an update, a full replace, and the short
+//!   disable), `DELETE .../grants/{grant}` (a delete), `POST
+//!   .../{grant}/bindings` and `.../{grant}/audiences` (a list addition,
+//!   its body the client's own) and `DELETE .../{grant}/bindings/{binding}`
+//!   and `.../{grant}/audiences/{rs}` (a list removal, its revision in its
+//!   body).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -936,6 +942,163 @@ impl Request {
         Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
     }
 
+    /// The create of a service grant of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/grants` with `body`, the `--body`
+    /// file as checked ([`GrantWrite::create`](super::GrantWrite::create)).
+    pub(crate) fn grant_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&grants(tenant), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the service grant `grant` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/grants/{grant}` with `body`
+    /// ([`GrantWrite::update`](super::GrantWrite::update)).
+    pub(crate) fn grant_update(tenant: &PathValue, grant: &PathValue, body: Vec<u8>) -> Self {
+        Self::patch(&grant_path(tenant, grant), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the service grant `grant` of `tenant`: the
+    /// update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, as a binding's
+    /// ([`Self::binding_disable`]).
+    pub(crate) fn grant_disable(
+        tenant: &PathValue,
+        grant: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = status_body(false, expected_revision, false);
+        Self::grant_update(tenant, grant, body)
+    }
+
+    /// The delete of the service grant `grant` of `tenant`:
+    /// `DELETE .../grants/{grant}` with exactly `{"expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening`, as a binding's ([`Self::binding_delete`]).
+    pub(crate) fn grant_delete(
+        tenant: &PathValue,
+        grant: &PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let body = format!(
+            "{{\"expected_revision\":{}{}}}",
+            expected_revision.get(),
+            acknowledgement(acknowledge_widening)
+        );
+        Self::delete(
+            &grant_path(tenant, grant),
+            body.into_bytes(),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The add of the binding `binding` (with `"binding_id"`) or of the
+    /// resource server `binding` (with `"resource_server_id"`) to the list
+    /// `list` (`bindings` or `audiences`) of the service grant `grant` of
+    /// `tenant`: `POST .../grants/{grant}/{list}` with exactly
+    /// `{"<member>":"<id>","expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening` (the ID, a path value, needs no escape).
+    fn grant_list_add(
+        (tenant, grant): (&PathValue, &PathValue),
+        (list, member): (&'static str, &str),
+        id: &PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let body = format!(
+            "{{\"{member}\":\"{}\",\"expected_revision\":{}{}}}",
+            id.as_str(),
+            expected_revision.get(),
+            acknowledgement(acknowledge_widening)
+        );
+        let mut segments = grant_path(tenant, grant);
+        segments.push(Segment::Fixed(list));
+        Self::post(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The removal of `id` from the list `list` of the service grant
+    /// `grant` of `tenant`: `DELETE .../grants/{grant}/{list}/{id}` with
+    /// exactly `{"expected_revision":N}`, as a service's audience removal
+    /// ([`Self::service_audience_remove`]).
+    fn grant_list_remove(
+        (tenant, grant): (&PathValue, &PathValue),
+        list: &'static str,
+        id: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!("{{\"expected_revision\":{}}}", expected_revision.get());
+        let mut segments = grant_path(tenant, grant);
+        segments.extend([Segment::Fixed(list), Segment::Value(id)]);
+        Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The add of the principal binding `binding` to the service grant
+    /// `grant` of `tenant`: `POST .../grants/{grant}/bindings` with exactly
+    /// `{"binding_id":"<binding>","expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening`.
+    pub(crate) fn grant_binding_add(
+        tenant: &PathValue,
+        grant: &PathValue,
+        binding: &PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        Self::grant_list_add(
+            (tenant, grant),
+            (BINDINGS, "binding_id"),
+            binding,
+            expected_revision,
+            acknowledge_widening,
+        )
+    }
+
+    /// The removal of the principal binding `binding` from the service
+    /// grant `grant` of `tenant`: `DELETE .../grants/{grant}/bindings/
+    /// {binding}` with exactly `{"expected_revision":N}`.
+    pub(crate) fn grant_binding_remove(
+        tenant: &PathValue,
+        grant: &PathValue,
+        binding: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        Self::grant_list_remove((tenant, grant), BINDINGS, binding, expected_revision)
+    }
+
+    /// The add of the resource server `server` to the audiences of the
+    /// service grant `grant` of `tenant`: `POST .../grants/{grant}/
+    /// audiences` with exactly
+    /// `{"resource_server_id":"<rs>","expected_revision":N}`,
+    /// `,"acknowledge_widening":true` before its `}` for
+    /// `acknowledge_widening`.
+    pub(crate) fn grant_audience_add(
+        tenant: &PathValue,
+        grant: &PathValue,
+        server: &PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        Self::grant_list_add(
+            (tenant, grant),
+            (AUDIENCES, "resource_server_id"),
+            server,
+            expected_revision,
+            acknowledge_widening,
+        )
+    }
+
+    /// The removal of the resource server `server` from the audiences of
+    /// the service grant `grant` of `tenant`: `DELETE .../grants/{grant}/
+    /// audiences/{rs}` with exactly `{"expected_revision":N}`.
+    pub(crate) fn grant_audience_remove(
+        tenant: &PathValue,
+        grant: &PathValue,
+        server: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        Self::grant_list_remove((tenant, grant), AUDIENCES, server, expected_revision)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -1059,6 +1222,24 @@ fn grants(tenant: &PathValue) -> Vec<Segment<'_>> {
     let mut segments = scope(Some(tenant));
     segments.push(Segment::Fixed(GRANTS));
     segments
+}
+
+/// The path of the service grant `grant` of `tenant`: `tenants/{tenant}/
+/// grants/{grant}`.
+fn grant_path<'a>(tenant: &'a PathValue, grant: &'a PathValue) -> Vec<Segment<'a>> {
+    let mut segments = grants(tenant);
+    segments.push(Segment::Value(grant));
+    segments
+}
+
+/// The acknowledgement a gated write's body ends with before its `}`:
+/// `,"acknowledge_widening":true` for `acknowledge_widening`, else none.
+const fn acknowledgement(acknowledge_widening: bool) -> &'static str {
+    if acknowledge_widening {
+        ",\"acknowledge_widening\":true"
+    } else {
+        ""
+    }
 }
 
 /// The path of the resource server `server`'s tenant assignments.
@@ -1685,7 +1866,11 @@ mod tests {
     // body. A principal write not under its tenant, or its principal
     // dropped from the `PATCH`'s path. A service write's tenant, service or
     // audience dropped or swapped; an audience add's or removal's body with
-    // another member or order; the removal not a `DELETE`.
+    // another member or order; the removal not a `DELETE`. A grant write's
+    // tenant, grant, binding or resource server dropped or swapped, or one
+    // list's path given to the other; a delete's, an addition's or a
+    // removal's body with another member, order or acknowledgement; a
+    // delete or a removal not a `DELETE`.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
@@ -1926,6 +2111,95 @@ mod tests {
                 Request::binding_delete(&value("ten_0-x"), &value("bnd_1-y"), max, true),
                 "DELETE /admin/v1/tenants/ten_0-x/bindings/bnd_1-y",
                 r#"{"expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::grant_create(&value("ten_0-x"), br#"{"g":9}"#.to_vec()),
+                "POST /admin/v1/tenants/ten_0-x/grants",
+                r#"{"g":9}"#,
+            ),
+            (
+                Request::grant_update(&value("ten_0-x"), &value("grt_1-y"), br#"{"h":0}"#.to_vec()),
+                "PATCH /admin/v1/tenants/ten_0-x/grants/grt_1-y",
+                r#"{"h":0}"#,
+            ),
+            (
+                Request::grant_disable(&value("ten_0-x"), &value("grt_1-y"), max),
+                "PATCH /admin/v1/tenants/ten_0-x/grants/grt_1-y",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::grant_delete(&value("ten_0-x"), &value("grt_1-y"), max, false),
+                "DELETE /admin/v1/tenants/ten_0-x/grants/grt_1-y",
+                r#"{"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::grant_delete(&value("ten_0-x"), &value("grt_1-y"), max, true),
+                "DELETE /admin/v1/tenants/ten_0-x/grants/grt_1-y",
+                r#"{"expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::grant_binding_add(
+                    &value("ten_0-x"),
+                    &value("grt_1-y"),
+                    &value("bnd_2"),
+                    max,
+                    false,
+                ),
+                "POST /admin/v1/tenants/ten_0-x/grants/grt_1-y/bindings",
+                r#"{"binding_id":"bnd_2","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::grant_binding_add(
+                    &value("ten_0-x"),
+                    &value("grt_1-y"),
+                    &value("bnd_2"),
+                    max,
+                    true,
+                ),
+                "POST /admin/v1/tenants/ten_0-x/grants/grt_1-y/bindings",
+                r#"{"binding_id":"bnd_2","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::grant_binding_remove(
+                    &value("ten_0-x"),
+                    &value("grt_1-y"),
+                    &value("bnd_2"),
+                    max,
+                ),
+                "DELETE /admin/v1/tenants/ten_0-x/grants/grt_1-y/bindings/bnd_2",
+                r#"{"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::grant_audience_add(
+                    &value("ten_0-x"),
+                    &value("grt_1-y"),
+                    &value("rsrv_3"),
+                    max,
+                    false,
+                ),
+                "POST /admin/v1/tenants/ten_0-x/grants/grt_1-y/audiences",
+                r#"{"resource_server_id":"rsrv_3","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::grant_audience_add(
+                    &value("ten_0-x"),
+                    &value("grt_1-y"),
+                    &value("rsrv_3"),
+                    max,
+                    true,
+                ),
+                "POST /admin/v1/tenants/ten_0-x/grants/grt_1-y/audiences",
+                r#"{"resource_server_id":"rsrv_3","expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
+            ),
+            (
+                Request::grant_audience_remove(
+                    &value("ten_0-x"),
+                    &value("grt_1-y"),
+                    &value("rsrv_3"),
+                    max,
+                ),
+                "DELETE /admin/v1/tenants/ten_0-x/grants/grt_1-y/audiences/rsrv_3",
+                r#"{"expected_revision":9223372036854775807}"#,
             ),
         ] {
             assert_eq!(
