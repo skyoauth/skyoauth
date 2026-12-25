@@ -1955,7 +1955,7 @@ mod tests {
             debug,
             "SinkConfig { ca_certificates: 1, client_auth: true, .. }"
         );
-        for marker in ["sentinel", "6514", "path-marker", "/etc"] {
+        for marker in ["sentinel", "6599", "path-marker", "/etc"] {
             assert!(!debug.contains(marker), "{debug}");
         }
     }

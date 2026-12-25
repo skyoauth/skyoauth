@@ -834,11 +834,13 @@ impl Forwarder {
         let Some(last) = last else {
             let (sequence, reason) = stall.expect("a batch without a frame stalled");
             let stalled = Cycle::Stalled { sequence, reason };
+            // Recorded before the heartbeat: a sink that is down must not
+            // hide the stall.
+            self.stand(Standing::Stalled(sequence, reason));
             if let failed @ Cycle::Failed(_) = self.beat(heartbeat, head, deadline, stalled).await {
                 return failed;
             }
             self.status.send_modify(SinkStatus::failed);
-            self.stand(Standing::Stalled(sequence, reason));
             return stalled;
         };
         self.standing = None;
@@ -2793,6 +2795,7 @@ mod tests {
             caught_up: true,
         };
         assert_eq!(forwarder.run_once().await, two);
+        assert!(forwarder.next_heartbeat > Instant::now() + Duration::from_secs(50));
         // A heartbeat alone that fails is a failed delivery too.
         forwarder.next_heartbeat = Instant::now();
         assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
@@ -2813,6 +2816,27 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert!(frames[0].contains(" - audit - "), "{frames:?}");
         assert_eq!(heartbeats(&reports[3].data), [beat(&second)]);
+        db.drop().await;
+    }
+
+    /// D6d: a stall is alerted even while the due heartbeat cannot be
+    /// delivered.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_stall_is_alerted_while_the_heartbeat_fails() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let acceptor =
+            Acceptor::start(&fixture, "server_localhost", None, Behaviour::CloseEarly).await;
+        let mut forwarder = forwarder(pool, &fixture, acceptor.address, quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        append(pool, &"x".repeat(9000)).await;
+        forwarder.next_heartbeat = Instant::now();
+        assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
+        let logs = capture.logs();
+        assert!(logs.contains("audit_sink.stalled"), "{logs}");
         db.drop().await;
     }
 

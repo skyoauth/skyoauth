@@ -381,7 +381,7 @@ mod tests {
     }
 
     /// D -> E, which acknowledged nothing, -> F: F's stream starts at the
-    /// change to E, so nothing after D's cursor is lost.
+    /// change to E, so nothing from that change on is lost.
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn a_sink_that_never_acknowledged_is_skipped_from_its_change_on() {
@@ -808,7 +808,9 @@ mod tests {
         let db = Db::create().await;
         let pool = db.pool();
         let fixture = Fixture::load();
-        let behaviours = vec![Behaviour::Clean, Behaviour::Stall];
+        // One stall for each drain below: an acceptor that answers no
+        // further connection would end the second one on its own.
+        let behaviours = vec![Behaviour::Clean, Behaviour::Stall, Behaviour::Stall];
         let d = Acceptors::start(&fixture, "server_localhost", behaviours).await;
         let old = forwarded_under_d(pool, &fixture, d.address).await;
         let settings = Settings {

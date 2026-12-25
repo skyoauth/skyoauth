@@ -938,8 +938,9 @@ open (each a **pick** unless marked as the lead's):
   not say which one. D to E, where E acknowledged nothing, to F, and D to
   none to E (the change to no sink is a mirror `change_sink` too) have two.
   The earliest still starts the stream with a sink-changed record and drops
-  no event that no sink received; the latest would drop the events between
-  the two changes, which neither D nor E received. The contract does not
+  no event from that change on that no sink received (those between the
+  cursor and it go only to a drained previous sink); the latest would also
+  drop the events between the two changes, which neither D nor E received. The contract does not
   force the latest. No `change_sink` with outcome `success` after the
   cursor: the handover is refused as in D6b (`audit_sink.sink_changed`, no
   lease taken; fail closed).
@@ -969,9 +970,11 @@ open (each a **pick** unless marked as the lead's):
   replica of the old sink: its acquire finds the policy row's digest not
   its own (`audit_sink.digest_mismatch`). An old forwarder that still holds
   a live lease delays the handover until it releases it or it expires
-  (120 s). D to E to D before E forwarded anything: the cursor is still
-  under D, so D forwards on with no handover and receives both changes;
-  after E forwarded: D's stream starts at the change back to D.
+  (120 s). D to E to D before E's forwarder handed over: the cursor is
+  still under D, so D forwards on with no handover and nothing is lost.
+  After E handed over, D's stream starts at the change back to D, and the
+  events between D's cursor and the change to E reach no sink (unless E's
+  handover drained them to D).
 - **The first acquire stamps the digest (pick).** The acquire now sets
   `config_digest = coalesce(config_digest, <own>)`, so a sink that took
   the lease and acknowledged nothing before it changed is a sink change
