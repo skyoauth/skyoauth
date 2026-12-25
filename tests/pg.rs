@@ -28,8 +28,8 @@
 //! bootstraps the instance, or adopts one the test bootstrapped, and writes
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
-//! and A49 wire tests, of `security::a32_binary_forged` and of `demo::m1a_6` and
-//! `demo::m1a_4`: the wire error catalogue
+//! and A49 wire tests, of `security::a32_binary_forged` and of `demo::m1a_6`,
+//! `demo::m1a_4` and `demo::m1a_1`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
 //! of the A48 and A65 tests, of the A43 tests of the admin writers
@@ -49,7 +49,7 @@
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
-//! TLS): the admin
+//! TLS), and of `demo::m1a_1`: the admin
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
@@ -59,7 +59,7 @@
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
 //! chain with the built operator (`security::a48_chain`, whose stage,
 //! `security::a48_chain_fixture`, `security::a48_chain_policy` shares, both
-//! needing `SKYOAUTH_OPERATOR_BIN`): the service's `LocalTransport` served
+//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`: the service's `LocalTransport` served
 //! on a Unix socket in a private directory on a test's database, the
 //! `skyoauth-operator` library's checked `LocalClient` of it and the key and
 //! raw-exchange helpers of the A32 modules; a copy, not a

@@ -12,8 +12,10 @@
 //! tenant, creates the trust source and is `forbidden`, with nothing
 //! written (A48's "missing roles deny"; `demo::m1a_6` shows the full set of
 //! refusals). It maps to A48 (the workload chain), A32 and A64, partially:
-//! `security::a48` and `security::a32` drive the same socket bootstrap and
-//! served writes; of A32 and A64 only the stored recovery key is shown (the
+//! `security::a48_chain` drives the same socket bootstrap and served writes
+//! with the built operator, `security::a48_grants_tls` the served grant and
+//! binding writes, and `security::a32_local` and `security::a32_binary` the
+//! socket bootstrap; of A32 and A64 only the stored recovery key is shown (the
 //! signed recovery is `demo::m1a_5`'s, the offline chain A64's own). It is a
 //! walk-through, not evidence: these tests are not scenario tests, no name
 //! in them matches `a\d\d_` and no stage lists them; A48's, A32's and A64's
@@ -23,8 +25,9 @@
 //! ([`Installation`]), with `widening_second_approver` off. No `psql` and no
 //! SQL by the viewer: every row comes from the binary's `bootstrap` and
 //! `remote` commands, or from the service's start (the policy row). The
-//! commands are shown without their connection flags, and the binary as
-//! `operator` (the redaction check refuses the text of a test database URL,
+//! commands are shown shortened (without `--json`, their connection flags,
+//! the read-backs' object flags and `--exact-destination`, which a note
+//! gives), and the binary as `operator` (the redaction check refuses the text of a test database URL,
 //! which may be the product's own name).
 //!
 //! 1. the empty database: no recovery state (bootstrap open), an empty
@@ -91,6 +94,11 @@ pub(super) static JOURNEY: Journey = Journey {
     title: "Provision an empty installation with no SQL",
 };
 
+/// The stored `actor` of the start's event, the reserved system actor, and
+/// of the bootstrap's, the deployment operator (IR-057, IR-058), as their
+/// canonical JSON texts.
+const SYSTEM_ACTOR: &str = r#"{"id":"system","type":"system"}"#;
+const DEPLOYMENT_ACTOR: &str = r#"{"id":"deployment_operator","type":"operator"}"#;
 /// The names the journey gives its objects.
 const TENANT: &str = "example";
 const SERVER_NAME: &str = "deploy";
@@ -123,9 +131,11 @@ async fn journey(installation: &mut Installation) -> Transcript {
         "No SQL: the built operator CLI against the service's socket and admin listener, each object read back",
     );
     t.note(
-        "operator: the built workstation CLI, its commands shown without --json and their connection\n\
-         flags: --socket and --service-uid on the socket; --endpoint, --server-name, --instance-id,\n\
-         --ca, --cert and --key on the admin listener (mutual TLS, committed TEST-ONLY certificates)\n\
+        "operator: the built workstation CLI. Its commands are shown shortened, without --json and\n\
+         their connection flags: --socket and --service-uid on the socket; --endpoint,\n\
+         --server-name, --instance-id, --ca, --cert and --key on the admin listener (mutual TLS,\n\
+         committed TEST-ONLY certificates). The read-backs also leave out the flags naming their\n\
+         object, and a note above a command gives what else it leaves out\n\
          ID stands for an ID printed above\n\
          No audit read is served or listed yet (it blocks M1a-7): the chain is verified by a\n\
          library call",
@@ -171,7 +181,14 @@ async fn journey(installation: &mut Installation) -> Transcript {
         1,
         "the start's events: {policy_events:?}"
     );
-    assert_eq!(policy_events[0].action, "instance_security_policy.create");
+    assert_eq!(
+        (
+            policy_events[0].action.as_str(),
+            policy_events[0].actor.as_str(),
+            policy_events[0].outcome.as_str()
+        ),
+        ("instance_security_policy.create", SYSTEM_ACTOR, "success")
+    );
     let policy = installation.policy().await;
     assert_eq!(
         (
@@ -207,9 +224,9 @@ async fn journey(installation: &mut Installation) -> Transcript {
     let key_file = installation.key_file(SECURITY_ADMIN);
     let recovery = hex(&recovery_public_key);
     t.note("The recovery key is the public key of the committed TEST-ONLY recovery.test-key.json");
-    t.command(
-        "operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor client_ca --recovery-key HEX",
-    );
+    t.command(format!(
+        "operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor {CLIENT_CA_REF} --recovery-key HEX"
+    ));
     let mark = audit_head(installation.pool()).await;
     let printed = installation.local(
         "bootstrap",
@@ -253,6 +270,14 @@ async fn journey(installation: &mut Installation) -> Transcript {
         bootstrap_events.len(),
         1,
         "the bootstrap's events: {bootstrap_events:?}"
+    );
+    assert_eq!(
+        (
+            bootstrap_events[0].action.as_str(),
+            bootstrap_events[0].actor.as_str(),
+            bootstrap_events[0].outcome.as_str()
+        ),
+        ("recovery_state.create", DEPLOYMENT_ACTOR, "success")
     );
     t.output(&shown(printed.lines(), &instance_id));
 
@@ -326,9 +351,9 @@ async fn journey(installation: &mut Installation) -> Transcript {
     });
 
     t.caption("The tenant's trust_admin: enrolled with its certificate's key, then bound its role");
-    t.command(
-        "operator remote operators enroll --public-key trust.der --trust-anchor-ref client_ca_2 --acknowledge-widening",
-    );
+    t.command(format!(
+        "operator remote operators enroll --public-key key.der --trust-anchor-ref {CLIENT_CA_2_REF} --acknowledge-widening"
+    ));
     let trust_key_file = installation.key_file(TRUST_ADMIN);
     let enrolled = installation
         .created(
@@ -828,6 +853,25 @@ async fn journey(installation: &mut Installation) -> Transcript {
         t.command(format!("operator remote {} get", words[0]));
         t.output(&[format!("{what} {}: as written", text(&object, "id"))]);
     }
+    // The service create's other row, its principal, one ID with the
+    // identity.
+    let principal = installation.read(
+        TRUST_ADMIN,
+        ["principals", "get"],
+        &["--tenant", &tenant_id, "--principal", &service_id],
+    );
+    assert_written(
+        "the service principal",
+        &principal,
+        &json!({"id": service_id, "tenant_id": tenant_id, "name": SERVICE, "kind": "service",
+                "status": "enabled"}),
+    );
+    t.command("operator remote principals get");
+    t.output(&[line(
+        "service principal",
+        &principal,
+        &["name", "kind", "status"],
+    )]);
     assert_eq!(installation.policy().await, policy, "the policy");
     unchanged_line(installation.pool(), "the reads", &before).await;
 
