@@ -773,6 +773,8 @@ fn a_pending_update_delete_or_addition_is_the_operation_of_the_write() {
         delete_plan(&disabled.replace(r#""id":"grnt_1""#, r#""id":"grnt_2""#)),
         delete_plan(&disabled.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#)),
         delete_plan(&disabled.replace(r#","valid_until":1798761600123456"#, "")),
+        // A whole plan of another grant: `grant_id` and the grant's `id`.
+        delete_plan(&disabled).replace("grnt_1", "grnt_2"),
     ] {
         assert!(
             !is_pending(&write, &operation(GRANT_DELETE_KIND, 4, &plan)),
@@ -797,6 +799,9 @@ fn a_pending_update_delete_or_addition_is_the_operation_of_the_write() {
             "wld_1",
         ),
         good.replace(r#""binding_id":"bnd_5""#, r#""binding_id":"bnd_6""#),
+        // A whole plan of another binding, or of another grant.
+        good.replace("bnd_5", "bnd_6"),
+        good.replace("grnt_1", "grnt_2"),
     ] {
         assert!(
             !is_pending(&write, &operation(GRANT_BINDING_ADD_KIND, 4, &plan)),
@@ -825,6 +830,9 @@ fn a_pending_update_delete_or_addition_is_the_operation_of_the_write() {
             r#""constraint_versions":"{}""#,
         ),
         good.replace(r#","allowed_scopes":["orders:read"]"#, ""),
+        // A whole plan of another resource server, or of another grant.
+        good.replace("rsrv_3", "rsrv_4"),
+        good.replace("grnt_1", "grnt_2"),
     ] {
         assert!(
             !is_pending(&write, &operation(GRANT_AUDIENCE_ADD_KIND, 4, &plan)),

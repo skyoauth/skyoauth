@@ -1822,6 +1822,15 @@ fn a_grant_approves_object_is_the_grant_of_its_plan() {
                 .map(|_| ())
         };
         assert_eq!(check(&plan, expected, &good), Ok(()), "{kind}");
+        // Exactly the service's members: one more, before or after them.
+        assert!(GrantPlan::parse(kind, &plan, "ten_a").is_some(), "{kind}");
+        for extra in [
+            plan.replacen('{', r#"{"a":1,"#, 1),
+            format!(r#"{},"zz":1}}"#, plan.strip_suffix('}').unwrap()),
+        ] {
+            assert!(GrantPlan::parse(kind, &extra, "ten_a").is_none(), "{extra}");
+            assert_eq!(check(&extra, expected, &good), shape, "{extra}");
+        }
         // A grant operation is a tenant's alone.
         assert_eq!(
             approve(FIRST, expected)
