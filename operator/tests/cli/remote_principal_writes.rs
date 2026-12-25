@@ -298,8 +298,8 @@ fn the_help_shows_the_principal_writes() {
          so do not run it again, but none is inconclusive",
         "get independent confirmation outside this command\n(from the tenant's other operators) \
          that no principal was created by this\nwrite before running it again.",
-        "a resource server, tenant\nassignment, action, checker, tenant or principal write: \
-         applied;",
+        "a resource server, tenant\nassignment, action, checker, tenant, principal or service \
+         write:\napplied;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }

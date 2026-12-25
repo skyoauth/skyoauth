@@ -28,7 +28,8 @@
 //! [`remote_checker_writes`] (S10b-4); the tenant reads and writes in
 //! [`remote_tenants`] and [`remote_tenant_writes`] (S10b-5); the principal
 //! reads and writes in [`remote_principals`] and
-//! [`remote_principal_writes`] (S10b-6).
+//! [`remote_principal_writes`] (S10b-6); the service identity reads and
+//! writes in [`remote_services`] and [`remote_service_writes`] (S10b-7).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -58,6 +59,8 @@ mod remote_reads;
 mod remote_resource_server_writes;
 mod remote_resource_servers;
 mod remote_role_writes;
+mod remote_service_writes;
+mod remote_services;
 mod remote_source_writes;
 mod remote_tenant_assignment_writes;
 mod remote_tenant_assignments;

@@ -164,17 +164,17 @@ fn the_help_shows_the_principal_reads() {
     for text in [
         list.as_str(),
         get.as_str(),
-        "remote checkers list and get, remote tenants list and get and remote\nprincipals list \
-         and get are reads of the admin API",
+        "remote checkers list and get, remote tenants list and get, remote\nprincipals list and \
+         get and remote services list and get are reads of\nthe admin API",
         "remote principals reads the workload\nand service principals of --tenant (required; a \
          human principal is never\nlisted, and its get is the 404 of a missing one), each one's \
          id,\ntenant_id, kind, name, status, created_at and revision, and get takes its\nID as \
          --principal (an ID as --after is).",
-        "tenants: N,\nprincipals: N),\nthe page's length",
-        "actions, checkers, tenants or principals carries null",
-        "actions, checkers, tenants or principals page's the same",
+        "tenants: N,\nprincipals: N, services: N),\nthe page's length",
+        "actions, checkers, tenants, principals or services carries\nnull",
+        "actions, checkers, tenants, principals or services page's the same",
         "a principal's\ntenant_id the --tenant, its kind workload or service, its name 1 to 2048\n\
-         bytes with no control character, its created_at in that range, no member\nnull.",
+         bytes with no control character, its created_at in that range, no member\nnull;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -391,7 +391,8 @@ mod unix {
             &[],
         );
         assert_eq!(run.code, 0, "{run:?}");
-        let two = [good.clone(), principal("wld_2", "leak-marker")];
+        // Two workload principals of a tenant never share a name.
+        let two = [good.clone(), principal("wld_2", "leak-marker-two")];
         let mut after = LIST.to_vec();
         after.extend(["--after", "wld_1"]);
         for (body, more) in [

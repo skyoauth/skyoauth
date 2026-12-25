@@ -204,6 +204,21 @@
 //!   ([`PrincipalBodyTooLarge`] past [`MAX_BODY_BYTES`], which no name the
 //!   column stores reaches). Never gated: the answer is the applied
 //!   principal ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
+//! - S10b-7, a tenant's service identities: their routes
+//!   ([`Request::services_list`], [`Request::service`]) and their shapes
+//!   ([`Object::service`], [`Page::services`]: the identity's eight
+//!   members, its audiences sorted, its `max_resource_constraints` an
+//!   object or `null`; a page as a principals page), read by [`read_route`]
+//!   as the others; and their writes, [`write_service`] (`remote services
+//!   create`, `update`, `disable`, `audiences add` and `audiences remove`,
+//!   a [`ServiceWrite`]), one connection and one rule as
+//!   [`write_checker`]'s: a create's or an update's `--body` file read and
+//!   checked as a resource server's ([`read_body`]), refused when the
+//!   widest update that sends its values back could not fit the route's
+//!   bound ([`BodyError::NoRoomToEnable`]), an audience write's body the
+//!   client's own, a removal a `DELETE`. Never gated: the answer is the
+//!   applied identity ([`Written::Applied`]) only, a 202 a contradiction
+//!   (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -252,6 +267,8 @@ mod resource_server_write;
 mod role_write;
 #[cfg(unix)]
 mod route;
+#[cfg(unix)]
+mod service_write;
 #[cfg(unix)]
 mod source_write;
 #[cfg(unix)]
@@ -324,6 +341,8 @@ pub use reads::{Object, Page};
 pub use resource_server_write::{ServerVerb, ServerWrite, write_resource_server};
 #[cfg(unix)]
 pub use role_write::{ROLE_CREATE_KIND, ROLE_ENABLE_KIND, RoleWrite, write_role};
+#[cfg(unix)]
+pub use service_write::{ServiceVerb, ServiceWrite, write_service};
 #[cfg(unix)]
 pub use source_write::{CREATE_KIND, SourceVerb, SourceWrite, UPDATE_KIND, Written, write_source};
 #[cfg(unix)]

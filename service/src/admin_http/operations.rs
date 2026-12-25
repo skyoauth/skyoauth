@@ -1367,6 +1367,38 @@ mod tests {
             },
         )
         .unwrap();
+        // A service identity as a create answers it (its constraints'
+        // members and numbers as the writer renders them), then one whose
+        // stored constraints cannot be rendered, disabled with no audience.
+        let identity_row = crate::persistence::registry::ServiceIdentity {
+            id: "svc_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "billing".into(),
+            max_scopes: vec!["orders:read".into(), "orders:write".into()],
+            max_resource_constraints: serde_json::json!({
+                "region": ["eu", "us"],
+                "n": 100,
+                "limit": 1.5,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            resource_server_ids: vec!["rsrv_1".into(), "rsrv_2".into()],
+            status: Status::Enabled,
+            revision: 1,
+        };
+        let service_created = crate::admin_http::objects::ServiceObject::from(identity_row.clone());
+        let service_unrendered = crate::admin_http::objects::ServiceObject::from(
+            crate::persistence::registry::Rendered {
+                row: crate::persistence::registry::ServiceIdentity {
+                    resource_server_ids: Vec::new(),
+                    status: Status::Disabled,
+                    revision: 4,
+                    ..identity_row
+                },
+                rendered: false,
+            },
+        );
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1433,6 +1465,11 @@ mod tests {
             (
                 "principal_service",
                 serde_json::to_string(&principal_service),
+            ),
+            ("service", serde_json::to_string(&service_created)),
+            (
+                "service_unrendered",
+                serde_json::to_string(&service_unrendered),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");

@@ -146,6 +146,17 @@
 //! list, where a workload principal of that name shows the name held, and
 //! none is reviewed with independent confirmation, since an update can have
 //! given an applied create's principal another name).
+//!
+//! The service identities (S10b-7: `remote services list` and `get`, of
+//! `--tenant`) are two more reads, and their writes (`create`, `update`,
+//! `disable`, `audiences add` and `audiences remove`) are
+//! [`run_service_write`] ([`write_service`]): a create's or an update's
+//! `--body` file is read as a resource server's ([`read_body`]), the
+//! other bodies are the command's own, and the answer is printed as a
+//! resource server write's; their exit 5 names the service's read alone (a
+//! create's: the tenant's list, where a service identity of that name shows
+//! the name held, and none is reviewed with independent confirmation, since
+//! an update can have given an applied create's identity another name).
 
 use std::io::{self, Write as _};
 
@@ -153,11 +164,11 @@ use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BodyError, CertificateChain, CheckerWrite, ClientKey, ClientTls,
     CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite,
     Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite, ReadFailure, Remote, RemoteError,
-    Request, Reread, RoleWrite, ServerWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written,
-    decide, read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
-    reread_operator, write_action, write_checker, write_egress, write_enroll, write_keyset,
-    write_operator, write_policy, write_principal, write_resource_server, write_role, write_source,
-    write_tenant, write_tenant_assignment,
+    Request, Reread, RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value,
+    Waits, Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
+    read_route, reread_operator, write_action, write_checker, write_egress, write_enroll,
+    write_keyset, write_operator, write_policy, write_principal, write_resource_server, write_role,
+    write_service, write_source, write_tenant, write_tenant_assignment,
 };
 
 use crate::{
@@ -167,9 +178,9 @@ use crate::{
         KeysetWriteFlags, OperatorWriteFlags, PrincipalWriteFlags, Read, RemoteActionWrite,
         RemoteAssignmentWrite, RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite,
         RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
-        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteSourceWrite,
-        RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
-        TenantWriteFlags,
+        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite,
+        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
+        ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -263,6 +274,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Tenant { tenant } => Request::tenant(tenant),
         Read::Principals { tenant, after } => Request::principals_list(tenant, after.as_ref()),
         Read::Principal { tenant, principal } => Request::principal(tenant, principal),
+        Read::Services { tenant, after } => Request::services_list(tenant, after.as_ref()),
+        Read::Service { tenant, service } => Request::service(tenant, service),
     };
     let shown = read_route(
         &tls,
@@ -377,6 +390,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             ),
             Read::Principal { tenant, principal } => {
                 object(&Object::principal(body, tenant, principal)?, conn.json)
+            }
+            Read::Services { tenant, after } => page(
+                &Page::services(body, tenant, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Service { tenant, service } => {
+                object(&Object::service(body, tenant, service)?, conn.json)
             }
         })
     });
@@ -3531,6 +3552,346 @@ fn principal_written(
              name with --status disabled): read the principal with remote principals get --json \
              (the same --tenant and --principal) and compare its name with --name as a JSON \
              value"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A service identity write: the credential files, then (a create, an
+/// update) the `--body` file, read and checked as a resource server's (one
+/// that leaves no room for the update that enables it is exit 3, nothing
+/// sent), then the instance read and the write on one connection; its
+/// answer printed as a resource server write's, the applied service
+/// identity as `get` prints it.
+pub fn run_service_write(flags: &RemoteServiceWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let tenant = flags.tenant.clone();
+    let built = match &flags.write {
+        ServiceWriteFlags::Create { body } => read_body(body).map_err(failure).and_then(|file| {
+            ServiceWrite::create(tenant, &file).map_err(|error| body_failure(name, error))
+        }),
+        ServiceWriteFlags::Update {
+            service,
+            body,
+            expected_revision,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            ServiceWrite::update(tenant, service.clone(), &file, *expected_revision)
+                .map_err(|error| body_failure(name, error))
+        }),
+        ServiceWriteFlags::Disable {
+            service,
+            expected_revision,
+        } => Ok(ServiceWrite::disable(
+            tenant,
+            service.clone(),
+            *expected_revision,
+        )),
+        ServiceWriteFlags::Audience {
+            service,
+            server,
+            added,
+            expected_revision,
+        } => Ok(ServiceWrite::audience(
+            tenant,
+            service.clone(),
+            server.clone(),
+            *added,
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_service(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(service)) => Outcome {
+            output: shown(&service, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a service identity write (its 202 is an
+        // error, `ServiceWrite::answer`): if it were, it is the same
+        // contradiction.
+        Ok(Written::Pending(_)) => service_written(
+            &flags.write,
+            &write,
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => service_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How a tenant's service identities are read whole: with `--json`, page
+/// by page.
+macro_rules! services_listed {
+    () => {
+        "remote services list --json (the same --tenant), every page (run it again with --after \
+         set to each page's next until next is null)"
+    };
+}
+
+/// [`contradicted!`] for a service identity create or full replace whose
+/// body the service never applies as sent ([`ReadFailure::UnacceptedBody`]).
+const SERVICE_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     holds one it does not take, or holds one in a form or of a value the service or its \
+     database refuses (it cannot apply such a body as sent)",
+    "the tenant's service identities with remote services list --json (the same --tenant, every \
+     page, following next with --after)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a service identity
+/// write, which the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const SERVICE_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every service \
+     identity write at once)",
+    "the tenant's service identities with remote services list --json (the same --tenant, every \
+     page, following next with --after)"
+);
+
+/// What to do after the unknown outcome of a service identity create or
+/// full replace whose body the service never applies as sent
+/// (`sends_unaccepted_body`) when no 2xx was seen, as [`REFUSED_BODY`]: the
+/// body is to be checked before any write. It names no member's value and
+/// claims no answer: which refusal comes first depends on more than the
+/// body (a missing tenant or service, or a stale revision, is answered
+/// before a value the database refuses).
+const REFUSED_SERVICE_BODY: &str = "Reconcile first: this write's body lacks a member the \
+                                    service requires, holds one it does not take, or holds one \
+                                    in a form or of a value the service or its database refuses \
+                                    (a name, a scope or an audience it never stores, an audience \
+                                    twice, more than 1,024 audiences, or constraints nested \
+                                    deeper or holding a number larger than it reads); the \
+                                    service cannot apply such a body as sent, so check and \
+                                    correct the body before writing again.";
+
+/// What to run, after a service identity write's exit 5, before it is run
+/// again, as [`principal_reconcile`]: no write is ever gated. A create's ID
+/// is the service's; the name it sends is unique among the tenant's
+/// service identities and among its service principals, but fixed in
+/// neither (an update changes the identity's, a principal update the
+/// principal's), so an identity or a service principal of that name shows
+/// the name held (by this create or another write: not which), and none is
+/// inconclusive: the identities not known before are reviewed and
+/// independent confirmation is asked for. Every other write is checked
+/// against the stored revision, one below `--expected-revision` read as for
+/// a principal (not applied, written afresh at the stored revision, never
+/// repeated as it is); past it, what the write sets is compared as JSON
+/// values, read with `--json`: a full replace's `name`, `status`,
+/// `max_scopes` and `max_resource_constraints`; the short disable's
+/// (`short`, a disable or an update of `status` `disabled` alone) status;
+/// an audience write's `--resource-server` in `resource_server_ids` or
+/// not. A repeat of an applied one is refused (its revision has moved), so
+/// the read is enough.
+const fn service_reconcile(write: &ServiceWriteFlags, short: bool) -> &'static str {
+    match write {
+        ServiceWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "read the tenant's service identities with ",
+            services_listed!(),
+            ", and its service principals with remote principals list --json (the same --tenant, \
+             every page). A create has no idempotency key. A name is unique among a tenant's \
+             service identities and among its service principals, so a service identity, or a \
+             service principal, whose name equals the body's name as a JSON string means the \
+             name is held (by this create or another write; the lists do not show which): do not \
+             run this create again. None is inconclusive: an update can have given another name \
+             to a service this create made (the lists show no history), and a repeat would then \
+             make a second service; so review each service identity of that list not known \
+             before (its id, name, status and revision, against when this command ran), and get \
+             independent confirmation outside this command (from the tenant's other operators) \
+             that no service was created by this write before running it again. A create is \
+             never gated: no pending operation is from it."
+        ),
+        ServiceWriteFlags::Update { .. } if !short => concat!(
+            settled!(),
+            "read the service with remote services get --json (the same --tenant and --service): \
+             its revision still --expected-revision means the update was not applied and may be \
+             run again; below it, --expected-revision was too high, so the update was not \
+             applied (the service refuses it, stale_revision), but do not simply run it again: \
+             check that --tenant and --service name the service intended, review its current \
+             state and write afresh at its actual revision; past it, compare its name, status, \
+             max_scopes (element for element, in order) and max_resource_constraints with the \
+             body's, each as a JSON value (an object's members in any order, a number by its \
+             value): all equal, it holds what was sent (this write or another committed it): do \
+             not run it again; any differing, another write intervened: review before writing. \
+             An update is never gated: no pending operation is from it, and a repeat of an \
+             applied update is refused (its revision has moved), so this read is enough."
+        ),
+        ServiceWriteFlags::Update { .. } | ServiceWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the service with remote services get (the same --tenant and --service): its \
+             revision still --expected-revision means the disable was not applied and may be run \
+             again; below it, --expected-revision was too high, so the disable was not applied \
+             (the service refuses it, stale_revision), but do not simply run it again: check \
+             that --tenant and --service name the service intended, review its current state and \
+             write afresh at its actual revision; past it and disabled, the write committed \
+             (this one or another): do not run it again; past it otherwise, another write \
+             intervened: review before writing. A disable is never gated: no pending operation \
+             is from it, and a repeat of an applied disable is refused (its revision has moved), \
+             so this read is enough."
+        ),
+        ServiceWriteFlags::Audience { added: true, .. } => concat!(
+            settled!(),
+            "read the service with remote services get --json (the same --tenant and --service): \
+             its revision still --expected-revision means the add was not applied and may be run \
+             again; below it, --expected-revision was too high, so the add was not applied (the \
+             service refuses it, stale_revision), but do not simply run it again: check that \
+             --tenant and --service name the service intended, review its current state and \
+             write afresh at its actual revision; past it, look for --resource-server in its \
+             resource_server_ids, comparing each with it as a JSON string: there, the audience is \
+             listed (this write or another added it): do not run it again; absent, another write \
+             intervened: review before writing. An audience add is never gated: no pending \
+             operation is from it, and a repeat of an applied add is refused (its revision has \
+             moved), so this read is enough."
+        ),
+        ServiceWriteFlags::Audience { added: false, .. } => concat!(
+            settled!(),
+            "read the service with remote services get --json (the same --tenant and --service): \
+             its revision still --expected-revision means the removal was not applied and may be \
+             run again; below it, --expected-revision was too high, so the removal was not \
+             applied (the service refuses it, stale_revision), but do not simply run it again: \
+             check that --tenant and --service name the service intended, review its current \
+             state and write afresh at its actual revision; past it, look for --resource-server \
+             in its resource_server_ids, comparing each with it as a JSON string: absent, the \
+             audience is out of the set (this write or another removed it): do not run it again; \
+             there, another write intervened: review before writing. An audience removal is \
+             never gated: no pending operation is from it, and a repeat of an applied removal is \
+             refused (its revision has moved, or the audience is not listed), so this read is \
+             enough."
+        ),
+    }
+}
+
+/// The failure of a service identity write, as [`principal_written`]'s:
+/// exit 1 for a refusal, with the hint of a `conflict` (a create: the name
+/// is held, or, where it sends audiences, one cannot be listed; a full
+/// replace: the name is held; an add: the audience cannot be listed), a
+/// `stale_revision` (all but a create), a `tenant_disabled` (a create, a
+/// full replace, an add) or a removal's `not_found`; exit 5 when it was
+/// sent and its outcome is unknown, with the reads that reconcile it
+/// ([`SERVICE_PENDING`], [`SERVICE_UNACCEPTED`], [`REFUSED_SERVICE_BODY`]
+/// for another unknown outcome of a body the service refuses, else
+/// [`service_reconcile`]); else 6. No hint repeats an ID or a value.
+fn service_written(write: &ServiceWriteFlags, sent: &ServiceWrite, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(SERVICE_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(SERVICE_UNACCEPTED);
+        }
+        _ => {}
+    }
+    let short = sent.is_short_disable();
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_SERVICE_BODY
+        } else {
+            service_reconcile(write, short)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The restrictions by kind are kept as defence, as a principal
+    // write's: the service answers no `stale_revision` to a create, no
+    // `conflict` to the short disable or a removal, and no
+    // `tenant_disabled` to the short disable or a removal (both apply in a
+    // disabled tenant).
+    let hint = match (write, &error) {
+        (ServiceWriteFlags::Create { .. }, RemoteError::Refused("conflict"))
+            if sent.sends_audiences() =>
+        {
+            "a service identity or a service principal of the tenant holds the body's name \
+             already, enabled or not (a name is unique among each), or an audience the body \
+             lists is not assigned to the tenant, is assigned by a disabled assignment, or is \
+             listed twice: look for the name in remote services list --json and remote \
+             principals list --json (the same --tenant, every page), comparing each name with the \
+             body's as a JSON string, and for each audience's assignment in remote \
+             tenant-assignments list --json (--resource-server set to the audience, every page), \
+             comparing each tenant_id with --tenant as a JSON string and reading its status: the \
+             service holding the name now does not show which write created it"
+        }
+        (ServiceWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "a service identity or a service principal of the tenant holds the body's name \
+             already, enabled or not (a name is unique among each); if an earlier create may have \
+             committed, look for it in remote services list --json and remote principals list \
+             --json (the same --tenant, every page), comparing each name with the body's as a \
+             JSON string: the service holding the name now does not show which write created it"
+        }
+        (ServiceWriteFlags::Update { .. }, RemoteError::Refused("conflict")) if !short => {
+            "another service identity of the tenant holds the body's name, enabled or not: find \
+             it in remote services list --json (the same --tenant, every page), comparing each \
+             name with the body's as a JSON string, before choosing another name"
+        }
+        (ServiceWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) if !short => {
+            "if an earlier attempt of this write may have committed, read the service with remote \
+             services get --json (the same --tenant and --service) and compare its revision with \
+             --expected-revision, and its name, status, max_scopes and max_resource_constraints \
+             with the body's, each as a JSON value, before writing again: equal values show what \
+             the service holds now, not which write set them"
+        }
+        (
+            ServiceWriteFlags::Update { .. } | ServiceWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the service with remote \
+             services get (the same --tenant and --service) and compare its revision with \
+             --expected-revision and its status with disabled before writing again: a disabled \
+             service shows its state now, not which write disabled it"
+        }
+        (ServiceWriteFlags::Audience { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the service with remote \
+             services get --json (the same --tenant and --service) and compare its revision with \
+             --expected-revision and look for --resource-server in its resource_server_ids, \
+             comparing each with it as a JSON string, before writing again"
+        }
+        (ServiceWriteFlags::Create { .. }, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and a disabled tenant takes no new service: read it with \
+             remote tenants get (the same --tenant)"
+        }
+        (ServiceWriteFlags::Update { .. }, RemoteError::Refused("tenant_disabled")) if !short => {
+            "the tenant is disabled, and in a disabled tenant a service takes only a write that \
+             changes nothing but its status to disabled (a disable, or an update whose name, \
+             max_scopes and max_resource_constraints equal the stored ones, with status \
+             disabled): read the service with remote services get --json (the same --tenant and \
+             --service) and compare those members with the body's as JSON values"
+        }
+        (ServiceWriteFlags::Audience { added: true, .. }, RemoteError::Refused("conflict")) => {
+            "the resource server is among the service's audiences already, is not assigned to the \
+             tenant or only by a disabled assignment, or the service holds 1,024 audiences: read \
+             the service with remote services get --json (the same --tenant and --service) and \
+             look for --resource-server in its resource_server_ids, and the tenant's assignment \
+             with remote tenant-assignments list --json (the same --resource-server), every page \
+             (run it again with --after set to each page's next until next is null), comparing \
+             each tenant_id with --tenant as a JSON string and reading its status"
+        }
+        (
+            ServiceWriteFlags::Audience { added: true, .. },
+            RemoteError::Refused("tenant_disabled"),
+        ) => {
+            "the tenant is disabled, and a disabled tenant's services take no new audience: read \
+             it with remote tenants get (the same --tenant)"
+        }
+        (ServiceWriteFlags::Audience { added: false, .. }, RemoteError::Refused("not_found")) => {
+            "no such tenant or service of it, or the resource server is not among the service's \
+             audiences: read the service with remote services get --json (the same --tenant and \
+             --service) and look for --resource-server in its resource_server_ids, comparing \
+             each with it as a JSON string"
         }
         _ => return refused(name, error),
     };

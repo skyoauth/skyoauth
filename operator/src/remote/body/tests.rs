@@ -1110,3 +1110,347 @@ fn the_members_the_service_copies_are_taken_as_it_takes_them() {
         assert!(keyset_body(file.as_bytes(), false).is_err(), "{file}");
     }
 }
+
+/// A service create's file of `members`, each a `"name":value` text.
+fn service_file(members: &[&str]) -> String {
+    format!("{{{}}}", members.join(","))
+}
+
+/// What the service reads of the service create's `file`.
+fn service_create(file: &str) -> ServiceBody {
+    let (body, read) = service_create_body(file.as_bytes()).unwrap();
+    assert_eq!(body, file.as_bytes());
+    read
+}
+
+/// What the service reads of the service update's `file` at revision 4.
+fn service_update(file: &str) -> ServiceBody {
+    service_update_body(file.as_bytes(), revision("4").unwrap())
+        .unwrap()
+        .1
+}
+
+const SERVICE_MEMBERS: [&str; 5] = [
+    r#""name":"bill\u0069ng""#,
+    r#""max_scopes":["b","a\u0021","b"]"#,
+    r#""max_resource_constraints" : {"z":[1,-2.5e3,"\u0079",null,true],"a":{}}"#,
+    r#""resource_server_ids":["rs_b","rs_a","rs_\u0063"]"#,
+    r#""status":"enabled""#,
+];
+
+// Mutants: a member's value not decoded, its order or duplicates changed
+// (the scopes), the audiences not sorted, the constraints' numbers or
+// members changed; an update read with its audiences, or a create without
+// them; the short disable not taken with whitespace, or taken with a
+// member more.
+#[test]
+fn a_service_body_is_read_as_the_service_reads_it() {
+    let strings = |list: &[&str]| list.iter().map(|item| (*item).to_owned()).collect();
+    let constraints = Value::Object(vec![
+        (
+            "z".to_owned(),
+            Value::Array(vec![
+                Value::Number("1".to_owned()),
+                Value::Number("-2.5e3".to_owned()),
+                Value::String("y".to_owned()),
+                Value::Null,
+                Value::Bool(true),
+            ]),
+        ),
+        ("a".to_owned(), Value::Object(Vec::new())),
+    ]);
+    let copied = ServiceCopied {
+        name: "billing".to_owned(),
+        status: "enabled".to_owned(),
+        max_scopes: strings(&["b", "a!", "b"]),
+        max_resource_constraints: constraints,
+        resource_server_ids: Some(strings(&["rs_a", "rs_b", "rs_c"])),
+    };
+    assert_eq!(
+        service_create(&service_file(&SERVICE_MEMBERS)),
+        ServiceBody::Copied(copied.clone())
+    );
+    let update_members = [
+        SERVICE_MEMBERS[0],
+        SERVICE_MEMBERS[1],
+        SERVICE_MEMBERS[2],
+        r#""status":"disabled""#,
+    ];
+    let updated = ServiceCopied {
+        status: "disabled".to_owned(),
+        resource_server_ids: None,
+        ..copied
+    };
+    assert_eq!(
+        service_update(&service_file(&update_members)),
+        ServiceBody::Copied(updated)
+    );
+    for file in [
+        r#"{"status":"disabled"}"#,
+        " {\n\"status\" : \"dis\\u0061bled\" } ",
+    ] {
+        assert_eq!(service_update(file), ServiceBody::ShortDisable, "{file}");
+    }
+    for file in [
+        r#"{"status":"enabled"}"#,
+        r#"{"status":"disabled","name":"n"}"#,
+        r#"{"status":["disabled"]}"#,
+        r#"{"p":{"status":"disabled"}}"#,
+        // An update with the audiences: a member its body does not take.
+        &service_file(&SERVICE_MEMBERS),
+    ] {
+        assert_eq!(service_update(file), ServiceBody::Unaccepted, "{file}");
+    }
+    // A create without the audiences, or with the members of the short
+    // disable, is no create the service takes.
+    assert_eq!(
+        service_create(&service_file(&update_members)),
+        ServiceBody::Unaccepted
+    );
+    assert_eq!(
+        service_create(r#"{"status":"disabled"}"#),
+        ServiceBody::Unaccepted
+    );
+}
+
+// Mutants: a value the service or its tables refuse taken (a name the
+// column refuses, a status, a scope that is no token, constraints that
+// are no object or that the reader cannot read, an audience twice, empty,
+// over its column's bound or over the list-set bound, a member left out or
+// added); a value they take refused.
+#[test]
+fn a_service_body_the_service_refuses_is_still_sent() {
+    let with = |index: usize, member: &str| {
+        let mut members = SERVICE_MEMBERS;
+        members[index] = member;
+        service_file(&members)
+    };
+    let long_name = format!(r#""name":"{}""#, "n".repeat(2048));
+    let longer_name = format!(r#""name":"{}""#, "n".repeat(2049));
+    let long_id = format!(r#""resource_server_ids":["{}"]"#, "r".repeat(255));
+    let longer_id = format!(r#""resource_server_ids":["{}"]"#, "r".repeat(256));
+    let ids = |count: usize| {
+        let ids: Vec<String> = (0..count).map(|n| format!(r#""rs_{n:04}""#)).collect();
+        format!(r#""resource_server_ids":[{}]"#, ids.join(","))
+    };
+    let (most, more) = (ids(1_024), ids(1_025));
+    for (file, taken) in [
+        (with(0, &long_name), true),
+        (with(0, &longer_name), false),
+        (with(0, r#""name":"""#), false),
+        (with(0, r#""name":"a b""#), false),
+        (with(0, r#""name":"a\tb""#), false),
+        (with(0, r#""name":"a\u007fb""#), false),
+        (with(0, r#""name":"\u00e9""#), true),
+        (with(0, r#""name":7"#), false),
+        (with(1, r#""max_scopes":[]"#), true),
+        (with(1, r#""max_scopes":["a b"]"#), false),
+        (with(1, r#""max_scopes":[""]"#), false),
+        (with(1, r#""max_scopes":[1]"#), false),
+        (with(1, r#""max_scopes":"read""#), false),
+        (with(2, r#""max_resource_constraints":{}"#), true),
+        (with(2, r#""max_resource_constraints":[]"#), false),
+        (with(2, r#""max_resource_constraints":null"#), false),
+        (with(2, r#""max_resource_constraints":"{}""#), false),
+        (
+            with(
+                2,
+                r#""max_resource_constraints":{"n":1.7976931348623157e308}"#,
+            ),
+            true,
+        ),
+        (with(2, r#""max_resource_constraints":{"n":-1e308}"#), true),
+        (with(2, r#""max_resource_constraints":{"n":1e309}"#), false),
+        (
+            with(2, r#""max_resource_constraints":{"n":[-1e400]}"#),
+            false,
+        ),
+        (with(2, r#""max_resource_constraints":{"n":1e-400}"#), true),
+        (
+            with(
+                2,
+                r#""max_resource_constraints":{"n":18446744073709551616}"#,
+            ),
+            true,
+        ),
+        (with(3, r#""resource_server_ids":[]"#), true),
+        (with(3, &long_id), true),
+        (with(3, &longer_id), false),
+        (with(3, r#""resource_server_ids":[""]"#), false),
+        (with(3, r#""resource_server_ids":["rs_a","rs_a"]"#), false),
+        (
+            with(3, r#""resource_server_ids":["rs_a","rs_\u0061"]"#),
+            false,
+        ),
+        (with(3, r#""resource_server_ids":[1]"#), false),
+        (with(3, &most), true),
+        (with(3, &more), false),
+        (with(4, r#""status":"disabled""#), true),
+        (with(4, r#""status":"Enabled""#), false),
+        (with(4, r#""status":null"#), false),
+        (service_file(&SERVICE_MEMBERS[..4]), false),
+        (
+            format!(
+                "{},\"tenant_id\":\"ten_1\"}}",
+                service_file(&SERVICE_MEMBERS).trim_end_matches('}')
+            ),
+            false,
+        ),
+    ] {
+        let read = service_create(&file);
+        assert_eq!(
+            matches!(read, ServiceBody::Copied(_)),
+            taken,
+            "{file}: {read:?}"
+        );
+    }
+}
+
+/// A service create's file whose constraints nest `depth` arrays and
+/// objects (the constraints object included), so `depth + 1` in all.
+fn service_nested(depth: usize) -> String {
+    let mut constraints = "{\"a\":".to_owned();
+    constraints.push_str(&"[".repeat(depth - 1));
+    constraints.push_str(&"]".repeat(depth - 1));
+    constraints.push('}');
+    format!(
+        r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{constraints},"resource_server_ids":[],"status":"enabled"}}"#
+    )
+}
+
+// Mutants: the reader's depth bound off by one (a body of 127 nested
+// refused, or one of 128 taken); a value scan whose frames outgrow a small
+// stack.
+#[test]
+fn a_service_body_127_deep_is_read_on_a_256_kib_stack() {
+    let results = scanned_on_a_small_stack(|| {
+        [126, 127].map(|depth| {
+            let file = service_nested(depth);
+            service_create_body(file.as_bytes()).map(|(_, read)| read)
+        })
+    });
+    let [deepest, deeper] = results;
+    assert!(matches!(deepest, Ok(ServiceBody::Copied(_))), "{deepest:?}");
+    assert_eq!(deeper, Ok(ServiceBody::Unaccepted));
+    // 128 nested (with the two empty arrays beside them, 130 opened) is
+    // still sent: the service's 400 is its answer.
+    assert_eq!(service_nested(127).matches(['{', '[']).count(), 130);
+}
+
+// Mutants: a number's shortest form miscounted (its sign, a dot, an
+// exponent, its zeros); an integer the reader keeps whole counted in
+// another form; the file's form not taken when shorter.
+#[test]
+fn a_number_is_counted_in_its_shortest_form() {
+    for (text, shortest) in [
+        ("0", 1),
+        ("-7", 2),
+        ("18446744073709551615", 20),
+        ("100000", 6),
+        ("1e2", 3),
+        ("100.0", 3),
+        ("1.0E+2", 3),
+        ("0.5", 3),
+        ("-0.5", 4),
+        ("5e-1", 3),
+        ("0.000001", 4),
+        ("1234.5", 6),
+        ("123e4", 5),
+        ("1.23e6", 5),
+        ("-0", 2),
+        ("-0.0", 4),
+        ("1e300", 5),
+        // Read as 1.8446744073709552e19: `18446744073709552e3`.
+        ("18446744073709551616", 19),
+        ("1e-400", 3),
+    ] {
+        assert_eq!(number_len(text), shortest, "{text}");
+    }
+}
+
+/// A service create's file of `name`, the scopes `["read"]`, the
+/// constraints `{"p":"<pad>"}`, no audiences and `status`.
+fn service_padded(name: &str, pad: usize, status: &str) -> String {
+    format!(
+        r#"{{"name":"{name}","max_scopes":["read"],"max_resource_constraints":{{"p":"{}"}},"resource_server_ids":[],"status":"{status}"}}"#,
+        "x".repeat(pad)
+    )
+}
+
+// Mutants: the room check off (a create or disabling update left with no
+// enable), off by one, counting the file's whitespace or its escapes as
+// written, or the revision's width at the flag's; an enabling update or
+// the short disable held to it.
+#[test]
+fn a_service_body_leaves_room_for_the_update_that_enables_it() {
+    let copied_of = |file: &str| match service_create_body(file.as_bytes()) {
+        Ok((_, ServiceBody::Copied(copied))) => copied,
+        other => panic!("{other:?}"),
+    };
+    // The widest update of the padding 0, and the padding that fills the
+    // bound exactly.
+    let base = widest_update(&copied_of(&service_padded("n", 0, "enabled")));
+    assert_eq!(
+        base,
+        r#"{"name":"n","max_scopes":["read"],"max_resource_constraints":{"p":""},"status":"disabled","expected_revision":9223372036854775807}"#.len()
+    );
+    let fill = MAX_BODY_BYTES - base;
+    let fits = service_padded("n", fill, "enabled");
+    assert!(matches!(
+        service_create_body(fits.as_bytes()),
+        Ok((_, ServiceBody::Copied(_)))
+    ));
+    let over = service_padded("n", fill + 1, "enabled");
+    assert_eq!(
+        service_create_body(over.as_bytes()),
+        Err(BodyError::NoRoomToEnable(MAX_BODY_BYTES))
+    );
+    // The file's whitespace and escapes are not counted as written: `\u0078`
+    // as `x`, `\/` as `/`; a control character as its fewest bytes.
+    let spaced = fits.replacen("xx", r"\u0078\/", 1).replacen(',', " ,\n", 2);
+    assert_eq!(widest_update(&copied_of(&spaced)), MAX_BODY_BYTES);
+    let pad = r#""p":"x"#;
+    let tab = service_padded("n", fill - 1, "enabled").replacen(pad, r#""p":"\t"#, 1);
+    assert_eq!(widest_update(&copied_of(&tab)), MAX_BODY_BYTES);
+    let control = service_padded("n", fill - 5, "enabled").replacen(pad, r#""p":"\u0001"#, 1);
+    assert_eq!(widest_update(&copied_of(&control)), MAX_BODY_BYTES);
+    // An update: a disabling one held to the bound, an enabling one to its
+    // own body only.
+    let without_audiences = |file: &str| file.replace(r#","resource_server_ids":[]"#, "");
+    let revision = revision("4").unwrap();
+    assert_eq!(
+        service_update_body(
+            without_audiences(&service_padded("n", fill + 1, "disabled")).as_bytes(),
+            revision
+        )
+        .map(|_| ()),
+        Err(BodyError::NoRoomToEnable(MAX_BODY_BYTES))
+    );
+    assert!(
+        service_update_body(
+            without_audiences(&service_padded("n", fill, "disabled")).as_bytes(),
+            revision
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        service_update_body(
+            without_audiences(&service_padded("n", fill + 1, "enabled")).as_bytes(),
+            revision
+        ),
+        Ok((_, ServiceBody::Copied(_)))
+    ));
+    // A body the service refuses is sent whatever its size.
+    let refused = over.replace(r#""status":"enabled""#, r#""status":"x""#);
+    assert!(matches!(
+        service_create_body(refused.as_bytes()),
+        Ok((_, ServiceBody::Unaccepted))
+    ));
+    assert_eq!(
+        BodyError::NoRoomToEnable(MAX_BODY_BYTES).to_string(),
+        "--body: an update that sends back the file's name, max_scopes and \
+         max_resource_constraints \
+         (the one way to enable a disabled service) could be larger than 65536 bytes even with \
+         no whitespace, so a service written so could not be enabled again once disabled"
+    );
+}
