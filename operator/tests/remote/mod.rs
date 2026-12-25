@@ -22,10 +22,14 @@
 //! S10b-4) the checker identity writes, the same way, and
 //! (`tenant_writes`, S10b-5) the tenant writes, the same way, and
 //! (`principal_writes`, S10b-6) the principal writes, the same way, and
-//! (`service_writes`, S10b-7) the service identity writes, the same way.
+//! (`service_writes`, S10b-7) the service identity writes, the same way,
+//! and (`binding_writes`, S10b-8) the principal binding writes, the same
+//! way.
 
 #[cfg(unix)]
 mod action_writes;
+#[cfg(unix)]
+mod binding_writes;
 #[cfg(unix)]
 mod checker_writes;
 #[cfg(unix)]

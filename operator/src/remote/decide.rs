@@ -16,7 +16,9 @@
 //!    `expected_revision` `--expected-revision`, and its `outcome` must be
 //!    `pending`. Every decision of an operation of the instance's alone
 //!    ([`INSTANCE_KINDS`]) must be without `--tenant`
-//!    ([`Mismatch::Scope`]). Any mismatch is [`RemoteError::Mismatch`],
+//!    ([`Mismatch::Scope`]), and every decision of a principal binding
+//!    operation, a tenant's alone ([`BINDING_KINDS`]), with `--tenant`
+//!    ([`Mismatch::TenantScope`]). Any mismatch is [`RemoteError::Mismatch`],
 //!    exit 1: the decision is not sent (the first connection's reads
 //!    were). A cancel and a reject check nothing else of it.
 //! 2. The second connection: its handshake's end-entity certificate must
@@ -41,8 +43,9 @@
 //! for [`EGRESS_CREATE_KIND`] and [`EGRESS_ENABLE_KIND`]; the role binding
 //! of the plan for [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`]; the
 //! operator and credential, or the credential, of the plan for
-//! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; any object for the kinds
-//! whose read the client lacks), a cancel's
+//! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; the principal binding of
+//! the plan, of the `--tenant`, for [`BINDING_KINDS`]; any object for the
+//! kinds whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
@@ -59,6 +62,9 @@ use sha2::{Digest as _, Sha256};
 use crate::recovery::canonical::push_string;
 
 use super::{
+    binding_write::{
+        BINDING_CREATE_KIND, BINDING_DELETE_KIND, BINDING_UPDATE_KIND, PrincipalBindingPlan,
+    },
     client::{Deadline, NotSent, ReadFailure, RemoteError, Session, Step, Waits},
     config::{
         DIGEST_TEXT_BYTES, Endpoint, ExpectedRevision, InstanceId, PathValue, RequestDigest,
@@ -76,7 +82,8 @@ use super::{
 };
 
 /// What a decision's operation read does not match: the decision is never
-/// sent (exit 1). Each but [`Mismatch::Scope`] is an approve's only.
+/// sent (exit 1). Each but [`Mismatch::Scope`] and [`Mismatch::TenantScope`]
+/// is an approve's only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mismatch {
@@ -86,6 +93,11 @@ pub enum Mismatch {
     /// `requester_role`, which refuses each of those kinds with a tenant),
     /// so no decision of it is the service's to answer.
     Scope,
+    /// The operation is of a tenant-only kind ([`BINDING_KINDS`]) and the
+    /// decision has no `--tenant`: the service finds such an operation on
+    /// its tenant's path only (`service/src/operation/read.rs`, "What is
+    /// found"), so none on the instance's is the service's to answer.
+    TenantScope,
     /// The digest recomputed from the operation's envelope is not its
     /// `request_digest`.
     Digest,
@@ -102,6 +114,9 @@ impl fmt::Display for Mismatch {
         f.write_str(match self {
             Self::Scope => {
                 "the operation's kind is the instance's alone, and the decision has --tenant"
+            }
+            Self::TenantScope => {
+                "the operation's kind is a tenant's alone, and the decision has no --tenant"
             }
             Self::Digest => {
                 "the operation's request_digest is not the digest of its envelope as read"
@@ -129,7 +144,8 @@ impl fmt::Display for Mismatch {
 /// plan), [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`] (S9b PR 5b: the
 /// role binding of the plan) and [`ENROLL_KIND`] and
 /// [`CREDENTIAL_ADD_KIND`] (S9b PR 5d: the operator and credential, or the
-/// credential, of the plan); the other kinds' `object` is checked to be an
+/// credential, of the plan) and [`BINDING_KINDS`] (S10b-8: the principal
+/// binding of the plan); the other kinds' `object` is checked to be an
 /// object only, and shown as received: any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
 
@@ -156,6 +172,23 @@ pub const INSTANCE_KINDS: [&str; 7] = [
 /// past `--expected-revision`, itself from 1, `enabled`.
 pub const KEYSET_VERSION_KINDS: [&str; 2] =
     ["trust_keyset_version_create", "trust_keyset_version_enable"];
+
+/// The operation kinds whose approve answers a principal binding as its
+/// `object` (S10b-8), checked against the binding read's shape, its
+/// `tenant_id` the `--tenant`, and against the operation's `plan` (the
+/// service's exact members of its kind, `PrincipalBindingPlan::parse`):
+/// a create's new binding of the plan's ID and six members at revision 1,
+/// an update's binding of the plan's ID and new members one revision past
+/// `--expected-revision`, a delete's binding as the plan holds it, at
+/// `--expected-revision` (`PrincipalBindingPlan::is_applied`). The kinds
+/// are a tenant's alone (`service/src/operation/read.rs`): a decision of
+/// one without `--tenant` is never sent ([`Mismatch::TenantScope`]), and
+/// no answer is an approve's without it.
+pub const BINDING_KINDS: [&str; 3] = [
+    BINDING_CREATE_KIND,
+    BINDING_UPDATE_KIND,
+    BINDING_DELETE_KIND,
+];
 
 /// The decision a command sends on the pending operation `operation` (the
 /// instance's without `tenant`, the tenant's with it). `Debug` prints the
@@ -241,6 +274,11 @@ impl Decision {
         {
             return Err(RemoteError::Mismatch(Mismatch::Scope));
         }
+        if self.tenant.is_none()
+            && text(operation, "kind").is_some_and(|kind| BINDING_KINDS.contains(&kind))
+        {
+            return Err(RemoteError::Mismatch(Mismatch::TenantScope));
+        }
         let DecisionKind::Approve {
             request_digest,
             expected_revision,
@@ -274,13 +312,15 @@ impl Decision {
     /// ([`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`]), else only an
     /// object. The operation's plan is not given: an approve of a trust
     /// source or a keyset version kind, of [`POLICY_UPDATE_KIND`], of an
-    /// egress or of a role binding kind, whose `object` is checked against
-    /// its plan, is answered by [`Self::answer_planned`] only.
+    /// egress, a role binding or a principal binding kind, whose `object`
+    /// is checked against its plan, is answered by
+    /// [`Self::answer_planned`] only.
     ///
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5.
+    /// other status or shape, and for any answer to a decision of one of
+    /// [`BINDING_KINDS`] without `--tenant` (a tenant's kinds alone): exit 5.
     pub fn answer(&self, kind: &str, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
         self.answer_planned(kind, "", status, body)
     }
@@ -293,7 +333,7 @@ impl Decision {
     /// [`decide`] compares it, with `--instance-id`), one of
     /// [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`] the plan's entry,
     /// one of [`ROLE_CREATE_KIND`] or [`ROLE_ENABLE_KIND`] the plan's
-    /// binding.
+    /// binding, one of [`BINDING_KINDS`] the plan's principal binding.
     ///
     /// # Errors
     ///
@@ -320,6 +360,12 @@ impl Decision {
         body: &[u8],
     ) -> Result<Object, RemoteError> {
         let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+        // A tenant's kind alone: a decision of one without `--tenant`
+        // ([`Mismatch::TenantScope`] in [`Self::check`]) has no answer that
+        // fits, a cancel's or a reject's as an approve's.
+        if self.tenant.is_none() && BINDING_KINDS.contains(&kind) {
+            return Err(shape);
+        }
         let Some(Value::Object(members)) = json::parse(body).filter(|_| status == 200) else {
             return Err(shape);
         };
@@ -487,7 +533,19 @@ pub fn decide(
 /// an enrollment's operator of the plan's `admin_id` and `created_at_us`,
 /// `enabled`, and its credential; a credential add's credential; the
 /// credential of the plan's `credential_id`, `admin_id`, key (its public
-/// identity) and trust anchor reference, `enabled` and unrevoked.
+/// identity) and trust anchor reference, `enabled` and unrevoked. For
+/// [`BINDING_KINDS`] (S10b-8), only with `tenant` (a tenant's kinds alone),
+/// the principal binding of its read's shape, of `tenant`, of the
+/// operation's `plan` (the service's exact members of its kind, of
+/// `tenant`, [`PrincipalBindingPlan::parse`]) as its approve writes it at
+/// `expected_revision` ([`PrincipalBindingPlan::is_applied`]): a create's
+/// of the plan's `binding_id` and six binding members at revision 1, an
+/// update's of the plan's `binding_id` and four new members one past
+/// `expected_revision`, a delete's the plan's `binding`, member for
+/// member, at `expected_revision`; the plan's `requester_credential_id`,
+/// the values of a create's stored trust source and workload principal
+/// (beyond their shape, IDs, tenant and the principal's kind) and an
+/// update's `changed` and `prior` are compared with nothing.
 fn is_of_kind(
     kind: &str,
     plan: &str,
@@ -525,6 +583,14 @@ fn is_of_kind(
         // no revision): any other is not one of theirs.
         expected_revision.get() == 0
             && KeyPlan::parse(plan, kind).is_some_and(|plan| plan.is_object(object))
+    } else if BINDING_KINDS.contains(&kind) {
+        // A binding operation is a tenant's alone: without `--tenant`, no
+        // answer is its approve's.
+        tenant.is_some_and(|tenant| {
+            Object::is_binding(object, Some(tenant))
+                && PrincipalBindingPlan::parse(kind, plan, tenant.as_str())
+                    .is_some_and(|plan| plan.is_applied(object, expected_revision))
+        })
     } else {
         true
     }

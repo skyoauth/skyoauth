@@ -323,8 +323,8 @@ fn the_help_shows_the_service_writes() {
          inconclusive",
         "get independent confirmation outside this\ncommand (from the tenant's other operators) \
          that no service was created\nby this write before running it again.",
-        "a resource server, tenant\nassignment, action, checker, tenant, principal or service \
-         write:\napplied;",
+        "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
+         applied;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -1088,11 +1088,12 @@ mod unix {
                           identity, or a service principal, whose name equals the body's name as \
                           a JSON string means the name is held (by this create or another write; \
                           the lists do not show which): do not run this create again. None is \
-                          inconclusive: an update can have given another name to a service this \
-                          create made (the lists show no history), and a repeat would then make \
-                          a second service; so review each service identity of that list not \
-                          known before (its id, name, status and revision, against when this \
-                          command ran), and get independent confirmation outside this command \
+                          inconclusive: updates can have given other names to the service \
+                          identity and the service principal this create made (the lists show no \
+                          history), and a repeat would then make a second service; so review \
+                          each service identity of that list not known before (its id, name, \
+                          status and revision, against when this command ran), and get \
+                          independent confirmation outside this command \
                           (from the tenant's other operators) that no service was created by \
                           this write before running it again. A create is never gated: no \
                           pending operation is from it.\n";
@@ -1410,12 +1411,14 @@ mod unix {
 
     /// The line after an applied create's output that cannot be written.
     const CREATED: &str = "the service create applied, but its output cannot be written: do \
-                           not run it again (a service's name can be changed by an update, after \
-                           which a repeat makes a second service); to find its id, read every \
-                           page of remote services list --json (the same --tenant): a service \
-                           whose name equals the body's name as a JSON string is only a \
-                           candidate (an update can free a name for another service), so get \
-                           independent confirmation of the id before using it\n";
+                           not run it again (its service identity and its service principal, one \
+                           id for both, each hold its name until an update changes it, and once \
+                           both have been changed a repeat makes a second service); to find its \
+                           id, read every page of remote services list --json and of remote \
+                           principals list --json (the same --tenant): a service identity or a \
+                           service principal whose name equals the body's name as a JSON string \
+                           is only a candidate (an update can free a name for another service), \
+                           so get independent confirmation of the id before using it\n";
 
     // Mutants: a service write the server answered whose output cannot be
     // written not exit 3, or without the line that says what to read (or

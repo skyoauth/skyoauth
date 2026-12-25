@@ -109,6 +109,13 @@
 //!   (an array of stored resource server IDs, strictly increasing
 //!   byte-wise, as a checker's tenants), `status` and `revision` (an
 //!   integer of at least 1).
+//! - A principal binding (S10b-8): `id` and `tenant_id` (the `--tenant`),
+//!   `name` (as a service identity's), `trust_source_id`, `profile`
+//!   (`github_production`, `kubernetes_production` or `generic_production`),
+//!   `claim_match_policy` (a non-empty object of strings, its claims sorted
+//!   byte-wise, holding each claim its profile requires with a value that
+//!   is not empty), `workload_principal_id`, `status` and `revision` (an
+//!   integer of at least 1); each ID 1 to [`MAX_ID_BYTES`] bytes.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
@@ -119,8 +126,9 @@
 //!   `{"actions":[...],"next":...}`,
 //!   `{"checker_identities":[...],"next":...}`,
 //!   `{"tenants":[...],"next":...}`,
-//!   `{"principals":[...],"next":...}` or
-//!   `{"services":[...],"next":...}`,
+//!   `{"principals":[...],"next":...}`,
+//!   `{"services":[...],"next":...}` or
+//!   `{"bindings":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -176,6 +184,12 @@ enum Kind {
     /// An integer as [`Kind::Integer`] of at least 1 (a revision the
     /// service checks so).
     Positive,
+    /// An integer of 1 to 2147483647, or `null`: an `integer` column
+    /// checked positive, as the service reads one for a plan
+    /// (`review_timeout_ms`: `i32::try_from` in
+    /// `service/src/operation/binding_plan.rs`, and its column's
+    /// `CHECK (review_timeout_ms > 0)` in `0004_trust_binding_grant.sql`).
+    PositiveI32OrNull,
     /// `true` or `false`.
     Bool,
     /// `true`, `false` or `null`.
@@ -214,6 +228,9 @@ enum Kind {
     ObjectOrNull,
     /// An object of any members.
     Object,
+    /// A principal binding's `claim_match_policy` as the `0004` check keeps
+    /// it and the service renders it ([`is_claim_policy`]).
+    ClaimPolicy,
 }
 
 /// The operation object's members.
@@ -487,6 +504,200 @@ const SERVICE: [(&str, Kind); 8] = [
     ("revision", Kind::Positive),
 ];
 
+/// The principal binding object's members (`service/src/admin_http/objects.rs`,
+/// `PrincipalBindingObject`; `service/migrations/0004_trust_binding_grant.sql`
+/// l.273-319, the `principal_binding` table): its `id` and `tenant_id`
+/// each non-empty and at most [`MAX_ID_BYTES`] bytes; its `name` the
+/// column's checks of an egress destination (non-empty, at most 2048
+/// bytes, no whitespace or control character, [`is_destination`]); its
+/// `trust_source_id` and `workload_principal_id` each at most
+/// [`MAX_ID_BYTES`] bytes and a stored row's (its foreign keys), so not
+/// empty; its `profile` one of [`BINDING_PROFILES`]; its
+/// `claim_match_policy` a non-empty object of strings, keys sorted
+/// ([`Kind::ClaimPolicy`]), with every predicate its profile requires
+/// ([`has_required_claims`], the `0008` checks); no `created_at`.
+const BINDING: [(&str, Kind); 9] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::Destination),
+    ("trust_source_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("profile", Kind::OneOf(&BINDING_PROFILES)),
+    ("claim_match_policy", Kind::ClaimPolicy),
+    ("workload_principal_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
+/// A principal binding as a delete's plan holds it
+/// (`service/src/operation/grant_plan.rs`, `binding_object`): [`BINDING`]'s
+/// members and kinds, their names sorted byte-wise as the plan's canonical
+/// text writes every object (`canonical_plan`).
+const PLANNED_BINDING: [(&str, Kind); 9] = [
+    ("claim_match_policy", Kind::ClaimPolicy),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::Destination),
+    ("profile", Kind::OneOf(&BINDING_PROFILES)),
+    ("revision", Kind::Positive),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("trust_source_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("workload_principal_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+];
+
+/// Whether `value` is a principal binding as a delete's plan holds it
+/// ([`PLANNED_BINDING`]), holding every predicate its profile requires
+/// (a stored row's, [`super::binding_write`]).
+pub(super) fn is_planned_binding(value: &Value) -> bool {
+    matches!(value, Value::Object(members)
+        if fits(members, &PLANNED_BINDING, &[]) && is_bound(members))
+}
+
+/// A trust source as a binding create's plan holds it
+/// (`service/src/operation/binding_plan.rs`, `trust_source_object`):
+/// [`TRUST_SOURCE`]'s members, their names sorted byte-wise as the plan's
+/// canonical text writes every object, its `id` and `tenant_id` stored IDs,
+/// its `proof_bounds` the stored JSON's text (a string, not an object) and
+/// its `revision` from 1, as the service reads it back (`read_trust_source`).
+const PLANNED_TRUST_SOURCE: [(&str, Kind); 21] = [
+    ("algorithms", Kind::TextsOrNull),
+    (
+        "assertion_profile",
+        Kind::OneOf(&["on_demand_jwt", "reusable_jwt", "projected_service_account"]),
+    ),
+    ("audiences", Kind::Texts),
+    ("ca_bundle_ref", Kind::TextOrNull),
+    ("ca_fingerprint", Kind::TextOrNull),
+    ("cluster_id", Kind::TextOrNull),
+    ("discovery_url", Kind::TextOrNull),
+    ("exact_issuer", Kind::Text),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("jwks_keyset_id", Kind::TextOrNull),
+    (
+        "kind",
+        Kind::OneOf(&["oidc_discovery", "uploaded_jwks", "kubernetes_token_review"]),
+    ),
+    ("name", Kind::Text),
+    ("proof_bounds", Kind::Text),
+    ("replay_mode", Kind::OneOf(&["reusable", "single_use"])),
+    ("review_timeout_ms", Kind::PositiveI32OrNull),
+    ("reviewer_credential_ref", Kind::TextOrNull),
+    ("revision", Kind::Positive),
+    ("stale_revocation_acknowledged", Kind::BoolOrNull),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("token_review_endpoint", Kind::TextOrNull),
+];
+
+/// A principal as a binding create's plan holds it
+/// (`service/src/operation/grant_plan.rs`, `principal_object`):
+/// [`PRINCIPAL`]'s members and kinds, their names sorted byte-wise.
+const PLANNED_PRINCIPAL: [(&str, Kind); 7] = [
+    ("created_at", Kind::Time),
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("kind", Kind::OneOf(&["workload", "service"])),
+    ("name", Kind::PrincipalName),
+    ("revision", Kind::Positive),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+];
+
+/// Whether `value` is the trust source `id` of `tenant` as a binding
+/// create's plan holds it ([`PLANNED_TRUST_SOURCE`]: every member, of its
+/// type), the source the service selects for it, of the binding's tenant
+/// (`check_binding_references`, `service/src/admin/workload.rs`).
+pub(super) fn is_planned_trust_source(value: &Value, tenant: &str, id: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let pinned = [(TENANT_ID, &tenant), ("id", id)];
+    matches!(value, Value::Object(members) if fits(members, &PLANNED_TRUST_SOURCE, &pinned))
+}
+
+/// Whether `value` is the principal `id` of `tenant` as a binding create's
+/// plan holds it ([`PLANNED_PRINCIPAL`]: every member, of its type), a
+/// workload principal of the binding's tenant, the only one the service
+/// selects for it (`check_binding_references`).
+pub(super) fn is_planned_workload_principal(value: &Value, tenant: &str, id: &Value) -> bool {
+    let tenant = Value::String(tenant.to_owned());
+    let workload = Value::String("workload".to_owned());
+    let pinned = [(TENANT_ID, &tenant), ("id", id), ("kind", &workload)];
+    matches!(value, Value::Object(members) if fits(members, &PLANNED_PRINCIPAL, &pinned))
+}
+
+/// The stored names of a principal binding's profile: the column's check
+/// (`service/migrations/0004_trust_binding_grant.sql` l.293-294), the
+/// service's `BindingProfile`.
+pub(super) const BINDING_PROFILES: [&str; 3] = [
+    "github_production",
+    "kubernetes_production",
+    "generic_production",
+];
+
+/// The claims a principal binding of `profile` requires in its
+/// `claim_match_policy`, each with a non-empty string: a copy of the
+/// service's table (`service/src/persistence/registry/predicate.rs`,
+/// `required_claims`), the `0008` checks' sets, which the client cannot
+/// import. None for a profile the column refuses.
+pub(super) fn required_claims(profile: &str) -> Option<&'static [&'static str]> {
+    match profile {
+        "github_production" => Some(&[
+            "repository_owner_id",
+            "repository_id",
+            "event_name",
+            "ref",
+            "environment",
+            "workflow_ref",
+        ]),
+        "kubernetes_production" => Some(&[
+            "kubernetes.io/serviceaccount/namespace",
+            "kubernetes.io/serviceaccount/service-account.name",
+            "kubernetes.io/serviceaccount/service-account.uid",
+        ]),
+        "generic_production" => Some(&["sub"]),
+        _ => None,
+    }
+}
+
+/// Whether the claim match policy `policy` (its claims and values) holds
+/// every claim `profile` requires ([`required_claims`]), each with a
+/// value that is not empty (a whitespace-only one is not empty): the
+/// service's `validate_claim_match_policy` and the `0008` checks. A
+/// principal binding's rule, a body's and a plan's.
+pub(super) fn has_required_claims(profile: &str, policy: &[(String, Value)]) -> bool {
+    required_claims(profile).is_some_and(|claims| {
+        claims.iter().all(|claim| {
+            matches!(json::member_in(policy, claim), Some(Value::String(value)) if !value.is_empty())
+        })
+    })
+}
+
+/// Whether `policy` is a principal binding's `claim_match_policy` as the
+/// store keeps it and the service renders it: an object, not empty, each
+/// value a string (the `0004` check), no name or value holding a NUL
+/// (`jsonb` refuses `\u0000`), the names strictly increasing byte-wise
+/// (the service renders the stored map, a `BTreeMap`, in its order, and
+/// a plan's canonical text sorts them the same way).
+pub(super) fn is_claim_policy(policy: &Value) -> bool {
+    let Value::Object(members) = policy else {
+        return false;
+    };
+    !members.is_empty()
+        && members.iter().all(|(name, value)| {
+            !name.contains('\0') && matches!(value, Value::String(text) if !text.contains('\0'))
+        })
+        && members
+            .windows(2)
+            .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes())
+}
+
+/// Whether the principal binding of `members` (of [`BINDING`]'s shape)
+/// holds every predicate its profile requires ([`has_required_claims`]).
+fn is_bound(members: &[(String, Value)]) -> bool {
+    let profile = json::member_in(members, "profile").and_then(Value::as_str);
+    match (profile, json::member_in(members, "claim_match_policy")) {
+        (Some(profile), Some(Value::Object(policy))) => has_required_claims(profile, policy),
+        _ => false,
+    }
+}
+
 /// The stored names of a checker key's algorithm: the column's check
 /// `resource_server_checker_key_algorithm_check`
 /// (`service/migrations/0003_resource_servers.sql` l.157-159).
@@ -592,6 +803,8 @@ const TENANTS: &str = "tenants";
 const PRINCIPALS: &str = "principals";
 /// The name of a tenant's service identities page's array.
 const SERVICES: &str = "services";
+/// The name of a tenant's principal bindings page's array.
+const BINDINGS: &str = "bindings";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -851,6 +1064,23 @@ impl Object {
         one(body, &SERVICE, &pinned, service, |_| true)
     }
 
+    /// The principal binding `binding` of `tenant`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/bindings/{binding}`: its `tenant_id`
+    /// the one asked for, holding every predicate its profile requires.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that binding's object.
+    pub fn binding(
+        body: &[u8],
+        tenant: &PathValue,
+        binding: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        one(body, &BINDING, &pinned, binding, is_bound)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -997,6 +1227,17 @@ impl Object {
     pub(crate) fn is_service(value: &Value, tenant: &PathValue) -> bool {
         let pinned = [(TENANT_ID, &text(tenant))];
         matches!(value, Value::Object(members) if fits(members, &SERVICE, &pinned))
+    }
+
+    /// Whether `value` is a principal binding object of `tenant`, as a `get`
+    /// reads one, holding every predicate its profile requires (a binding
+    /// write's applied `object`, [`super::binding_write`]; an approve's,
+    /// [`super::decide`], of the `--tenant` when given); checked borrowed.
+    pub(crate) fn is_binding(value: &Value, tenant: Option<&PathValue>) -> bool {
+        let pinned = tenant.map(text);
+        let pinned = pinned.as_ref().map(|tenant| (TENANT_ID, tenant));
+        matches!(value, Value::Object(members)
+            if fits(members, &BINDING, pinned.as_slice()) && is_bound(members))
     }
 
     /// The object's `id`, its first member.
@@ -1273,10 +1514,32 @@ impl Page {
         advancing(body, SERVICES, &SERVICE, &pinned, after, |_| true)
     }
 
+    /// A page of the principal bindings of `tenant` after the cursor
+    /// `after`, from the body of `GET /admin/v1/tenants/{tenant}/bindings`:
+    /// each of that tenant (its `tenant_id`) and holding every predicate its
+    /// profile requires, with a principals page's rule (`advances`: the
+    /// service lists the tenant's bindings `id > after` by ID, byte-wise,
+    /// enabled and disabled alike, and sets `next` to the last ID exactly
+    /// when one follows it, whatever cut the page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn bindings(
+        body: &[u8],
+        tenant: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        advancing(body, BINDINGS, &BINDING, &pinned, after, is_bound)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
     /// `resource_servers`, `tenant_assignments`, `actions`,
-    /// `checker_identities`, `tenants`, `principals` or `services`.
+    /// `checker_identities`, `tenants`, `principals`, `services` or
+    /// `bindings`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -1595,6 +1858,7 @@ fn is(value: &Value, kind: Kind) -> bool {
         | (
             Kind::TextOrNull
             | Kind::IntegerOrNull
+            | Kind::PositiveI32OrNull
             | Kind::BoolOrNull
             | Kind::TextsOrNull
             | Kind::ObjectOrNull
@@ -1616,6 +1880,9 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::Integer | Kind::IntegerOrNull, Value::Number(text)) => is_integer(text),
         (Kind::Positive, Value::Number(text)) => {
             is_integer(text) && !text.starts_with('-') && text != "0"
+        }
+        (Kind::PositiveI32OrNull, Value::Number(text)) => {
+            is_integer(text) && text.parse::<i32>().is_ok_and(|number| number > 0)
         }
         (Kind::Texts | Kind::TextsOrNull, Value::Array(elements)) => elements
             .iter()
@@ -1643,6 +1910,7 @@ fn is(value: &Value, kind: Kind) -> bool {
             })
         }
         (Kind::ArrayOrNull, Value::Array(_) | Value::Null) => true,
+        (Kind::ClaimPolicy, policy) => is_claim_policy(policy),
         _ => false,
     }
 }

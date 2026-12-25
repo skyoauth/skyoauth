@@ -210,10 +210,10 @@ fn the_help_shows_the_tenant_assignment_writes() {
         "remote tenant-assignments create, update and disable write a tenant\nassignment",
         "tenant_disabled:\nthe tenant is disabled",
         "as is any other unknown outcome of it (check the file before writing\nagain)",
-        "a resource server, tenant\nassignment, action, checker, tenant, principal or service \
-         write:\napplied;",
-        "a credential add, a resource server,\ntenant assignment, action, checker, tenant, \
-         principal or service write)\nis unknown",
+        "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
+         applied;",
+        "a credential add, a\nresource server, tenant assignment, action, checker, tenant, \
+         principal\nor service write)\nis unknown",
         "tenant-assignments get, with --json for an update",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");

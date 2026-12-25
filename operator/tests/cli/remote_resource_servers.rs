@@ -130,7 +130,7 @@ fn the_help_shows_the_resource_server_reads() {
         "remote resource-servers reads the instance's resource servers (no\n--tenant)",
         "get takes its ID as --resource-server (an ID as\n--after is)",
         "operator_roles: N, resource_servers: N,\ntenant_assignments: N, actions: N, \
-         checker_identities: N, tenants: N,\nprincipals: N, services: N)",
+         checker_identities: N, tenants: N,\nprincipals: N, services: N, bindings: N)",
         "its scopes each\nprintable ASCII but space",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");

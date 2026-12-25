@@ -430,10 +430,10 @@ fn the_help_names_the_online_commands() {
         "revoked_credential_ids_complete: yes or no",
         "On a\nplatform without Unix sockets, the online commands exit 2.",
         "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision, \
-         a remote trust source, keyset version, policy, egress\nallowlist or role binding \
-         write, an operator disable or a credential\nrevocation, an enrollment or a credential \
-         add, a resource server,\ntenant assignment, action, checker, tenant, principal or \
-         service write)\nis unknown: do not repeat a bootstrap, a restore or a remote write,\nreconcile \
+         a remote trust source, keyset version, policy, egress\nallowlist, role binding or \
+         principal binding write, an operator disable\nor a credential revocation, an enrollment \
+         or a credential add, a\nresource server, tenant assignment, action, checker, tenant, \
+         principal\nor service write)\nis unknown: do not repeat a bootstrap, a restore or a remote write,\nreconcile \
          first as the message says; an issue-challenge cannot be\nreconciled: issue again;",
         "after a write that succeeded, the message says what was\ncommitted, as does an issue \
          whose --out cannot then be written; a 5 stays\n5, and such a write whose standard \

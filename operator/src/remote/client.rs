@@ -288,20 +288,23 @@ pub enum ReadFailure {
     /// A 2xx (success) status to a write the service refuses without
     /// `acknowledge_widening` (a keyset version create or enable, a trust
     /// source create: `authorize_widening_write`,
-    /// `service/src/trust/write.rs`), sent without it, whether or not the
+    /// `service/src/trust/write.rs`; a principal binding create, delete, or
+    /// update to `enabled`, S10b-8), sent without it, whether or not the
     /// rest of the response came whole: the service never answers one so,
     /// so the answer contradicts it and the outcome is unknown (S9b PR 2b).
     Unacknowledged,
     /// The 202 (pending) status to a write sent without
     /// `acknowledge_widening` that the service applies or refuses but
-    /// never queues without it (a trust source update), whether or not
+    /// never queues without it (a trust source update, a principal binding
+    /// full replace), whether or not
     /// the rest of the response came whole: the answer contradicts the
     /// service and the outcome is unknown (S9b PR 2b).
     UnacknowledgedPending,
     /// The 202 (pending) status to a write that is never gated and takes
     /// no `--acknowledge-widening` (an operator disable, a credential
-    /// revocation, a trust source, keyset version, egress allowlist entry
-    /// or role binding disable: the service applies each at once),
+    /// revocation, a trust source, keyset version, egress allowlist entry,
+    /// role binding or principal binding disable: the service applies each
+    /// at once),
     /// whether or not the rest of the response came whole: as
     /// [`Self::UnacknowledgedPending`], its text naming no flag.
     NeverPending,
@@ -332,10 +335,13 @@ pub enum ReadFailure {
     /// service identity create or full replace whose body lacks a member,
     /// holds one in another form or one it does not take, or a value the
     /// service or its tables refuse (`service/src/admin_http/services.rs`,
-    /// `CreateBody` and `UpdateBody`): the
+    /// `CreateBody` and `UpdateBody`), or a principal binding create or
+    /// full replace of the same kind (`service/src/admin_http/bindings.rs`;
+    /// a policy without a predicate its profile requires among the values
+    /// it refuses): the
     /// service never applies such a body as sent, so a 2xx (success)
     /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
-    /// S10b-5, S10b-6, S10b-7).
+    /// S10b-5, S10b-6, S10b-7, S10b-8).
     UnacceptedBody,
 }
 

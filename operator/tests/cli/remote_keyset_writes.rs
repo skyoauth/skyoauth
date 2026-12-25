@@ -230,8 +230,8 @@ fn the_help_shows_the_keyset_version_writes() {
         "a regular file of at most 131072\nbytes",
         "their --expected-revision is from 1, as a stored version starts at\nrevision 1 (0: \
          exit 2, before any connection).",
-        "a remote\nkeyset version, policy, egress allowlist or role binding write, an\nenrollment \
-         or a credential add: the same",
+        "a remote\nkeyset version, policy, egress allowlist, role binding or principal\nbinding \
+         write, an enrollment or a credential add: the same",
         "A created version, or a pending create's\nplan, must have the body's status, \
          effective_at and expires_at, else\nexit 5.",
         "A 2xx (success) status, whole or failed after its status line,\nto a create or an \

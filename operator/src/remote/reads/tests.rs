@@ -2660,3 +2660,199 @@ fn a_services_page_is_of_its_tenant_and_advances() {
     let another_name = with(&body, r#"{"services""#, r#"{"principals""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }
+
+/// A `github_production` principal binding of `ten_a`, as the service's
+/// `PrincipalBindingObject` writes it (`service/src/admin_http/objects.rs`),
+/// named after its ID (two of a tenant never share a name), its policy
+/// every claim the profile requires, sorted as the stored map is.
+fn principal_binding(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","name":"deploy-{id}","trust_source_id":"tsrc_1","profile":"github_production","claim_match_policy":{GITHUB_POLICY},"workload_principal_id":"wp_1","status":"enabled","revision":3}}"#
+    )
+}
+
+/// A `github_production` policy: each claim the profile requires, sorted.
+const GITHUB_POLICY: &str = r#"{"environment":"prod","event_name":"push","ref":"refs/heads/main","repository_id":"42","repository_owner_id":"7","workflow_ref":"o/r/.github/workflows/d.yml@refs/heads/main"}"#;
+
+/// The binding `binding` of `tenant`, read from `body`.
+fn read_binding(body: &str, tenant: &str, binding: &str) -> Result<Object, RemoteError> {
+    Object::binding(body.as_bytes(), &id(tenant), &id(binding))
+}
+
+/// A principal binding is exactly its nine members, in the service's
+/// order: `id`, `tenant_id`, `trust_source_id` and `workload_principal_id`
+/// each 1 to 255 bytes, `name` as its column stores one, `profile` a stored
+/// profile, `claim_match_policy` a non-empty object of strings, its claims
+/// strictly increasing byte-wise, holding every claim the profile requires
+/// with a value, `status` `enabled` or `disabled`, `revision` an integer of
+/// at least 1; a get's `id` the `--binding`, its `tenant_id` the
+/// `--tenant`.
+// Mutants: a member's name, place or type not checked, or the count; a
+// name the column refuses taken; a profile not stored taken; a policy of
+// another kind, empty, out of order, holding a value that is no string, or
+// lacking a required claim (or holding it empty) taken; the `id` or the
+// `tenant_id` not compared with the one asked for.
+#[test]
+fn a_principal_binding_is_exactly_its_shape() {
+    let good = principal_binding("bnd_1");
+    let object = read_binding(&good, "ten_a", "bnd_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "tenant_id",
+            "name",
+            "trust_source_id",
+            "profile",
+            "claim_match_policy",
+            "workload_principal_id",
+            "status",
+            "revision",
+        ]
+    );
+    let policy_start = r#"{"environment":"prod","#;
+    let generic = with(
+        &with(&good, "github_production", "generic_production"),
+        GITHUB_POLICY,
+        r#"{"sub":"repo:o/r"}"#,
+    );
+    let kubernetes = with(
+        &with(&good, "github_production", "kubernetes_production"),
+        GITHUB_POLICY,
+        r#"{"kubernetes.io/serviceaccount/namespace":"ns","kubernetes.io/serviceaccount/service-account.name":"sa","kubernetes.io/serviceaccount/service-account.uid":"u"}"#,
+    );
+    for body in [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        with(&good, policy_start, r#"{"aud":"x","environment":"prod","#),
+        generic.clone(),
+        kubernetes,
+        with(&good, "deploy-bnd_1", "\u{e9}"),
+        with(
+            &good,
+            r#""revision":3"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_binding(&body, "ten_a", "bnd_1").is_ok(), "{body}");
+    }
+    for body in [
+        with(&good, "deploy-bnd_1", ""),
+        with(&good, "deploy-bnd_1", "deploy bnd"),
+        with(&good, "deploy-bnd_1", r"deploy\tbnd"),
+        with(&good, r#""name":"deploy-bnd_1""#, r#""name":null"#),
+        with(&good, "github_production", "other_production"),
+        with(&generic, "generic_production", "github_production"),
+        with(&generic, r#"{"sub":"repo:o/r"}"#, "{}"),
+        with(&generic, r#"{"sub":"repo:o/r"}"#, r#"{"sub":""}"#),
+        with(&generic, r#"{"sub":"repo:o/r"}"#, r#"{"sub":1}"#),
+        with(
+            &generic,
+            r#"{"sub":"repo:o/r"}"#,
+            r#"{"sub":"a","aud":"x"}"#,
+        ),
+        with(&generic, r#"{"sub":"repo:o/r"}"#, r#"{"aud":"x"}"#),
+        with(&generic, r#"{"sub":"repo:o/r"}"#, r#""{\"sub\":\"s\"}""#),
+        with(&good, r#""environment":"prod","#, ""),
+        with(&good, r#""tsrc_1""#, r#""""#),
+        with(&good, r#""wp_1""#, r#"null"#),
+        with(&good, r#""enabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(&good, "3}", r#"3,"kind":"workload"}"#),
+        with(
+            &good,
+            r#""status":"enabled","revision":3"#,
+            r#""revision":3,"status":"enabled""#,
+        ),
+        format!(r#"{{"binding":{good}}}"#),
+        service_identity("bnd_1"),
+    ] {
+        assert_eq!(
+            read_binding(&body, "ten_a", "bnd_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(read_binding(&good, "ten_a", "bnd_2").unwrap_err(), SHAPE);
+    assert_eq!(read_binding(&good, "ten_b", "bnd_1").unwrap_err(), SHAPE);
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_binding(&value, Some(&id("ten_a"))));
+    assert!(Object::is_binding(&value, None));
+    assert!(!Object::is_binding(&value, Some(&id("ten_b"))));
+}
+
+// Mutants: a required claim of a profile left out, added, misspelt or
+// moved; a profile the column refuses given a list.
+#[test]
+fn the_required_claims_are_the_services() {
+    // The service's table (`service/src/persistence/registry/predicate.rs`,
+    // `required_claims`), in its order.
+    assert_eq!(
+        super::required_claims("github_production"),
+        Some(
+            &[
+                "repository_owner_id",
+                "repository_id",
+                "event_name",
+                "ref",
+                "environment",
+                "workflow_ref",
+            ][..]
+        )
+    );
+    assert_eq!(
+        super::required_claims("kubernetes_production"),
+        Some(
+            &[
+                "kubernetes.io/serviceaccount/namespace",
+                "kubernetes.io/serviceaccount/service-account.name",
+                "kubernetes.io/serviceaccount/service-account.uid",
+            ][..]
+        )
+    );
+    assert_eq!(
+        super::required_claims("generic_production"),
+        Some(&["sub"][..])
+    );
+    for profile in ["", "other", "Generic_production", "job_workflow_ref"] {
+        assert_eq!(super::required_claims(profile), None, "{profile}");
+    }
+}
+
+/// A bindings page: `bindings` then `next`, each element a principal
+/// binding of the `--tenant`, the page rule of a tenants page.
+// Mutants: the array's name; an element not checked, or its `tenant_id`
+// not compared; the page rule not applied (`advances`).
+#[test]
+fn a_bindings_page_is_of_its_tenant_and_advances() {
+    let read_of = |tenant: &str, body: &str, after: Option<&str>| {
+        Page::bindings(body.as_bytes(), &id(tenant), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
+    advances_and_ends_at_next("bindings", &principal_binding, &read);
+    let body = format!(
+        r#"{{"bindings":[{},{}],"next":null}}"#,
+        principal_binding("bnd_1"),
+        with(&principal_binding("bnd_2"), r#""enabled""#, r#""disabled""#)
+    );
+    let page = Page::bindings(body.as_bytes(), &id("ten_a"), None).unwrap();
+    assert_eq!(page.name(), "bindings");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("ten_b", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"bindings":[{},{}],"next":null}}"#,
+        principal_binding("bnd_1"),
+        with(&principal_binding("bnd_2"), "ten_a", "ten_b")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let unbound = format!(
+        r#"{{"bindings":[{},{}],"next":null}}"#,
+        principal_binding("bnd_1"),
+        with(&principal_binding("bnd_2"), r#""environment":"prod","#, "")
+    );
+    assert_eq!(read(&unbound, None), Err(SHAPE));
+    let another_name = with(&body, r#"{"bindings""#, r#"{"services""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

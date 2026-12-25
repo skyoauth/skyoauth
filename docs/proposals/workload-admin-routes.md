@@ -146,7 +146,7 @@ until this proposal merges):
 | S8 | the policy mirror (#259 and the writer) | merged | tasks:1034 |
 | S9 | the remote client: S9a (#403, #406), S9b (#412 to #432, hardening #435 to #443), S9c not built | S9a, S9b merged | [remote client](operator-cli-remote.md) |
 | **S10a** | **defined here:** the served routes of the workload objects (service) | S10a-1 to S10a-9 merged | tasks:1038; demo :82 |
-| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`), S10b-4 (`remote checkers`), S10b-5 (`remote tenants`, with its create), S10b-6 (`remote principals`) and S10b-7 (`remote services`, with `audiences add` and `remove`) built | tasks:1038; demo :82 |
+| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`), S10b-4 (`remote checkers`), S10b-5 (`remote tenants`, with its create), S10b-6 (`remote principals`), S10b-7 (`remote services`, with `audiences add` and `remove`) and S10b-8 (`remote bindings`, with the approve's answer check of its three kinds) built | tasks:1038; demo :82 |
 
 S10 is "the T13.8 chain", as the demo proposal guessed (demo :82): S10a
 serves the workload provisioning routes, S10b drives them. A slice's PRs
@@ -938,10 +938,11 @@ checks to `reads.rs` and a `*_write.rs` module):
 | S10b-9 | `remote grants` reads | 500 | S10a-9 |
 | S10b-10 | `remote grants` writes, the list-set subcommands, and the approve's answer check for the five grant kinds (`decide.rs`) | 1100 | S10b-9 |
 
-CLI total about 8,950 non-test lines. Until S10b-8 and S10b-10, an
-approve of a new kind already works: the client accepts any object as
-the approve's answer of a kind it does not know
-(`operator/src/remote/decide.rs`:118-133).
+CLI total about 8,950 non-test lines. Until S10b-10, an approve of a
+grant kind already works: the client accepts any object as the approve's
+answer of a kind it does not know (S10b-8 checks the three binding kinds'
+answers against their plans)
+(`operator/src/remote/decide.rs`:120-138).
 
 **The client's `DELETE`.** The client has no `DELETE` today: its
 `Method` is `Get`, `Post` and `Patch` (`operator/src/remote/http.rs`:108,
@@ -980,7 +981,8 @@ Only these differ by family:
 | tenants | applied only | as S9b | as S9b, an empty `--name` included, as every empty value (`create` was a usage error until S10a-6 served `POST /admin/v1/tenants`; S10b-5 builds it) | no `--body`: the body is built from `--name` and `--status`, one over 64 KiB is exit 3, nothing sent; so is a create's or a disabling update's `--name` that the widest update (`disabled`, at revision 2^63 - 1) could not carry within 64 KiB, since such a tenant could never be enabled again (the review of #505) | any 202 | as S9b |
 | principals | applied only | as S9b | as S9b, and a `--name` the column never stores (empty, over 2048 bytes, or holding a control character: `principal_name_octet_length_check`, `principal_name_no_control_check`), its value never echoed | no `--body` (S10b-6, as tenants: the route rows give two scalar members): the body is built from `--name` and `--status`; every name the column stores leaves the widest update (`disabled`, at revision 2^63 - 1) within 64 KiB, so no guard of a tenant's kind is needed and the body bound is never reached from the command line | any 202; any 2xx to a name the column never stores (the library still sends one) | as S9b |
 | checkers | applied only | also the service's 400 `invalid_request` for a key it refuses after the authorization (`canonical_public_identity`, or an algorithm the signature algorithm policy refuses), as enroll: the client sends it, refusing no algorithm itself | as 5d | the key file, as enroll's: a file, PEM or `SubjectPublicKeyInfo` outline problem, nothing sent | any 202 | as S9b |
-| bindings, grants | applied or pending | also `not_approvable` after an approve of their kinds | `--expected-revision` 0 on an update, delete or list-set write, as `ExpectedRevision::is_stored` | as S9b | a 202 to a direct write (a disable, a list removal, a dormant impersonation grant create); any 2xx to an unacknowledged gated write, but the 201 to a dormant impersonation grant create (mode `impersonation`, `disabled`, `requires_reapproval`, which the client reads in its own body), which the service applies at once, flag or not (`workload.rs`:1605-1606), and which is exit 0 | as S9b |
+| bindings (S10b-8, built) | applied or pending | also `not_approvable` after an approve of their kinds | `--expected-revision` 0 on an update, disable or delete, as `ExpectedRevision::is_stored`; `--acknowledge-widening` on a disable | `--body` as S9b | a 202 to a disable or to the short disable; any 2xx to an unacknowledged create or delete, or to an unacknowledged update to `enabled`; a 202 to any other unacknowledged update; any 2xx to a body the service or its database refuses (the library still sends one, and its lost answer asks for the body to be checked) | as S9b |
+| grants | applied or pending | also `not_approvable` after an approve of their kinds | `--expected-revision` 0 on an update, delete or list-set write, as `ExpectedRevision::is_stored` | as S9b | a 202 to a direct write (a disable, a list removal, a dormant impersonation grant create); any 2xx to an unacknowledged gated write, but the 201 to a dormant impersonation grant create (mode `impersonation`, `disabled`, `requires_reapproval`, which the client reads in its own body), which the service applies at once, flag or not (`workload.rs`:1605-1606), and which is exit 0 | as S9b |
 
 The checker row follows the enroll key rules of S9b PR 5d
 ([remote client](operator-cli-remote.md), "S9b PR 5d, enrollment and

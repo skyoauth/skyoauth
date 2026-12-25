@@ -132,14 +132,16 @@ fn the_help_shows_the_tenant_reads() {
         list.as_str(),
         get.as_str(),
         "remote checkers list and get, remote tenants list and get, remote\nprincipals list and \
-         get and remote services list and get are reads of\nthe admin API",
+         get, remote services list and get and remote\nbindings list and get are reads of the \
+         admin API",
         "remote tenants reads the\ninstance's tenants, each one's id, name, secret_namespace, \
          status,\ncreated_at, revision, single_actor_mode and widening_second_approver",
         "and get takes its ID as --tenant.",
-        "checker_identities: N, tenants: N,\nprincipals: N, services: N),\nthe page's length",
+        "checker_identities: N, tenants: N,\nprincipals: N, services: N, bindings: N),\nthe page's \
+         length",
         "an empty page of versions,",
-        "actions, checkers, tenants, principals or services carries\nnull",
-        "actions, checkers, tenants, principals or services page's the same",
+        "actions, checkers, tenants, principals, services or bindings\ncarries null",
+        "actions, checkers, tenants, principals, services or bindings page's the\nsame",
         "a tenant's name not empty, its\nsecret_namespace 1 to 255 bytes (its form not \
          checked), neither with a\nNUL, its created_at in that range, its single_actor_mode \
          and\nwidening_second_approver true or false, no member null;",

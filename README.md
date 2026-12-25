@@ -684,7 +684,7 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Twenty-eight remote reads (Unix only), `remote operations list` and `get`,
+5. Thirty remote reads (Unix only), `remote operations list` and `get`,
 `remote tenants list` and `get` (the instance's tenants, each one's name,
 `secret_namespace`, status and the instance policy's two mirrors; a get's
 `--tenant`), `remote principals list` and `get` (the workload and service
@@ -692,6 +692,9 @@ principals of a `--tenant`, each one's kind, name and status, never a
 human principal; a get's `--principal`), `remote services list` and `get`
 (the service identities of a `--tenant`, each one's name, `max_scopes`,
 `max_resource_constraints`, audiences and status; a get's `--service`),
+`remote bindings list` and `get` (the principal bindings of a `--tenant`,
+each one's name, trust source, profile, `claim_match_policy`, workload
+principal and status; a get's `--binding`),
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
@@ -846,7 +849,27 @@ success to it is exit 5. There is no short enable: an update to
 constraints at once. After an unknown
 create, a service or a service principal of that name means the name is
 held (do not run it again), and none is reconciled by reviewing the list
-with independent confirmation. Two narrowings (Unix
+with independent confirmation. Four principal binding writes (Unix only),
+`remote bindings create`, `update`, `disable` and `delete`, write the
+principal bindings of a `--tenant` the same way, with the same exit
+codes. A create sends the `--body` file (`name`, `trust_source_id`,
+`profile`, `claim_match_policy`, `workload_principal_id` and `status`);
+an update of a `--binding` at an `--expected-revision` sends its file (a
+full replace of the name, profile, policy and status, or
+`{"status":"disabled"}` alone, the short disable); a disable sends the
+short disable; a delete sends `{"expected_revision":N}` (a `DELETE`).
+Every create, delete and update but a disable-only one widens access:
+without `--acknowledge-widening` the service refuses it
+(`widening_not_acknowledged`); with it, the write is applied or left
+pending for a distinct `security_admin`'s approval (a pending create's
+plan must hold complete records of its trust source and workload
+principal of the `--tenant`, else exit 5; a decision on a binding
+operation needs its `--tenant`). A disable is applied at once and takes
+no flag. A body the service refuses is still sent, and
+a success to it is exit 5. A create has no idempotency key and a pending
+create reads no name, so a repeat can queue a second operation or, once
+the first binding's name has changed, make a second binding: a binding
+or an operation found by the name is only a candidate. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -867,7 +890,7 @@ reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. Every S9b remote family is
 built (the workload object families follow as S10b, of which
 `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-`tenants`, `principals` and `services` are built); S9b's are in
+`tenants`, `principals`, `services` and `bindings` are built); S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.
