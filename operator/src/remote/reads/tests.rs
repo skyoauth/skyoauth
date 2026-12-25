@@ -2492,9 +2492,10 @@ fn a_principals_page_is_of_its_tenant_and_advances() {
     };
     let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
     advances_and_ends_at_next("principals", &principal, &read);
+    // A service and a workload principal may share a name.
     let body = format!(
         r#"{{"principals":[{},{}],"next":null}}"#,
-        principal("svc_1"),
+        with(&principal("svc_1"), "workload", "service"),
         principal("wld_1")
     );
     let page = Page::principals(body.as_bytes(), &id("ten_a"), None).unwrap();

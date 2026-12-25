@@ -571,15 +571,19 @@ const fn committed(command: &Command) -> Option<&'static str> {
         // Never pending, as a tenant write. An applied create is never to
         // be repeated: a name is unique among a tenant's workload
         // principals, but an update can change it, after which a repeat
-        // makes a second principal.
+        // makes a second principal. So a name match is only a candidate:
+        // a rename frees a name for another principal, and a service
+        // principal can have the same one.
         Command::RemotePrincipalWrite(args::RemotePrincipalWrite {
             write: args::PrincipalWriteFlags::Create { .. },
             ..
         }) => Some(
             "the principal create applied, but its output cannot be written: do not run it again \
              (a principal's name can be changed by an update, after which a repeat makes a second \
-             principal); find the new principal's id with remote principals list --json (the \
-             same --tenant), comparing each name with --name as a JSON string",
+             principal); to find its id, read every page of remote principals list --json (the \
+             same --tenant): a workload principal whose name equals --name as a JSON string is \
+             only a candidate (an update can free a name for another principal), so get independent \
+             confirmation of the id before using it",
         ),
         Command::RemotePrincipalWrite(_) => Some(
             "the server answered the principal write, but its output cannot be written: read the \

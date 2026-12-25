@@ -949,9 +949,11 @@ mod unix {
     /// The line after an applied create's output that cannot be written.
     const CREATED: &str = "the principal create applied, but its output cannot be written: do \
                            not run it again (a principal's name can be changed by an update, \
-                           after which a repeat makes a second principal); find the new \
-                           principal's id with remote principals list --json (the same \
-                           --tenant), comparing each name with --name as a JSON string\n";
+                           after which a repeat makes a second principal); to find its id, read \
+                           every page of remote principals list --json (the same --tenant): a \
+                           workload principal whose name equals --name as a JSON string is only a \
+                           candidate (an update can free a name for another principal), so get \
+                           independent confirmation of the id before using it\n";
 
     // Mutants: a principal write the server answered whose output cannot be
     // written not exit 3, or without the line that says what to read (or
