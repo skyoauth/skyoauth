@@ -759,9 +759,11 @@ none is gated or takes `--acknowledge-widening`: exit 0 applied, 1
 refused, 6 not sent, 5 sent with its outcome unknown. Three tenant
 assignment writes (Unix only), `remote tenant-assignments create`,
 `update` and `disable`, write the tenant assignments of a
-`--resource-server` the same way (create and update the `--body` file,
-its tenant a member of it; update and disable an `--assignment` at an
-`--expected-revision`), with the same exit codes; none is gated or takes
+`--resource-server` the same way (create and update the `--body` file:
+a create's takes the `tenant_id`, an update's the four mutable members,
+`allowed_profiles`, `allowed_scopes`, `constraint_versions` and `status`;
+update and disable an `--assignment` at an `--expected-revision`), with
+the same exit codes; none is gated or takes
 `--acknowledge-widening`. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
