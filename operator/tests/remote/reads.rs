@@ -259,6 +259,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             "/admin/v1/tenants?after=ten_9",
         ),
         (Request::tenant(&id("ten_1")), "/admin/v1/tenants/ten_1"),
+        (
+            Request::principals_list(&id("ten_1"), None),
+            "/admin/v1/tenants/ten_1/principals",
+        ),
+        (
+            Request::principals_list(&id("ten_1"), Some(&id("wld_9"))),
+            "/admin/v1/tenants/ten_1/principals?after=wld_9",
+        ),
+        (
+            Request::principal(&id("ten_1"), &id("wld_1")),
+            "/admin/v1/tenants/ten_1/principals/wld_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -1145,4 +1157,60 @@ fn the_services_tenant_bodies_are_read() {
         Value::Number("3".to_owned())
     );
     assert_eq!(*member(&disabled, "single_actor_mode"), Value::Bool(true));
+}
+
+// Mutants: a principal's shape drifting from the service's (a member given
+// another name, reordered, missing or one more; a kind or a time of another
+// type); its name's escapes read wrong; its `id` or `tenant_id` not
+// compared with the one asked for; a page not read under `principals`.
+#[test]
+fn the_services_principal_bodies_are_read() {
+    let tenant = id("ten_a");
+    for (name, principal) in [("principal", "wld_1"), ("principal_service", "svc_1")] {
+        let principal = id(principal);
+        let body = received(&Request::principal(&tenant, &principal), name);
+        let object = Object::principal(body.as_bytes(), &tenant, &principal).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "tenant_id",
+                "kind",
+                "name",
+                "status",
+                "created_at",
+                "revision"
+            ],
+            "{name}"
+        );
+        assert!(Object::principal(body.as_bytes(), &tenant, &id("wld_2")).is_err());
+        assert!(Object::principal(body.as_bytes(), &id("ten_b"), &principal).is_err());
+        let page = format!(r#"{{"principals":[{body}],"next":null}}"#);
+        let read = Page::principals(page.as_bytes(), &tenant, None).unwrap();
+        assert_eq!(read.name(), "principals");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::principals(page.as_bytes(), &id("ten_b"), None).is_err());
+        let other = format!(r#"{{"tenants":[{body}],"next":null}}"#);
+        assert!(Page::principals(other.as_bytes(), &tenant, None).is_err());
+    }
+    let body = shared_body("principal");
+    let created = Object::principal(body.as_bytes(), &tenant, &id("wld_1")).unwrap();
+    assert_eq!(*member(&created, "tenant_id"), text("ten_a"));
+    assert_eq!(*member(&created, "kind"), text("workload"));
+    assert_eq!(*member(&created, "name"), text("deployer \"A\" \u{e9}"));
+    assert_eq!(*member(&created, "status"), text("enabled"));
+    assert_eq!(
+        *member(&created, "created_at"),
+        Value::Number("1790000000123456".to_owned())
+    );
+    assert_eq!(*member(&created, "revision"), Value::Number("1".to_owned()));
+    let body = shared_body("principal_service");
+    let disabled = Object::principal(body.as_bytes(), &tenant, &id("svc_1")).unwrap();
+    assert_eq!(*member(&disabled, "kind"), text("service"));
+    assert_eq!(*member(&disabled, "name"), text("billing"));
+    assert_eq!(*member(&disabled, "status"), text("disabled"));
+    assert_eq!(
+        *member(&disabled, "revision"),
+        Value::Number("3".to_owned())
+    );
 }

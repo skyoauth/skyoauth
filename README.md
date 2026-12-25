@@ -684,10 +684,12 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Twenty-four remote reads (Unix only), `remote operations list` and `get`,
+5. Twenty-six remote reads (Unix only), `remote operations list` and `get`,
 `remote tenants list` and `get` (the instance's tenants, each one's name,
 `secret_namespace`, status and the instance policy's two mirrors; a get's
-`--tenant`),
+`--tenant`), `remote principals list` and `get` (the workload and service
+principals of a `--tenant`, each one's kind, name and status, never a
+human principal; a get's `--principal`),
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
@@ -808,7 +810,22 @@ unknown create is reconciled by reviewing the list with independent
 confirmation, never by a name found or not. A create, or an update to
 `disabled`, refuses a name that the widest update could not carry within
 the service's 64 KiB body (exit 3, nothing sent), since the one way to
-enable a disabled tenant is an update carrying its name. Two narrowings (Unix
+enable a disabled tenant is an update carrying its name. Three principal
+writes (Unix only), `remote principals create`, `update` and `disable`,
+write the principals of a `--tenant` the same way, each body the
+command's own: a create sends `--name` and `--status` and makes a
+workload principal (its ID is the service's); an update of a
+`--principal` at an `--expected-revision` sends both (a full replace, of a
+workload or a service principal); a disable sends
+`{"status":"disabled"}` with the revision. They have the same exit codes;
+none is gated or takes `--acknowledge-widening`. `--name` must be one the
+service stores, 1 to 2048 bytes with no control character (else exit 2,
+nothing sent); it is unique among the tenant's principals of one kind but
+can be changed by an update, so after an unknown create a workload
+principal of that name means the name is held (do not run it again), and
+none is reconciled by reviewing the list with independent confirmation.
+A disabled tenant takes no create, and of an update only one that keeps
+the name and leaves the principal disabled (`tenant_disabled`). Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -828,8 +845,8 @@ reported (exit 1), and no message shows the key, the file or the
 reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. Every S9b remote family is
 built (the workload object families follow as S10b, of which
-`resource-servers`, `tenant-assignments`, `actions`, `checkers` and
-`tenants` are built); S9b's are in
+`resource-servers`, `tenant-assignments`, `actions`, `checkers`,
+`tenants` and `principals` are built); S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.

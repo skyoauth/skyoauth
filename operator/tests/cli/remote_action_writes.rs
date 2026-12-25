@@ -223,8 +223,10 @@ fn the_help_shows_the_action_writes() {
          dimension) is sent all the same, and a 2xx to it\nis exit 5, as is any other unknown \
          outcome of it (check the file before\nwriting again).",
         "(remote actions list --json, every page, as for a\nresource server)",
-        "a resource server, tenant\nassignment, action, checker or tenant write: applied;",
-        "a resource server,\ntenant assignment, action, checker or tenant write) is unknown",
+        "a resource server, tenant\nassignment, action, checker, tenant or principal write: \
+         applied;",
+        "a resource server,\ntenant assignment, action, checker, tenant or principal write) \
+         is\nunknown",
         "(update: remote actions get --json, to compare its members with the body\nas JSON \
          values)",
     ] {

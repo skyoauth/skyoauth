@@ -805,8 +805,9 @@ mod tests {
     /// assignment each as a create and as the short disable (its
     /// `constraint_versions` unrendered) answer it, an action as a create
     /// answers it, a checker as a create answers it and with a tenant set,
-    /// and a tenant as a create and as a disable answer it
-    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// a tenant as a create and as a disable answer it, and a workload
+    /// principal as a create and a service principal as a disable answer
+    /// them (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
     #[test]
@@ -1341,6 +1342,31 @@ mod tests {
             (true, false),
         )
         .unwrap();
+        // A workload principal as a create answers it (its name with a
+        // character the writer escapes, a space and a non-ASCII one), then
+        // a service principal as a disable answers it.
+        let principal_row = crate::persistence::registry::Principal {
+            id: "wld_1".into(),
+            tenant_id: "ten_a".into(),
+            kind: crate::persistence::registry::PrincipalKind::Workload,
+            name: "deployer \"A\" \u{e9}".into(),
+            status: Status::Enabled,
+            created_at: at(1_790_000_000_123_456),
+            revision: 1,
+        };
+        let principal_created =
+            crate::admin_http::objects::PrincipalObject::try_from(principal_row.clone()).unwrap();
+        let principal_service = crate::admin_http::objects::PrincipalObject::try_from(
+            crate::persistence::registry::Principal {
+                id: "svc_1".into(),
+                kind: crate::persistence::registry::PrincipalKind::Service,
+                name: "billing".into(),
+                status: Status::Disabled,
+                revision: 3,
+                ..principal_row
+            },
+        )
+        .unwrap();
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1403,6 +1429,11 @@ mod tests {
             ("checker_tenants", serde_json::to_string(&checker_tenants)),
             ("tenant", serde_json::to_string(&tenant_created)),
             ("tenant_disabled", serde_json::to_string(&tenant_disabled)),
+            ("principal", serde_json::to_string(&principal_created)),
+            (
+                "principal_service",
+                serde_json::to_string(&principal_service),
+            ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

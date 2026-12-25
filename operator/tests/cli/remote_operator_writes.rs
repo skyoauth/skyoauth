@@ -165,7 +165,8 @@ fn the_help_shows_the_narrowings() {
         "remote operators disable and remote credentials revoke narrow: each sends\nexactly \
          {\"status\":\"disabled\"} (PATCH)",
         "A 202, whole or\nfailed after its status line, contradicts the service: exit 5.",
-        "an operator disable or a\ncredential revocation: applied, or already so after stale_revision)",
+        "an\noperator disable or a credential revocation: applied, or already so after\n\
+         stale_revision)",
         "stale_revision the command reads the row once more (a GET on a second\nconnection, as \
          get does; the PATCH is never sent again)",
         "result:\nalready_disabled (or already_revoked), exit 0; still enabled (or not\nrevoked), \

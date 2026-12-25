@@ -136,29 +136,40 @@
 //! resource server write's; their exit 5 names the tenant's read alone (a
 //! create's: the instance's list, reviewed, since a tenant's name is
 //! neither unique nor fixed, with independent confirmation).
+//!
+//! The principals (S10b-6: `remote principals list` and `get`, of
+//! `--tenant`) are two more reads, and their writes (`create`, of a
+//! workload principal, `update` and `disable`) are [`run_principal_write`]
+//! ([`write_principal`]): every body is the command's own, built from
+//! `--name` and `--status`, and the answer is printed as a tenant write's;
+//! their exit 5 names the principal's read alone (a create's: the tenant's
+//! list, where a workload principal of that name shows the name held, and
+//! none is reviewed with independent confirmation, since an update can have
+//! given an applied create's principal another name).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BodyError, CertificateChain, CheckerWrite, ClientKey, ClientTls,
     CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite,
-    Object, OperatorWrite, Page, PolicyWrite, ReadFailure, Remote, RemoteError, Request, Reread,
-    RoleWrite, ServerWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written, decide,
-    read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
+    Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite, ReadFailure, Remote, RemoteError,
+    Request, Reread, RoleWrite, ServerWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written,
+    decide, read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
     reread_operator, write_action, write_checker, write_egress, write_enroll, write_keyset,
-    write_operator, write_policy, write_resource_server, write_role, write_source, write_tenant,
-    write_tenant_assignment,
+    write_operator, write_policy, write_principal, write_resource_server, write_role, write_source,
+    write_tenant, write_tenant_assignment,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
         ActionWriteFlags, AssignmentWriteFlags, CheckerWriteFlags, Conn, Decide, EgressWriteFlags,
-        KeysetWriteFlags, OperatorWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite,
-        RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite,
-        RemoteOperatorWrite, RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
-        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
-        SourceWriteFlags, TenantWriteFlags,
+        KeysetWriteFlags, OperatorWriteFlags, PrincipalWriteFlags, Read, RemoteActionWrite,
+        RemoteAssignmentWrite, RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite,
+        RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
+        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteSourceWrite,
+        RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
+        TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -250,6 +261,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Checker { server, checker } => Request::checker(server, checker),
         Read::Tenants { after } => Request::tenants_list(after.as_ref()),
         Read::Tenant { tenant } => Request::tenant(tenant),
+        Read::Principals { tenant, after } => Request::principals_list(tenant, after.as_ref()),
+        Read::Principal { tenant, principal } => Request::principal(tenant, principal),
     };
     let shown = read_route(
         &tls,
@@ -357,6 +370,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             }
             Read::Tenants { after } => page(&Page::tenants(body, after.as_ref())?, conn.json, size),
             Read::Tenant { tenant } => object(&Object::tenant(body, tenant)?, conn.json),
+            Read::Principals { tenant, after } => page(
+                &Page::principals(body, tenant, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Principal { tenant, principal } => {
+                object(&Object::principal(body, tenant, principal)?, conn.json)
+            }
         })
     });
     match shown {
@@ -3259,6 +3280,257 @@ fn tenant_written(write: &TenantWriteFlags, sent: &TenantWrite, error: RemoteErr
              name (a disable, or an update naming its stored name, which may enable it): read it \
              with remote tenants get --json (the same --tenant) and compare its name with --name \
              as a JSON value"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A principal write: the body built from the flags (one over the route's
+/// bound is exit 3, nothing sent; no name the column stores reaches it),
+/// then the credential files, then the instance read and the write on one
+/// connection; its answer printed as a tenant write's, the applied
+/// principal as `get` prints it.
+pub fn run_principal_write(flags: &RemotePrincipalWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tenant = flags.tenant.clone();
+    let built = match &flags.write {
+        PrincipalWriteFlags::Create {
+            name: principal_name,
+            enabled,
+        } => PrincipalWrite::create(tenant, principal_name.as_str(), *enabled),
+        PrincipalWriteFlags::Update {
+            principal,
+            name: principal_name,
+            enabled,
+            expected_revision,
+        } => PrincipalWrite::update(
+            tenant,
+            principal.clone(),
+            principal_name.as_str(),
+            *enabled,
+            *expected_revision,
+        ),
+        PrincipalWriteFlags::Disable {
+            principal,
+            expected_revision,
+        } => Ok(PrincipalWrite::disable(
+            tenant,
+            principal.clone(),
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_principal(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(principal)) => Outcome {
+            output: shown(&principal, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a principal write (its 202 is an error,
+        // `PrincipalWrite::answer`): if it were, it is the same
+        // contradiction.
+        Ok(Written::Pending(_)) => principal_written(
+            &flags.write,
+            &write,
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => principal_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How a tenant's principals are read whole: with `--json`, page by page.
+macro_rules! principals_listed {
+    () => {
+        "remote principals list --json (the same --tenant), every page (run it again with --after \
+         set to each page's next until next is null)"
+    };
+}
+
+/// [`contradicted!`] for a principal create or update whose name the
+/// column never stores ([`ReadFailure::UnacceptedBody`]). The command line
+/// sends none (it refuses such a `--name` before any connection): it and
+/// [`REFUSED_PRINCIPAL_NAME`] are kept as defence, so that every failure of
+/// [`write_principal`] has its reconcile.
+const PRINCIPAL_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its name is one the service never stores (an \
+     empty one, one over 2048 bytes, or one holding a control character; it cannot apply such a \
+     body as sent)",
+    "the tenant's principals with remote principals list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a principal write,
+/// which the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const PRINCIPAL_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every principal \
+     write at once)",
+    "the tenant's principals with remote principals list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// What to do after the unknown outcome of a principal create or update
+/// whose name the column never stores (`sends_unaccepted_body`) when no 2xx
+/// was seen, as [`REFUSED_NAME`]: the name is to be corrected before any
+/// write. It claims no answer: which refusal comes first depends on more
+/// than the name (a missing tenant or principal, a stale revision or a
+/// disabled tenant is answered before a name the database refuses).
+const REFUSED_PRINCIPAL_NAME: &str = "Reconcile first: this write's name is one the service never \
+                                      stores (an empty one, one over 2048 bytes, or one holding \
+                                      a control character); the service cannot apply such a \
+                                      body as sent, so correct --name before writing again.";
+
+/// What to run, after a principal write's exit 5, before it is run again,
+/// as [`tenant_reconcile`]: no write is ever gated. A create's ID is the
+/// service's; its name is unique among the tenant's workload principals
+/// (`principal_tenant_id_kind_name_key`) but not fixed (an update changes
+/// it), so a workload principal of that name shows the name held (by this
+/// create or another write: not which), and none is inconclusive: an
+/// update can have given an applied create's principal another name, and a
+/// repeat would then make a second principal, so the principals not known
+/// before are reviewed and independent confirmation is asked for, as for a
+/// checker create. An update or a disable is checked against the stored
+/// revision, one below `--expected-revision` read as for a tenant (not
+/// applied, written afresh at the stored revision, never repeated as it
+/// is); past it, an update's name and status are compared as JSON values,
+/// read with `--json` (the default output's `\u{..}` escapes are not JSON),
+/// a disable's status. A repeat of an applied one is refused
+/// (`stale_revision`), so the read is enough.
+const fn principal_reconcile(write: &PrincipalWriteFlags) -> &'static str {
+    match write {
+        PrincipalWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "read the tenant's principals with ",
+            principals_listed!(),
+            ". A create has no idempotency key. A principal's name is unique among the tenant's \
+             principals of one kind, so a workload principal whose name equals --name as a JSON \
+             string means the name is held (by this create or another write; the list does not \
+             show which): do not run this create again. None is inconclusive: an update can have \
+             given another name to a principal this create made (the list shows no history), and \
+             a repeat would then make a second principal; so review each principal of that list \
+             not known before (its id, kind, name, status and created_at, against when this \
+             command ran), and get independent confirmation outside this command (from the \
+             tenant's other operators) that no principal was created by this write before \
+             running it again. A create is never gated: no pending operation is from it."
+        ),
+        PrincipalWriteFlags::Update { .. } => concat!(
+            settled!(),
+            "read the principal with remote principals get --json (the same --tenant and \
+             --principal): its revision still --expected-revision means the update was not \
+             applied and may be run again; below it, --expected-revision was too high, so the \
+             update was not applied (the service refuses it, stale_revision), but do not simply \
+             run it again: check that --tenant and --principal name the principal intended, \
+             review its current state and write afresh at its actual revision; past it, compare \
+             its name with --name and its status with --status, each as a JSON value: both \
+             equal, it holds what was sent (this write or another committed it): do not run it \
+             again; either differing, another write intervened: review before writing. An \
+             update is never gated: no pending operation is from it, and a repeat of an applied \
+             update is refused (stale_revision), so this read is enough."
+        ),
+        PrincipalWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the principal with remote principals get (the same --tenant and --principal): \
+             its revision still --expected-revision means the disable was not applied and may be \
+             run again; below it, --expected-revision was too high, so the disable was not \
+             applied (the service refuses it, stale_revision), but do not simply run it again: \
+             check that --tenant and --principal name the principal intended, review its current \
+             state and write afresh at its actual revision; past it and disabled, the write \
+             committed (this one or another): do not run it again; past it otherwise, another \
+             write intervened: review before writing. A disable is never gated: no pending \
+             operation is from it, and a repeat of an applied disable is refused \
+             (stale_revision), so this read is enough."
+        ),
+    }
+}
+
+/// The failure of a principal write, as [`tenant_written`]'s: exit 1 for a
+/// refusal, with the hint of a `conflict` (a create, an update: the name is
+/// held), a `stale_revision` (an update, a disable) or a `tenant_disabled`
+/// (a create, an update); exit 5 when it was sent and its outcome is
+/// unknown, with the reads that reconcile it ([`PRINCIPAL_PENDING`],
+/// [`PRINCIPAL_UNACCEPTED`], [`REFUSED_PRINCIPAL_NAME`] for another unknown
+/// outcome of a name the column refuses, else [`principal_reconcile`]);
+/// else 6. No hint repeats an ID or a value.
+fn principal_written(
+    write: &PrincipalWriteFlags,
+    sent: &PrincipalWrite,
+    error: RemoteError,
+) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(PRINCIPAL_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(PRINCIPAL_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_PRINCIPAL_NAME
+        } else {
+            principal_reconcile(write)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The restrictions by kind are kept as defence, as a tenant write's:
+    // the service answers no `conflict` to a disable (it keeps the name),
+    // no `stale_revision` to a create, and no `tenant_disabled` to a
+    // disable (the short disable applies in a disabled tenant).
+    let hint = match (write, &error) {
+        (PrincipalWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "a workload principal of this name exists in the tenant already, enabled or not (a \
+             name is unique among a tenant's principals of one kind); if an earlier create may \
+             have committed, look for it in remote principals list --json (the same --tenant, \
+             every page), comparing each name with --name as a JSON string: the principal \
+             holding the name now does not show which write created it"
+        }
+        (PrincipalWriteFlags::Update { .. }, RemoteError::Refused("conflict")) => {
+            "another principal of the same kind in the tenant holds this name, enabled or not: \
+             find it in remote principals list --json (the same --tenant, every page), comparing \
+             each name with --name as a JSON string, before choosing another --name"
+        }
+        (PrincipalWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the principal with \
+             remote principals get --json (the same --tenant and --principal) and compare its \
+             revision with --expected-revision, its name with --name and its status with \
+             --status, each as a JSON value, before writing again: equal values show what the \
+             principal holds now, not which write set them"
+        }
+        (PrincipalWriteFlags::Disable { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the principal with \
+             remote principals get (the same --tenant and --principal) and compare its revision \
+             with --expected-revision and its status with disabled before writing again: a \
+             disabled principal shows its state now, not which write disabled it"
+        }
+        (PrincipalWriteFlags::Create { .. }, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and a disabled tenant takes no new principal: read it with \
+             remote tenants get (the same --tenant)"
+        }
+        (PrincipalWriteFlags::Update { .. }, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and in a disabled tenant a principal takes only a write that \
+             keeps its name and leaves it disabled (a disable, or an update naming its stored \
+             name with --status disabled): read the principal with remote principals get --json \
+             (the same --tenant and --principal) and compare its name with --name as a JSON \
+             value"
         }
         _ => return refused(name, error),
     };

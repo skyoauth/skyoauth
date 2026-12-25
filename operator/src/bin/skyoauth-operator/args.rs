@@ -27,13 +27,13 @@
 //! list` and `get`, `remote operators`, `remote credentials`, `remote
 //! operator-roles`, `remote resource-servers list` and `get`, `remote
 //! tenant-assignments list` and `get`, `remote actions list` and `get`,
-//! `remote checkers list` and `get` and `remote tenants list` and `get`)
-//! take CONN
-//! and their IDs (`--tenant`, `--operation`, `--source`, `--keyset`,
-//! `--version`, `--entry`, `--operator`, `--credential`, `--binding`,
+//! `remote checkers list` and `get`, `remote tenants list` and `get` and
+//! `remote principals list` and `get`) take CONN and their IDs
+//! (`--tenant`, `--operation`, `--source`, `--keyset`, `--version`,
+//! `--entry`, `--operator`, `--credential`, `--binding`,
 //! `--resource-server`, `--assignment`, `--action`, `--checker`,
-//! `--after`), each a path value (`PathValue`), refused here when it is
-//! not one. The decisions (`remote operations approve`, `cancel` and
+//! `--principal`, `--after`), each a path value (`PathValue`), refused
+//! here when it is not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
 //! `--request-digest` and `--expected-revision`, each refused here when it
 //! is not canonical; their waits have the minimums of their classes. The
@@ -90,7 +90,13 @@
 //! create), `--name` (UTF-8 and, as every value, not empty, else a usage
 //! error) and `--status` (`enabled` or `disabled`) (but a disable), and
 //! `--expected-revision` (but a create), and no switch of their own, with
-//! the write class's waits.
+//! the write class's waits. The principal writes (`remote principals
+//! create`, of a workload principal, `update` and `disable`) take CONN,
+//! `--tenant`, `--principal` (but a create), `--name` (but a disable; one
+//! the column stores, `PrincipalName`: 1 to 2048 bytes of UTF-8 with no
+//! control character, else a usage error, never echoed) and `--status`
+//! (but a disable), and `--expected-revision` (but a create), and no switch
+//! of their own, with the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -104,8 +110,8 @@ use skyoauth_operator::{
     remote::{
         APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision,
         InstanceId, KEYSET_CREATE_IDLE_WAIT, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
-        MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT, RequestDigest,
-        ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
+        MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName, READ_IDLE_WAIT,
+        RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
     },
 };
 
@@ -254,6 +260,17 @@ Usage:
       --status enabled|disabled --expected-revision N              (Unix only)
   skyoauth-operator remote tenants disable CONN --tenant ID
       --expected-revision N                                        (Unix only)
+  skyoauth-operator remote principals list CONN --tenant ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote principals get CONN --tenant ID
+      --principal ID                                               (Unix only)
+  skyoauth-operator remote principals create CONN --tenant ID
+      --name NAME --status enabled|disabled                        (Unix only)
+  skyoauth-operator remote principals update CONN --tenant ID
+      --principal ID --name NAME --status enabled|disabled
+      --expected-revision N                                        (Unix only)
+  skyoauth-operator remote principals disable CONN --tenant ID
+      --principal ID --expected-revision N                         (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -425,11 +442,12 @@ remote keyset-versions list and get, remote egress-allowlist list
 and get, remote operators list and get, remote credentials list and get,
 remote operator-roles list and get, remote resource-servers list and
 get, remote tenant-assignments list and get, remote actions list and get,
-remote checkers list and get and remote tenants list and get are reads of
-the admin API: each makes one connection as remote status does, reads
-and compares the instance identity on it, then sends its one GET on the
-same connection, after the identity's response. remote operations reads
-the instance's operations, or with --tenant the tenant's;
+remote checkers list and get, remote tenants list and get and remote
+principals list and get are reads of the admin API: each makes one
+connection as remote status does, reads and compares the instance
+identity on it, then sends its one GET on the same connection, after the
+identity's response. remote operations reads the instance's operations,
+or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
 required; remote keyset-versions reads the versions of a tenant's keyset
 (--tenant and --keyset required), each version's fingerprint, window,
@@ -464,14 +482,19 @@ its ID as --checker (an ID as --after is); remote tenants reads the
 instance's tenants, each one's id, name, secret_namespace, status,
 created_at, revision, single_actor_mode and widening_second_approver
 (these two the instance security policy's, as every tenant carries them),
-and get takes its ID as --tenant.
+and get takes its ID as --tenant. remote principals reads the workload
+and service principals of --tenant (required; a human principal is never
+listed, and its get is the 404 of a missing one), each one's id,
+tenant_id, kind, name, status, created_at and revision, and get takes its
+ID as --principal (an ID as --after is).
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, versions: N, egress_allowlist: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
-tenant_assignments: N, actions: N, checker_identities: N, tenants: N),
+tenant_assignments: N, actions: N, checker_identities: N, tenants: N,
+principals: N),
 the page's length, then each element's members as operations[I].NAME:
 (sources[I].NAME: and so on, by the page's name), then
 next:,
@@ -479,7 +502,7 @@ the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
 entries, operators, credentials, role bindings, resource servers, tenant
-assignments, actions, checkers or tenants carries null). A get
+assignments, actions, checkers, tenants or principals carries null). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -489,7 +512,7 @@ route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
 above --after, so that paging advances; an entries, operators,
 credentials, role bindings, resource servers, tenant assignments,
-actions, checkers or tenants page's the same), and
+actions, checkers, tenants or principals page's the same), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
 a tenant assignment, an action or a checker of the --resource-server (its
@@ -516,7 +539,10 @@ allowed_tenant_ids each 1 to 255 bytes without a NUL, in strictly
 increasing byte order, no member null; a tenant's name not empty, its
 secret_namespace 1 to 255 bytes (its form not checked), neither with a
 NUL, its created_at in that range, its single_actor_mode and
-widening_second_approver true or false, no member null.
+widening_second_approver true or false, no member null; a principal's
+tenant_id the --tenant, its kind workload or service, its name 1 to 2048
+bytes with no control character, its created_at in that range, no member
+null.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -1063,6 +1089,48 @@ tenant of that list not known before and get independent confirmation
 outside this command (from the instance's other operators) that no
 tenant was created by this write before running it again.
 
+remote principals create, update and disable write one of a tenant's
+principals over one connection, as tenant writes do, each body the
+command's own. create sends {\"name\":NAME,\"status\":S} (POST to the
+--tenant's principals): a workload principal, the one kind it makes (a
+service principal comes with its service identity, and no command makes a
+human one); the principal's id is the server's, never sent. update sends
+{\"name\":NAME,\"status\":S,\"expected_revision\":N} to --principal of
+--tenant (PATCH, a full replace of the name and the status, of a workload
+or a service principal), and disable sends exactly
+{\"status\":\"disabled\",\"expected_revision\":N} to it. --name is 1 to
+2048 bytes of UTF-8 with no control character, as the service stores a
+principal's name (else exit 2, before any connection); it is unique among
+the tenant's principals of one kind, and an update may change it.
+--tenant and --principal are IDs as --after is; --expected-revision is
+from 1 (0: exit 2, before any connection). None is ever gated, and none
+takes --acknowledge-widening. The answer must be 201 (create) or 200
+(update, disable) applied, the principal printed as get prints it, then
+result: applied: a created one a workload principal of the --tenant with
+the name and status sent at revision 1, an updated one the --principal of
+the --tenant at the revision after --expected-revision with the name and
+status sent, a disabled one the --principal of the --tenant at that
+revision, disabled, else exit 5. A 202, whole or failed after its status
+line, contradicts the service: exit 5. The waits are those of cancel and
+reject, the exit codes those of the tenant writes (not_found: no such
+tenant or principal, a human principal included; conflict: another
+principal of the same kind in the tenant holds the name; stale_revision:
+read it again with remote principals get --json; tenant_disabled: a
+disabled tenant takes no create, and of an update only one keeping the
+name and leaving the principal disabled).
+Exit 5: wait until the request has settled (a minimum, not proof), then
+read the principal (update, disable: remote principals get --json, to
+compare an update's name and status with those sent as JSON values) or,
+after a create, read the --tenant's principals (remote principals list
+--json, every page): a create has no idempotency key; a workload
+principal of that name means the name is held (by this write or another),
+so do not run it again, but none is inconclusive (an update can have
+given an applied create's principal another name since, and a repeat then
+makes a second principal), so also review each principal of that list
+not known before and get independent confirmation outside this command
+(from the tenant's other operators) that no principal was created by this
+write before running it again.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -1071,8 +1139,9 @@ read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist or role binding write, an
 enrollment or a credential add: the same; a resource server, tenant
-assignment, action, checker or tenant write: applied; an operator disable or a
-credential revocation: applied, or already so after stale_revision),
+assignment, action, checker, tenant or principal write: applied; an
+operator disable or a credential revocation: applied, or already so after
+stale_revision),
 or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
@@ -1088,15 +1157,16 @@ confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
 allowlist or role binding write, an operator disable or a credential
 revocation, an enrollment or a credential add, a resource server,
-tenant assignment, action, checker or tenant write) is unknown: do not repeat
-a bootstrap, a restore or a remote write, reconcile first as the message
-says; an issue-challenge cannot be reconciled: issue again;
+tenant assignment, action, checker, tenant or principal write) is
+unknown: do not repeat a bootstrap, a restore or a remote write,
+reconcile first as the message says; an issue-challenge cannot be
+reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
 egress allowlist or role binding write, an operator disable or a
 credential revocation, an enrollment or a credential add, a resource
-server, tenant assignment, action, checker or tenant write: the write
-was not sent), or the reply of
+server, tenant assignment, action, checker, tenant or principal write:
+the write was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
 ";
@@ -1186,6 +1256,10 @@ pub enum Command {
     /// on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteTenantWrite(RemoteTenantWrite),
+    /// `remote principals create`, `update` or `disable` (their flags are
+    /// read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemotePrincipalWrite(RemotePrincipalWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1480,6 +1554,17 @@ pub enum Read {
     Tenants { after: Option<PathValue> },
     /// `remote tenants get`: `--tenant`.
     Tenant { tenant: PathValue },
+    /// `remote principals list`: the workload and service principals of
+    /// `--tenant`, the page after `--after`.
+    Principals {
+        tenant: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote principals get`: `--principal` of `--tenant`.
+    Principal {
+        tenant: PathValue,
+        principal: PathValue,
+    },
 }
 
 impl Read {
@@ -1512,6 +1597,8 @@ impl Read {
             Self::Checker { .. } => "remote checkers get",
             Self::Tenants { .. } => "remote tenants list",
             Self::Tenant { .. } => "remote tenants get",
+            Self::Principals { .. } => "remote principals list",
+            Self::Principal { .. } => "remote principals get",
         }
     }
 }
@@ -2014,6 +2101,50 @@ impl TenantWriteFlags {
     }
 }
 
+/// The flags of `remote principals create`, `update` or `disable`: a write
+/// of one of the principals of `--tenant`. None is gated, so none takes
+/// `--acknowledge-widening`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemotePrincipalWrite {
+    pub conn: Conn,
+    pub tenant: PathValue,
+    pub write: PrincipalWriteFlags,
+}
+
+/// Which principal write, with its flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum PrincipalWriteFlags {
+    /// `create`: `--name`, `--status` (`enabled`: true); a workload
+    /// principal.
+    Create { name: PrincipalName, enabled: bool },
+    /// `update`: `--principal`, `--name`, `--status`,
+    /// `--expected-revision` (the service's full replace).
+    Update {
+        principal: PathValue,
+        name: PrincipalName,
+        enabled: bool,
+        expected_revision: ExpectedRevision,
+    },
+    /// `disable`: `--principal`, `--expected-revision` (the service's
+    /// short disable).
+    Disable {
+        principal: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl PrincipalWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote principals create",
+            Self::Update { .. } => "remote principals update",
+            Self::Disable { .. } => "remote principals disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -2042,7 +2173,8 @@ impl Command {
             | Self::RemoteAssignmentWrite(_)
             | Self::RemoteActionWrite(_)
             | Self::RemoteCheckerWrite(_)
-            | Self::RemoteTenantWrite(_) => None,
+            | Self::RemoteTenantWrite(_)
+            | Self::RemotePrincipalWrite(_) => None,
         }
     }
 }
@@ -2073,6 +2205,7 @@ const CHECKERS: &str = "checkers";
 /// `tenants`, the family of `remote tenants`, and the group of `remote
 /// checkers tenants add` and `remove`.
 const TENANTS: &str = "tenants";
+const PRINCIPALS: &str = "principals";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -2126,6 +2259,7 @@ const RESOURCE_SERVER: &str = "--resource-server";
 const ASSIGNMENT: &str = "--assignment";
 const ACTION: &str = "--action";
 const CHECKER: &str = "--checker";
+const PRINCIPAL: &str = "--principal";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
@@ -2435,6 +2569,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(ACTIONS) => remote_read(ACTIONS, flags),
         Some(CHECKERS) => remote_read(CHECKERS, flags),
         Some(TENANTS) => remote_read(TENANTS, flags),
+        Some(PRINCIPALS) => remote_read(PRINCIPALS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -2442,10 +2577,11 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// A remote read of `family` (`operations`, `trust-sources`,
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
-/// `resource-servers`, `tenant-assignments`, `actions`, `checkers` or
-/// `tenants`), from the arguments after the family: its command, `list` or
-/// `get` (where the help may also be asked for), then its flags, the
-/// connection flags first and the IDs after them, each a path value.
+/// `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
+/// `tenants` or `principals`), from the arguments after the family: its
+/// command, `list` or `get` (where the help may also be asked for), then
+/// its flags, the connection flags first and the IDs after them, each a
+/// path value.
 /// Nothing here reads a file.
 fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let Some((command, flags)) = arguments.split_first() else {
@@ -2510,6 +2646,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (TENANTS, Some(write @ (CREATE | UPDATE | DISABLE))) = (family, command.to_str()) {
         return remote_tenant_write(write, flags);
     }
+    if let (PRINCIPALS, Some(write @ (CREATE | UPDATE | DISABLE))) = (family, command.to_str()) {
+        return remote_principal_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -2542,6 +2681,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (CHECKERS, Some(GET)) => ("remote checkers get", &[RESOURCE_SERVER, CHECKER]),
         (TENANTS, Some(LIST)) => ("remote tenants list", &[AFTER]),
         (TENANTS, Some(GET)) => ("remote tenants get", &[TENANT]),
+        (PRINCIPALS, Some(LIST)) => ("remote principals list", &[TENANT, AFTER]),
+        (PRINCIPALS, Some(GET)) => ("remote principals get", &[TENANT, PRINCIPAL]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -2641,6 +2782,14 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         },
         (TENANTS, false) => Read::Tenant {
             tenant: given.required_path_value(TENANT)?,
+        },
+        (PRINCIPALS, true) => Read::Principals {
+            tenant: given.required_path_value(TENANT)?,
+            after: given.path_value(AFTER)?,
+        },
+        (PRINCIPALS, false) => Read::Principal {
+            tenant: given.required_path_value(TENANT)?,
+            principal: given.required_path_value(PRINCIPAL)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -3027,8 +3176,8 @@ fn remote_checker_write(
     }))
 }
 
-/// A checker's or a tenant's `--status`: `enabled` (true) or `disabled`
-/// exactly, else a usage error.
+/// A checker's, a tenant's or a principal's `--status`: `enabled` (true) or
+/// `disabled` exactly, else a usage error.
 fn checker_status(given: &mut Given) -> Result<bool, Failure> {
     match given.required_text(STATUS_FLAG)?.as_str() {
         "enabled" => Ok(true),
@@ -3087,6 +3236,74 @@ fn remote_tenant_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         conn,
         write,
     }))
+}
+
+/// A principal write (`create`, `update` or `disable`, `write`), from its
+/// flags: CONN; `--tenant`; `--principal` for an update and a disable;
+/// `--name` (one the column stores, [`PrincipalName`]: else exit 2, the
+/// value never echoed) and `--status` for a create and an update;
+/// `--expected-revision` for an update and a disable, from 1
+/// ([`Given::stored_revision`]); no switch of its own (none is gated). Its
+/// waits are the write class's. Nothing here reads a file.
+fn remote_principal_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => (
+            "remote principals create",
+            &[TENANT, NAME_FLAG, STATUS_FLAG],
+        ),
+        UPDATE => (
+            "remote principals update",
+            &[TENANT, PRINCIPAL, NAME_FLAG, STATUS_FLAG, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote principals disable",
+            &[TENANT, PRINCIPAL, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--tenant`,
+    // `--principal`, `--name`, `--status`, `--expected-revision`.
+    let tenant = given.required_path_value(TENANT)?;
+    let write = match write {
+        CREATE => PrincipalWriteFlags::Create {
+            name: principal_name(&mut given)?,
+            enabled: checker_status(&mut given)?,
+        },
+        UPDATE => PrincipalWriteFlags::Update {
+            principal: given.required_path_value(PRINCIPAL)?,
+            name: principal_name(&mut given)?,
+            enabled: checker_status(&mut given)?,
+            expected_revision: given.stored_revision()?,
+        },
+        _ => PrincipalWriteFlags::Disable {
+            principal: given.required_path_value(PRINCIPAL)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemotePrincipalWrite(RemotePrincipalWrite {
+        conn,
+        tenant,
+        write,
+    }))
+}
+
+/// A principal's `--name`: UTF-8 and one the column stores
+/// ([`PrincipalName`]), else a usage error that names the flag and the
+/// rule, never the value.
+fn principal_name(given: &mut Given) -> Result<PrincipalName, Failure> {
+    PrincipalName::parse(&given.required_text(NAME_FLAG)?)
+        .map_err(|err| usage(format!("{NAME_FLAG} is refused: {err}")))
 }
 
 /// The instance security policy's toggle, from its flags: CONN,

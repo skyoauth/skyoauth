@@ -26,7 +26,9 @@
 //! writes in [`remote_actions`] and [`remote_action_writes`] (S10b-3); the
 //! checker identity reads and writes in [`remote_checkers`] and
 //! [`remote_checker_writes`] (S10b-4); the tenant reads and writes in
-//! [`remote_tenants`] and [`remote_tenant_writes`] (S10b-5).
+//! [`remote_tenants`] and [`remote_tenant_writes`] (S10b-5); the principal
+//! reads and writes in [`remote_principals`] and
+//! [`remote_principal_writes`] (S10b-6).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -50,6 +52,8 @@ mod remote_keyset_writes;
 mod remote_operator_writes;
 mod remote_operators;
 mod remote_policy;
+mod remote_principal_writes;
+mod remote_principals;
 mod remote_reads;
 mod remote_resource_server_writes;
 mod remote_resource_servers;

@@ -20,7 +20,8 @@
 //! the tenant assignment writes, the same way, and (`action_writes`,
 //! S10b-3) the action writes, the same way, and (`checker_writes`,
 //! S10b-4) the checker identity writes, the same way, and
-//! (`tenant_writes`, S10b-5) the tenant writes, the same way.
+//! (`tenant_writes`, S10b-5) the tenant writes, the same way, and
+//! (`principal_writes`, S10b-6) the principal writes, the same way.
 
 #[cfg(unix)]
 mod action_writes;
@@ -40,6 +41,8 @@ mod keyset_writes;
 mod operator_writes;
 #[cfg(unix)]
 mod policy_writes;
+#[cfg(unix)]
+mod principal_writes;
 #[cfg(unix)]
 mod reads;
 #[cfg(unix)]
