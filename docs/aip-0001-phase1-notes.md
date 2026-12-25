@@ -302,6 +302,9 @@ check (document an outside directory or check early). Temporary branch
 - 12-25 05:22: #503 (S10b-3 remote actions) merged. Next S10b-4; it carries a
   tasks line for the exit-1 hint wording.
 
+- 12-25 07:30: #504 (S10b-4 remote checkers) merged. Next S10b-5; it carries
+  tasks lines (create-conflict hint; flaky root-only transport test, TEST).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
