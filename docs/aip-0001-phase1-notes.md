@@ -326,6 +326,9 @@ check (document an outside directory or check early). Temporary branch
 - 12-25 19:40: #510 (S10b-10 grant writes) merged; S10b complete (S10b-1..10).
   #509 and #510 had no vicaya review (user told). Next: pick the next M1a work.
 
+- 12-25 19:45: assigned next M1a work: CODING D6d (audit sink change handover),
+  TEST over-the-wire M1a journeys (M1a-1 first).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
