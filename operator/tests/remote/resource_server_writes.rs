@@ -45,13 +45,15 @@ const WAITS: Waits = Waits {
 };
 
 /// A create's file of the fixture's resource server: its audience, its
-/// name (escaped otherwise than the service writes it) and its status.
-const CREATE: &str = r#"{"audience":"https://api.example.com","name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[{"v":1}],"status":"enabled"}"#;
+/// name (escaped otherwise than the service writes it), its status and its
+/// three versions (the third written otherwise than the service renders
+/// it).
+const CREATE: &str = r#"{"audience":"https://api.example.com","name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[{"v":1},null,18446744073709551616],"status":"enabled"}"#;
 
 /// An update's file: the fixture's name, lists (a scope escaped otherwise
-/// than the service writes it) and status, the other member the service
-/// replaces.
-const UPDATE: &str = r#"{"name":"API \"one\" é","allowed_profiles":["human_session","wif"],"scopes":["read","write:\u0061ll"],"constraint_versions":[],"status":"enabled"}"#;
+/// than the service writes it) and status, and three versions, the other
+/// member the service replaces (each version's own JSON not compared).
+const UPDATE: &str = r#"{"name":"API \"one\" é","allowed_profiles":["human_session","wif"],"scopes":["read","write:\u0061ll"],"constraint_versions":[[],{},"x"],"status":"enabled"}"#;
 
 /// The short disable, as sent.
 const DISABLE: &str = r#"{"status":"disabled","expected_revision":1}"#;
@@ -245,7 +247,7 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
 // answer taken; a full replace's `null` versions taken; a created
 // answer's status code swapped with an update's; a create's or a full
 // update's answer of other lists than those sent (reordered, one element
-// dropped or repeated) taken.
+// dropped or repeated), or of another number of versions, taken.
 #[test]
 fn an_answer_of_another_resource_server_or_state_is_exit_5() {
     let object = shared_body("resource_server");
@@ -254,11 +256,15 @@ fn an_answer_of_another_resource_server_or_state_is_exit_5() {
     let disabled_object = shared_body("resource_server_disabled");
     let profiles = r#""allowed_profiles":["human_session","wif"]"#;
     let scopes = r#""scopes":["read","write:all"]"#;
+    let versions = r#""constraint_versions":[{"v":1},null,1.8446744073709552e+19]"#;
     for (from, to) in [
         (profiles, r#""allowed_profiles":["wif","human_session"]"#),
         (profiles, r#""allowed_profiles":["human_session"]"#),
         (scopes, r#""scopes":["read","write:all","read"]"#),
         (scopes, r#""scopes":["write:all","read"]"#),
+        (versions, r#""constraint_versions":[{"v":1},null]"#),
+        (versions, r#""constraint_versions":[{"v":1},null,1,1]"#),
+        (versions, r#""constraint_versions":[]"#),
     ] {
         assert!(object.contains(from), "{from}");
         let listed = object.replace(from, to);

@@ -28,13 +28,14 @@
 //! 1 for a create, `--expected-revision` plus one for an update and a
 //! disable (from 1: [`ExpectedRevision::is_stored`]), and, for a create
 //! and a full update, its `audience` (a create's), `name` and `status`
-//! each the body's, and its `allowed_profiles` and `scopes` the body's
-//! lists, element for element, in order and with their duplicates
-//! ([`ServerCopied`]: the service copies them and stores each list as
+//! each the body's, its `allowed_profiles` and `scopes` the body's
+//! lists, element for element, in order and with their duplicates, and its
+//! `constraint_versions` as many elements as the body's
+//! ([`WorkloadCopied`]: the service copies them and stores each list as
 //! given). Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
 //! write may have been applied. A create or full update whose body the
-//! service refuses ([`ServerBody::Unaccepted`]: a member it requires left
+//! service refuses ([`WorkloadBody::Unaccepted`]: a member it requires left
 //! out or in another form, or one it does not take) is still sent, the
 //! service's 400 the caller's answer; any 2xx (success) status to it, whole
 //! or failed after it, is exit 5 of [`ReadFailure::UnacceptedBody`]. The
@@ -46,7 +47,7 @@
 use std::fmt;
 
 use super::{
-    body::{BodyError, ServerBody, ServerCopied, server_create_body, server_update_body},
+    body::{BodyError, WorkloadBody, WorkloadCopied, server_create_body, server_update_body},
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
@@ -84,7 +85,7 @@ impl fmt::Debug for ServerWrite {
 enum Target {
     /// A create, its body and what the service reads of it
     /// ([`server_create_body`]).
-    Create { body: Vec<u8>, read: ServerBody },
+    Create { body: Vec<u8>, read: WorkloadBody },
     /// An update of `server`, its body (the revision appended to it) and
     /// what the service reads of it ([`server_update_body`]): the short
     /// disable or a full replacement.
@@ -92,7 +93,7 @@ enum Target {
         server: PathValue,
         expected_revision: ExpectedRevision,
         body: Vec<u8>,
-        read: ServerBody,
+        read: WorkloadBody,
     },
     /// The short disable of `server`.
     Disable {
@@ -164,7 +165,7 @@ impl ServerWrite {
 
     /// Whether the write sends the service's short disable: a disable, or
     /// an update whose body file is exactly `{"status":"disabled"}`
-    /// (`ServerBody::ShortDisable`). Its applied state is a disabled
+    /// (`WorkloadBody::ShortDisable`). Its applied state is a disabled
     /// resource server, whatever else it holds.
     #[must_use]
     pub const fn is_short_disable(&self) -> bool {
@@ -172,7 +173,7 @@ impl ServerWrite {
             self.target,
             Target::Disable { .. }
                 | Target::Update {
-                    read: ServerBody::ShortDisable,
+                    read: WorkloadBody::ShortDisable,
                     ..
                 }
         )
@@ -223,9 +224,9 @@ impl ServerWrite {
     /// `constraint_versions` is an array, except for the short disable,
     /// whose answer, always a disabled resource server, holds `null` for a
     /// stored value the service cannot render. What a create or a full
-    /// update sends that the service copies ([`ServerCopied`]) is the
-    /// resource server's: each string member, and each list element for
-    /// element, in order.
+    /// update sends that the service copies ([`WorkloadCopied`]) is the
+    /// resource server's: each string member, each list element for
+    /// element, in order, and as many `constraint_versions` as sent.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_resource_server(value) {
             return false;
@@ -248,9 +249,9 @@ impl ServerWrite {
             } => (Some(server), stored_successor(*expected_revision), None),
         };
         let shown = match read {
-            Some(ServerBody::Copied(copied)) => holds(value, copied),
-            Some(ServerBody::Unaccepted) => false,
-            None | Some(ServerBody::ShortDisable) => text(value, "status") == Some("disabled"),
+            Some(WorkloadBody::Copied(copied)) => holds(value, copied, "scopes"),
+            Some(WorkloadBody::Unaccepted) => false,
+            None | Some(WorkloadBody::ShortDisable) => text(value, "status") == Some("disabled"),
         };
         let short_disable = self.is_short_disable();
         let has_versions = matches!(value.member("constraint_versions"), Some(Value::Array(_)));
@@ -263,15 +264,15 @@ impl ServerWrite {
     /// The failure the service's answer to this write cannot avoid, if it
     /// is a 2xx: [`ReadFailure::UnacceptedBody`] for a create or full
     /// update whose body the service refuses before it writes anything
-    /// ([`ServerBody::Unaccepted`]); else none.
+    /// ([`WorkloadBody::Unaccepted`]); else none.
     const fn refused(&self) -> Option<ReadFailure> {
         match self.target {
             Target::Create {
-                read: ServerBody::Unaccepted,
+                read: WorkloadBody::Unaccepted,
                 ..
             }
             | Target::Update {
-                read: ServerBody::Unaccepted,
+                read: WorkloadBody::Unaccepted,
                 ..
             } => Some(ReadFailure::UnacceptedBody),
             Target::Create { .. } | Target::Update { .. } | Target::Disable { .. } => None,
@@ -303,10 +304,12 @@ impl ServerWrite {
     }
 }
 
-/// Whether the resource server `value` holds what the body sent that the
-/// service copies (`copied`): each string member, and `allowed_profiles`
-/// and `scopes` each the list sent, element for element, in order.
-fn holds(value: &Value, copied: &ServerCopied) -> bool {
+/// Whether the workload object `value` (a resource server, a tenant
+/// assignment) holds what the body sent that the service copies
+/// (`copied`): each string member, `allowed_profiles` and the list of
+/// scopes (the member `scopes`) each the list sent, element for element, in
+/// order, and `constraint_versions` an array of as many elements as sent.
+pub(super) fn holds(value: &Value, copied: &WorkloadCopied, scopes: &str) -> bool {
     let list = |name: &str, sent: &[String]| match value.member(name) {
         Some(Value::Array(items)) => {
             items.len() == sent.len()
@@ -322,7 +325,11 @@ fn holds(value: &Value, copied: &ServerCopied) -> bool {
         .iter()
         .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
         && list("allowed_profiles", &copied.allowed_profiles)
-        && list("scopes", &copied.scopes)
+        && list(scopes, &copied.scopes)
+        && matches!(
+            value.member("constraint_versions"),
+            Some(Value::Array(versions)) if versions.len() == copied.versions
+        )
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then

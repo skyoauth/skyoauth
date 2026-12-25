@@ -25,10 +25,11 @@
 //! (`remote operations list` and `get`, `remote trust-sources list` and
 //! `get`, `remote keyset-versions list` and `get`, `remote egress-allowlist
 //! list` and `get`, `remote operators`, `remote credentials`, `remote
-//! operator-roles` and `remote resource-servers list` and `get`) take CONN
+//! operator-roles`, `remote resource-servers list` and `get` and `remote
+//! tenant-assignments list` and `get`) take CONN
 //! and their IDs (`--tenant`, `--operation`, `--source`, `--keyset`,
 //! `--version`, `--entry`, `--operator`, `--credential`, `--binding`,
-//! `--resource-server`, `--after`), each a path
+//! `--resource-server`, `--assignment`, `--after`), each a path
 //! value (`PathValue`), refused here when it is
 //! not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
@@ -67,7 +68,10 @@
 //! `update` and `disable`) take CONN, `--resource-server` (but a create),
 //! `--body` (but a disable; the file is read by the command, not here) and
 //! `--expected-revision` (but a create), and no switch of their own, with
-//! the write class's waits.
+//! the write class's waits. The tenant assignment writes (`remote
+//! tenant-assignments create`, `update` and `disable`) take the same and
+//! `--resource-server` always, `--assignment` (but a create) in the place
+//! of a resource server write's `--resource-server`.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -192,6 +196,17 @@ Usage:
       --resource-server ID --body FILE --expected-revision N       (Unix only)
   skyoauth-operator remote resource-servers disable CONN
       --resource-server ID --expected-revision N                   (Unix only)
+  skyoauth-operator remote tenant-assignments list CONN
+      --resource-server ID [--after ID]                            (Unix only)
+  skyoauth-operator remote tenant-assignments get CONN
+      --resource-server ID --assignment ID                         (Unix only)
+  skyoauth-operator remote tenant-assignments create CONN
+      --resource-server ID --body FILE                             (Unix only)
+  skyoauth-operator remote tenant-assignments update CONN
+      --resource-server ID --assignment ID --body FILE
+      --expected-revision N                                        (Unix only)
+  skyoauth-operator remote tenant-assignments disable CONN
+      --resource-server ID --assignment ID --expected-revision N   (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -361,8 +376,9 @@ nothing was changed. It never exits 5.
 remote operations list and get, remote trust-sources list and get,
 remote keyset-versions list and get, remote egress-allowlist list
 and get, remote operators list and get, remote credentials list and get,
-remote operator-roles list and get and remote resource-servers list and
-get are reads of the admin API: each makes one connection as remote
+remote operator-roles list and get, remote resource-servers list and
+get and remote tenant-assignments list and get are reads of the admin
+API: each makes one connection as remote
 status does, reads and compares the instance identity on it, then sends
 its one GET on the same connection, after the identity's response. remote
 operations reads the instance's operations, or with --tenant the tenant's;
@@ -384,21 +400,26 @@ remote resource-servers reads the instance's resource servers (no
 --tenant), each one's id, audience, name, allowed_profiles, scopes,
 constraint_versions (null for a stored value the service cannot render),
 status and revision, and get takes its ID as --resource-server (an ID as
---after is).
+--after is); remote tenant-assignments reads the tenant assignments of
+--resource-server (required), each one's id, resource_server_id,
+tenant_id, allowed_profiles, allowed_scopes, constraint_versions (as a
+resource server's), status and revision, and get takes its ID as
+--assignment (an ID as --after is).
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, versions: N, egress_allowlist: N,
-operators: N, credentials: N, operator_roles: N, resource_servers: N), the
+operators: N, credentials: N, operator_roles: N, resource_servers: N,
+tenant_assignments: N), the
 page's length, then each element's members as operations[I].NAME:
 (sources[I].NAME: and so on, by the page's name), then
 next:,
 the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
-entries, operators, credentials, role bindings or resource servers carries
-null). A get
+entries, operators, credentials, role bindings, resource servers or tenant
+assignments carries null). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -407,9 +428,11 @@ character but printable ASCII escaped. The response must be exactly its
 route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
 above --after, so that paging advances; an entries, operators,
-credentials, role bindings or resource servers page's the same), and
+credentials, role bindings, resource servers or tenant assignments page's
+the same), and
 a get's object the one asked
-for, of the --tenant (and the --keyset), a credential of the --operator;
+for, of the --tenant (and the --keyset), a credential of the --operator,
+a tenant assignment of the --resource-server (its resource_server_id);
 a version's expires_at, when set,
 after its effective_at, both in the service's range of times; an entry's
 exact_destination at most 2048 bytes; an operator's created_at and a
@@ -420,7 +443,9 @@ provider_admin or auditor, its tenant_id null for security_admin, set
 for the other three tenant roles, either for auditor; a resource server's
 audience as an entry's exact_destination, its name not empty, its
 allowed_profiles each wif, human_cli or human_session, its scopes each
-printable ASCII but space, \" and \\, not empty.
+printable ASCII but space, \" and \\, not empty; a tenant assignment's
+tenant_id not empty, its allowed_profiles and allowed_scopes as a resource
+server's allowed_profiles and scopes.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -774,9 +799,11 @@ connection). None is ever gated, and none takes --acknowledge-widening.
 The answer must be 201 (create) or 200 (update, disable) applied, the
 resource server printed as get prints it, then result: applied; a created
 one must have the audience, name, status, allowed_profiles and scopes
-sent (each list in its order) at revision 1, an updated or disabled one
+sent (each list in its order) and as many constraint_versions as sent at
+revision 1, an updated or disabled one
 the --resource-server at the revision after --expected-revision (a
-disable's disabled, an update's the name, status and lists sent), else
+disable's disabled, an update's the name, status, lists and number of
+constraint_versions sent), else
 exit 5. A create or full update whose file lacks a member the server
 requires, or holds one in another form or one it does not take, is sent
 all the same (its 400 is exit 1), and a 2xx to it is exit 5.
@@ -787,11 +814,45 @@ such resource server; stale_revision: read it again with remote
 resource-servers get; conflict: a resource server of that audience
 exists, find it with remote resource-servers list). Exit 5: wait until
 the request has settled (a minimum, not proof), then read the resource
-server (update, disable: remote resource-servers get) or look for a
+server (update, disable: remote resource-servers get, with --json to
+compare an update's members with the body as JSON values) or look for a
 create among the resource servers by its audience (remote
 resource-servers list, every page): a create has no idempotency key, and
 a repeat after it applied is refused (conflict), so run it again only
 once no resource server of that audience exists.
+
+remote tenant-assignments create, update and disable write a tenant
+assignment of --resource-server (required; a tenant is a member of the
+body, not a flag) over one connection, as the resource server writes do.
+create sends the --body file (POST to the resource server's
+tenant-assignments), update sends it to --assignment with
+\"expected_revision\":N appended (PATCH, a full replace of
+allowed_profiles, allowed_scopes, constraint_versions and status), and
+disable sends exactly {\"status\":\"disabled\",\"expected_revision\":N} to
+--assignment (as does an update whose file holds \"status\":\"disabled\"
+alone). --body, --expected-revision, the gate (none), the waits and the
+answer are as for a resource server write: a created assignment must be
+of the --resource-server and have the tenant_id, status, allowed_profiles
+and allowed_scopes sent (each list in its order) and as many
+constraint_versions as sent at revision 1, an updated or disabled one the
+--assignment of the --resource-server at the revision after
+--expected-revision (a disable's disabled, an update's the status, lists
+and number of constraint_versions sent), else exit 5; a file the server
+refuses (a member left out, in another form or one it does not take,
+tenant_id on an update) is sent all the same, and a 2xx to it is exit 5.
+The exit codes are those of the role binding writes (not_found: no such
+resource server, assignment of it or tenant; tenant_disabled: the tenant
+is disabled, where only a disable applies; stale_revision: read it again
+with remote tenant-assignments get; conflict: an assignment of that
+tenant to the resource server exists, find it with remote
+tenant-assignments list). Exit 5: wait until the request has settled (a
+minimum, not proof), then read the assignment (update, disable: remote
+tenant-assignments get, with --json for an update, as for a resource
+server) or look for a create among the --resource-server's
+assignments by its tenant_id (remote tenant-assignments list, every
+page): a create has no idempotency key, and a repeat after it applied is
+refused (conflict), so run it again only once no assignment of that
+tenant to the resource server exists.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -800,8 +861,8 @@ answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist or role binding write, an
-enrollment or a credential add: the same; a resource server write:
-applied; an operator disable or a
+enrollment or a credential add: the same; a resource server or tenant
+assignment write: applied; an operator disable or a
 credential revocation: applied, or already so after stale_revision),
 or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
@@ -817,15 +878,15 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
 allowlist or role binding write, an operator disable or a credential
-revocation, an enrollment or a credential add, a resource server write)
-is unknown: do not repeat
+revocation, an enrollment or a credential add, a resource server or
+tenant assignment write) is unknown: do not repeat
 a bootstrap, a restore or a remote write, reconcile first as the message
 says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
 egress allowlist or role binding write, an operator disable or a
 credential revocation, an enrollment or a credential add, a resource
-server write: the write
+server or tenant assignment write: the write
 was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
@@ -900,6 +961,10 @@ pub enum Command {
     /// are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteServerWrite(RemoteServerWrite),
+    /// `remote tenant-assignments create`, `update` or `disable` (their
+    /// flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteAssignmentWrite(RemoteAssignmentWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1155,6 +1220,18 @@ pub enum Read {
     /// `remote resource-servers get`: the resource server
     /// `--resource-server`.
     ResourceServer { server: PathValue },
+    /// `remote tenant-assignments list`: the tenant assignments of
+    /// `--resource-server`, the page after `--after`.
+    TenantAssignments {
+        server: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote tenant-assignments get`: `--assignment` of
+    /// `--resource-server`.
+    TenantAssignment {
+        server: PathValue,
+        assignment: PathValue,
+    },
 }
 
 impl Read {
@@ -1179,6 +1256,8 @@ impl Read {
             Self::OperatorRole { .. } => "remote operator-roles get",
             Self::ResourceServers { .. } => "remote resource-servers list",
             Self::ResourceServer { .. } => "remote resource-servers get",
+            Self::TenantAssignments { .. } => "remote tenant-assignments list",
+            Self::TenantAssignment { .. } => "remote tenant-assignments get",
         }
     }
 }
@@ -1511,6 +1590,48 @@ impl ServerWriteFlags {
     }
 }
 
+/// The flags of `remote tenant-assignments create`, `update` or `disable`:
+/// a write of a tenant assignment of `--resource-server` (its tenant a
+/// member of the body, not a flag). None is gated, so none takes
+/// `--acknowledge-widening`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteAssignmentWrite {
+    pub conn: Conn,
+    pub server: PathValue,
+    pub write: AssignmentWriteFlags,
+}
+
+/// Which tenant assignment write, with its flags beside
+/// `--resource-server`. The `--body` file is read by the command, not here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum AssignmentWriteFlags {
+    /// `create`: `--body`.
+    Create { body: PathBuf },
+    /// `update`: `--assignment`, `--body`, `--expected-revision`.
+    Update {
+        assignment: PathValue,
+        body: PathBuf,
+        expected_revision: ExpectedRevision,
+    },
+    /// `disable`: `--assignment`, `--expected-revision`.
+    Disable {
+        assignment: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+impl AssignmentWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote tenant-assignments create",
+            Self::Update { .. } => "remote tenant-assignments update",
+            Self::Disable { .. } => "remote tenant-assignments disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -1535,7 +1656,8 @@ impl Command {
             | Self::RemoteRoleWrite(_)
             | Self::RemoteOperatorWrite(_)
             | Self::RemoteEnrollWrite(_)
-            | Self::RemoteServerWrite(_) => None,
+            | Self::RemoteServerWrite(_)
+            | Self::RemoteAssignmentWrite(_) => None,
         }
     }
 }
@@ -1560,6 +1682,7 @@ const OPERATORS: &str = "operators";
 const CREDENTIALS: &str = "credentials";
 const OPERATOR_ROLES: &str = "operator-roles";
 const RESOURCE_SERVERS: &str = "resource-servers";
+const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -1609,6 +1732,7 @@ const OPERATOR: &str = "--operator";
 const CREDENTIAL: &str = "--credential";
 const BINDING: &str = "--binding";
 const RESOURCE_SERVER: &str = "--resource-server";
+const ASSIGNMENT: &str = "--assignment";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
@@ -1913,14 +2037,15 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(CREDENTIALS) => remote_read(CREDENTIALS, flags),
         Some(OPERATOR_ROLES) => remote_read(OPERATOR_ROLES, flags),
         Some(RESOURCE_SERVERS) => remote_read(RESOURCE_SERVERS, flags),
+        Some(TENANT_ASSIGNMENTS) => remote_read(TENANT_ASSIGNMENTS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
 
 /// A remote read of `family` (`operations`, `trust-sources`,
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
-/// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles` or
-/// `resource-servers`), from the
+/// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
+/// `resource-servers` or `tenant-assignments`), from the
 /// arguments after the family: its command, `list` or `get` (where the
 /// help may also be asked for), then its flags, the connection flags first
 /// and the IDs after them, each a path value. Nothing here reads a file.
@@ -1970,6 +2095,11 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     {
         return remote_server_write(write, flags);
     }
+    if let (TENANT_ASSIGNMENTS, Some(write @ (CREATE | UPDATE | DISABLE))) =
+        (family, command.to_str())
+    {
+        return remote_assignment_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -1989,6 +2119,13 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (OPERATOR_ROLES, Some(GET)) => ("remote operator-roles get", &[BINDING]),
         (RESOURCE_SERVERS, Some(LIST)) => ("remote resource-servers list", &[AFTER]),
         (RESOURCE_SERVERS, Some(GET)) => ("remote resource-servers get", &[RESOURCE_SERVER]),
+        (TENANT_ASSIGNMENTS, Some(LIST)) => {
+            ("remote tenant-assignments list", &[RESOURCE_SERVER, AFTER])
+        }
+        (TENANT_ASSIGNMENTS, Some(GET)) => (
+            "remote tenant-assignments get",
+            &[RESOURCE_SERVER, ASSIGNMENT],
+        ),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -2058,6 +2195,14 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         },
         (RESOURCE_SERVERS, false) => Read::ResourceServer {
             server: given.required_path_value(RESOURCE_SERVER)?,
+        },
+        (TENANT_ASSIGNMENTS, true) => Read::TenantAssignments {
+            server: given.required_path_value(RESOURCE_SERVER)?,
+            after: given.path_value(AFTER)?,
+        },
+        (TENANT_ASSIGNMENTS, false) => Read::TenantAssignment {
+            server: given.required_path_value(RESOURCE_SERVER)?,
+            assignment: given.required_path_value(ASSIGNMENT)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -2237,6 +2382,61 @@ fn remote_server_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     };
     Ok(Command::RemoteServerWrite(RemoteServerWrite {
         conn,
+        write,
+    }))
+}
+
+/// A tenant assignment write (`create`, `update` or `disable`, `write`),
+/// from its flags: CONN; `--resource-server` always; `--assignment` for an
+/// update and a disable; `--body` for a create and an update;
+/// `--expected-revision` for an update and a disable, from 1
+/// ([`Given::stored_revision`]); no switch of its own (none is gated). Its
+/// waits are the write class's. Nothing here reads a file: the `--body`
+/// file is read by the command, after the credential files.
+fn remote_assignment_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => ("remote tenant-assignments create", &[RESOURCE_SERVER, BODY]),
+        UPDATE => (
+            "remote tenant-assignments update",
+            &[RESOURCE_SERVER, ASSIGNMENT, BODY, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote tenant-assignments disable",
+            &[RESOURCE_SERVER, ASSIGNMENT, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--resource-server`,
+    // `--assignment`, `--body`, `--expected-revision`.
+    let server = given.required_path_value(RESOURCE_SERVER)?;
+    let write = match write {
+        CREATE => AssignmentWriteFlags::Create {
+            body: given.required_text(BODY)?.into(),
+        },
+        UPDATE => AssignmentWriteFlags::Update {
+            assignment: given.required_path_value(ASSIGNMENT)?,
+            body: given.required_text(BODY)?.into(),
+            expected_revision: given.stored_revision()?,
+        },
+        _ => AssignmentWriteFlags::Disable {
+            assignment: given.required_path_value(ASSIGNMENT)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteAssignmentWrite(RemoteAssignmentWrite {
+        conn,
+        server,
         write,
     }))
 }

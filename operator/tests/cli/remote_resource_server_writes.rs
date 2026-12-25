@@ -190,8 +190,9 @@ fn the_help_shows_the_resource_server_writes() {
         "remote resource-servers create, update and disable write a resource\nserver",
         "None is ever gated, and none takes --acknowledge-widening.",
         "A 202, whole or failed after its status line,\ncontradicts the service: exit 5.",
-        "a resource server write:\napplied;",
-        "a credential add, a resource server write)\nis unknown",
+        "a resource server or tenant\nassignment write: applied;",
+        "a credential add, a resource server or\ntenant assignment write) is unknown",
+        "with --json to\ncompare an update's members with the body as JSON values",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -241,12 +242,14 @@ mod unix {
     // disable answers it).
 
     /// A create's file of the shared resource server: its audience, name
-    /// (escaped otherwise than the service writes it) and status.
-    const CREATE: &str = r#"{"audience":"https://api.example.com","name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[{"v":1}],"status":"enabled"}"#;
+    /// (escaped otherwise than the service writes it), lists, status and
+    /// three versions (the third written otherwise than the service
+    /// renders it).
+    const CREATE: &str = r#"{"audience":"https://api.example.com","name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[{"v":1},null,18446744073709551616],"status":"enabled"}"#;
 
-    /// An update's file: the shared resource server's name, lists and
-    /// status.
-    const UPDATE: &str = r#"{"name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[],"status":"enabled"}"#;
+    /// An update's file: the shared resource server's name, lists, status
+    /// and number of versions.
+    const UPDATE: &str = r#"{"name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[1,2,3],"status":"enabled"}"#;
 
     fn applied(object: &str) -> String {
         format!(r#"{{"result":"applied","object":{object}}}"#)
@@ -618,10 +621,11 @@ mod unix {
 
     // Mutants: an unknown outcome without the read that reconciles it, or
     // with another write's; a full update's reconcile comparing fewer than
-    // the five members it replaces, or an update that sends the short
-    // disable not reconciled as a disable; the settle wait dropped; an
-    // operations list or a widening clause added; an answer of another
-    // resource server or state taken.
+    // the five members it replaces, or naming a read without --json, whose
+    // default output is not JSON; an update that sends the short disable
+    // not reconciled as a disable; the settle wait dropped; an operations
+    // list or a widening clause added; an answer of another resource
+    // server or state taken, or with another number of versions than sent.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
         let server_error = || error("500 Internal Server Error", "server_error");
@@ -641,7 +645,7 @@ mod unix {
             (
                 "update",
                 UPDATE,
-                "Then read the resource server with remote resource-servers get (the same \
+                "Then read the resource server with remote resource-servers get --json (the same \
                  --resource-server): its revision still --expected-revision means the update was \
                  not applied and may be run again; past it, compare its name, allowed_profiles, \
                  scopes, constraint_versions and status with the body sent, each as a JSON value: \
@@ -673,6 +677,10 @@ mod unix {
             assert!(!printed.stderr.contains("api.example"), "{printed:?}");
         }
         let object = shared("resource_server");
+        let versions = r#""constraint_versions":[{"v":1},null,1.8446744073709552e+19]"#;
+        let two = object.replace(versions, r#""constraint_versions":[{"v":1},null]"#);
+        assert_ne!(two, object);
+        let two_at_2 = two.replace(r#""revision":1"#, r#""revision":2"#);
         for (command, answer) in [
             ("create", response("200 OK", &applied(&object))),
             (
@@ -682,6 +690,8 @@ mod unix {
                     &applied(&object.replace("https://api.example.com", "https://b.example")),
                 ),
             ),
+            ("create", response("201 Created", &applied(&two))),
+            ("update", response("200 OK", &applied(&two_at_2))),
             ("update", response("200 OK", &applied(&object))),
             (
                 "update",

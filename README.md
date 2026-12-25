@@ -684,9 +684,11 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Sixteen remote reads (Unix only), `remote operations list` and `get`,
+5. Eighteen remote reads (Unix only), `remote operations list` and `get`,
 `remote resource-servers list` and `get` (the instance's resource servers;
-a get's `--resource-server`),
+a get's `--resource-server`), `remote tenant-assignments list` and `get`
+(the tenant assignments of a `--resource-server`; a get's
+`--assignment`),
 `remote trust-sources list` and `get`, `remote keyset-versions list`
 and `get`, `remote egress-allowlist list` and `get`, `remote operators
 list` and `get`, `remote credentials list` and `get` and `remote
@@ -754,7 +756,13 @@ writes (Unix only), `remote resource-servers create`, `update` and
 `--body` file, a JSON object of at most 64 KiB checked for syntax only;
 update and disable a `--resource-server` at an `--expected-revision`);
 none is gated or takes `--acknowledge-widening`: exit 0 applied, 1
-refused, 6 not sent, 5 sent with its outcome unknown. Two narrowings (Unix
+refused, 6 not sent, 5 sent with its outcome unknown. Three tenant
+assignment writes (Unix only), `remote tenant-assignments create`,
+`update` and `disable`, write the tenant assignments of a
+`--resource-server` the same way (create and update the `--body` file,
+its tenant a member of it; update and disable an `--assignment` at an
+`--expected-revision`), with the same exit codes; none is gated or takes
+`--acknowledge-widening`. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -774,7 +782,7 @@ reported (exit 1), and no message shows the key, the file or the
 reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. Every S9b remote family is
 built (the workload object families follow as S10b, of which
-`resource-servers` is built); S9b's are in
+`resource-servers` and `tenant-assignments` are built); S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.

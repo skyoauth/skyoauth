@@ -217,6 +217,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::resource_server(&id("rsrv_1")),
             "/admin/v1/resource-servers/rsrv_1",
         ),
+        (
+            Request::tenant_assignments_list(&id("rsrv_1"), None),
+            "/admin/v1/resource-servers/rsrv_1/tenant-assignments",
+        ),
+        (
+            Request::tenant_assignments_list(&id("rsrv_1"), Some(&id("ata_9"))),
+            "/admin/v1/resource-servers/rsrv_1/tenant-assignments?after=ata_9",
+        ),
+        (
+            Request::tenant_assignment(&id("rsrv_1"), &id("ata_1")),
+            "/admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -879,5 +891,60 @@ fn the_services_resource_server_bodies_are_read() {
         let read = Page::resource_servers(page.as_bytes(), None).unwrap();
         assert_eq!(read.name(), "resource_servers");
         assert_eq!(read.objects().len(), 1);
+    }
+}
+
+// Mutants: a tenant assignment's shape drifting from the service's (a
+// member given another name, reordered, missing or one more; a duplicate
+// in a list, a number with a fraction, or the short disable's `null`
+// versions, refused); its `resource_server_id` not compared with the one
+// asked for.
+#[test]
+fn the_services_tenant_assignment_bodies_are_read() {
+    let server = id("rsrv_1");
+    let assignment = id("ata_1");
+    for (name, status, revision, versions) in [
+        ("tenant_assignment", "enabled", "1", 3),
+        ("tenant_assignment_disabled", "disabled", "2", 0),
+    ] {
+        let body = received(&Request::tenant_assignment(&server, &assignment), name);
+        let object = Object::tenant_assignment(body.as_bytes(), &server, &assignment).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "resource_server_id",
+                "tenant_id",
+                "allowed_profiles",
+                "allowed_scopes",
+                "constraint_versions",
+                "status",
+                "revision"
+            ],
+            "{name}"
+        );
+        assert_eq!(*member(&object, "tenant_id"), text("ten_a"));
+        assert_eq!(
+            *member(&object, "allowed_scopes"),
+            Value::Array(vec![text("write:all"), text("read"), text("read")])
+        );
+        assert_eq!(*member(&object, "status"), text(status));
+        assert_eq!(
+            *member(&object, "revision"),
+            Value::Number(revision.to_owned())
+        );
+        let held = match member(&object, "constraint_versions") {
+            Value::Array(versions) => versions.len(),
+            Value::Null => 0,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(held, versions, "{name}");
+        assert!(Object::tenant_assignment(body.as_bytes(), &id("rsrv_2"), &assignment).is_err());
+        assert!(Object::tenant_assignment(body.as_bytes(), &server, &id("ata_2")).is_err());
+        let page = format!(r#"{{"tenant_assignments":[{body}],"next":null}}"#);
+        let read = Page::tenant_assignments(page.as_bytes(), &server, None).unwrap();
+        assert_eq!(read.name(), "tenant_assignments");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::tenant_assignments(page.as_bytes(), &id("rsrv_2"), None).is_err());
     }
 }

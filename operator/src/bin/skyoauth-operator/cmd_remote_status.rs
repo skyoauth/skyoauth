@@ -105,25 +105,33 @@
 //! read as a trust source's ([`read_body`]), and the answer printed as a
 //! narrowing's; never gated, a 202 is exit 5, and their exit 5 names the
 //! resource server's read alone (a create's: the list, by its audience).
+//!
+//! The tenant assignments (S10b-2: `remote tenant-assignments list` and
+//! `get`, of `--resource-server`) are two more reads, and their writes are
+//! [`run_assignment_write`] ([`write_tenant_assignment`]), run and printed
+//! as a resource server write's; their exit 5 names the assignment's read
+//! alone (a create's: the resource server's list, by its tenant).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
-    DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite,
-    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, ServerWrite, SourceWrite, Step,
-    Value, Waits, Written, decide, read_body, read_instance_identity, read_keyset_body,
-    read_public_key, read_route, reread_operator, write_egress, write_enroll, write_keyset,
-    write_operator, write_policy, write_resource_server, write_role, write_source,
+    AssignmentWrite, BodyError, CertificateChain, ClientKey, ClientTls, CredentialError,
+    CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object,
+    OperatorWrite, Page, PolicyWrite, ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite,
+    ServerWrite, SourceWrite, Step, Value, Waits, Written, decide, read_body,
+    read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
+    write_egress, write_enroll, write_keyset, write_operator, write_policy, write_resource_server,
+    write_role, write_source, write_tenant_assignment,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        Conn, Decide, EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags, Read, RemoteDecide,
-        RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
-        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteSourceWrite,
-        RemoteStatus, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
+        AssignmentWriteFlags, Conn, Decide, EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags,
+        Read, RemoteAssignmentWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite,
+        RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite, RemoteRead, RemoteRoleWrite,
+        RemoteServerWrite, RemoteSourceWrite, RemoteStatus, RoleWriteFlags, ServerWriteFlags,
+        SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -203,6 +211,12 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::OperatorRole { binding } => Request::operator_role(binding),
         Read::ResourceServers { after } => Request::resource_servers_list(after.as_ref()),
         Read::ResourceServer { server } => Request::resource_server(server),
+        Read::TenantAssignments { server, after } => {
+            Request::tenant_assignments_list(server, after.as_ref())
+        }
+        Read::TenantAssignment { server, assignment } => {
+            Request::tenant_assignment(server, assignment)
+        }
     };
     let shown = read_route(
         &tls,
@@ -283,6 +297,15 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::ResourceServer { server } => {
                 object(&Object::resource_server(body, server)?, conn.json)
             }
+            Read::TenantAssignments { server, after } => page(
+                &Page::tenant_assignments(body, server, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::TenantAssignment { server, assignment } => object(
+                &Object::tenant_assignment(body, server, assignment)?,
+                conn.json,
+            ),
         })
     });
     match shown {
@@ -2151,7 +2174,9 @@ const SERVER_PENDING: &str = contradicted!(
 /// means none did. An update or a disable is checked against the stored
 /// revision: a repeat of an applied one is refused (`stale_revision`), so
 /// the resource server's read settles it. A full update replaces five
-/// members, so all five are compared; an update that is the short disable
+/// members, so all five are compared, each as a JSON value, so read with
+/// `--json` (the default output's `\u{..}` escapes are not JSON); an update
+/// that is the short disable
 /// (`short_disable`, [`ServerWrite::is_short_disable`]) sends no name or
 /// list, so it is reconciled as a disable.
 const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'static str {
@@ -2166,7 +2191,7 @@ const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'st
         ),
         ServerWriteFlags::Update { .. } if !short_disable => concat!(
             settled!(),
-            "read the resource server with remote resource-servers get (the same \
+            "read the resource server with remote resource-servers get --json (the same \
              --resource-server): its revision still --expected-revision means the update was not \
              applied and may be run again; past it, compare its name, allowed_profiles, scopes, \
              constraint_versions and status with the body sent, each as a JSON value: all five \
@@ -2228,6 +2253,196 @@ fn server_written(write: &ServerWriteFlags, short_disable: bool, error: RemoteEr
         ) => {
             "if an earlier attempt of this write may have committed, read the resource server and \
              compare its revision and values before writing again (remote resource-servers get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A tenant assignment write: the credential files, then (a create, an
+/// update) the `--body` file, read and checked as a resource server's,
+/// then the instance read and the write on one connection; its answer
+/// printed as a resource server write's, the applied assignment as `get`
+/// prints it.
+pub fn run_assignment_write(flags: &RemoteAssignmentWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let server = &flags.server;
+    let built = match &flags.write {
+        AssignmentWriteFlags::Create { body } => {
+            read_body(body).map_err(failure).and_then(|file| {
+                AssignmentWrite::create(server.clone(), &file)
+                    .map_err(|error| body_failure(name, error))
+            })
+        }
+        AssignmentWriteFlags::Update {
+            assignment,
+            body,
+            expected_revision,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            AssignmentWrite::update(
+                server.clone(),
+                assignment.clone(),
+                &file,
+                *expected_revision,
+            )
+            .map_err(|error| body_failure(name, error))
+        }),
+        AssignmentWriteFlags::Disable {
+            assignment,
+            expected_revision,
+        } => Ok(AssignmentWrite::disable(
+            server.clone(),
+            assignment.clone(),
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_tenant_assignment(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(assignment)) => Outcome {
+            output: shown(&assignment, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a tenant assignment write (its 202 is an
+        // error, `AssignmentWrite::answer`): if it were, it is the same
+        // contradiction.
+        Ok(Written::Pending(_)) => assignment_written(
+            &flags.write,
+            write.is_short_disable(),
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => assignment_written(&flags.write, write.is_short_disable(), error).into(),
+    }
+}
+
+/// [`contradicted!`] for a tenant assignment create or full update whose
+/// body lacks a member the service requires, holds one in a form it
+/// refuses or holds one it does not take ([`ReadFailure::UnacceptedBody`]).
+const ASSIGNMENT_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
+     invalid_request)",
+    "the resource server's tenant assignments with remote tenant-assignments list (the same \
+     --resource-server, every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a tenant assignment
+/// write, which the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const ASSIGNMENT_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every tenant \
+     assignment write at once)",
+    "the resource server's tenant assignments with remote tenant-assignments list (the same \
+     --resource-server, every page)",
+    "instance's",
+    ""
+);
+
+/// What to run, after a tenant assignment write's exit 5, before it is run
+/// again, as [`server_reconcile`]: no write is ever gated. A create's
+/// natural key is its tenant and its resource server (the table's
+/// `UNIQUE (tenant_id, resource_server_id)`, and the service's `conflict`
+/// to a second assignment of a tenant to a resource server), so an
+/// assignment of the body's `tenant_id` in the `--resource-server`'s list
+/// means a create committed; its absence, once the request has settled,
+/// means none did. An update or a disable is checked against the stored
+/// revision; a full update replaces four members, so all four are
+/// compared, each as a JSON value, read with `--json`; an update that is
+/// the short disable is reconciled as a disable.
+const fn assignment_reconcile(write: &AssignmentWriteFlags, short_disable: bool) -> &'static str {
+    match write {
+        AssignmentWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "find the assignment by this body's tenant_id in remote tenant-assignments list (the \
+             same --resource-server), every page: a tenant has at most one assignment to a \
+             resource server, and its tenant_id never changes, so an assignment of that tenant \
+             means a create committed (this one or another write's; its other values may have \
+             changed since): do not run it again; none means no create of it committed, and it \
+             may be run again. A create is never gated: no pending operation is from it."
+        ),
+        AssignmentWriteFlags::Update { .. } if !short_disable => concat!(
+            settled!(),
+            "read the assignment with remote tenant-assignments get --json (the same \
+             --resource-server and --assignment): its revision still --expected-revision means \
+             the update was not applied and may be run again; past it, compare its \
+             allowed_profiles, allowed_scopes, constraint_versions and status with the body \
+             sent, each as a JSON value: all four equal, it holds what was sent (this write or \
+             another committed it): do not run it again; any differing, another write \
+             intervened: review before writing. An update is never gated: no pending operation \
+             is from it, and a repeat of an applied update is refused (stale_revision), so this \
+             read is enough."
+        ),
+        AssignmentWriteFlags::Update { .. } | AssignmentWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the assignment with remote tenant-assignments get (the same --resource-server \
+             and --assignment): its revision still --expected-revision means the disable was not \
+             applied and may be run again; past it and disabled, the write committed (this one \
+             or another): do not run it again; past it otherwise, another write intervened: \
+             review before writing. A disable is never gated: no pending operation is from it, \
+             and a repeat of an applied disable is refused (stale_revision), so this read is \
+             enough."
+        ),
+    }
+}
+
+/// The failure of a tenant assignment write, as [`server_written`]'s: exit
+/// 1 for a refusal, with the hint of a `stale_revision` (an update, a
+/// disable) or a `conflict` (a create: an assignment of that tenant to the
+/// resource server exists); exit 5 when it was sent and its outcome is
+/// unknown, with the reads that reconcile it ([`ASSIGNMENT_PENDING`],
+/// [`ASSIGNMENT_UNACCEPTED`], else [`assignment_reconcile`]); else 6. No
+/// hint repeats an ID or a value.
+fn assignment_written(
+    write: &AssignmentWriteFlags,
+    short_disable: bool,
+    error: RemoteError,
+) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(ASSIGNMENT_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(ASSIGNMENT_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(assignment_reconcile(write, short_disable));
+    }
+    // The restrictions by kind are kept as defence, as a resource server
+    // write's: the service answers no `stale_revision` to a create and no
+    // `conflict` to an update.
+    let hint = match (write, &error) {
+        (AssignmentWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "an assignment of this tenant to the resource server exists already, enabled or not; \
+             if an earlier create may have committed, find it by its tenant_id (remote \
+             tenant-assignments list)"
+        }
+        (
+            AssignmentWriteFlags::Update { .. } | AssignmentWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the assignment and \
+             compare its revision and values before writing again (remote tenant-assignments get)"
         }
         _ => return refused(name, error),
     };

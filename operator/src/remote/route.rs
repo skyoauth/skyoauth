@@ -33,6 +33,12 @@
 //!   their writes, crate-internal so that a body is sent only once checked:
 //!   `POST /admin/v1/resource-servers` (a create) and `PATCH
 //!   .../resource-servers/{rs}` (an update, and the short disable).
+//! - the tenant assignments of a resource server (S10b-2):
+//!   `GET /admin/v1/resource-servers/{rs}/tenant-assignments` and
+//!   `.../tenant-assignments/{assignment}`; and their writes,
+//!   crate-internal as well: `POST .../tenant-assignments` (a create) and
+//!   `PATCH .../tenant-assignments/{assignment}` (an update, and the short
+//!   disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -76,6 +82,7 @@ const OPERATORS: &str = "operators";
 const CREDENTIALS: &str = "credentials";
 const OPERATOR_ROLES: &str = "operator-roles";
 const RESOURCE_SERVERS: &str = "resource-servers";
+const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -234,6 +241,25 @@ impl Request {
             &[],
             MAX_OBJECT_BODY_BYTES,
         )
+    }
+
+    /// One page of the tenant assignments of the resource server `server`,
+    /// after the cursor `after`, if given.
+    #[must_use]
+    pub fn tenant_assignments_list(server: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(
+            &tenant_assignments(server),
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The tenant assignment `assignment` of the resource server `server`.
+    #[must_use]
+    pub fn tenant_assignment(server: &PathValue, assignment: &PathValue) -> Self {
+        let mut segments = tenant_assignments(server);
+        segments.push(Segment::Value(assignment));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
     /// The approve of the pending operation `operation` (the instance's
@@ -462,6 +488,45 @@ impl Request {
         Self::resource_server_update(server, status_body(false, expected_revision, false))
     }
 
+    /// The create of a tenant assignment of the resource server `server`:
+    /// `POST /admin/v1/resource-servers/{rs}/tenant-assignments` with
+    /// `body`, the `--body` file as
+    /// [`assignment_create_body`](super::body::assignment_create_body) made
+    /// it.
+    pub(crate) fn tenant_assignment_create(server: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&tenant_assignments(server), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the tenant assignment `assignment` of the resource
+    /// server `server`: `PATCH .../tenant-assignments/{assignment}` with
+    /// `body`, as for a create
+    /// ([`assignment_update_body`](super::body::assignment_update_body)).
+    pub(crate) fn tenant_assignment_update(
+        server: &PathValue,
+        assignment: &PathValue,
+        body: Vec<u8>,
+    ) -> Self {
+        let mut segments = tenant_assignments(server);
+        segments.push(Segment::Value(assignment));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the tenant assignment `assignment` of the
+    /// resource server `server` (served since S10a-2): the update's `PATCH`
+    /// with exactly `{"status":"disabled","expected_revision":<N>}`, as a
+    /// resource server's ([`Self::resource_server_disable`]).
+    pub(crate) fn tenant_assignment_disable(
+        server: &PathValue,
+        assignment: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        Self::tenant_assignment_update(
+            server,
+            assignment,
+            status_body(false, expected_revision, false),
+        )
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -544,6 +609,15 @@ fn credentials(operator: &PathValue) -> Vec<Segment<'_>> {
         Segment::Fixed(OPERATORS),
         Segment::Value(operator),
         Segment::Fixed(CREDENTIALS),
+    ]
+}
+
+/// The path of the resource server `server`'s tenant assignments.
+fn tenant_assignments(server: &PathValue) -> Vec<Segment<'_>> {
+    vec![
+        Segment::Fixed(RESOURCE_SERVERS),
+        Segment::Value(server),
+        Segment::Fixed(TENANT_ASSIGNMENTS),
     ]
 }
 
@@ -749,6 +823,21 @@ mod tests {
             (
                 Request::resource_server(&value("rsrv_0-x")),
                 "GET /admin/v1/resource-servers/rsrv_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::tenant_assignments_list(&value("rsrv_0-x"), None),
+                "GET /admin/v1/resource-servers/rsrv_0-x/tenant-assignments HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::tenant_assignments_list(&value("rsrv_1"), Some(&after)),
+                "GET /admin/v1/resource-servers/rsrv_1/tenant-assignments?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::tenant_assignment(&value("rsrv_1"), &value("ata_0-x")),
+                "GET /admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -1085,6 +1174,25 @@ mod tests {
             (
                 Request::resource_server_disable(&value("rsrv_1"), max),
                 "PATCH /admin/v1/resource-servers/rsrv_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::tenant_assignment_create(&value("rsrv_1"), br#"{"g":5}"#.to_vec()),
+                "POST /admin/v1/resource-servers/rsrv_1/tenant-assignments",
+                r#"{"g":5}"#,
+            ),
+            (
+                Request::tenant_assignment_update(
+                    &value("rsrv_1"),
+                    &value("ata_0-x"),
+                    br#"{"h":6}"#.to_vec(),
+                ),
+                "PATCH /admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_0-x",
+                r#"{"h":6}"#,
+            ),
+            (
+                Request::tenant_assignment_disable(&value("rsrv_1"), &value("ata_0-x"), max),
+                "PATCH /admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_0-x",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
             ),
         ] {

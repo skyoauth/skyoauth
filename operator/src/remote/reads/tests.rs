@@ -1732,3 +1732,136 @@ fn a_resource_servers_page_advances_and_ends_at_next() {
     let bad = with(&body, r#""wif""#, r#""x""#);
     assert_eq!(read(&bad, None), Err(SHAPE));
 }
+
+/// A tenant assignment of `rsrv_1`, as the service's `AssignmentObject`
+/// writes it (`service/src/admin_http/objects.rs`).
+fn tenant_assignment(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","resource_server_id":"rsrv_1","tenant_id":"ten_a","allowed_profiles":["human_session","wif"],"allowed_scopes":["read"],"constraint_versions":[{{"v":1}}],"status":"disabled","revision":3}}"#
+    )
+}
+
+/// The tenant assignment `assignment` of `server`, read from `body`.
+fn read_assignment(body: &str, server: &str, assignment: &str) -> Result<Object, RemoteError> {
+    Object::tenant_assignment(body.as_bytes(), &id(server), &id(assignment))
+}
+
+/// A tenant assignment is exactly its eight members, in the service's
+/// order: `id`, `resource_server_id` and `tenant_id` each 1 to 255 bytes,
+/// `allowed_profiles` the stored profile names, `allowed_scopes` the scope
+/// tokens the column takes, `constraint_versions` an array of any values or
+/// `null`, `status` `enabled` or `disabled`, `revision` an integer of at
+/// least 1; a get's `id` the `--assignment` and its `resource_server_id`
+/// the `--resource-server`.
+// Mutants: a member's name, place or type not checked, or the count (a
+// resource server's `scopes` taken); a profile or a scope the column
+// refuses taken; `constraint_versions` an object taken, or `null` refused;
+// an empty or overlong `tenant_id` or `resource_server_id` taken; the `id`
+// or the `resource_server_id` not compared with the one asked for.
+#[test]
+fn a_tenant_assignment_is_exactly_its_shape() {
+    let good = tenant_assignment("ata_1");
+    let object = read_assignment(&good, "rsrv_1", "ata_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "resource_server_id",
+            "tenant_id",
+            "allowed_profiles",
+            "allowed_scopes",
+            "constraint_versions",
+            "status",
+            "revision",
+        ]
+    );
+    let longest = format!("t{}", "a".repeat(254));
+    for body in [
+        with(&good, r#"["human_session","wif"]"#, r#"["wif","wif"]"#),
+        with(&good, r#"["read"]"#, r#"["!#[]~","read"]"#),
+        with(&good, r#"["read"]"#, "[]"),
+        with(&good, r#"[{"v":1}]"#, "null"),
+        with(&good, r#"[{"v":1}]"#, r#"[1,null,[]]"#),
+        with(&good, r#""disabled""#, r#""enabled""#),
+        with(&good, "ten_a", &longest),
+    ] {
+        assert!(read_assignment(&body, "rsrv_1", "ata_1").is_ok(), "{body}");
+    }
+    for body in [
+        with(&good, r#""wif""#, r#""human""#),
+        with(&good, r#""read""#, r#""a b""#),
+        with(&good, r#""read""#, r#""""#),
+        with(&good, r#"[{"v":1}]"#, r#"{"v":1}"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"""#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":null"#),
+        with(&good, "ten_a", &format!("{longest}a")),
+        with(
+            &good,
+            r#""resource_server_id":"rsrv_1""#,
+            r#""resource_server_id":null"#,
+        ),
+        with(&good, r#""disabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""allowed_scopes""#, r#""scopes""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(
+            &good,
+            r#""id":"ata_1","resource_server_id":"rsrv_1""#,
+            r#""resource_server_id":"rsrv_1","id":"ata_1""#,
+        ),
+        format!(r#"{{"tenant_assignment":{good}}}"#),
+        resource_server("ata_1"),
+    ] {
+        assert_eq!(
+            read_assignment(&body, "rsrv_1", "ata_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        read_assignment(&good, "rsrv_1", "ata_2").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+    assert_eq!(
+        read_assignment(&good, "rsrv_2", "ata_1").unwrap_err(),
+        SHAPE,
+        "the resource server asked for"
+    );
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_tenant_assignment(&value, &id("rsrv_1")));
+    assert!(!Object::is_tenant_assignment(&value, &id("rsrv_2")));
+    assert!(!Object::is_resource_server(&value));
+}
+
+/// A tenant assignments page: `tenant_assignments` then `next`, each
+/// element an assignment of the `--resource-server`, the page rule of a
+/// resource servers page.
+// Mutants: the array's name; an element not checked, or its
+// `resource_server_id` not compared; the page rule not applied.
+#[test]
+fn a_tenant_assignments_page_is_of_its_server_and_advances() {
+    let read_of = |server: &str, body: &str, after: Option<&str>| {
+        Page::tenant_assignments(body.as_bytes(), &id(server), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("rsrv_1", body, after);
+    advances_and_ends_at_next("tenant_assignments", &tenant_assignment, &read);
+    let body = format!(
+        r#"{{"tenant_assignments":[{},{}],"next":null}}"#,
+        tenant_assignment("ata_1"),
+        tenant_assignment("ata_2")
+    );
+    let page = Page::tenant_assignments(body.as_bytes(), &id("rsrv_1"), None).unwrap();
+    assert_eq!(page.name(), "tenant_assignments");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("rsrv_2", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"tenant_assignments":[{},{}],"next":null}}"#,
+        tenant_assignment("ata_1"),
+        with(&tenant_assignment("ata_2"), "rsrv_1", "rsrv_2")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let bad = with(&body, r#""wif""#, r#""x""#);
+    assert_eq!(read(&bad, None), Err(SHAPE));
+}
