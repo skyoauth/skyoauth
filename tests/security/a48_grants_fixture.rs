@@ -308,10 +308,11 @@ impl Stage {
         operation
     }
 
-    /// `approver`'s approve of `operation` on `ten_a`'s path, echoing its
-    /// digest and expected revision: 200 `applied`, the object, with the
-    /// tables it changed `tables` (the operation, its events and the
-    /// target's); the operation reads `applied` at revision 2 after it.
+    /// `approver` reads `operation` on `ten_a`'s path as given, and its
+    /// approve of it, echoing the digest and expected revision read: 200
+    /// `applied`, the object, with the tables it changed `tables` (the
+    /// operation, its events and the target's); the operation then reads
+    /// `applied` at revision 2 for `approver`.
     pub(super) async fn approved(
         &self,
         approver: &'static str,
@@ -319,15 +320,17 @@ impl Stage {
         tables: &[&str],
         what: &str,
     ) -> Value {
+        let seen = self.read(approver, &operation_uri(operation)).await;
+        assert_eq!(&seen, operation, "{what}: the approver reads the operation");
         let before = ledger(&self.pool).await;
-        let answer = self.once(approver, tenant_approve(operation)).await;
+        let answer = self.once(approver, tenant_approve(&seen)).await;
         let json = assert_ok(&answer, what);
         let members: Vec<&String> = json.as_object().unwrap().keys().collect();
         assert_eq!(members, ["object", "operation_id", "result"], "{what}");
         assert_eq!(json["result"], "applied", "{what}");
         assert_eq!(json["operation_id"], operation["id"], "{what}");
         assert_changed(&before, &ledger(&self.pool).await, tables, what);
-        let read = self.read(APPROVER, &operation_uri(operation)).await;
+        let read = self.read(approver, &operation_uri(operation)).await;
         assert_eq!(read["outcome"], "applied", "{what}: {read}");
         assert_eq!(read["revision"], 2, "{what}: {read}");
         json["object"].clone()

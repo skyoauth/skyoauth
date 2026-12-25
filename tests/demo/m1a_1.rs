@@ -1,137 +1,88 @@
 //! Demo journey M1a-1 (docs/proposals/demo-walkthroughs.md §1, M1a):
-//! provision an empty installation with no SQL. The viewer sees a fresh
-//! database with no instance, then the first `security_admin` bootstrapped,
-//! an egress allowlist entry, a tenant, its `trust_admin`, an audience, a
-//! workload, a service, a trust source and a grant, each created through a
-//! library write with a generated ID and its revision; then every object
-//! read back with its `get_*` reader, equal to what was written, and the
+//! provision an empty installation with no SQL, over the wire. The viewer
+//! sees a fresh database with no instance, the service's start, the first
+//! `security_admin` bootstrapped on the deployment-local socket, then an
+//! egress allowlist entry, a tenant, its `trust_admin`, an audience, a
+//! workload, a service, a trust source, a binding and a grant, each created
+//! by the built `skyoauth-operator` through the admin listener over mutual
+//! TLS, with the service's own ID and revision, and read back with the
+//! matching `remote ... get`, equal to what the write answered; then the
 //! audit chain verified intact. One step shows a missing role refused: the
 //! instance `security_admin`, which holds no `trust_admin` binding in the
-//! tenant, writes the trust source and is `Unauthorized`, with nothing
+//! tenant, creates the trust source and is `forbidden`, with nothing
 //! written (A48's "missing roles deny"; `demo::m1a_6` shows the full set of
 //! refusals). It maps to A48 (the workload chain), A32 and A64, partially:
-//! `security::a48` and `security::a32` bootstrap through the same
-//! `bootstrap_instance`, and `security::a48` also drives the audited admin
-//! writes and their `Unauthorized`; of A32 and A64 only the stored recovery
-//! key is shown (the signed recovery is `demo::m1a_5`'s, the offline chain
-//! A64's own). It is a walk-through, not evidence: these tests are not
-//! scenario tests, no name in them matches `a\d\d_` and no stage lists
-//! them; A48's, A32's and A64's own tests stay the proof.
+//! `security::a48` and `security::a32` drive the same socket bootstrap and
+//! served writes; of A32 and A64 only the stored recovery key is shown (the
+//! signed recovery is `demo::m1a_5`'s, the offline chain A64's own). It is a
+//! walk-through, not evidence: these tests are not scenario tests, no name
+//! in them matches `a\d\d_` and no stage lists them; A48's, A32's and A64's
+//! own tests stay the proof.
 //!
-//! Library level, with captioned library calls as `command` records,
-//! against a fresh test database, with `widening_second_approver` off. No
-//! `psql` and no SQL by the viewer: every row comes from a service library
-//! writer. This journey calls the library, not the admin router
-//! (`skyoauth_service::admin_http`):
+//! Against a fresh test database, served as the server serves it
+//! ([`Installation`]), with `widening_second_approver` off. No `psql` and no
+//! SQL by the viewer: every row comes from the binary's `bootstrap` and
+//! `remote` commands, or from the service's start (the policy row). The
+//! commands are shown without their connection flags, and the binary as
+//! `operator` (the redaction check refuses the text of a test database URL,
+//! which may be the product's own name).
 //!
 //! 1. the empty database: no recovery state (bootstrap open), an empty
-//!    audit chain, and rows only in the four tables the migrations fill
-//!    (no operator, no tenant);
-//! 2. the bootstrap (`registry::bootstrap_instance`, the library call, not
-//!    the deployment-local socket): the first `security_admin` with its
-//!    credential and role binding, and the committed TEST-ONLY recovery key
-//!    (its public key; the seed is never shown), in one transaction; its
-//!    input is the test-only `BootstrapRequest`, which takes the key's
-//!    identity string, not a DER SPKI (`InstanceBootstrap` takes one), and
-//!    the audited enrollment with a real DER key builder is a tasks row,
-//!    not built here;
-//! 3. the egress allowlist entry of the trust source's discovery document,
-//!    by the `security_admin` (`admin::create_egress_entry`; the gate is
-//!    off, so it applies at once);
-//! 4. a tenant through the bare tenant writer (with a fixed
-//!    `secret_namespace`, not the generated one of the audited create,
-//!    IR-034) and its `trust_admin` through the
-//!    bare operator writers (`demo::helpers::operator`), as `demo::m1a_2`
-//!    and `demo::m1a_3` write theirs;
-//! 5. an audience: a resource server and its assignment to the tenant,
-//!    through the audited writes of the `security_admin`;
-//! 6. a workload principal and a service principal with its identity on
-//!    that audience, through the audited writes of the `trust_admin`;
-//! 7. the trust source (`trust::submit_create_source`): first by the
-//!    `security_admin`, refused `Unauthorized` with nothing written (a
-//!    missing role: roles do not inherit), then by the `trust_admin`,
-//!    applied;
-//! 8. a binding of the workload on that source, seeded through the bare
-//!    registry writer, skipping the audited admin path, and a grant of the
-//!    workload to the service on the audience through the S3b grant write
-//!    (`admin::create_service_grant`);
-//! 9. the read-back: each object through its `get_*` reader
-//!    (`registry::get_admin_identity`, `get_admin_credential`,
-//!    `get_admin_role_binding`, `get_recovery_state`,
-//!    `get_instance_security_policy`, `get_egress_allowlist_entry`,
-//!    `get_tenant`, `get_resource_server`, `get_audience_tenant_assignment`,
-//!    `get_principal`, `get_service_identity`, `get_trust_source`,
-//!    `get_principal_binding`, `get_service_grant`) equals the row its
-//!    write returned and holds the values the journey wrote;
-//! 10. the audit chain, through the shared ledger helper
-//!     (`crate::security::ledger::audit_head`, `registry::verify_audit_chain`):
-//!     intact, with one event per audited write and none for the bare
-//!     writers or the refusal.
-//!
-//! The chain read is library level only: no route serves or lists audit
-//! events (the served audit read is what M1a-7 waits for), and the journey
-//! reads each object back with its `get_*` reader, not from an audit event
-//! list.
+//!    audit chain, and rows only in the four tables the migrations fill;
+//! 2. the service's start: the startup mirror
+//!    (`persistence::registry::mirror::sync`, the library call the server
+//!    makes), which writes the instance security policy and its
+//!    `instance_id`, and the socket and the listener serving;
+//! 3. `status` and `bootstrap` on the socket: the first `security_admin`,
+//!    whose key is a committed TEST-ONLY client certificate's, and the
+//!    committed TEST-ONLY recovery key (its public key; the seed is never
+//!    shown);
+//! 4. by the `security_admin`: the egress allowlist entry of the source's
+//!    discovery document, the tenant, the tenant's `trust_admin` (`remote
+//!    operators enroll`, then `remote operator-roles create`), the resource
+//!    server and its assignment to the tenant;
+//! 5. by the `trust_admin`: the workload principal, the service, the trust
+//!    source (first tried by the `security_admin`, refused), the binding and
+//!    the grant;
+//! 6. the read-back: each object with its `remote ... get`, equal to the
+//!    object its write answered;
+//! 7. the audit chain (`registry::verify_audit_chain`, a captioned library
+//!    call: no route serves or lists audit events, the served audit read
+//!    being what M1a-7 waits for).
 //!
 //! The journey asserts every outcome as it goes, so it fails, whatever its
-//! golden says, if the database is not empty at the start, if a write does
-//! not apply, writes other values than requested or its event names another
-//! action, object or revision, if a reader returns another row, if the
-//! missing role is not refused with `Unauthorized` or the refusal writes
-//! anything ([`unchanged_line`], `demo::helpers`, as every helper this
-//! journey shares with others), or if the chain is broken or holds another
-//! number of events. Every transaction of an audited write or the source
-//! write is committed whatever the call returned, after a probe that it is
-//! still usable (`demo::helpers::committed`).
+//! golden says, if the database is not empty at the start, if a command
+//! does not apply, writes other values than requested or appends other
+//! audit events than its own (action, actor, outcome, object and new
+//! revision, read by the test with a read-only query), if a read-back differs, if the missing
+//! role is not refused or the refusal writes anything ([`unchanged_line`],
+//! `demo::helpers`), or if the chain is broken.
 //!
-//! Every ID comes from one `SequentialIds` (seed 0): the audited writes
-//! take theirs from the request's generator, the bare writers and the
-//! source write from the journey's calls of the same generator; every time
-//! comes from the fixed clock [`at`], so two runs give the same transcript
-//! ([`two_runs_give_byte_identical_transcripts`]); the golden test
+//! The IDs are the service's, from `SequentialIds` given to the mirror, the
+//! socket and the listener, and their clocks are fixed, so two runs give the
+//! same transcript ([`two_runs_give_byte_identical_transcripts`]); the one
+//! random value, the `instance_id` the start generates, is shown as `ID`,
+//! and no time, path, address or tenant `secret_namespace` is shown. The golden test
 //! ([`the_transcript_matches_its_golden`]) compares with
 //! `tests/demo/golden/m1a/m1a-1.jsonl` (`runner::finish`).
 //!
-//! Not shown: library level only, so not the bootstrap on the
-//! deployment-local socket as raw JSON lines (`demo::m1a_5` drives that
-//! socket for recovery), the served form (the admin listener and its routes;
-//! this journey calls the library), the presented key's canonicalization
-//! (S7), the remote mTLS client (S9) and the workstation binary's admin
-//! commands (T13.3); the audited tenant create (`admin::create_tenant`,
-//! served by `POST /admin/v1/tenants`), the audited binding create
-//! (`admin::create_principal_binding`) and the audited operator enrollment
-//! (`admin::enroll_operator`, which `security::a48` drives; the
-//! `trust_admin` here comes from the bare writers); a keyset (the trust
-//! source alone is shown); and an audit event list (no audit read exists).
+//! Not shown: the bootstrap's raw JSON lines (`demo::m1a_5` drives that
+//! socket for recovery), a keyset (the trust source alone is shown), the
+//! second-approver flow (`demo::m1a_4`) and an audit event list (no audit
+//! read exists).
 
-use std::fmt::Debug;
+use serde_json::{Value, json};
 
-use skyoauth_scenarios::pg::TestDb;
-use skyoauth_service::admin::{
-    self, AssignmentCreate, Audited, EgressEntryCreate, PrincipalCreate, ResourceServerCreate,
-    ServiceCreate,
+use super::helpers::{PIPELINE_SUB, unchanged_line};
+use super::m1a_1_installation::{
+    Installation, SECURITY_ADMIN, TRUST_ADMIN, Written, assert_written, hex, line,
+    security_admin_actor, shown, text,
 };
-use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
-use skyoauth_service::operation::{Gated, Submission};
-use skyoauth_service::persistence::{
-    PgPool,
-    registry::{
-        self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose, GrantMode, JsonObject,
-        NewTenant, Profile, RegistryError, Status, TrustSourceKind, bootstrap_instance,
-    },
-};
-use skyoauth_service::trust::{SourceWriteError, submit_create_source};
-
-use super::helpers::{
-    TRUST_ANCHOR, at, binding_input, committed, grant_input, new_id, operator, request, strings,
-    unchanged_line,
-};
-use super::m1a_9::{on_demand_source, test_recovery_public_key};
+use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
 use crate::security::ledger::{audit_head, ledger};
-use crate::security::source_rows::stored;
-use crate::security::wire_fixture::key;
+use crate::security::tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF};
 
 /// The journey's ids and title (§6.1, §6.2).
 pub(super) static JOURNEY: Journey = Journey {
@@ -140,12 +91,6 @@ pub(super) static JOURNEY: Journey = Journey {
     title: "Provision an empty installation with no SQL",
 };
 
-/// The instance's ID, a UUIDv7 (IR-057); not shown.
-const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000001";
-/// The seeds of the operators' keys (`security::wire_fixture::key`): the
-/// bootstrapped `security_admin` and the tenant's `trust_admin`.
-const FIRST: u8 = 0x11;
-const TRUST: u8 = 0x12;
 /// The names the journey gives its objects.
 const TENANT: &str = "example";
 const SERVER_NAME: &str = "deploy";
@@ -154,6 +99,11 @@ const WORKLOAD: &str = "release-pipeline";
 const SERVICE: &str = "deploy-api";
 const BINDING: &str = "release-deploy";
 const GRANT: &str = "release-to-deploy";
+/// The trust source's issuer, discovery document and accepted audience.
+const SOURCE: &str = "ci";
+const ISSUER: &str = "https://ci.example";
+const DISCOVERY: &str = "https://ci.example/.well-known/openid-configuration";
+const SOURCE_AUDIENCE: &str = "https://api.example";
 /// The tables the migrations alone fill (the migration ledger, the schema
 /// row, the audit chain's head at sequence 0 and the audit sink's cursor),
 /// byte-wise: every other table of a fresh database is empty.
@@ -164,120 +114,27 @@ const MIGRATION_ROWS: [&str; 4] = [
     "schema_info",
 ];
 
-/// An audited write's event as a transcript shows it, after asserting that
-/// it records `action` on `object_id` at `revision`, outcome `outcome`.
-#[track_caller]
-fn event_line<T>(
-    audited: &Audited<T>,
-    action: &str,
-    object_id: &str,
-    revision: i64,
-    outcome: &str,
-) -> String {
-    let event = &audited.event;
-    assert!(
-        event.action == action
-            && event.object_id == object_id
-            && event.new_revision == Some(revision)
-            && event.outcome == outcome,
-        "{action} of {object_id}: another event"
-    );
-    format!(
-        "  event {}: {}, sequence {}, outcome {}",
-        event.id,
-        event.action,
-        count(event.sequence),
-        event.outcome
-    )
-}
-
-/// The line of one object read back: `shown`, after asserting that its
-/// reader's `read` equals the row its write returned.
-#[track_caller]
-fn read_back<T: PartialEq + Debug>(
-    what: &str,
-    read: Result<T, RegistryError>,
-    written: &T,
-    shown: String,
-) -> String {
-    let read = read.unwrap_or_else(|err| panic!("{what}: not read back: {err:?}"));
-    assert!(
-        read == *written,
-        "{what}: read back {read:?}, but written {written:?}"
-    );
-    format!("{shown}: as written")
-}
-
-/// The lines of the operator `admin_id` (`role`, as the transcript names
-/// it) read back, after asserting that its identity is enabled and its
-/// credential `credential_id` belongs to it, holds `key` under
-/// [`TRUST_ANCHOR`], is enabled and is not revoked.
-async fn operator_lines(
-    pool: &PgPool,
-    role: &str,
-    admin_id: &str,
-    credential_id: &str,
-    key: &str,
-) -> [String; 2] {
-    let identity = registry::get_admin_identity(pool, admin_id)
-        .await
-        .unwrap_or_else(|err| panic!("the {role}: not read back: {err:?}"));
-    assert!(
-        identity.id == admin_id && identity.status == Status::Enabled,
-        "the {role}: {identity:?}"
-    );
-    let credential = registry::get_admin_credential(pool, credential_id)
-        .await
-        .unwrap_or_else(|err| panic!("the {role}'s credential: not read back: {err:?}"));
-    assert!(
-        (
-            credential.id.as_str(),
-            credential.admin_id.as_str(),
-            credential.public_identity.as_str(),
-            credential.trust_anchor_ref.as_str(),
-            credential.status,
-            credential.revoked_at,
-        ) == (
-            credential_id,
-            admin_id,
-            key,
-            TRUST_ANCHOR,
-            Status::Enabled,
-            None
-        ),
-        "the {role}'s credential was not written as requested: {credential:?}"
-    );
-    [
-        format!("{role} {admin_id}: {}", identity.status.as_str()),
-        format!(
-            "  credential {credential_id}: its key, {}, {}, not revoked: as written",
-            credential.trust_anchor_ref,
-            credential.status.as_str()
-        ),
-    ]
-}
-
-/// Runs the journey on `pool` (a fresh test database) and returns its
-/// transcript. Panics on any outcome the journey does not expect.
-async fn journey(pool: &PgPool) -> Transcript {
-    let ids = SequentialIds::new();
+/// Runs the journey on `installation` and returns its transcript. Panics on
+/// any outcome the journey does not expect.
+async fn journey(installation: &mut Installation) -> Transcript {
     let mut t = Transcript::new(&JOURNEY);
+    let mut written: Vec<Written> = Vec::new();
     t.caption(
-        "No SQL: each object through a library write, its ID generated, read back; the chain read at library level only",
+        "No SQL: the built operator CLI against the service's socket and admin listener, each object read back",
     );
     t.note(
-        "Captioned library calls on a fresh test database: no psql, no SQL by the viewer\n\
-         Library level only: library calls, not requests to the admin listener;\n\
-         the bootstrap is the library call, not the local socket\n\
-         Each object is read back with its get_* reader, and the audit chain is verified at \
-         library level only:\nno audit read is served or listed yet (the served audit read \
-         blocks M1a-7)",
+        "operator: the built workstation CLI, its commands shown without --json and their connection\n\
+         flags: --socket and --service-uid on the socket; --endpoint, --server-name, --instance-id,\n\
+         --ca, --cert and --key on the admin listener (mutual TLS, committed TEST-ONLY certificates)\n\
+         ID stands for an ID printed above\n\
+         No audit read is served or listed yet (it blocks M1a-7): the chain is verified by a\n\
+         library call",
     );
 
     // 1. The empty database.
     t.caption("An empty database: no instance, no operator, no tenant, an empty audit chain");
     t.command("registry::get_recovery_state(), registry::verify_audit_chain()");
-    let empty = ledger(pool).await;
+    let empty = ledger(installation.pool()).await;
     let filled: Vec<&str> = empty
         .tables
         .iter()
@@ -288,8 +145,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         filled == MIGRATION_ROWS,
         "rows before the journey: {filled:?}"
     );
-    let state = registry::get_recovery_state(pool).await.unwrap();
-    assert!(state.is_none(), "a recovery state before the bootstrap");
+    assert!(installation.recovery_state().await.is_none());
     assert!(empty.head == 0, "audit events before the journey");
     t.output(&[
         "recovery state: none (bootstrap open)".to_string(),
@@ -305,929 +161,704 @@ async fn journey(pool: &PgPool) -> Transcript {
         ),
     ]);
 
-    // 2. The bootstrap.
-    t.caption(
-        "Bootstrap: the first security_admin and the TEST-ONLY recovery key, in one transaction",
+    // 2. The service's start.
+    t.caption("The service starts: it writes its instance security policy, then serves");
+    t.command("registry::mirror::sync(deployment), the call the server makes at start");
+    let instance_id = installation.start().await;
+    let policy_events = installation.events_after(0).await;
+    assert_eq!(
+        policy_events.len(),
+        1,
+        "the start's events: {policy_events:?}"
     );
-    let (first, first_credential, first_binding, bootstrap_event) = (
-        new_id(&ids, IdKind::AdminIdentity),
-        new_id(&ids, IdKind::AdminCredential),
-        new_id(&ids, IdKind::AdminRoleBinding),
-        new_id(&ids, IdKind::AuditEvent),
+    assert_eq!(policy_events[0].action, "instance_security_policy.create");
+    let policy = installation.policy().await;
+    assert_eq!(
+        (
+            policy.instance_id.as_str(),
+            policy.widening_second_approver,
+            policy.single_actor_mode,
+            policy.revision
+        ),
+        (instance_id.as_str(), false, false, 1)
     );
-    t.note(
-        "A test-only input: BootstrapRequest takes the key's identity string, not a DER SPKI\n\
-         The audited enrollment with a real DER key builder is a tasks row, not built here",
+    t.output(&[
+        "instance_id: a new UUIDv7, random, so shown as ID below",
+        "widening_second_approver: off: a widening write, acknowledged, applies at once",
+    ]);
+
+    // 3. Status and bootstrap on the socket.
+    t.caption("On the socket: status, then the bootstrap of the first security_admin");
+    t.command("operator status");
+    let status = installation.local("status", &[]);
+    assert!(
+        status.contains(&format!("\ninstance_id: \"{instance_id}\"\n")),
+        "{status}"
     );
-    t.command("registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")");
-    let first_key = key(FIRST);
+    t.note("The members that are null, and the server's time, are left out");
+    t.output(&shown(
+        status
+            .lines()
+            .filter(|line| !line.ends_with(": null") && !line.starts_with("server_time: ")),
+        &instance_id,
+    ));
+
     let recovery_public_key = test_recovery_public_key();
-    let mut transaction = pool.begin().await.unwrap();
-    let bootstrapped = bootstrap_instance(
-        &mut transaction,
-        &BootstrapRequest {
-            instance_id: INSTANCE_ID,
-            admin_id: &first,
-            credential_id: &first_credential,
-            public_identity: &first_key,
-            trust_anchor_ref: TRUST_ANCHOR,
-            binding_id: &first_binding,
-            recovery_public_key: &recovery_public_key,
-            audit_event_id: &bootstrap_event,
-            now: at(0),
-        },
-    )
-    .await
-    .unwrap_or_else(|err| panic!("the bootstrap: {err:?}"));
-    transaction.commit().await.unwrap();
-    assert!(
-        (
-            bootstrapped.instance_id.as_str(),
-            bootstrapped.admin_id.as_str(),
-            bootstrapped.credential_id.as_str(),
-            bootstrapped.binding_id.as_str(),
-            bootstrapped.audit_event.id.as_str(),
-            bootstrapped.recovery_key_epoch,
-        ) == (
-            INSTANCE_ID,
-            first.as_str(),
-            first_credential.as_str(),
-            first_binding.as_str(),
-            bootstrap_event.as_str(),
-            1,
-        ),
-        "the bootstrap wrote other IDs"
+    let key_file = installation.key_file(SECURITY_ADMIN);
+    let recovery = hex(&recovery_public_key);
+    t.note("The recovery key is the public key of the committed TEST-ONLY recovery.test-key.json");
+    t.command(
+        "operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor client_ca --recovery-key HEX",
     );
-    let first_binding_row = registry::get_admin_role_binding(pool, &first_binding)
+    let mark = audit_head(installation.pool()).await;
+    let printed = installation.local(
+        "bootstrap",
+        &[
+            "--instance-id",
+            &instance_id,
+            "--credential-spki",
+            &key_file,
+            "--trust-anchor",
+            CLIENT_CA_REF,
+            "--recovery-key",
+            &recovery,
+        ],
+    );
+    let quoted = |name: &str| {
+        printed
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: \"")))
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("no {name}: {printed}"))
+            .to_owned()
+    };
+    let (first, first_credential, first_binding) = (
+        quoted("admin_id"),
+        quoted("credential_id"),
+        quoted("binding_id"),
+    );
+    let recovery_state = installation
+        .recovery_state()
         .await
-        .unwrap();
-    let policy = registry::get_instance_security_policy(pool).await.unwrap();
-    assert!(!policy.widening_second_approver && !policy.single_actor_mode);
-    let mut events = vec![bootstrapped.audit_event.sequence];
-    t.output(&[
-        format!("security_admin: {first}, credential {first_credential}"),
-        format!(
-            "  role binding {first_binding}: {}, instance scope, revision {}",
-            first_binding_row.role.as_str(),
-            count(first_binding_row.revision)
-        ),
-        format!(
-            "recovery key: the public key of recovery.test-key.json (its seed is never shown), epoch {}",
-            count(bootstrapped.recovery_key_epoch)
-        ),
-        format!(
-            "  event {}: {}, sequence {}",
-            bootstrapped.audit_event.id,
-            bootstrapped.audit_event.action,
-            count(bootstrapped.audit_event.sequence)
-        ),
-        format!(
-            "widening_second_approver: off (revision {}): a widening write applies at once",
-            count(policy.revision)
-        ),
-    ]);
+        .expect("a recovery state after the bootstrap");
+    assert!(
+        recovery_state.instance_id == instance_id
+            && recovery_state.bootstrap_closed
+            && recovery_state.recovery_public_key == recovery_public_key
+            && recovery_state.recovery_key_epoch == 1,
+        "the recovery state was not written as requested"
+    );
+    let bootstrap_events = installation.events_after(mark).await;
+    assert_eq!(
+        bootstrap_events.len(),
+        1,
+        "the bootstrap's events: {bootstrap_events:?}"
+    );
+    t.output(&shown(printed.lines(), &instance_id));
 
-    // 3. The egress allowlist entry.
-    // The source is the shared builder's: its discovery document is the
-    // egress entry's destination.
-    let discovery = on_demand_source("", String::new())
-        .discovery_url
-        .expect("the source's discovery document");
+    // The admin listener's writes, each with its events.
+    let sec = security_admin_actor(&first);
+    let discovery_flags = [
+        "--purpose",
+        "oidc_discovery",
+        "--exact-destination",
+        DISCOVERY,
+        "--status",
+        "enabled",
+        "--acknowledge-widening",
+    ];
+
+    // 4. The security_admin's writes.
     t.caption("The egress allowlist: the source's discovery document, by the security_admin");
-    t.command(format!(
-        "admin::create_egress_entry(oidc_discovery, {discovery})"
-    ));
-    let first_request = |now| request(&first_key, &ids, now);
-    let egress_request = first_request(at(1));
-    let new_entry = EgressEntryCreate {
-        purpose: EgressPurpose::OidcDiscovery,
-        exact_destination: discovery.clone(),
-        status: Status::Enabled,
-    };
-    let outcome = committed(pool, async |tx| {
-        admin::create_egress_entry(tx, &egress_request, &new_entry, true).await
-    })
-    .await;
-    // The gate is off: the create applies at once.
-    let entry = match outcome {
-        Ok(Gated::Applied(entry)) => entry,
-        other => panic!("the egress entry: {other:?}"),
-    };
-    assert!(
-        (
-            entry.row.purpose,
-            &entry.row.exact_destination,
-            entry.row.status
-        ) == (
-            new_entry.purpose,
-            &new_entry.exact_destination,
-            new_entry.status
-        ),
-        "the egress entry was not written as requested"
+    t.note(format!("--exact-destination {DISCOVERY}"));
+    t.command(
+        "operator remote egress-allowlist create --purpose oidc_discovery --status enabled --acknowledge-widening",
     );
-    events.push(entry.event.sequence);
-    t.output(&[
-        format!(
-            "egress entry: {}, {}, revision {}",
-            entry.row.id,
-            entry.row.status.as_str(),
-            count(entry.row.revision)
+    let entry = installation
+        .created(
+            SECURITY_ADMIN,
+            ["egress-allowlist", "create"],
+            &discovery_flags,
+            &sec,
+            &[("egress_allowlist_entry.create", "success_widening")],
+        )
+        .await;
+    assert_written(
+        "the egress entry",
+        &entry,
+        &json!({"purpose": "oidc_discovery", "exact_destination": DISCOVERY, "status": "enabled"}),
+    );
+    t.output(&[line("egress entry", &entry, &["purpose", "status"])]);
+    written.push(Written {
+        what: "egress entry",
+        leaf: SECURITY_ADMIN,
+        words: ["egress-allowlist", "get"],
+        flags: vec!["--entry".into(), text(&entry, "id").into()],
+        object: entry,
+    });
+
+    t.caption("A tenant, by the security_admin: the service chooses its ID and secret_namespace");
+    t.command(format!(
+        "operator remote tenants create --name {TENANT} --status enabled"
+    ));
+    let tenant = installation
+        .created(
+            SECURITY_ADMIN,
+            ["tenants", "create"],
+            &["--name", TENANT, "--status", "enabled"],
+            &sec,
+            &[("tenant.create", "success")],
+        )
+        .await;
+    assert_written(
+        "the tenant",
+        &tenant,
+        &json!({"name": TENANT, "status": "enabled"}),
+    );
+    let tenant_id = text(&tenant, "id").to_owned();
+    t.output(&[line("tenant", &tenant, &["name", "status"])]);
+    written.push(Written {
+        what: "tenant",
+        leaf: SECURITY_ADMIN,
+        words: ["tenants", "get"],
+        flags: vec!["--tenant".into(), tenant_id.clone()],
+        object: tenant,
+    });
+
+    t.caption("The tenant's trust_admin: enrolled with its certificate's key, then bound its role");
+    t.command(
+        "operator remote operators enroll --public-key trust.der --trust-anchor-ref client_ca_2 --acknowledge-widening",
+    );
+    let trust_key_file = installation.key_file(TRUST_ADMIN);
+    let enrolled = installation
+        .created(
+            SECURITY_ADMIN,
+            ["operators", "enroll"],
+            &[
+                "--public-key",
+                &trust_key_file,
+                "--trust-anchor-ref",
+                CLIENT_CA_2_REF,
+                "--acknowledge-widening",
+            ],
+            &sec,
+            &[
+                ("admin_identity.create", "success_widening"),
+                ("admin_credential.create", "success_widening"),
+            ],
+        )
+        .await;
+    let operator = enrolled["operator"].clone();
+    let credential = enrolled["credential"].clone();
+    let trust_admin = text(&operator, "id").to_owned();
+    assert_eq!(text(&operator, "status"), "enabled");
+    assert_eq!(
+        (
+            text(&credential, "admin_id"),
+            text(&credential, "public_identity"),
+            text(&credential, "trust_anchor_ref"),
+            text(&credential, "status"),
+            &credential["revoked_at"]
         ),
-        event_line(
-            &entry,
-            "egress_allowlist_entry.create",
-            &entry.row.id,
-            entry.row.revision,
-            "success_widening",
+        (
+            trust_admin.as_str(),
+            installation.identity(TRUST_ADMIN).as_str(),
+            CLIENT_CA_2_REF,
+            "enabled",
+            &Value::Null
+        ),
+        "the credential: {credential}"
+    );
+    t.output(&[
+        format!("trust_admin: {trust_admin}, status: enabled"),
+        format!(
+            "  credential {}: its key, {CLIENT_CA_2_REF}, enabled, not revoked",
+            text(&credential, "id")
         ),
     ]);
+    let credential_id = text(&credential, "id").to_owned();
+    written.push(Written {
+        what: "trust_admin",
+        leaf: SECURITY_ADMIN,
+        words: ["operators", "get"],
+        flags: vec!["--operator".into(), trust_admin.clone()],
+        object: operator,
+    });
+    written.push(Written {
+        what: "trust_admin's credential",
+        leaf: SECURITY_ADMIN,
+        words: ["credentials", "get"],
+        flags: vec![
+            "--operator".into(),
+            trust_admin.clone(),
+            "--credential".into(),
+            credential_id,
+        ],
+        object: credential,
+    });
 
-    // 4. The tenant and its trust_admin.
-    t.caption("A tenant and its trust_admin: the bare writers, as M1a-2 and M1a-3 write theirs");
-    t.note(
-        "The bare tenant writer: a fixed secret_namespace, not the generated one of POST /admin/v1/tenants\n\
-         The bare operator writers: identity, credential and role binding, with no audit event",
+    t.command(
+        "operator remote operator-roles create --operator ID --role trust_admin --tenant ID --acknowledge-widening",
     );
-    t.command(format!(
-        "registry::test_support::create_tenant(name: \"{TENANT}\")"
-    ));
-    let new_tenant = NewTenant {
-        id: new_id(&ids, IdKind::Tenant),
-        name: TENANT.into(),
-        secret_namespace: format!("ns_{TENANT}"),
-        status: Status::Enabled,
-    };
-    let tenant = registry::test_support::create_tenant(pool, &new_tenant)
-        .await
-        .unwrap_or_else(|err| panic!("the tenant: {err:?}"));
-    assert!(
-        (
-            &tenant.id,
-            &tenant.name,
-            &tenant.secret_namespace,
-            tenant.status
-        ) == (
-            &new_tenant.id,
-            &new_tenant.name,
-            &new_tenant.secret_namespace,
-            new_tenant.status
-        ),
-        "the tenant was not written as requested"
+    let binding = installation
+        .created(
+            SECURITY_ADMIN,
+            ["operator-roles", "create"],
+            &[
+                "--operator",
+                &trust_admin,
+                "--role",
+                "trust_admin",
+                "--tenant",
+                &tenant_id,
+                "--acknowledge-widening",
+            ],
+            &sec,
+            &[("admin_role_binding.create", "success_widening")],
+        )
+        .await;
+    assert_written(
+        "the role binding",
+        &binding,
+        &json!({"admin_id": trust_admin, "role": "trust_admin", "tenant_id": tenant_id,
+                "status": "enabled"}),
     );
-    t.output(&[format!(
-        "tenant: {}, {}, {}, revision {}",
-        tenant.id,
-        tenant.name,
-        tenant.status.as_str(),
-        count(tenant.revision)
-    )]);
+    t.output(&[line("role binding", &binding, &["role", "status"])]);
+    written.push(Written {
+        what: "trust_admin's role binding",
+        leaf: SECURITY_ADMIN,
+        words: ["operator-roles", "get"],
+        flags: vec!["--binding".into(), text(&binding, "id").into()],
+        object: binding,
+    });
 
-    t.command("registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of the tenant)");
-    let (trust_admin, trust_binding, trust_credential) =
-        operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant.id)).await;
-    let trust_key = key(TRUST);
-    let trust_binding_row = registry::get_admin_role_binding(pool, &trust_binding)
-        .await
-        .unwrap();
-    t.output(&[
-        format!("trust_admin: {trust_admin}, credential {trust_credential}"),
-        format!(
-            "  role binding {trust_binding} in the tenant, revision {}",
-            count(trust_binding_row.revision)
-        ),
-    ]);
-
-    // 5. The audience.
     t.caption(
         "An audience: a resource server and its assignment to the tenant, by the security_admin",
     );
-    t.command(format!(
-        "admin::create_resource_server(\"{SERVER_NAME}\", audience: {AUDIENCE}, profiles: wif, scopes: read)"
+    let server_body = json!({
+        "audience": AUDIENCE, "name": SERVER_NAME, "allowed_profiles": ["wif"],
+        "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+    });
+    t.note(format!(
+        "server.json: name {SERVER_NAME}, audience {AUDIENCE}, profiles wif, scopes read"
     ));
-    let server_request = first_request(at(2));
-    let new_server = ResourceServerCreate {
-        audience: AUDIENCE.into(),
-        name: SERVER_NAME.into(),
-        allowed_profiles: vec![Profile::Wif],
-        scopes: strings(&["read"]),
-        constraint_versions: vec![],
-        status: Status::Enabled,
-    };
-    let server = committed(pool, async |tx| {
-        admin::create_resource_server(tx, &server_request, &new_server).await
-    })
-    .await
-    .unwrap_or_else(|err| panic!("the resource server: {err:?}"));
-    assert!(
-        (
-            &server.row.audience,
-            &server.row.name,
-            &server.row.allowed_profiles,
-            &server.row.scopes,
-            server.row.status
-        ) == (
-            &new_server.audience,
-            &new_server.name,
-            &new_server.allowed_profiles,
-            &new_server.scopes,
-            new_server.status
-        ),
-        "the resource server was not written as requested"
-    );
-    events.push(server.event.sequence);
-    let audience = server.row.id.clone();
-    t.output(&[
-        format!(
-            "resource server: {audience}, {}, revision {}",
-            server.row.audience,
-            count(server.row.revision)
-        ),
-        event_line(
-            &server,
-            "resource_server.create",
-            &audience,
-            server.row.revision,
-            "success",
-        ),
-    ]);
+    t.command("operator remote resource-servers create --body server.json");
+    let server_file = installation.body_file("server.json", &server_body);
+    let server = installation
+        .created(
+            SECURITY_ADMIN,
+            ["resource-servers", "create"],
+            &["--body", &server_file],
+            &sec,
+            &[("resource_server.create", "success")],
+        )
+        .await;
+    assert_written("the resource server", &server, &server_body);
+    let audience = text(&server, "id").to_owned();
+    t.output(&[line("resource server", &server, &["audience", "status"])]);
+    written.push(Written {
+        what: "resource server",
+        leaf: SECURITY_ADMIN,
+        words: ["resource-servers", "get"],
+        flags: vec!["--resource-server".into(), audience.clone()],
+        object: server,
+    });
 
+    let assignment_body = json!({
+        "tenant_id": tenant_id, "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
+        "constraint_versions": [], "status": "enabled",
+    });
+    t.note("assignment.json: the tenant, profiles wif, scopes read");
     t.command(
-        "admin::create_audience_tenant_assignment(the resource server, the tenant, wif, read)",
+        "operator remote tenant-assignments create --resource-server ID --body assignment.json",
     );
-    let assignment_request = first_request(at(3));
-    let new_assignment = AssignmentCreate {
-        resource_server_id: audience.clone(),
-        tenant_id: tenant.id.clone(),
-        allowed_profiles: vec![Profile::Wif],
-        allowed_scopes: strings(&["read"]),
-        constraint_versions: vec![],
-        status: Status::Enabled,
-    };
-    let assignment = committed(pool, async |tx| {
-        admin::create_audience_tenant_assignment(tx, &assignment_request, &new_assignment).await
-    })
-    .await
-    .unwrap_or_else(|err| panic!("the assignment: {err:?}"));
-    assert!(
-        (
-            &assignment.row.resource_server_id,
-            &assignment.row.tenant_id,
-            &assignment.row.allowed_profiles,
-            &assignment.row.allowed_scopes,
-            assignment.row.status
-        ) == (
-            &new_assignment.resource_server_id,
-            &new_assignment.tenant_id,
-            &new_assignment.allowed_profiles,
-            &new_assignment.allowed_scopes,
-            new_assignment.status
-        ),
-        "the assignment was not written as requested"
-    );
-    events.push(assignment.event.sequence);
-    t.output(&[
-        format!(
-            "assignment: {}, revision {}",
-            assignment.row.id,
-            count(assignment.row.revision)
-        ),
-        event_line(
-            &assignment,
-            "audience_tenant_assignment.create",
-            &assignment.row.id,
-            assignment.row.revision,
-            "success",
-        ),
-    ]);
+    let assignment_file = installation.body_file("assignment.json", &assignment_body);
+    let assignment = installation
+        .created(
+            SECURITY_ADMIN,
+            ["tenant-assignments", "create"],
+            &["--resource-server", &audience, "--body", &assignment_file],
+            &sec,
+            &[("audience_tenant_assignment.create", "success")],
+        )
+        .await;
+    assert_written("the assignment", &assignment, &assignment_body);
+    assert_eq!(text(&assignment, "resource_server_id"), audience);
+    t.output(&[line("assignment", &assignment, &["status"])]);
+    written.push(Written {
+        what: "assignment",
+        leaf: SECURITY_ADMIN,
+        words: ["tenant-assignments", "get"],
+        flags: vec![
+            "--resource-server".into(),
+            audience.clone(),
+            "--assignment".into(),
+            text(&assignment, "id").into(),
+        ],
+        object: assignment,
+    });
 
-    // 6. The workload and the service.
+    // 5. The trust_admin's writes.
+    let trust = security_admin_actor(&trust_admin);
     t.caption("The tenant's trust_admin: a workload, and a service on the audience");
     t.command(format!(
-        "admin::create_workload_principal(the tenant, \"{WORKLOAD}\")"
+        "operator remote principals create --tenant ID --name {WORKLOAD} --status enabled"
     ));
-    let workload_request = request(&trust_key, &ids, at(4));
-    let new_workload = PrincipalCreate {
-        name: WORKLOAD.into(),
-        status: Status::Enabled,
-    };
-    let workload = committed(pool, async |tx| {
-        admin::create_workload_principal(tx, &workload_request, &tenant.id, &new_workload).await
-    })
-    .await
-    .unwrap_or_else(|err| panic!("the workload: {err:?}"));
-    assert!(
-        (
-            &workload.row.tenant_id,
-            &workload.row.name,
-            workload.row.kind.as_str(),
-            workload.row.status
-        ) == (
-            &tenant.id,
-            &new_workload.name,
-            "workload",
-            new_workload.status
-        ),
-        "the workload was not written as requested"
+    let workload = installation
+        .created(
+            TRUST_ADMIN,
+            ["principals", "create"],
+            &[
+                "--tenant", &tenant_id, "--name", WORKLOAD, "--status", "enabled",
+            ],
+            &trust,
+            &[("principal.create", "success")],
+        )
+        .await;
+    assert_written(
+        "the workload",
+        &workload,
+        &json!({"tenant_id": tenant_id, "name": WORKLOAD, "kind": "workload", "status": "enabled"}),
     );
-    events.push(workload.event.sequence);
-    t.output(&[
-        format!(
-            "workload principal: {}, {}, revision {}",
-            workload.row.id,
-            workload.row.name,
-            count(workload.row.revision)
-        ),
-        event_line(
-            &workload,
-            "principal.create",
-            &workload.row.id,
-            workload.row.revision,
-            "success",
-        ),
-    ]);
+    let workload_id = text(&workload, "id").to_owned();
+    t.output(&[line("workload principal", &workload, &["name", "kind"])]);
+    written.push(Written {
+        what: "workload principal",
+        leaf: TRUST_ADMIN,
+        words: ["principals", "get"],
+        flags: vec![
+            "--tenant".into(),
+            tenant_id.clone(),
+            "--principal".into(),
+            workload_id.clone(),
+        ],
+        object: workload,
+    });
 
-    t.command(format!(
-        "admin::create_service_principal(the tenant, \"{SERVICE}\", audience: the resource server, scopes: read)"
+    let service_body = json!({
+        "name": SERVICE, "max_scopes": ["read"], "max_resource_constraints": {},
+        "resource_server_ids": [audience], "status": "enabled",
+    });
+    t.note(format!(
+        "service.json: name {SERVICE}, scopes read, the resource server"
     ));
-    let service_request = request(&trust_key, &ids, at(5));
-    let new_service = ServiceCreate {
-        name: SERVICE.into(),
-        max_scopes: strings(&["read"]),
-        max_resource_constraints: JsonObject::new(),
-        resource_server_ids: vec![audience.clone()],
-        status: Status::Enabled,
-    };
-    let service = committed(pool, async |tx| {
-        admin::create_service_principal(tx, &service_request, &tenant.id, &new_service).await
-    })
-    .await
-    .unwrap_or_else(|err| panic!("the service: {err:?}"));
-    let (principal, identity) = (&service.principal, &service.identity);
-    assert!(
-        principal.row.id == identity.row.id
-            && principal.row.kind.as_str() == "service"
-            && (
-                &principal.row.tenant_id,
-                &principal.row.name,
-                principal.row.status
-            ) == (&tenant.id, &new_service.name, new_service.status)
-            && (
-                &identity.row.tenant_id,
-                &identity.row.name,
-                &identity.row.max_scopes,
-                &identity.row.max_resource_constraints,
-                &identity.row.resource_server_ids,
-                identity.row.status
-            ) == (
-                &tenant.id,
-                &new_service.name,
-                &new_service.max_scopes,
-                &new_service.max_resource_constraints,
-                &new_service.resource_server_ids,
-                new_service.status
-            ),
-        "the service was not written as requested"
-    );
-    events.extend([principal.event.sequence, identity.event.sequence]);
+    t.command("operator remote services create --tenant ID --body service.json");
+    let service_file = installation.body_file("service.json", &service_body);
+    let service = installation
+        .created(
+            TRUST_ADMIN,
+            ["services", "create"],
+            &["--tenant", &tenant_id, "--body", &service_file],
+            &trust,
+            &[
+                ("principal.create", "success"),
+                ("service_identity.create", "success"),
+            ],
+        )
+        .await;
+    assert_written("the service", &service, &service_body);
+    let service_id = text(&service, "id").to_owned();
     t.output(&[
-        format!(
-            "service principal and identity: {} (one ID), {}, revisions {} and {}",
-            identity.row.id,
-            identity.row.name,
-            count(principal.row.revision),
-            count(identity.row.revision)
+        line(
+            "service principal and identity (one ID)",
+            &service,
+            &["name"],
         ),
-        event_line(
-            principal,
-            "principal.create",
-            &principal.row.id,
-            principal.row.revision,
-            "success",
-        ),
-        event_line(
-            identity,
-            "service_identity.create",
-            &identity.row.id,
-            identity.row.revision,
-            "success",
-        ),
+        format!("  audience: {audience}"),
     ]);
+    written.push(Written {
+        what: "service identity",
+        leaf: TRUST_ADMIN,
+        words: ["services", "get"],
+        flags: vec![
+            "--tenant".into(),
+            tenant_id.clone(),
+            "--service".into(),
+            service_id.clone(),
+        ],
+        object: service,
+    });
 
-    // 7. The trust source: a missing role, then its trust_admin.
     t.caption("A trust source: the security_admin holds no trust_admin binding in the tenant, so is refused");
     t.note(
         "A missing role (A48: missing roles deny); roles do not inherit\n\
          demo::m1a_6 shows the full set of refusals",
     );
-    let new_source = on_demand_source(&tenant.id, new_id(&ids, IdKind::TrustSource));
-    // The commands below name these fields: they are asserted, not taken on
-    // trust from the shared builder.
-    assert!(
-        new_source.name == "ci"
-            && matches!(new_source.kind, TrustSourceKind::OidcDiscovery)
-            && matches!(new_source.assertion_profile, AssertionProfile::OnDemandJwt)
-            && new_source.discovery_url.as_deref() == Some(discovery.as_str()),
-        "the command text names a \"ci\" oidc_discovery, on_demand_jwt source"
-    );
-    let before = ledger(pool).await;
-    t.command(
-        "trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the security_admin",
-    );
-    let (operation, event) = (
-        new_id(&ids, IdKind::AdministrativeOperation),
-        new_id(&ids, IdKind::AuditEvent),
-    );
-    let submission = Submission {
-        public_identity: &first_key,
-        acknowledge_widening: true,
-        operation_id: &operation,
-        event_id: &event,
-        now: at(6),
-    };
-    let outcome = committed(pool, async |tx| {
-        submit_create_source(tx, &submission, &new_source).await
-    })
-    .await;
-    let shown = match &outcome {
-        Err(SourceWriteError::Unauthorized) => "refused: SourceWriteError::Unauthorized",
-        Ok(_) => "applied",
-        Err(_) => "refused: another source write error",
-    };
-    assert!(
-        shown == "refused: SourceWriteError::Unauthorized",
-        "the source by the security_admin: {outcome:?}"
-    );
-    t.output(&[
-        shown.to_string(),
-        unchanged_line(pool, "the source by the security_admin", &before).await,
-    ]);
-
-    t.caption(
-        "The same source by the tenant's trust_admin: applied, with the ID the journey generated",
-    );
-    t.command(
-        "trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the trust_admin",
-    );
-    let (operation, event) = (
-        new_id(&ids, IdKind::AdministrativeOperation),
-        new_id(&ids, IdKind::AuditEvent),
-    );
-    let submission = Submission {
-        public_identity: &trust_key,
-        acknowledge_widening: true,
-        operation_id: &operation,
-        event_id: &event,
-        now: at(7),
-    };
-    let head = audit_head(pool).await;
-    let outcome = committed(pool, async |tx| {
-        submit_create_source(tx, &submission, &new_source).await
-    })
-    .await;
-    let source = match outcome {
-        Ok(Gated::Applied(row)) => row,
-        other => panic!("the source by the trust_admin: {other:?}"),
-    };
-    assert!(
-        source == stored(&new_source, 1),
-        "the source was not written as requested"
-    );
-    let source_head = audit_head(pool).await;
-    assert!(
-        source_head == head + 1,
-        "the source write appended {} events",
-        source_head - head
-    );
-    events.push(source_head);
-    t.output(&[
-        format!(
-            "trust source: {}, {}, {}, {}, revision {}",
-            source.id,
-            source.name,
-            source.kind.as_str(),
-            source.assertion_profile.as_str(),
-            count(source.revision)
-        ),
-        format!(
-            "  one event appended (the write returns its row, not its event); chain intact, last sequence {}",
-            count(source_head)
-        ),
-    ]);
-
-    // 8. The binding and the grant.
-    t.caption(
-        "A grant: release-pipeline to deploy-api on the audience, through the S3b grant write",
-    );
-    t.note("This demo seeds bindings through the bare registry writer and skips the audited admin path");
-    t.command(format!(
-        "registry::test_support::create_principal_binding(\"{BINDING}\", {WORKLOAD} on ci)"
+    let source_body = json!({
+        "name": SOURCE, "kind": "oidc_discovery", "exact_issuer": ISSUER,
+        "discovery_url": DISCOVERY, "jwks_keyset_id": null, "token_review_endpoint": null,
+        "ca_bundle_ref": null, "ca_fingerprint": null, "reviewer_credential_ref": null,
+        "review_timeout_ms": null, "audiences": [SOURCE_AUDIENCE], "algorithms": ["RS256"],
+        "proof_bounds": {"max_ttl_s": 600}, "assertion_profile": "on_demand_jwt",
+        "stale_revocation_acknowledged": null, "replay_mode": "single_use",
+        "status": "enabled",
+    });
+    let source_command = "operator remote trust-sources create --tenant ID --body source.json --acknowledge-widening";
+    let source_file = installation.body_file("source.json", &source_body);
+    let source_flags = [
+        "--tenant",
+        tenant_id.as_str(),
+        "--body",
+        source_file.as_str(),
+        "--acknowledge-widening",
+    ];
+    let before = ledger(installation.pool()).await;
+    t.note(format!(
+        "source.json: {SOURCE}, oidc_discovery, on_demand_jwt, issuer {ISSUER}"
     ));
-    let new_binding = binding_input(
-        &tenant.id,
-        new_id(&ids, IdKind::PrincipalBinding),
-        BINDING,
-        &source.id,
-        &workload.row.id,
+    t.command(source_command);
+    let refusal = installation.refused(
+        SECURITY_ADMIN,
+        ["trust-sources", "create"],
+        &source_flags,
+        "forbidden",
     );
-    let binding = registry::test_support::create_principal_binding(pool, &new_binding)
-        .await
-        .unwrap_or_else(|err| panic!("the binding: {err:?}"));
-    assert!(
-        (
-            &binding.id,
-            &binding.tenant_id,
-            &binding.name,
-            &binding.trust_source_id,
-            binding.profile,
-            &binding.claim_match_policy,
-            &binding.workload_principal_id,
-            binding.status
-        ) == (
-            &new_binding.id,
-            &new_binding.tenant_id,
-            &new_binding.name,
-            &new_binding.trust_source_id,
-            new_binding.profile,
-            &new_binding.claim_match_policy,
-            &new_binding.workload_principal_id,
-            new_binding.status
-        ),
-        "the binding was not written as requested"
-    );
-    t.output(&[format!(
-        "binding: {}, {}, {}, revision {}",
-        binding.id,
-        binding.name,
-        binding.profile.as_str(),
-        count(binding.revision)
-    )]);
-
-    t.command(format!(
-        "admin::create_service_grant(the tenant, \"{GRANT}\", delegation to {SERVICE}, the audience, scope read)"
-    ));
-    let grant_request = request(&trust_key, &ids, at(8));
-    let new_grant = grant_input(
-        GRANT,
-        GrantMode::Delegation,
-        &workload.row.id,
-        Some(&identity.row.id),
-        &[&binding.id],
-        &audience,
-    );
-    let outcome = committed(pool, async |tx| {
-        admin::create_service_grant(tx, &grant_request, &tenant.id, &new_grant, true).await
-    })
-    .await;
-    // The gate is off: the create applies at once.
-    let grant = match outcome {
-        Ok(Gated::Applied(grant)) => grant,
-        other => panic!("the grant: {other:?}"),
-    };
-    let row = &grant.row;
-    assert!(
-        (
-            &row.tenant_id,
-            &row.name,
-            &row.actor_principal_id,
-            &row.target_service_id,
-            row.mode,
-            &row.allowed_binding_ids,
-            &row.resource_server_ids,
-        ) == (
-            &tenant.id,
-            &new_grant.name,
-            &new_grant.actor_principal_id,
-            &new_grant.target_service_id,
-            new_grant.mode,
-            &new_grant.allowed_binding_ids,
-            &new_grant.resource_server_ids,
-        ) && (
-            &row.scopes,
-            &row.default_scopes,
-            &row.resource_constraints,
-            row.max_ttl,
-            row.status,
-            row.activation_state,
-        ) == (
-            &new_grant.scopes,
-            &new_grant.default_scopes,
-            &new_grant.resource_constraints,
-            new_grant.max_ttl,
-            new_grant.status,
-            new_grant.activation_state,
-        ),
-        "the grant was not written as requested"
-    );
-    assert_eq!(
-        row.scopes,
-        strings(&["read"]),
-        "the grant's scopes are not exactly [\"read\"]"
-    );
-    events.push(grant.event.sequence);
-    t.output(&[
-        format!(
-            "grant: {}, {}, {}, revision {}",
-            row.id,
-            row.name,
-            row.mode.as_str(),
-            count(row.revision)
-        ),
-        event_line(
-            &grant,
-            "service_grant.create",
-            &row.id,
-            row.revision,
-            "success_widening",
-        ),
-    ]);
-
-    // 9. The read-back.
-    t.caption(
-        "Read back: each object through its get_* reader, equal to the row its write returned",
-    );
-    t.note("Library reads of the rows: no audit event list is read (no audit read exists yet)");
-    t.command(
-        "registry::get_admin_identity, _admin_credential, _admin_role_binding, get_recovery_state, \
-         get_instance_security_policy",
-    );
-    let mut lines = operator_lines(
-        pool,
-        "security_admin",
-        &first,
-        &first_credential,
-        &first_key,
-    )
-    .await
-    .to_vec();
-    lines.extend(
-        operator_lines(
-            pool,
-            "trust_admin",
-            &trust_admin,
-            &trust_credential,
-            &trust_key,
+    // The binary's own name is cut to the `operator` the commands use.
+    let mut lines: Vec<String> = refusal
+        .lines()
+        .map(|line| {
+            line.strip_prefix("skyoauth-")
+                .unwrap_or_else(|| panic!("a line not of the binary: {line}"))
+                .to_owned()
+        })
+        .collect();
+    lines.push(
+        unchanged_line(
+            installation.pool(),
+            "the source by the security_admin",
+            &before,
         )
         .await,
     );
-    // (what, the role binding, its admin, its role, its tenant)
-    let bindings: [(&str, &str, &str, AdminRole, Option<&str>); 2] = [
+    t.output(&lines);
+
+    t.caption("The same source by the tenant's trust_admin: applied");
+    t.command(source_command);
+    let source = installation
+        .created(
+            TRUST_ADMIN,
+            ["trust-sources", "create"],
+            &source_flags,
+            &trust,
+            &[("trust_source.create", "success_widening")],
+        )
+        .await;
+    assert_written("the source", &source, &source_body);
+    let source_id = text(&source, "id").to_owned();
+    t.output(&[
+        line("trust source", &source, &["name", "kind"]),
+        format!(
+            "  assertion_profile: {}",
+            text(&source, "assertion_profile")
+        ),
+    ]);
+    written.push(Written {
+        what: "trust source",
+        leaf: TRUST_ADMIN,
+        words: ["trust-sources", "get"],
+        flags: vec![
+            "--tenant".into(),
+            tenant_id.clone(),
+            "--source".into(),
+            source_id.clone(),
+        ],
+        object: source,
+    });
+
+    t.caption("A binding of the workload on the source, then a delegation grant to the service");
+    let binding_body = json!({
+        "name": BINDING, "trust_source_id": source_id, "profile": "generic_production",
+        "claim_match_policy": {"sub": PIPELINE_SUB}, "workload_principal_id": workload_id,
+        "status": "enabled",
+    });
+    t.note(format!(
+        "binding.json: {BINDING}, {WORKLOAD} on {SOURCE}, sub {PIPELINE_SUB}"
+    ));
+    t.command(
+        "operator remote bindings create --tenant ID --body binding.json --acknowledge-widening",
+    );
+    let binding_file = installation.body_file("binding.json", &binding_body);
+    let binding = installation
+        .created(
+            TRUST_ADMIN,
+            ["bindings", "create"],
+            &[
+                "--tenant",
+                &tenant_id,
+                "--body",
+                &binding_file,
+                "--acknowledge-widening",
+            ],
+            &trust,
+            &[("principal_binding.create", "success_widening")],
+        )
+        .await;
+    assert_written("the binding", &binding, &binding_body);
+    let binding_id = text(&binding, "id").to_owned();
+    t.output(&[line("binding", &binding, &["name", "profile"])]);
+    written.push(Written {
+        what: "binding",
+        leaf: TRUST_ADMIN,
+        words: ["bindings", "get"],
+        flags: vec![
+            "--tenant".into(),
+            tenant_id.clone(),
+            "--binding".into(),
+            binding_id.clone(),
+        ],
+        object: binding,
+    });
+
+    let grant_body = json!({
+        "name": GRANT, "actor_principal_id": workload_id, "target_service_id": service_id,
+        "mode": "delegation", "scopes": ["read"], "default_scopes": ["read"],
+        "resource_constraints": {}, "max_ttl": 300, "valid_until": null, "status": "enabled",
+        "activation_state": "not_required", "allowed_binding_ids": [binding_id],
+        "resource_server_ids": [audience],
+    });
+    t.note(format!(
+        "grant.json: {GRANT}, delegation, {WORKLOAD} to {SERVICE}, scope read, the binding, the audience"
+    ));
+    t.command("operator remote grants create --tenant ID --body grant.json --acknowledge-widening");
+    let grant_file = installation.body_file("grant.json", &grant_body);
+    let grant = installation
+        .created(
+            TRUST_ADMIN,
+            ["grants", "create"],
+            &[
+                "--tenant",
+                &tenant_id,
+                "--body",
+                &grant_file,
+                "--acknowledge-widening",
+            ],
+            &trust,
+            &[("service_grant.create", "success_widening")],
+        )
+        .await;
+    assert_written("the grant", &grant, &grant_body);
+    t.output(&[
+        line("grant", &grant, &["name", "mode"]),
+        format!("  actor {WORKLOAD}, target {SERVICE}, scope read"),
+        format!("  binding {binding_id}, audience {audience}"),
+    ]);
+    written.push(Written {
+        what: "grant",
+        leaf: TRUST_ADMIN,
+        words: ["grants", "get"],
+        flags: vec![
+            "--tenant".into(),
+            tenant_id.clone(),
+            "--grant".into(),
+            text(&grant, "id").into(),
+        ],
+        object: grant,
+    });
+
+    // 6. The read-back.
+    t.caption("Read back: each object with its remote get, equal to what its write answered");
+    let before = ledger(installation.pool()).await;
+    // The bootstrap's three rows have no write answer: its printed IDs.
+    t.command(
+        "operator remote operators get, credentials get, operator-roles get (the security_admin)",
+    );
+    let mut lines = Vec::new();
+    let read = installation.read(
+        SECURITY_ADMIN,
+        ["operators", "get"],
+        &["--operator", &first],
+    );
+    assert_eq!(
+        (text(&read, "id"), text(&read, "status")),
+        (first.as_str(), "enabled")
+    );
+    lines.push(format!("operators get: security_admin {first}, enabled"));
+    let read = installation.read(
+        SECURITY_ADMIN,
+        ["credentials", "get"],
+        &["--operator", &first, "--credential", &first_credential],
+    );
+    assert_eq!(
         (
-            "the security_admin's binding",
-            &first_binding,
-            &first,
-            AdminRole::SecurityAdmin,
-            None,
+            text(&read, "admin_id"),
+            text(&read, "public_identity"),
+            text(&read, "trust_anchor_ref"),
+            text(&read, "status"),
+            &read["revoked_at"]
         ),
         (
-            "the trust_admin's binding",
-            &trust_binding,
-            &trust_admin,
-            AdminRole::TrustAdmin,
-            Some(&tenant.id),
+            first.as_str(),
+            installation.identity(SECURITY_ADMIN).as_str(),
+            CLIENT_CA_REF,
+            "enabled",
+            &Value::Null
         ),
-    ];
-    for (what, id, admin_id, role, scope) in bindings {
-        let read = registry::get_admin_role_binding(pool, id).await.unwrap();
-        assert!(
-            (
-                read.admin_id.as_str(),
-                read.role,
-                read.tenant_id.as_deref(),
-                read.status,
-                read.revision
-            ) == (admin_id, role, scope, Status::Enabled, 1),
-            "{what}: {read:?}"
-        );
-        let scope = if scope.is_some() {
-            "the tenant"
-        } else {
-            "the instance"
-        };
-        lines.push(format!(
-            "role binding {id}: {} of {scope}, {}, revision {}: as written",
-            read.role.as_str(),
-            read.status.as_str(),
-            count(read.revision)
-        ));
-    }
-    let recovery = registry::get_recovery_state(pool)
-        .await
-        .unwrap()
-        .expect("a recovery state after the bootstrap");
-    assert!(
-        recovery.instance_id == INSTANCE_ID
-            && recovery.bootstrap_closed
-            && recovery.recovery_public_key == recovery_public_key
-            && recovery.recovery_key_epoch == bootstrapped.recovery_key_epoch,
-        "the recovery state was not written as requested"
+        "the security_admin's credential: {read}"
     );
     lines.push(format!(
-        "recovery state: bootstrap closed, the test key's public key, epoch {}, revision {}: as written",
-        count(recovery.recovery_key_epoch),
-        count(recovery.revision)
+        "credentials get: {first_credential}, its key, {CLIENT_CA_REF}, not revoked"
     ));
-    lines.push(read_back(
-        "the policy",
-        registry::get_instance_security_policy(pool).await,
-        &policy,
-        format!(
-            "instance security policy: widening_second_approver off, revision {}",
-            count(policy.revision)
-        ),
+    let read = installation.read(
+        SECURITY_ADMIN,
+        ["operator-roles", "get"],
+        &["--binding", &first_binding],
+    );
+    assert_written(
+        "the security_admin's binding",
+        &read,
+        &json!({"admin_id": first, "role": "security_admin", "tenant_id": null,
+                "status": "enabled"}),
+    );
+    lines.push(format!(
+        "operator-roles get: {first_binding}, security_admin of the instance, revision 1"
     ));
     t.output(&lines);
 
-    t.command(
-        "registry::get_egress_allowlist_entry, get_tenant, get_resource_server, get_audience_tenant_assignment",
-    );
-    t.output(&[
-        read_back(
-            "the egress entry",
-            registry::get_egress_allowlist_entry(pool, &entry.row.id).await,
-            &entry.row,
-            format!(
-                "egress entry {}: {}, {}, revision {}",
-                entry.row.id,
-                entry.row.purpose.as_str(),
-                entry.row.status.as_str(),
-                count(entry.row.revision)
-            ),
-        ),
-        read_back(
-            "the tenant",
-            registry::get_tenant(pool, &tenant.id).await,
-            &tenant,
-            format!(
-                "tenant {}: {}, {}, revision {}",
-                tenant.id,
-                tenant.name,
-                tenant.status.as_str(),
-                count(tenant.revision)
-            ),
-        ),
-        read_back(
-            "the resource server",
-            registry::get_resource_server(pool, &audience).await,
-            &server.row,
-            format!(
-                "resource server {audience}: {}, {}, revision {}",
-                server.row.name,
-                server.row.audience,
-                count(server.row.revision)
-            ),
-        ),
-        read_back(
-            "the assignment",
-            registry::get_audience_tenant_assignment(pool, &assignment.row.id).await,
-            &assignment.row,
-            format!(
-                "assignment {}: the resource server to the tenant, revision {}",
-                assignment.row.id,
-                count(assignment.row.revision)
-            ),
-        ),
-    ]);
+    for Written {
+        what,
+        leaf,
+        words,
+        flags,
+        object,
+    } in written
+    {
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let read = installation.read(leaf, words, &flags);
+        assert_eq!(read, object, "the {what} read back");
+        t.command(format!("operator remote {} get", words[0]));
+        t.output(&[format!("{what} {}: as written", text(&object, "id"))]);
+    }
+    assert_eq!(installation.policy().await, policy, "the policy");
+    unchanged_line(installation.pool(), "the reads", &before).await;
 
-    t.command(
-        "registry::get_principal (twice), get_service_identity, get_trust_source, get_principal_binding, \
-         get_service_grant",
-    );
-    assert!(
-        (
-            grant.row.actor_principal_id.as_str(),
-            grant.row.target_service_id.as_deref()
-        ) == (workload.row.id.as_str(), Some(identity.row.id.as_str())),
-        "the grant names another actor or target"
-    );
-    let stored_grant = registry::get_service_grant(pool, &tenant.id, &grant.row.id).await;
-    let stored_scopes = stored_grant
-        .as_ref()
-        .map(|read| read.scopes.clone())
-        .unwrap_or_else(|err| panic!("the grant: not read back: {err:?}"));
-    assert_eq!(
-        stored_scopes,
-        strings(&["read"]),
-        "the stored grant's scopes are not exactly [\"read\"]"
-    );
-    let scopes = stored_scopes.join(", ");
-    t.output(&[
-        read_back(
-            "the workload",
-            registry::get_principal(pool, &tenant.id, &workload.row.id).await,
-            &workload.row,
-            format!(
-                "workload principal {}: {}, revision {}",
-                workload.row.id,
-                workload.row.name,
-                count(workload.row.revision)
-            ),
-        ),
-        read_back(
-            "the service principal",
-            registry::get_principal(pool, &tenant.id, &principal.row.id).await,
-            &principal.row,
-            format!(
-                "service principal {}: {}, revision {}",
-                principal.row.id,
-                principal.row.name,
-                count(principal.row.revision)
-            ),
-        ),
-        read_back(
-            "the service identity",
-            registry::get_service_identity(pool, &tenant.id, &identity.row.id).await,
-            &identity.row,
-            format!(
-                "service identity {}: audience {}, revision {}",
-                identity.row.id,
-                identity.row.resource_server_ids.join(", "),
-                count(identity.row.revision)
-            ),
-        ),
-        read_back(
-            "the source",
-            registry::get_trust_source(pool, &tenant.id, &source.id).await,
-            &source,
-            format!(
-                "trust source {}: {}, revision {}",
-                source.id,
-                source.name,
-                count(source.revision)
-            ),
-        ),
-        read_back(
-            "the binding",
-            registry::get_principal_binding(pool, &tenant.id, &binding.id).await,
-            &binding,
-            format!(
-                "binding {}: {} on {}, revision {}",
-                binding.id,
-                binding.name,
-                binding.trust_source_id,
-                count(binding.revision)
-            ),
-        ),
-        read_back(
-            "the grant",
-            stored_grant,
-            &grant.row,
-            format!(
-                "grant {}: {}, {}, revision {}",
-                grant.row.id,
-                grant.row.name,
-                grant.row.mode.as_str(),
-                count(grant.row.revision)
-            ),
-        ),
-        format!("  actor {WORKLOAD}, target {SERVICE}, scope {scopes}"),
-        format!(
-            "  binding {}, audience {}",
-            grant.row.allowed_binding_ids.join(", "),
-            grant.row.resource_server_ids.join(", ")
-        ),
-    ]);
-
-    // 10. The audit chain.
-    t.caption("The audit chain, verified at library level: intact, one event per audited write");
+    // 7. The audit chain.
+    t.caption("The audit chain, verified at library level: intact, each write's events in it");
     t.note(
         "Library level only: no route serves or lists audit events yet (the served audit read \
          blocks M1a-7)",
     );
     t.command("registry::verify_audit_chain() (the shared ledger helper)");
-    let last = audit_head(pool).await;
-    let expected: Vec<i64> = (1..=last).collect();
-    assert!(
-        events == expected,
-        "the chain holds {last} events, the writes appended {events:?}"
+    let last = audit_head(installation.pool()).await;
+    let asserted = installation.asserted_events();
+    assert_eq!(
+        last, asserted,
+        "an event no step asserted: {asserted} of {last}"
     );
     t.output(&[
         format!("audit chain intact, last sequence {}", count(last)),
-        format!(
-            "{} events: the bootstrap's, the egress entry's, the resource server's, the assignment's,",
-            count(last)
-        ),
-        "  the workload's, the service's two, the source's and the grant's; none for the bare \
-         writers or the refusal"
+        "  the start's, the bootstrap's and one per object written, two for the enrollment and"
             .into(),
+        "  two for the service; none for the refusal or the reads".into(),
     ]);
-
-    t.note(
-        "Not shown (library level): the bootstrap on the deployment-local socket as raw JSON \
-         lines, an audit event list,\nthe served form through the admin listener, the remote \
-         mTLS client (S9) and the workstation\nbinary's admin commands (T13.3); the audited \
-         operator enrollment exists, unused here",
-    );
-    t.caption("Provisioned with no SQL: each object reads back as written, the chain intact (both read at library level)");
+    t.caption("Provisioned with no SQL, over the wire: each object reads back as written, the chain intact");
     t
 }
 
 /// The journey on a fresh test database, with the secrets of that run.
 async fn run() -> (Transcript, Secrets) {
-    let db = TestDb::create().await;
-    let pool = db.pool().await;
-    let transcript = journey(&pool).await;
-    let secrets = Secrets::for_database(&db);
-    db.drop([pool]).await;
+    let mut installation = Installation::new().await;
+    let transcript = journey(&mut installation).await;
+    let secrets = installation.finish().await;
     (transcript, secrets)
 }
 
@@ -1235,14 +866,14 @@ async fn run() -> (Transcript, Secrets) {
 /// written to `SKYOAUTH_DEMO_OUT` when that is set, and equals the
 /// committed golden `tests/demo/golden/m1a/m1a-1.jsonl` (or is written as
 /// it with `SKYOAUTH_DEMO_BLESS=1`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_transcript_matches_its_golden() {
     let (transcript, secrets) = run().await;
     runner::finish(&transcript, &secrets);
 }
 
 /// Two runs on two fresh databases give byte-identical transcripts (§6.6).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn two_runs_give_byte_identical_transcripts() {
     let (first, first_secrets) = run().await;
     let (second, second_secrets) = run().await;
