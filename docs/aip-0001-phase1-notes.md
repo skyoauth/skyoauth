@@ -305,6 +305,10 @@ check (document an outside directory or check early). Temporary branch
 - 12-25 07:30: #504 (S10b-4 remote checkers) merged. Next S10b-5; it carries
   tasks lines (create-conflict hint; flaky root-only transport test, TEST).
 
+- 12-25 09:13: #505 (S10b-5 remote tenants) merged. Next S10b-6 (carries the
+  keyset-versions duplicate-create tasks line). Follow-up in tasks: service
+  byte bound on tenant names.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
