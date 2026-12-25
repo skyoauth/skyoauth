@@ -287,6 +287,10 @@ check (document an outside directory or check early). Temporary branch
   Stage::approved reads as APPROVER; a48_grants_tls missing from CREATEROLE
   lists. #500 (trust-source pre-gate checks) with CODING for review fixes.
 
+- 12-25 01:11: #500 (trust-source pre-gate checks) merged. CODING on S10b-1
+  (remote resource-servers), proposal order 1..10. #500 test-only P3s go in
+  S10b-1's tasks entry.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
