@@ -188,7 +188,7 @@ fn the_help_shows_the_tenant_assignment_reads() {
          --resource-server (required)",
         "get takes its ID as\n--assignment (an ID as --after is);",
         "operator_roles: N, resource_servers: N,\ntenant_assignments: N, actions: N, \
-         checker_identities: N)",
+         checker_identities: N, tenants: N)",
         "a tenant assignment, an action or a checker of the --resource-server (its\n\
          resource_server_id);",
         "a tenant assignment's\ntenant_id not empty",

@@ -804,8 +804,9 @@ mod tests {
     /// binding create and enable, a resource server and a tenant
     /// assignment each as a create and as the short disable (its
     /// `constraint_versions` unrendered) answer it, an action as a create
-    /// answers it, and a checker as a create answers it and with a tenant
-    /// set (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// answers it, a checker as a create answers it and with a tenant set,
+    /// and a tenant as a create and as a disable answer it
+    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
     #[test]
@@ -1315,6 +1316,31 @@ mod tests {
             Status::Disabled,
             4,
         );
+        // A tenant as a create answers it (its name with a character the
+        // writer escapes and a non-ASCII one, its namespace generated),
+        // then as a rename and a disable answer it, with the other policy
+        // mirrors.
+        let tenant_row = crate::persistence::registry::Tenant {
+            id: "ten_1".into(),
+            name: "Tenant \"A\" \u{e9}".into(),
+            secret_namespace: "tns-0123456789abcdefghjkmnpqrs".into(),
+            status: Status::Enabled,
+            created_at: at(1_790_000_000_123_456),
+            revision: 1,
+        };
+        let tenant_created =
+            crate::admin_http::objects::TenantObject::new(tenant_row.clone(), (false, true))
+                .unwrap();
+        let tenant_disabled = crate::admin_http::objects::TenantObject::new(
+            crate::persistence::registry::Tenant {
+                name: "Tenant B".into(),
+                status: Status::Disabled,
+                revision: 3,
+                ..tenant_row
+            },
+            (true, false),
+        )
+        .unwrap();
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1375,6 +1401,8 @@ mod tests {
             ("action", serde_json::to_string(&action)),
             ("checker", serde_json::to_string(&created_checker)),
             ("checker_tenants", serde_json::to_string(&checker_tenants)),
+            ("tenant", serde_json::to_string(&tenant_created)),
+            ("tenant_disabled", serde_json::to_string(&tenant_disabled)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

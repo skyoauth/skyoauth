@@ -146,7 +146,7 @@ until this proposal merges):
 | S8 | the policy mirror (#259 and the writer) | merged | tasks:1034 |
 | S9 | the remote client: S9a (#403, #406), S9b (#412 to #432, hardening #435 to #443), S9c not built | S9a, S9b merged | [remote client](operator-cli-remote.md) |
 | **S10a** | **defined here:** the served routes of the workload objects (service) | S10a-1 to S10a-9 merged | tasks:1038; demo :82 |
-| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`) and S10b-4 (`remote checkers`) built | tasks:1038; demo :82 |
+| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`), S10b-4 (`remote checkers`) and S10b-5 (`remote tenants`, with its create) built | tasks:1038; demo :82 |
 
 S10 is "the T13.8 chain", as the demo proposal guessed (demo :82): S10a
 serves the workload provisioning routes, S10b drives them. A slice's PRs
@@ -976,7 +976,7 @@ Only these differ by family:
 | Family | 0 | 1 | 2 | 3 | 5 | 6 |
 | --- | --- | --- | --- | --- | --- | --- |
 | resource-servers, tenant-assignments, actions, principals, services | applied only | as S9b | as S9b; a list-set member value outside the path-value allowlist | `--body` as S9b | also any 202: these writes are never pending (`ReadFailure::NeverPending`, `source_write.rs`:58-60) | as S9b |
-| tenants | applied only | as S9b | `create` refused as a usage error until S10a-6 (**pick**: the command is absent, so the parser's 2) | as S9b | any 202 | as S9b |
+| tenants | applied only | as S9b | as S9b, an empty `--name` included, as every empty value (`create` was a usage error until S10a-6 served `POST /admin/v1/tenants`; S10b-5 builds it) | no `--body`: the body is built from `--name` and `--status`, one over 64 KiB is exit 3, nothing sent; so is a create's or a disabling update's `--name` that the widest update (`disabled`, at revision 2^63 - 1) could not carry within 64 KiB, since such a tenant could never be enabled again (the review of #505) | any 202 | as S9b |
 | checkers | applied only | also the service's 400 `invalid_request` for a key it refuses after the authorization (`canonical_public_identity`, or an algorithm the signature algorithm policy refuses), as enroll: the client sends it, refusing no algorithm itself | as 5d | the key file, as enroll's: a file, PEM or `SubjectPublicKeyInfo` outline problem, nothing sent | any 202 | as S9b |
 | bindings, grants | applied or pending | also `not_approvable` after an approve of their kinds | `--expected-revision` 0 on an update, delete or list-set write, as `ExpectedRevision::is_stored` | as S9b | a 202 to a direct write (a disable, a list removal, a dormant impersonation grant create); any 2xx to an unacknowledged gated write, but the 201 to a dormant impersonation grant create (mode `impersonation`, `disabled`, `requires_reapproval`, which the client reads in its own body), which the service applies at once, flag or not (`workload.rs`:1605-1606), and which is exit 0 | as S9b |
 

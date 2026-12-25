@@ -253,6 +253,12 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::checker(&id("rsrv_1"), &id("chk_1")),
             "/admin/v1/resource-servers/rsrv_1/checker-identities/chk_1",
         ),
+        (Request::tenants_list(None), "/admin/v1/tenants"),
+        (
+            Request::tenants_list(Some(&id("ten_9"))),
+            "/admin/v1/tenants?after=ten_9",
+        ),
+        (Request::tenant(&id("ten_1")), "/admin/v1/tenants/ten_1"),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -1078,4 +1084,65 @@ fn the_services_checker_bodies_are_read() {
     );
     assert_eq!(*member(&listed, "status"), text("disabled"));
     assert_eq!(*member(&listed, "revision"), Value::Number("4".to_owned()));
+}
+
+// Mutants: a tenant's shape drifting from the service's (a member given
+// another name, reordered, missing or one more; a mirror or a time of
+// another type); its name's escapes read wrong; its `id` not compared with
+// the one asked for; a page not read under `tenants`.
+#[test]
+fn the_services_tenant_bodies_are_read() {
+    let tenant = id("ten_1");
+    for name in ["tenant", "tenant_disabled"] {
+        let body = received(&Request::tenant(&tenant), name);
+        let object = Object::tenant(body.as_bytes(), &tenant).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "name",
+                "secret_namespace",
+                "status",
+                "created_at",
+                "revision",
+                "single_actor_mode",
+                "widening_second_approver"
+            ],
+            "{name}"
+        );
+        assert!(Object::tenant(body.as_bytes(), &id("ten_2")).is_err());
+        let page = format!(r#"{{"tenants":[{body}],"next":null}}"#);
+        let read = Page::tenants(page.as_bytes(), None).unwrap();
+        assert_eq!(read.name(), "tenants");
+        assert_eq!(read.objects().len(), 1);
+        let other = format!(r#"{{"resource_servers":[{body}],"next":null}}"#);
+        assert!(Page::tenants(other.as_bytes(), None).is_err());
+    }
+    let body = shared_body("tenant");
+    let created = Object::tenant(body.as_bytes(), &tenant).unwrap();
+    assert_eq!(*member(&created, "name"), text("Tenant \"A\" \u{e9}"));
+    assert_eq!(
+        *member(&created, "secret_namespace"),
+        text("tns-0123456789abcdefghjkmnpqrs")
+    );
+    assert_eq!(*member(&created, "status"), text("enabled"));
+    assert_eq!(
+        *member(&created, "created_at"),
+        Value::Number("1790000000123456".to_owned())
+    );
+    assert_eq!(*member(&created, "revision"), Value::Number("1".to_owned()));
+    assert_eq!(*member(&created, "single_actor_mode"), Value::Bool(false));
+    assert_eq!(
+        *member(&created, "widening_second_approver"),
+        Value::Bool(true)
+    );
+    let body = shared_body("tenant_disabled");
+    let disabled = Object::tenant(body.as_bytes(), &tenant).unwrap();
+    assert_eq!(*member(&disabled, "name"), text("Tenant B"));
+    assert_eq!(*member(&disabled, "status"), text("disabled"));
+    assert_eq!(
+        *member(&disabled, "revision"),
+        Value::Number("3".to_owned())
+    );
+    assert_eq!(*member(&disabled, "single_actor_mode"), Value::Bool(true));
 }

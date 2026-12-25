@@ -336,7 +336,7 @@ fn the_help_shows_the_checker_writes() {
         "a key that cannot be\nchecked (the cryptographic provider fails) is exit 6, before any\n\
          connection, nothing sent.",
         "tenant_disabled: tenants add of a disabled tenant",
-        "a resource server, tenant\nassignment, action or checker write: applied;",
+        "a resource server, tenant\nassignment, action, checker or tenant write: applied;",
         "the --tenant in its allowed_tenant_ids, at most 1,024 of them (add), or\nnot (remove)",
         "a create has no idempotency key; a checker holding the key means\n\
          the key is registered (by this write or another, a create or a rotation),\n\

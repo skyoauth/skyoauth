@@ -92,6 +92,10 @@
 //! `--public-key` file (an update without one keeps the stored key, and an
 //! update with `--status disabled` disables it: no short disable either),
 //! and `tenants add` and `tenants remove`, which change its tenant set.
+//! Two more read the instance's tenants (S10b-5): `remote tenants list`
+//! and `get`; three more write one: `create`, `update` (a full replace of
+//! its name and status) and `disable`, never gated, each body built from
+//! the flags (`--name`, `--status`).
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -203,10 +207,11 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// operators enroll`, `remote credentials add`), a resource server write
 /// (`remote resource-servers create`, `update`, `disable`), a tenant
 /// assignment write (`remote tenant-assignments create`, `update`,
-/// `disable`), an action write (`remote actions create`, `update`) and a
+/// `disable`), an action write (`remote actions create`, `update`), a
 /// checker write (`remote checkers create`, `update`, `tenants add`,
-/// `tenants remove`; also any answer left pending): the next line says what
-/// to read before writing again.
+/// `tenants remove`) and a tenant write (`remote tenants create`, `update`,
+/// `disable`; also any answer left pending): the next line says what to
+/// read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -440,6 +445,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteTenantWrite(flags) => cmd_remote_status::run_tenant_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteTenantWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -524,6 +537,22 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::RemoteCheckerWrite(_) => Some(
             "the server answered the checker write, but its output cannot be written: read the \
              resource server's checkers (remote checkers list or get) before writing again",
+        ),
+        // Never pending, as a resource server write. An applied create is
+        // never to be repeated: a tenant's name is not unique, so a repeat
+        // makes a second tenant (a resource server's audience, an action's
+        // name or a checker's key refuses theirs, `conflict`).
+        Command::RemoteTenantWrite(args::RemoteTenantWrite {
+            write: args::TenantWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the tenant create applied, but its output cannot be written: do not run it again (a \
+             tenant's name is not unique, so a repeat makes a second tenant); find the new \
+             tenant's id with remote tenants list --json",
+        ),
+        Command::RemoteTenantWrite(_) => Some(
+            "the server answered the tenant write, but its output cannot be written: read the \
+             tenants (remote tenants list or get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

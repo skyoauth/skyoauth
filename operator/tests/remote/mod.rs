@@ -19,7 +19,8 @@
 //! server writes, the same way, and (`tenant_assignment_writes`, S10b-2)
 //! the tenant assignment writes, the same way, and (`action_writes`,
 //! S10b-3) the action writes, the same way, and (`checker_writes`,
-//! S10b-4) the checker identity writes, the same way.
+//! S10b-4) the checker identity writes, the same way, and
+//! (`tenant_writes`, S10b-5) the tenant writes, the same way.
 
 #[cfg(unix)]
 mod action_writes;
@@ -49,6 +50,8 @@ mod role_writes;
 mod source_writes;
 #[cfg(unix)]
 mod tenant_assignment_writes;
+#[cfg(unix)]
+mod tenant_writes;
 
 use std::{fs, path::Path};
 
