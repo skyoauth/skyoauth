@@ -312,6 +312,10 @@ check (document an outside directory or check early). Temporary branch
 - 12-25 10:40: #506 (S10b-6 remote principals) merged. Next S10b-7 (carries
   distinct workload names in two fixtures).
 
+- 12-25 12:44: #507 (S10b-7 remote services) merged; room guard dropped (lead
+  ruling). Next S10b-8, carrying the service unwritable-create line and the
+  tenant tasks-line note.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
