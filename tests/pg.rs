@@ -29,7 +29,7 @@
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
 //! and A49 wire tests, of `security::a32_binary_forged` and of `demo::m1a_6`,
-//! `demo::m1a_4` and `demo::m1a_1`: the wire error catalogue
+//! `demo::m1a_4`, `demo::m1a_1` and `demo::m1a_2`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
 //! of the A48 and A65 tests, of the A43 tests of the admin writers
@@ -49,7 +49,7 @@
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
-//! TLS), and of `demo::m1a_1`: the admin
+//! TLS), and of `demo::m1a_1` and `demo::m1a_2`: the admin
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
@@ -59,7 +59,7 @@
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
 //! chain with the built operator (`security::a48_chain`, whose stage,
 //! `security::a48_chain_fixture`, `security::a48_chain_policy` shares, both
-//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`: the service's `LocalTransport` served
+//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1` and `demo::m1a_2`: the service's `LocalTransport` served
 //! on a Unix socket in a private directory on a test's database, the
 //! `skyoauth-operator` library's checked `LocalClient` of it and the key and
 //! raw-exchange helpers of the A32 modules; a copy, not a
@@ -149,14 +149,15 @@
 //! the local socket, then creates and reads back an egress entry, a tenant,
 //! its `trust_admin`, an audience, a workload, a service, a trust source, a
 //! binding and a grant through the admin listener over mutual TLS; a source
-//! write by an operator without a `trust_admin` binding refused; its
-//! installation and helpers are `demo::m1a_1_installation`; Linux on
-//! x86_64, aarch64 and riscv64 only),
-//! `demo::m1a_2` (M1a-2, two tenants, the same labels,
-//! crossed references: the same names get distinct generated IDs, and each
-//! write by one tenant naming the other tenant's object is refused with the
-//! error the same write naming an ID never written gives; tenant B can
-//! neither write on nor grant tenant A's audience), `demo::m1a_3` (M1a-3,
+//! write by an operator without a `trust_admin` binding refused),
+//! `demo::m1a_2` (M1a-2, two tenants, the same labels, crossed references,
+//! over the wire in the same way: the same names get distinct generated
+//! IDs, and each write by one tenant naming the other tenant's object is
+//! refused with the bytes the same write naming an ID never written gives;
+//! tenant B can neither write on nor grant tenant A's audience; its reads
+//! and refusals are `demo::m1a_2_denials`, and the installation of both
+//! journeys `demo::installation`; both on Linux on x86_64, aarch64 and
+//! riscv64 only), `demo::m1a_3` (M1a-3,
 //! several grants for one audience:
 //! each grant ID the S3b grant write generated selects its own actor,
 //! target and binding; another mode, the grant's name or the wrong tenant
@@ -175,13 +176,12 @@
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
 //! refused; its test recovery key is shared with `demo::m1a_1`,
 //! `demo::m1a_2`, `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_6` and
-//! `demo::m1a_8`, its control source with `demo::m1a_6` and
-//! `demo::m1a_2`). `demo::helpers`
+//! `demo::m1a_8`, its control source with `demo::m1a_6`). `demo::helpers`
 //! holds what several journeys each had a copy of (a sequential ID, string lists and JSON objects, the
 //! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
 //! "nothing written" line after a refusal, the bare-writer operator, an
 //! admin write's request, a committed transaction probed usable first, and
-//! a grant's and a binding's input; the committed transaction is also
+//! a grant's input and the bindings' `sub`; the committed transaction is also
 //! `security::a43_admin`'s);
 //! it is a helper module, with no tests of its own. A journey's
 //! tests run it on fresh databases and compare its transcript with its
@@ -638,8 +638,18 @@ mod harness {
 mod demo {
     #[path = "helpers.rs"]
     pub(crate) mod helpers;
-    // M1a-1 binds the local transport too and runs the built operator: the
-    // same targets as M1a-5, below.
+    // M1a-1 and M1a-2 bind the local transport too and run the built
+    // operator: the same targets as M1a-5, below.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "installation.rs"]
+    mod installation;
     #[cfg(all(
         target_os = "linux",
         any(
@@ -658,10 +668,18 @@ mod demo {
             target_arch = "riscv64"
         )
     ))]
-    #[path = "m1a_1_installation.rs"]
-    mod m1a_1_installation;
     #[path = "m1a_2.rs"]
     mod m1a_2;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "m1a_2_denials.rs"]
+    mod m1a_2_denials;
     #[path = "m1a_3.rs"]
     mod m1a_3;
     #[path = "m1a_4.rs"]

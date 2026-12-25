@@ -7,7 +7,7 @@
 //! and the harness's teardown and runtime role tests),
 //! [`TestDb::runtime_role`] or [`TestDb::runtime_pool`] (the harness's
 //! runtime role tests, the A48 tests that run the startup policy mirror
-//! as the runtime role, `security::a48_grants_tls` and `demo::m1a_1`). Without `CREATEROLE` such a test panics at its
+//! as the runtime role, `security::a48_grants_tls` and `demo::m1a_1` and `demo::m1a_2`). Without `CREATEROLE` such a test panics at its
 //! first `CREATE ROLE` with a message that names the missing attribute; the
 //! other tests need none. CI connects as a superuser (the `POSTGRES_USER`
 //! of the PostgreSQL image). A role that is not one also needs membership in

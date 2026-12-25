@@ -77,7 +77,7 @@
 use serde_json::{Value, json};
 
 use super::helpers::{PIPELINE_SUB, unchanged_line};
-use super::m1a_1_installation::{
+use super::installation::{
     Installation, SECURITY_ADMIN, TRUST_ADMIN, Written, assert_written, hex, line,
     security_admin_actor, shown, text,
 };

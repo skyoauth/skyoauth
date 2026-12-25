@@ -1,7 +1,7 @@
-//! The served installation of the demo journey M1a-1
-//! ([`super::m1a_1`]): a fresh test database, the startup mirror, the
+//! The served installation of the demo journeys that run over the wire
+//! ([`super::m1a_1`] and [`super::m1a_2`]): a fresh test database, the startup mirror, the
 //! deployment-local socket and the admin listener, and the built
-//! `skyoauth-operator` run against both, with what the journey reads from
+//! `skyoauth-operator` run against both, with what a journey reads from
 //! their answers. A helper module with no tests of its own.
 //!
 //! The binary is the file `SKYOAUTH_OPERATOR_BIN` names
@@ -299,7 +299,12 @@ impl Installation {
     }
 
     /// `remote WORDS` as `leaf`, with every connection flag, then `flags`.
-    fn remote(&self, leaf: &str, words: [&str; 2], flags: &[&str]) -> (i32, String, String) {
+    fn remote<const N: usize>(
+        &self,
+        leaf: &str,
+        words: [&str; N],
+        flags: &[&str],
+    ) -> (i32, String, String) {
         let served = self.served();
         let ca = self
             .files
@@ -331,7 +336,13 @@ impl Installation {
 
     /// The object of a successful `remote WORDS --json` whose `result` is
     /// `expected`.
-    fn object(&self, leaf: &str, words: [&str; 2], flags: &[&str], expected: &str) -> Value {
+    fn object<const N: usize>(
+        &self,
+        leaf: &str,
+        words: [&str; N],
+        flags: &[&str],
+        expected: &str,
+    ) -> Value {
         let (code, stdout, stderr) = self.remote(leaf, words, flags);
         assert_eq!(
             (code, stderr.as_str()),
@@ -349,17 +360,22 @@ impl Installation {
     }
 
     /// The object of the `remote` read `words` as `leaf`.
-    pub(super) fn read(&self, leaf: &str, words: [&str; 2], flags: &[&str]) -> Value {
+    pub(super) fn read<const N: usize>(
+        &self,
+        leaf: &str,
+        words: [&str; N],
+        flags: &[&str],
+    ) -> Value {
         self.object(leaf, words, flags, "ok")
     }
 
     /// The object of the `remote` write `words` as `leaf`, applied, which
     /// appended exactly `events` (action and outcome, in order), each by
     /// `actor`, and each naming an object the answer holds.
-    pub(super) async fn created(
+    pub(super) async fn created<const N: usize>(
         &mut self,
         leaf: &str,
-        words: [&str; 2],
+        words: [&str; N],
         flags: &[&str],
         actor: &str,
         events: &[(&str, &str)],
@@ -389,10 +405,10 @@ impl Installation {
 
     /// The standard error of the `remote` command `words` as `leaf`, which
     /// must be refused (exit 1, nothing on standard output) with `code`.
-    pub(super) fn refused(
+    pub(super) fn refused<const N: usize>(
         &self,
         leaf: &str,
-        words: [&str; 2],
+        words: [&str; N],
         flags: &[&str],
         code: &str,
     ) -> String {

@@ -6,14 +6,13 @@
 //! base64url, the "nothing written" line after a refusal, an operator
 //! written with the bare registry writers, an admin write's request, a
 //! committed transaction checked usable first, the grant input of
-//! `demo::m1a_2` and `demo::m1a_3`, and the binding input of `demo::m1a_2`
-//! (the pipeline's `sub` also `demo::m1a_1`'s), and the DER key of an operator's seed
+//! `demo::m1a_3`, the pipeline's `sub` of the bindings of `demo::m1a_1`,
+//! `demo::m1a_2` and `demo::m1a_3`, and the DER key of an operator's seed
 //! (`spki`). What one journey alone uses, or shows
 //! in text of its own, stays in that journey. The committed transaction is
 //! also the A43 admin writer tests' (`security::a43_admin`), so both check
 //! the probe the same way.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
@@ -24,8 +23,8 @@ use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, ActivationState, AdminRole, BindingProfile, GrantMode, JsonObject,
-        NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewPrincipalBinding, Status,
+        self, ActivationState, AdminRole, GrantMode, JsonObject, NewAdminCredential,
+        NewAdminIdentity, NewAdminRoleBinding, Status,
     },
 };
 use sqlx::{Postgres, Transaction};
@@ -196,27 +195,6 @@ pub(super) fn grant_input(
         activation_state: ActivationState::NotRequired,
         allowed_binding_ids: strings(bindings),
         resource_server_ids: vec![audience.into()],
-    }
-}
-
-/// The binding `name` of `workload` on `source` in `tenant`:
-/// `generic_production`, the pipeline's `sub` ([`PIPELINE_SUB`]).
-pub(super) fn binding_input(
-    tenant: &str,
-    id: String,
-    name: &str,
-    source: &str,
-    workload: &str,
-) -> NewPrincipalBinding {
-    NewPrincipalBinding {
-        id,
-        tenant_id: tenant.into(),
-        name: name.into(),
-        trust_source_id: source.into(),
-        profile: BindingProfile::GenericProduction,
-        claim_match_policy: BTreeMap::from([("sub".to_string(), PIPELINE_SUB.to_string())]),
-        workload_principal_id: workload.into(),
-        status: Status::Enabled,
     }
 }
 
