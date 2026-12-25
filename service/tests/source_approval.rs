@@ -5147,6 +5147,9 @@ fn text_values() -> Vec<String> {
         "a".repeat(2048),
         String::new(),
         "a\u{a0}b".into(),
+        // The bound is in bytes: 2048 of two-byte characters, then 2050.
+        "é".repeat(1024),
+        "é".repeat(1025),
     ]
 }
 
@@ -5382,6 +5385,33 @@ async fn the_value_checks_agree_with_the_database() {
     assert!(refusals > 100 && both < refusals, "{refusals} {both}");
     assert_eq!(snapshot(&pool).await, before);
 
+    // The bounds count bytes, not characters.
+    let base = oidc("src_b", DISCOVERY);
+    let named = |name: String| NewTrustSource {
+        name,
+        ..base.clone()
+    };
+    let new = named("é".repeat(1024));
+    assert_eq!(create_refusal(&pool, &new).await, None);
+    let new = named("é".repeat(1025));
+    assert_eq!(
+        create_refusal(&pool, &new).await.as_deref(),
+        Some("trust_source_name_octet_length_check")
+    );
+    let new = NewTrustSource {
+        id: "é".repeat(128),
+        ..base.clone()
+    };
+    for refusal in [
+        create_refusal(&pool, &new).await,
+        insert_refusal(&pool, &new).await,
+    ] {
+        assert_eq!(
+            refusal.as_deref(),
+            Some("trust_source_id_octet_length_check")
+        );
+    }
+
     let mut stored = Vec::new();
     for new in [oidc("src_o", DISCOVERY), k8s("src_k"), uploaded("src_u")] {
         stored.push(direct_create(&pool, &new).await);
@@ -5402,6 +5432,22 @@ async fn the_value_checks_agree_with_the_database() {
         }
     }
     assert!(refused > 100 && both < refused, "{refused} {both}");
+    assert_eq!(snapshot(&pool).await, before);
+
+    // An update's refusals keep their order: an unknown algorithm name
+    // before a member of another kind, as with the gate off.
+    let oidc_stored = &stored[0];
+    let update = TrustSourceChanges {
+        algorithms: Some(vec!["EdDSA".into(), "bogus".into()]),
+        review_timeout_ms: Some(5000),
+        ..changes(oidc_stored)
+    };
+    let target = (oidc_stored.id.as_str(), oidc_stored.revision);
+    let refused = submit_update(&pool, "key_trust", "op_order", true, target, &update).await;
+    assert!(
+        matches!(refused, Err(SourceWriteError::AlgorithmName { .. })),
+        "{refused:?}"
+    );
     assert_eq!(snapshot(&pool).await, before);
 
     // Every character from U+0001 to U+00A0 in each free-text member.

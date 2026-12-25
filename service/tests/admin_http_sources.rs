@@ -1346,6 +1346,23 @@ async fn every_refused_update_writes_nothing() {
             StatusCode::BAD_REQUEST,
             "invalid_request",
         ),
+        // They come after the egress entries: a changed destination no
+        // entry lists is the 409 first.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(
+                    widen.clone(),
+                    "discovery_url",
+                    json!("https://unlisted.example/.well-known/openid-configuration"),
+                ),
+                "name",
+                json!("renamed one"),
+            ),
+            StatusCode::CONFLICT,
+            "conflict",
+        ),
         // Unlike D27's, they wait for the source: an unknown one is 404.
         (
             KEY_TRUST,
@@ -1452,6 +1469,22 @@ async fn every_refused_update_writes_nothing() {
         }
         assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
     }
+
+    // A disabled tenant is refused before the checks of the values, in
+    // every gate mode.
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let spaced = with(widen.clone(), "name", json!("renamed one"));
+    for (widening, single) in [(true, false), (false, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &spaced).await,
+            StatusCode::CONFLICT,
+            "tenant_disabled",
+        );
+        assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
+    }
+    set_tenant(&pool, "ten_a", "enabled").await;
 
     // The stored destination's entry disabled since: an update that leaves
     // the destination unchanged is never refused for it, so the disable
