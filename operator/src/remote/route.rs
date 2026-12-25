@@ -58,6 +58,12 @@
 //!   the client's own: `POST /admin/v1/tenants` (a create) and `PATCH
 //!   .../tenants/{tenant}` (an update, a full replace, and the short
 //!   disable).
+//! - the workload and service principals of a tenant (S10b-6):
+//!   `GET /admin/v1/tenants/{tenant}/principals` and
+//!   `.../principals/{principal}`; and their writes, crate-internal, each
+//!   body the client's own: `POST .../principals` (the create of a workload
+//!   principal) and `PATCH .../principals/{principal}` (an update, a full
+//!   replace, and the short disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -104,6 +110,7 @@ const RESOURCE_SERVERS: &str = "resource-servers";
 const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 const ACTIONS: &str = "actions";
 const CHECKER_IDENTITIES: &str = "checker-identities";
+const PRINCIPALS: &str = "principals";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -328,6 +335,21 @@ impl Request {
     #[must_use]
     pub fn tenant(tenant: &PathValue) -> Self {
         Self::get(&scope(Some(tenant)), &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the workload and service principals of `tenant`, after
+    /// the cursor `after`, if given.
+    #[must_use]
+    pub fn principals_list(tenant: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&principals(tenant), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The principal `principal` of `tenant`.
+    #[must_use]
+    pub fn principal(tenant: &PathValue, principal: &PathValue) -> Self {
+        let mut segments = principals(tenant);
+        segments.push(Segment::Value(principal));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
     /// The approve of the pending operation `operation` (the instance's
@@ -694,6 +716,40 @@ impl Request {
         Self::tenant_update(tenant, status_body(false, expected_revision, false))
     }
 
+    /// The create of a workload principal of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/principals` with `body`, the
+    /// client's own ([`PrincipalWrite::create`](super::PrincipalWrite::create)).
+    pub(crate) fn principal_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&principals(tenant), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the principal `principal` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/principals/{principal}` with
+    /// `body`, the client's own
+    /// ([`PrincipalWrite::update`](super::PrincipalWrite::update)).
+    pub(crate) fn principal_update(
+        tenant: &PathValue,
+        principal: &PathValue,
+        body: Vec<u8>,
+    ) -> Self {
+        let mut segments = principals(tenant);
+        segments.push(Segment::Value(principal));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the principal `principal` of `tenant`: the
+    /// update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, as a tenant's
+    /// ([`Self::tenant_disable`]).
+    pub(crate) fn principal_disable(
+        tenant: &PathValue,
+        principal: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = status_body(false, expected_revision, false);
+        Self::principal_update(tenant, principal, body)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -777,6 +833,14 @@ fn credentials(operator: &PathValue) -> Vec<Segment<'_>> {
         Segment::Value(operator),
         Segment::Fixed(CREDENTIALS),
     ]
+}
+
+/// The path of the tenant `tenant`'s principals: `tenants/{tenant}/
+/// principals`.
+fn principals(tenant: &PathValue) -> Vec<Segment<'_>> {
+    let mut segments = scope(Some(tenant));
+    segments.push(Segment::Fixed(PRINCIPALS));
+    segments
 }
 
 /// The path of the resource server `server`'s tenant assignments.
@@ -1078,6 +1142,21 @@ mod tests {
                 "GET /admin/v1/tenants/ten_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
+            (
+                Request::principals_list(&value("ten_0-x"), None),
+                "GET /admin/v1/tenants/ten_0-x/principals HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::principals_list(&value("ten_a"), Some(&after)),
+                "GET /admin/v1/tenants/ten_a/principals?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::principal(&value("ten_a"), &value("wld_0-x")),
+                "GET /admin/v1/tenants/ten_a/principals/wld_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
         ] {
             assert_eq!(line(&request), expected);
             assert_eq!(request.success_cap(), cap, "{expected}");
@@ -1340,7 +1419,8 @@ mod tests {
     // the acknowledgement. A checker write's server, checker or tenant
     // dropped or swapped; a tenant add's or removal's body with another
     // member or order; the removal not a `DELETE`, or sent without its
-    // body.
+    // body. A principal write not under its tenant, or its principal
+    // dropped from the `PATCH`'s path.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
@@ -1493,6 +1573,25 @@ mod tests {
             (
                 Request::tenant_disable(&value("ten_0-x"), max),
                 "PATCH /admin/v1/tenants/ten_0-x",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::principal_create(&value("ten_0-x"), br#"{"p":3}"#.to_vec()),
+                "POST /admin/v1/tenants/ten_0-x/principals",
+                r#"{"p":3}"#,
+            ),
+            (
+                Request::principal_update(
+                    &value("ten_0-x"),
+                    &value("wld_1-y"),
+                    br#"{"q":4}"#.to_vec(),
+                ),
+                "PATCH /admin/v1/tenants/ten_0-x/principals/wld_1-y",
+                r#"{"q":4}"#,
+            ),
+            (
+                Request::principal_disable(&value("ten_0-x"), &value("wld_1-y"), max),
+                "PATCH /admin/v1/tenants/ten_0-x/principals/wld_1-y",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
             ),
         ] {

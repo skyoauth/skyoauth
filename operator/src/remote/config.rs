@@ -5,7 +5,8 @@
 //! the S9b commands (`--tenant`, `--operation`, `--source`, `--after`,
 //! [`PathValue`]), and an approve's `--request-digest` ([`RequestDigest`])
 //! and `--expected-revision` ([`ExpectedRevision`]), and the default waits
-//! of each command class. Each is parsed from the text of its flag alone:
+//! of each command class; and a principal's `--name` ([`PrincipalName`],
+//! S10b-6). Each is parsed from the text of its flag alone:
 //! no name is resolved, nothing is read.
 //!
 //! No type here shows its value: `Debug` prints the type's name only, and
@@ -131,6 +132,9 @@ pub enum ValueError {
     /// `--trust-anchor-ref` is not 1 to 2048 bytes with no space and no
     /// control character ([`TrustAnchorRef`]).
     TrustAnchorRef,
+    /// A principal's `--name` is not 1 to 2048 bytes with no control
+    /// character ([`PrincipalName`]).
+    PrincipalName,
 }
 
 impl fmt::Display for ValueError {
@@ -148,6 +152,7 @@ impl fmt::Display for ValueError {
                 "not an integer from 0 to 9223372036854775807 in its shortest decimal form"
             }
             Self::TrustAnchorRef => "not 1 to 2048 bytes with no space and no control character",
+            Self::PrincipalName => "not 1 to 2048 bytes with no control character",
         })
     }
 }
@@ -418,6 +423,52 @@ impl TrustAnchorRef {
     }
 
     /// The reference's text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A principal's name as its column stores one (S10b-6;
+/// `service/migrations/0002_foundation.sql`, the `principal` table): 1 to
+/// [`MAX_PRINCIPAL_NAME_BYTES`] bytes (`name <> ''`, `octet_length(name) <=
+/// 2048`) and no control character (`name !~ '[[:cntrl:]]'`, U+0000 to
+/// U+001F and U+007F to U+009F, which [`char::is_control`] is); spaces and
+/// every other character are taken. A principal read's `name`, and the
+/// `--name` of `remote principals create` and `update`, checked before any
+/// connection. `Debug` prints the type's name only: no message echoes the
+/// value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PrincipalName(String);
+
+/// The longest principal name, in bytes: the column's bound
+/// (`principal_name_octet_length_check`, `0002_foundation.sql`).
+pub const MAX_PRINCIPAL_NAME_BYTES: usize = 2048;
+
+impl fmt::Debug for PrincipalName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PrincipalName(..)")
+    }
+}
+
+impl PrincipalName {
+    /// The principal name of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::PrincipalName`] when `text` is empty, longer than
+    /// [`MAX_PRINCIPAL_NAME_BYTES`], or holds a control character.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if (1..=MAX_PRINCIPAL_NAME_BYTES).contains(&text.len())
+            && !text.chars().any(char::is_control)
+        {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::PrincipalName)
+        }
+    }
+
+    /// The name's text, as given.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -941,6 +992,51 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    // Mutants: the bound counted in characters, or off by one (an empty
+    // name or 2049 bytes taken, 2048 refused); the control check dropped,
+    // narrowed to ASCII (U+0085 taken) or widened to whitespace (a space,
+    // U+00A0 refused); the value shown by the error or by `Debug`.
+    #[test]
+    fn a_principal_name_is_1_to_2048_bytes_with_no_control_character() {
+        let longest = format!("zq{}", "\u{20ac}".repeat(682));
+        assert_eq!((longest.len(), longest.chars().count()), (2048, 684));
+        for text in [
+            "a",
+            "deployer \"A\" \u{e9}",
+            "a b\u{a0}c\\d",
+            "\u{202e}\u{200b}",
+            longest.as_str(),
+        ] {
+            assert_eq!(PrincipalName::parse(text).unwrap().as_str(), text);
+        }
+        let over = format!("{longest}a");
+        let ascii_over = "a".repeat(MAX_PRINCIPAL_NAME_BYTES + 1);
+        for text in [
+            "",
+            over.as_str(),
+            ascii_over.as_str(),
+            "a\0",
+            "a\tb",
+            "a\nb",
+            "\u{1b}[0m",
+            "a\u{7f}",
+            "a\u{85}",
+            "a\u{9f}",
+        ] {
+            assert_eq!(
+                PrincipalName::parse(text),
+                Err(ValueError::PrincipalName),
+                "{text:?}"
+            );
+        }
+        let name = PrincipalName::parse("sentinel_7f3a").unwrap();
+        assert_eq!(format!("{name:?}"), "PrincipalName(..)");
+        assert_eq!(
+            ValueError::PrincipalName.to_string(),
+            "not 1 to 2048 bytes with no control character"
+        );
     }
 
     // Mutant: a `Debug` that prints the value (a derived one).

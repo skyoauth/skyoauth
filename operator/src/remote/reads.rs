@@ -96,6 +96,11 @@
 //!   `revision` (an integer of at least 1), and `single_actor_mode` and
 //!   `widening_second_approver` (each `true` or `false`, the instance
 //!   security policy's). No member is ever `null`.
+//! - A principal (S10b-6): `id` (1 to [`MAX_ID_BYTES`] bytes), `tenant_id`
+//!   (the `--tenant`), `kind` (`workload` or `service`: no route lists or
+//!   reads a human principal), `name` (as its column stores one,
+//!   [`PrincipalName`]), `status`, `created_at` (a stored time) and
+//!   `revision` (an integer of at least 1). No member is ever `null`.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
@@ -104,8 +109,9 @@
 //!   `{"resource_servers":[...],"next":...}`,
 //!   `{"tenant_assignments":[...],"next":...}`,
 //!   `{"actions":[...],"next":...}`,
-//!   `{"checker_identities":[...],"next":...}` or
-//!   `{"tenants":[...],"next":...}`,
+//!   `{"checker_identities":[...],"next":...}`,
+//!   `{"tenants":[...],"next":...}` or
+//!   `{"principals":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -121,7 +127,7 @@
 
 use super::{
     client::{ReadFailure, RemoteError},
-    config::{InstanceId, OperatorRole, PathValue, RequestDigest},
+    config::{InstanceId, OperatorRole, PathValue, PrincipalName, RequestDigest},
     json::{self, Value},
 };
 use crate::{identity::PUBLIC_IDENTITY_PREFIX, recovery::DEPLOYMENT_OPERATOR_ACTOR};
@@ -146,6 +152,8 @@ enum Kind {
     Reference,
     /// A credential's public identity ([`is_public_identity`]).
     PublicIdentity,
+    /// A principal's name as its column stores one ([`PrincipalName`]).
+    PrincipalName,
     /// A stored time ([`time`]).
     Time,
     /// A stored time, or `null`.
@@ -427,6 +435,25 @@ const TENANT: [(&str, Kind); 8] = [
     ("widening_second_approver", Kind::Bool),
 ];
 
+/// The principal object's members (`service/src/admin_http/objects.rs`,
+/// `PrincipalObject`; `service/migrations/0002_foundation.sql`, the
+/// `principal` table, its IDs' bounds `0004_trust_binding_grant.sql`
+/// l.56-59, the revision and the time's range `0007_registry_shape.sql`
+/// l.57-63): its `id` and `tenant_id` each non-empty and
+/// at most [`MAX_ID_BYTES`] bytes; its `kind` `workload` or `service` (the
+/// routes answer a human principal as a missing one, 404, and list none);
+/// its `name` one the column stores ([`Kind::PrincipalName`]); its
+/// `created_at` a stored time. No member is ever `null`.
+const PRINCIPAL: [(&str, Kind); 7] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("kind", Kind::OneOf(&["workload", "service"])),
+    ("name", Kind::PrincipalName),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("created_at", Kind::Time),
+    ("revision", Kind::Positive),
+];
+
 /// The stored names of a checker key's algorithm: the column's check
 /// `resource_server_checker_key_algorithm_check`
 /// (`service/migrations/0003_resource_servers.sql` l.157-159).
@@ -528,6 +555,8 @@ const ACTIONS: &str = "actions";
 const CHECKER_IDENTITIES: &str = "checker_identities";
 /// The name of the tenants page's array.
 const TENANTS: &str = "tenants";
+/// The name of a tenant's principals page's array.
+const PRINCIPALS: &str = "principals";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -753,6 +782,23 @@ impl Object {
         one(body, &TENANT, &[], tenant, |_| true)
     }
 
+    /// The principal `principal` of `tenant`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/principals/{principal}`: its
+    /// `tenant_id` the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that principal's object.
+    pub fn principal(
+        body: &[u8],
+        tenant: &PathValue,
+        principal: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        one(body, &PRINCIPAL, &pinned, principal, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -883,6 +929,14 @@ impl Object {
     /// write's applied `object`, [`super::tenant_write`]); checked borrowed.
     pub(crate) fn is_tenant(value: &Value) -> bool {
         matches!(value, Value::Object(members) if fits(members, &TENANT, &[]))
+    }
+
+    /// Whether `value` is a principal object of `tenant`, as a `get` reads
+    /// one (a principal write's applied `object`,
+    /// [`super::principal_write`]); checked borrowed.
+    pub(crate) fn is_principal(value: &Value, tenant: &PathValue) -> bool {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        matches!(value, Value::Object(members) if fits(members, &PRINCIPAL, &pinned))
     }
 
     /// The object's `id`, its first member.
@@ -1118,10 +1172,31 @@ impl Page {
         advancing(body, TENANTS, &TENANT, &[], after, |_| true)
     }
 
+    /// A page of the workload and service principals of `tenant` after the
+    /// cursor `after`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/principals`: each of that tenant (its
+    /// `tenant_id`), with a tenants page's rule (`advances`: the service
+    /// lists the tenant's principals `id > after` by ID, byte-wise, enabled
+    /// and disabled alike, never a human one, and sets `next` to the last ID
+    /// exactly when one follows it, whatever cut the page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn principals(
+        body: &[u8],
+        tenant: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        advancing(body, PRINCIPALS, &PRINCIPAL, &pinned, after, |_| true)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
     /// `resource_servers`, `tenant_assignments`, `actions`,
-    /// `checker_identities` or `tenants`.
+    /// `checker_identities`, `tenants` or `principals`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -1431,6 +1506,7 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::OperatorId, Value::String(text)) => is_operator_id(text),
         (Kind::Destination | Kind::Reference, Value::String(text)) => is_destination(text),
         (Kind::PublicIdentity, Value::String(text)) => is_public_identity(text),
+        (Kind::PrincipalName, Value::String(text)) => PrincipalName::parse(text).is_ok(),
         (Kind::Digest, Value::String(text)) => RequestDigest::parse(text).is_ok(),
         (Kind::Time | Kind::TimeOrNull, Value::Number(text)) => {
             is_integer(text) && time(value).is_some()

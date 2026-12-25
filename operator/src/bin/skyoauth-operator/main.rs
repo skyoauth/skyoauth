@@ -95,7 +95,12 @@
 //! Two more read the instance's tenants (S10b-5): `remote tenants list`
 //! and `get`; three more write one: `create`, `update` (a full replace of
 //! its name and status) and `disable`, never gated, each body built from
-//! the flags (`--name`, `--status`).
+//! the flags (`--name`, `--status`). Two more read a tenant's workload and
+//! service principals (S10b-6): `remote principals list` and `get`; three
+//! more write one: `create` (of a workload principal), `update` (a full
+//! replace of its name and status) and `disable`, never gated, each body
+//! built from the flags, `--name` one the column stores (1 to 2048 bytes,
+//! no control character).
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -209,7 +214,8 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// assignment write (`remote tenant-assignments create`, `update`,
 /// `disable`), an action write (`remote actions create`, `update`), a
 /// checker write (`remote checkers create`, `update`, `tenants add`,
-/// `tenants remove`) and a tenant write (`remote tenants create`, `update`,
+/// `tenants remove`), a tenant write (`remote tenants create`, `update`,
+/// `disable`) and a principal write (`remote principals create`, `update`,
 /// `disable`; also any answer left pending): the next line says what to
 /// read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
@@ -453,6 +459,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemotePrincipalWrite(flags) => cmd_remote_status::run_principal_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemotePrincipalWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -553,6 +567,28 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::RemoteTenantWrite(_) => Some(
             "the server answered the tenant write, but its output cannot be written: read the \
              tenants (remote tenants list or get) before writing again",
+        ),
+        // Never pending, as a tenant write. An applied create is never to
+        // be repeated: a name is unique among a tenant's workload
+        // principals, but an update can change it, after which a repeat
+        // makes a second principal. So a name match is only a candidate:
+        // a rename frees a name for another principal, and a service
+        // principal can have the same one.
+        Command::RemotePrincipalWrite(args::RemotePrincipalWrite {
+            write: args::PrincipalWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the principal create applied, but its output cannot be written: do not run it again \
+             (a principal's name can be changed by an update, after which a repeat makes a second \
+             principal); to find its id, read every page of remote principals list --json (the \
+             same --tenant): a workload principal whose name equals --name as a JSON string is \
+             only a candidate (an update can free a name for another principal), so get independent \
+             confirmation of the id before using it",
+        ),
+        Command::RemotePrincipalWrite(_) => Some(
+            "the server answered the principal write, but its output cannot be written: read the \
+             tenant's principals (remote principals list or get, the same --tenant) before \
+             writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

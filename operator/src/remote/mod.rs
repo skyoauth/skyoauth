@@ -192,6 +192,18 @@
 //!   a tenant no update could enable again). Never gated: the answer is
 //!   the applied tenant ([`Written::Applied`]) only, a 202 a
 //!   contradiction (exit 5).
+//! - S10b-6, a tenant's workload and service principals: their routes
+//!   ([`Request::principals_list`], [`Request::principal`]) and their
+//!   shapes ([`Object::principal`], [`Page::principals`]: the principal's
+//!   seven members, its `kind` never `human`, its `name` one the column
+//!   stores, [`PrincipalName`]; a page as a tenants page), read by
+//!   [`read_route`] as the others; and their writes, [`write_principal`]
+//!   (`remote principals create`, of a workload principal, `update` and
+//!   `disable`, a [`PrincipalWrite`]), one connection and one rule as
+//!   [`write_tenant`]'s, each body the client's own, built from its flags
+//!   ([`PrincipalBodyTooLarge`] past [`MAX_BODY_BYTES`], which no name the
+//!   column stores reaches). Never gated: the answer is the applied
+//!   principal ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -231,6 +243,8 @@ mod pem;
 #[cfg(unix)]
 mod policy_write;
 #[cfg(unix)]
+mod principal_write;
+#[cfg(unix)]
 mod reads;
 #[cfg(unix)]
 mod resource_server_write;
@@ -263,10 +277,10 @@ pub use client::{
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
     ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
-    MAX_PATH_VALUE_BYTES, MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT, MIN_APPROVE_WAIT,
-    MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, READ_IDLE_WAIT,
-    READ_REQUEST_DEADLINE, RequestDigest, ServerName, TrustAnchorRef, ValueError, WRITE_IDLE_WAIT,
-    WRITE_REQUEST_DEADLINE,
+    MAX_PATH_VALUE_BYTES, MAX_PRINCIPAL_NAME_BYTES, MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT,
+    MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole,
+    PathValue, PrincipalName, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
+    TrustAnchorRef, ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
@@ -302,6 +316,8 @@ pub use keyset_write::{
 pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator};
 #[cfg(unix)]
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
+#[cfg(unix)]
+pub use principal_write::{PrincipalBodyTooLarge, PrincipalVerb, PrincipalWrite, write_principal};
 #[cfg(unix)]
 pub use reads::{Object, Page};
 #[cfg(unix)]

@@ -2345,3 +2345,175 @@ fn a_tenants_page_advances_and_ends_at_next() {
     let another_name = with(&body, r#"{"tenants""#, r#"{"resource_servers""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }
+
+/// A workload principal of `ten_a`, as the service's `PrincipalObject`
+/// writes it (`service/src/admin_http/objects.rs`).
+fn principal(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","kind":"workload","name":"deployer","status":"enabled","created_at":1767225600000000,"revision":2}}"#
+    )
+}
+
+/// The principal `principal` of `tenant`, read from `body`.
+fn read_principal(body: &str, tenant: &str, principal: &str) -> Result<Object, RemoteError> {
+    Object::principal(body.as_bytes(), &id(tenant), &id(principal))
+}
+
+/// A principal is exactly its seven members, in the service's order: `id`
+/// and `tenant_id` each 1 to 255 bytes with no NUL, `kind` `workload` or
+/// `service` (never `human`), `name` as its column stores one (1 to 2048
+/// bytes, no control character), `status` `enabled` or `disabled`,
+/// `created_at` a stored time, `revision` an integer of at least 1, no
+/// member `null`; a get's `id` the `--principal`, its `tenant_id` the
+/// `--tenant`.
+// Mutants: a member's name, place or type not checked, or the count; a
+// human principal taken; an empty name, one with a control character (C0,
+// DEL or C1) or one of 2049 bytes taken, or one with a space, an escaped
+// quote or 2048 bytes refused; a time out of range taken; the `id` or the
+// `tenant_id` not compared with the one asked for.
+#[test]
+fn a_principal_is_exactly_its_shape() {
+    let good = principal("wld_1");
+    let object = read_principal(&good, "ten_a", "wld_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "tenant_id",
+            "kind",
+            "name",
+            "status",
+            "created_at",
+            "revision",
+        ]
+    );
+    let longest = format!("zq{}", "\u{20ac}".repeat(682));
+    assert_eq!(longest.len(), 2048);
+    for body in [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        with(&good, r#""workload""#, r#""service""#),
+        with(&good, "deployer", " deployer \\\"A\\\" \u{e9}\u{a0}\\\\"),
+        with(&good, "deployer", "\u{202e}\u{200b}"),
+        with(&good, "deployer", &longest),
+        with(&good, "1767225600000000", "-210866803200000000"),
+        with(&good, "1767225600000000", "9223372036854775806"),
+        with(
+            &good,
+            r#""revision":2"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_principal(&body, "ten_a", "wld_1").is_ok(), "{body}");
+    }
+    for body in [
+        // The kind: a workload or a service principal, never a human one.
+        with(&good, r#""workload""#, r#""human""#),
+        with(&good, r#""workload""#, r#""Workload""#),
+        with(&good, r#""kind":"workload""#, r#""kind":null"#),
+        // The name: as the column stores one.
+        with(&good, r#""name":"deployer""#, r#""name":"""#),
+        with(&good, "deployer", r"deploy\u0000er"),
+        with(&good, "deployer", r"deploy\ner"),
+        with(&good, "deployer", r"deploy\u001ber"),
+        // DEL and C1 as the service writes them, unescaped (the reader
+        // takes no `\u` escape above U+001F).
+        with(&good, "deployer", "deploy\u{7f}er"),
+        with(&good, "deployer", "deploy\u{85}er"),
+        with(&good, "deployer", "deploy\u{9f}er"),
+        with(&good, "deployer", &format!("{longest}a")),
+        with(&good, r#""name":"deployer""#, r#""name":null"#),
+        with(&good, r#""name":"deployer""#, r#""name":1"#),
+        // The time: an integer in the stored range.
+        with(&good, "1767225600000000", "-210866803200000001"),
+        with(&good, "1767225600000000", "9223372036854775807"),
+        with(&good, "1767225600000000", r#""1767225600000000""#),
+        // The status, the revision, the IDs.
+        with(&good, r#""enabled""#, r#""retired""#),
+        with(&good, r#""revision":2"#, r#""revision":0"#),
+        with(&good, r#""revision":2"#, r#""revision":null"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":null"#),
+        // The names, the order and the count.
+        with(&good, r#""kind""#, r#""type""#),
+        with(&good, r#","revision":2}"#, "}"),
+        with(&good, "2}", r#"2,"secret_namespace":"tns-a"}"#),
+        with(
+            &good,
+            r#""kind":"workload","name":"deployer""#,
+            r#""name":"deployer","kind":"workload""#,
+        ),
+        format!(r#"{{"principal":{good}}}"#),
+        tenant("wld_1"),
+    ] {
+        assert_eq!(
+            read_principal(&body, "ten_a", "wld_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    // An `id` of 255 bytes, the column's bound, read on a page (a get's ID
+    // is a path value); one of 256 bytes refused.
+    let longest_id = "p".repeat(255);
+    let longer_id = format!("{longest_id}p");
+    for (principal_id, fits) in [(&longest_id, true), (&longer_id, false)] {
+        let body = format!(
+            r#"{{"principals":[{}],"next":null}}"#,
+            principal(principal_id)
+        );
+        let read = Page::principals(body.as_bytes(), &id("ten_a"), None);
+        assert_eq!(read.is_ok(), fits, "{}", principal_id.len());
+    }
+    assert_eq!(
+        read_principal(&good, "ten_a", "wld_2").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+    assert_eq!(
+        read_principal(&good, "ten_b", "wld_1").unwrap_err(),
+        SHAPE,
+        "the tenant asked for"
+    );
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_principal(&value, &id("ten_a")));
+    assert!(!Object::is_principal(&value, &id("ten_b")));
+    let human = crate::remote::json::parse(with(&good, "workload", "human").as_bytes()).unwrap();
+    assert!(!Object::is_principal(&human, &id("ten_a")));
+}
+
+/// A principals page: `principals` then `next`, each element a principal
+/// of the `--tenant`, the page rule of a tenants page.
+// Mutants: the array's name; an element not checked, or its `tenant_id`
+// not compared; the page rule not applied (`advances`).
+#[test]
+fn a_principals_page_is_of_its_tenant_and_advances() {
+    let read_of = |tenant: &str, body: &str, after: Option<&str>| {
+        Page::principals(body.as_bytes(), &id(tenant), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
+    advances_and_ends_at_next("principals", &principal, &read);
+    // A service and a workload principal may share a name.
+    let body = format!(
+        r#"{{"principals":[{},{}],"next":null}}"#,
+        with(&principal("svc_1"), "workload", "service"),
+        principal("wld_1")
+    );
+    let page = Page::principals(body.as_bytes(), &id("ten_a"), None).unwrap();
+    assert_eq!(page.name(), "principals");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("ten_b", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"principals":[{},{}],"next":null}}"#,
+        principal("svc_1"),
+        with(&principal("wld_1"), "ten_a", "ten_b")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let human = format!(
+        r#"{{"principals":[{},{}],"next":null}}"#,
+        principal("svc_1"),
+        with(&principal("usr_1"), "workload", "human")
+    );
+    assert_eq!(read(&human, None), Err(SHAPE));
+    let another_name = with(&body, r#"{"principals""#, r#"{"tenants""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

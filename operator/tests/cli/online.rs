@@ -432,10 +432,9 @@ fn the_help_names_the_online_commands() {
         "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision, \
          a remote trust source, keyset version, policy, egress\nallowlist or role binding \
          write, an operator disable or a credential\nrevocation, an enrollment or a credential \
-         add, a resource server,\ntenant assignment, action, checker or tenant write) is \
-         unknown: do not repeat\na bootstrap, a restore or a remote write, reconcile first as the \
-         message\nsays; an issue-challenge cannot be \
-         reconciled: issue again;",
+         add, a resource server,\ntenant assignment, action, checker, tenant or principal \
+         write) is\nunknown: do not repeat a bootstrap, a restore or a remote write,\nreconcile \
+         first as the message says; an issue-challenge cannot be\nreconciled: issue again;",
         "after a write that succeeded, the message says what was\ncommitted, as does an issue \
          whose --out cannot then be written; a 5 stays\n5, and such a write whose standard \
          error cannot be written either is 5)",
