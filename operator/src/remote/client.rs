@@ -328,10 +328,14 @@ pub enum ReadFailure {
     /// service never stores (empty, which the column's check refuses, or
     /// holding a NUL, which it refuses in any string of a body), or a
     /// principal create or update whose name the column never stores
-    /// (empty, over 2048 bytes, or holding a control character): the
+    /// (empty, over 2048 bytes, or holding a control character), or a
+    /// service identity create or full replace whose body lacks a member,
+    /// holds one in another form or one it does not take, or a value the
+    /// service or its tables refuse (`service/src/admin_http/services.rs`,
+    /// `CreateBody` and `UpdateBody`): the
     /// service never applies such a body as sent, so a 2xx (success)
     /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
-    /// S10b-5, S10b-6).
+    /// S10b-5, S10b-6, S10b-7).
     UnacceptedBody,
 }
 

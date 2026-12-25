@@ -1040,8 +1040,10 @@ async fn a_renamed_create_is_replayed_as_a_second_service() {
 
 /// The full replace writes the name, the two ceilings and the status (200,
 /// revision + 1, `service_identity.update`; `.enable` or `.disable` when
-/// only the status changes), its audiences and its principal unchanged;
-/// the short disable writes `status` and the revision alone
+/// only the status changes), its audiences and its principal unchanged; a
+/// disabled identity is enabled by a full replace that changes its name and
+/// both ceilings at once (`.update`), so none of its values strands it; the
+/// short disable writes `status` and the revision alone
 /// (`service_identity.disable`), and answers a `max_resource_constraints`
 /// it cannot render as `null`, keeping it; a full replace of that identity
 /// is 500 and writes nothing, at a stale revision too (its strict read
@@ -1098,6 +1100,14 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
         StatusCode::OK,
     );
     assert_eq!(object, stored("billing-2", wider(), "disabled", 6));
+    // A disabled service is enabled by a full replace that also changes its
+    // name, scopes and constraints, here to smaller ones: no write needs
+    // its old values back, so none of them can leave it stranded.
+    let narrower = || (json!(["read"]), json!({}));
+    let body = update_body("b", narrower(), "enabled", 6);
+    let object = applied(&patch(&router, KEY_TRUST, &a, &body).await, StatusCode::OK);
+    assert_eq!(object, stored("b", narrower(), "enabled", 7));
+    assert_eq!(read_one(&router, &a).await, object);
 
     // An unrenderable `max_resource_constraints` and a stale revision: the
     // full replace reads the stored row strictly before its revision check
@@ -1181,6 +1191,8 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
             event("service_identity.enable", ("ten_a", "svc_a"), Some(3), 4),
             event("service_identity.update", ("ten_a", "svc_a"), Some(4), 5),
             event("service_identity.disable", ("ten_a", "svc_a"), Some(5), 6),
+            // The enable that also changes the values is an `.update`.
+            event("service_identity.update", ("ten_a", "svc_a"), Some(6), 7),
             event("service_identity.disable", ("ten_a", "svc_x"), Some(1), 2),
             event("service_identity.update", ("ten_b", "svc_bb"), Some(1), 2),
             event("service_identity.disable", ("ten_b", "svc_bb"), Some(2), 3),
@@ -1194,11 +1206,11 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
         &router,
         KEY_TRUST,
         &a,
-        &update_body("zed", same(), "disabled", 6),
+        &update_body("zed", same(), "disabled", 7),
     )
     .await;
     assert_error(&answer, StatusCode::CONFLICT, "conflict");
-    for revision in [5, 7, 1] {
+    for revision in [6, 8, 1] {
         for body in [
             update_body("billing-2", wider(), "disabled", revision),
             short_disable(revision),

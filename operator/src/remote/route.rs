@@ -64,6 +64,14 @@
 //!   body the client's own: `POST .../principals` (the create of a workload
 //!   principal) and `PATCH .../principals/{principal}` (an update, a full
 //!   replace, and the short disable).
+//! - the service identities of a tenant (S10b-7):
+//!   `GET /admin/v1/tenants/{tenant}/services` and `.../services/{service}`;
+//!   and their writes, crate-internal: `POST .../services` (a create, with
+//!   its service principal), `PATCH .../services/{service}` (an update, a
+//!   full replace, and the short disable), `POST .../{service}/audiences`
+//!   (an audience add, its body the client's own) and `DELETE
+//!   .../{service}/audiences/{rs}` (an audience removal, its revision in its
+//!   body).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -111,6 +119,8 @@ const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 const ACTIONS: &str = "actions";
 const CHECKER_IDENTITIES: &str = "checker-identities";
 const PRINCIPALS: &str = "principals";
+const SERVICES: &str = "services";
+const AUDIENCES: &str = "audiences";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -349,6 +359,21 @@ impl Request {
     pub fn principal(tenant: &PathValue, principal: &PathValue) -> Self {
         let mut segments = principals(tenant);
         segments.push(Segment::Value(principal));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the service identities of `tenant`, after the cursor
+    /// `after`, if given.
+    #[must_use]
+    pub fn services_list(tenant: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&services(tenant), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The service identity `service` of `tenant`.
+    #[must_use]
+    pub fn service(tenant: &PathValue, service: &PathValue) -> Self {
+        let mut segments = services(tenant);
+        segments.push(Segment::Value(service));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -750,6 +775,73 @@ impl Request {
         Self::principal_update(tenant, principal, body)
     }
 
+    /// The create of a service principal and its service identity of
+    /// `tenant`: `POST /admin/v1/tenants/{tenant}/services` with `body`, the
+    /// `--body` file as checked ([`ServiceWrite::create`](super::ServiceWrite::create)).
+    pub(crate) fn service_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&services(tenant), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the service identity `service` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/services/{service}` with `body`
+    /// ([`ServiceWrite::update`](super::ServiceWrite::update)).
+    pub(crate) fn service_update(tenant: &PathValue, service: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = services(tenant);
+        segments.push(Segment::Value(service));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the service identity `service` of `tenant`: the
+    /// update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, as a principal's
+    /// ([`Self::principal_disable`]).
+    pub(crate) fn service_disable(
+        tenant: &PathValue,
+        service: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = status_body(false, expected_revision, false);
+        Self::service_update(tenant, service, body)
+    }
+
+    /// The add of the audience `server` to the service identity `service`
+    /// of `tenant`: `POST .../services/{service}/audiences` with exactly
+    /// `{"resource_server_id":"<rs>","expected_revision":N}` (the resource
+    /// server's ID, a path value, needs no escape).
+    pub(crate) fn service_audience_add(
+        tenant: &PathValue,
+        service: &PathValue,
+        server: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!(
+            "{{\"resource_server_id\":\"{}\",\"expected_revision\":{}}}",
+            server.as_str(),
+            expected_revision.get()
+        );
+        Self::post(
+            &service_audiences(tenant, service),
+            body.into_bytes(),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The removal of the audience `server` from the service identity
+    /// `service` of `tenant`: `DELETE .../services/{service}/audiences/{rs}`
+    /// with exactly `{"expected_revision":N}`, as a checker's tenant removal
+    /// ([`Self::checker_tenant_remove`]).
+    pub(crate) fn service_audience_remove(
+        tenant: &PathValue,
+        service: &PathValue,
+        server: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!("{{\"expected_revision\":{}}}", expected_revision.get());
+        let mut segments = service_audiences(tenant, service);
+        segments.push(Segment::Value(server));
+        Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -840,6 +932,22 @@ fn credentials(operator: &PathValue) -> Vec<Segment<'_>> {
 fn principals(tenant: &PathValue) -> Vec<Segment<'_>> {
     let mut segments = scope(Some(tenant));
     segments.push(Segment::Fixed(PRINCIPALS));
+    segments
+}
+
+/// The path of the tenant `tenant`'s service identities: `tenants/{tenant}/
+/// services`.
+fn services(tenant: &PathValue) -> Vec<Segment<'_>> {
+    let mut segments = scope(Some(tenant));
+    segments.push(Segment::Fixed(SERVICES));
+    segments
+}
+
+/// The path of the audiences of the service identity `service` of
+/// `tenant`: `tenants/{tenant}/services/{service}/audiences`.
+fn service_audiences<'a>(tenant: &'a PathValue, service: &'a PathValue) -> Vec<Segment<'a>> {
+    let mut segments = services(tenant);
+    segments.extend([Segment::Value(service), Segment::Fixed(AUDIENCES)]);
     segments
 }
 
@@ -1157,6 +1265,21 @@ mod tests {
                 "GET /admin/v1/tenants/ten_a/principals/wld_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
+            (
+                Request::services_list(&value("ten_0-x"), None),
+                "GET /admin/v1/tenants/ten_0-x/services HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::services_list(&value("ten_a"), Some(&after)),
+                "GET /admin/v1/tenants/ten_a/services?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::service(&value("ten_a"), &value("svc_0-x")),
+                "GET /admin/v1/tenants/ten_a/services/svc_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
         ] {
             assert_eq!(line(&request), expected);
             assert_eq!(request.success_cap(), cap, "{expected}");
@@ -1420,7 +1543,9 @@ mod tests {
     // dropped or swapped; a tenant add's or removal's body with another
     // member or order; the removal not a `DELETE`, or sent without its
     // body. A principal write not under its tenant, or its principal
-    // dropped from the `PATCH`'s path.
+    // dropped from the `PATCH`'s path. A service write's tenant, service or
+    // audience dropped or swapped; an audience add's or removal's body with
+    // another member or order; the removal not a `DELETE`.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
@@ -1593,6 +1718,45 @@ mod tests {
                 Request::principal_disable(&value("ten_0-x"), &value("wld_1-y"), max),
                 "PATCH /admin/v1/tenants/ten_0-x/principals/wld_1-y",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::service_create(&value("ten_0-x"), br#"{"r":5}"#.to_vec()),
+                "POST /admin/v1/tenants/ten_0-x/services",
+                r#"{"r":5}"#,
+            ),
+            (
+                Request::service_update(
+                    &value("ten_0-x"),
+                    &value("svc_1-y"),
+                    br#"{"s":6}"#.to_vec(),
+                ),
+                "PATCH /admin/v1/tenants/ten_0-x/services/svc_1-y",
+                r#"{"s":6}"#,
+            ),
+            (
+                Request::service_disable(&value("ten_0-x"), &value("svc_1-y"), max),
+                "PATCH /admin/v1/tenants/ten_0-x/services/svc_1-y",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::service_audience_add(
+                    &value("ten_0-x"),
+                    &value("svc_1-y"),
+                    &value("rsrv_1"),
+                    max,
+                ),
+                "POST /admin/v1/tenants/ten_0-x/services/svc_1-y/audiences",
+                r#"{"resource_server_id":"rsrv_1","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::service_audience_remove(
+                    &value("ten_0-x"),
+                    &value("svc_1-y"),
+                    &value("rsrv_1"),
+                    max,
+                ),
+                "DELETE /admin/v1/tenants/ten_0-x/services/svc_1-y/audiences/rsrv_1",
+                r#"{"expected_revision":9223372036854775807}"#,
             ),
         ] {
             assert_eq!(

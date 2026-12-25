@@ -21,7 +21,8 @@
 //! S10b-3) the action writes, the same way, and (`checker_writes`,
 //! S10b-4) the checker identity writes, the same way, and
 //! (`tenant_writes`, S10b-5) the tenant writes, the same way, and
-//! (`principal_writes`, S10b-6) the principal writes, the same way.
+//! (`principal_writes`, S10b-6) the principal writes, the same way, and
+//! (`service_writes`, S10b-7) the service identity writes, the same way.
 
 #[cfg(unix)]
 mod action_writes;
@@ -49,6 +50,8 @@ mod reads;
 mod resource_server_writes;
 #[cfg(unix)]
 mod role_writes;
+#[cfg(unix)]
+mod service_writes;
 #[cfg(unix)]
 mod source_writes;
 #[cfg(unix)]

@@ -100,7 +100,13 @@
 //! more write one: `create` (of a workload principal), `update` (a full
 //! replace of its name and status) and `disable`, never gated, each body
 //! built from the flags, `--name` one the column stores (1 to 2048 bytes,
-//! no control character).
+//! no control character). Two more read a tenant's service identities
+//! (S10b-7): `remote services list` and `get`; five more write one:
+//! `create` (a service principal and its service identity, one ID for
+//! both) and `update` (a full replace of its name, `max_scopes`,
+//! `max_resource_constraints` and status, or the short disable), each from
+//! a `--body` file, `disable`, and `audiences add` and `audiences remove`,
+//! which change its audiences; never gated.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -215,8 +221,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// `disable`), an action write (`remote actions create`, `update`), a
 /// checker write (`remote checkers create`, `update`, `tenants add`,
 /// `tenants remove`), a tenant write (`remote tenants create`, `update`,
-/// `disable`) and a principal write (`remote principals create`, `update`,
-/// `disable`; also any answer left pending): the next line says what to
+/// `disable`), a principal write (`remote principals create`, `update`,
+/// `disable`) and a service identity write (`remote services create`,
+/// `update`, `disable`, `audiences add`, `audiences remove`; also any
+/// answer left pending): the next line says what to
 /// read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
@@ -467,6 +475,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteServiceWrite(flags) => cmd_remote_status::run_service_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteServiceWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -589,6 +605,26 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the principal write, but its output cannot be written: read the \
              tenant's principals (remote principals list or get, the same --tenant) before \
              writing again",
+        ),
+        // Never pending, as a principal write. An applied create is never
+        // to be repeated: its name is unique among a tenant's service
+        // identities, but an update can change it, after which a repeat
+        // makes a second service. So a name match is only a candidate.
+        Command::RemoteServiceWrite(args::RemoteServiceWrite {
+            write: args::ServiceWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the service create applied, but its output cannot be written: do not run it again \
+             (a service's name can be changed by an update, after which a repeat makes a second \
+             service); to find its id, read every page of remote services list --json (the same \
+             --tenant): a service whose name equals the body's name as a JSON string is only a \
+             candidate (an update can free a name for another service), so get independent \
+             confirmation of the id before using it",
+        ),
+        Command::RemoteServiceWrite(_) => Some(
+            "the server answered the service write, but its output cannot be written: read the \
+             tenant's services (remote services list or get, the same --tenant) before writing \
+             again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

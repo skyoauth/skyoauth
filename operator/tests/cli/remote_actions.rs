@@ -186,11 +186,12 @@ fn the_help_shows_the_action_reads() {
         list.as_str(),
         get.as_str(),
         "remote tenant-assignments list and get, remote actions list and get,\nremote checkers \
-         list and get, remote tenants list and get and remote\nprincipals list and get are reads",
+         list and get, remote tenants list and get, remote\nprincipals list and get and remote \
+         services list and get are reads",
         "remote actions reads the actions of\n--resource-server (required)",
         "get takes its ID as --action (an ID as --after is);",
         "tenant_assignments: N, actions: N, checker_identities: N, tenants: N,\nprincipals: \
-         N),\nthe",
+         N, services: N),\nthe",
         "a tenant assignment, an action or a checker of the --resource-server (its\n\
          resource_server_id);",
         "an action's action_name as an\nentry's exact_destination",

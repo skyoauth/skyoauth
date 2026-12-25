@@ -2,16 +2,18 @@
 //! `remote keyset-versions create` (`docs/proposals/operator-cli-remote.md`,
 //! "HTTP", JSON bodies, and "Commands"), of `remote resource-servers
 //! create` and `update` (S10b-1), of `remote tenant-assignments create`
-//! and `update` (S10b-2) and of `remote actions create` and `update`
-//! (S10b-3): checked for JSON syntax only, sent
+//! and `update` (S10b-2), of `remote actions create` and `update`
+//! (S10b-3) and of `remote services create` and `update` (S10b-7): checked
+//! for JSON syntax only, sent
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
 //! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
 //! for a trust source write ([`create_body`], [`update_body`]), a
 //! resource server write ([`server_create_body`], [`server_update_body`]),
 //! a tenant assignment write ([`assignment_create_body`],
-//! [`assignment_update_body`]) and an action write
-//! ([`action_create_body`], [`action_update_body`]),
+//! [`assignment_update_body`]), an action write
+//! ([`action_create_body`], [`action_update_body`]) and a service identity
+//! write ([`service_create_body`], [`service_update_body`]),
 //! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
 //! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
@@ -665,6 +667,207 @@ fn action_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opti
     })
 }
 
+/// A service identity create's members (S10b-7; `CreateBody` in
+/// `service/src/admin_http/services.rs`, `deny_unknown_fields`), each
+/// required, and no other taken.
+const SERVICE_CREATE_MEMBERS: [&str; 5] = [
+    "name",
+    "max_scopes",
+    "max_resource_constraints",
+    "resource_server_ids",
+    "status",
+];
+
+/// A service identity full replace's members (`UpdateBody`, its
+/// `expected_revision` appended by the command): a create's but
+/// `resource_server_ids`, which only the audience routes change.
+const SERVICE_UPDATE_MEMBERS: [&str; 4] =
+    ["name", "max_scopes", "max_resource_constraints", "status"];
+
+/// The most audiences a service identity create takes: a copy of the
+/// service's `MAX_LIST_SET_MEMBERS` (`service/src/admin/workload.rs`; more
+/// is `ListSetTooLarge`, 400), which the client cannot import. An audience
+/// add's answer holds at most as many too (`super::service_write`).
+pub(crate) const MAX_SERVICE_AUDIENCES: usize = 1_024;
+
+/// The most arrays and objects nested that the service's reader takes, its
+/// top-level object included: 127, one fewer than [`MAX_BODY_DEPTH`]
+/// (`serde_json`'s recursion limit of 128 refuses the 128th).
+const SERVICE_READ_DEPTH: usize = MAX_BODY_DEPTH - 1;
+
+/// What a service identity write's `--body` file sends, as the service
+/// reads it (S10b-7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServiceBody {
+    /// An update's short disable (`PatchBody::Disable`, as a resource
+    /// server's: exactly `status` `"disabled"` and `expected_revision`): the
+    /// file's one top-level member `status`, the string `disabled`. Only
+    /// its answer (and an audience removal's, or a read) may hold
+    /// `max_resource_constraints` `null`.
+    ShortDisable,
+    /// A body the service takes, with what it copies into the identity it
+    /// writes ([`ServiceCopied`]).
+    Copied(ServiceCopied),
+    /// A body the service never applies as sent (its schema, its list-set
+    /// bound or a database check refuses it): a member it requires left out
+    /// or held in another form, a member it does not take, or a value it or
+    /// the database refuses. It is sent all the same: the service's refusal
+    /// is the caller's answer, which need not be about the body (a missing
+    /// tenant or service, or a stale revision, is answered before a value
+    /// the database refuses).
+    Unaccepted,
+}
+
+/// What a service identity create or full replace copies into the identity
+/// it writes (`CreateBody`, `UpdateBody::into_changes`), so an applied
+/// answer holds it as sent: `name` and `status`, decoded; `max_scopes`, each
+/// element decoded, in the file's order with its duplicates (stored as
+/// given, as `jsonb`); `max_resource_constraints` as a JSON value, its
+/// strings decoded and its numbers as written (stored as `jsonb`, which
+/// orders an object's members its own way and renders a number again, so
+/// it is compared member by member and a number by its value,
+/// `super::service_write`); and a create's `resource_server_ids`, sorted
+/// byte-wise, as the service answers them (one row each, read in that
+/// order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceCopied {
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) max_scopes: Vec<String>,
+    pub(crate) max_resource_constraints: Value,
+    pub(crate) resource_server_ids: Option<Vec<String>>,
+}
+
+/// The body sent for the `--body` file `file` of a service identity create
+/// (S10b-7): checked, sent as given (the create is never gated, so no flag
+/// adds a member), at most [`MAX_BODY_BYTES`]; with what the service reads
+/// of it ([`ServiceBody::Copied`] or [`ServiceBody::Unaccepted`]).
+///
+/// The service has no short enable: a disabled service identity is enabled
+/// by a full replace, which may carry any name, `max_scopes` and
+/// `max_resource_constraints` with it, so no value a create sends can leave
+/// a service that cannot be enabled again; the body is held to the route's
+/// bound only.
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn service_create_body(file: &[u8]) -> Result<(Vec<u8>, ServiceBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, false)?;
+    let read = service_body(file, &members, &SERVICE_CREATE_MEMBERS);
+    Ok((body, read))
+}
+
+/// [`service_create_body`] for a service identity update,
+/// `"expected_revision":N` appended; the short disable is
+/// [`ServiceBody::ShortDisable`], any other body read as a full replace
+/// (`resource_server_ids` is not among its members), held to the route's
+/// bound only, as a create is.
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn service_update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+) -> Result<(Vec<u8>, ServiceBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, Some(expected_revision), false)?;
+    let short = members.len() == 1
+        && sent_strings(file, &members, &["status"]) == [("status", "disabled".to_owned())];
+    let read = if short {
+        ServiceBody::ShortDisable
+    } else {
+        service_body(file, &members, &SERVICE_UPDATE_MEMBERS)
+    };
+    Ok((body, read))
+}
+
+/// What the service reads of a service identity body whose top-level
+/// members are `members`, which must be exactly `names` (a create's or a
+/// full replace's): `name` and `status` strings, `status` `enabled` or
+/// `disabled` (its `status` reader), `max_scopes` an array of strings,
+/// `max_resource_constraints` an object, and a create's
+/// `resource_server_ids` an array of strings; and each value one the
+/// service and its tables take (`service/migrations/
+/// 0004_trust_binding_grant.sql`, `service_identity` and
+/// `service_identity_resource_server`, checked only once it writes):
+/// `name` not empty, at most 2048 bytes and without whitespace or a
+/// control character ([`reads::is_destination`]), each scope a scope token
+/// ([`reads::is_scope_token`]), `max_resource_constraints` nested at most
+/// as deep as the service's reader takes, with each number in its range
+/// ([`Scanner::service_value`]), and at most [`MAX_SERVICE_AUDIENCES`]
+/// audiences, each 1 to 255 bytes (its column's bound; an empty one is no
+/// assigned resource server's) and none twice (the table's primary key);
+/// else [`ServiceBody::Unaccepted`]. Whether each audience is assigned to
+/// the tenant, and whether the name is free, are the service's to decide.
+fn service_body(file: &[u8], members: &Members, names: &[&'static str]) -> ServiceBody {
+    service_copied(file, members, names).map_or(ServiceBody::Unaccepted, ServiceBody::Copied)
+}
+
+/// [`service_body`]'s [`ServiceCopied`], if the service takes the body.
+fn service_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Option<ServiceCopied> {
+    if members.len() != names.len() || !names.iter().all(|name| members.contains_key(*name)) {
+        return None;
+    }
+    let value = |name: &str| &file[members[name].clone()];
+    let strings = sent_strings(file, members, &["name", "status"]);
+    let [(_, name), (_, status)] = <[_; 2]>::try_from(strings).ok()?;
+    if !reads::is_destination(&name) || !matches!(status.as_str(), "enabled" | "disabled") {
+        return None;
+    }
+    let max_scopes = string_array(value("max_scopes"))?;
+    if !max_scopes.iter().all(|scope| reads::is_scope_token(scope)) {
+        return None;
+    }
+    let mut scanner = Scanner {
+        bytes: value("max_resource_constraints"),
+        at: 0,
+    };
+    let max_resource_constraints = scanner
+        .service_value(1)
+        .filter(|value| matches!(value, Value::Object(_)))?;
+    let resource_server_ids = match members.get("resource_server_ids") {
+        None => None,
+        Some(range) => {
+            let mut ids = string_array(&file[range.clone()])?;
+            ids.sort_unstable();
+            let distinct = ids.windows(2).all(|pair| pair[0] != pair[1]);
+            let stored = ids
+                .iter()
+                .all(|id| reads::is_stored_id(id, reads::MAX_ID_BYTES));
+            if !distinct || !stored || ids.len() > MAX_SERVICE_AUDIENCES {
+                return None;
+            }
+            Some(ids)
+        }
+    };
+    Some(ServiceCopied {
+        name,
+        status,
+        max_scopes,
+        max_resource_constraints,
+        resource_server_ids,
+    })
+}
+
+/// The integer the number written `text` is, when the service's reader
+/// (`serde_json` without `arbitrary_precision`) keeps it whole: written
+/// with no fraction and no exponent, and from 0 to 2^64 - 1 or from -2^63
+/// to -1 (it reads `-0` as the binary64 -0.0). It reads any other number
+/// as a binary64, correctly rounded.
+pub(crate) fn whole_number(text: &str) -> Option<i128> {
+    if text.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    let integer = text.parse::<i128>().ok()?;
+    let kept = if text.starts_with('-') {
+        integer != 0 && i64::try_from(integer).is_ok()
+    } else {
+        u64::try_from(integer).is_ok()
+    };
+    kept.then_some(integer)
+}
+
 /// The members of a keyset version create's body that the service copies
 /// into the version ([`copied_members`]): `status`, `effective_at` and
 /// `expires_at`, in that order.
@@ -861,6 +1064,65 @@ impl Scanner<'_> {
             Some(b'f') => self.word(b"false"),
             Some(b'n') => self.word(b"null"),
             _ => Err(Syntax::NotJson),
+        }
+    }
+
+    /// The value next, of a file that passed the syntax check, as a
+    /// [`Value`] (strings decoded, numbers as written), when the service's
+    /// reader takes it inside `depth` arrays and objects: at most
+    /// [`SERVICE_READ_DEPTH`] nested in all, and each number finite as a
+    /// binary64 (`serde_json`, without `arbitrary_precision`, reads a number
+    /// that is not an integer of 64 bits as one, correctly rounded, and
+    /// refuses one out of its range, 400; Rust's parse rounds the same way);
+    /// else `None`.
+    fn service_value(&mut self, depth: usize) -> Option<Value> {
+        match self.peek()? {
+            open @ (b'{' | b'[') => {
+                if depth >= SERVICE_READ_DEPTH {
+                    return None;
+                }
+                self.at += 1;
+                let close = if open == b'{' { b'}' } else { b']' };
+                let mut members = Vec::new();
+                let mut elements = Vec::new();
+                self.whitespace();
+                if self.peek() != Some(close) {
+                    loop {
+                        self.whitespace();
+                        if open == b'{' {
+                            let name = self.string().ok()?;
+                            self.whitespace();
+                            self.expect(b':').ok()?;
+                            self.whitespace();
+                            members.push((name, self.service_value(depth + 1)?));
+                        } else {
+                            elements.push(self.service_value(depth + 1)?);
+                        }
+                        self.whitespace();
+                        if self.peek() != Some(b',') {
+                            break;
+                        }
+                        self.at += 1;
+                    }
+                }
+                self.expect(close).ok()?;
+                Some(if open == b'{' {
+                    Value::Object(members)
+                } else {
+                    Value::Array(elements)
+                })
+            }
+            b'"' => self.string().ok().map(Value::String),
+            b't' => self.word(b"true").ok().map(|()| Value::Bool(true)),
+            b'f' => self.word(b"false").ok().map(|()| Value::Bool(false)),
+            b'n' => self.word(b"null").ok().map(|()| Value::Null),
+            _ => {
+                let start = self.at;
+                self.number().ok()?;
+                let text = str::from_utf8(&self.bytes[start..self.at]).ok()?;
+                let finite = text.parse::<f64>().is_ok_and(f64::is_finite);
+                finite.then(|| Value::Number(text.to_owned()))
+            }
         }
     }
 

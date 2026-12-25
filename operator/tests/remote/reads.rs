@@ -1214,3 +1214,81 @@ fn the_services_principal_bodies_are_read() {
         Value::Number("3".to_owned())
     );
 }
+
+// Mutants: a service identity's shape drifting from the service's (a
+// member given another name, reordered, missing or one more; constraints
+// `null` refused, or numbers read otherwise than written); its `id` or
+// `tenant_id` not compared with the one asked for; a page not read under
+// `services`.
+#[test]
+fn the_services_service_identity_bodies_are_read() {
+    let tenant = id("ten_a");
+    let service = id("svc_1");
+    for name in ["service", "service_unrendered"] {
+        let body = received(&Request::service(&tenant, &service), name);
+        let object = Object::service(body.as_bytes(), &tenant, &service).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "tenant_id",
+                "name",
+                "max_scopes",
+                "max_resource_constraints",
+                "resource_server_ids",
+                "status",
+                "revision"
+            ],
+            "{name}"
+        );
+        assert!(Object::service(body.as_bytes(), &tenant, &id("svc_2")).is_err());
+        assert!(Object::service(body.as_bytes(), &id("ten_b"), &service).is_err());
+        let page = format!(r#"{{"services":[{body}],"next":null}}"#);
+        let read = Page::services(page.as_bytes(), &tenant, None).unwrap();
+        assert_eq!(read.name(), "services");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::services(page.as_bytes(), &id("ten_b"), None).is_err());
+        let other = format!(r#"{{"principals":[{body}],"next":null}}"#);
+        assert!(Page::services(other.as_bytes(), &tenant, None).is_err());
+    }
+    let body = shared_body("service");
+    let created = Object::service(body.as_bytes(), &tenant, &service).unwrap();
+    assert_eq!(*member(&created, "name"), text("billing"));
+    assert_eq!(
+        *member(&created, "max_scopes"),
+        Value::Array(vec![text("orders:read"), text("orders:write")])
+    );
+    let Value::Object(constraints) = member(&created, "max_resource_constraints") else {
+        panic!("constraints not an object");
+    };
+    let numbers: Vec<(&str, &Value)> = constraints
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .filter(|(_, value)| matches!(value, Value::Number(_)))
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            ("limit", &Value::Number("1.5".to_owned())),
+            ("n", &Value::Number("100".to_owned()))
+        ]
+    );
+    assert_eq!(
+        *member(&created, "resource_server_ids"),
+        Value::Array(vec![text("rsrv_1"), text("rsrv_2")])
+    );
+    assert_eq!(*member(&created, "status"), text("enabled"));
+    assert_eq!(*member(&created, "revision"), Value::Number("1".to_owned()));
+    let body = shared_body("service_unrendered");
+    let disabled = Object::service(body.as_bytes(), &tenant, &service).unwrap();
+    assert_eq!(*member(&disabled, "max_resource_constraints"), Value::Null);
+    assert_eq!(
+        *member(&disabled, "resource_server_ids"),
+        Value::Array(Vec::new())
+    );
+    assert_eq!(*member(&disabled, "status"), text("disabled"));
+    assert_eq!(
+        *member(&disabled, "revision"),
+        Value::Number("4".to_owned())
+    );
+}

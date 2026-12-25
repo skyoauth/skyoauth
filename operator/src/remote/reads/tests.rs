@@ -2491,7 +2491,10 @@ fn a_principals_page_is_of_its_tenant_and_advances() {
             .map(|page| page.objects().len())
     };
     let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
-    advances_and_ends_at_next("principals", &principal, &read);
+    // Each workload principal named after its ID: two of a tenant never
+    // share a name.
+    let named = |id: &str| with(&principal(id), "deployer", &format!("deployer-{id}"));
+    advances_and_ends_at_next("principals", &named, &read);
     // A service and a workload principal may share a name.
     let body = format!(
         r#"{{"principals":[{},{}],"next":null}}"#,
@@ -2515,5 +2518,145 @@ fn a_principals_page_is_of_its_tenant_and_advances() {
     );
     assert_eq!(read(&human, None), Err(SHAPE));
     let another_name = with(&body, r#"{"principals""#, r#"{"tenants""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}
+
+/// A service identity of `ten_a`, as the service's `ServiceObject` writes
+/// it (`service/src/admin_http/objects.rs`), named after its ID: two of a
+/// tenant never share a name.
+fn service_identity(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","name":"billing-{id}","max_scopes":["read","orders:write"],"max_resource_constraints":{{"region":["eu"],"n":1.5}},"resource_server_ids":["rsrv_a","rsrv_b"],"status":"enabled","revision":3}}"#
+    )
+}
+
+/// The service identity `service` of `tenant`, read from `body`.
+fn read_service(body: &str, tenant: &str, service: &str) -> Result<Object, RemoteError> {
+    Object::service(body.as_bytes(), &id(tenant), &id(service))
+}
+
+/// A service identity is exactly its eight members, in the service's
+/// order: `id` and `tenant_id` each 1 to 255 bytes, `name` as its column
+/// stores one, `max_scopes` scope tokens, `max_resource_constraints` an
+/// object or `null` (a stored value the service cannot render),
+/// `resource_server_ids` stored IDs strictly increasing byte-wise, `status`
+/// `enabled` or `disabled`, `revision` an integer of at least 1; a get's
+/// `id` the `--service`, its `tenant_id` the `--tenant`.
+// Mutants: a member's name, place or type not checked, or the count (a
+// principal's members taken); a name with a space or a control character,
+// or empty, taken; a scope that is no token taken; constraints of another
+// kind taken, or `null` refused; audiences out of byte order, repeated,
+// empty or over-long taken; the `id` or the `tenant_id` not compared with
+// the one asked for.
+#[test]
+fn a_service_identity_is_exactly_its_shape() {
+    let good = service_identity("svc_1");
+    let object = read_service(&good, "ten_a", "svc_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "tenant_id",
+            "name",
+            "max_scopes",
+            "max_resource_constraints",
+            "resource_server_ids",
+            "status",
+            "revision",
+        ]
+    );
+    let constraints = r#"{"region":["eu"],"n":1.5}"#;
+    let audiences = r#"["rsrv_a","rsrv_b"]"#;
+    let longest_id = "z".repeat(255);
+    for body in [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        with(&good, constraints, "null"),
+        with(&good, constraints, "{}"),
+        with(&good, r#"["read","orders:write"]"#, "[]"),
+        with(&good, r#"["read","orders:write"]"#, r#"["read","read"]"#),
+        with(&good, audiences, "[]"),
+        with(&good, audiences, &format!(r#"["rsrv_a","{longest_id}"]"#)),
+        with(&good, "billing-svc_1", "\u{e9}"),
+        with(
+            &good,
+            r#""revision":3"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_service(&body, "ten_a", "svc_1").is_ok(), "{body}");
+    }
+    for body in [
+        with(&good, "billing-svc_1", ""),
+        with(&good, "billing-svc_1", "billing svc"),
+        with(&good, "billing-svc_1", r"billing\tsvc"),
+        with(&good, "billing-svc_1", "billing\u{7f}"),
+        with(&good, r#""name":"billing-svc_1""#, r#""name":null"#),
+        with(&good, r#"["read","orders:write"]"#, r#"["a b"]"#),
+        with(&good, r#"["read","orders:write"]"#, "null"),
+        with(&good, constraints, "[]"),
+        with(&good, constraints, r#""{}""#),
+        with(&good, audiences, r#"["rsrv_b","rsrv_a"]"#),
+        with(&good, audiences, r#"["rsrv_a","rsrv_a"]"#),
+        with(&good, audiences, r#"[""]"#),
+        with(&good, audiences, &format!(r#"["{longest_id}z"]"#)),
+        with(&good, audiences, "null"),
+        with(&good, r#""enabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(&good, "3}", r#"3,"kind":"service"}"#),
+        with(
+            &good,
+            r#""status":"enabled","revision":3"#,
+            r#""revision":3,"status":"enabled""#,
+        ),
+        format!(r#"{{"service":{good}}}"#),
+        principal("svc_1"),
+    ] {
+        assert_eq!(
+            read_service(&body, "ten_a", "svc_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(read_service(&good, "ten_a", "svc_2").unwrap_err(), SHAPE);
+    assert_eq!(read_service(&good, "ten_b", "svc_1").unwrap_err(), SHAPE);
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_service(&value, &id("ten_a")));
+    assert!(!Object::is_service(&value, &id("ten_b")));
+}
+
+/// A services page: `services` then `next`, each element a service
+/// identity of the `--tenant`, the page rule of a tenants page.
+// Mutants: the array's name; an element not checked, or its `tenant_id`
+// not compared; the page rule not applied (`advances`).
+#[test]
+fn a_services_page_is_of_its_tenant_and_advances() {
+    let read_of = |tenant: &str, body: &str, after: Option<&str>| {
+        Page::services(body.as_bytes(), &id(tenant), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
+    advances_and_ends_at_next("services", &service_identity, &read);
+    let body = format!(
+        r#"{{"services":[{},{}],"next":null}}"#,
+        service_identity("svc_1"),
+        with(
+            &service_identity("svc_2"),
+            r#"{"region":["eu"],"n":1.5}"#,
+            "null"
+        )
+    );
+    let page = Page::services(body.as_bytes(), &id("ten_a"), None).unwrap();
+    assert_eq!(page.name(), "services");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("ten_b", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"services":[{},{}],"next":null}}"#,
+        service_identity("svc_1"),
+        with(&service_identity("svc_2"), "ten_a", "ten_b")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let another_name = with(&body, r#"{"services""#, r#"{"principals""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }

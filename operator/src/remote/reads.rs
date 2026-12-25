@@ -101,6 +101,14 @@
 //!   reads a human principal), `name` (as its column stores one,
 //!   [`PrincipalName`]), `status`, `created_at` (a stored time) and
 //!   `revision` (an integer of at least 1). No member is ever `null`.
+//! - A service identity (S10b-7): `id` and `tenant_id` (the `--tenant`;
+//!   each 1 to [`MAX_ID_BYTES`] bytes), `name` (the column checks of an
+//!   egress destination, [`is_destination`]), `max_scopes` (as a resource
+//!   server's `scopes`), `max_resource_constraints` (an object, or `null`
+//!   for a stored value the service cannot render), `resource_server_ids`
+//!   (an array of stored resource server IDs, strictly increasing
+//!   byte-wise, as a checker's tenants), `status` and `revision` (an
+//!   integer of at least 1).
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
@@ -110,8 +118,9 @@
 //!   `{"tenant_assignments":[...],"next":...}`,
 //!   `{"actions":[...],"next":...}`,
 //!   `{"checker_identities":[...],"next":...}`,
-//!   `{"tenants":[...],"next":...}` or
-//!   `{"principals":[...],"next":...}`,
+//!   `{"tenants":[...],"next":...}`,
+//!   `{"principals":[...],"next":...}` or
+//!   `{"services":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -454,6 +463,30 @@ const PRINCIPAL: [(&str, Kind); 7] = [
     ("revision", Kind::Positive),
 ];
 
+/// The service identity object's members (`service/src/admin_http/objects.rs`,
+/// `ServiceObject`; `service/migrations/0004_trust_binding_grant.sql`, the
+/// `service_identity` and `service_identity_resource_server` tables): its
+/// `id` and `tenant_id` each non-empty and at most [`MAX_ID_BYTES`] bytes;
+/// its `name` the column's checks of an egress destination (non-empty, at
+/// most 2048 bytes, no whitespace or control character,
+/// [`is_destination`]); its `max_scopes` scope tokens the domain takes
+/// ([`Kind::Scopes`]); its `max_resource_constraints` an object, or `null`
+/// where the service cannot render the stored value (a read, the short
+/// disable's answer and an audience removal's); its `resource_server_ids`
+/// its audience rows, each a stored ID, read `ORDER BY resource_server_id
+/// COLLATE "C"` under a primary key, so strictly increasing byte-wise
+/// ([`Kind::SortedIds`]). It has no `created_at`.
+const SERVICE: [(&str, Kind); 8] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::Destination),
+    ("max_scopes", Kind::Scopes),
+    ("max_resource_constraints", Kind::ObjectOrNull),
+    ("resource_server_ids", Kind::SortedIds),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
 /// The stored names of a checker key's algorithm: the column's check
 /// `resource_server_checker_key_algorithm_check`
 /// (`service/migrations/0003_resource_servers.sql` l.157-159).
@@ -557,6 +590,8 @@ const CHECKER_IDENTITIES: &str = "checker_identities";
 const TENANTS: &str = "tenants";
 /// The name of a tenant's principals page's array.
 const PRINCIPALS: &str = "principals";
+/// The name of a tenant's service identities page's array.
+const SERVICES: &str = "services";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -799,6 +834,23 @@ impl Object {
         one(body, &PRINCIPAL, &pinned, principal, |_| true)
     }
 
+    /// The service identity `service` of `tenant`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/services/{service}`: its `tenant_id`
+    /// the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that service identity's object.
+    pub fn service(
+        body: &[u8],
+        tenant: &PathValue,
+        service: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        one(body, &SERVICE, &pinned, service, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -937,6 +989,14 @@ impl Object {
     pub(crate) fn is_principal(value: &Value, tenant: &PathValue) -> bool {
         let pinned = [(TENANT_ID, &text(tenant))];
         matches!(value, Value::Object(members) if fits(members, &PRINCIPAL, &pinned))
+    }
+
+    /// Whether `value` is a service identity object of `tenant`, as a `get`
+    /// reads one (a service write's applied `object`,
+    /// [`super::service_write`]); checked borrowed.
+    pub(crate) fn is_service(value: &Value, tenant: &PathValue) -> bool {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        matches!(value, Value::Object(members) if fits(members, &SERVICE, &pinned))
     }
 
     /// The object's `id`, its first member.
@@ -1193,10 +1253,30 @@ impl Page {
         advancing(body, PRINCIPALS, &PRINCIPAL, &pinned, after, |_| true)
     }
 
+    /// A page of the service identities of `tenant` after the cursor
+    /// `after`, from the body of `GET /admin/v1/tenants/{tenant}/services`:
+    /// each of that tenant (its `tenant_id`), with a principals page's rule
+    /// (`advances`: the service lists the tenant's identities `id > after`
+    /// by ID, byte-wise, enabled and disabled alike, and sets `next` to the
+    /// last ID exactly when one follows it, whatever cut the page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn services(
+        body: &[u8],
+        tenant: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        advancing(body, SERVICES, &SERVICE, &pinned, after, |_| true)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
     /// `resource_servers`, `tenant_assignments`, `actions`,
-    /// `checker_identities`, `tenants` or `principals`.
+    /// `checker_identities`, `tenants`, `principals` or `services`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
