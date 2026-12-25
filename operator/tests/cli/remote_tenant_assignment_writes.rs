@@ -210,8 +210,8 @@ fn the_help_shows_the_tenant_assignment_writes() {
         "remote tenant-assignments create, update and disable write a tenant\nassignment",
         "tenant_disabled:\nthe tenant is disabled",
         "as is any other unknown outcome of it (check the file before writing\nagain)",
-        "a resource server or tenant\nassignment write: applied;",
-        "a credential add, a resource server or\ntenant assignment write) is unknown",
+        "a resource server, tenant\nassignment or action write: applied;",
+        "a credential add, a resource server,\ntenant assignment or action write) is unknown",
         "tenant-assignments get, with --json for an update",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
@@ -659,12 +659,13 @@ mod unix {
                 "create",
                 CREATE,
                 "Then find the assignment by this body's tenant_id in remote tenant-assignments \
-                 list (the same --resource-server), every page: a tenant has at most one \
-                 assignment to a resource server, and its tenant_id never changes, so an \
-                 assignment of that tenant means a create committed (this one or another \
-                 write's; its other values may have changed since): do not run it again; none \
-                 means no create of it committed, and it may be run again. A create is never \
-                 gated: no pending operation is from it.\n",
+                 list --json (the same --resource-server), every page, comparing each tenant_id \
+                 with the body's as a JSON value (the default output's escapes are not JSON): a \
+                 tenant has at most one assignment to a resource server, and its tenant_id never \
+                 changes, so an assignment of that tenant means a create committed (this one or \
+                 another write's; its other values may have changed since): do not run it again; \
+                 none means no create of it committed, and it may be run again. A create is \
+                 never gated: no pending operation is from it.\n",
             ),
             (
                 "update",
@@ -767,7 +768,7 @@ mod unix {
     const UNACCEPTED: &str = "Reconcile first: the service answered this write with a 2xx \
                               (success) status, but its body lacks a member the service \
                               requires, or holds one in a form it refuses or one it does not \
-                              take (it answers such a body 400 invalid_request), so its outcome \
+                              take (it cannot apply such a body as sent), so its outcome \
                               is unknown. Do not run this command again now: read the resource \
                               server's tenant assignments with remote tenant-assignments list \
                               (the same --resource-server, every page) and the instance's open \
@@ -839,9 +840,8 @@ mod unix {
     /// refuses.
     const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
                                 requires, or holds one in a form it refuses or one it does not \
-                                take; the service answers such a body 400 invalid_request and \
-                                writes nothing, so check and correct the body before writing \
-                                again (run again as it is, it would be refused the same way).\n";
+                                take; the service cannot apply such a body as sent, so check and \
+                                correct the body before writing again.\n";
 
     // Mutants: a create (its tenant_id missing) or a full update (its
     // allowed_scopes missing) whose body the service refuses, its answer

@@ -39,6 +39,12 @@
 //!   crate-internal as well: `POST .../tenant-assignments` (a create) and
 //!   `PATCH .../tenant-assignments/{assignment}` (an update, and the short
 //!   disable).
+//! - the actions of a resource server (S10b-3):
+//!   `GET /admin/v1/resource-servers/{rs}/actions` and
+//!   `.../actions/{action}`; and their writes, crate-internal as well:
+//!   `POST .../actions` (a create) and `PATCH .../actions/{action}` (an
+//!   update, a full replace: the service has no short disable of an
+//!   action).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -83,6 +89,7 @@ const CREDENTIALS: &str = "credentials";
 const OPERATOR_ROLES: &str = "operator-roles";
 const RESOURCE_SERVERS: &str = "resource-servers";
 const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
+const ACTIONS: &str = "actions";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -259,6 +266,21 @@ impl Request {
     pub fn tenant_assignment(server: &PathValue, assignment: &PathValue) -> Self {
         let mut segments = tenant_assignments(server);
         segments.push(Segment::Value(assignment));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the actions of the resource server `server`, after the
+    /// cursor `after`, if given.
+    #[must_use]
+    pub fn actions_list(server: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&actions(server), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The action `action` of the resource server `server`.
+    #[must_use]
+    pub fn action(server: &PathValue, action: &PathValue) -> Self {
+        let mut segments = actions(server);
+        segments.push(Segment::Value(action));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -527,6 +549,25 @@ impl Request {
         )
     }
 
+    /// The create of an action of the resource server `server`:
+    /// `POST /admin/v1/resource-servers/{rs}/actions` with `body`, the
+    /// `--body` file as
+    /// [`action_create_body`](super::body::action_create_body) made it.
+    pub(crate) fn action_create(server: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&actions(server), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the action `action` of the resource server `server`:
+    /// `PATCH .../actions/{action}` with `body`, as for a create
+    /// ([`action_update_body`](super::body::action_update_body)). The
+    /// service takes no short disable of an action (S10a-3): a disable is
+    /// this full replace with `status` `disabled`.
+    pub(crate) fn action_update(server: &PathValue, action: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = actions(server);
+        segments.push(Segment::Value(action));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -618,6 +659,15 @@ fn tenant_assignments(server: &PathValue) -> Vec<Segment<'_>> {
         Segment::Fixed(RESOURCE_SERVERS),
         Segment::Value(server),
         Segment::Fixed(TENANT_ASSIGNMENTS),
+    ]
+}
+
+/// The path of the resource server `server`'s actions.
+fn actions(server: &PathValue) -> Vec<Segment<'_>> {
+    vec![
+        Segment::Fixed(RESOURCE_SERVERS),
+        Segment::Value(server),
+        Segment::Fixed(ACTIONS),
     ]
 }
 
@@ -838,6 +888,21 @@ mod tests {
             (
                 Request::tenant_assignment(&value("rsrv_1"), &value("ata_0-x")),
                 "GET /admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::actions_list(&value("rsrv_0-x"), None),
+                "GET /admin/v1/resource-servers/rsrv_0-x/actions HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::actions_list(&value("rsrv_1"), Some(&after)),
+                "GET /admin/v1/resource-servers/rsrv_1/actions?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::action(&value("rsrv_1"), &value("act_0-x")),
+                "GET /admin/v1/resource-servers/rsrv_1/actions/act_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -1194,6 +1259,16 @@ mod tests {
                 Request::tenant_assignment_disable(&value("rsrv_1"), &value("ata_0-x"), max),
                 "PATCH /admin/v1/resource-servers/rsrv_1/tenant-assignments/ata_0-x",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::action_create(&value("rsrv_1"), br#"{"i":7}"#.to_vec()),
+                "POST /admin/v1/resource-servers/rsrv_1/actions",
+                r#"{"i":7}"#,
+            ),
+            (
+                Request::action_update(&value("rsrv_1"), &value("act_0-x"), br#"{"j":8}"#.to_vec()),
+                "PATCH /admin/v1/resource-servers/rsrv_1/actions/act_0-x",
+                r#"{"j":8}"#,
             ),
         ] {
             assert_eq!(

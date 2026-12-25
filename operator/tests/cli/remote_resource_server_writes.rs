@@ -190,8 +190,8 @@ fn the_help_shows_the_resource_server_writes() {
         "remote resource-servers create, update and disable write a resource\nserver",
         "None is ever gated, and none takes --acknowledge-widening.",
         "A 202, whole or failed after its status\nline, contradicts the service: exit 5.",
-        "a resource server or tenant\nassignment write: applied;",
-        "a credential add, a resource server or\ntenant assignment write) is unknown",
+        "a resource server, tenant\nassignment or action write: applied;",
+        "a credential add, a resource server,\ntenant assignment or action write) is unknown",
         "with --json to\ncompare an update's members with the body as JSON values",
         "any other unknown outcome of it, whose message asks for the file to be\nchecked",
     ] {
@@ -645,11 +645,12 @@ mod unix {
                 "create",
                 CREATE,
                 "Then find the resource server by this body's audience in remote resource-servers \
-                 list, every page: an audience is unique and never changes, so a resource server \
-                 of that audience means a create committed (this one or another write's; its \
-                 other values may have changed since): do not run it again; none means no create \
-                 of it committed, and it may be run again. A create is never gated: no pending \
-                 operation is from it.\n",
+                 list --json, every page, comparing each audience with the body's as a JSON value \
+                 (the default output's escapes are not JSON): an audience is unique and never \
+                 changes, so a resource server of that audience means a create committed (this \
+                 one or another write's; its other values may have changed since): do not run it \
+                 again; none means no create of it committed, and it may be run again. A create \
+                 is never gated: no pending operation is from it.\n",
             ),
             (
                 "update",
@@ -735,7 +736,7 @@ mod unix {
     const UNACCEPTED: &str = "Reconcile first: the service answered this write with a 2xx \
                               (success) status, but its body lacks a member the service \
                               requires, or holds one in a form it refuses or one it does not \
-                              take (it answers such a body 400 invalid_request), so its outcome \
+                              take (it cannot apply such a body as sent), so its outcome \
                               is unknown. Do not run this command again now: read the resource \
                               servers with remote resource-servers list (every page) and the \
                               instance's open operations with remote operations list --json \
@@ -806,9 +807,8 @@ mod unix {
     /// refuses.
     const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
                                 requires, or holds one in a form it refuses or one it does not \
-                                take; the service answers such a body 400 invalid_request and \
-                                writes nothing, so check and correct the body before writing \
-                                again (run again as it is, it would be refused the same way).\n";
+                                take; the service cannot apply such a body as sent, so check and \
+                                correct the body before writing again.\n";
 
     // Mutants: a create (its audience missing) or a full update (its
     // scopes missing) whose body the service refuses, its answer lost

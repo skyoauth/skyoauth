@@ -186,9 +186,9 @@ fn the_help_shows_the_tenant_assignment_reads() {
          --resource-server ID --assignment ID                         (Unix only)",
         "remote tenant-assignments reads the tenant assignments of\n\
          --resource-server (required)",
-        "get takes its ID as\n--assignment (an ID as --after is).",
-        "operator_roles: N, resource_servers: N,\ntenant_assignments: N)",
-        "a tenant assignment of the --resource-server (its resource_server_id);",
+        "get takes its ID as\n--assignment (an ID as --after is);",
+        "operator_roles: N, resource_servers: N,\ntenant_assignments: N, actions: N)",
+        "a tenant assignment or an action of the --resource-server (its\nresource_server_id);",
         "a tenant assignment's\ntenant_id not empty",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");

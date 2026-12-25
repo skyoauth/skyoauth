@@ -432,7 +432,8 @@ fn the_help_names_the_online_commands() {
         "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision, \
          a remote trust source, keyset version, policy, egress\nallowlist or role binding \
          write, an operator disable or a credential\nrevocation, an enrollment or a credential \
-         add, a resource server or\ntenant assignment write) is unknown: do not repeat\na \
+         add, a resource server,\ntenant assignment or action write) is unknown: do not \
+         repeat\na \
          bootstrap, a restore or a \
          remote write, reconcile first as the message\nsays; an issue-challenge cannot be \
          reconciled: issue again;",

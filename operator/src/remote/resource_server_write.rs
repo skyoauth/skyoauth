@@ -37,7 +37,7 @@
 //! write may have been applied. A create or full update whose body the
 //! service refuses ([`WorkloadBody::Unaccepted`]: a member it requires left
 //! out or in another form, or one it does not take) is still sent, the
-//! service's 400 the caller's answer; any 2xx (success) status to it, whole
+//! service's refusal the caller's answer; any 2xx (success) status to it, whole
 //! or failed after it, is exit 5 of [`ReadFailure::UnacceptedBody`]. The
 //! 202 (pending) status to any other, whole or failed after it, is exit 5
 //! of [`ReadFailure::NeverPending`]: the service applies each write at once
@@ -180,7 +180,7 @@ impl ServerWrite {
     }
 
     /// Whether the write is a create or full update whose body the service
-    /// refuses before it writes anything (`WorkloadBody::Unaccepted`: a
+    /// never applies as sent (`WorkloadBody::Unaccepted`: a
     /// member it requires missing, one in a form it refuses, or one it does
     /// not take). It is sent all the same; its unknown outcome is
     /// reconciled by checking the body, not by the reads of a write the
@@ -274,7 +274,7 @@ impl ServerWrite {
 
     /// The failure the service's answer to this write cannot avoid, if it
     /// is a 2xx: [`ReadFailure::UnacceptedBody`] for a create or full
-    /// update whose body the service refuses before it writes anything
+    /// update whose body the service never applies as sent
     /// ([`WorkloadBody::Unaccepted`]); else none.
     const fn refused(&self) -> Option<ReadFailure> {
         match self.target {
@@ -321,7 +321,25 @@ impl ServerWrite {
 /// scopes (the member `scopes`) each the list sent, element for element, in
 /// order, and `constraint_versions` an array of as many elements as sent.
 pub(super) fn holds(value: &Value, copied: &WorkloadCopied, scopes: &str) -> bool {
-    let list = |name: &str, sent: &[String]| match value.member(name) {
+    copied
+        .strings
+        .iter()
+        .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
+        && holds_list(value, "allowed_profiles", &copied.allowed_profiles)
+        && holds_list(value, scopes, &copied.scopes)
+        && matches!(
+            value.member("constraint_versions"),
+            Some(Value::Array(versions)) if versions.len() == copied.versions
+        )
+}
+
+/// Whether the member `name` of the object `value` is the list of strings
+/// `sent`, element for element, in order, with as many elements (so with
+/// the same duplicates): how an applied resource server, tenant assignment
+/// ([`holds`]) or action (`super::action_write`) is checked against each
+/// list its body sent, which the service stores as given.
+pub(super) fn holds_list(value: &Value, name: &str, sent: &[String]) -> bool {
+    match value.member(name) {
         Some(Value::Array(items)) => {
             items.len() == sent.len()
                 && items
@@ -330,17 +348,7 @@ pub(super) fn holds(value: &Value, copied: &WorkloadCopied, scopes: &str) -> boo
                     .all(|(item, sent)| matches!(item, Value::String(item) if item == sent))
         }
         _ => false,
-    };
-    copied
-        .strings
-        .iter()
-        .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
-        && list("allowed_profiles", &copied.allowed_profiles)
-        && list(scopes, &copied.scopes)
-        && matches!(
-            value.member("constraint_versions"),
-            Some(Value::Array(versions)) if versions.len() == copied.versions
-        )
+    }
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then

@@ -156,10 +156,23 @@
 //!   one rule as [`write_resource_server`]'s. Never gated: the answer is
 //!   the applied assignment ([`Written::Applied`]) only, a 202 a
 //!   contradiction (exit 5).
+//! - S10b-3, the actions of a resource server: its routes
+//!   ([`Request::actions_list`], [`Request::action`]) and their shapes
+//!   ([`Object::action`], [`Page::actions`]: the action's nine members, its
+//!   `resource_server_id` the one asked for, a page as a tenant assignments
+//!   page), read by [`read_route`] as the others; and their writes,
+//!   [`write_action`] (`remote actions create` and `update`, an
+//!   [`ActionWrite`]), one connection and one rule as
+//!   [`write_tenant_assignment`]'s, but with no short disable, which the
+//!   service does not take for an action: an update is always the full
+//!   replacement. Never gated: the answer is the applied action
+//!   ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
 
+#[cfg(unix)]
+mod action_write;
 #[cfg(unix)]
 mod assignment_write;
 #[cfg(unix)]
@@ -203,6 +216,8 @@ mod source_write;
 #[cfg(unix)]
 mod tls;
 
+#[cfg(unix)]
+pub use action_write::{ActionVerb, ActionWrite, write_action};
 #[cfg(unix)]
 pub use assignment_write::{AssignmentVerb, AssignmentWrite, write_tenant_assignment};
 #[cfg(unix)]

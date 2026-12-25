@@ -40,7 +40,7 @@
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
 //! write may have been applied. A create or full update whose body the
 //! service refuses ([`WorkloadBody::Unaccepted`]) is still sent, the
-//! service's 400 the caller's answer; any 2xx (success) status to it, whole
+//! service's refusal the caller's answer; any 2xx (success) status to it, whole
 //! or failed after it, is exit 5 of [`ReadFailure::UnacceptedBody`]. The
 //! 202 (pending) status to any other, whole or failed after it, is exit 5
 //! of [`ReadFailure::NeverPending`]: the service applies each write at once
@@ -195,7 +195,7 @@ impl AssignmentWrite {
     }
 
     /// Whether the write is a create or full update whose body the service
-    /// refuses before it writes anything (`WorkloadBody::Unaccepted`), as
+    /// never applies as sent (`WorkloadBody::Unaccepted`), as
     /// [`ServerWrite::sends_unaccepted_body`](super::ServerWrite::sends_unaccepted_body).
     #[must_use]
     pub const fn sends_unaccepted_body(&self) -> bool {
@@ -289,7 +289,7 @@ impl AssignmentWrite {
 
     /// The failure the service's answer to this write cannot avoid, if it
     /// is a 2xx: [`ReadFailure::UnacceptedBody`] for a create or full
-    /// update whose body the service refuses before it writes anything
+    /// update whose body the service never applies as sent
     /// ([`WorkloadBody::Unaccepted`]); else none.
     const fn refused(&self) -> Option<ReadFailure> {
         match self.target {
