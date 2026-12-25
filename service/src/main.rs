@@ -458,7 +458,23 @@ async fn serve() -> Result<(), String> {
         // variable, and forwards nothing; the server serves.
         Err(err) => Some(SinkTask::config_error(err, stopped(&stop))),
         Ok(Some(sink)) => {
-            match SinkTask::spawn(pool.clone(), sink, mirrored_digest, stopped(&stop)) {
+            // D6d: the previous sink, drained in a handover. Never a
+            // refusal: an invalid one is alerted and not drained.
+            let previous = SinkConfig::previous_from_env().unwrap_or_else(|err| {
+                tracing::error!(
+                    alert = "audit_sink.previous_config_invalid",
+                    variable = err.variable(),
+                    "audit sink: {err}; nothing is drained to the previous sink"
+                );
+                None
+            });
+            match SinkTask::spawn(
+                pool.clone(),
+                sink,
+                previous,
+                mirrored_digest,
+                stopped(&stop),
+            ) {
                 Ok(task) => {
                     tracing::info!("audit sink configured; validating it in the background");
                     Some(task)

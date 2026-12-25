@@ -25,9 +25,21 @@
 //! own, and the cursor was never advanced under another one: the acquire's
 //! `WHERE` holds both predicates, so a replica with another digest never
 //! takes the lease and cannot starve one that matches. A cursor advanced
-//! under another digest means the sink changed; the forwarder refuses and
-//! alerts (the handover is D6d, ruled 2026-12-04, option (ii) of
-//! `docs/proposals/audit-sink-forwarder.md`, not built yet).
+//! (or stamped by the first acquire) under another digest means the sink
+//! changed: the forwarder hands the cursor over to its own digest, after a
+//! best-effort drain to the previous sink, or, when no mirror digest change
+//! follows the cursor, refuses and alerts (D6d, option (ii) of
+//! `docs/proposals/audit-sink-forwarder.md`, ruled 2026-12-04; see
+//! `handover`).
+//!
+//! # Heartbeats
+//!
+//! The lease holder sends a heartbeat frame every 60 seconds, the first a
+//! full interval after [`Forwarder::run`] starts (D6d): MSGID `heartbeat`,
+//! the chain head its acquire saw ([`frame`](super::frame)), after the
+//! batch's frames on the same connection, or alone when no event is sent.
+//! A heartbeat that is not confirmed is a failed delivery, alerted and
+//! backed off as one; a heartbeat never moves the cursor.
 //!
 //! # Confirmed delivery
 //!
@@ -62,7 +74,8 @@
 //! `audit_sink.cursor_link_mismatch` (each batch whose first event's
 //! `prev_hash` is not the cursor's `acked_hash`; the forwarder keeps
 //! forwarding), `audit_sink.lease_lost`, `audit_sink.store_failed`,
-//! `audit_sink.release_timeout` and, before forwarding starts,
+//! `audit_sink.release_timeout`, `audit_sink.previous_drain_failed` (the
+//! handover's drain) and, before forwarding starts,
 //! `audit_sink.validate_failed` (error, every failed validation: the step
 //! and the failure count). The [`SinkTask`](super::SinkTask) adds
 //! `audit_sink.stop_timeout`, `audit_sink.task_failed` and, for a partial
@@ -97,6 +110,8 @@ use crate::persistence::registry::{
     mirror::{self, MirrorError, Recorded, Validation},
     read_events_after,
 };
+
+mod handover;
 
 /// How often a standing condition is logged again: the forwarder's
 /// standing alerts and the outage head, and the
@@ -133,6 +148,12 @@ struct Settings {
     /// The whole lease release at shutdown, the pool's connection
     /// included; past it the lease expires on its own.
     release: Duration,
+    /// The interval between heartbeats (D6d); the first one is due a full
+    /// interval after [`Forwarder::run`] starts.
+    heartbeat: Duration,
+    /// The whole drain to the previous sink in a handover (D6d), within
+    /// the cycle's `batch_total`.
+    drain_total: Duration,
 }
 
 impl Default for Settings {
@@ -154,6 +175,8 @@ impl Default for Settings {
                 idle: Duration::from_secs(10),
             },
             release: Duration::from_secs(10),
+            heartbeat: Duration::from_secs(60),
+            drain_total: Duration::from_secs(30),
         }
     }
 }
@@ -278,8 +301,13 @@ pub enum Cycle {
     /// The policy row's digest is not this forwarder's: refused.
     DigestMismatch,
     /// The cursor was advanced under another digest: the sink changed, and
-    /// forwarding is refused until the handover (D6d).
+    /// no mirror digest change follows the cursor to anchor the handover
+    /// at (D6d), so forwarding is refused.
     SinkChanged,
+    /// The sink changed and the cursor was handed over (D6d): it now stands
+    /// before `anchor`, the mirror digest change the new sink's stream
+    /// starts with, under this forwarder's digest.
+    HandedOver { anchor: i64 },
     /// The event at `sequence` cannot be framed: the forwarder stalls
     /// before it.
     Stalled { sequence: i64, reason: FrameError },
@@ -344,9 +372,21 @@ pub struct Forwarder {
     /// The validation result not yet written to the policy row, kept until
     /// its write ends (see [`validate_then_run`](Self::validate_then_run)).
     kept: Option<Kept>,
+    /// The sink configured before this one, drained in a handover (D6d).
+    previous: Option<Previous>,
+    /// When the next heartbeat is due (D6d).
+    next_heartbeat: Instant,
     /// Test only: fails record writes on demand and counts them.
     #[cfg(test)]
     record_faults: tests::RecordFaults,
+}
+
+/// The previous sink of a handover (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`; D6d):
+/// its configuration, its TLS client and its digest.
+struct Previous {
+    sink: SinkConfig,
+    client: Arc<ClientConfig>,
+    digest: [u8; 32],
 }
 
 impl fmt::Debug for Forwarder {
@@ -417,9 +457,30 @@ impl Forwarder {
             outage_logged: None,
             recording: None,
             kept: None,
+            previous: None,
+            next_heartbeat: Instant::now() + settings.heartbeat,
             #[cfg(test)]
             record_faults: tests::RecordFaults::default(),
         })
+    }
+
+    /// This forwarder, draining to `previous`, the sink configured before
+    /// its own, in a handover whose old digest is `previous`'s (D6d). The
+    /// server's [`SinkTask`](super::SinkTask) sets it from
+    /// `SKYOAUTH_AUDIT_SINK_PREVIOUS_*`.
+    pub(super) fn previous(self, previous: SinkConfig) -> Self {
+        let client = Arc::clone(previous.client_config());
+        self.previous_with(previous, client)
+    }
+
+    fn previous_with(mut self, sink: SinkConfig, client: Arc<ClientConfig>) -> Self {
+        let digest = sink.digest();
+        self.previous = Some(Previous {
+            sink,
+            client,
+            digest,
+        });
+        self
     }
 
     /// This forwarder, recording its validations in the policy row's
@@ -455,9 +516,12 @@ impl Forwarder {
     /// move and the next holder sends the batch again. Before each cycle it
     /// writes a kept validation result that is due: one whose record failed
     /// after the startup validation, written again after a backoff until it
-    /// is written or the row holds another digest.
+    /// is written or the row holds another digest. While it holds the lease
+    /// it sends a heartbeat every 60 seconds (see [`Forwarder::run_once`]).
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
+        // Never a heartbeat at start: the first one a full interval on.
+        self.next_heartbeat = Instant::now() + self.settings.heartbeat;
         loop {
             // A validation result whose write failed, when due.
             tokio::select! {
@@ -659,7 +723,8 @@ impl Forwarder {
         match cycle {
             Cycle::Forwarded {
                 caught_up: false, ..
-            } => Duration::ZERO,
+            }
+            | Cycle::HandedOver { .. } => Duration::ZERO,
             Cycle::Failed(_) | Cycle::Store => self.backoff(),
             _ => self.settings.poll,
         }
@@ -686,7 +751,9 @@ impl Forwarder {
     }
 
     /// One cycle: acquire, read, send, advance (see the module docs). The
-    /// test entry point; [`run`](Self::run) loops over it.
+    /// test entry point; [`run`](Self::run) loops over it. A cycle that
+    /// holds the lease when a heartbeat is due sends it after the batch's
+    /// frames, on the same connection, or alone when no event is sent.
     pub async fn run_once(&mut self) -> Cycle {
         // Started before the acquire is sent, so the lease outlives it.
         let deadline = Instant::now() + self.settings.batch_total;
@@ -720,15 +787,13 @@ impl Forwarder {
                 self.stand(Standing::DigestMismatch);
                 return Cycle::DigestMismatch;
             }
-            Ok(Lease::CursorMismatch) => {
-                self.status.send_modify(SinkStatus::failed);
-                self.stand(Standing::SinkChanged);
-                return Cycle::SinkChanged;
-            }
+            Ok(Lease::CursorMismatch) => return self.hand_over(deadline).await,
             Err(error) => return self.store(&error, "acquire"),
         };
         self.status
             .send_modify(|status| status.held(acked.sequence));
+        let heartbeat = (Instant::now() >= self.next_heartbeat)
+            .then(|| frame::heartbeat(head.sequence, head.hash.as_ref(), SystemTime::now()));
 
         let Page { events, oversized } = match self.read(acked, head.sequence).await {
             Ok(page) => page,
@@ -746,7 +811,7 @@ impl Forwarder {
         if events.is_empty() && oversized.is_none() {
             self.standing = None;
             self.status.send_modify(SinkStatus::caught_up);
-            return Cycle::CaughtUp;
+            return self.beat(heartbeat, head, deadline, Cycle::CaughtUp).await;
         }
         if let Some(Ok(first)) = events.first()
             && first.prev_hash != acked.hash
@@ -762,18 +827,25 @@ impl Forwarder {
         }
 
         let Batch {
-            frames,
+            mut frames,
             last,
             stall,
         } = self.frames(&events, oversized);
         let Some(last) = last else {
             let (sequence, reason) = stall.expect("a batch without a frame stalled");
+            let stalled = Cycle::Stalled { sequence, reason };
+            if let failed @ Cycle::Failed(_) = self.beat(heartbeat, head, deadline, stalled).await {
+                return failed;
+            }
             self.status.send_modify(SinkStatus::failed);
             self.stand(Standing::Stalled(sequence, reason));
-            return Cycle::Stalled { sequence, reason };
+            return stalled;
         };
         self.standing = None;
 
+        let sent = frames.len();
+        let beats = heartbeat.is_some();
+        frames.extend(heartbeat);
         if let Err(step) = deliver(
             &self.sink,
             Arc::clone(&self.client),
@@ -785,6 +857,9 @@ impl Forwarder {
         {
             self.delivery_failed(step, Some(head));
             return Cycle::Failed(step);
+        }
+        if beats {
+            self.next_heartbeat = Instant::now() + self.settings.heartbeat;
         }
 
         match cursor::advance(
@@ -801,7 +876,7 @@ impl Forwarder {
                     .send_modify(|status| status.confirmed(last.sequence, head.sequence));
                 Cycle::Forwarded {
                     through: last.sequence,
-                    events: frames.len(),
+                    events: sent,
                     caught_up: last.sequence >= head.sequence,
                 }
             }
@@ -814,6 +889,34 @@ impl Forwarder {
                 Cycle::LeaseLost
             }
             Err(error) => self.store(&error, "advance"),
+        }
+    }
+
+    /// Sends `heartbeat`, when one is due, alone on a connection of its
+    /// own; `cycle` when it was confirmed or none was due. A failure is a
+    /// failed delivery ([`Cycle::Failed`]); either way the cursor does not
+    /// move.
+    async fn beat(
+        &mut self,
+        heartbeat: Option<Vec<u8>>,
+        head: Bound,
+        deadline: Instant,
+        cycle: Cycle,
+    ) -> Cycle {
+        let Some(heartbeat) = heartbeat else {
+            return cycle;
+        };
+        let client = Arc::clone(&self.client);
+        let frames = std::slice::from_ref(&heartbeat);
+        match deliver(&self.sink, client, frames, &self.settings, deadline).await {
+            Ok(()) => {
+                self.next_heartbeat = Instant::now() + self.settings.heartbeat;
+                cycle
+            }
+            Err(step) => {
+                self.delivery_failed(step, Some(head));
+                Cycle::Failed(step)
+            }
         }
     }
 
@@ -1097,7 +1200,7 @@ mod tests {
 
     /// A sink configuration for `address`, trusting the fixture's
     /// `server_ca`, the server name defaulting to the IP literal.
-    fn sink(fixture: &Fixture, address: std::net::SocketAddr) -> SinkConfig {
+    pub(super) fn sink(fixture: &Fixture, address: std::net::SocketAddr) -> SinkConfig {
         let files = HashMap::from([("ca.pem".to_owned(), fixture.certificate("server_ca"))]);
         let vars = [
             (ENDPOINT_VAR, address.to_string()),
@@ -1120,7 +1223,7 @@ mod tests {
     }
 
     /// Settings with short deadlines for the misbehaving sinks.
-    fn quick() -> Settings {
+    pub(super) fn quick() -> Settings {
         Settings {
             connect: Duration::from_secs(5),
             write: Duration::from_secs(5),
@@ -1131,7 +1234,7 @@ mod tests {
 
     /// A forwarder for `address` on `pool`, with the client's clock fixed
     /// at the fixture's.
-    fn forwarder(
+    pub(super) fn forwarder(
         pool: &PgPool,
         fixture: &Fixture,
         address: std::net::SocketAddr,
@@ -1162,7 +1265,7 @@ mod tests {
     /// (a test that got that far) panics with it, failing the test, and
     /// `Drop` (which also runs while a failed test unwinds, where a second
     /// panic would abort the process) prints it to standard error.
-    struct Db {
+    pub(super) struct Db {
         admin_url: String,
         name: String,
         pool: Option<PgPool>,
@@ -1174,7 +1277,7 @@ mod tests {
     }
 
     impl Db {
-        async fn create() -> Self {
+        pub(super) async fn create() -> Self {
             let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
                 .ok()
                 .filter(|url| !url.is_empty())
@@ -1219,7 +1322,7 @@ mod tests {
             }
         }
 
-        fn pool(&self) -> &PgPool {
+        pub(super) fn pool(&self) -> &PgPool {
             self.pool.as_ref().unwrap()
         }
 
@@ -1241,7 +1344,7 @@ mod tests {
             role
         }
 
-        async fn drop(mut self) {
+        pub(super) async fn drop(mut self) {
             if let Some(pool) = self.pool.take() {
                 pool.close().await;
             }
@@ -1311,7 +1414,7 @@ mod tests {
         Ok(())
     }
 
-    async fn run(pool: &PgPool, sql: &str) {
+    pub(super) async fn run(pool: &PgPool, sql: &str) {
         sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
             .execute(pool)
             .await
@@ -1322,7 +1425,7 @@ mod tests {
     /// mirror writes it (seeded by SQL in these unit tests): a changed digest
     /// keeps the revision, and an unchanged one writes nothing
     /// (`docs/proposals/mirror-revision-rule.md`).
-    async fn policy(pool: &PgPool, digest: Option<[u8; 32]>) {
+    pub(super) async fn policy(pool: &PgPool, digest: Option<[u8; 32]>) {
         sqlx::query(
             "INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) \
              VALUES ('inst_1', $1) \
@@ -1338,7 +1441,7 @@ mod tests {
 
     /// Appends one event with `outcome` through the chain's own writer (its
     /// `test-support` wrapper).
-    async fn append(pool: &PgPool, outcome: &str) -> AuditEvent {
+    pub(super) async fn append(pool: &PgPool, outcome: &str) -> AuditEvent {
         let mut transaction = pool.begin().await.unwrap();
         let next: i64 = sqlx::query_scalar("SELECT sequence + 1 FROM audit_chain_head")
             .fetch_one(&mut *transaction)
@@ -1366,14 +1469,14 @@ mod tests {
 
     /// The cursor row.
     #[derive(Debug, PartialEq, Eq)]
-    struct Row {
-        acked_sequence: i64,
-        acked_hash: Option<Vec<u8>>,
-        config_digest: Option<Vec<u8>>,
-        lease_owner: Option<String>,
+    pub(super) struct Row {
+        pub(super) acked_sequence: i64,
+        pub(super) acked_hash: Option<Vec<u8>>,
+        pub(super) config_digest: Option<Vec<u8>>,
+        pub(super) lease_owner: Option<String>,
     }
 
-    async fn cursor_row(pool: &PgPool) -> Row {
+    pub(super) async fn cursor_row(pool: &PgPool) -> Row {
         let (acked_sequence, acked_hash, config_digest, lease_owner) = sqlx::query_as(
             "SELECT acked_sequence, acked_hash, config_digest, lease_owner FROM audit_sink_cursor",
         )
@@ -1389,7 +1492,7 @@ mod tests {
     }
 
     /// The frames of `data`: each `MSG-LEN SP SYSLOG-MSG`.
-    fn frames_of(mut data: &[u8]) -> Vec<String> {
+    pub(super) fn frames_of(mut data: &[u8]) -> Vec<String> {
         let mut frames = Vec::new();
         while !data.is_empty() {
             let space = data.iter().position(|byte| *byte == b' ').unwrap();
@@ -1405,7 +1508,7 @@ mod tests {
     }
 
     /// The `sequence` member of each frame's JSON.
-    fn sequences(data: &[u8]) -> Vec<i64> {
+    pub(super) fn sequences(data: &[u8]) -> Vec<i64> {
         frames_of(data)
             .iter()
             .map(|frame| {
@@ -1509,6 +1612,11 @@ mod tests {
             caught_up: false,
         };
         assert_eq!(forwarder.pause_after(more), Duration::ZERO);
+        // A handover forwards at once to the new sink.
+        assert_eq!(
+            forwarder.pause_after(Cycle::HandedOver { anchor: 3 }),
+            Duration::ZERO
+        );
         for cycle in [
             Cycle::Forwarded {
                 through: 2,
@@ -1578,6 +1686,11 @@ mod tests {
             (Duration::from_secs(1), Duration::from_secs(60))
         );
         assert_eq!(settings.repeat, Duration::from_secs(60));
+        // D6d: a heartbeat a minute; the drain leaves the reset time
+        // within the cycle, and the cycle within the lease.
+        assert_eq!(settings.heartbeat, Duration::from_secs(60));
+        assert_eq!(settings.drain_total, Duration::from_secs(30));
+        assert!(settings.drain_total < settings.batch_total);
     }
 
     // Against a database and the in-process acceptor.
@@ -1709,7 +1822,8 @@ mod tests {
         assert_eq!(cursor_row(pool).await.lease_owner.as_deref(), Some("gone"));
         assert_eq!(forwarder.status().consecutive_failures, 2);
         // The policy row matches, the cursor was advanced under another
-        // digest: the sink changed, refused until the handover.
+        // digest: the sink changed, and with no mirror digest change after
+        // the cursor to anchor a handover at, refused; no lease is taken.
         policy(pool, Some(forwarder.holder.digest)).await;
         let other = format!("\\x{}", "07".repeat(32));
         run(
@@ -1906,10 +2020,13 @@ mod tests {
             StepKind::PeerSilent,
             StepKind::Handshake,
         ];
+        // The first acquire stamped the forwarder's digest (D6d); the
+        // position never moves.
+        let stamped = Some(forwarder.holder.digest.to_vec());
         for (failures, step) in steps.into_iter().enumerate() {
             assert_eq!(forwarder.run_once().await, Cycle::Failed(step));
             let row = cursor_row(pool).await;
-            assert_eq!((row.acked_sequence, row.config_digest), (0, None));
+            assert_eq!((row.acked_sequence, &row.config_digest), (0, &stamped));
             let status = forwarder.status();
             assert_eq!(status.consecutive_failures as usize, failures + 1);
             assert_eq!(status.lag_events, Some(2));
@@ -2615,6 +2732,87 @@ mod tests {
         for needle in ["127.0.0.1", "localhost", &fixture.sentinel()] {
             assert!(!logs.contains(needle), "{needle}: {logs}");
         }
+        db.drop().await;
+    }
+
+    /// The heartbeat frames of `data`: each one's JSON.
+    fn heartbeats(data: &[u8]) -> Vec<String> {
+        frames_of(data)
+            .iter()
+            .filter_map(|frame| frame.split_once(" - skyoauth - heartbeat - "))
+            .map(|(_, json)| json.to_owned())
+            .collect()
+    }
+
+    /// D6d: a due heartbeat goes after the batch's frames on the same
+    /// connection, or alone when nothing is sent; never at start; a failed
+    /// one is a failed delivery; none moves the cursor.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_due_heartbeat_follows_the_frames_or_goes_alone() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let behaviours = vec![
+            Behaviour::Clean,
+            Behaviour::Clean,
+            Behaviour::CloseEarly,
+            Behaviour::Clean,
+            Behaviour::CloseEarly,
+        ];
+        let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+        let mut forwarder = forwarder(pool, &fixture, acceptors.address, quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        let first = append(pool, "success").await;
+        // Not at start: the first is due a full interval on.
+        assert!(forwarder.next_heartbeat > Instant::now() + Duration::from_secs(50));
+        let one = Cycle::Forwarded {
+            through: 1,
+            events: 1,
+            caught_up: true,
+        };
+        assert_eq!(forwarder.run_once().await, one);
+        // Due with nothing to send: alone, and the next is a full interval
+        // on.
+        forwarder.next_heartbeat = Instant::now();
+        assert_eq!(forwarder.run_once().await, Cycle::CaughtUp);
+        assert!(forwarder.next_heartbeat > Instant::now() + Duration::from_secs(50));
+        // Not due: no connection.
+        assert_eq!(forwarder.run_once().await, Cycle::CaughtUp);
+        // Due with an event, and the sink fails: a failed delivery, with
+        // its backoff; the cursor stays.
+        let second = append(pool, "success").await;
+        forwarder.next_heartbeat = Instant::now();
+        assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
+        assert_eq!(forwarder.status().consecutive_failures, 1);
+        assert_eq!(cursor_row(pool).await.acked_sequence, 1);
+        // Still due: after the batch's frames; `events` counts the events.
+        let two = Cycle::Forwarded {
+            through: 2,
+            events: 1,
+            caught_up: true,
+        };
+        assert_eq!(forwarder.run_once().await, two);
+        // A heartbeat alone that fails is a failed delivery too.
+        forwarder.next_heartbeat = Instant::now();
+        assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
+        assert_eq!(forwarder.status().consecutive_failures, 1);
+        assert_eq!(cursor_row(pool).await.acked_sequence, 2);
+        let reports = acceptors.reports().await;
+        assert_eq!(sequences(&reports[0].data), [1]);
+        let beat = |event: &AuditEvent| {
+            format!(
+                "{{\"head_hash\":\"{}\",\"head_sequence\":{}}}",
+                hex(&event.hash),
+                event.sequence
+            )
+        };
+        assert_eq!(frames_of(&reports[1].data).len(), 1);
+        assert_eq!(heartbeats(&reports[1].data), [beat(&first)]);
+        let frames = frames_of(&reports[3].data);
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].contains(" - audit - "), "{frames:?}");
+        assert_eq!(heartbeats(&reports[3].data), [beat(&second)]);
         db.drop().await;
     }
 

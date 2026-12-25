@@ -447,7 +447,31 @@ these variables after its start checks:
   time. A failure clears a stored time for an unchanged digest, which
   logs `audit_sink.validation_cleared` (WARN); the sink then reads as not
   configured until a validation passes. Each write appends an
-  `instance_security_policy.change_sink` audit event.
+  `instance_security_policy.change_sink` audit event with outcome
+  `validated` or `validation_cleared`; the start's own `change_sink`
+  events read `success`.
+- A restart with another sink hands the forwarder's cursor over to it:
+  the new sink's stream starts with the earliest
+  `instance_security_policy.change_sink` event with outcome `success`
+  after what the previous sink confirmed (the start that changed the
+  sink wrote it), and the events before it are not sent to the new sink.
+  The handover is logged at INFO. With no such event the forwarder
+  refuses and logs `audit_sink.sink_changed`. When the
+  `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` variables (below) give the sink the
+  cursor was under, the forwarder first sends it the events it had not
+  confirmed, through that change event: best effort, at most 30 seconds,
+  and the handover goes on if it fails (`audit_sink.previous_drain_failed`,
+  error). A partial or invalid previous set logs
+  `audit_sink.previous_config_invalid` (error, naming the variable) and
+  nothing is drained; one for another sink is not drained either (the
+  handover line is a WARN then). Remove the previous set after the
+  handover.
+- The forwarder that holds the cursor's lease sends the sink a heartbeat
+  every 60 seconds, the first a minute after forwarding starts: an RFC
+  5424 message with MSGID `heartbeat` (the event frames have `audit`)
+  whose message is `{"head_hash":"<hex>","head_sequence":N}`, the
+  database chain's head (`head_hash` is `null` at sequence 0). A
+  heartbeat the sink does not confirm is a failed delivery, as a batch is.
 - A stop signal (SIGTERM or Ctrl-C) ends the task with the listener: a
   validation or a batch in progress is dropped (the cursor moves only
   after a confirmed batch, so delivery stays at least once), and the
@@ -463,6 +487,7 @@ these variables after its start checks:
 | `SKYOAUTH_AUDIT_SINK_SERVER_NAME`      | The name the sink's certificate must carry, a DNS name or an IP address; defaults to the endpoint's host (an IP address then needs an IP SAN) |
 | `SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE` | Optional mutual TLS: a PEM file of the client certificate chain, leaf first; set with the key file or not at all                              |
 | `SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE`  | Optional mutual TLS: a PEM file holding exactly one private key (PKCS#8, SEC 1 or PKCS#1); set with the certificate file or not at all        |
+| `SKYOAUTH_AUDIT_SINK_PREVIOUS_*`       | Optional, for a sink change: `ENDPOINT`, `CA_FILE`, `SERVER_NAME`, `CLIENT_CERT_FILE` and `CLIENT_KEY_FILE` of the previous sink, by the same rules; read only when a sink is configured |
 
 - An empty variable counts as unset. No variable at all means no sink is
   configured. A partial configuration (the endpoint without the CA file, a

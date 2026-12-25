@@ -525,8 +525,8 @@ pub use events::{
     NewAuditEvent, verify_audit_chain,
 };
 pub(crate) use events::{append_audit_event, push_string};
-// The audit sink forwarder's read (D6b).
-pub(crate) use events::{first_oversized_event, read_events_after};
+// The audit sink forwarder's read (D6b) and its heartbeat's time (D6d).
+pub(crate) use events::{first_oversized_event, read_events_after, rfc3339_utc};
 pub use grant::{
     get_principal_binding, get_service_grant, get_service_grant_rendered, get_service_identity,
     get_service_identity_rendered, list_principal_bindings, list_service_grants,

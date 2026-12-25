@@ -2,9 +2,9 @@
 //! 5424 messages that carry the IR-056 envelope and hash (D6 proposal,
 //! "Wire format").
 
-use std::fmt;
+use std::{fmt, time::SystemTime};
 
-use crate::persistence::registry::AuditEvent;
+use crate::persistence::registry::{AuditEvent, rfc3339_utc};
 
 /// The largest frame the forwarder sends, in bytes, the octet count and
 /// its space included: 8 KiB, the message size RFC 5425 says a receiver
@@ -20,6 +20,9 @@ const PRI_VERSION: &str = "<110>1 ";
 /// PROCID `-`, MSGID `audit` and STRUCTURED-DATA `-`, each after one space,
 /// and the space before MSG.
 const AFTER_TIMESTAMP: &str = " - skyoauth - audit - ";
+
+/// As [`AFTER_TIMESTAMP`], for a heartbeat: MSGID `heartbeat` (D6d).
+const AFTER_HEARTBEAT_TIMESTAMP: &str = " - skyoauth - heartbeat - ";
 
 /// Why an event cannot be framed. Either way the forwarder stalls before
 /// the event and alerts with its `sequence` only.
@@ -98,19 +101,41 @@ pub(super) fn frame(event: &AuditEvent) -> Result<Vec<u8>, FrameError> {
     let timestamp = event
         .rfc3339_timestamp()
         .map_err(|_| FrameError::Unencodable)?;
-    let message = message(event)?;
-    let mut syslog = String::with_capacity(
-        PRI_VERSION.len() + timestamp.len() + AFTER_TIMESTAMP.len() + message.len(),
-    );
-    syslog.push_str(PRI_VERSION);
-    syslog.push_str(&timestamp);
-    syslog.push_str(AFTER_TIMESTAMP);
-    syslog.push_str(&message);
-    let frame = format!("{} {syslog}", syslog.len()).into_bytes();
+    let frame = syslog_frame(&timestamp, AFTER_TIMESTAMP, &message(event)?);
     if frame.len() > MAX_FRAME {
         return Err(FrameError::TooLarge);
     }
     Ok(frame)
+}
+
+/// `MSG-LEN SP SYSLOG-MSG` of the message `<110>1 TIMESTAMP` `after`
+/// `MSG`.
+fn syslog_frame(timestamp: &str, after: &str, message: &str) -> Vec<u8> {
+    let mut syslog =
+        String::with_capacity(PRI_VERSION.len() + timestamp.len() + after.len() + message.len());
+    syslog.push_str(PRI_VERSION);
+    syslog.push_str(timestamp);
+    syslog.push_str(after);
+    syslog.push_str(message);
+    format!("{} {syslog}", syslog.len()).into_bytes()
+}
+
+/// The RFC 5425 frame of a heartbeat (D6d): the RFC 5424 message
+/// `<110>1 TIMESTAMP - skyoauth - heartbeat - MSG`, TIMESTAMP `now` as the
+/// event frames write a time (`-`, the NILVALUE, for a clock outside the
+/// years `0000` to `9999`), MSG the canonical JSON (RFC 8785)
+/// `{"head_hash":...,"head_sequence":N}` of the audit chain head:
+/// `head_hash` lowercase hex, `null` at sequence 0. It is never larger
+/// than about 200 bytes.
+pub(super) fn heartbeat(
+    head_sequence: i64,
+    head_hash: Option<&[u8; 32]>,
+    now: SystemTime,
+) -> Vec<u8> {
+    let timestamp = rfc3339_utc(now).unwrap_or_else(|_| "-".to_owned());
+    let hash = head_hash.map_or_else(|| "null".to_owned(), |hash| format!("\"{}\"", hex(hash)));
+    let message = format!("{{\"head_hash\":{hash},\"head_sequence\":{head_sequence}}}");
+    syslog_frame(&timestamp, AFTER_HEARTBEAT_TIMESTAMP, &message)
 }
 
 #[cfg(test)]
@@ -263,6 +288,46 @@ mod tests {
         assert_eq!(frame(&early), Err(FrameError::Unencodable));
         assert_eq!(FrameError::Unencodable.to_string(), "unencodable");
         assert_eq!(FrameError::TooLarge.to_string(), "frame_too_large");
+    }
+
+    #[test]
+    fn a_heartbeat_frames_the_head_with_its_own_msgid() {
+        let now = UNIX_EPOCH + Duration::from_micros(1_795_253_400_123_456);
+        let frame = heartbeat(7, Some(&[0xab; 32]), now);
+        let (count, message) = split(&frame);
+        assert_eq!(count, message.len());
+        assert_eq!(
+            message,
+            format!(
+                "<110>1 2026-11-21T09:30:00.123456Z - skyoauth - heartbeat - \
+                 {{\"head_hash\":\"{}\",\"head_sequence\":7}}",
+                "ab".repeat(32)
+            )
+        );
+        // MSG is JSON with exactly the two members.
+        let json = message.split_once(" - heartbeat - ").unwrap().1;
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 2);
+        // An audit-frame reader finds no audit frame in it.
+        assert!(!message.contains(" - audit - "));
+        assert!(!message.contains("\"sequence\":"));
+    }
+
+    #[test]
+    fn a_heartbeat_at_sequence_0_has_a_null_hash_and_a_far_clock_no_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(1);
+        let frame = heartbeat(0, None, now);
+        let (_, message) = split(&frame);
+        assert_eq!(
+            message,
+            "<110>1 1970-01-01T00:00:01.000000Z - skyoauth - heartbeat - \
+             {\"head_hash\":null,\"head_sequence\":0}"
+        );
+        let far = UNIX_EPOCH + Duration::from_secs(253_402_300_800);
+        let frame = heartbeat(3, None, far);
+        let (count, message) = split(&frame);
+        assert_eq!(count, message.len());
+        assert!(message.starts_with("<110>1 - - skyoauth - heartbeat - {"));
     }
 
     #[test]

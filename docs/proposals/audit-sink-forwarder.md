@@ -1,9 +1,9 @@
 # Proposal: the D6 audit sink forwarder (syslog over TLS)
 
-Status: proposal, revised twice after review (#237). D6a, D6b and D6c are
-implemented (see "D6a as implemented", "D6b as implemented" and "D6c as
-implemented"); D6d is ruled, option (ii) (the user, 2026-12-04, relayed
-by the lead; "Changing the sink"), and not built yet. Written for
+Status: proposal, revised twice after review (#237). D6a, D6b, D6c and
+D6d are implemented (see "D6a as implemented" to "D6d as implemented");
+D6d follows the ruling, option (ii) (the user, 2026-12-04, relayed by the
+lead; "Changing the sink"). Written for
 the M1a gate's "append-only external audit sink" (tasks section 13, D6,
 ruled by the user, 2026-11-27, relayed by the lead).
 Every choice not in a ruling or a contract is labelled **(pick)** and is an
@@ -277,7 +277,10 @@ process. **Mode by cursor digest:** `config_digest` `NULL` (never advanced)
 or equal to the forwarder's own digest is normal forwarding; any other value
 means the sink changed and the forwarder refuses to forward and alerts
 (until the handover of "Changing the sink", which D6b does not contain; this
-is what makes D6b safe before D6d).
+is what makes D6b safe before D6d). Since D6d the first acquire stamps the
+forwarder's digest on a `NULL` cursor, and a cursor under another digest
+is handed over when a mirror digest change follows it, and refused
+otherwise ("D6d as implemented").
 
 **What this gives, honestly.** The forwarder takes no lock on `audit_event`,
 `audit_chain_head` or a tenant row across network I/O, and its reads take no
@@ -291,7 +294,8 @@ per connection and per lease holder, not global.
 
 ## Changing the sink (IR-053, OQ-TM-12, tasks section 3)
 
-**D6d, the handover, is out of the build scope of D6a to D6c.** Decided
+**D6d, the handover, is out of the build scope of D6a to D6c**, and is
+built in D6d ("D6d as implemented"). Decided
 (the user, 2026-12-04, relayed by the lead): **option (ii)** below, with
 IR-053, OQ-TM-12 and tasks section 3 amended to it. D6b is safe
 without it: it forwards only under one digest (above) and refuses and alerts
@@ -362,7 +366,8 @@ Recommendation: option (ii), because it removes the self-contradictions of
 amended text is in IR-053, OQ-TM-12 and tasks section 3. Not fixed by the
 ruling, so D6d's choice: the heartbeat interval and frame form, how far
 the best-effort drain goes and what records its failure, and the cursor
-step that moves the cursor to the new digest.
+step that moves the cursor to the new digest ("D6d as implemented" settles
+each).
 
 ## Failures, alerts and redaction
 
@@ -430,9 +435,9 @@ client (the operator remote client proposal, #238, "Tests"). No
    `service/tests/schema_audit_sink_cursor_monotonic.rs`.
 4. **D6c (coding, implemented): wiring into `serve()`**, after T10.1 PR 5
    (the server pool).
-5. **D6d: the sink-change handover: not scheduled; ruled, option (ii) of
+5. **D6d (coding, implemented): the sink-change handover, option (ii) of
    "Changing the sink" (the user, 2026-12-04).** It needs S8's mirror (the
-   change event and the digest write), and is ordered with it.
+   change event and the digest write), and is ordered after it.
 
 ### D6a as implemented
 
@@ -442,7 +447,7 @@ server yet. Where it settles what the text above leaves open (each a
 
 - `SinkConfig::from_lookup` returns `Ok(None)` when no variable is set; it
   reads `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` not at all (that set belongs to the
-  handover, D6d, ruled 2026-12-04 and not built). It builds the `rustls` client
+  handover; D6d reads it with `SinkConfig::previous_from_env`). It builds the `rustls` client
   configuration once, so a key of an unsupported kind or one that does not
   match the client certificate is a configuration error. The lookup
   returns OS strings (`std::env::var_os`): a file variable is a native
@@ -758,8 +763,8 @@ marked as the lead's):
   policy row holds `audit_sink_config_digest`, as in D6b
   (`audit_sink.not_mirrored` once a minute until then); D6c's tests seeded
   the digest by SQL. Since S8 the server's start writes it before the task
-  is spawned, and the tests use that write. D6d (the handover) stays out
-  of scope.
+  is spawned, and the tests use that write. D6d (the handover) was out
+  of scope; it is "D6d as implemented".
 - **The random source.** `SinkTask::spawn` fails only when the lease owner
   cannot be drawn (`ForwarderInitError`); `serve()` then logs
   `audit_sink.init_failed` and serves without a forwarder, as for a
@@ -856,7 +861,9 @@ and the startup transaction does not wait for it.
    `mirror::record_validation`, its own short transaction on the runtime
    pool. It locks the policy row `FOR NO KEY UPDATE`, makes one
    compare-and-set UPDATE, and appends one
-   `instance_security_policy.change_sink` event when it wrote. Its
+   `instance_security_policy.change_sink` event when it wrote (since D6d
+   with outcome `validated` or `validation_cleared`, not the mirror's
+   `success`). Its
    timeouts are the forwarder's statement timeout, and a stop signal
    drops it.
    - **A pass** writes the validation time only
@@ -888,6 +895,152 @@ and the startup transaction does not wait for it.
      forwarding cycles that follow, until a write ends: written, already
      so, or another digest (or none) in the row. A later result replaces
      a kept one; a stop signal drops it.
+
+### D6d as implemented
+
+`service/src/audit_sink/forward/handover.rs` (new), the handover
+statements of `cursor.rs`, the heartbeat in `forward.rs` and `frame.rs`,
+`SKYOAUTH_AUDIT_SINK_PREVIOUS_*` in `config.rs`, `task.rs` and `serve()`,
+and the outcomes of `mirror::record_validation`. No migration, no new
+dependency, `Cargo.lock` unchanged. Where it settles what the ruling left
+open (each a **pick** unless marked as the lead's):
+
+- **The sink-changed record, told apart (pick).** Before D6d the mirror's
+  digest change and `record_validation` appended
+  `instance_security_policy.change_sink` events with the same fields
+  (outcome `success`). `record_validation`'s now read `validated` (a pass
+  wrote the time) and `validation_cleared` (a failure cleared it); the
+  mirror's keep `success`. The sink-changed record of IR-053 is so a
+  `change_sink` event with no tenant, `object_id` the policy row's
+  `instance_id` and outcome `success`. Nothing pins the outcome of a
+  `change_sink` event to `success` beyond the mirror's own: there is no
+  outcome catalogue (the column's `CHECK` only refuses an empty text, and
+  `success_widening` and `success_single_actor` are other outcomes in
+  use), the A48 and A65 scenarios check `success` only for the mirror's
+  events and never call `record_validation`, and
+  `service/tests/policy_mirror.rs`, which checked `success` for the
+  validation events, now checks the new outcomes. **Pre-beta caveat:**
+  validation events written before D6d read `success`, so a handover over
+  a chain written before this change can anchor at such a validation
+  event when one lies after the cursor and before the mirror's change. That
+  anchor is earlier than the real change, so the new sink receives more
+  events, never fewer, and its stream does not start with the real
+  sink-changed record. No production chain exists yet.
+- **The anchor: the earliest mirror change after the cursor (the lead's
+  pick).** The handover anchors the new stream at the earliest
+  `change_sink` event with outcome `success` on the row whose `sequence`
+  is above the cursor's `acked_sequence`, found through the `0002` partial
+  index `audit_event_instance_action_object_id_sequence_idx`. Our reading
+  of IR-053 ("the new sink's stream MUST start with that event", "the
+  events before it are not sent to the new sink"): with one change after
+  the cursor (D to E) it is that change. With several, the text names "the
+  sink-changed record ... written by the mirror's digest change" and does
+  not say which one. D to E, where E acknowledged nothing, to F, and D to
+  none to E (the change to no sink is a mirror `change_sink` too) have two.
+  The earliest still starts the stream with a sink-changed record and drops
+  no event that no sink received; the latest would drop the events between
+  the two changes, which neither D nor E received. The contract does not
+  force the latest. No `change_sink` with outcome `success` after the
+  cursor: the handover is refused as in D6b (`audit_sink.sink_changed`, no
+  lease taken; fail closed).
+- **The cursor step (pick).** When the acquire finds the cursor under a
+  digest (not `NULL`) other than its own while the policy row holds its
+  own (D6b's refusal), the forwarder runs the handover's acquire: one
+  `UPDATE` that takes the lease, respecting another holder's live lease,
+  only when an anchor follows the cursor, and returns the cursor (position,
+  hash, old digest) and the anchor (`sequence`, `prev_hash`). It moves no
+  position. Then the drain (below), then the **reset**, a compare and set:
+  `acked_sequence = anchor.sequence - 1`, `acked_hash = anchor.prev_hash`
+  (`NULL` exactly when the anchor is event 1), `config_digest` its own,
+  the lease renewed, `WHERE` the lease is its own and live, the cursor's
+  position and digest are the ones the acquire returned, and the policy
+  row holds its own digest. The anchor lies above the cursor, so the reset
+  never moves the cursor back (the decrease the monotonic trigger allows
+  with a digest change is not used) and never past the head. A reset that
+  matches nothing (the lease lost, the cursor or either digest moved)
+  raises `audit_sink.lease_lost`; the next cycle sees. A handover is
+  logged at INFO (the anchor, the old position and the drain's result),
+  writes no audit event, adds no action to `AUDIT_ACTIONS`, and the next
+  cycle starts at once.
+- **Races.** A second digest change between the acquire and the reset:
+  the reset's policy predicate matches nothing. Two replicas of the new
+  sink: one takes the lease; the other finds it live (busy), and after the
+  reset the cursor is under its digest and it is an ordinary replica. A
+  replica of the old sink: its acquire finds the policy row's digest not
+  its own (`audit_sink.digest_mismatch`). An old forwarder that still holds
+  a live lease delays the handover until it releases it or it expires
+  (120 s). D to E to D before E forwarded anything: the cursor is still
+  under D, so D forwards on with no handover and receives both changes;
+  after E forwarded: D's stream starts at the change back to D.
+- **The first acquire stamps the digest (pick).** The acquire now sets
+  `config_digest = coalesce(config_digest, <own>)`, so a sink that took
+  the lease and acknowledged nothing before it changed is a sink change
+  too, handed over (from the change on; the events before it go to the
+  old sink only through the drain). A first configuration (cursor `NULL`)
+  still forwards from event 1 with no handover, and so does the next sink
+  after one whose forwarder never took the lease (it never validated).
+  Before D6d only the first advance wrote the digest: the `0012`
+  migration's comments ("NULL until the first advance") are stale and are
+  not edited (a migration's checksum must not change); the migrations
+  README says so. One forwarder test changed:
+  `an_unconfirmed_batch_leaves_the_cursor_and_is_sent_again` asserted a
+  `NULL` digest after failed batches and now asserts the stamped one.
+- **The previous sink.** `SinkConfig::previous_from_env` reads the five
+  `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` variables (endpoint, CA file, server
+  name, client certificate and key files) with the rules, file reading
+  and redaction of the current set; its error, `PreviousConfigError`,
+  names the previous variable and never a value. `serve()` reads it only
+  when a current sink is configured. A partial or invalid previous set
+  raises `audit_sink.previous_config_invalid` (error, once at start, with
+  a `variable` field) and is not drained; the handover and the server go
+  on.
+- **The drain (pick).** Only when the previous set's digest is the
+  cursor's: before the reset, the events after the cursor through the
+  anchor go to the previous sink, in the forwarder's batches, each on its
+  own connection and confirmed as a batch is. It is best effort and
+  bounded: 30 seconds (`drain_total`) and the cycle's 60 seconds, so the
+  reset follows within the 120-second lease. It never writes the cursor.
+  It ends at the first failure (a delivery step, a read, or the bound as
+  `timeout`) or at an event it cannot frame (the events before it are
+  sent; step `stalled`, with the event's `sequence` and the reason): one
+  `audit_sink.previous_drain_failed` (error: the step, `through`, the last
+  sequence the previous sink confirmed, the anchor; no endpoint, name or
+  event content), and the reset happens all the same. A handover cycle
+  that fails after its drain (the reset) drains again in the next: at
+  least once. No previous set: nothing is drained. A previous set whose
+  digest is not the cursor's: nothing is drained, and the handover line is
+  a WARN with `drain="other_digest"`.
+- **Heartbeats (pick).** The lease holder sends one heartbeat frame every
+  60 seconds, the first a full interval after `Forwarder::run` starts: the
+  RFC 5424 message `<110>1 TIMESTAMP - skyoauth - heartbeat -` and MSG the
+  canonical JSON `{"head_hash":...,"head_sequence":N}` of the chain head
+  its acquire saw (`head_hash` lowercase hex, `null` at sequence 0;
+  TIMESTAMP as an event frame's, `-` for a clock outside the years 0000 to
+  9999). It goes after the batch's frames on the same connection, or alone
+  when no event is sent (caught up, or stalled at the first event). One
+  that is not confirmed is a failed delivery (`audit_sink.delivery_failed`,
+  the outage head, the backoff) and is due again at the next cycle. It
+  never moves the cursor, and `Cycle::Forwarded.events` counts events
+  only. A batch with a heartbeat can pass the 1 MiB batch bound by that
+  frame (under 200 bytes). A receiver that keeps MSGID `audit` frames only
+  is unaffected.
+- **Tests.** Unit tests in `handover.rs` against a database and the
+  in-process acceptor: the anchor chosen over validation events before and
+  after it; D to E (never acknowledged) to F; D to none to E; D to E to D
+  before and after E forwarded; a sink that acknowledged nothing; no anchor
+  (a mirror change at the cursor, validation events and another object's
+  `change_sink` after it) refused with no lease; the handover acquire and
+  reset guards (a live lease, an expired one, another owner, a replica,
+  the old digest, the policy digest, the position); the drain in batches
+  through the anchor with no cursor write, its failure alert (redacted),
+  its bound (30 s and the cycle's deadline), a stall that ends the drain
+  but not the handover, and no drain without a previous sink or with
+  another digest. In `forward.rs`: the heartbeat after the frames, alone,
+  not at start, failed and sent again. In `frame.rs`: the heartbeat frame.
+  In `config.rs`: the previous set's rules and its errors' redaction.
+  Binary-level, `service/tests/serve_audit_sink.rs`: D to E without the
+  previous set, with it (D drained through the change), and with a
+  partial one (the alert, no drain, the handover).
 
 ## Reconciliation
 
@@ -925,6 +1078,13 @@ slice that makes them stale:
   startup) interact with the drain (option (i), problem 2): the policy row
   holds the new digest before any old-sink drain.
 - A19's "local append-only record" (the chain plus the log line).
+- D6d: migration `0012`'s comments say `config_digest` is `NULL` until the
+  first advance; since D6d the first acquire writes it. The migration is
+  not edited (its checksum); the migrations README notes the change.
+- D6d: [mirror-revision-rule.md](mirror-revision-rule.md) section 6 and
+  the README said `change_sink` does not tell a set, a clear or a
+  validation apart; `record_validation`'s events now have outcomes of
+  their own (amended in D6d).
 
 ## Open questions
 

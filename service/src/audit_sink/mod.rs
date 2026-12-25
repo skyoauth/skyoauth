@@ -23,8 +23,14 @@
 //! The server starts a [`SinkTask`] (D6c) after its start checks when a
 //! sink is configured: it validates the sink off the startup critical path
 //! and then runs the forwarder on the runtime pool until the server's stop
-//! signal. Not here yet: the sink-change handover (D6d, ruled 2026-12-04: option (ii) of
-//! `docs/proposals/audit-sink-forwarder.md`).
+//! signal. When the sink changed, the forwarder hands the cursor over to
+//! the new configuration (D6d, ruled 2026-12-04: option (ii) of
+//! `docs/proposals/audit-sink-forwarder.md`): the new sink's stream starts
+//! with the earliest sink-changed event after the cursor, and the previous
+//! sink (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`, read by
+//! [`SinkConfig::previous_from_env`]), when it is the one the cursor was
+//! under, is first drained through that event, best effort. The lease
+//! holder also sends a heartbeat frame every 60 seconds.
 //! [`Forwarder::run_once`] is the test entry point.
 //!
 //! # Not configured is not fatal
@@ -39,7 +45,10 @@
 //! server starts a [`SinkTask::config_error`] task, which forwards
 //! nothing, reports the error in its [`SinkStatus`] and raises
 //! `audit_sink.config_invalid`, naming the variable, at start and every 60
-//! seconds; the server serves.
+//! seconds; the server serves. A [`PreviousConfigError`] (the previous
+//! sink's variables) raises `audit_sink.previous_config_invalid` once at
+//! start, naming the variable; nothing is drained, and the handover and
+//! the server go on.
 //!
 //! # Redaction
 //!
@@ -58,8 +67,9 @@ mod task;
 mod validate;
 
 pub use config::{
-    CA_FILE_VAR, CLIENT_CERT_FILE_VAR, CLIENT_KEY_FILE_VAR, ENDPOINT_VAR, SERVER_NAME_VAR,
-    SinkConfig, SinkConfigError,
+    CA_FILE_VAR, CLIENT_CERT_FILE_VAR, CLIENT_KEY_FILE_VAR, ENDPOINT_VAR, PREVIOUS_CA_FILE_VAR,
+    PREVIOUS_CLIENT_CERT_FILE_VAR, PREVIOUS_CLIENT_KEY_FILE_VAR, PREVIOUS_ENDPOINT_VAR,
+    PREVIOUS_SERVER_NAME_VAR, PreviousConfigError, SERVER_NAME_VAR, SinkConfig, SinkConfigError,
 };
 // The PEM file reading the admin listener's configuration shares
 // (`admin_http/config/listener.rs`, `docs/proposals/s7-admin-listener.md`

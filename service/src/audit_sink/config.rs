@@ -42,6 +42,74 @@ pub const CLIENT_CERT_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE";
 /// [`CLIENT_CERT_FILE_VAR`] or not at all.
 pub const CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE";
 
+/// [`ENDPOINT_VAR`] of the previous sink, which the handover drains (D6d).
+pub const PREVIOUS_ENDPOINT_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_ENDPOINT";
+/// [`CA_FILE_VAR`] of the previous sink.
+pub const PREVIOUS_CA_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_CA_FILE";
+/// [`SERVER_NAME_VAR`] of the previous sink.
+pub const PREVIOUS_SERVER_NAME_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_SERVER_NAME";
+/// [`CLIENT_CERT_FILE_VAR`] of the previous sink.
+pub const PREVIOUS_CLIENT_CERT_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_CERT_FILE";
+/// [`CLIENT_KEY_FILE_VAR`] of the previous sink.
+pub const PREVIOUS_CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_KEY_FILE";
+
+/// Each variable of the sink and its previous sink's counterpart.
+const PREVIOUS_VARS: [(&str, &str); 5] = [
+    (ENDPOINT_VAR, PREVIOUS_ENDPOINT_VAR),
+    (CA_FILE_VAR, PREVIOUS_CA_FILE_VAR),
+    (SERVER_NAME_VAR, PREVIOUS_SERVER_NAME_VAR),
+    (CLIENT_CERT_FILE_VAR, PREVIOUS_CLIENT_CERT_FILE_VAR),
+    (CLIENT_KEY_FILE_VAR, PREVIOUS_CLIENT_KEY_FILE_VAR),
+];
+
+/// The previous sink's counterpart of the sink variable `var`.
+fn previous_var(var: &str) -> Option<&'static str> {
+    PREVIOUS_VARS
+        .iter()
+        .find(|(current, _)| *current == var)
+        .map(|(_, previous)| *previous)
+}
+
+/// A partial or invalid configuration of the previous sink
+/// (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`): the [`SinkConfigError`] the same
+/// variables of the sink would give, naming the previous sink's variable,
+/// never its value. It never stops the service or the handover: the
+/// previous sink is then not drained (D6d).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreviousConfigError(SinkConfigError);
+
+impl PreviousConfigError {
+    /// The previous sink's variable the error is about, for an alert's
+    /// `variable` field: the name, never its value.
+    pub fn variable(&self) -> &'static str {
+        let var = self.0.variable();
+        previous_var(var).unwrap_or(var)
+    }
+}
+
+impl fmt::Display for PreviousConfigError {
+    /// The sink's message, every variable named as the previous sink's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            &self
+                .0
+                .to_string()
+                .replace("SKYOAUTH_AUDIT_SINK_", "SKYOAUTH_AUDIT_SINK_PREVIOUS_"),
+        )
+    }
+}
+
+impl fmt::Debug for PreviousConfigError {
+    /// The variable only, as the previous sink's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PreviousConfigError")
+            .field(&self.variable())
+            .finish()
+    }
+}
+
+impl std::error::Error for PreviousConfigError {}
+
 /// The domain separator of [`SinkConfig::digest`], followed by one 0x00
 /// byte.
 const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
@@ -261,6 +329,32 @@ impl SinkConfig {
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Option<Self>, SinkConfigError> {
         Self::from_lookup_with_files(lookup, read_regular_file)
+    }
+
+    /// The previous sink's configuration, from the process environment:
+    /// [`SinkConfig::previous_from_lookup`].
+    pub fn previous_from_env() -> Result<Option<Self>, PreviousConfigError> {
+        Self::previous_from_lookup(|var| std::env::var_os(var))
+    }
+
+    /// The previous sink's configuration (D6d), read through `lookup` from
+    /// `SKYOAUTH_AUDIT_SINK_PREVIOUS_*`, the same five variables with that
+    /// prefix, by the same rules as [`SinkConfig::from_lookup`]: `Ok(None)`
+    /// when none is set, an error naming the previous sink's variable for
+    /// a partial or invalid one.
+    pub fn previous_from_lookup(
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<Self>, PreviousConfigError> {
+        Self::previous_from_lookup_with_files(lookup, read_regular_file)
+    }
+
+    /// [`SinkConfig::previous_from_lookup`] with the file reader passed in.
+    pub(super) fn previous_from_lookup_with_files(
+        lookup: impl Fn(&str) -> Option<OsString>,
+        read: impl Fn(&Path) -> Option<Vec<u8>>,
+    ) -> Result<Option<Self>, PreviousConfigError> {
+        Self::from_lookup_with_files(|var| previous_var(var).and_then(&lookup), read)
+            .map_err(PreviousConfigError)
     }
 
     /// [`SinkConfig::from_lookup`] with the file reader passed in; `None`
@@ -1846,7 +1940,7 @@ mod tests {
         let fixture = Fixture::load();
         let config = read(
             &[
-                (ENDPOINT_VAR, "sentinel-host.example:6514"),
+                (ENDPOINT_VAR, "sentinel-host.example:6599"),
                 (CA_FILE_VAR, CA_PATH),
                 (SERVER_NAME_VAR, "sentinel-name.example"),
                 (CLIENT_CERT_FILE_VAR, CERT_PATH),
@@ -1864,5 +1958,159 @@ mod tests {
         for marker in ["sentinel", "6514", "path-marker", "/etc"] {
             assert!(!debug.contains(marker), "{debug}");
         }
+    }
+
+    // The previous sink (D6d).
+
+    /// Reads the previous sink's configuration from `vars`.
+    fn read_previous(
+        vars: &[(&str, &str)],
+        files: &HashMap<&str, Vec<u8>>,
+    ) -> Result<Option<SinkConfig>, PreviousConfigError> {
+        SinkConfig::previous_from_lookup_with_files(
+            |var| {
+                vars.iter()
+                    .find(|(name, _)| *name == var)
+                    .map(|(_, value)| OsString::from(value))
+            },
+            |path| files.get(path.to_str().unwrap()).cloned(),
+        )
+    }
+
+    /// The previous sink's variables are the sink's five with the
+    /// `PREVIOUS_` prefix, read by the same rules: the same values give the
+    /// same digest, the sink's own variables are not read, and none set is
+    /// no previous sink.
+    #[test]
+    fn the_previous_sink_is_read_from_its_own_variables_by_the_same_rules() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        let current = [
+            (ENDPOINT_VAR, "sink.example:6514"),
+            (CA_FILE_VAR, CA_PATH),
+            (SERVER_NAME_VAR, "name.example"),
+            (CLIENT_CERT_FILE_VAR, CERT_PATH),
+            (CLIENT_KEY_FILE_VAR, KEY_PATH),
+        ];
+        let previous: Vec<(&str, &str)> = current
+            .iter()
+            .map(|(var, value)| (previous_var(var).unwrap(), *value))
+            .collect();
+        assert_eq!(
+            previous.iter().map(|(var, _)| *var).collect::<Vec<_>>(),
+            [
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_ENDPOINT",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_CA_FILE",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_SERVER_NAME",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_CERT_FILE",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_KEY_FILE",
+            ]
+        );
+        let sink = read(&current, &files).unwrap().unwrap();
+        let old = read_previous(&previous, &files).unwrap().unwrap();
+        assert_eq!(old.digest(), sink.digest());
+        assert!(old.client_cert_sha256.is_some());
+        // The sink's own variables are not the previous sink's, and the
+        // previous sink's are not the sink's.
+        assert!(read_previous(&current, &files).unwrap().is_none());
+        assert!(read(&previous, &files).unwrap().is_none());
+        assert!(read_previous(&[], &files).unwrap().is_none());
+        let empty: Vec<(&str, &str)> = previous.iter().map(|(var, _)| (*var, "")).collect();
+        assert!(read_previous(&empty, &files).unwrap().is_none());
+        // Another endpoint, another digest.
+        let other = read_previous(
+            &[
+                (PREVIOUS_ENDPOINT_VAR, "sink.example:6515"),
+                (PREVIOUS_CA_FILE_VAR, CA_PATH),
+            ],
+            &files,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(other.digest(), sink.digest());
+    }
+
+    /// A partial or invalid previous configuration is the sink's error,
+    /// naming the previous sink's variable in its text, its `variable` and
+    /// its `Debug`, never a value or the sink's own variable.
+    #[test]
+    fn a_previous_configuration_error_names_the_previous_variable_and_no_value() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        let cases: [(Vec<(&str, &str)>, &str); 6] = [
+            (
+                vec![(PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599")],
+                PREVIOUS_CA_FILE_VAR,
+            ),
+            (
+                vec![(PREVIOUS_SERVER_NAME_VAR, "sentinel-name.example")],
+                PREVIOUS_ENDPOINT_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:99999"),
+                    (PREVIOUS_CA_FILE_VAR, CA_PATH),
+                ],
+                PREVIOUS_ENDPOINT_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599"),
+                    (PREVIOUS_CA_FILE_VAR, "/etc/sink/missing-path-marker.pem"),
+                ],
+                PREVIOUS_CA_FILE_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599"),
+                    (PREVIOUS_CA_FILE_VAR, CA_PATH),
+                    (PREVIOUS_CLIENT_CERT_FILE_VAR, CERT_PATH),
+                ],
+                PREVIOUS_CLIENT_KEY_FILE_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599"),
+                    (PREVIOUS_CA_FILE_VAR, CA_PATH),
+                    (PREVIOUS_CLIENT_CERT_FILE_VAR, CERT_PATH),
+                    (PREVIOUS_CLIENT_KEY_FILE_VAR, CA_PATH),
+                ],
+                PREVIOUS_CLIENT_KEY_FILE_VAR,
+            ),
+        ];
+        for (vars, named) in cases {
+            let error = read_previous(&vars, &files).unwrap_err();
+            let (text, debug) = (error.to_string(), format!("{error:?}"));
+            assert_eq!(error.variable(), named, "{text}");
+            assert!(text.contains(named), "{text}");
+            assert_eq!(debug, format!("PreviousConfigError({named:?})"));
+            // (The endpoint error's fixed text shows the example
+            // `[::1]:6514`; the port given is 6599.)
+            for marker in ["sentinel", "6599", "99999", "path-marker", "/etc"] {
+                assert!(!text.contains(marker) && !debug.contains(marker), "{text}");
+            }
+            // Every variable it names is the previous sink's.
+            for (current, _) in PREVIOUS_VARS {
+                assert!(
+                    !text
+                        .replace("SKYOAUTH_AUDIT_SINK_PREVIOUS_", "")
+                        .contains(current),
+                    "{text}"
+                );
+            }
+        }
+        // Each error's variable maps to its previous counterpart.
+        let mismatch = PreviousConfigError(SinkConfigError::ClientKeyMismatch);
+        assert_eq!(mismatch.variable(), PREVIOUS_CLIENT_KEY_FILE_VAR);
+        assert!(
+            mismatch
+                .to_string()
+                .contains(&format!("named by {PREVIOUS_CLIENT_CERT_FILE_VAR}")),
+            "{mismatch}"
+        );
+        assert_eq!(
+            PreviousConfigError(SinkConfigError::InvalidServerName).variable(),
+            PREVIOUS_SERVER_NAME_VAR
+        );
     }
 }

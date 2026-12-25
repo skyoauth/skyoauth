@@ -3051,7 +3051,11 @@ proposal's picks are listed there under "D6b as implemented".
   sequence the sink confirmed), `acked_hash` (the IR-056 hash of the event
   at `acked_sequence`, 32 bytes, `NULL` exactly when `acked_sequence` is
   0), `config_digest` (the sink configuration digest the cursor was last
-  advanced under, 32 bytes, `NULL` before the first advance),
+  advanced under, 32 bytes, `NULL` before the first advance; since D6d
+  the forwarder's first lease acquire writes it, so it is `NULL` until a
+  forwarder first takes the lease, and the migration's own comments,
+  which say "until the first advance", are left as they are: a migration
+  is not edited once applied),
   `lease_owner` (`text COLLATE "C"`, non-empty, inferred),
   `lease_expires_at` and `updated_at` (`timestamptz`, `updated_at` not
   null). Two checks the proposal does not list: a lease has an owner and an
@@ -3080,7 +3084,9 @@ proposal's picks are listed there under "D6b as implemented".
   - to a lower value while `config_digest` stays the same (`IS NOT
     DISTINCT FROM`): the one decrease allowed is the reset that comes with a
     new sink configuration (the handover of "Changing the sink", D6d,
-    ruled 2026-12-04, option (ii); its cursor step is D6d's choice).
+    ruled 2026-12-04, option (ii); its cursor step is D6d's choice). D6d's
+    reset never uses it: it moves the cursor up to the sink-changed
+    event's predecessor, which lies above the cursor.
 
   An update that leaves `acked_sequence` as it is (a lease acquire,
   renewal or release) is not checked and reads no table (inferred). It
