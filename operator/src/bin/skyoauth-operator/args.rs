@@ -828,7 +828,7 @@ disable's disabled, an update's the name, status, lists and number of
 constraint_versions sent), else
 exit 5. A create or full update whose file lacks a member the server
 requires, or holds one in another form or one it does not take, is sent
-all the same (its 400 is exit 1), and a 2xx to it is exit 5, as is
+all the same (its refusal is exit 1), and a 2xx to it is exit 5, as is
 any other unknown outcome of it, whose message asks for the file to be
 checked before writing again. A 202, whole or failed after its status
 line, contradicts the service: exit 5. The waits are those of cancel and

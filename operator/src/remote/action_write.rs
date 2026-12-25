@@ -35,7 +35,7 @@
 //! refuses ([`ActionBody::Unaccepted`]: a member it requires left out or in
 //! another form, or one it does not take, `{"status":"disabled"}` alone
 //! included, or a value its table refuses, such as a scope with a space)
-//! is still sent, the service's 400 the caller's answer; any 2xx
+//! is still sent, the service's refusal the caller's answer; any 2xx
 //! (success) status to it, whole or failed after it, is exit 5 of
 //! [`ReadFailure::UnacceptedBody`]. The 202 (pending) status to any other,
 //! whole or failed after it, is exit 5 of [`ReadFailure::NeverPending`]:
@@ -142,9 +142,10 @@ impl ActionWrite {
         }
     }
 
-    /// Whether the write's body is one the service refuses before it writes
-    /// anything (`ActionBody::Unaccepted`: a member it requires missing,
-    /// one in a form it refuses, or one it does not take). It is sent all
+    /// Whether the write's body is one the service never applies as sent
+    /// (`ActionBody::Unaccepted`: a member it requires missing, one in a
+    /// form it refuses, one it does not take, or a value its table
+    /// refuses). It is sent all
     /// the same; its unknown outcome is reconciled by checking the body, not
     /// by the reads of a write the service may have applied.
     #[must_use]
@@ -202,8 +203,7 @@ impl ActionWrite {
 
     /// The failure the service's answer to this write cannot avoid, if it
     /// is a 2xx: [`ReadFailure::UnacceptedBody`] for a body the service
-    /// refuses before it writes anything ([`ActionBody::Unaccepted`]); else
-    /// none.
+    /// never applies as sent ([`ActionBody::Unaccepted`]); else none.
     const fn refused(&self) -> Option<ReadFailure> {
         match self.read {
             ActionBody::Unaccepted => Some(ReadFailure::UnacceptedBody),

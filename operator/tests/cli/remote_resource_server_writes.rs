@@ -736,7 +736,7 @@ mod unix {
     const UNACCEPTED: &str = "Reconcile first: the service answered this write with a 2xx \
                               (success) status, but its body lacks a member the service \
                               requires, or holds one in a form it refuses or one it does not \
-                              take (it answers such a body 400 invalid_request), so its outcome \
+                              take (it cannot apply such a body as sent), so its outcome \
                               is unknown. Do not run this command again now: read the resource \
                               servers with remote resource-servers list (every page) and the \
                               instance's open operations with remote operations list --json \
@@ -807,9 +807,8 @@ mod unix {
     /// refuses.
     const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
                                 requires, or holds one in a form it refuses or one it does not \
-                                take; the service answers such a body 400 invalid_request and \
-                                writes nothing, so check and correct the body before writing \
-                                again (run again as it is, it would be refused the same way).\n";
+                                take; the service cannot apply such a body as sent, so check and \
+                                correct the body before writing again.\n";
 
     // Mutants: a create (its audience missing) or a full update (its
     // scopes missing) whose body the service refuses, its answer lost

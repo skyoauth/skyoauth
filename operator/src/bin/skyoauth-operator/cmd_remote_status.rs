@@ -2164,8 +2164,8 @@ pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
 /// refuses or holds one it does not take ([`ReadFailure::UnacceptedBody`]).
 const SERVER_UNACCEPTED: &str = contradicted!(
     "this write with a 2xx (success) status, but its body lacks a member the service requires, \
-     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
-     invalid_request)",
+     or holds one in a form it refuses or one it does not take (it cannot apply such a body as \
+     sent)",
     "the resource servers with remote resource-servers list (every page)",
     "instance's",
     ""
@@ -2175,15 +2175,16 @@ const SERVER_UNACCEPTED: &str = contradicted!(
 /// assignment or action create or full update whose body the service refuses
 /// (`sends_unaccepted_body`) when no 2xx was seen (the answer lost before
 /// its status, or another failure that leaves the outcome unknown): the
-/// service answers such a body 400 and writes nothing, so the body is to be
-/// checked before any write. It names no member of the body (the natural
-/// key a create's reconcile reads may be the member it lacks) and claims
-/// no answer.
+/// service never applies such a body as sent, so the body is to be checked
+/// before any write. It names no member of the body (the natural key a
+/// create's reconcile reads may be the member it lacks) and claims no
+/// answer: which refusal comes first depends on more than the body (a
+/// missing resource server or a stale revision is answered before a value
+/// the database refuses).
 const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
                             requires, or holds one in a form it refuses or one it does not take; \
-                            the service answers such a body 400 invalid_request and writes \
-                            nothing, so check and correct the body before writing again (run \
-                            again as it is, it would be refused the same way).";
+                            the service cannot apply such a body as sent, so check and correct \
+                            the body before writing again.";
 
 /// [`contradicted!`] for the 202 (pending) status to a resource server
 /// write, which the service applies at once and never queues
@@ -2384,8 +2385,8 @@ pub fn run_assignment_write(flags: &RemoteAssignmentWrite) -> Outcome {
 /// refuses or holds one it does not take ([`ReadFailure::UnacceptedBody`]).
 const ASSIGNMENT_UNACCEPTED: &str = contradicted!(
     "this write with a 2xx (success) status, but its body lacks a member the service requires, \
-     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
-     invalid_request)",
+     or holds one in a form it refuses or one it does not take (it cannot apply such a body as \
+     sent)",
     "the resource server's tenant assignments with remote tenant-assignments list (the same \
      --resource-server, every page)",
     "instance's",
@@ -2574,8 +2575,8 @@ pub fn run_action_write(flags: &RemoteActionWrite) -> Outcome {
 /// one it does not take ([`ReadFailure::UnacceptedBody`]).
 const ACTION_UNACCEPTED: &str = contradicted!(
     "this write with a 2xx (success) status, but its body lacks a member the service requires, \
-     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
-     invalid_request)",
+     or holds one in a form it refuses or one it does not take (it cannot apply such a body as \
+     sent)",
     "the resource server's actions with remote actions list (the same --resource-server, every \
      page)",
     "instance's",

@@ -317,9 +317,10 @@ pub enum ReadFailure {
     /// (`service/src/admin_http/resource_servers.rs`,
     /// `service/src/admin_http/assignments.rs` and
     /// `service/src/admin_http/actions.rs`, `CreateBody` and `UpdateBody`,
-    /// each member required, every other one refused): the service refuses
-    /// such a body (400), so a 2xx (success) status to it contradicts it
-    /// (S10b-1, S10b-2, S10b-3).
+    /// each member required, every other one refused, and for an action a
+    /// value its table refuses): the service never applies such a body as
+    /// sent, so a 2xx (success) status to it contradicts it (S10b-1,
+    /// S10b-2, S10b-3).
     UnacceptedBody,
 }
 

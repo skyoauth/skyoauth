@@ -289,10 +289,10 @@ pub(crate) enum WorkloadBody {
     /// A body the service takes, with what it copies into the object it
     /// writes ([`WorkloadCopied`]).
     Copied(WorkloadCopied),
-    /// A body the service refuses before it writes anything (400
-    /// `invalid_request`, its schema): a member it requires left out or
-    /// held in another form, or a member it does not take. It is sent all
-    /// the same: the service's 400 is the caller's answer.
+    /// A body the service never applies as sent (its schema refuses it): a
+    /// member it requires left out or held in another form, or a member it
+    /// does not take. It is sent all the same: the service's refusal is the
+    /// caller's answer.
     Unaccepted,
 }
 
@@ -548,11 +548,12 @@ pub(crate) enum ActionBody {
     /// A body the service takes, with what it copies into the action it
     /// writes ([`ActionCopied`]).
     Copied(ActionCopied),
-    /// A body the service refuses before it writes anything (400
-    /// `invalid_request`, its schema or a database check): a member it
-    /// requires left out or held in another form, a member it does not
-    /// take, or a value the table refuses. It is sent all the same: the
-    /// service's 400 is the caller's answer.
+    /// A body the service never applies as sent (its schema or a database
+    /// check refuses it): a member it requires left out or held in another
+    /// form, a member it does not take, or a value the table refuses. It is
+    /// sent all the same: the service's refusal is the caller's answer,
+    /// which need not be about the body (a missing resource server or a
+    /// stale revision is answered before a value the table refuses).
     Unaccepted,
 }
 
@@ -609,8 +610,8 @@ pub(crate) fn action_update_body(
 /// `stored_list` reader), and `live_check_required` `true` or `false`;
 /// and each value one the table takes (`service/migrations/
 /// 0003_resource_servers.sql`, `resource_action` and its list domains,
-/// whose refusal the service answers 400): `action_name` not empty, at
-/// most 2048 bytes and without whitespace or a control character
+/// which the service checks only once it writes): `action_name` not
+/// empty, at most 2048 bytes and without whitespace or a control character
 /// ([`reads::is_destination`]), each scope a scope token
 /// ([`reads::is_scope_token`]), each dimension not empty
 /// ([`reads::is_name`]; a NUL the syntax check refuses before); else

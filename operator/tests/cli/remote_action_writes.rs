@@ -765,7 +765,7 @@ mod unix {
     const UNACCEPTED: &str = "Reconcile first: the service answered this write with a 2xx \
                               (success) status, but its body lacks a member the service \
                               requires, or holds one in a form it refuses or one it does not \
-                              take (it answers such a body 400 invalid_request), so its outcome \
+                              take (it cannot apply such a body as sent), so its outcome \
                               is unknown. Do not run this command again now: read the resource \
                               server's actions with remote actions list (the same \
                               --resource-server, every page) and the instance's open operations \
@@ -776,9 +776,9 @@ mod unix {
 
     // Mutants: a create or full update whose body the service refuses (a
     // member missing, `action_name` on an update, the status alone, a
-    // value the database refuses) not sent as given, or its 400 not exit
-    // 1; a 2xx (success) to it printed as applied, or given another write's
-    // reconcile.
+    // value the database refuses) not sent as given, or its refusal (400,
+    // or a 404 or 409 answered first) not exit 1; a 2xx (success) to it
+    // printed as applied, or given another write's reconcile.
     #[test]
     fn a_success_to_a_body_the_service_refuses_is_exit_5() {
         let without_scopes =
@@ -830,15 +830,35 @@ mod unix {
             };
             sent(&seen, &start, &sent_body);
         }
+        // A missing resource server or a stale revision is answered before
+        // a value the table refuses: that refusal is the answer, exit 1.
+        for (command, body, status, code) in [
+            ("create", spaced_name.as_str(), "404 Not Found", "not_found"),
+            (
+                "update",
+                spaced_scope.as_str(),
+                "409 Conflict",
+                "stale_revision",
+            ),
+        ] {
+            let (printed, _) = run_at(command, &[], body, INSTANCE, error(status, code));
+            assert_eq!(printed.code, 1, "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(&format!(
+                    "skyoauth-operator: remote actions {command}: refused by the server: {code}"
+                )),
+                "{printed:?}"
+            );
+            assert!(!printed.stderr.contains("Reconcile"), "{printed:?}");
+        }
     }
 
     /// The reconcile of another unknown outcome of a body the service
     /// refuses.
     const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
                                 requires, or holds one in a form it refuses or one it does not \
-                                take; the service answers such a body 400 invalid_request and \
-                                writes nothing, so check and correct the body before writing \
-                                again (run again as it is, it would be refused the same way).\n";
+                                take; the service cannot apply such a body as sent, so check and \
+                                correct the body before writing again.\n";
 
     // Mutants: a create (its action_name missing) or a full update (its
     // required_scopes missing, or the status alone), or one whose value the
