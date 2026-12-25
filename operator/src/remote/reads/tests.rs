@@ -2066,7 +2066,13 @@ fn a_checker_is_exactly_its_shape() {
     );
     let longest = "t".repeat(255);
     let tenants = r#"["ten_a","ten_b"]"#;
+    // A set written outside the service can hold more than its 1,024.
+    let larger = (0..1_025)
+        .map(|at| format!("\"ten_{at:04}\""))
+        .collect::<Vec<_>>()
+        .join(",");
     for body in [
+        with(&good, tenants, &format!("[{larger}]")),
         with(&good, "ed25519", "p256"),
         with(&good, tenants, "[]"),
         with(&good, tenants, r#"["ten_a"]"#),

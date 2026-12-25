@@ -967,7 +967,8 @@ printed as get prints it, then result: applied: a created one of the
 --resource-server with the status sent, no tenant and revision 1, an
 updated one the --checker at the revision after --expected-revision with
 the status sent, a tenant write's the --checker at that revision with
-the --tenant in its allowed_tenant_ids (add) or not (remove), and where a
+the --tenant in its allowed_tenant_ids, at most 1,024 of them (add), or
+not (remove), and where a
 key was sent, its public_mtls_identity the key's (spki-sha256: and the
 key DER's SHA-256 in lowercase hex) and its key_algorithm the key's
 (ed25519 or p256), else exit 5. The server takes a key only as the 44
@@ -989,8 +990,13 @@ not proof), then read the checker (remote checkers get --json, to compare
 its revision, status, tenant set and key with what was sent as JSON
 values) or, after a create, look for the key's public_mtls_identity among
 the --resource-server's checkers (remote checkers list --json, every
-page): a create has no idempotency key, and a repeat after it applied is
-refused (conflict), so run it again only once no checker holds the key.
+page): a create has no idempotency key; a checker holding the key means a
+create committed, so do not run it again, but none is inconclusive (an
+update can have replaced an applied create's key since, and a repeat then
+makes a second checker), so also review each checker of that list not
+known before and get independent confirmation outside this command (from
+the instance's other operators) that no checker was created by this write
+before running it again.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;

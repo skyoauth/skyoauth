@@ -311,9 +311,149 @@ fn an_applied_tenant_write_holds_or_lacks_the_tenant() {
     assert_eq!(remove.answer(202, &applied(&without)).err(), Some(PENDING));
 }
 
+/// The P-256 points of the service's `p256_points_are_validated`
+/// (`service/src/identity.rs`), as x then y in hexadecimal, and whether the
+/// service takes each.
+const P256_PROBES: [(&str, bool); 9] = [
+    (
+        "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+         7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        true,
+    ),
+    (
+        "0000000000000000000000000000000000000000000000000000000000000000\
+         66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4",
+        true,
+    ),
+    (
+        "8d0177ebab9c6e9e10db6dd095dbac0d6375e8a97b70f611875d877f0069d2c7\
+         0000000000000000000000000000000000000000000000000000000000000001",
+        true,
+    ),
+    // x + p and y + p: the two points above again, coordinates not below p.
+    (
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff\
+         66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4",
+        false,
+    ),
+    (
+        "8d0177ebab9c6e9e10db6dd095dbac0d6375e8a97b70f611875d877f0069d2c7\
+         ffffffff00000001000000000000000000000001000000000000000000000000",
+        false,
+    ),
+    // Off the curve: the first point with y's last bit flipped.
+    (
+        "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+         7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462298",
+        false,
+    ),
+    (
+        "0000000000000000000000000000000000000000000000000000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000",
+        false,
+    ),
+    (
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\
+         ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        false,
+    ),
+    (
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff\
+         ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+        false,
+    ),
+];
+
+/// The `SubjectPublicKeyInfo` of [`P256`]'s layout around the probe `hex`.
+fn p256_of(hex: &str) -> Vec<u8> {
+    let mut der = P256[..27].to_vec();
+    der.extend((0..hex.len()).step_by(2).map(|at| {
+        hex.get(at..at + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .unwrap_or_default()
+    }));
+    assert_eq!(der.len(), 91);
+    der
+}
+
+/// The probes the service refuses, of [`P256`]'s layout.
+fn refused_points() -> Vec<Vec<u8>> {
+    let points: Vec<Vec<u8>> = P256_PROBES
+        .iter()
+        .filter(|(_, taken)| !taken)
+        .map(|(hex, _)| p256_of(hex))
+        .collect();
+    assert_eq!(points.len(), 6);
+    points
+}
+
+// Mutants: the P-256 point check dropped, or refusing every point.
+#[test]
+fn a_p256_point_is_taken_only_on_its_curve() {
+    for (hex, taken) in P256_PROBES {
+        let der = p256_of(hex);
+        for write in [
+            CheckerWrite::create(value("rsrv_1"), &key(&der), true),
+            CheckerWrite::update(
+                value("rsrv_1"),
+                value("rsck_2"),
+                Some(&key(&der)),
+                true,
+                revision("1"),
+            ),
+        ] {
+            assert_eq!(write.sends_unaccepted_body(), !taken, "{hex}");
+        }
+    }
+}
+
+/// `count` tenant IDs in increasing order, each before `ten_b`, as a list's
+/// members.
+fn tenants_before_b(count: usize) -> String {
+    (0..count)
+        .map(|at| format!("\"ten_{at:04}\""))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// Mutants: the bound of a set after an add dropped, off by one, or applied
+// to a removal.
+#[test]
+fn an_applied_tenant_add_leaves_at_most_1024_tenants() {
+    let add = CheckerWrite::tenant(
+        value("rsrv_1"),
+        value("rsck_2"),
+        value("ten_b"),
+        true,
+        revision("2"),
+    );
+    let remove = CheckerWrite::tenant(
+        value("rsrv_1"),
+        value("rsck_2"),
+        value("ten_b"),
+        false,
+        revision("2"),
+    );
+    let set = |count| {
+        let tenants = format!("{},\"ten_b\"", tenants_before_b(count));
+        checker("rsck_2", OTHER_IDENTITY, "ed25519", &tenants, "enabled", 3)
+    };
+    assert!(is_applied(&add, 200, &set(1_023)));
+    assert_eq!(add.answer(200, &applied(&set(1_024))).err(), Some(SHAPE));
+    let larger = checker(
+        "rsck_2",
+        OTHER_IDENTITY,
+        "ed25519",
+        &tenants_before_b(1_025),
+        "enabled",
+        3,
+    );
+    assert!(is_applied(&remove, 200, &larger));
+}
+
 // Mutants: a key of another layout, over the service's bound or with an
-// Ed25519 point it refuses classed as one it takes (its 2xx taken as
-// applied, or its 202 as never pending); a key of the accepted layouts
+// Ed25519 or P-256 point it refuses classed as one it takes (its 2xx taken
+// as applied, or its 202 as never pending); a key of the accepted layouts
 // classed as refused; the classification dropped from an update.
 #[test]
 fn a_key_the_service_refuses_is_sent_and_no_success_is_taken() {
@@ -325,12 +465,19 @@ fn a_key_the_service_refuses_is_sent_and_no_success_is_taken() {
     let mut longer = ED25519.to_vec();
     longer.push(0);
     let oversized = [&ED25519[..], &vec![0; 4096]].concat();
+    let points = refused_points();
     for der in [
         &small_order[..],
         &compressed,
         &longer,
         &ED25519[..43],
         &oversized,
+        &points[0],
+        &points[1],
+        &points[2],
+        &points[3],
+        &points[4],
+        &points[5],
         // An RSA-like outline: another algorithm.
         &[
             0x30, 0x0d, 0x30, 0x05, 0x06, 0x03, 0x2a, 0x03, 0x04, 0x03, 0x04, 0x00, 0x01, 0x02,

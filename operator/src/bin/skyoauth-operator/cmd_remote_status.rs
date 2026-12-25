@@ -2825,8 +2825,9 @@ const CHECKER_PENDING: &str = contradicted!(
 /// refusal comes first depends on more than the key (a missing resource
 /// server is answered before it).
 const REFUSED_KEY: &str = "Reconcile first: the --public-key file holds a key the service never \
-                           takes (only the 44 bytes of an Ed25519 SubjectPublicKeyInfo with a \
-                           valid point or the 91 of a P-256 one with an uncompressed point); the \
+                           takes (only the 44 bytes of an Ed25519 SubjectPublicKeyInfo or the \
+                           91 of a P-256 one with an uncompressed point, a valid point either \
+                           way); the \
                            service cannot apply such a key as sent, so check and correct the \
                            --public-key file before writing again.";
 
@@ -2979,11 +2980,29 @@ fn checker_written(write: &CheckerWriteFlags, sent: &CheckerWrite, error: Remote
              cannot apply while it does; to look for it among this resource server's checkers: ",
             key_listed!()
         ),
-        (CheckerWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) => {
+        (
+            CheckerWriteFlags::Update {
+                public_key: Some(_),
+                ..
+            },
+            RemoteError::Refused("stale_revision"),
+        ) => {
             "if an earlier attempt of this write may have committed, read the checker with remote \
              checkers get --json (the same --resource-server and --checker) and compare its \
-             revision with --expected-revision and its status and key with what was sent before \
+             revision with --expected-revision, its status with --status, and its \
+             public_mtls_identity and key_algorithm with the key's, each as a JSON value, before \
              writing again"
+        }
+        (
+            CheckerWriteFlags::Update {
+                public_key: None, ..
+            },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the checker with remote \
+             checkers get --json (the same --resource-server and --checker) and compare its \
+             revision with --expected-revision and its status with --status as a JSON value (an \
+             update without --public-key keeps the key) before writing again"
         }
         (CheckerWriteFlags::Tenant { added: true, .. }, RemoteError::Refused("conflict")) => {
             "the tenant is in the checker's set already, has no assignment of the resource \

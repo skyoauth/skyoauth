@@ -138,6 +138,25 @@ pub(super) fn canonical_kind(spki: &[u8]) -> Option<KeyKind> {
         .find(|kind| check_public_key(*kind, spki))
 }
 
+/// Whether `spki`, of the P-256 layout ([`canonical_kind`]), holds a point
+/// on the curve, coordinates below its prime, as the service's `check_ec`
+/// requires (`service/src/jwk/point.rs`). The check is `aws-lc-rs`'s,
+/// through the provider: an ephemeral key exchange of the `secp256r1` group
+/// (`aws_lc_rs::kx_group::SECP256R1`, `SupportedKxGroup::start` and
+/// `ActiveKeyExchange::complete`), which completes only with a peer point
+/// of the curve; the secret it agrees is dropped. A provider failure to
+/// start the exchange counts as no point, so a key is never taken as
+/// accepted unchecked.
+pub(super) fn is_p256_point(spki: &[u8]) -> bool {
+    spki.len() == P256_SPKI_BYTES
+        && spki.starts_with(&P256_SPKI_PREFIX)
+        && spki.get(P256_SPKI_PREFIX.len()..).is_some_and(|point| {
+            aws_lc_rs::kx_group::SECP256R1
+                .start()
+                .is_ok_and(|exchange| exchange.complete(point).is_ok())
+        })
+}
+
 /// Whether `spki`, the public key the provider derived from a key of
 /// `kind`, is that kind's canonical form, byte for byte (step 4).
 fn check_public_key(kind: KeyKind, spki: &[u8]) -> bool {

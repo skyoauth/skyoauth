@@ -790,7 +790,8 @@ remove it (a `DELETE`) at an `--expected-revision`. They have the same
 exit codes; there is no `disable`, since the service serves no short
 disable of a checker: an update with `--status disabled` and no
 `--public-key` disables it. A key the service never takes (other than
-an Ed25519 or uncompressed P-256 `SubjectPublicKeyInfo`) is still sent,
+an Ed25519 or uncompressed P-256 `SubjectPublicKeyInfo` with a valid
+point) is still sent,
 and a success to it is exit 5. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly

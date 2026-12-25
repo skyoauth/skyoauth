@@ -335,9 +335,21 @@ fn the_help_shows_the_checker_writes() {
         "a key of another form is sent all the\nsame, and a 2xx to it is exit 5",
         "tenant_disabled: tenants add of a disabled tenant",
         "a resource server, tenant\nassignment, action or checker write: applied;",
+        "the --tenant in its allowed_tenant_ids, at most 1,024 of them (add), or\nnot (remove)",
+        "a create has no idempotency key; a checker holding the key means a\ncreate committed, \
+         so do not run it again, but none is inconclusive (an\nupdate can have replaced an \
+         applied create's key since, and a repeat then\nmakes a second checker), so also review \
+         each checker of that list not\nknown before and get independent confirmation outside \
+         this command (from\nthe instance's other operators) that no checker was created by \
+         this write\nbefore running it again.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
+    // A create's advice never rests on the key alone: the key can change.
+    assert!(
+        !help.stdout.contains("only once no checker holds the key"),
+        "{help:?}"
+    );
     assert!(!help.stdout.contains("remote checkers disable"), "{help:?}");
     for arguments in [
         vec!["remote", "checkers", "create", "--help"],
@@ -732,8 +744,10 @@ mod unix {
     // Mutants: a refusal printed without its hint, or with another's (an
     // action write's among them); a hint on a refusal that has none
     // (`invalid_request`, `forbidden`, `tenant_disabled`, an update's or an
-    // add's `not_found`, an update's `conflict` without a key); a refusal
-    // taken as exit 5 or 6; another instance written to.
+    // add's `not_found`, an update's `conflict` without a key); an update's
+    // `stale_revision` hint naming a key when none was sent, or not naming
+    // the key sent; a refusal taken as exit 5 or 6; another instance
+    // written to.
     #[test]
     fn each_refusal_of_a_checker_write_has_its_exit_and_hint() {
         let create_conflict = format!(
@@ -747,10 +761,17 @@ mod unix {
              rotation cannot apply while it does; to look for it among this resource server's \
              checkers: {KEY_LISTED}"
         );
-        let update_stale = "if an earlier attempt of this write may have committed, read the \
+        let rotate_stale = "if an earlier attempt of this write may have committed, read the \
                             checker with remote checkers get --json (the same --resource-server \
-                            and --checker) and compare its revision with --expected-revision and \
-                            its status and key with what was sent before writing again";
+                            and --checker) and compare its revision with --expected-revision, \
+                            its status with --status, and its public_mtls_identity and \
+                            key_algorithm with the key's, each as a JSON value, before writing \
+                            again";
+        let kept_stale = "if an earlier attempt of this write may have committed, read the \
+                          checker with remote checkers get --json (the same --resource-server and \
+                          --checker) and compare its revision with --expected-revision and its \
+                          status with --status as a JSON value (an update without --public-key \
+                          keeps the key) before writing again";
         let tenant_stale = "if an earlier attempt of this write may have committed, read the \
                             checker with remote checkers get --json (the same --resource-server \
                             and --checker) and compare its revision with --expected-revision and \
@@ -784,12 +805,12 @@ mod unix {
             (
                 &ROTATE,
                 ("409 Conflict", "stale_revision"),
-                Some(update_stale),
+                Some(rotate_stale),
             ),
             (
                 &DISABLE,
                 ("409 Conflict", "stale_revision"),
-                Some(update_stale),
+                Some(kept_stale),
             ),
             (&ADD, ("409 Conflict", "stale_revision"), Some(tenant_stale)),
             (
@@ -1013,14 +1034,17 @@ mod unix {
     /// takes.
     const REFUSED_KEY: &str = "Reconcile first: the --public-key file holds a key the service \
                                never takes (only the 44 bytes of an Ed25519 \
-                               SubjectPublicKeyInfo with a valid point or the 91 of a P-256 one \
-                               with an uncompressed point); the service cannot apply such a key \
+                               SubjectPublicKeyInfo or the 91 of a P-256 one with an \
+                               uncompressed point, a valid point either way); the service cannot \
+                               apply such a key \
                                as sent, so check and correct the --public-key file before \
                                writing again.\n";
 
     /// Keys the service never takes: an Ed25519 point of small order (the
-    /// identity), [`P256`] compressed, and [`ED25519`] with a byte more.
-    fn refused_keys() -> [Vec<u8>; 3] {
+    /// identity), [`P256`] compressed, [`ED25519`] with a byte more, and
+    /// [`P256`] off its curve (its y's last bit flipped, as the service's
+    /// `p256_points_are_validated` probes it).
+    fn refused_keys() -> [Vec<u8>; 4] {
         let mut small_order = ED25519.to_vec();
         small_order[12..].copy_from_slice(&[0; 32]);
         small_order[12] = 1;
@@ -1034,7 +1058,9 @@ mod unix {
         longer.extend_from_slice(&[0x22, 0x00]);
         longer.extend_from_slice(&ED25519[12..]);
         longer.push(0);
-        [small_order, compressed, longer]
+        let mut off_curve = P256.to_vec();
+        off_curve[90] ^= 1;
+        [small_order, compressed, longer, off_curve]
     }
 
     // Mutants: a create or a rotation whose key the service never takes

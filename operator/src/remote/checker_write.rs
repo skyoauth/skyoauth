@@ -34,21 +34,23 @@
 //! key sent, its `public_mtls_identity` the one the key derives
 //! ([`PublicKey::public_identity`]) and its `key_algorithm` the key's
 //! (`ed25519` or `p256`, read from its layout); a tenant add's
-//! `allowed_tenant_ids` holding the tenant, a removal's not. Any other 2xx,
+//! `allowed_tenant_ids` holding the tenant and at most 1,024 tenants (the
+//! service refuses an add to a full set), a removal's not holding it
+//! (whatever its size: a set written outside the service can be larger).
+//! Any other 2xx,
 //! or one of another shape, is [`RemoteError::WriteFailed`] with
 //! [`ReadFailure::Shape`]: exit 5, the write may have been applied.
 //!
 //! The service takes exactly two layouts of a key's DER
 //! (`check_accepted_key`, `service/src/identity.rs`): the 44 bytes of an
 //! Ed25519 `SubjectPublicKeyInfo` with a canonical point not of small
-//! order, and the 91 bytes of a P-256 one with its uncompressed point; any
-//! other key (another algorithm or curve, another encoding, a key over its
-//! 4096 bytes, an Ed25519 point it refuses) it refuses, 400 after
+//! order, and the 91 bytes of a P-256 one with its uncompressed point on
+//! the curve; any other key (another algorithm or curve, another encoding,
+//! a key over its 4096 bytes, a point it refuses) it refuses, 400 after
 //! authorization. Such a key is still sent ([`CheckerWrite::sends_unaccepted_body`]),
 //! the service's refusal the caller's answer; any 2xx (success) status to
 //! it, whole or failed after it, is exit 5 of
-//! [`ReadFailure::UnacceptedBody`]. Whether a P-256 point is on its curve
-//! is not checked here: the service's check, its 400 exit 1. The 202
+//! [`ReadFailure::UnacceptedBody`]. The 202
 //! (pending) status to any other write, whole or failed after it, is exit
 //! 5 of [`ReadFailure::NeverPending`]: the service applies each write at
 //! once and never queues one. No error holds a byte of the body, of the
@@ -66,7 +68,7 @@ use super::{
     json::Value,
     reads::Object,
     source_write::{Written, classified, is_integer, stored_successor, text},
-    tls::canonical_kind,
+    tls::{canonical_kind, is_p256_point},
 };
 use crate::recovery::RecoveryPublicKey;
 
@@ -225,8 +227,8 @@ impl CheckerWrite {
     }
 
     /// Whether the write sends a key the service never takes (another
-    /// layout than its two, a key over its bound, an Ed25519 point it
-    /// refuses). It is sent all the same; its unknown outcome is reconciled
+    /// layout than its two, a key over its bound, an Ed25519 or P-256
+    /// point it refuses). It is sent all the same; its unknown outcome is reconciled
     /// by checking the key file, not by the reads of a write the service
     /// may have applied.
     #[must_use]
@@ -319,7 +321,9 @@ impl CheckerWrite {
                         })
                     })
             }
-            Change::Tenant { tenant, added, .. } => holds_tenant(value, tenant) == *added,
+            Change::Tenant { tenant, added, .. } => {
+                holds_tenant(value, tenant) == *added && (!*added || holds_at_most_added(value))
+            }
         }
     }
 
@@ -364,8 +368,9 @@ impl SentKey {
     /// The key `key` as sent, and what the service derives from it when it
     /// takes it: one of its two layouts ([`canonical_kind`]), an Ed25519
     /// point checked as the service checks one (canonical, not of small
-    /// order: [`RecoveryPublicKey::from_bytes`], the same check), within
-    /// its bound ([`PublicKey::public_identity`]).
+    /// order: [`RecoveryPublicKey::from_bytes`], the same check), a P-256
+    /// point on its curve ([`is_p256_point`]), within its bound
+    /// ([`PublicKey::public_identity`]).
     fn of(key: &PublicKey) -> Self {
         let der = key.der();
         let algorithm = match canonical_kind(der) {
@@ -376,7 +381,7 @@ impl SentKey {
             {
                 Some("ed25519")
             }
-            Some(KeyKind::EcdsaP256) => Some("p256"),
+            Some(KeyKind::EcdsaP256) if is_p256_point(der) => Some("p256"),
             _ => None,
         };
         let derived = algorithm
@@ -390,6 +395,18 @@ impl SentKey {
             derived,
         }
     }
+}
+
+/// The most tenants a checker's set holds after an add the service applied:
+/// it refuses an add to a set of 1,024 (`conflict`). A set written outside
+/// the service can hold more, so reads and a removal take any size.
+const MAX_TENANTS_AFTER_ADD: usize = 1_024;
+
+/// Whether the checker `value`'s `allowed_tenant_ids` holds at most
+/// [`MAX_TENANTS_AFTER_ADD`] tenants.
+fn holds_at_most_added(value: &Value) -> bool {
+    matches!(value.member("allowed_tenant_ids"), Some(Value::Array(tenants))
+        if tenants.len() <= MAX_TENANTS_AFTER_ADD)
 }
 
 /// Whether the checker `value`'s `allowed_tenant_ids` holds `tenant`.
