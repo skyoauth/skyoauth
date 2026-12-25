@@ -6,8 +6,8 @@
 //! base64url, the "nothing written" line after a refusal, an operator
 //! written with the bare registry writers, an admin write's request, a
 //! committed transaction checked usable first, the grant input of
-//! `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_3`, and the binding input of
-//! `demo::m1a_1` and `demo::m1a_2`, and the DER key of an operator's seed
+//! `demo::m1a_2` and `demo::m1a_3`, and the binding input of `demo::m1a_2`
+//! (the pipeline's `sub` also `demo::m1a_1`'s), and the DER key of an operator's seed
 //! (`spki`). What one journey alone uses, or shows
 //! in text of its own, stays in that journey. The committed transaction is
 //! also the A43 admin writer tests' (`security::a43_admin`), so both check
