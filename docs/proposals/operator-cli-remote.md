@@ -3873,7 +3873,8 @@ and in [S9b as built, overview](#s9b-as-built-overview).
    with no ruling recorded: S9a landed after the listener was served
    (S7b-4b, #399; S9a PR A #403 and PR B #406), and A22 with the built
    binary (#418, #420) runs the reads against the real listener. The
-   served M1a-1 journey is still not built ([the demo walk-throughs
+   served M1a-1 journey is built since (`demo::m1a_1`; [the demo
+   walk-throughs
    proposal](demo-walkthroughs.md#m1a-workload-authority-the-operator-and-recovery)).
 10. **The `--`-leading `next` cursor.** **Ruled** (lead, 2026-12-18): the
     refusal (exit 6) is kept in S9b PR 1a and 1b, and is to be lifted in a
