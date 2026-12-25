@@ -316,6 +316,10 @@ check (document an outside directory or check early). Temporary branch
   ruling). Next S10b-8, carrying the service unwritable-create line and the
   tenant tasks-line note.
 
+- 12-25 15:05: #508 (S10b-8 remote bindings) merged. Next S10b-9, carrying
+  the update plan prior-policy-vs-profile check. Trust source/keyset approve
+  without --tenant is in tasks.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
