@@ -740,8 +740,8 @@
 //! the kind refuses. The checks that read stored rows refuse only when the
 //! write applies: a name already used in the tenant is 409 `conflict` (at
 //! the approve, 409 `not_approvable`), and a `jwks_keyset_id` the tenant
-//! does not hold is 409 `conflict` (at the approve too); a pending create
-//! checks neither. A tenant
+//! does not hold is 409 `conflict` (at the approve, 409 `not_approvable`);
+//! a pending create checks neither. A tenant
 //! that does not exist is 403, as a tenant on which the caller holds no
 //! `trust_admin` binding.
 //!

@@ -3107,6 +3107,7 @@ pub(crate) async fn apply_grant_audience_add(
         resource_server_id,
     )
     .await?;
+    check_added_server(transaction, resource_server_id).await?;
     let row =
         registry::get_service_grant(&mut **transaction, &before.tenant_id, &before.id).await?;
     let event = grant_event(
@@ -3278,7 +3279,6 @@ pub async fn add_service_grant_resource_server(
             resource_server_id,
         )
         .await?;
-        check_added_server(transaction, resource_server_id).await?;
         check_applied_answer(&row)?;
         let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
@@ -3292,8 +3292,9 @@ pub async fn add_service_grant_resource_server(
 /// (`registry::check_resource_server`), after the assignment's own
 /// refusals, as a grant create checks its audiences'. Missing, it is the
 /// assignment's foreign key (`audience_tenant_assignment_resource_server_id_fkey`,
-/// 409 `conflict`): the pending request queues nothing, and the applied
-/// addition's savepoint takes its insert back.
+/// 409 `conflict`): the pending request queues nothing, and the savepoint of
+/// an applied addition or of an approve ([`apply_grant_audience_add`], there
+/// 409 `not_approvable`) takes the insert back.
 async fn check_added_server(
     transaction: &mut Transaction<'_, Postgres>,
     resource_server_id: &str,

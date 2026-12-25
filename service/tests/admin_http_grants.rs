@@ -1200,6 +1200,33 @@ async fn an_audience_addition_onto_a_lost_resource_server_writes_nothing() {
         assert_eq!(snapshot(&pool).await, before, "{gate} {single}");
     }
 
+    // An addition queued while the server was there is refused at its
+    // approve once the server is gone, the operation still pending.
+    sqlx::raw_sql(
+        "INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+           VALUES ('rs_ghost', 'https://ghost.example', 'ghost', '[\"wif\"]', '[\"read\"]', \
+            '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_policy(&pool, true, false).await;
+    let queued = post(&router, KEY_TRUST, &uri, &add_audience_body("rs_ghost", 1)).await;
+    let (id, echo, _) = pending_operation(&queued, ("service_grant_audience_add", "adm_trust", 1));
+    sqlx::raw_sql(
+        "ALTER TABLE resource_server DISABLE TRIGGER USER; \
+         DELETE FROM resource_server WHERE id = 'rs_ghost'; \
+         ALTER TABLE resource_server ENABLE TRIGGER USER",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    let answer = post(&router, KEY_SEC1, &approve_uri(&id), &echo).await;
+    assert_error(&answer, StatusCode::CONFLICT, "not_approvable");
+    assert_eq!(snapshot(&pool).await, before, "approve");
+
     // The removal of the lost server's audience (its row is the
     // assignment's, which is there) applies at once, gate on.
     sqlx::raw_sql(

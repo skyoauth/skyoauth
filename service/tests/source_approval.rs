@@ -5017,14 +5017,16 @@ async fn a_cancel_and_a_reject_read_no_tenant_row() {
 }
 
 /// The constraint a refusal names when it is a `CHECK`'s or the string-list
-/// domain's ([`RegistryError::Invariant`] of kind `Check`), else `None`.
+/// domain's ([`RegistryError::Invariant`] of kind `Check`); any other
+/// refusal fails the test, so that it never counts as an acceptance.
+#[track_caller]
 fn check_named(err: &RegistryError) -> Option<String> {
     match err {
         RegistryError::Invariant {
             kind: registry::InvariantKind::Check,
-            constraint,
-        } => constraint.map(str::to_owned),
-        _ => None,
+            constraint: Some(constraint),
+        } => Some((*constraint).to_owned()),
+        other => panic!("a refusal that is no check: {other:?}"),
     }
 }
 
@@ -5036,8 +5038,9 @@ async fn create_refusal(pool: &PgPool, new: &NewTrustSource) -> Option<String> {
     let result = submit_create_source(&mut transaction, &submitted, new).await;
     transaction.rollback().await.unwrap();
     match result {
+        Ok(_) => None,
         Err(SourceWriteError::Registry(err)) => check_named(&err),
-        _ => None,
+        Err(other) => panic!("{new:?}: {other:?}"),
     }
 }
 
@@ -5071,8 +5074,9 @@ async fn update_refusal(
     .await;
     transaction.rollback().await.unwrap();
     match result {
+        Ok(_) => None,
         Err(SourceWriteError::Registry(err)) => check_named(&err),
-        _ => None,
+        Err(other) => panic!("{changes:?}: {other:?}"),
     }
 }
 
