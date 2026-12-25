@@ -179,6 +179,17 @@ impl ServerWrite {
         )
     }
 
+    /// Whether the write is a create or full update whose body the service
+    /// refuses before it writes anything (`WorkloadBody::Unaccepted`: a
+    /// member it requires missing, one in a form it refuses, or one it does
+    /// not take). It is sent all the same; its unknown outcome is
+    /// reconciled by checking the body, not by the reads of a write the
+    /// service may have applied.
+    #[must_use]
+    pub const fn sends_unaccepted_body(&self) -> bool {
+        self.refused().is_some()
+    }
+
     /// The write's request.
     pub(crate) fn request(&self) -> Request {
         match &self.target {

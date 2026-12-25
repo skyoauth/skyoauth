@@ -195,6 +195,7 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
         assert_eq!(write.failed(cut, Seen::Success), UNACCEPTED);
         assert_eq!(write.failed(cut, Seen::Pending), UNACCEPTED);
         assert_eq!(write.failed(cut, Seen::Other), cut);
+        assert!(write.sends_unaccepted_body());
     }
     for write in [
         create(),
@@ -204,6 +205,7 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
     ] {
         assert_eq!(write.failed(cut, Seen::Success), cut);
         assert_eq!(write.refused(), None);
+        assert!(!write.sends_unaccepted_body());
     }
 }
 

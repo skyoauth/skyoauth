@@ -2134,11 +2134,11 @@ pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
         // `ServerWrite::answer`): if it were, it is the same contradiction.
         Ok(Written::Pending(_)) => server_written(
             &flags.write,
-            write.is_short_disable(),
+            &write,
             RemoteError::WriteFailed(ReadFailure::NeverPending),
         )
         .into(),
-        Err(error) => server_written(&flags.write, write.is_short_disable(), error).into(),
+        Err(error) => server_written(&flags.write, &write, error).into(),
     }
 }
 
@@ -2153,6 +2153,20 @@ const SERVER_UNACCEPTED: &str = contradicted!(
     "instance's",
     ""
 );
+
+/// What to do after the unknown outcome of a resource server or tenant
+/// assignment create or full update whose body the service refuses
+/// (`sends_unaccepted_body`) when no 2xx was seen (the answer lost before
+/// its status, or another failure that leaves the outcome unknown): the
+/// service answers such a body 400 and writes nothing, so the body is to be
+/// checked before any write. It names no member of the body (the natural
+/// key a create's reconcile reads may be the member it lacks) and claims
+/// no answer.
+const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
+                            requires, or holds one in a form it refuses or one it does not take; \
+                            the service answers such a body 400 invalid_request and writes \
+                            nothing, so check and correct the body before writing again (run \
+                            again as it is, it would be refused the same way).";
 
 /// [`contradicted!`] for the 202 (pending) status to a resource server
 /// write, which the service applies at once and never queues
@@ -2173,7 +2187,11 @@ const SERVER_PENDING: &str = contradicted!(
 /// means a create committed; its absence, once the request has settled,
 /// means none did. An update or a disable is checked against the stored
 /// revision: a repeat of an applied one is refused (`stale_revision`), so
-/// the resource server's read settles it. A full update replaces five
+/// the resource server's read settles it. A stored revision below
+/// `--expected-revision` means the flag was too high: the service refused
+/// the write (`stale_revision`, its answer lost), and a repeat would be
+/// refused the same way, so the text asks for a fresh write at the stored
+/// revision once the target and its state are checked. A full update replaces five
 /// members, so all five are compared, each as a JSON value, so read with
 /// `--json` (the default output's `\u{..}` escapes are not JSON); an update
 /// that is the short disable
@@ -2193,23 +2211,28 @@ const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'st
             settled!(),
             "read the resource server with remote resource-servers get --json (the same \
              --resource-server): its revision still --expected-revision means the update was not \
-             applied and may be run again; past it, compare its name, allowed_profiles, scopes, \
-             constraint_versions and status with the body sent, each as a JSON value: all five \
-             equal, it holds what \
-             was sent (this write or another committed it): do not run it again; any differing, \
-             another write intervened: review before writing. An update is never gated: no \
-             pending operation is from it, and a repeat of an applied update is refused \
-             (stale_revision), so this read is enough."
+             applied and may be run again; below it, --expected-revision was too high, so the \
+             update was not applied (the service refuses it, stale_revision), but do not simply \
+             run it again: check that --resource-server is the resource server intended, review \
+             its current state and write afresh at its actual revision; past it, compare its \
+             name, allowed_profiles, scopes, constraint_versions and status with the body sent, \
+             each as a JSON value: all five equal, it holds what was sent (this write or another \
+             committed it): do not run it again; any differing, another write intervened: review \
+             before writing. An update is never gated: no pending operation is from it, and a \
+             repeat of an applied update is refused (stale_revision), so this read is enough."
         ),
         ServerWriteFlags::Update { .. } | ServerWriteFlags::Disable { .. } => concat!(
             settled!(),
             "read the resource server with remote resource-servers get (the same \
              --resource-server): its revision still --expected-revision means the disable was not \
-             applied and may be run again; past it and disabled, the write committed (this one \
-             or another): do not run it again; past it otherwise, another write intervened: \
-             review before writing. A disable is never gated: no pending operation is from it, \
-             and a repeat of an applied disable is refused (stale_revision), so this read is \
-             enough."
+             applied and may be run again; below it, --expected-revision was too high, so the \
+             disable was not applied (the service refuses it, stale_revision), but do not simply \
+             run it again: check that --resource-server is the resource server intended, review \
+             its current state and write afresh at its actual revision; past it and disabled, \
+             the write committed (this one or another): do not run it again; past it otherwise, \
+             another write intervened: review before writing. A disable is never gated: no \
+             pending operation is from it, and a repeat of an applied disable is refused \
+             (stale_revision), so this read is enough."
         ),
     }
 }
@@ -2219,11 +2242,12 @@ const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'st
 /// disable) or a `conflict` (a create: a resource server of that audience
 /// exists); exit 5 when it was sent and its outcome is unknown, with the
 /// reads that reconcile it ([`SERVER_PENDING`] for a 202,
-/// [`SERVER_UNACCEPTED`] for a 2xx to a body the service refuses; else
-/// [`server_reconcile`], `short_disable` whether the write sent the short
-/// disable); else 6. No hint repeats an ID or a value, and none is of a
-/// widening: nothing here is acknowledged.
-fn server_written(write: &ServerWriteFlags, short_disable: bool, error: RemoteError) -> Failure {
+/// [`SERVER_UNACCEPTED`] for a 2xx to a body the service refuses,
+/// [`REFUSED_BODY`] for any other unknown outcome of such a body; else
+/// [`server_reconcile`], by whether `sent` is the short disable); else 6.
+/// No hint repeats an ID or a value, and none is of a widening: nothing
+/// here is acknowledged.
+fn server_written(write: &ServerWriteFlags, sent: &ServerWrite, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
     match error {
@@ -2236,7 +2260,12 @@ fn server_written(write: &ServerWriteFlags, short_disable: bool, error: RemoteEr
         _ => {}
     }
     if error.is_unknown() {
-        return Failure::Unknown(message).with_line(server_reconcile(write, short_disable));
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_BODY
+        } else {
+            server_reconcile(write, sent.is_short_disable())
+        };
+        return Failure::Unknown(message).with_line(hint);
     }
     // The restrictions by kind are kept as defence, though no answer the
     // service gives tells them apart (so no test drives them): it answers
@@ -2322,11 +2351,11 @@ pub fn run_assignment_write(flags: &RemoteAssignmentWrite) -> Outcome {
         // contradiction.
         Ok(Written::Pending(_)) => assignment_written(
             &flags.write,
-            write.is_short_disable(),
+            &write,
             RemoteError::WriteFailed(ReadFailure::NeverPending),
         )
         .into(),
-        Err(error) => assignment_written(&flags.write, write.is_short_disable(), error).into(),
+        Err(error) => assignment_written(&flags.write, &write, error).into(),
     }
 }
 
@@ -2363,7 +2392,9 @@ const ASSIGNMENT_PENDING: &str = contradicted!(
 /// assignment of the body's `tenant_id` in the `--resource-server`'s list
 /// means a create committed; its absence, once the request has settled,
 /// means none did. An update or a disable is checked against the stored
-/// revision; a full update replaces four members, so all four are
+/// revision, one below `--expected-revision` read as for a resource server
+/// (not applied, written afresh at the stored revision, never repeated as
+/// it is); a full update replaces four members, so all four are
 /// compared, each as a JSON value, read with `--json`; an update that is
 /// the short disable is reconciled as a disable.
 const fn assignment_reconcile(write: &AssignmentWriteFlags, short_disable: bool) -> &'static str {
@@ -2381,23 +2412,29 @@ const fn assignment_reconcile(write: &AssignmentWriteFlags, short_disable: bool)
             settled!(),
             "read the assignment with remote tenant-assignments get --json (the same \
              --resource-server and --assignment): its revision still --expected-revision means \
-             the update was not applied and may be run again; past it, compare its \
-             allowed_profiles, allowed_scopes, constraint_versions and status with the body \
-             sent, each as a JSON value: all four equal, it holds what was sent (this write or \
-             another committed it): do not run it again; any differing, another write \
-             intervened: review before writing. An update is never gated: no pending operation \
-             is from it, and a repeat of an applied update is refused (stale_revision), so this \
-             read is enough."
+             the update was not applied and may be run again; below it, --expected-revision was \
+             too high, so the update was not applied (the service refuses it, stale_revision), \
+             but do not simply run it again: check that --resource-server and --assignment name \
+             the assignment intended, review its current state and write afresh at its actual \
+             revision; past it, compare its allowed_profiles, allowed_scopes, \
+             constraint_versions and status with the body sent, each as a JSON value: all four \
+             equal, it holds what was sent (this write or another committed it): do not run it \
+             again; any differing, another write intervened: review before writing. An update is \
+             never gated: no pending operation is from it, and a repeat of an applied update is \
+             refused (stale_revision), so this read is enough."
         ),
         AssignmentWriteFlags::Update { .. } | AssignmentWriteFlags::Disable { .. } => concat!(
             settled!(),
             "read the assignment with remote tenant-assignments get (the same --resource-server \
              and --assignment): its revision still --expected-revision means the disable was not \
-             applied and may be run again; past it and disabled, the write committed (this one \
-             or another): do not run it again; past it otherwise, another write intervened: \
-             review before writing. A disable is never gated: no pending operation is from it, \
-             and a repeat of an applied disable is refused (stale_revision), so this read is \
-             enough."
+             applied and may be run again; below it, --expected-revision was too high, so the \
+             disable was not applied (the service refuses it, stale_revision), but do not simply \
+             run it again: check that --resource-server and --assignment name the assignment \
+             intended, review its current state and write afresh at its actual revision; past it \
+             and disabled, the write committed (this one or another): do not run it again; past \
+             it otherwise, another write intervened: review before writing. A disable is never \
+             gated: no pending operation is from it, and a repeat of an applied disable is \
+             refused (stale_revision), so this read is enough."
         ),
     }
 }
@@ -2407,11 +2444,12 @@ const fn assignment_reconcile(write: &AssignmentWriteFlags, short_disable: bool)
 /// disable) or a `conflict` (a create: an assignment of that tenant to the
 /// resource server exists); exit 5 when it was sent and its outcome is
 /// unknown, with the reads that reconcile it ([`ASSIGNMENT_PENDING`],
-/// [`ASSIGNMENT_UNACCEPTED`], else [`assignment_reconcile`]); else 6. No
-/// hint repeats an ID or a value.
+/// [`ASSIGNMENT_UNACCEPTED`], [`REFUSED_BODY`] for another unknown outcome
+/// of a body the service refuses, else [`assignment_reconcile`]); else 6.
+/// No hint repeats an ID or a value.
 fn assignment_written(
     write: &AssignmentWriteFlags,
-    short_disable: bool,
+    sent: &AssignmentWrite,
     error: RemoteError,
 ) -> Failure {
     let name = write.name();
@@ -2426,7 +2464,12 @@ fn assignment_written(
         _ => {}
     }
     if error.is_unknown() {
-        return Failure::Unknown(message).with_line(assignment_reconcile(write, short_disable));
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_BODY
+        } else {
+            assignment_reconcile(write, sent.is_short_disable())
+        };
+        return Failure::Unknown(message).with_line(hint);
     }
     // The restrictions by kind are kept as defence, as a resource server
     // write's: the service answers no `stale_revision` to a create and no

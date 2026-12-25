@@ -208,7 +208,8 @@ fn the_help_shows_the_tenant_assignment_writes() {
         "skyoauth-operator remote tenant-assignments disable CONN\n      \
          --resource-server ID --assignment ID --expected-revision N   (Unix only)",
         "remote tenant-assignments create, update and disable write a tenant\nassignment",
-        "tenant_disabled: the tenant\nis disabled",
+        "tenant_disabled:\nthe tenant is disabled",
+        "as is any other unknown outcome of it (check the file before writing\nagain)",
         "a resource server or tenant\nassignment write: applied;",
         "a credential add, a resource server or\ntenant assignment write) is unknown",
         "tenant-assignments get, with --json for an update",
@@ -624,7 +625,12 @@ mod unix {
     const DISABLE_RECONCILE: &str = "Then read the assignment with remote tenant-assignments get \
                                      (the same --resource-server and --assignment): its revision \
                                      still --expected-revision means the disable was not applied \
-                                     and may be run again; past it and disabled, the write \
+                                     and may be run again; below it, --expected-revision was too \
+                                     high, so the disable was not applied (the service refuses \
+                                     it, stale_revision), but do not simply run it again: check \
+                                     that --resource-server and --assignment name the assignment \
+                                     intended, review its current state and write afresh at its \
+                                     actual revision; past it and disabled, the write \
                                      committed (this one or another): do not run it again; past \
                                      it otherwise, another write intervened: review before \
                                      writing. A disable is never gated: no pending operation is \
@@ -635,7 +641,10 @@ mod unix {
     // with another write's (a resource server's among them); a create's
     // reconcile not by its tenant within the resource server; a full
     // update's reconcile comparing fewer than the four members it replaces,
-    // or naming a read without --json; an update that sends the short
+    // or naming a read without --json; an update's or a disable's reconcile
+    // without the case of a stored revision below --expected-revision (the
+    // write refused, its answer lost: written afresh, never simply run
+    // again); an update that sends the short
     // disable not reconciled as a disable; the settle wait dropped; an
     // operations list or a widening clause added; an answer of another
     // assignment, resource server or state taken, or with other lists or
@@ -662,7 +671,11 @@ mod unix {
                 UPDATE,
                 "Then read the assignment with remote tenant-assignments get --json (the same \
                  --resource-server and --assignment): its revision still --expected-revision \
-                 means the update was not applied and may be run again; past it, compare its \
+                 means the update was not applied and may be run again; below it, \
+                 --expected-revision was too high, so the update was not applied (the service \
+                 refuses it, stale_revision), but do not simply run it again: check that \
+                 --resource-server and --assignment name the assignment intended, review its \
+                 current state and write afresh at its actual revision; past it, compare its \
                  allowed_profiles, allowed_scopes, constraint_versions and status with the body \
                  sent, each as a JSON value: all four equal, it holds what was sent (this write \
                  or another committed it): do not run it again; any differing, another write \
@@ -819,6 +832,58 @@ mod unix {
                 )
             };
             sent(&seen, &start, &sent_body);
+        }
+    }
+
+    /// The reconcile of another unknown outcome of a body the service
+    /// refuses.
+    const REFUSED_BODY: &str = "Reconcile first: this write's body lacks a member the service \
+                                requires, or holds one in a form it refuses or one it does not \
+                                take; the service answers such a body 400 invalid_request and \
+                                writes nothing, so check and correct the body before writing \
+                                again (run again as it is, it would be refused the same way).\n";
+
+    // Mutants: a create (its tenant_id missing) or a full update (its
+    // allowed_scopes missing) whose body the service refuses, its answer
+    // lost before its first byte, given the reconcile of a write the
+    // service may have applied (a create's by the tenant_id it lacks), or
+    // the 2xx contradiction's text, or another exit than 5, or its
+    // transport error dropped; a body the service takes given that hint.
+    #[test]
+    fn a_lost_answer_to_a_body_the_service_refuses_asks_for_the_body() {
+        let without_tenant = CREATE.replace(r#""tenant_id":"ten_a","#, "");
+        let without_scopes = UPDATE.replace(r#""allowed_scopes":["write:all","read","read"],"#, "");
+        for (command, body) in [
+            ("create", without_tenant.as_str()),
+            ("update", without_scopes.as_str()),
+        ] {
+            assert_ne!(body, CREATE);
+            assert_ne!(body, UPDATE);
+            let (printed, seen) = run_at(command, &[], body, INSTANCE, Vec::new());
+            assert_eq!(seen.requests.len(), 2, "{command}");
+            assert_eq!(printed.code, 5, "{command}: {printed:?}");
+            assert!(printed.stdout.is_empty(), "{printed:?}");
+            assert!(
+                printed.stderr.starts_with(&format!(
+                    "skyoauth-operator: remote tenant-assignments {command}: the write was sent, \
+                     but the connection ended before its response was complete\n"
+                )),
+                "{printed:?}"
+            );
+            assert!(printed.stderr.ends_with(REFUSED_BODY), "{printed:?}");
+            for absent in ["2xx", "tenant_id", "remote tenant-assignments list"] {
+                assert!(!printed.stderr.contains(absent), "{absent}: {printed:?}");
+            }
+        }
+        // The bodies the service takes keep their reconcile.
+        for command in ["create", "update"] {
+            let (printed, _) = run(command, &[], Vec::new());
+            assert_eq!(printed.code, 5, "{command}: {printed:?}");
+            assert!(!printed.stderr.contains(REFUSED_BODY), "{printed:?}");
+            assert!(
+                printed.stderr.contains("\nReconcile first: wait"),
+                "{printed:?}"
+            );
         }
     }
 

@@ -194,6 +194,14 @@ impl AssignmentWrite {
         )
     }
 
+    /// Whether the write is a create or full update whose body the service
+    /// refuses before it writes anything (`WorkloadBody::Unaccepted`), as
+    /// [`ServerWrite::sends_unaccepted_body`](super::ServerWrite::sends_unaccepted_body).
+    #[must_use]
+    pub const fn sends_unaccepted_body(&self) -> bool {
+        self.refused().is_some()
+    }
+
     /// The write's request.
     pub(crate) fn request(&self) -> Request {
         let server = &self.server;

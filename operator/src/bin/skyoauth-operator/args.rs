@@ -806,9 +806,10 @@ disable's disabled, an update's the name, status, lists and number of
 constraint_versions sent), else
 exit 5. A create or full update whose file lacks a member the server
 requires, or holds one in another form or one it does not take, is sent
-all the same (its 400 is exit 1), and a 2xx to it is exit 5.
-A 202, whole or failed after its status line,
-contradicts the service: exit 5. The waits are those of cancel and
+all the same (its 400 is exit 1), and a 2xx to it is exit 5, as is
+any other unknown outcome of it, whose message asks for the file to be
+checked before writing again. A 202, whole or failed after its status
+line, contradicts the service: exit 5. The waits are those of cancel and
 reject, the exit codes those of the role binding writes (not_found: no
 such resource server; stale_revision: read it again with remote
 resource-servers get; conflict: a resource server of that audience
@@ -839,16 +840,17 @@ constraint_versions as sent at revision 1, an updated or disabled one the
 --expected-revision (a disable's disabled, an update's the status, lists
 and number of constraint_versions sent), else exit 5; a file the server
 refuses (a member left out, in another form or one it does not take,
-tenant_id on an update) is sent all the same, and a 2xx to it is exit 5.
-The exit codes are those of the role binding writes (not_found: no such
-resource server, assignment of it or tenant; tenant_disabled: the tenant
-is disabled, where only a disable applies; stale_revision: read it again
-with remote tenant-assignments get; conflict: an assignment of that
-tenant to the resource server exists, find it with remote
-tenant-assignments list). Exit 5: wait until the request has settled (a
-minimum, not proof), then read the assignment (update, disable: remote
-tenant-assignments get, with --json for an update, as for a resource
-server) or look for a create among the --resource-server's
+tenant_id on an update) is sent all the same, and a 2xx to it is exit 5,
+as is any other unknown outcome of it (check the file before writing
+again). The exit codes are those of the role binding writes (not_found:
+no such resource server, assignment of it or tenant; tenant_disabled:
+the tenant is disabled, where only a disable applies; stale_revision:
+read it again with remote tenant-assignments get; conflict: an
+assignment of that tenant to the resource server exists, find it with
+remote tenant-assignments list). Exit 5: wait until the request has
+settled (a minimum, not proof), then read the assignment (update,
+disable: remote tenant-assignments get, with --json for an update, as
+for a resource server) or look for a create among the --resource-server's
 assignments by its tenant_id (remote tenant-assignments list, every
 page): a create has no idempotency key, and a repeat after it applied is
 refused (conflict), so run it again only once no assignment of that
