@@ -80,7 +80,10 @@
 //! Two more read the resource servers (S10b-1): `remote resource-servers
 //! list` and `get`; three more write one: `create`, `update` and
 //! `disable`, never gated, the `--body` file (create, update) checked for
-//! JSON syntax and sent as given.
+//! JSON syntax and sent as given. Two more read a resource server's tenant
+//! assignments (S10b-2): `remote tenant-assignments list` and `get`; three
+//! more write one as a resource server is written: `create`, `update` and
+//! `disable`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -189,9 +192,11 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// a role binding write (`remote operator-roles create`, `enable`,
 /// `disable`), a narrowing (`remote operators disable`, `remote
 /// credentials revoke`), an enrollment or a credential add (`remote
-/// operators enroll`, `remote credentials add`) and a resource server write
-/// (`remote resource-servers create`, `update`, `disable`; also any answer
-/// left pending): the next line says what to read before writing again.
+/// operators enroll`, `remote credentials add`), a resource server write
+/// (`remote resource-servers create`, `update`, `disable`) and a tenant
+/// assignment write (`remote tenant-assignments create`, `update`,
+/// `disable`; also any answer left pending): the next line says what to
+/// read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -401,6 +406,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteAssignmentWrite(flags) => cmd_remote_status::run_assignment_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteAssignmentWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -469,6 +482,12 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the resource server write, but its output cannot be written: \
              read the resource servers (remote resource-servers list or get) before writing \
              again",
+        ),
+        // Never pending, as a resource server write.
+        Command::RemoteAssignmentWrite(_) => Some(
+            "the server answered the tenant assignment write, but its output cannot be written: \
+             read the resource server's tenant assignments (remote tenant-assignments list or \
+             get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

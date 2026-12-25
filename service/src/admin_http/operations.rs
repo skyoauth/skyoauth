@@ -801,8 +801,9 @@ mod tests {
     /// toggle of it, an egress allowlist entry and a page of two, a
     /// pending egress allowlist create and enable, an operator, a
     /// credential, two role bindings and a page of each, a pending role
-    /// binding create and enable, and a resource server as a create and as
-    /// the short disable (its `constraint_versions` unrendered) answer it
+    /// binding create and enable, and a resource server and a tenant
+    /// assignment each as a create and as the short disable (its
+    /// `constraint_versions` unrendered) answer it
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -1227,6 +1228,38 @@ mod tests {
             },
         );
         let server = crate::admin_http::objects::ResourceServerObject::from(server);
+        // A tenant assignment as a create answers it (its lists with a
+        // duplicate, stored as sent), then as the short disable answers it
+        // with a `constraint_versions` it cannot render.
+        let assignment = crate::persistence::registry::AudienceTenantAssignment {
+            id: "ata_1".into(),
+            resource_server_id: "rsrv_1".into(),
+            tenant_id: "ten_a".into(),
+            allowed_profiles: vec![
+                crate::persistence::registry::Profile::Wif,
+                crate::persistence::registry::Profile::HumanSession,
+                crate::persistence::registry::Profile::Wif,
+            ],
+            allowed_scopes: vec!["write:all".into(), "read".into(), "read".into()],
+            constraint_versions: vec![
+                serde_json::json!({"v": 2}),
+                serde_json::json!([]),
+                serde_json::json!(-1.5),
+            ],
+            status: Status::Enabled,
+            revision: 1,
+        };
+        let assignment_disabled = crate::admin_http::objects::AssignmentObject::from(
+            crate::persistence::registry::Rendered {
+                row: crate::persistence::registry::AudienceTenantAssignment {
+                    status: Status::Disabled,
+                    revision: 2,
+                    ..assignment.clone()
+                },
+                rendered: false,
+            },
+        );
+        let assignment = crate::admin_http::objects::AssignmentObject::from(assignment);
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1278,6 +1311,11 @@ mod tests {
             (
                 "resource_server_disabled",
                 serde_json::to_string(&server_disabled),
+            ),
+            ("tenant_assignment", serde_json::to_string(&assignment)),
+            (
+                "tenant_assignment_disabled",
+                serde_json::to_string(&assignment_disabled),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");

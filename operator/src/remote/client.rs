@@ -310,13 +310,14 @@ pub enum ReadFailure {
     /// whole: the service refuses such a body (400), so the answer
     /// contradicts it and the outcome is unknown (S9b PR 2b).
     Unaccepted,
-    /// As [`Self::Unaccepted`], for a resource server create or full
-    /// update whose body lacks a member the service requires, holds one in
-    /// a form it refuses or holds one it does not take
-    /// (`service/src/admin_http/resource_servers.rs`, `CreateBody` and
+    /// As [`Self::Unaccepted`], for a resource server or a tenant
+    /// assignment create or full update whose body lacks a member the
+    /// service requires, holds one in a form it refuses or holds one it does
+    /// not take (`service/src/admin_http/resource_servers.rs` and
+    /// `service/src/admin_http/assignments.rs`, `CreateBody` and
     /// `UpdateBody`, each member required, every other one refused): the
     /// service refuses such a body (400), so a 2xx (success) status to it
-    /// contradicts it (S10b-1).
+    /// contradicts it (S10b-1, S10b-2).
     UnacceptedBody,
 }
 

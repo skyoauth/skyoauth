@@ -474,17 +474,19 @@ fn each_message_names_the_flag_and_the_kind() {
 // or (an update's) `expected_revision` taken from the file; the cap not
 // checked; a sent member not taken, its escape not decoded, or one the
 // service does not copy as given taken (`audience` of an update); a list
-// reordered, its duplicates dropped or its escapes not decoded; the short
+// reordered, its duplicates dropped or its escapes not decoded; the
+// versions counted inside an element, or one left uncounted; the short
 // disable taken for a body of another member or another status.
 #[test]
 fn a_resource_server_body_is_sent_as_given_with_its_revision() {
-    let members = r#""name":"a\u0070i","allowed_profiles":["wif","human_cli","wif"],"scopes":["w","r\u0021","w"],"constraint_versions":[{"v":1}],"status":"enabled""#;
+    let members = r#""name":"a\u0070i","allowed_profiles":["wif","human_cli","wif"],"scopes":["w","r\u0021","w"],"constraint_versions":[ {"v":[1,2],"w":{"x":","}} , null,"],"],"status":"enabled""#;
     let file = format!(r#"{{"audience":"https://a.example/x",{members}}}"#);
     let copied = |strings: Sent| {
-        ServerBody::Copied(ServerCopied {
+        WorkloadBody::Copied(WorkloadCopied {
             strings,
             allowed_profiles: ["wif", "human_cli", "wif"].map(str::to_owned).to_vec(),
             scopes: ["w", "r!", "w"].map(str::to_owned).to_vec(),
+            versions: 3,
         })
     };
     let (body, read) = server_create_body(file.as_bytes()).unwrap();
@@ -520,9 +522,9 @@ fn a_resource_server_body_is_sent_as_given_with_its_revision() {
         ("{}", false),
     ] {
         let (_, read) = server_update_body(file.as_bytes(), revision("1").unwrap()).unwrap();
-        assert_eq!(read == ServerBody::ShortDisable, is_short, "{file}");
+        assert_eq!(read == WorkloadBody::ShortDisable, is_short, "{file}");
         if !is_short {
-            assert_eq!(read, ServerBody::Unaccepted, "{file}");
+            assert_eq!(read, WorkloadBody::Unaccepted, "{file}");
         }
     }
     let widening = Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));
@@ -579,30 +581,34 @@ fn a_resource_server_body_the_service_refuses_is_still_sent() {
     let whole = |members: &[&str]| members.join(",");
     assert!(matches!(
         create(&format!("{audience},{}", whole(&rest))),
-        ServerBody::Copied(ServerCopied { ref scopes, ref allowed_profiles, .. })
-            if scopes.is_empty() && allowed_profiles == &["human_session", "wif"]
+        WorkloadBody::Copied(WorkloadCopied { ref scopes, ref allowed_profiles, versions, .. })
+            if scopes.is_empty() && allowed_profiles == &["human_session", "wif"] && versions == 0
     ));
-    assert!(matches!(update(&whole(&rest)), ServerBody::Copied(_)));
+    assert!(matches!(update(&whole(&rest)), WorkloadBody::Copied(_)));
     // Each member left out.
     for index in 0..rest.len() {
         let mut members = rest.to_vec();
         members.remove(index);
         assert_eq!(
             create(&format!("{audience},{}", whole(&members))),
-            ServerBody::Unaccepted,
+            WorkloadBody::Unaccepted,
             "{index}"
         );
-        assert_eq!(update(&whole(&members)), ServerBody::Unaccepted, "{index}");
+        assert_eq!(
+            update(&whole(&members)),
+            WorkloadBody::Unaccepted,
+            "{index}"
+        );
     }
-    assert_eq!(create(&whole(&rest)), ServerBody::Unaccepted);
+    assert_eq!(create(&whole(&rest)), WorkloadBody::Unaccepted);
     // A member the service does not take.
     assert_eq!(
         update(&format!("{audience},{}", whole(&rest))),
-        ServerBody::Unaccepted
+        WorkloadBody::Unaccepted
     );
     assert_eq!(
         create(&format!(r#"{audience},{},"extra":1"#, whole(&rest))),
-        ServerBody::Unaccepted
+        WorkloadBody::Unaccepted
     );
     // Each member in a form the service refuses.
     for (index, refused) in [
@@ -625,19 +631,135 @@ fn a_resource_server_body_the_service_refuses_is_still_sent() {
         members[index] = refused;
         assert_eq!(
             update(&whole(&members)),
-            ServerBody::Unaccepted,
+            WorkloadBody::Unaccepted,
             "{refused}"
         );
         assert_eq!(
             create(&format!("{audience},{}", whole(&members))),
-            ServerBody::Unaccepted,
+            WorkloadBody::Unaccepted,
             "{refused}"
         );
     }
     assert_eq!(
         create(&format!(r#""audience":["x"],{}"#, whole(&rest))),
-        ServerBody::Unaccepted
+        WorkloadBody::Unaccepted
     );
+}
+
+// Mutants: a tenant assignment's body read as a resource server's (its
+// `allowed_scopes` not taken, `scopes` or `name` required, `tenant_id` not
+// copied, or taken in an update); a required member not required (each in
+// turn); a member in a form the service refuses taken; the versions
+// miscounted; the short disable not taken, or taken for another body; the
+// body changed, or the update's revision dropped.
+#[test]
+fn a_tenant_assignment_body_is_read_as_the_service_reads_it() {
+    let tenant = r#""tenant_id":"ten_\u0061""#;
+    let rest = [
+        r#""allowed_profiles":["wif","wif","human_session"]"#,
+        r#""allowed_scopes":["b","a\u0021","b"]"#,
+        r#""constraint_versions":[[1,[2]],{"a":[3,4]}]"#,
+        r#""status":"enabled""#,
+    ];
+    let whole = |members: &[&str]| members.join(",");
+    let copied = |strings: Sent| {
+        WorkloadBody::Copied(WorkloadCopied {
+            strings,
+            allowed_profiles: ["wif", "wif", "human_session"].map(str::to_owned).to_vec(),
+            scopes: ["b", "a!", "b"].map(str::to_owned).to_vec(),
+            versions: 2,
+        })
+    };
+    let create = |members: &str| {
+        let file = format!("{{{members}}}");
+        let (body, read) = assignment_create_body(file.as_bytes()).unwrap();
+        assert_eq!(body, file.as_bytes().to_vec(), "{members}");
+        read
+    };
+    let update = |members: &str| {
+        let file = format!("{{{members}}}");
+        let (body, read) = assignment_update_body(file.as_bytes(), revision("4").unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!(r#"{{{members},"expected_revision":4}}"#),
+            "{members}"
+        );
+        read
+    };
+    assert_eq!(
+        create(&format!("{tenant},{}", whole(&rest))),
+        copied(vec![
+            ("tenant_id", "ten_a".to_owned()),
+            ("status", "enabled".to_owned()),
+        ])
+    );
+    assert_eq!(
+        update(&whole(&rest)),
+        copied(vec![("status", "enabled".to_owned())])
+    );
+    assert_eq!(update(r#""status":"disabled""#), WorkloadBody::ShortDisable);
+    assert_eq!(update(r#""status":"enabled""#), WorkloadBody::Unaccepted);
+    // The immutable `tenant_id` in an update, a create without it.
+    assert_eq!(
+        update(&format!("{tenant},{}", whole(&rest))),
+        WorkloadBody::Unaccepted
+    );
+    assert_eq!(create(&whole(&rest)), WorkloadBody::Unaccepted);
+    // A resource server's members.
+    for (index, refused) in [(1, r#""scopes":["a"]"#), (3, r#""name":"x""#)] {
+        let mut members = rest.to_vec();
+        members[index] = refused;
+        assert_eq!(
+            update(&whole(&members)),
+            WorkloadBody::Unaccepted,
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        create(&format!(r#"{tenant},{},"name":"x""#, whole(&rest))),
+        WorkloadBody::Unaccepted
+    );
+    // Each member left out, then each in a form the service refuses.
+    for index in 0..rest.len() {
+        let mut members = rest.to_vec();
+        members.remove(index);
+        assert_eq!(
+            update(&whole(&members)),
+            WorkloadBody::Unaccepted,
+            "{index}"
+        );
+        assert_eq!(
+            create(&format!("{tenant},{}", whole(&members))),
+            WorkloadBody::Unaccepted,
+            "{index}"
+        );
+    }
+    for (index, refused) in [
+        (0, r#""allowed_profiles":["admin"]"#),
+        (1, r#""allowed_scopes":"read""#),
+        (1, r#""allowed_scopes":[1]"#),
+        (2, r#""constraint_versions":{}"#),
+        (3, r#""status":"Disabled""#),
+    ] {
+        let mut members = rest.to_vec();
+        members[index] = refused;
+        assert_eq!(
+            update(&whole(&members)),
+            WorkloadBody::Unaccepted,
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        create(&format!(r#""tenant_id":1,{}"#, whole(&rest))),
+        WorkloadBody::Unaccepted
+    );
+    // An empty list of versions is none.
+    let mut members = rest.to_vec();
+    members[2] = r#""constraint_versions":[ ]"#;
+    assert!(matches!(
+        update(&whole(&members)),
+        WorkloadBody::Copied(WorkloadCopied { versions: 0, .. })
+    ));
 }
 
 // Mutants: a copied member not taken, or taken from a nested object; a

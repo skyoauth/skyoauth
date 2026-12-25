@@ -145,10 +145,23 @@
 //!   and checked as a trust source's ([`read_body`]). Never gated: the
 //!   answer is the applied resource server ([`Written::Applied`]) only, a
 //!   202 a contradiction (exit 5).
+//! - S10b-2, the tenant assignments of a resource server: its routes
+//!   ([`Request::tenant_assignments_list`], [`Request::tenant_assignment`])
+//!   and their shapes ([`Object::tenant_assignment`],
+//!   [`Page::tenant_assignments`]: the assignment's eight members, its
+//!   `resource_server_id` the one asked for, a page as a resource servers
+//!   page), read by [`read_route`] as the others; and their writes,
+//!   [`write_tenant_assignment`] (`remote tenant-assignments create`,
+//!   `update` and `disable`, an [`AssignmentWrite`]), one connection and
+//!   one rule as [`write_resource_server`]'s. Never gated: the answer is
+//!   the applied assignment ([`Written::Applied`]) only, a 202 a
+//!   contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
 
+#[cfg(unix)]
+mod assignment_write;
 #[cfg(unix)]
 mod body;
 #[cfg(unix)]
@@ -190,6 +203,8 @@ mod source_write;
 #[cfg(unix)]
 mod tls;
 
+#[cfg(unix)]
+pub use assignment_write::{AssignmentVerb, AssignmentWrite, write_tenant_assignment};
 #[cfg(unix)]
 pub use body::{
     BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, MAX_KEYSET_BODY_BYTES, Syntax,

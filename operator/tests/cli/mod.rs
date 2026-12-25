@@ -20,7 +20,9 @@
 //! credential revocation in [`remote_operator_writes`] and the enrollment
 //! and credential add in [`remote_enroll_writes`] (S9b); the resource
 //! server reads and writes in [`remote_resource_servers`] and
-//! [`remote_resource_server_writes`] (S10b-1).
+//! [`remote_resource_server_writes`] (S10b-1); the tenant assignment reads
+//! and writes in [`remote_tenant_assignments`] and
+//! [`remote_tenant_assignment_writes`] (S10b-2).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -45,6 +47,8 @@ mod remote_resource_server_writes;
 mod remote_resource_servers;
 mod remote_role_writes;
 mod remote_source_writes;
+mod remote_tenant_assignment_writes;
+mod remote_tenant_assignments;
 mod sign;
 
 use std::{

@@ -133,18 +133,21 @@ fn each_write_sends_its_route_and_body() {
 // checked (a member more, fewer, out of order, a profile or a scope the
 // column refuses); the lists not compared with the body's (reordered,
 // deduplicated, of another element), or the file's escapes in them not
-// decoded; the versions compared.
+// decoded; the number of versions not compared with the body's.
 #[test]
 fn an_applied_create_is_the_resource_server_sent() {
     let write = create();
     let good = server("rsrv_9", "API", "enabled", "[]", 1);
     assert!(is_applied(&write, 201, &good));
-    // The versions are the service's, as it renders them.
-    let rendered = good.replace(
-        r#""constraint_versions":[]"#,
-        r#""constraint_versions":[1,{"a":[null]}]"#,
-    );
-    assert!(is_applied(&write, 201, &rendered));
+    // The body sends no version: an answer of one or more is not its.
+    for versions in ["[1]", r#"[1,{"a":[null]}]"#, "[[]]"] {
+        let object = server("rsrv_9", "API", "enabled", versions, 1);
+        assert_eq!(
+            write.answer(201, &applied(&object)).err(),
+            Some(SHAPE),
+            "{object}"
+        );
+    }
     for object in other_lists(&good) {
         assert_eq!(
             write.answer(201, &applied(&object)).err(),
@@ -212,6 +215,7 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
         assert_eq!(write.failed(cut, Seen::Success), UNACCEPTED);
         assert_eq!(write.failed(cut, Seen::Pending), UNACCEPTED);
         assert_eq!(write.failed(cut, Seen::Other), cut);
+        assert!(write.sends_unaccepted_body());
     }
     for write in [
         create(),
@@ -222,6 +226,7 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
         assert_eq!(write.failed(cut, Seen::Success), cut);
         assert_eq!(write.contradicted(Seen::Success), None);
         assert_eq!(write.refused(), None);
+        assert!(!write.sends_unaccepted_body());
     }
 }
 
@@ -230,13 +235,25 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
 // `--expected-revision`, or one taken from 0 or past the largest; the
 // short disable's `null` `constraint_versions` refused, or taken from a full
 // replacement; a short disable not held to `disabled`; the update's `name`,
-// `status` or lists not compared with the body's; the short disable's
-// lists compared.
+// `status` or lists not compared with the body's, or its number of
+// versions; a version's own JSON compared (the service renders it again);
+// the short disable's lists or versions compared.
 #[test]
 fn an_applied_update_or_disable_is_the_resource_server_at_its_next_revision() {
     let full = update(UPDATE_FILE);
     let good = server("rsrv_2", "API 2", "disabled", r#"[{"v":1}]"#, 5);
     assert!(is_applied(&full, 200, &good));
+    // One version, as the service renders it again.
+    let rendered = server("rsrv_2", "API 2", "disabled", r#"[{"v":1.0,"w":[]}]"#, 5);
+    assert!(is_applied(&full, 200, &rendered));
+    for versions in ["[]", r#"[{"v":1},{"v":1}]"#] {
+        let object = server("rsrv_2", "API 2", "disabled", versions, 5);
+        assert_eq!(
+            full.answer(200, &applied(&object)).err(),
+            Some(SHAPE),
+            "{object}"
+        );
+    }
     for object in other_lists(&good) {
         assert_eq!(
             full.answer(200, &applied(&object)).err(),
@@ -263,7 +280,7 @@ fn an_applied_update_or_disable_is_the_resource_server_at_its_next_revision() {
     // a disabled resource server, its versions an array or `null`.
     let short = update(br#" {"status":"disabled"} "#);
     for write in [disable(), short] {
-        for versions in ["[]", "null", r#"[{"v":1}]"#] {
+        for versions in ["[]", "null", r#"[{"v":1}]"#, "[1,2,3]"] {
             let object = server("rsrv_2", "any", "disabled", versions, 5);
             assert!(is_applied(&write, 200, &object), "{object}");
             assert!(is_applied(&write, 200, &listed(&object, "[]", "[]")));

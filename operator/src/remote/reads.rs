@@ -69,12 +69,19 @@
 //!   values, or `null` for a stored value the service cannot render),
 //!   `status` and `revision` (an integer of at least 1). It names no
 //!   tenant: a resource server is the instance's.
+//! - A tenant assignment (S10b-2): `id`, `resource_server_id` (the
+//!   resource server asked for) and `tenant_id` (each 1 to
+//!   [`MAX_ID_BYTES`] bytes), `allowed_profiles` and `allowed_scopes` (as a
+//!   resource server's `allowed_profiles` and `scopes`),
+//!   `constraint_versions` (as a resource server's), `status` and
+//!   `revision` (an integer of at least 1).
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
 //!   "next":...}`, `{"credentials":[...],"next":...}`,
-//!   `{"operator_roles":[...],"next":...}` or
-//!   `{"resource_servers":[...],"next":...}`,
+//!   `{"operator_roles":[...],"next":...}`,
+//!   `{"resource_servers":[...],"next":...}` or
+//!   `{"tenant_assignments":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -310,6 +317,24 @@ const RESOURCE_SERVER: [(&str, Kind); 8] = [
     ("revision", Kind::Positive),
 ];
 
+/// The tenant assignment object's members (`service/src/admin_http/objects.rs`,
+/// `AssignmentObject`; `service/migrations/0003_resource_servers.sql`
+/// l.105-127): its `resource_server_id` and `tenant_id` each a stored row's
+/// ID (non-empty, at most [`MAX_ID_BYTES`] bytes), and its
+/// `constraint_versions` an array, or `null` where the service cannot
+/// render the stored value (a read, and the short disable's answer), as a
+/// resource server's.
+const TENANT_ASSIGNMENT: [(&str, Kind); 8] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("resource_server_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("allowed_profiles", Kind::Profiles),
+    ("allowed_scopes", Kind::Scopes),
+    ("constraint_versions", Kind::ArrayOrNull),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
 /// The stored credential profile names: the domain
 /// `skyoauth_profile_list` (`service/migrations/0003_resource_servers.sql`
 /// l.35-39).
@@ -398,6 +423,10 @@ const CREDENTIALS: &str = "credentials";
 const OPERATOR_ROLES: &str = "operator_roles";
 /// The name of the resource servers page's array.
 const RESOURCE_SERVERS: &str = "resource_servers";
+/// The name of a resource server's tenant assignments page's array.
+const TENANT_ASSIGNMENTS: &str = "tenant_assignments";
+/// The member that names a tenant assignment's resource server.
+const RESOURCE_SERVER_ID: &str = "resource_server_id";
 /// The member that names a credential's operator.
 const ADMIN_ID: &str = "admin_id";
 /// The name of a page's cursor.
@@ -556,6 +585,24 @@ impl Object {
         one(body, &RESOURCE_SERVER, &[], server, |_| true)
     }
 
+    /// The tenant assignment `assignment` of the resource server `server`,
+    /// from the body of
+    /// `GET /admin/v1/resource-servers/{rs}/tenant-assignments/{assignment}`:
+    /// its `resource_server_id` the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that assignment's object.
+    pub fn tenant_assignment(
+        body: &[u8],
+        server: &PathValue,
+        assignment: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        one(body, &TENANT_ASSIGNMENT, &pinned, assignment, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -656,6 +703,14 @@ impl Object {
     /// [`super::resource_server_write`]); checked borrowed.
     pub(crate) fn is_resource_server(value: &Value) -> bool {
         matches!(value, Value::Object(members) if fits(members, &RESOURCE_SERVER, &[]))
+    }
+
+    /// Whether `value` is a tenant assignment object of the resource server
+    /// `server`, as a `get` reads one (a tenant assignment write's applied
+    /// `object`, [`super::assignment_write`]); checked borrowed.
+    pub(crate) fn is_tenant_assignment(value: &Value, server: &PathValue) -> bool {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        matches!(value, Value::Object(members) if fits(members, &TENANT_ASSIGNMENT, &pinned))
     }
 
     /// The object's `id`, its first member.
@@ -813,9 +868,31 @@ impl Page {
         })
     }
 
+    /// A page of the tenant assignments of the resource server `server`
+    /// after the cursor `after`, from the body of
+    /// `GET /admin/v1/resource-servers/{rs}/tenant-assignments`: each of
+    /// that resource server (its `resource_server_id`), with a resource
+    /// servers page's rule (`advances`; the service lists the server's
+    /// assignments `id > after` by ID, byte-wise, and sets `next` to the
+    /// last ID exactly when one of them follows it).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn tenant_assignments(
+        body: &[u8],
+        server: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(RESOURCE_SERVER_ID, &text(server))];
+        let shape = &TENANT_ASSIGNMENT;
+        advancing(body, TENANT_ASSIGNMENTS, shape, &pinned, after, |_| true)
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
-    /// `egress_allowlist`, `operators`, `credentials`, `operator_roles` or
-    /// `resource_servers`.
+    /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
+    /// `resource_servers` or `tenant_assignments`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
