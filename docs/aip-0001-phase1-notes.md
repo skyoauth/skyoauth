@@ -328,6 +328,7 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-25 19:45: assigned next M1a work: CODING D6d (audit sink change handover),
   TEST over-the-wire M1a journeys (M1a-1 first).
+- 12-25 21:40: merged #511 (M1a-1 over the wire) and #512 (D6d sink handover); vicaya reviewed neither. D6 done. Next: CODING M1a-1 stale docs; TEST next over-the-wire journey (M1a-2).
 
 ## Environment facts
 
