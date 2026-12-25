@@ -1884,16 +1884,17 @@ fn read_action(body: &str, server: &str, action: &str) -> Result<Object, RemoteE
 /// destination's column checks (not empty, at most 2048 bytes, no
 /// whitespace or control character), `required_scopes` the scope tokens the
 /// column takes, `accepted_profiles` the stored profile names,
-/// `required_resource_dimensions` non-empty strings, `live_check_required`
+/// `required_resource_dimensions` non-empty strings without a NUL (which no
+/// `jsonb` string holds), `live_check_required`
 /// a boolean, `status` `enabled` or `disabled`, `revision` an integer of at
 /// least 1, no member `null`; a get's `id` the `--action` and its
 /// `resource_server_id` the `--resource-server`.
 // Mutants: a member's name, place or type not checked, or the count (a
 // tenant assignment's members taken); a scope, a profile or a dimension
-// the column refuses taken; `live_check_required` other than a boolean
-// taken; an `action_name` the column refuses taken; any member `null`
-// taken; the `id` or the `resource_server_id` not compared with the one
-// asked for.
+// the column refuses taken (a dimension with a NUL among them);
+// `live_check_required` other than a boolean taken; an `action_name` the
+// column refuses taken; any member `null` taken; the `id` or the
+// `resource_server_id` not compared with the one asked for.
 #[test]
 fn an_action_is_exactly_its_shape() {
     let good = action("act_1");
@@ -1931,6 +1932,9 @@ fn an_action_is_exactly_its_shape() {
         with(&good, r#""read""#, r#""a b""#),
         with(&good, r#""read""#, r#""""#),
         with(&good, r#"["region"]"#, r#"["region",""]"#),
+        // A NUL, which no `jsonb` string holds, escaped as JSON writes it.
+        with(&good, r#"["region"]"#, r#"["region","a\u0000b"]"#),
+        with(&good, r#"["region"]"#, r#"["\u0000"]"#),
         with(&good, r#"["region"]"#, r#"["region",1]"#),
         with(&good, r#"["region"]"#, "null"),
         with(&good, r#"["read"]"#, "null"),

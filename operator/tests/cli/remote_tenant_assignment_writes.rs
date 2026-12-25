@@ -659,12 +659,13 @@ mod unix {
                 "create",
                 CREATE,
                 "Then find the assignment by this body's tenant_id in remote tenant-assignments \
-                 list (the same --resource-server), every page: a tenant has at most one \
-                 assignment to a resource server, and its tenant_id never changes, so an \
-                 assignment of that tenant means a create committed (this one or another \
-                 write's; its other values may have changed since): do not run it again; none \
-                 means no create of it committed, and it may be run again. A create is never \
-                 gated: no pending operation is from it.\n",
+                 list --json (the same --resource-server), every page, comparing each tenant_id \
+                 with the body's as a JSON value (the default output's escapes are not JSON): a \
+                 tenant has at most one assignment to a resource server, and its tenant_id never \
+                 changes, so an assignment of that tenant means a create committed (this one or \
+                 another write's; its other values may have changed since): do not run it again; \
+                 none means no create of it committed, and it may be run again. A create is \
+                 never gated: no pending operation is from it.\n",
             ),
             (
                 "update",

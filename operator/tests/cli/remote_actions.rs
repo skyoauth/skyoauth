@@ -345,8 +345,8 @@ mod unix {
 
     // Mutants: a member's check dropped or loosened (its name, its order,
     // the count, an empty or spaced `action_name`, a profile or a status
-    // outside their names, a scope with a space, an empty dimension,
-    // `live_check_required` not a boolean, a revision of 0, an empty ID);
+    // outside their names, a scope with a space, an empty dimension or one
+    // with a NUL, `live_check_required` not a boolean, a revision of 0, an empty ID);
     // an action of another resource server taken; a get's `id` not
     // compared with `--action`; a page's IDs not increasing, at or below
     // `--after`, or its `next` not its last ID (an empty page's included);
@@ -374,6 +374,11 @@ mod unix {
             swap(
                 r#""required_resource_dimensions":[]"#,
                 r#""required_resource_dimensions":null"#,
+            ),
+            // A NUL, which no `jsonb` string holds.
+            swap(
+                r#""required_resource_dimensions":[]"#,
+                r#""required_resource_dimensions":["a\u0000b"]"#,
             ),
             swap(
                 r#""live_check_required":false"#,

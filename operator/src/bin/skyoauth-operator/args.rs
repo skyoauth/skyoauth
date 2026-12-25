@@ -840,7 +840,8 @@ the request has settled (a minimum, not proof), then read the resource
 server (update, disable: remote resource-servers get, with --json to
 compare an update's members with the body as JSON values) or look for a
 create among the resource servers by its audience (remote
-resource-servers list, every page): a create has no idempotency key, and
+resource-servers list --json, every page, the audience compared as a JSON
+value): a create has no idempotency key, and
 a repeat after it applied is refused (conflict), so run it again only
 once no resource server of that audience exists.
 
@@ -873,8 +874,9 @@ remote tenant-assignments list). Exit 5: wait until the request has
 settled (a minimum, not proof), then read the assignment (update,
 disable: remote tenant-assignments get, with --json for an update, as
 for a resource server) or look for a create among the --resource-server's
-assignments by its tenant_id (remote tenant-assignments list, every
-page): a create has no idempotency key, and a repeat after it applied is
+assignments by its tenant_id (remote tenant-assignments list --json,
+every page, as for a resource server): a create has no idempotency key,
+and a repeat after it applied is
 refused (conflict), so run it again only once no assignment of that
 tenant to the resource server exists.
 
@@ -886,7 +888,8 @@ to --action with \"expected_revision\":N appended (PATCH, a full replace of
 required_scopes, accepted_profiles, required_resource_dimensions,
 live_check_required and status). There is no disable: the service has no
 short disable of an action, so an action is disabled by an update whose
-file holds all five members, status \"disabled\". --body,
+file holds all five members: status \"disabled\", and the other four at
+their current values, as remote actions get --json shows them. --body,
 --expected-revision, the gate (none), the waits and the answer are as for
 a resource server write: a created action must be of the
 --resource-server and have the action_name, status,
@@ -896,8 +899,11 @@ an updated one the --action of the --resource-server at the revision
 after --expected-revision with the status, live_check_required and lists
 sent, else exit 5; a file the server refuses (a member left out, in
 another form or one it does not take, action_name on an update, the
-status alone) is sent all the same, and a 2xx to it is exit 5, as is any
-other unknown outcome of it (check the file before writing again). The
+status alone, or a value its database refuses: an action_name with a
+space or a control character or over 2048 bytes, a scope outside the
+scope syntax, an empty dimension) is sent all the same, and a 2xx to it
+is exit 5, as is any other unknown outcome of it (check the file before
+writing again). The
 exit codes are those of the role binding writes (not_found: no such
 resource server or action of it; stale_revision: read it again with
 remote actions get; conflict: an action of that action_name exists on the
@@ -905,7 +911,8 @@ resource server, find it with remote actions list). Exit 5: wait until
 the request has settled (a minimum, not proof), then read the action
 (update: remote actions get --json, to compare its members with the body
 as JSON values) or look for a create among the --resource-server's actions
-by its action_name (remote actions list, every page): a create has no
+by its action_name (remote actions list --json, every page, as for a
+resource server): a create has no
 idempotency key, and a repeat after it applied is refused (conflict), so
 run it again only once no action of that action_name exists on the
 resource server.

@@ -773,7 +773,9 @@ way (create and update the `--body` file: a create's takes the
 `live_check_required` and `status`; update an `--action` at an
 `--expected-revision`), with the same exit codes; there is no `disable`,
 since the service serves no short disable of an action: an update whose
-body has the `status` `disabled` disables it. Two narrowings (Unix
+body has the `status` `disabled` disables it, and that body must hold the
+other four members at their current values, as `remote actions get
+--json` shows them (an update replaces all five). Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither

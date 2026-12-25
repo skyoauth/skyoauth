@@ -216,8 +216,13 @@ fn the_help_shows_the_action_writes() {
         "remote actions create and update write an action of --resource-server\n(required; a \
          create's action_name is a member of its body, not a flag)",
         "There is no disable: the service has no\nshort disable of an action",
-        "status alone) is sent all the same, and a 2xx to it is exit 5, as is any\nother unknown \
-         outcome of it (check the file before writing again).",
+        "file holds all five members: status \"disabled\", and the other four at\ntheir current \
+         values, as remote actions get --json shows them.",
+        "status alone, or a value its database refuses: an action_name with a\nspace or a \
+         control character or over 2048 bytes, a scope outside the\nscope syntax, an empty \
+         dimension) is sent all the same, and a 2xx to it\nis exit 5, as is any other unknown \
+         outcome of it (check the file before\nwriting again).",
+        "(remote actions list --json, every page, as for a\nresource server)",
         "a resource server, tenant\nassignment or action write: applied;",
         "a resource server,\ntenant assignment or action write) is unknown",
         "(update: remote actions get --json, to compare its members with the body\nas JSON \
@@ -659,12 +664,14 @@ mod unix {
             (
                 "create",
                 CREATE,
-                "Then find the action by this body's action_name in remote actions list (the \
-                 same --resource-server), every page: an action_name is unique on its resource \
-                 server and never changes, so an action of that name means a create committed \
-                 (this one or another write's; its other values may have changed since): do not \
-                 run it again; none means no create of it committed, and it may be run again. A \
-                 create is never gated: no pending operation is from it.\n",
+                "Then find the action by this body's action_name in remote actions list --json \
+                 (the same --resource-server), every page, comparing each action_name with the \
+                 body's as a JSON value (the default output's escapes are not JSON): an \
+                 action_name is unique on its resource server and never changes, so an action \
+                 of that name means a create committed (this one or another write's; its other \
+                 values may have changed since): do not run it again; none means no create of it \
+                 committed, and it may be run again. A create is never gated: no pending \
+                 operation is from it.\n",
             ),
             ("update", UPDATE, UPDATE_RECONCILE),
             ("update", disabling.as_str(), UPDATE_RECONCILE),
@@ -768,19 +775,24 @@ mod unix {
                               queued before any retry.";
 
     // Mutants: a create or full update whose body the service refuses (a
-    // member missing, `action_name` on an update, the status alone) not
-    // sent as given, or its 400 not exit 1; a 2xx (success) to it printed
-    // as applied, or given another write's reconcile.
+    // member missing, `action_name` on an update, the status alone, a
+    // value the database refuses) not sent as given, or its 400 not exit
+    // 1; a 2xx (success) to it printed as applied, or given another write's
+    // reconcile.
     #[test]
     fn a_success_to_a_body_the_service_refuses_is_exit_5() {
         let without_scopes =
             CREATE.replace(r#""required_scopes":["write:all","read","read"],"#, "");
         let status_alone = r#"{"status":"disabled"}"#;
         let with_name = UPDATE.replacen('{', r#"{"action_name":"invoices.read","#, 1);
+        let spaced_name = CREATE.replace(r#""invoices.read\"é""#, r#""invoices read""#);
+        let spaced_scope = UPDATE.replace(r#"["write:all","read","read"]"#, r#"["a b"]"#);
         for (command, body, answer) in [
             ("create", without_scopes.as_str(), created()),
             ("update", status_alone, updated()),
             ("update", with_name.as_str(), updated()),
+            ("create", spaced_name.as_str(), created()),
+            ("update", spaced_scope.as_str(), updated()),
             ("update", status_alone, response("202 Accepted", "{}")),
         ] {
             let (printed, seen) = run_at(command, &[], body, INSTANCE, answer);
@@ -829,10 +841,12 @@ mod unix {
                                 again (run again as it is, it would be refused the same way).\n";
 
     // Mutants: a create (its action_name missing) or a full update (its
-    // required_scopes missing, or the status alone) whose body the service
-    // refuses, its answer lost before its first byte, given the reconcile
-    // of a write the service may have applied (a create's by the
-    // action_name it lacks), or the 2xx contradiction's text, or another
+    // required_scopes missing, or the status alone), or one whose value the
+    // database refuses (a scope or an action_name with a space, an
+    // action_name over 2048 bytes, an empty dimension), whose body the
+    // service refuses, its answer lost before its first byte, given the
+    // reconcile of a write the service may have applied (a create's by the
+    // action_name it lacks or holds), or the 2xx contradiction's text, or another
     // exit than 5, or its transport error dropped; a body the service takes
     // given that hint.
     #[test]
@@ -840,10 +854,23 @@ mod unix {
         let without_name = CREATE.replace(r#""action_name":"invoices.read\"é","#, "");
         let without_scopes =
             UPDATE.replace(r#""required_scopes":["write:all","read","read"],"#, "");
+        // Bodies of the route's shape whose values the database refuses.
+        let spaced_scope =
+            CREATE.replace(r#"["write:all","read","read"]"#, r#"["write:all","a b"]"#);
+        let spaced_name = CREATE.replace(r#""invoices.read\"é""#, r#""invoices read""#);
+        let long_name = CREATE.replace(
+            r#""invoices.read\"é""#,
+            &format!(r#""{}""#, "a".repeat(2049)),
+        );
+        let empty_dimension = UPDATE.replace(r#"["tenant","region","tenant"]"#, r#"["tenant",""]"#);
         for (command, body) in [
             ("create", without_name.as_str()),
             ("update", without_scopes.as_str()),
             ("update", r#"{"status":"disabled"}"#),
+            ("create", spaced_scope.as_str()),
+            ("create", spaced_name.as_str()),
+            ("create", long_name.as_str()),
+            ("update", empty_dimension.as_str()),
         ] {
             // A create's file without its action_name is the update's.
             assert_ne!(body, if command == "create" { CREATE } else { UPDATE });

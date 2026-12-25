@@ -767,7 +767,10 @@ fn a_tenant_assignment_body_is_read_as_the_service_reads_it() {
 // copied, or taken in an update); a required member not required (each in
 // turn); a member in a form the service refuses taken (a profile not
 // stored, a list not of strings, `live_check_required` not a JSON boolean,
-// a status not stored); a list's escapes not decoded, its order or
+// a status not stored); a value the table refuses taken (a scope not a
+// scope token, an empty dimension, an action_name empty, over 2048 bytes
+// or with whitespace or a control character), or a bound off by one; a
+// list's escapes not decoded, its order or
 // duplicates not kept; `live_check_required` not taken as sent; a short
 // disable taken, which the service does not have for an action; the body
 // changed, or the update's revision dropped.
@@ -926,6 +929,91 @@ fn an_action_body_is_read_as_the_service_reads_it() {
                 .collect(),
             live_check_required: true,
         })
+    );
+    // The values the table refuses (`resource_action` and its list domains,
+    // `0003`), which the service answers 400: a scope outside the scope
+    // syntax, an empty dimension; for a create also an action_name that is
+    // empty, holds whitespace or a control character, or is over 2048
+    // bytes. Each bound is taken at its limit.
+    for (index, refused) in [
+        (0, r#""required_scopes":["read","a b"]"#),
+        (0, r#""required_scopes":[""]"#),
+        (0, r#""required_scopes":["a\"b"]"#),
+        (0, r#""required_scopes":["a\\b"]"#),
+        (0, r#""required_scopes":["\u00e9"]"#),
+        (2, r#""required_resource_dimensions":["region",""]"#),
+    ] {
+        let mut members = rest.to_vec();
+        members[index] = refused;
+        assert_eq!(
+            update(&whole(&members)),
+            ActionBody::Unaccepted,
+            "{refused}"
+        );
+        assert_eq!(
+            create(&format!("{name},{}", whole(&members))),
+            ActionBody::Unaccepted,
+            "{refused}"
+        );
+    }
+    let longest = "a".repeat(2048);
+    let too_long = "a".repeat(2049);
+    for (action_name, taken) in [
+        (longest.as_str(), true),
+        ("x\u{e9}y", true),
+        ("~!\\\"", true),
+        (too_long.as_str(), false),
+        ("", false),
+        ("a b", false),
+        ("a\\tb", false),
+        ("a\\u007fb", false),
+        ("a\\u0085b", false),
+    ] {
+        let read = create(&format!(
+            r#""action_name":"{action_name}",{}"#,
+            whole(&rest)
+        ));
+        assert_eq!(
+            matches!(read, ActionBody::Copied(_)),
+            taken,
+            "{action_name}"
+        );
+    }
+}
+
+// Mutants: an action create's or update's cap raised (the keyset create's
+// taken for it, or off by one) or not checked; an update's checked on the
+// file alone.
+#[test]
+fn an_action_body_is_at_most_64_kib() {
+    // A file of `size` bytes: `{"a":"xx..x"}`.
+    let file = |size: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8)).into_bytes();
+    let whole = file(MAX_BODY_BYTES);
+    assert_eq!(
+        action_create_body(&whole).map(|(body, _)| body),
+        Ok(whole.clone())
+    );
+    let over = file(MAX_BODY_BYTES + 1);
+    let file_too_large = Err(BodyError::FileTooLarge(MAX_BODY_BYTES));
+    assert_eq!(
+        action_create_body(&over).map(|(body, _)| body),
+        file_too_large
+    );
+    let at_7 = revision("7").unwrap();
+    assert_eq!(
+        action_update_body(&over, at_7).map(|(body, _)| body),
+        file_too_large
+    );
+    // At its cap, the update's `expected_revision` pushes it over.
+    assert_eq!(
+        action_update_body(&whole, at_7).map(|(body, _)| body),
+        Err(BodyError::TooLarge(MAX_BODY_BYTES))
+    );
+    let member = ",\"expected_revision\":7";
+    let fits = file(MAX_BODY_BYTES - member.len());
+    assert_eq!(
+        action_update_body(&fits, at_7).map(|(body, _)| body.len()),
+        Ok(MAX_BODY_BYTES)
     );
 }
 

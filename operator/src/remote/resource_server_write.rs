@@ -321,7 +321,25 @@ impl ServerWrite {
 /// scopes (the member `scopes`) each the list sent, element for element, in
 /// order, and `constraint_versions` an array of as many elements as sent.
 pub(super) fn holds(value: &Value, copied: &WorkloadCopied, scopes: &str) -> bool {
-    let list = |name: &str, sent: &[String]| match value.member(name) {
+    copied
+        .strings
+        .iter()
+        .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
+        && holds_list(value, "allowed_profiles", &copied.allowed_profiles)
+        && holds_list(value, scopes, &copied.scopes)
+        && matches!(
+            value.member("constraint_versions"),
+            Some(Value::Array(versions)) if versions.len() == copied.versions
+        )
+}
+
+/// Whether the member `name` of the object `value` is the list of strings
+/// `sent`, element for element, in order, with as many elements (so with
+/// the same duplicates): how an applied resource server, tenant assignment
+/// ([`holds`]) or action (`super::action_write`) is checked against each
+/// list its body sent, which the service stores as given.
+pub(super) fn holds_list(value: &Value, name: &str, sent: &[String]) -> bool {
+    match value.member(name) {
         Some(Value::Array(items)) => {
             items.len() == sent.len()
                 && items
@@ -330,17 +348,7 @@ pub(super) fn holds(value: &Value, copied: &WorkloadCopied, scopes: &str) -> boo
                     .all(|(item, sent)| matches!(item, Value::String(item) if item == sent))
         }
         _ => false,
-    };
-    copied
-        .strings
-        .iter()
-        .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
-        && list("allowed_profiles", &copied.allowed_profiles)
-        && list(scopes, &copied.scopes)
-        && matches!(
-            value.member("constraint_versions"),
-            Some(Value::Array(versions)) if versions.len() == copied.versions
-        )
+    }
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then

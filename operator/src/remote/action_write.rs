@@ -34,7 +34,8 @@
 //! write may have been applied. A create or update whose body the service
 //! refuses ([`ActionBody::Unaccepted`]: a member it requires left out or in
 //! another form, or one it does not take, `{"status":"disabled"}` alone
-//! included) is still sent, the service's 400 the caller's answer; any 2xx
+//! included, or a value its table refuses, such as a scope with a space)
+//! is still sent, the service's 400 the caller's answer; any 2xx
 //! (success) status to it, whole or failed after it, is exit 5 of
 //! [`ReadFailure::UnacceptedBody`]. The 202 (pending) status to any other,
 //! whole or failed after it, is exit 5 of [`ReadFailure::NeverPending`]:
@@ -51,6 +52,7 @@ use super::{
     http::{Request, Seen},
     json::Value,
     reads::Object,
+    resource_server_write::holds_list,
     source_write::{Written, classified, is_integer, stored_successor, text},
 };
 
@@ -235,24 +237,15 @@ impl ActionWrite {
 }
 
 /// Whether the action `value` holds what the body sent that the service
-/// copies (`copied`): each string member, each list the list sent, element
-/// for element, in order, and `live_check_required` the boolean sent.
+/// copies (`copied`): each string member, each list the list sent
+/// ([`holds_list`]: element for element, in order), and
+/// `live_check_required` the boolean sent.
 fn holds(value: &Value, copied: &ActionCopied) -> bool {
-    let list = |name: &str, sent: &[String]| match value.member(name) {
-        Some(Value::Array(items)) => {
-            items.len() == sent.len()
-                && items
-                    .iter()
-                    .zip(sent)
-                    .all(|(item, sent)| matches!(item, Value::String(item) if item == sent))
-        }
-        _ => false,
-    };
     copied
         .strings
         .iter()
         .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
-        && copied.lists.iter().all(|(name, sent)| list(name, sent))
+        && (copied.lists.iter()).all(|(name, sent)| holds_list(value, name, sent))
         && value.member("live_check_required") == Some(&Value::Bool(copied.live_check_required))
 }
 

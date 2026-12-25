@@ -645,11 +645,12 @@ mod unix {
                 "create",
                 CREATE,
                 "Then find the resource server by this body's audience in remote resource-servers \
-                 list, every page: an audience is unique and never changes, so a resource server \
-                 of that audience means a create committed (this one or another write's; its \
-                 other values may have changed since): do not run it again; none means no create \
-                 of it committed, and it may be run again. A create is never gated: no pending \
-                 operation is from it.\n",
+                 list --json, every page, comparing each audience with the body's as a JSON value \
+                 (the default output's escapes are not JSON): an audience is unique and never \
+                 changes, so a resource server of that audience means a create committed (this \
+                 one or another write's; its other values may have changed since): do not run it \
+                 again; none means no create of it committed, and it may be run again. A create \
+                 is never gated: no pending operation is from it.\n",
             ),
             (
                 "update",

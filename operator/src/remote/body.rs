@@ -549,9 +549,10 @@ pub(crate) enum ActionBody {
     /// writes ([`ActionCopied`]).
     Copied(ActionCopied),
     /// A body the service refuses before it writes anything (400
-    /// `invalid_request`, its schema): a member it requires left out or
-    /// held in another form, or a member it does not take. It is sent all
-    /// the same: the service's 400 is the caller's answer.
+    /// `invalid_request`, its schema or a database check): a member it
+    /// requires left out or held in another form, a member it does not
+    /// take, or a value the table refuses. It is sent all the same: the
+    /// service's 400 is the caller's answer.
     Unaccepted,
 }
 
@@ -606,9 +607,14 @@ pub(crate) fn action_update_body(
 /// (its `status` reader), each list of [`ACTION_LISTS`] an array of
 /// strings, `accepted_profiles`' each a stored profile name (its
 /// `stored_list` reader), and `live_check_required` `true` or `false`;
-/// else [`ActionBody::Unaccepted`]. The values the database refuses (an
-/// empty name, a scope that is not a token, an empty dimension) are the
-/// service's to check.
+/// and each value one the table takes (`service/migrations/
+/// 0003_resource_servers.sql`, `resource_action` and its list domains,
+/// whose refusal the service answers 400): `action_name` not empty, at
+/// most 2048 bytes and without whitespace or a control character
+/// ([`reads::is_destination`]), each scope a scope token
+/// ([`reads::is_scope_token`]), each dimension not empty
+/// ([`reads::is_name`]; a NUL the syntax check refuses before); else
+/// [`ActionBody::Unaccepted`].
 fn action_body(file: &[u8], members: &Members, names: &[&'static str]) -> ActionBody {
     action_copied(file, members, names).map_or(ActionBody::Unaccepted, ActionBody::Copied)
 }
@@ -628,18 +634,23 @@ fn action_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opti
     let status = strings.iter().find(|(name, _)| *name == "status");
     if strings.len() != wanted.len()
         || !status.is_some_and(|(_, status)| matches!(status.as_str(), "enabled" | "disabled"))
+        || !(strings.iter())
+            .all(|(name, text)| *name != "action_name" || reads::is_destination(text))
     {
         return None;
     }
     let mut lists = Vec::new();
     for name in ACTION_LISTS {
-        lists.push((name, string_array(value(name))?));
-    }
-    let profiles = lists.iter().find(|(name, _)| *name == "accepted_profiles");
-    if !profiles.is_some_and(|(_, profiles)| {
-        (profiles.iter()).all(|profile| reads::PROFILES.contains(&profile.as_str()))
-    }) {
-        return None;
+        let list = string_array(value(name))?;
+        let stored: fn(&str) -> bool = match name {
+            "required_scopes" => reads::is_scope_token,
+            "accepted_profiles" => |profile| reads::PROFILES.contains(&profile),
+            _ => reads::is_name,
+        };
+        if !list.iter().all(|element| stored(element)) {
+            return None;
+        }
+        lists.push((name, list));
     }
     let live_check_required = match value("live_check_required") {
         b"true" => true,

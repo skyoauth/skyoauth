@@ -2201,28 +2201,31 @@ const SERVER_PENDING: &str = contradicted!(
 /// gated, so none is queued and no operations list is needed. A create's
 /// `audience` is unique and immutable (public-api API-163, the natural key
 /// of a lost create), so a resource server of that audience in the list
-/// means a create committed; its absence, once the request has settled,
-/// means none did. An update or a disable is checked against the stored
-/// revision: a repeat of an applied one is refused (`stale_revision`), so
-/// the resource server's read settles it. A stored revision below
-/// `--expected-revision` means the flag was too high: the service refused
-/// the write (`stale_revision`, its answer lost), and a repeat would be
-/// refused the same way, so the text asks for a fresh write at the stored
-/// revision once the target and its state are checked. A full update replaces five
-/// members, so all five are compared, each as a JSON value, so read with
-/// `--json` (the default output's `\u{..}` escapes are not JSON); an update
-/// that is the short disable
-/// (`short_disable`, [`ServerWrite::is_short_disable`]) sends no name or
-/// list, so it is reconciled as a disable.
+/// (read with `--json` and compared as a JSON value: the default output
+/// escapes characters outside printable ASCII) means a create committed;
+/// its absence, once the request has settled, means none did. An update or
+/// a disable is checked against the stored revision: a repeat of an
+/// applied one is refused (`stale_revision`), so the resource server's
+/// read settles it. A stored revision below `--expected-revision` means the
+/// flag was too high: the service refused the write (`stale_revision`, its
+/// answer lost), and a repeat would be refused the same way, so the text
+/// asks for a fresh write at the stored revision once the target and its
+/// state are checked. A full update replaces five members, so all five are
+/// compared, each as a JSON value, so read with `--json` (the default
+/// output's `\u{..}` escapes are not JSON); an update that is the short
+/// disable (`short_disable`, [`ServerWrite::is_short_disable`]) sends no
+/// name or list, so it is reconciled as a disable.
 const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'static str {
     match write {
         ServerWriteFlags::Create { .. } => concat!(
             settled!(),
-            "find the resource server by this body's audience in remote resource-servers list, \
-             every page: an audience is unique and never changes, so a resource server of that \
-             audience means a create committed (this one or another write's; its other values \
-             may have changed since): do not run it again; none means no create of it committed, \
-             and it may be run again. A create is never gated: no pending operation is from it."
+            "find the resource server by this body's audience in remote resource-servers list \
+             --json, every page, comparing each audience with the body's as a JSON value (the \
+             default output's escapes are not JSON): an audience is unique and never changes, so \
+             a resource server of that audience means a create committed (this one or another \
+             write's; its other values may have changed since): do not run it again; none means \
+             no create of it committed, and it may be run again. A create is never gated: no \
+             pending operation is from it."
         ),
         ServerWriteFlags::Update { .. } if !short_disable => concat!(
             settled!(),
@@ -2407,7 +2410,8 @@ const ASSIGNMENT_PENDING: &str = contradicted!(
 /// `UNIQUE (tenant_id, resource_server_id)`, and the service's `conflict`
 /// to a second assignment of a tenant to a resource server), so an
 /// assignment of the body's `tenant_id` in the `--resource-server`'s list
-/// means a create committed; its absence, once the request has settled,
+/// (read with `--json`, as for a resource server: `tenant.id` has no
+/// syntax of its own, `0002`) means a create committed; its absence, once the request has settled,
 /// means none did. An update or a disable is checked against the stored
 /// revision, one below `--expected-revision` read as for a resource server
 /// (not applied, written afresh at the stored revision, never repeated as
@@ -2418,12 +2422,14 @@ const fn assignment_reconcile(write: &AssignmentWriteFlags, short_disable: bool)
     match write {
         AssignmentWriteFlags::Create { .. } => concat!(
             settled!(),
-            "find the assignment by this body's tenant_id in remote tenant-assignments list (the \
-             same --resource-server), every page: a tenant has at most one assignment to a \
-             resource server, and its tenant_id never changes, so an assignment of that tenant \
-             means a create committed (this one or another write's; its other values may have \
-             changed since): do not run it again; none means no create of it committed, and it \
-             may be run again. A create is never gated: no pending operation is from it."
+            "find the assignment by this body's tenant_id in remote tenant-assignments list --json \
+             (the same --resource-server), every page, comparing each tenant_id with the body's \
+             as a JSON value (the default output's escapes are not JSON): a tenant has at most \
+             one assignment to a resource server, and its tenant_id never changes, so an \
+             assignment of that tenant means a create committed (this one or another write's; \
+             its other values may have changed since): do not run it again; none means no create \
+             of it committed, and it may be run again. A create is never gated: no pending \
+             operation is from it."
         ),
         AssignmentWriteFlags::Update { .. } if !short_disable => concat!(
             settled!(),
@@ -2594,8 +2600,9 @@ const ACTION_PENDING: &str = contradicted!(
 /// `UNIQUE (resource_server_id, action_name)`, the service's `conflict` to
 /// a second action of that name, and an `action_name` no update changes),
 /// so an action of the body's `action_name` in the `--resource-server`'s
-/// list means a create committed; its absence, once the request has
-/// settled, means none did. An update is checked against the stored
+/// list (read with `--json`, as for a resource server) means a create
+/// committed; its absence, once the request has settled, means none did.
+/// An update is checked against the stored
 /// revision, one below `--expected-revision` read as for a resource server
 /// (not applied, written afresh at the stored revision, never repeated as
 /// it is); it replaces five members, so all five are compared, each as a
@@ -2605,12 +2612,13 @@ const fn action_reconcile(write: &ActionWriteFlags) -> &'static str {
     match write {
         ActionWriteFlags::Create { .. } => concat!(
             settled!(),
-            "find the action by this body's action_name in remote actions list (the same \
-             --resource-server), every page: an action_name is unique on its resource server and \
-             never changes, so an action of that name means a create committed (this one or \
-             another write's; its other values may have changed since): do not run it again; none \
-             means no create of it committed, and it may be run again. A create is never gated: \
-             no pending operation is from it."
+            "find the action by this body's action_name in remote actions list --json (the same \
+             --resource-server), every page, comparing each action_name with the body's as a \
+             JSON value (the default output's escapes are not JSON): an action_name is unique on \
+             its resource server and never changes, so an action of that name means a create \
+             committed (this one or another write's; its other values may have changed since): \
+             do not run it again; none means no create of it committed, and it may be run again. \
+             A create is never gated: no pending operation is from it."
         ),
         ActionWriteFlags::Update { .. } => concat!(
             settled!(),

@@ -168,8 +168,9 @@ enum Kind {
     Profiles,
     /// An array of scope tokens the column takes ([`is_scope_token`]).
     Scopes,
-    /// An array of non-empty strings: the domain `skyoauth_string_list`
-    /// (`service/migrations/0003_resource_servers.sql` l.41-44).
+    /// An array of names the column takes ([`is_name`]): the domain
+    /// `skyoauth_string_list` (`service/migrations/0003_resource_servers.sql`
+    /// l.41-44).
     Names,
     /// An array of any values, or `null`.
     ArrayOrNull,
@@ -1323,7 +1324,7 @@ fn is(value: &Value, kind: Kind) -> bool {
             .all(|element| matches!(element, Value::String(text) if is_scope_token(text))),
         (Kind::Names, Value::Array(elements)) => elements
             .iter()
-            .all(|element| matches!(element, Value::String(text) if !text.is_empty())),
+            .all(|element| matches!(element, Value::String(text) if is_name(text))),
         (Kind::ArrayOrNull, Value::Array(_) | Value::Null) => true,
         _ => false,
     }
@@ -1332,12 +1333,22 @@ fn is(value: &Value, kind: Kind) -> bool {
 /// Whether `text` is a scope token the column takes: the domain
 /// `skyoauth_scope_list` (`service/migrations/0003_resource_servers.sql`
 /// l.29-32, `^[]!#-[^-~]+$`), one or more of `!`, `#` to `[` and `]` to `~`
-/// (RFC 6749 section 3.3's `scope-token`).
-fn is_scope_token(text: &str) -> bool {
+/// (RFC 6749 section 3.3's `scope-token`). An action body's scopes too
+/// ([`super::body`]).
+pub(super) fn is_scope_token(text: &str) -> bool {
     !text.is_empty()
         && text
             .bytes()
             .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+}
+
+/// Whether `text` is a name the domain `skyoauth_string_list` stores
+/// (`service/migrations/0003_resource_servers.sql` l.41-44): not empty,
+/// and without a NUL, which no `jsonb` string holds (PostgreSQL refuses
+/// `\u0000` in `jsonb`, and the service a NUL in any body string). An
+/// action body's dimensions too ([`super::body`]).
+pub(super) fn is_name(text: &str) -> bool {
+    !text.is_empty() && !text.contains('\0')
 }
 
 /// Whether `text` is an integer in its shortest form (no fraction, no
