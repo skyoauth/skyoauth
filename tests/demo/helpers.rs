@@ -1,17 +1,17 @@
 //! The helpers several demo journeys share (docs/proposals/demo-walkthroughs.md
 //! §2): a helper module of the `pg` target, not a scenario (no name matching
-//! `a\d\d_`, no stage lists it). It holds only what several journeys each
-//! had a copy of: a sequential ID, string lists and JSON objects, the fixed
-//! clock in microseconds of `demo::m1a_3` and `demo::m1a_9`, unpadded
-//! base64url, the "nothing written" line after a refusal, an operator
-//! written with the bare registry writers, an admin write's request, a
-//! committed transaction checked usable first, the grant input of
+//! `a\d\d_`, no stage lists it). It holds what several journeys each had a
+//! copy of: a sequential ID, string lists and JSON objects, the fixed clock
+//! in microseconds of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url,
+//! the "nothing written" line after a refusal, an operator written with the
+//! bare registry writers, an admin write's request, the grant input of
 //! `demo::m1a_3`, the pipeline's `sub` of the bindings of `demo::m1a_1`,
 //! `demo::m1a_2` and `demo::m1a_3`, and the DER key of an operator's seed
-//! (`spki`). What one journey alone uses, or shows
-//! in text of its own, stays in that journey. The committed transaction is
-//! also the A43 admin writer tests' (`security::a43_admin`), so both check
-//! the probe the same way.
+//! (`spki`). What one journey alone uses, or shows in text of its own, stays
+//! in that journey. It also holds the committed transaction checked usable
+//! first, which no journey runs any longer: the A43 admin writer tests
+//! (`security::a43_admin`) do, and
+//! `demo::m1a_2::the_probe_finds_an_aborted_transaction` pins its probe.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

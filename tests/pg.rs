@@ -180,9 +180,9 @@
 //! holds what several journeys each had a copy of (a sequential ID, string lists and JSON objects, the
 //! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
 //! "nothing written" line after a refusal, the bare-writer operator, an
-//! admin write's request, a committed transaction probed usable first, and
-//! a grant's input and the bindings' `sub`; the committed transaction is also
-//! `security::a43_admin`'s);
+//! admin write's request, and a grant's input and the bindings' `sub`; and the
+//! committed transaction probed usable first, now `security::a43_admin`'s
+//! alone);
 //! it is a helper module, with no tests of its own. A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name

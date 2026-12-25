@@ -280,7 +280,9 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> [Side
     ]);
 
     t.note(format!(
-        "Each trust_admin's certificate key: A's under {CLIENT_CA_2_REF}, B's under {CLIENT_CA_REF}"
+        "Each trust_admin's certificate key: A's under {CLIENT_CA_2_REF}, B's under {CLIENT_CA_REF}\n\
+         Also enroll --public-key key.der --trust-anchor-ref, operator-roles create --operator ID,\n\
+         and --acknowledge-widening on both"
     ));
     t.command("operator remote operators enroll, then operator-roles create --role trust_admin --tenant ID (A, B)");
     let mut sides = Vec::new();
@@ -613,7 +615,7 @@ async fn journey(installation: &mut Installation) -> Transcript {
     t.caption("Two tenants, the same labels: each object its own generated ID, each crossed reference refused");
     t.note(
         "operator: the built workstation CLI. Its commands are shown shortened, without --json, their\n\
-         connection flags; a note, the command or the output gives what else is left out. Of a refusal's\n\
+         connection flags and some other flags and file contents, the main ones in a note. Of a refusal's\n\
          lines the first is shown: the advice after it is left out\n\
          (A, B) marks one command run for each tenant. ID stands for an ID printed above\n\
          A refusal over the wire is forbidden, not_found or conflict: it does not say which rule refused",
@@ -654,8 +656,8 @@ async fn the_transcript_matches_its_golden() {
     runner::finish(&transcript, &secrets);
 }
 
-/// The guard every committed write of the journeys that call the library
-/// runs through (`demo::helpers::committed`) sees an aborted transaction: a
+/// The guard of `demo::helpers::committed`, through which
+/// `security::a43_admin` runs its writes, sees an aborted transaction: a
 /// failed statement outside a savepoint leaves it unusable, one inside a
 /// rolled-back savepoint does not.
 #[tokio::test]

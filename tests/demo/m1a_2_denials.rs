@@ -201,6 +201,9 @@ pub(super) async fn denials(
     t.caption("Crossed references: tenant B's trust_admin names one of tenant A's objects in a tenant B write");
     t.note(
         "crossed.json: a grant or binding named crossed, tenant B's own objects but for the one named\n\
+         The direct grant tried later is crossed-direct: the control below takes the name crossed,\n\
+         and a taken name is a conflict too\n\
+         Every bindings and grants create from here on also has --acknowledge-widening\n\
          Beside each, the same command naming an ID never written: the same bytes\n\
          So the refusal tells nothing about tenant A",
     );
@@ -340,24 +343,24 @@ pub(super) async fn denials(
     t.command(format!(
         "operator remote grants disable --tenant ID (B) --grant ID (A's {GRANT}) --expected-revision 1"
     ));
-    let disable = |installation: &Installation, grant: &str| {
+    let disable = |installation: &Installation, tenant: &str, grant: &str, code: &str| {
         refusal(
             installation,
             b.leaf,
             ["grants", "disable"],
             &[
                 "--tenant",
-                &b.id,
+                tenant,
                 "--grant",
                 grant,
                 "--expected-revision",
                 "1",
             ],
-            "not_found",
+            code,
         )
     };
-    let denied = disable(installation, a.grant());
-    let twin = disable(installation, &never_grant);
+    let denied = disable(installation, &b.id, a.grant(), "not_found");
+    let twin = disable(installation, &b.id, &never_grant, "not_found");
     t.output(&pair(
         format!("tenant A's {GRANT}: {}", a.grant()),
         denied,
@@ -431,10 +434,23 @@ pub(super) async fn denials(
     ));
     let denied = rename(installation, &a.id, a.workload(), "1", "forbidden");
     let twin = rename(installation, &a.id, &never_workload, "1", "forbidden");
-    let mut lines = pair(
+    let lines = pair(
         format!("tenant A's {WORKLOAD}: {}", a.workload()),
         denied,
         format!("an ID never written: {never_workload}"),
+        twin,
+    );
+    t.output(&lines);
+
+    t.command(format!(
+        "operator remote grants disable --tenant ID (A) --grant ID (A's {GRANT}) --expected-revision 1, by B's"
+    ));
+    let denied = disable(installation, &a.id, a.grant(), "forbidden");
+    let twin = disable(installation, &a.id, &never_grant, "forbidden");
+    let mut lines = pair(
+        format!("tenant A's {GRANT}: {}", a.grant()),
+        denied,
+        format!("an ID never written: {never_grant}"),
         twin,
     );
     lines.push(
