@@ -77,6 +77,10 @@
 //! gated; two more widen (S9b PR 5d): `remote operators enroll` and
 //! `remote credentials add`, of an operator's public key (`--public-key`,
 //! read from its file only, never shown) and its trust anchor reference.
+//! Two more read the resource servers (S10b-1): `remote resource-servers
+//! list` and `get`; three more write one: `create`, `update` and
+//! `disable`, never gated, the `--body` file (create, update) checked for
+//! JSON syntax and sent as given.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -184,9 +188,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// allowlist write (`remote egress-allowlist create`, `enable`, `disable`)
 /// a role binding write (`remote operator-roles create`, `enable`,
 /// `disable`), a narrowing (`remote operators disable`, `remote
-/// credentials revoke`) and an enrollment or a credential add (`remote
-/// operators enroll`, `remote credentials add`): the next line says what to
-/// read before writing again.
+/// credentials revoke`), an enrollment or a credential add (`remote
+/// operators enroll`, `remote credentials add`) and a resource server write
+/// (`remote resource-servers create`, `update`, `disable`; also any answer
+/// left pending): the next line says what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -388,6 +393,14 @@ fn run(command: Command) -> Outcome {
             flags.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteServerWrite(flags) => cmd_remote_status::run_server_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteServerWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -450,6 +463,12 @@ const fn committed(command: &Command) -> Option<&'static str> {
              written: list the instance's open operations (remote operations list) and read the \
              operators (remote operators list) or the operator's credentials (remote credentials \
              list) before writing again",
+        ),
+        // Never pending: an answer left pending is exit 5, not a success.
+        Command::RemoteServerWrite(_) => Some(
+            "the server answered the resource server write, but its output cannot be written: \
+             read the resource servers (remote resource-servers list or get) before writing \
+             again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

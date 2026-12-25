@@ -28,6 +28,11 @@
 //!   `{"status":"disabled"}`: `PATCH /admin/v1/operators/{admin}` (an
 //!   operator disable) and `PATCH .../operators/{admin}/credentials/
 //!   {credential}` (a credential revocation).
+//! - the resource servers (S10b-1), with no tenant:
+//!   `GET /admin/v1/resource-servers` and `.../resource-servers/{rs}`; and
+//!   their writes, crate-internal so that a body is sent only once checked:
+//!   `POST /admin/v1/resource-servers` (a create) and `PATCH
+//!   .../resource-servers/{rs}` (an update, and the short disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -70,6 +75,7 @@ const EGRESS_ALLOWLIST: &str = "egress-allowlist";
 const OPERATORS: &str = "operators";
 const CREDENTIALS: &str = "credentials";
 const OPERATOR_ROLES: &str = "operator-roles";
+const RESOURCE_SERVERS: &str = "resource-servers";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -204,6 +210,27 @@ impl Request {
     pub fn operator_role(binding: &PathValue) -> Self {
         Self::get(
             &[Segment::Fixed(OPERATOR_ROLES), Segment::Value(binding)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// One page of the resource servers, after the cursor `after`, if
+    /// given.
+    #[must_use]
+    pub fn resource_servers_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(RESOURCE_SERVERS)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The resource server `server`.
+    #[must_use]
+    pub fn resource_server(server: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(RESOURCE_SERVERS), Segment::Value(server)],
             &[],
             MAX_OBJECT_BODY_BYTES,
         )
@@ -399,6 +426,40 @@ impl Request {
     /// own ([`EnrollWrite::add`](super::EnrollWrite::add)).
     pub(crate) fn credential_add(operator: &PathValue, body: Vec<u8>) -> Self {
         Self::post(&credentials(operator), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The create of a resource server: `POST /admin/v1/resource-servers`
+    /// with `body`, the `--body` file as
+    /// [`server_create_body`](super::body::server_create_body) made it.
+    pub(crate) fn resource_server_create(body: Vec<u8>) -> Self {
+        Self::post(
+            &[Segment::Fixed(RESOURCE_SERVERS)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The update of the resource server `server`:
+    /// `PATCH /admin/v1/resource-servers/{rs}` with `body`, as for a create
+    /// ([`server_update_body`](super::body::server_update_body)).
+    pub(crate) fn resource_server_update(server: &PathValue, body: Vec<u8>) -> Self {
+        Self::patch(
+            &[Segment::Fixed(RESOURCE_SERVERS), Segment::Value(server)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The short disable of the resource server `server` (public-api
+    /// API-157's exception, served since S10a-1): the update's `PATCH` with
+    /// exactly `{"status":"disabled","expected_revision":<N>}`, never
+    /// acknowledged (the keyset version disable's body,
+    /// [`Self::keyset_version_patch`]).
+    pub(crate) fn resource_server_disable(
+        server: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        Self::resource_server_update(server, status_body(false, expected_revision, false))
     }
 
     /// The instance security policy, a single row with no ID:
@@ -675,6 +736,21 @@ mod tests {
                 "GET /admin/v1/operator-roles/arb_-1 HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
+            (
+                Request::resource_servers_list(None),
+                "GET /admin/v1/resource-servers HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::resource_servers_list(Some(&after)),
+                "GET /admin/v1/resource-servers?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::resource_server(&value("rsrv_0-x")),
+                "GET /admin/v1/resource-servers/rsrv_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
         ] {
             assert_eq!(line(&request), expected);
             assert_eq!(request.success_cap(), cap, "{expected}");
@@ -931,7 +1007,10 @@ mod tests {
     // the status, the revision or the acknowledgement of the `PATCH`
     // wrong; the cap not the write's. An operator disable not a `PATCH` of
     // the operator, a revocation's credential dropped or not under its
-    // operator, either body not exactly `{"status":"disabled"}`.
+    // operator, either body not exactly `{"status":"disabled"}`. A resource
+    // server write under a tenant or with its server dropped; its body
+    // changed; the short disable's with another member, another status or
+    // the acknowledgement.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
@@ -992,6 +1071,21 @@ mod tests {
                 Request::credential_add(&value("adm_0-x"), br#"{"d":2}"#.to_vec()),
                 "POST /admin/v1/operators/adm_0-x/credentials",
                 r#"{"d":2}"#,
+            ),
+            (
+                Request::resource_server_create(br#"{"e":3}"#.to_vec()),
+                "POST /admin/v1/resource-servers",
+                r#"{"e":3}"#,
+            ),
+            (
+                Request::resource_server_update(&value("rsrv_1"), br#"{"f":4}"#.to_vec()),
+                "PATCH /admin/v1/resource-servers/rsrv_1",
+                r#"{"f":4}"#,
+            ),
+            (
+                Request::resource_server_disable(&value("rsrv_1"), max),
+                "PATCH /admin/v1/resource-servers/rsrv_1",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
             ),
         ] {
             assert_eq!(

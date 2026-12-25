@@ -800,8 +800,9 @@ mod tests {
     /// two keyset versions, the instance security policy and a pending
     /// toggle of it, an egress allowlist entry and a page of two, a
     /// pending egress allowlist create and enable, an operator, a
-    /// credential, two role bindings and a page of each, and a pending role
-    /// binding create and enable
+    /// credential, two role bindings and a page of each, a pending role
+    /// binding create and enable, and a resource server as a create and as
+    /// the short disable (its `constraint_versions` unrendered) answer it
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -1196,6 +1197,36 @@ mod tests {
         .unwrap();
         let credential_added =
             CredentialObject::try_from(new_credential("crd_5", "adm_1")).unwrap();
+        // A resource server as a create answers it, then as the short
+        // disable answers it with a `constraint_versions` it cannot render.
+        let server = crate::persistence::registry::ResourceServer {
+            id: "rsrv_1".into(),
+            audience: "https://api.example.com".into(),
+            name: "API \"one\" \u{e9}".into(),
+            allowed_profiles: vec![
+                crate::persistence::registry::Profile::HumanSession,
+                crate::persistence::registry::Profile::Wif,
+            ],
+            scopes: vec!["read".into(), "write:all".into()],
+            constraint_versions: vec![
+                serde_json::json!({"v": 1}),
+                serde_json::Value::Null,
+                serde_json::json!(1.844_674_407_370_955_2e19),
+            ],
+            status: Status::Enabled,
+            revision: 1,
+        };
+        let server_disabled = crate::admin_http::objects::ResourceServerObject::from(
+            crate::persistence::registry::Rendered {
+                row: crate::persistence::registry::ResourceServer {
+                    status: Status::Disabled,
+                    revision: 2,
+                    ..server.clone()
+                },
+                rendered: false,
+            },
+        );
+        let server = crate::admin_http::objects::ResourceServerObject::from(server);
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1242,6 +1273,11 @@ mod tests {
             (
                 "operation_binding_enable",
                 serde_json::to_string(&binding_enable),
+            ),
+            ("resource_server", serde_json::to_string(&server)),
+            (
+                "resource_server_disabled",
+                serde_json::to_string(&server_disabled),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");

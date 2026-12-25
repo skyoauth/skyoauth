@@ -1,10 +1,12 @@
-//! The `--body` file of `remote trust-sources create` and `update`, and of
+//! The `--body` file of `remote trust-sources create` and `update`, of
 //! `remote keyset-versions create` (`docs/proposals/operator-cli-remote.md`,
-//! "HTTP", JSON bodies, and "Commands"): checked for JSON syntax only, sent
+//! "HTTP", JSON bodies, and "Commands") and of `remote resource-servers
+//! create` and `update` (S10b-1): checked for JSON syntax only, sent
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
 //! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
-//! for a trust source write ([`create_body`], [`update_body`]),
+//! for a trust source write ([`create_body`], [`update_body`]) and a
+//! resource server write ([`server_create_body`], [`server_update_body`]),
 //! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
 //! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
@@ -224,6 +226,44 @@ pub(crate) fn update_body(
     let short = !acknowledge_widening
         && members.len() == 1
         && sent.contains(&("status", "disabled".to_owned()));
+    Ok((body, short, sent))
+}
+
+/// The body sent for the `--body` file `file` of a resource server create
+/// (S10b-1): checked, sent as given (the create is never gated, so no flag
+/// adds a member), at most [`MAX_BODY_BYTES`]; with what it sends of
+/// `audience`, `name` and `status` ([`Sent`]: the service copies each into
+/// the resource server it writes, `CreateBody` in
+/// `service/src/admin_http/resource_servers.rs`; its lists are not compared).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn server_create_body(file: &[u8]) -> Result<(Vec<u8>, Sent), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, false)?;
+    let names = ["audience", "name", "status"];
+    Ok((body, sent_strings(file, &members, &names)))
+}
+
+/// [`server_create_body`] for a resource server update,
+/// `"expected_revision":N` appended, with what it sends of `name` and
+/// `status` ([`Sent`]; `audience` is immutable) and whether the body sent
+/// is the service's short disable (`PatchBody::Disable`, as a trust
+/// source's: exactly `status` `"disabled"` and `expected_revision`): the
+/// file's one top-level member `status`, the string `disabled`. Only that
+/// body's answer may hold `constraint_versions` `null` (the service's full
+/// replacement answers the list it stored).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn server_update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+) -> Result<(Vec<u8>, bool, Sent), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, Some(expected_revision), false)?;
+    let sent = sent_strings(file, &members, &["name", "status"]);
+    let short = members.len() == 1 && sent.contains(&("status", "disabled".to_owned()));
     Ok((body, short, sent))
 }
 

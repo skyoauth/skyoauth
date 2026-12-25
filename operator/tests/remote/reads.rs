@@ -205,6 +205,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::operator_role(&id("arb_1")),
             "/admin/v1/operator-roles/arb_1",
         ),
+        (
+            Request::resource_servers_list(None),
+            "/admin/v1/resource-servers",
+        ),
+        (
+            Request::resource_servers_list(Some(&id("rsrv_9"))),
+            "/admin/v1/resource-servers?after=rsrv_9",
+        ),
+        (
+            Request::resource_server(&id("rsrv_1")),
+            "/admin/v1/resource-servers/rsrv_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -820,4 +832,52 @@ fn the_services_operator_bodies_are_read() {
     assert_eq!(page.name(), "operator_roles");
     assert_eq!(page.next().map(PathValue::as_str), Some("arb_3"));
     assert_eq!(*member(&page.objects()[1], "role"), text("auditor"));
+}
+
+// Mutants: a resource server's shape drifting from the service's (a member
+// given another name, reordered, missing or one more; a profile, a scope or
+// a status the service writes refused; a number with an exponent, or the
+// short disable's `null` versions, refused); its name not read as
+// received (its escapes, its non-ASCII character).
+#[test]
+fn the_services_resource_server_bodies_are_read() {
+    let server = id("rsrv_1");
+    for (name, status, revision, versions) in [
+        ("resource_server", "enabled", "1", 3),
+        ("resource_server_disabled", "disabled", "2", 0),
+    ] {
+        let body = received(&Request::resource_server(&server), name);
+        let object = Object::resource_server(body.as_bytes(), &server).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "audience",
+                "name",
+                "allowed_profiles",
+                "scopes",
+                "constraint_versions",
+                "status",
+                "revision"
+            ],
+            "{name}"
+        );
+        assert_eq!(*member(&object, "name"), text("API \"one\" \u{e9}"));
+        assert_eq!(*member(&object, "status"), text(status));
+        assert_eq!(
+            *member(&object, "revision"),
+            Value::Number(revision.to_owned())
+        );
+        let held = match member(&object, "constraint_versions") {
+            Value::Array(versions) => versions.len(),
+            Value::Null => 0,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(held, versions, "{name}");
+        assert!(Object::resource_server(body.as_bytes(), &id("rsrv_2")).is_err());
+        let page = format!(r#"{{"resource_servers":[{body}],"next":null}}"#);
+        let read = Page::resource_servers(page.as_bytes(), None).unwrap();
+        assert_eq!(read.name(), "resource_servers");
+        assert_eq!(read.objects().len(), 1);
+    }
 }

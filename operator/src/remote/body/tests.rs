@@ -469,6 +469,71 @@ fn each_message_names_the_flag_and_the_kind() {
     assert!(!format!("{refused} {refused:?}").contains("SENTINEL"));
 }
 
+// Mutants: a resource server create's or update's body changed or given
+// the acknowledgement; the update's revision dropped; `acknowledge_widening`
+// or (an update's) `expected_revision` taken from the file; the cap not
+// checked; a sent member not taken, its escape not decoded, or one the
+// service does not copy as given taken (`audience` of an update, a list);
+// the short disable taken for a body of another member or another status.
+#[test]
+fn a_resource_server_body_is_sent_as_given_with_its_revision() {
+    let file = br#"{"audience":"https://a.example/x","name":"a\u0070i","scopes":["r"],"status":"enabled"}"#;
+    let (body, sent) = server_create_body(file).unwrap();
+    assert_eq!(body, file.to_vec());
+    assert_eq!(
+        sent,
+        [
+            ("audience", "https://a.example/x".to_owned()),
+            ("name", "api".to_owned()),
+            ("status", "enabled".to_owned()),
+        ]
+    );
+    let (body, short, sent) = server_update_body(file, revision("7").unwrap()).unwrap();
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        r#"{"audience":"https://a.example/x","name":"a\u0070i","scopes":["r"],"status":"enabled","expected_revision":7}"#
+    );
+    assert!(!short);
+    assert_eq!(
+        sent,
+        [("name", "api".to_owned()), ("status", "enabled".to_owned())]
+    );
+    // The short disable: the file's one member `status`, `disabled`.
+    for (file, is_short) in [
+        (r#"{"status":"disabled"}"#, true),
+        (r#" { "status" : "dis\u0061bled" } "#, true),
+        (r#"{"status":"enabled"}"#, false),
+        (r#"{"status":"disabled","name":"x"}"#, false),
+        (r#"{"status":["disabled"]}"#, false),
+        ("{}", false),
+    ] {
+        let (_, short, _) = server_update_body(file.as_bytes(), revision("1").unwrap()).unwrap();
+        assert_eq!(short, is_short, "{file}");
+    }
+    let widening = Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));
+    let named = br#"{"acknowledge_widening":false}"#;
+    assert_eq!(server_create_body(named).map(|(body, _)| body), widening);
+    let revised = Err(BodyError::FlagMember(FlagMember::ExpectedRevision));
+    let named = br#"{"expected_revision":3}"#;
+    assert_eq!(
+        server_update_body(named, revision("3").unwrap()).map(|(body, ..)| body),
+        revised
+    );
+    // A create takes no revision: the file's member is the service's to
+    // refuse.
+    assert_eq!(server_create_body(named).unwrap().0, named.to_vec());
+    let over = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_BODY_BYTES - 7));
+    assert_eq!(
+        server_create_body(over.as_bytes()).map(|(body, _)| body),
+        Err(BodyError::FileTooLarge(MAX_BODY_BYTES))
+    );
+    let full = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_BODY_BYTES - 8));
+    assert_eq!(
+        server_update_body(full.as_bytes(), revision("1").unwrap()).map(|(body, ..)| body),
+        Err(BodyError::TooLarge(MAX_BODY_BYTES))
+    );
+}
+
 // Mutants: a copied member not taken, or taken from a nested object; a
 // value's span off (its whitespace or the next member's text in it); the
 // status's escape not decoded; a `null` `expires_at` not taken, or a
