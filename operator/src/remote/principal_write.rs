@@ -21,12 +21,12 @@
 //! The name is written as a JSON string with the service's escapes
 //! (`push_string`), every other character as is, the body at most
 //! [`MAX_BODY_BYTES`] in all ([`PrincipalBodyTooLarge`], exit 3, nothing
-//! sent). The service has no short enable and, in a disabled tenant, takes
-//! an update only with the stored name, so an enable carries the name: a
+//! sent). The service has no short enable, so an enable is the full replace
+//! and carries the name (in a disabled tenant it takes only a disable): a
 //! name the column stores ([`PrincipalName`], at most
 //! [`MAX_PRINCIPAL_NAME_BYTES`](super::config::MAX_PRINCIPAL_NAME_BYTES)
 //! bytes, none of them a control character, so
-//! each escaped to at most two) always leaves the widest such update
+//! each escaped to at most two) always leaves the widest full replace
 //! (`disabled`, at revision 2^63 - 1) within the bound, and no other name
 //! is ever stored. So no name the service can store is refused here.
 //!

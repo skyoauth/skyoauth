@@ -218,6 +218,18 @@ fn an_applied_create_is_the_workload_principal_sent() {
     }
 }
 
+// Mutants: the path's tenant, or the answer's compared `tenant_id`, fixed
+// instead of the `--tenant`.
+#[test]
+fn a_write_is_held_to_its_own_tenant() {
+    let write = PrincipalWrite::create(value("ten_b"), "deployer", true).unwrap();
+    let request = String::from_utf8(write.request().bytes("h:1", true)).unwrap();
+    assert!(request.starts_with("POST /admin/v1/tenants/ten_b/principals HTTP/1.1\r\n"));
+    let good = principal("wld_9", "workload", "deployer", "enabled", 1);
+    assert!(is_applied(&write, 201, &good.replace("ten_a", "ten_b")));
+    assert_eq!(write.answer(201, &applied(&good)).err(), Some(SHAPE));
+}
+
 // Mutants: an update's or a disable's applied status not 200; its `id` not
 // the `--principal`, or its `tenant_id` not the `--tenant`; its revision not
 // the successor of `--expected-revision`, or one taken from 0 or past the
