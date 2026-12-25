@@ -50,7 +50,10 @@
 //! authorization. Such a key is still sent ([`CheckerWrite::sends_unaccepted_body`]),
 //! the service's refusal the caller's answer; any 2xx (success) status to
 //! it, whole or failed after it, is exit 5 of
-//! [`ReadFailure::UnacceptedBody`]. The 202
+//! [`ReadFailure::UnacceptedBody`]. A key whose check cannot run (the
+//! provider cannot start the P-256 point check, as when its random source
+//! fails) is neither taken nor refused: no write is built, so nothing is
+//! sent and no connection is made ([`NotSent::KeyCheck`], exit 6). The 202
 //! (pending) status to any other write, whole or failed after it, is exit
 //! 5 of [`ReadFailure::NeverPending`]: the service applies each write at
 //! once and never queues one. No error holds a byte of the body, of the
@@ -58,8 +61,10 @@
 
 use std::fmt;
 
+use rustls::crypto::SupportedKxGroup;
+
 use super::{
-    client::{Deadline, ReadFailure, RemoteError, Session, Step},
+    client::{Deadline, NotSent, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     credential::PublicKey,
     decide::{Remote, base64url},
@@ -68,7 +73,7 @@ use super::{
     json::Value,
     reads::Object,
     source_write::{Written, classified, is_integer, stored_successor, text},
-    tls::{canonical_kind, is_p256_point},
+    tls::{P256_POINT_GROUP, canonical_kind, is_p256_point},
 };
 use crate::recovery::RecoveryPublicKey;
 
@@ -142,17 +147,15 @@ impl fmt::Debug for CheckerWrite {
 impl CheckerWrite {
     /// The create of a checker of the resource server `server` with the
     /// key `key` and the status `enabled` (or `disabled`).
-    #[must_use]
-    pub fn create(server: PathValue, key: &PublicKey, enabled: bool) -> Self {
-        Self {
-            server,
-            revision: Some(1),
-            change: Change::Checker {
-                stored: None,
-                enabled,
-                key: Some(SentKey::of(key)),
-            },
-        }
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::NotSent`] with [`NotSent::KeyCheck`] when the key
+    /// cannot be checked as the service checks one (the provider cannot
+    /// run the P-256 point check, as when its random source fails): no
+    /// write is built, so nothing is sent (exit 6).
+    pub fn create(server: PathValue, key: &PublicKey, enabled: bool) -> Result<Self, RemoteError> {
+        Self::with_key_group(server, None, Some(key), enabled, P256_POINT_GROUP)
     }
 
     /// The update of the checker `checker` of the resource server `server`:
@@ -160,23 +163,52 @@ impl CheckerWrite {
     /// or, without one, the stored key kept (`null`). A stored checker is at
     /// a revision from 1 ([`ExpectedRevision::is_stored`]): the command
     /// line refuses an `expected_revision` of 0 before any connection.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], for a key that cannot be checked.
     pub fn update(
         server: PathValue,
         checker: PathValue,
         key: Option<&PublicKey>,
         enabled: bool,
         expected_revision: ExpectedRevision,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RemoteError> {
+        Self::with_key_group(
             server,
-            revision: stored_successor(expected_revision),
+            Some((checker, expected_revision)),
+            key,
+            enabled,
+            P256_POINT_GROUP,
+        )
+    }
+
+    /// A create (`stored` none) or an update of the checker `stored` names,
+    /// its key checked with `group` ([`SentKey::of`]).
+    fn with_key_group(
+        server: PathValue,
+        stored: Option<(PathValue, ExpectedRevision)>,
+        key: Option<&PublicKey>,
+        enabled: bool,
+        group: &dyn SupportedKxGroup,
+    ) -> Result<Self, RemoteError> {
+        let key = key
+            .map(|key| SentKey::of(key, group))
+            .transpose()
+            .map_err(RemoteError::NotSent)?;
+        let revision = match &stored {
+            None => Some(1),
+            Some((_, expected_revision)) => stored_successor(*expected_revision),
+        };
+        Ok(Self {
+            server,
+            revision,
             change: Change::Checker {
-                stored: Some((checker, expected_revision)),
+                stored,
                 enabled,
-                key: key.map(SentKey::of),
+                key,
             },
-        }
+        })
     }
 
     /// The add (`added`) or the removal of the tenant `tenant` to or from
@@ -369,9 +401,14 @@ impl SentKey {
     /// takes it: one of its two layouts ([`canonical_kind`]), an Ed25519
     /// point checked as the service checks one (canonical, not of small
     /// order: [`RecoveryPublicKey::from_bytes`], the same check), a P-256
-    /// point on its curve ([`is_p256_point`]), within its bound
-    /// ([`PublicKey::public_identity`]).
-    fn of(key: &PublicKey) -> Self {
+    /// point on its curve ([`is_p256_point`] with `group`), within its
+    /// bound ([`PublicKey::public_identity`]).
+    ///
+    /// # Errors
+    ///
+    /// [`NotSent::KeyCheck`] when the P-256 point check cannot run: the key
+    /// is then neither taken nor refused, and no write is built.
+    fn of(key: &PublicKey, group: &dyn SupportedKxGroup) -> Result<Self, NotSent> {
         let der = key.der();
         let algorithm = match canonical_kind(der) {
             Some(KeyKind::Ed25519)
@@ -381,7 +418,7 @@ impl SentKey {
             {
                 Some("ed25519")
             }
-            Some(KeyKind::EcdsaP256) if is_p256_point(der) => Some("p256"),
+            Some(KeyKind::EcdsaP256) => is_p256_point(der, group)?.then_some("p256"),
             _ => None,
         };
         let derived = algorithm
@@ -390,10 +427,10 @@ impl SentKey {
                 identity: identity.to_owned(),
                 algorithm,
             });
-        Self {
+        Ok(Self {
             der: base64url(der),
             derived,
-        }
+        })
     }
 }
 

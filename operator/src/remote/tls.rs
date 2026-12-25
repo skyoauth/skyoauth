@@ -75,7 +75,7 @@ use std::{
 use rustls::{
     ClientConfig, RootCertStore, SignatureScheme,
     client::{ResolvesClientCert, Resumption},
-    crypto::{CryptoProvider, aws_lc_rs},
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     sign::CertifiedKey,
     time_provider::{DefaultTimeProvider, TimeProvider},
@@ -83,6 +83,7 @@ use rustls::{
 };
 
 use super::{
+    client::NotSent,
     credential::{CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag},
     der::KeyKind,
 };
@@ -144,18 +145,28 @@ pub(super) fn canonical_kind(spki: &[u8]) -> Option<KeyKind> {
 /// through the provider: an ephemeral key exchange of the `secp256r1` group
 /// (`aws_lc_rs::kx_group::SECP256R1`, `SupportedKxGroup::start` and
 /// `ActiveKeyExchange::complete`), which completes only with a peer point
-/// of the curve; the secret it agrees is dropped. A provider failure to
-/// start the exchange counts as no point, so a key is never taken as
-/// accepted unchecked.
-pub(super) fn is_p256_point(spki: &[u8]) -> bool {
-    spki.len() == P256_SPKI_BYTES
-        && spki.starts_with(&P256_SPKI_PREFIX)
-        && spki.get(P256_SPKI_PREFIX.len()..).is_some_and(|point| {
-            aws_lc_rs::kx_group::SECP256R1
-                .start()
-                .is_ok_and(|exchange| exchange.complete(point).is_ok())
-        })
+/// of the curve; the secret it agrees is dropped. `group` is
+/// [`P256_POINT_GROUP`] but in tests.
+///
+/// # Errors
+///
+/// [`NotSent::KeyCheck`] when the exchange cannot start (its ephemeral key
+/// cannot be made, as when the random source fails): the point is then
+/// neither taken nor refused, and the caller sends nothing.
+pub(super) fn is_p256_point(spki: &[u8], group: &dyn SupportedKxGroup) -> Result<bool, NotSent> {
+    let Some(point) = spki
+        .get(P256_SPKI_PREFIX.len()..)
+        .filter(|_| spki.len() == P256_SPKI_BYTES && spki.starts_with(&P256_SPKI_PREFIX))
+    else {
+        return Ok(false);
+    };
+    let exchange = group.start().map_err(|_| NotSent::KeyCheck)?;
+    Ok(exchange.complete(point).is_ok())
 }
+
+/// The group whose key exchange checks a P-256 point ([`is_p256_point`]):
+/// the provider's `secp256r1`.
+pub(super) const P256_POINT_GROUP: &dyn SupportedKxGroup = aws_lc_rs::kx_group::SECP256R1;
 
 /// Whether `spki`, the public key the provider derived from a key of
 /// `kind`, is that kind's canonical form, byte for byte (step 4).

@@ -84,14 +84,14 @@ fn each_write_sends_its_route_and_body() {
     let p256_text = base64url(&P256);
     for (write, method, target, body, verb) in [
         (
-            CheckerWrite::create(value("rsrv_1"), &key(&ED25519), true),
+            CheckerWrite::create(value("rsrv_1"), &key(&ED25519), true).unwrap(),
             Method::Post,
             "POST /admin/v1/resource-servers/rsrv_1/checker-identities HTTP/1.1\r\n",
             format!(r#"{{"public_key_der":"{ED25519_TEXT}","status":"enabled"}}"#),
             CheckerVerb::Create,
         ),
         (
-            CheckerWrite::create(value("rsrv_1"), &key(&P256), false),
+            CheckerWrite::create(value("rsrv_1"), &key(&P256), false).unwrap(),
             Method::Post,
             "POST /admin/v1/resource-servers/rsrv_1/checker-identities HTTP/1.1\r\n",
             format!(r#"{{"public_key_der":"{p256_text}","status":"disabled"}}"#),
@@ -104,7 +104,8 @@ fn each_write_sends_its_route_and_body() {
                 Some(&key(&ED25519)),
                 false,
                 revision("4"),
-            ),
+            )
+            .unwrap(),
             Method::Patch,
             "PATCH /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_2 HTTP/1.1\r\n",
             format!(
@@ -113,7 +114,8 @@ fn each_write_sends_its_route_and_body() {
             CheckerVerb::Update,
         ),
         (
-            CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, true, revision("1")),
+            CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, true, revision("1"))
+                .unwrap(),
             Method::Patch,
             "PATCH /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_2 HTTP/1.1\r\n",
             r#"{"public_key_der":null,"status":"enabled","expected_revision":1}"#.to_owned(),
@@ -167,11 +169,11 @@ fn each_write_sends_its_route_and_body() {
 // another form).
 #[test]
 fn an_applied_create_is_the_checker_sent() {
-    let write = CheckerWrite::create(value("rsrv_1"), &key(&ED25519), true);
+    let write = CheckerWrite::create(value("rsrv_1"), &key(&ED25519), true).unwrap();
     let good = checker("rsck_9", ED25519_IDENTITY, "ed25519", "", "enabled", 1);
     assert!(is_applied(&write, 201, &good));
     let p256_identity = public_identity_of_spki(&P256).unwrap();
-    let p256 = CheckerWrite::create(value("rsrv_1"), &key(&P256), false);
+    let p256 = CheckerWrite::create(value("rsrv_1"), &key(&P256), false).unwrap();
     assert!(is_applied(
         &p256,
         201,
@@ -216,7 +218,8 @@ fn an_applied_create_is_the_checker_sent() {
 // nothing (any identity taken); its tenant set required empty.
 #[test]
 fn an_applied_update_is_the_checker_at_its_next_revision() {
-    let kept = CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, false, revision("4"));
+    let kept =
+        CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, false, revision("4")).unwrap();
     let good = checker(
         "rsck_2",
         OTHER_IDENTITY,
@@ -240,7 +243,8 @@ fn an_applied_update_is_the_checker_at_its_next_revision() {
         Some(&key(&ED25519)),
         true,
         revision("1"),
-    );
+    )
+    .unwrap();
     let good = checker(
         "rsck_2",
         ED25519_IDENTITY,
@@ -257,7 +261,8 @@ fn an_applied_update_is_the_checker_at_its_next_revision() {
         assert_eq!(rotated.answer(200, &applied(&object)).err(), Some(SHAPE));
     }
     // A revision no stored checker has: no answer is applied.
-    let zero = CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, true, revision("0"));
+    let zero =
+        CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, true, revision("0")).unwrap();
     let object = checker("rsck_2", OTHER_IDENTITY, "p256", "", "enabled", 1);
     assert_eq!(zero.answer(200, &applied(&object)).err(), Some(SHAPE));
 }
@@ -366,14 +371,70 @@ const P256_PROBES: [(&str, bool); 9] = [
 
 /// The `SubjectPublicKeyInfo` of [`P256`]'s layout around the probe `hex`.
 fn p256_of(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len(), 128, "{hex}");
     let mut der = P256[..27].to_vec();
     der.extend((0..hex.len()).step_by(2).map(|at| {
-        hex.get(at..at + 2)
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            .unwrap_or_default()
+        let pair = &hex[at..at + 2];
+        assert!(pair.bytes().all(|byte| byte.is_ascii_hexdigit()), "{hex}");
+        u8::from_str_radix(pair, 16).unwrap()
     }));
     assert_eq!(der.len(), 91);
     der
+}
+
+/// A group whose exchange never starts, as when the random source fails.
+#[derive(Debug)]
+struct NoExchange;
+
+impl SupportedKxGroup for NoExchange {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        Err(rustls::Error::FailedToGetRandomBytes)
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp256r1
+    }
+}
+
+// Mutants: a P-256 point check that cannot run taken as a refused key (or
+// as an accepted one), or a write built all the same; a key that needs no
+// such check (an Ed25519 one, none) refused for it.
+#[test]
+fn a_key_check_that_cannot_run_builds_no_write() {
+    let not_checked = RemoteError::NotSent(NotSent::KeyCheck);
+    for der in [P256.to_vec(), p256_of(P256_PROBES[5].0)] {
+        let key = key(&der);
+        for stored in [None, Some((value("rsck_2"), revision("1")))] {
+            assert_eq!(
+                CheckerWrite::with_key_group(
+                    value("rsrv_1"),
+                    stored,
+                    Some(&key),
+                    true,
+                    &NoExchange
+                )
+                .err(),
+                Some(not_checked)
+            );
+        }
+    }
+    for key in [Some(key(&ED25519)), None] {
+        let write = CheckerWrite::with_key_group(
+            value("rsrv_1"),
+            Some((value("rsck_2"), revision("1"))),
+            key.as_ref(),
+            true,
+            &NoExchange,
+        )
+        .unwrap();
+        assert!(!write.sends_unaccepted_body());
+    }
+    assert_eq!(
+        not_checked.to_string(),
+        "nothing was sent: the --public-key file's key could not be checked as the service \
+         checks one (the cryptographic provider failed), so no connection was made"
+    );
+    assert!(!not_checked.is_unknown() && !not_checked.is_refusal());
 }
 
 /// The probes the service refuses, of [`P256`]'s layout.
@@ -393,14 +454,15 @@ fn a_p256_point_is_taken_only_on_its_curve() {
     for (hex, taken) in P256_PROBES {
         let der = p256_of(hex);
         for write in [
-            CheckerWrite::create(value("rsrv_1"), &key(&der), true),
+            CheckerWrite::create(value("rsrv_1"), &key(&der), true).unwrap(),
             CheckerWrite::update(
                 value("rsrv_1"),
                 value("rsck_2"),
                 Some(&key(&der)),
                 true,
                 revision("1"),
-            ),
+            )
+            .unwrap(),
         ] {
             assert_eq!(write.sends_unaccepted_body(), !taken, "{hex}");
         }
@@ -485,14 +547,15 @@ fn a_key_the_service_refuses_is_sent_and_no_success_is_taken() {
         ],
     ] {
         for write in [
-            CheckerWrite::create(value("rsrv_1"), &key(der), true),
+            CheckerWrite::create(value("rsrv_1"), &key(der), true).unwrap(),
             CheckerWrite::update(
                 value("rsrv_1"),
                 value("rsck_2"),
                 Some(&key(der)),
                 true,
                 revision("1"),
-            ),
+            )
+            .unwrap(),
         ] {
             assert!(write.sends_unaccepted_body());
             let object = checker("rsck_2", ED25519_IDENTITY, "ed25519", "", "enabled", 1);
@@ -510,7 +573,8 @@ fn a_key_the_service_refuses_is_sent_and_no_success_is_taken() {
         }
     }
     // An update that keeps its key, or a tenant write, sends no key.
-    let kept = CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, true, revision("1"));
+    let kept =
+        CheckerWrite::update(value("rsrv_1"), value("rsck_2"), None, true, revision("1")).unwrap();
     assert!(!kept.sends_unaccepted_body());
     assert_eq!(kept.failed(SHAPE, Seen::Pending), PENDING);
     assert_eq!(kept.failed(SHAPE, Seen::Success), SHAPE);

@@ -2718,12 +2718,18 @@ pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
         Err(failure) => return failure.into(),
     };
     let server = &flags.server;
+    // A key file that cannot be read is exit 3 or 1 (`failure`); a key that
+    // cannot be checked builds no write, so nothing is sent: exit 6.
     let built = match &flags.write {
         CheckerWriteFlags::Create {
             public_key,
             enabled,
         } => read_public_key(public_key)
-            .map(|key| CheckerWrite::create(server.clone(), &key, *enabled)),
+            .map_err(failure)
+            .and_then(|key| {
+                CheckerWrite::create(server.clone(), &key, *enabled)
+                    .map_err(|error| refused(flags.write.name(), error))
+            }),
         CheckerWriteFlags::Update {
             checker,
             public_key,
@@ -2733,7 +2739,8 @@ pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
             .as_deref()
             .map(read_public_key)
             .transpose()
-            .map(|key| {
+            .map_err(failure)
+            .and_then(|key| {
                 CheckerWrite::update(
                     server.clone(),
                     checker.clone(),
@@ -2741,6 +2748,7 @@ pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
                     *enabled,
                     *expected_revision,
                 )
+                .map_err(|error| refused(flags.write.name(), error))
             }),
         CheckerWriteFlags::Tenant {
             checker,
@@ -2757,7 +2765,7 @@ pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
     };
     let write = match built {
         Ok(write) => write,
-        Err(error) => return failure(error).into(),
+        Err(failure) => return failure.into(),
     };
     let remote = Remote {
         tls: &tls,

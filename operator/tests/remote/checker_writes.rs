@@ -124,7 +124,7 @@ fn id(text: &str) -> PathValue {
 }
 
 fn create() -> CheckerWrite {
-    CheckerWrite::create(id("rsrv_1"), &key_of(&ED25519), true)
+    CheckerWrite::create(id("rsrv_1"), &key_of(&ED25519), true).unwrap()
 }
 
 /// The rotation of `chk_1` at 3 to [`P256`], disabled.
@@ -136,11 +136,12 @@ fn rotate() -> CheckerWrite {
         false,
         revision("3"),
     )
+    .unwrap()
 }
 
 /// The disable of `chk_1` at 3: an update that keeps its key.
 fn disable() -> CheckerWrite {
-    CheckerWrite::update(id("rsrv_1"), id("chk_1"), None, false, revision("3"))
+    CheckerWrite::update(id("rsrv_1"), id("chk_1"), None, false, revision("3")).unwrap()
 }
 
 /// The add (`added`) or removal of `tenant` to or from `chk_1` at 3.
@@ -499,13 +500,14 @@ fn a_success_to_a_key_the_service_refuses_is_exit_5() {
         assert_eq!(key.der(), der);
         for (write, status, answer, body) in [
             (
-                CheckerWrite::create(id("rsrv_1"), &key, true),
+                CheckerWrite::create(id("rsrv_1"), &key, true).unwrap(),
                 "201 Created",
                 applied(&shared_body("checker")),
                 format!(r#"{{"public_key_der":"{text}","status":"enabled"}}"#),
             ),
             (
-                CheckerWrite::update(id("rsrv_1"), id("chk_1"), Some(&key), false, revision("3")),
+                CheckerWrite::update(id("rsrv_1"), id("chk_1"), Some(&key), false, revision("3"))
+                    .unwrap(),
                 "200 OK",
                 applied(&shared_body("checker_tenants")),
                 format!(

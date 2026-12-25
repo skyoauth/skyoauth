@@ -227,6 +227,10 @@ pub enum NotSent {
     EarlyBytes,
     /// The socket took no byte of the write within `--idle-wait`.
     Stalled,
+    /// A checker write's `--public-key` could not be checked as the
+    /// service checks one (the provider could not run the P-256 point
+    /// check): the write is not built, before any connection.
+    KeyCheck,
 }
 
 /// Why a handshake failed, as a class: never the certificate, the name or
@@ -498,6 +502,10 @@ impl fmt::Display for NotSent {
                 f.write_str("the server sent something before the write was handed over")
             }
             Self::Stalled => f.write_str("the socket took none of it within --idle-wait"),
+            Self::KeyCheck => f.write_str(
+                "the --public-key file's key could not be checked as the service checks one (the \
+                 cryptographic provider failed), so no connection was made",
+            ),
         }
     }
 }

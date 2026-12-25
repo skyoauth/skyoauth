@@ -333,6 +333,8 @@ fn the_help_shows_the_checker_writes() {
          disabled by an update with --status disabled and\nno --public-key.",
         "None is ever gated, and none takes --acknowledge-widening.",
         "a key of another form is sent all the\nsame, and a 2xx to it is exit 5",
+        "a key that cannot be\nchecked (the cryptographic provider fails) is exit 6, before any\n\
+         connection, nothing sent.",
         "tenant_disabled: tenants add of a disabled tenant",
         "a resource server, tenant\nassignment, action or checker write: applied;",
         "the --tenant in its allowed_tenant_ids, at most 1,024 of them (add), or\nnot (remove)",

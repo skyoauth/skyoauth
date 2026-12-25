@@ -977,7 +977,9 @@ bytes of an Ed25519 SubjectPublicKeyInfo or the 91 of a P-256 one with
 an uncompressed point, a valid point either way, and an algorithm its
 signature algorithm policy takes; a key of another form is sent all the
 same, and a 2xx to it is exit 5, as is any other unknown outcome of it
-(check the --public-key file before writing again). The exit codes are
+(check the --public-key file before writing again); a key that cannot be
+checked (the cryptographic provider fails) is exit 6, before any
+connection, nothing sent. The exit codes are
 those of the role binding writes (not_found: no such resource server,
 checker of it or tenant, or, for remove, the tenant is not in the
 checker's set; invalid_request: a key the server does not take;
