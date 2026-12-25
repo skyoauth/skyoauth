@@ -823,8 +823,8 @@ a repeat after it applied is refused (conflict), so run it again only
 once no resource server of that audience exists.
 
 remote tenant-assignments create, update and disable write a tenant
-assignment of --resource-server (required; a tenant is a member of the
-body, not a flag) over one connection, as the resource server writes do.
+assignment of --resource-server (required; a create's tenant is a member
+of its body, not a flag) over one connection, as resource server writes do.
 create sends the --body file (POST to the resource server's
 tenant-assignments), update sends it to --assignment with
 \"expected_revision\":N appended (PATCH, a full replace of
@@ -1593,8 +1593,8 @@ impl ServerWriteFlags {
 }
 
 /// The flags of `remote tenant-assignments create`, `update` or `disable`:
-/// a write of a tenant assignment of `--resource-server` (its tenant a
-/// member of the body, not a flag). None is gated, so none takes
+/// a write of a tenant assignment of `--resource-server` (a create's tenant
+/// a member of its body, not a flag). None is gated, so none takes
 /// `--acknowledge-widening`.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct RemoteAssignmentWrite {

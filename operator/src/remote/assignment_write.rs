@@ -5,7 +5,7 @@
 //! one connection ([`write_tenant_assignment`]): the instance read, then
 //! the write, the connection's last ([`Session::write`], with
 //! `Connection: close`). An assignment is a resource server's, named in
-//! its path; its tenant is a member of its body.
+//! its path; its tenant is a member of a create's body, and immutable.
 //!
 //! - A create: `POST /admin/v1/resource-servers/{rs}/tenant-assignments`,
 //!   its body the `--body` file as [`super::body`] checks it, sent as
