@@ -138,7 +138,7 @@ until this proposal merges):
 | S2a | the egress allowlist writer | merged (#161) | tasks:1038 |
 | S3a | the audited workload writes of `crate::admin` | merged (#154) | `admin_http/mod.rs`:88 |
 | S3b | service identity and grant writes, library level | merged (#235) | `admin/mod.rs`; demo :82 |
-| **S3c** | **defined here:** the lock order of the gated tenant writes, the audited principal binding writes, the grant's binding and audience set writes, and the grant and binding operation kinds (library) | not started | tasks:1038; open rulings R1; demo :82, :584 |
+| **S3c** | **defined here:** the lock order of the gated tenant writes, the audited principal binding writes, the grant's binding and audience set writes, and the grant and binding operation kinds (library) | S3c-0 to S3c-3b merged | tasks:1038; open rulings R1; demo :82, :584 |
 | S4 | the admin read router (#162); the write router's request layer S4-0 (`admin_http/mod.rs`:3, :178; its PR number not verified) and S4-1 to S4-3 (#283, #322, #288) | merged | tasks:1039 |
 | S5 | operators: S5b writes, S5c kinds (#305), S5d routes (#313) | merged | tasks:187 |
 | S6 | folded into S7b (lead, 2026-12-12) | n/a | tasks:1033 |

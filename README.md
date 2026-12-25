@@ -684,7 +684,9 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Fourteen remote reads (Unix only), `remote operations list` and `get`,
+5. Sixteen remote reads (Unix only), `remote operations list` and `get`,
+`remote resource-servers list` and `get` (the instance's resource servers;
+a get's `--resource-server`),
 `remote trust-sources list` and `get`, `remote keyset-versions list`
 and `get`, `remote egress-allowlist list` and `get`, `remote operators
 list` and `get`, `remote credentials list` and `get` and `remote
@@ -746,7 +748,13 @@ bindings the same way, with no body file (create its `--operator`,
 without it; enable and disable a `--binding` at an
 `--expected-revision`), with the same exit codes; a create or an enable
 without `--acknowledge-widening` is sent and the service's refusal
-reported (exit 1), and a disable is never gated. Two narrowings (Unix
+reported (exit 1), and a disable is never gated. Three resource server
+writes (Unix only), `remote resource-servers create`, `update` and
+`disable`, write the instance's resource servers (create and update the
+`--body` file, a JSON object of at most 64 KiB checked for syntax only;
+update and disable a `--resource-server` at an `--expected-revision`);
+none is gated or takes `--acknowledge-widening`: exit 0 applied, 1
+refused, 6 not sent, 5 sent with its outcome unknown. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -764,8 +772,9 @@ or one `PUBLIC KEY` PEM section, never a private key) and its
 without `--acknowledge-widening` is sent and the service's refusal
 reported (exit 1), and no message shows the key, the file or the
 reference. A flag's value may also be given as `--flag=VALUE`, the one
-way to give a value that begins with `--`. Every remote family is built
-(S9b); they are in
+way to give a value that begins with `--`. Every S9b remote family is
+built (the workload object families follow as S10b, of which
+`resource-servers` is built); S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.

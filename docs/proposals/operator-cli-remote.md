@@ -490,10 +490,11 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   chain check (S6 folded in) and the wiring. **Done** since this list was
   written: S7b-3 (#393) and S7b-4b (#399, the listener served from
   `main`).
-- Every other route of public-api §7.1, the tenant and workload routes
-  included (`/admin/v1/tenants`, the tenant's principals, services,
-  keysets, bindings and grants, the tenant-scope read of the egress
-  allowlist, the resource servers): no change on `main` puts them on the
+- The tenant, workload and resource server routes of public-api §7.1
+  (`/admin/v1/tenants`, the tenant's principals, services, bindings and
+  grants, the resource servers): served since S10a
+  ([workload admin routes](workload-admin-routes.md)). The keysets' own
+  routes and the tenant-scope read of the egress allowlist are not on the
   router yet. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
   and its `{entry}`) are served.
 

@@ -2169,7 +2169,8 @@ const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'st
             "read the resource server with remote resource-servers get (the same \
              --resource-server): its revision still --expected-revision means the update was not \
              applied and may be run again; past it, compare its name, allowed_profiles, scopes, \
-             constraint_versions and status with the body sent: all five equal, it holds what \
+             constraint_versions and status with the body sent, each as a JSON value: all five \
+             equal, it holds what \
              was sent (this write or another committed it): do not run it again; any differing, \
              another write intervened: review before writing. An update is never gated: no \
              pending operation is from it, and a repeat of an applied update is refused \
