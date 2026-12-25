@@ -153,12 +153,13 @@ fn the_help_shows_the_checker_reads() {
         list.as_str(),
         get.as_str(),
         "remote checkers list and get, remote tenants list and get, remote\nprincipals list and \
-         get, remote services list and get and remote\nbindings list and get are reads of the \
-         admin API",
+         get, remote services list and get, remote bindings\nlist and get and remote grants list \
+         and get are reads of the admin\nAPI",
         "remote checkers\nreads the checker identities of --resource-server (required)",
         "allowed_tenant_ids, status and revision (never its key), and get takes\nits ID as \
          --checker (an ID as --after is);",
-        "checker_identities: N, tenants: N,\nprincipals: N, services: N, bindings: N),\nthe",
+        "checker_identities: N, tenants: N,\nprincipals: N, services: N, bindings: N, grants: \
+         N),\nthe",
         "a checker's public_mtls_identity as a\ncredential's public_identity, its key_algorithm \
          ed25519 or p256",
         "allowed_tenant_ids each 1 to 255 bytes without a NUL, in strictly\nincreasing byte \

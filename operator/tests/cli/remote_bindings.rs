@@ -154,14 +154,14 @@ fn the_help_shows_the_binding_reads() {
     for text in [
         list.as_str(),
         get.as_str(),
-        "remote services list and get and remote\nbindings list and get are reads of the admin \
-         API",
+        "remote services list and get, remote bindings\nlist and get and remote grants list and \
+         get are reads of the admin\nAPI",
         "remote bindings reads the principal bindings of --tenant (required),\neach one's id, \
          tenant_id, name, trust_source_id, profile,\nclaim_match_policy, workload_principal_id, \
          status and revision, and get\ntakes its ID as --binding (an ID as --after is).",
-        "principals: N, services: N, bindings: N),",
+        "principals: N, services: N, bindings: N, grants: N),",
         "principal binding's tenant_id the --tenant, its name as an entry's\nexact_destination",
-        "generic_production:\nsub), no member null.",
+        "generic_production:\nsub), no member null;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }

@@ -146,7 +146,7 @@ until this proposal merges):
 | S8 | the policy mirror (#259 and the writer) | merged | tasks:1034 |
 | S9 | the remote client: S9a (#403, #406), S9b (#412 to #432, hardening #435 to #443), S9c not built | S9a, S9b merged | [remote client](operator-cli-remote.md) |
 | **S10a** | **defined here:** the served routes of the workload objects (service) | S10a-1 to S10a-9 merged | tasks:1038; demo :82 |
-| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`), S10b-4 (`remote checkers`), S10b-5 (`remote tenants`, with its create), S10b-6 (`remote principals`), S10b-7 (`remote services`, with `audiences add` and `remove`) and S10b-8 (`remote bindings`, with the approve's answer check of its three kinds) built | tasks:1038; demo :82 |
+| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`), S10b-2 (`remote tenant-assignments`), S10b-3 (`remote actions`), S10b-4 (`remote checkers`), S10b-5 (`remote tenants`, with its create), S10b-6 (`remote principals`), S10b-7 (`remote services`, with `audiences add` and `remove`), S10b-8 (`remote bindings`, with the approve's answer check of its three kinds) and S10b-9 (`remote grants` list and get) built | tasks:1038; demo :82 |
 
 S10 is "the T13.8 chain", as the demo proposal guessed (demo :82): S10a
 serves the workload provisioning routes, S10b drives them. A slice's PRs
@@ -935,7 +935,7 @@ checks to `reads.rs` and a `*_write.rs` module):
 | S10b-6 | `remote principals` | 700 | S10a-7 |
 | S10b-7 | `remote services`, with `audiences add`, `remove` | 1000 | S10a-7 |
 | S10b-8 | `remote bindings`, the gated create, update, delete, and the approve's answer check for the three binding kinds (`decide.rs`) | 1300 | S10a-8 |
-| S10b-9 | `remote grants` reads | 500 | S10a-9 |
+| S10b-9 | `remote grants` reads (built) | 500 | S10a-9 |
 | S10b-10 | `remote grants` writes, the list-set subcommands, and the approve's answer check for the five grant kinds (`decide.rs`) | 1100 | S10b-9 |
 
 CLI total about 8,950 non-test lines. Until S10b-10, an approve of a

@@ -2856,3 +2856,306 @@ fn a_bindings_page_is_of_its_tenant_and_advances() {
     let another_name = with(&body, r#"{"bindings""#, r#"{"services""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }
+
+/// A delegation service grant of `ten_a`, as the service's
+/// `ServiceGrantObject` writes it (`service/src/admin_http/objects.rs`),
+/// named after its ID: two of a tenant never share a name.
+fn service_grant(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","name":"grant-{id}","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["read","orders:write"],"default_scopes":["read"],"resource_constraints":{GRANT_CONSTRAINTS},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_a","rsrv_b"],"revision":3}}"#
+    )
+}
+
+/// The `resource_constraints` of [`service_grant`]: an object of any
+/// members.
+const GRANT_CONSTRAINTS: &str = r#"{"n":1.5,"region":["eu"]}"#;
+
+/// The grant `grant` of `tenant`, read from `body`.
+fn read_grant(body: &str, tenant: &str, grant: &str) -> Result<Object, RemoteError> {
+    Object::grant(body.as_bytes(), &id(tenant), &id(grant))
+}
+
+/// The grant of `body` (of [`service_grant`]'s) with its mode `mode`, its
+/// target `target`, its status `status` and its activation state
+/// `activation` (JSON).
+fn moded(body: &str, mode: &str, target: &str, status: &str, activation: &str) -> String {
+    let body = with(
+        body,
+        r#""target_service_id":"svc_1","mode":"delegation""#,
+        &format!(r#""target_service_id":{target},"mode":"{mode}""#),
+    );
+    with(
+        &body,
+        r#""status":"enabled","activation_state":"not_required""#,
+        &format!(r#""status":{status},"activation_state":{activation}"#),
+    )
+}
+
+/// A service grant is exactly its sixteen members, in the service's order:
+/// `id`, `tenant_id` and `actor_principal_id` each 1 to 255 bytes,
+/// `target_service_id` one too or `null`, `name` as its column stores one,
+/// `mode` a stored mode, `scopes` scope tokens, `default_scopes` scope tokens
+/// or `null`, `resource_constraints` an object `jsonb` stores or `null`,
+/// `max_ttl` 1 to 300, `valid_until` a stored time or `null`, `status` and
+/// `activation_state` stored ones, its bindings and audiences stored IDs
+/// strictly increasing byte-wise, `revision` an integer of at least 1; the
+/// checks across members the table's; a get's `id` the `--grant`, its
+/// `tenant_id` the `--tenant`.
+// Mutants: a member's name, place or type not checked, or the count (a
+// service identity's members taken); a name the column refuses taken; a
+// mode, status or activation state not stored taken; a scope that is no
+// token taken; defaults empty, or not among the scopes, taken, or `null`
+// refused; constraints of another kind, or holding a NUL, taken, or `null`
+// refused; a TTL of 0, 301, a fraction or past `i32` taken; a time out of
+// the registry's range taken; a target without its mode (or the other way
+// round), reapproval without impersonation (or the other way round), an
+// enabled impersonation or no binding taken; IDs out of byte order taken;
+// the `id` or the `tenant_id` not compared with the one asked for.
+#[test]
+fn a_service_grant_is_exactly_its_shape() {
+    let good = service_grant("grnt_1");
+    let object = read_grant(&good, "ten_a", "grnt_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "tenant_id",
+            "name",
+            "actor_principal_id",
+            "target_service_id",
+            "mode",
+            "scopes",
+            "default_scopes",
+            "resource_constraints",
+            "max_ttl",
+            "valid_until",
+            "status",
+            "activation_state",
+            "allowed_binding_ids",
+            "resource_server_ids",
+            "revision",
+        ]
+    );
+    let scopes = r#""scopes":["read","orders:write"]"#;
+    let defaults = r#""default_scopes":["read"]"#;
+    let bindings = r#"["bnd_1","bnd_9"]"#;
+    let audiences = r#"["rsrv_a","rsrv_b"]"#;
+    let valid_until = r#""valid_until":1798761600123456"#;
+    let longest_id = "z".repeat(255);
+    let at = |time: &str| with(&good, valid_until, &format!(r#""valid_until":{time}"#));
+    let ttl = |seconds: &str| {
+        with(
+            &good,
+            r#""max_ttl":300"#,
+            &format!(r#""max_ttl":{seconds}"#),
+        )
+    };
+    for body in [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        moded(&good, "direct", "null", r#""enabled""#, r#""not_required""#),
+        moded(
+            &good,
+            "impersonation",
+            r#""svc_1""#,
+            r#""disabled""#,
+            r#""requires_reapproval""#,
+        ),
+        with(&good, defaults, r#""default_scopes":null"#),
+        with(
+            &good,
+            defaults,
+            r#""default_scopes":["orders:write","read"]"#,
+        ),
+        with(&good, scopes, r#""scopes":["read","read"]"#),
+        with(&good, GRANT_CONSTRAINTS, "null"),
+        with(&good, GRANT_CONSTRAINTS, "{}"),
+        with(
+            &good,
+            GRANT_CONSTRAINTS,
+            &format!(r#"{{"a":"\u0001","b{}":[{{}}]}}"#, '\u{e9}'),
+        ),
+        ttl("1"),
+        at("null"),
+        at(EARLIEST),
+        at(LATEST),
+        at("-5"),
+        with(&good, bindings, r#"["bnd_9"]"#),
+        with(&good, bindings, &format!(r#"["bnd_1","{longest_id}"]"#)),
+        with(&good, audiences, "[]"),
+        with(&good, "grant-grnt_1", "\u{e9}"),
+        with(
+            &good,
+            r#""revision":3"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_grant(&body, "ten_a", "grnt_1").is_ok(), "{body}");
+    }
+    for body in [
+        with(&good, "grant-grnt_1", ""),
+        with(&good, "grant-grnt_1", "grant grnt"),
+        with(&good, "grant-grnt_1", r"grant\tgrnt"),
+        with(&good, "grant-grnt_1", &"g".repeat(2049)),
+        with(&good, r#""name":"grant-grnt_1""#, r#""name":null"#),
+        with(&good, r#""wld_1""#, r#""""#),
+        with(&good, r#""wld_1""#, "null"),
+        with(&good, r#""svc_1""#, r#""""#),
+        with(&good, r#""svc_1""#, &format!(r#""{longest_id}z""#)),
+        with(&good, r#""delegation""#, r#""Delegation""#),
+        with(&good, r#""delegation""#, "null"),
+        moded(
+            &good,
+            "direct",
+            r#""svc_1""#,
+            r#""enabled""#,
+            r#""not_required""#,
+        ),
+        moded(
+            &good,
+            "delegation",
+            "null",
+            r#""enabled""#,
+            r#""not_required""#,
+        ),
+        moded(
+            &good,
+            "impersonation",
+            "null",
+            r#""disabled""#,
+            r#""requires_reapproval""#,
+        ),
+        moded(
+            &good,
+            "impersonation",
+            r#""svc_1""#,
+            r#""enabled""#,
+            r#""requires_reapproval""#,
+        ),
+        moded(
+            &good,
+            "impersonation",
+            r#""svc_1""#,
+            r#""disabled""#,
+            r#""not_required""#,
+        ),
+        moded(
+            &good,
+            "delegation",
+            r#""svc_1""#,
+            r#""disabled""#,
+            r#""requires_reapproval""#,
+        ),
+        with(&good, r#""not_required""#, r#""required""#),
+        with(&good, scopes, r#""scopes":["a b"]"#),
+        with(&good, scopes, r#""scopes":null"#),
+        with(&good, defaults, r#""default_scopes":[]"#),
+        with(&good, defaults, r#""default_scopes":["write"]"#),
+        with(&good, defaults, r#""default_scopes":["a\"b"]"#),
+        with(&good, defaults, r#""default_scopes":"read""#),
+        with(&good, GRANT_CONSTRAINTS, "[]"),
+        with(&good, GRANT_CONSTRAINTS, r#""{}""#),
+        with(&good, GRANT_CONSTRAINTS, r#"{"a":"x\u0000"}"#),
+        with(&good, GRANT_CONSTRAINTS, r#"{"a\u0000":1}"#),
+        with(&good, GRANT_CONSTRAINTS, r#"{"a":[{"b":["\u0000"]}]}"#),
+        ttl("0"),
+        ttl("301"),
+        ttl("-1"),
+        ttl("1.5"),
+        ttl("3e2"),
+        ttl("4294967596"),
+        ttl("null"),
+        ttl(r#""300""#),
+        at(BEFORE_EARLIEST),
+        at(AFTER_LATEST),
+        at("1.5"),
+        at(r#""1798761600123456""#),
+        with(&good, bindings, "[]"),
+        with(&good, bindings, r#"["bnd_9","bnd_1"]"#),
+        with(&good, bindings, r#"["bnd_1","bnd_1"]"#),
+        with(&good, bindings, r#"[""]"#),
+        with(&good, bindings, "null"),
+        with(&good, audiences, r#"["rsrv_b","rsrv_a"]"#),
+        with(&good, audiences, &format!(r#"["{longest_id}z"]"#)),
+        with(&good, audiences, "null"),
+        with(&good, r#""enabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(&good, "3}", r#"3,"kind":"grant"}"#),
+        with(
+            &good,
+            r#""max_ttl":300,"valid_until":1798761600123456"#,
+            r#""valid_until":1798761600123456,"max_ttl":300"#,
+        ),
+        format!(r#"{{"grant":{good}}}"#),
+        service_identity("grnt_1"),
+    ] {
+        assert_eq!(
+            read_grant(&body, "ten_a", "grnt_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(read_grant(&good, "ten_a", "grnt_2").unwrap_err(), SHAPE);
+    assert_eq!(read_grant(&good, "ten_b", "grnt_1").unwrap_err(), SHAPE);
+}
+
+/// A grants page: `grants` then `next`, each element a service grant of
+/// the `--tenant`, the page rule of a tenants page, and no two of its
+/// grants of one name.
+// Mutants: the array's name; an element not checked, or its `tenant_id`
+// not compared; the page rule not applied (`advances`); two grants of one
+// name taken.
+#[test]
+fn a_grants_page_is_of_its_tenant_and_advances() {
+    let read_of = |tenant: &str, body: &str, after: Option<&str>| {
+        Page::grants(body.as_bytes(), &id(tenant), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
+    advances_and_ends_at_next("grants", &service_grant, &read);
+    let body = format!(
+        r#"{{"grants":[{},{}],"next":null}}"#,
+        service_grant("grnt_1"),
+        moded(
+            &service_grant("grnt_2"),
+            "direct",
+            "null",
+            r#""disabled""#,
+            r#""not_required""#,
+        )
+    );
+    let page = Page::grants(body.as_bytes(), &id("ten_a"), None).unwrap();
+    assert_eq!(page.name(), "grants");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("ten_b", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"grants":[{},{}],"next":null}}"#,
+        service_grant("grnt_1"),
+        with(&service_grant("grnt_2"), "ten_a", "ten_b")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let unstored = format!(
+        r#"{{"grants":[{},{}],"next":null}}"#,
+        service_grant("grnt_1"),
+        with(&service_grant("grnt_2"), r#"["bnd_1","bnd_9"]"#, "[]")
+    );
+    assert_eq!(read(&unstored, None), Err(SHAPE));
+    // The same name twice: the table's `UNIQUE (tenant_id, name)` stores
+    // no such page; other names are taken.
+    let named = |id: &str, name: &str| with(&service_grant(id), &format!("grant-{id}"), name);
+    for (first, second, read_as) in [
+        ("billing", "billing", Err(SHAPE)),
+        ("billing", "Billing", Ok(2)),
+        ("billing", "billing2", Ok(2)),
+    ] {
+        let body = format!(
+            r#"{{"grants":[{},{}],"next":null}}"#,
+            named("grnt_1", first),
+            named("grnt_2", second)
+        );
+        assert_eq!(read(&body, None), read_as, "{body}");
+    }
+    let another_name = with(&body, r#"{"grants""#, r#"{"services""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

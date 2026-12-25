@@ -28,12 +28,13 @@
 //! operator-roles`, `remote resource-servers list` and `get`, `remote
 //! tenant-assignments list` and `get`, `remote actions list` and `get`,
 //! `remote checkers list` and `get`, `remote tenants list` and `get`,
-//! `remote principals list` and `get`, `remote services list` and `get`
-//! and `remote bindings list` and `get`) take CONN and their IDs
+//! `remote principals list` and `get`, `remote services list` and `get`,
+//! `remote bindings list` and `get` and `remote grants list` and `get`)
+//! take CONN and their IDs
 //! (`--tenant`, `--operation`, `--source`, `--keyset`, `--version`,
 //! `--entry`, `--operator`, `--credential`, `--binding`,
 //! `--resource-server`, `--assignment`, `--action`, `--checker`,
-//! `--principal`, `--service`, `--after`), each a path value (`PathValue`), refused
+//! `--principal`, `--service`, `--grant`, `--after`), each a path value (`PathValue`), refused
 //! here when it is not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
 //! `--request-digest` and `--expected-revision`, each refused here when it
@@ -310,6 +311,10 @@ Usage:
   skyoauth-operator remote bindings delete CONN --tenant ID
       --binding ID --expected-revision N
       [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote grants list CONN --tenant ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote grants get CONN --tenant ID
+      --grant ID                                                   (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -482,11 +487,11 @@ and get, remote operators list and get, remote credentials list and get,
 remote operator-roles list and get, remote resource-servers list and
 get, remote tenant-assignments list and get, remote actions list and get,
 remote checkers list and get, remote tenants list and get, remote
-principals list and get, remote services list and get and remote
-bindings list and get are reads of the admin API: each makes one
-connection as remote status does, reads and compares the instance
-identity on it, then sends its one GET on the same connection, after the
-identity's response. remote operations reads
+principals list and get, remote services list and get, remote bindings
+list and get and remote grants list and get are reads of the admin
+API: each makes one connection as remote status does, reads and
+compares the instance identity on it, then sends its one GET on the
+same connection, after the identity's response. remote operations reads
 the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
 required; remote keyset-versions reads the versions of a tenant's keyset
@@ -535,6 +540,13 @@ remote bindings reads the principal bindings of --tenant (required),
 each one's id, tenant_id, name, trust_source_id, profile,
 claim_match_policy, workload_principal_id, status and revision, and get
 takes its ID as --binding (an ID as --after is).
+remote grants reads the service grants of --tenant (required), each
+one's id, tenant_id, name, actor_principal_id, target_service_id, mode,
+scopes, default_scopes, resource_constraints (null for a stored value
+the service cannot render), max_ttl (in seconds), valid_until
+(microseconds since the Unix epoch, or null), status, activation_state,
+allowed_binding_ids, resource_server_ids (its audiences) and revision,
+and get takes its ID as --grant (an ID as --after is).
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
@@ -542,7 +554,7 @@ read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, versions: N, egress_allowlist: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
 tenant_assignments: N, actions: N, checker_identities: N, tenants: N,
-principals: N, services: N, bindings: N),
+principals: N, services: N, bindings: N, grants: N),
 the page's length, then each element's members as operations[I].NAME:
 (sources[I].NAME: and so on, by the page's name), then
 next:,
@@ -550,8 +562,8 @@ the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
 entries, operators, credentials, role bindings, resource servers, tenant
-assignments, actions, checkers, tenants, principals, services or bindings
-carries null). A get
+assignments, actions, checkers, tenants, principals, services, bindings
+or grants carries null). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -561,8 +573,8 @@ route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
 above --after, so that paging advances; an entries, operators,
 credentials, role bindings, resource servers, tenant assignments,
-actions, checkers, tenants, principals, services or bindings page's the
-same), and
+actions, checkers, tenants, principals, services, bindings or grants
+page's the same; a grants page's names each different), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
 a tenant assignment, an action or a checker of the --resource-server (its
@@ -607,7 +619,18 @@ repository_id, event_name, ref, environment and workflow_ref;
 kubernetes_production: kubernetes.io/serviceaccount/namespace,
 kubernetes.io/serviceaccount/service-account.name and
 kubernetes.io/serviceaccount/service-account.uid; generic_production:
-sub), no member null.
+sub), no member null; a service grant's tenant_id the --tenant, its name
+as an entry's exact_destination, its actor_principal_id 1 to 255 bytes
+without a NUL, its mode direct, delegation or impersonation, its
+target_service_id null for a direct grant, else as its
+actor_principal_id, its scopes as a resource server's scopes, its
+default_scopes null or not empty and each one of its scopes, its
+resource_constraints an object without a NUL or null, its max_ttl 1 to
+300, its valid_until null or in that range, its activation_state
+requires_reapproval for an impersonation grant, which is disabled, and
+not_required for the others, its allowed_binding_ids not empty and with
+its resource_server_ids each 1 to 255 bytes without a NUL, in strictly
+increasing byte order.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -1810,6 +1833,14 @@ pub enum Read {
         tenant: PathValue,
         binding: PathValue,
     },
+    /// `remote grants list`: the service grants of `--tenant`, the page
+    /// after `--after`.
+    Grants {
+        tenant: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote grants get`: `--grant` of `--tenant`.
+    Grant { tenant: PathValue, grant: PathValue },
 }
 
 impl Read {
@@ -1848,6 +1879,8 @@ impl Read {
             Self::Service { .. } => "remote services get",
             Self::Bindings { .. } => "remote bindings list",
             Self::Binding { .. } => "remote bindings get",
+            Self::Grants { .. } => "remote grants list",
+            Self::Grant { .. } => "remote grants get",
         }
     }
 }
@@ -2567,6 +2600,7 @@ const SERVICES: &str = "services";
 /// `audiences`, the group of `remote services audiences add` and `remove`.
 const AUDIENCES: &str = "audiences";
 const BINDINGS: &str = "bindings";
+const GRANTS: &str = "grants";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -2623,6 +2657,7 @@ const ACTION: &str = "--action";
 const CHECKER: &str = "--checker";
 const PRINCIPAL: &str = "--principal";
 const SERVICE: &str = "--service";
+const GRANT: &str = "--grant";
 const REQUEST_DIGEST: &str = "--request-digest";
 const EXPECTED_REVISION: &str = "--expected-revision";
 const BODY: &str = "--body";
@@ -2935,6 +2970,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(PRINCIPALS) => remote_read(PRINCIPALS, flags),
         Some(SERVICES) => remote_read(SERVICES, flags),
         Some(BINDINGS) => remote_read(BINDINGS, flags),
+        Some(GRANTS) => remote_read(GRANTS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -2943,8 +2979,8 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
 /// `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-/// `tenants`, `principals`, `services` or `bindings`), from the arguments
-/// after the family: its
+/// `tenants`, `principals`, `services`, `bindings` or `grants`, whose
+/// writes are not built), from the arguments after the family: its
 /// command, `list` or `get` (where the help may also be asked for), then
 /// its flags, the connection flags first and the IDs after them, each a
 /// path value.
@@ -3064,6 +3100,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (SERVICES, Some(GET)) => ("remote services get", &[TENANT, SERVICE]),
         (BINDINGS, Some(LIST)) => ("remote bindings list", &[TENANT, AFTER]),
         (BINDINGS, Some(GET)) => ("remote bindings get", &[TENANT, BINDING]),
+        (GRANTS, Some(LIST)) => ("remote grants list", &[TENANT, AFTER]),
+        (GRANTS, Some(GET)) => ("remote grants get", &[TENANT, GRANT]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -3187,6 +3225,14 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (BINDINGS, false) => Read::Binding {
             tenant: given.required_path_value(TENANT)?,
             binding: given.required_path_value(BINDING)?,
+        },
+        (GRANTS, true) => Read::Grants {
+            tenant: given.required_path_value(TENANT)?,
+            after: given.path_value(AFTER)?,
+        },
+        (GRANTS, false) => Read::Grant {
+            tenant: given.required_path_value(TENANT)?,
+            grant: given.required_path_value(GRANT)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,

@@ -860,4 +860,53 @@ fn an_approve_answer_is_the_plan_applied() {
         );
     assert_ne!(mismatched, UPDATE_PLAN_TEXT);
     assert!(parse(BINDING_UPDATE_KIND, &mismatched).is_none());
+    // The stored row the plan was read from (its prior value of a changed
+    // member, else its new one) holds every claim its profile requires,
+    // as the `0008` checks keep every row: an unchanged `generic_production`
+    // binding whose prior policy lacks `sub` was never stored.
+    let policy_only = UPDATE_PLAN_TEXT
+        .replace(
+            r#"["claim_match_policy","name"]"#,
+            r#"["claim_match_policy"]"#,
+        )
+        .replace(r#""name":"deploy-2""#, r#""name":"deploy-main""#);
+    let stored = policy_only.replace(
+        r#""prior":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main"}"#,
+        r#""prior":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"}}"#,
+    );
+    assert_ne!(stored, policy_only);
+    assert!(parse(BINDING_UPDATE_KIND, &stored).is_some(), "{stored}");
+    let unstored = stored.replace(
+        r#""prior":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"}}"#,
+        r#""prior":{"claim_match_policy":{"aud":"x"}}"#,
+    );
+    assert_ne!(unstored, stored);
+    assert!(
+        parse(BINDING_UPDATE_KIND, &unstored).is_none(),
+        "{unstored}"
+    );
+    // A changed profile: the stored row's is the prior one, with the
+    // plan's unchanged policy, which must hold the prior profile's claims.
+    let github = r#"{"environment":"prod","event_name":"push","ref":"refs/heads/main","repository_id":"2","repository_owner_id":"1","sub":"repo:o/r","workflow_ref":"o/r/.github/workflows/d.yml@refs/heads/main"}"#;
+    let from_github = stored
+        .replace(r#"["claim_match_policy"]"#, r#"["profile"]"#)
+        .replace(
+            r#""claim_match_policy":{"sub":"s2"}"#,
+            &format!(r#""claim_match_policy":{github}"#),
+        )
+        .replace(
+            r#""prior":{"claim_match_policy":{"aud":"x","sub":"repo:o/r"}}"#,
+            r#""prior":{"profile":"github_production"}"#,
+        );
+    assert!(from_github.contains(github), "{from_github}");
+    assert!(
+        parse(BINDING_UPDATE_KIND, &from_github).is_some(),
+        "{from_github}"
+    );
+    let unstored = from_github.replace(github, r#"{"aud":"x","sub":"repo:o/r"}"#);
+    assert_ne!(unstored, from_github);
+    assert!(
+        parse(BINDING_UPDATE_KIND, &unstored).is_none(),
+        "{unstored}"
+    );
 }

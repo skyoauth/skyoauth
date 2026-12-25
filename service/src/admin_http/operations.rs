@@ -810,7 +810,9 @@ mod tests {
     /// them, a service identity as a create answers it and unrendered, and
     /// a pending principal binding create (its plan's trust source, one the
     /// table can store, and workload principal complete, the source's `proof_bounds` its
-    /// `jsonb` text) and the binding its approve answers
+    /// `jsonb` text) and the binding its approve answers, and three service
+    /// grants as a read answers them: a delegation, a direct one unrendered
+    /// and an impersonation that waits for reapproval
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -1466,6 +1468,75 @@ mod tests {
                 rendered: false,
             },
         );
+        // Three service grants (S10b-9), each one the table stores, with
+        // the names of the rows above: a delegation grant as a create answers
+        // it (its constraints' members and numbers as the writer renders
+        // them, a `valid_until`, default scopes, two bindings and two
+        // audiences); a direct grant whose stored constraints cannot be
+        // rendered, as a read answers it, disabled, its `valid_until` before
+        // the epoch, no default scopes and no audience; and a dormant
+        // impersonation grant, as its create answers it.
+        let grant_row = crate::persistence::registry::ServiceGrant {
+            id: "grnt_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "billing-delegate".into(),
+            actor_principal_id: "wld_1".into(),
+            target_service_id: Some("svc_1".into()),
+            mode: crate::persistence::registry::GrantMode::Delegation,
+            scopes: vec!["orders:read".into(), "orders:write".into()],
+            default_scopes: Some(vec!["orders:read".into()]),
+            resource_constraints: serde_json::json!({
+                "region": ["eu"],
+                "n": 100,
+                "limit": 1.5,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            max_ttl: 300,
+            valid_until: Some(UNIX_EPOCH + Duration::from_micros(1_798_761_600_123_456)),
+            status: Status::Enabled,
+            activation_state: crate::persistence::registry::ActivationState::NotRequired,
+            allowed_binding_ids: vec!["bnd_1".into(), "bnd_9".into()],
+            resource_server_ids: vec!["rsrv_1".into(), "rsrv_2".into()],
+            revision: 1,
+        };
+        let grant_created =
+            crate::admin_http::objects::ServiceGrantObject::try_from(grant_row.clone()).unwrap();
+        let grant_unrendered = crate::admin_http::objects::ServiceGrantObject::try_from(
+            crate::persistence::registry::Rendered {
+                row: crate::persistence::registry::ServiceGrant {
+                    id: "grnt_2".into(),
+                    name: "reports-direct".into(),
+                    target_service_id: None,
+                    mode: crate::persistence::registry::GrantMode::Direct,
+                    default_scopes: None,
+                    max_ttl: 1,
+                    valid_until: Some(UNIX_EPOCH - Duration::from_micros(5)),
+                    status: Status::Disabled,
+                    allowed_binding_ids: vec!["bnd_9".into()],
+                    resource_server_ids: Vec::new(),
+                    revision: 4,
+                    ..grant_row.clone()
+                },
+                rendered: false,
+            },
+        )
+        .unwrap();
+        let grant_dormant = crate::admin_http::objects::ServiceGrantObject::try_from(
+            crate::persistence::registry::ServiceGrant {
+                id: "grnt_3".into(),
+                name: "billing-as-wld".into(),
+                mode: crate::persistence::registry::GrantMode::Impersonation,
+                resource_constraints: serde_json::Map::new(),
+                valid_until: None,
+                status: Status::Disabled,
+                activation_state: crate::persistence::registry::ActivationState::RequiresReapproval,
+                resource_server_ids: vec!["rsrv_1".into()],
+                ..grant_row
+            },
+        )
+        .unwrap();
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1546,6 +1617,9 @@ mod tests {
                 "principal_binding",
                 serde_json::to_string(&principal_binding),
             ),
+            ("grant", serde_json::to_string(&grant_created)),
+            ("grant_unrendered", serde_json::to_string(&grant_unrendered)),
+            ("grant_dormant", serde_json::to_string(&grant_dormant)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

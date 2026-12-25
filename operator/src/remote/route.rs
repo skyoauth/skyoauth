@@ -78,6 +78,9 @@
 //!   `PATCH .../bindings/{binding}` (an update, a full replace, and the
 //!   short disable) and `DELETE .../bindings/{binding}` (a delete, its
 //!   revision and acknowledgement in its body, the client's own).
+//! - the service grants of a tenant (S10b-9): `GET
+//!   /admin/v1/tenants/{tenant}/grants` and `.../grants/{grant}`; their
+//!   writes are not built yet (S10b-10).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -128,6 +131,7 @@ const PRINCIPALS: &str = "principals";
 const SERVICES: &str = "services";
 const AUDIENCES: &str = "audiences";
 const BINDINGS: &str = "bindings";
+const GRANTS: &str = "grants";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -396,6 +400,21 @@ impl Request {
     pub fn binding(tenant: &PathValue, binding: &PathValue) -> Self {
         let mut segments = bindings(tenant);
         segments.push(Segment::Value(binding));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the service grants of `tenant`, after the cursor
+    /// `after`, if given.
+    #[must_use]
+    pub fn grants_list(tenant: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&grants(tenant), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The service grant `grant` of `tenant`.
+    #[must_use]
+    pub fn grant(tenant: &PathValue, grant: &PathValue) -> Self {
+        let mut segments = grants(tenant);
+        segments.push(Segment::Value(grant));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -1034,6 +1053,14 @@ fn bindings(tenant: &PathValue) -> Vec<Segment<'_>> {
     segments
 }
 
+/// The path of the tenant `tenant`'s service grants: `tenants/{tenant}/
+/// grants`.
+fn grants(tenant: &PathValue) -> Vec<Segment<'_>> {
+    let mut segments = scope(Some(tenant));
+    segments.push(Segment::Fixed(GRANTS));
+    segments
+}
+
 /// The path of the resource server `server`'s tenant assignments.
 fn tenant_assignments(server: &PathValue) -> Vec<Segment<'_>> {
     vec![
@@ -1376,6 +1403,21 @@ mod tests {
             (
                 Request::binding(&value("ten_a"), &value("bnd_0-x")),
                 "GET /admin/v1/tenants/ten_a/bindings/bnd_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::grants_list(&value("ten_0-x"), None),
+                "GET /admin/v1/tenants/ten_0-x/grants HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::grants_list(&value("ten_a"), Some(&after)),
+                "GET /admin/v1/tenants/ten_a/grants?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::grant(&value("ten_a"), &value("grnt_0-x")),
+                "GET /admin/v1/tenants/ten_a/grants/grnt_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {

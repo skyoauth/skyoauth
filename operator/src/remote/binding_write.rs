@@ -808,9 +808,13 @@ fn is_mutable(fields: &[(String, Value)]) -> bool {
 /// are the service's: `changed` some of [`CHANGE_MEMBERS`], strictly
 /// increasing byte-wise; `prior` exactly those members in that order (its
 /// canonical order too), each of its type ([`is_member`]) and unlike the
-/// plan's new value; and not a disable-only update (`changed` empty or
-/// `status` alone, to `disabled`), which the service applies at once and
-/// never queues.
+/// plan's new value; the stored row the plan was read from (its `prior`
+/// value of a member it changes, else its new one) a row the table holds,
+/// its policy holding every claim its profile requires
+/// ([`has_required_claims`], the `0008` checks the locked row satisfies:
+/// `service/migrations/0008_binding_required_predicates.sql`); and not a
+/// disable-only update (`changed` empty or `status` alone, to
+/// `disabled`), which the service applies at once and never queues.
 fn is_change(fields: &[(String, Value)], changed: Option<&Value>, prior: Option<&Value>) -> bool {
     let (Some(Value::Array(changed)), Some(Value::Object(prior))) = (changed, prior) else {
         return false;
@@ -825,7 +829,18 @@ fn is_change(fields: &[(String, Value)], changed: Option<&Value>, prior: Option<
     let disable_only = names.iter().all(|name| *name == "status")
         && matches!(json::member_in(fields, "status"),
             Some(Value::String(status)) if status == "disabled");
+    // The stored row's profile and policy: the prior value of a changed
+    // member, else the plan's (an unchanged member's new value is the
+    // stored one).
+    let stored =
+        |name: &str| json::member_in(prior, name).or_else(|| json::member_in(fields, name));
+    let stored_bound = matches!(
+        (stored("profile"), stored("claim_match_policy")),
+        (Some(Value::String(profile)), Some(Value::Object(policy)))
+            if has_required_claims(profile, policy)
+    );
     !disable_only
+        && stored_bound
         && names.iter().all(|name| CHANGE_MEMBERS.contains(name))
         && names.windows(2).all(|pair| pair[0] < pair[1])
         && is_named(prior, &names)

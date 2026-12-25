@@ -112,7 +112,9 @@
 //! profile, claim policy and status, or the short disable), each from a
 //! `--body` file, `disable` and `delete`; every one but a disable and a
 //! disable-only update widens access, and with `--acknowledge-widening`
-//! may be left pending for a second approver (exit 0, not applied).
+//! may be left pending for a second approver (exit 0, not applied). Two
+//! more read a tenant's service grants (S10b-9): `remote grants list` and
+//! `get`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,

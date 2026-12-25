@@ -271,6 +271,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::principal(&id("ten_1"), &id("wld_1")),
             "/admin/v1/tenants/ten_1/principals/wld_1",
         ),
+        (
+            Request::grants_list(&id("ten_1"), None),
+            "/admin/v1/tenants/ten_1/grants",
+        ),
+        (
+            Request::grants_list(&id("ten_1"), Some(&id("grnt_9"))),
+            "/admin/v1/tenants/ten_1/grants?after=grnt_9",
+        ),
+        (
+            Request::grant(&id("ten_1"), &id("grnt_1")),
+            "/admin/v1/tenants/ten_1/grants/grnt_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -1290,5 +1302,151 @@ fn the_services_service_identity_bodies_are_read() {
     assert_eq!(
         *member(&disabled, "revision"),
         Value::Number("4".to_owned())
+    );
+}
+
+// Mutants: a service grant's member left out, added or out of order; a
+// value read as another (`target_service_id`, `default_scopes`,
+// `resource_constraints` or `valid_until` `null` refused, `valid_until`'s
+// sign lost, numbers read otherwise than written); its `id` or `tenant_id`
+// not compared with the one asked for; a page not read under `grants`.
+#[test]
+fn the_services_grant_bodies_are_read() {
+    let tenant = id("ten_a");
+    for (name, grant) in [
+        ("grant", "grnt_1"),
+        ("grant_unrendered", "grnt_2"),
+        ("grant_dormant", "grnt_3"),
+    ] {
+        let grant = id(grant);
+        let body = received(&Request::grant(&tenant, &grant), name);
+        let object = Object::grant(body.as_bytes(), &tenant, &grant).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "tenant_id",
+                "name",
+                "actor_principal_id",
+                "target_service_id",
+                "mode",
+                "scopes",
+                "default_scopes",
+                "resource_constraints",
+                "max_ttl",
+                "valid_until",
+                "status",
+                "activation_state",
+                "allowed_binding_ids",
+                "resource_server_ids",
+                "revision"
+            ],
+            "{name}"
+        );
+        assert!(Object::grant(body.as_bytes(), &tenant, &id("grnt_9")).is_err());
+        assert!(Object::grant(body.as_bytes(), &id("ten_b"), &grant).is_err());
+        let page = format!(r#"{{"grants":[{body}],"next":null}}"#);
+        let read = Page::grants(page.as_bytes(), &tenant, None).unwrap();
+        assert_eq!(read.name(), "grants");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::grants(page.as_bytes(), &id("ten_b"), None).is_err());
+        let other = format!(r#"{{"services":[{body}],"next":null}}"#);
+        assert!(Page::grants(other.as_bytes(), &tenant, None).is_err());
+    }
+    // The three as one page: their IDs increase and their names differ.
+    let bodies = ["grant", "grant_unrendered", "grant_dormant"].map(shared_body);
+    let page = format!(
+        r#"{{"grants":[{},{},{}],"next":"grnt_3"}}"#,
+        bodies[0], bodies[1], bodies[2]
+    );
+    let read = Page::grants(page.as_bytes(), &tenant, None).unwrap();
+    assert_eq!(read.objects().len(), 3);
+    assert_eq!(read.next().map(PathValue::as_str), Some("grnt_3"));
+    let grant = id("grnt_1");
+    let body = shared_body("grant");
+    let delegation = Object::grant(body.as_bytes(), &tenant, &grant).unwrap();
+    assert_eq!(*member(&delegation, "name"), text("billing-delegate"));
+    assert_eq!(*member(&delegation, "actor_principal_id"), text("wld_1"));
+    assert_eq!(*member(&delegation, "target_service_id"), text("svc_1"));
+    assert_eq!(*member(&delegation, "mode"), text("delegation"));
+    assert_eq!(
+        *member(&delegation, "scopes"),
+        Value::Array(vec![text("orders:read"), text("orders:write")])
+    );
+    assert_eq!(
+        *member(&delegation, "default_scopes"),
+        Value::Array(vec![text("orders:read")])
+    );
+    let Value::Object(constraints) = member(&delegation, "resource_constraints") else {
+        panic!("constraints not an object");
+    };
+    let numbers: Vec<(&str, &Value)> = constraints
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .filter(|(_, value)| matches!(value, Value::Number(_)))
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            ("limit", &Value::Number("1.5".to_owned())),
+            ("n", &Value::Number("100".to_owned()))
+        ]
+    );
+    assert_eq!(
+        *member(&delegation, "max_ttl"),
+        Value::Number("300".to_owned())
+    );
+    assert_eq!(
+        *member(&delegation, "valid_until"),
+        Value::Number("1798761600123456".to_owned())
+    );
+    assert_eq!(*member(&delegation, "status"), text("enabled"));
+    assert_eq!(
+        *member(&delegation, "activation_state"),
+        text("not_required")
+    );
+    assert_eq!(
+        *member(&delegation, "allowed_binding_ids"),
+        Value::Array(vec![text("bnd_1"), text("bnd_9")])
+    );
+    assert_eq!(
+        *member(&delegation, "resource_server_ids"),
+        Value::Array(vec![text("rsrv_1"), text("rsrv_2")])
+    );
+    assert_eq!(
+        *member(&delegation, "revision"),
+        Value::Number("1".to_owned())
+    );
+    let grant = id("grnt_2");
+    let body = shared_body("grant_unrendered");
+    let direct = Object::grant(body.as_bytes(), &tenant, &grant).unwrap();
+    assert_eq!(*member(&direct, "target_service_id"), Value::Null);
+    assert_eq!(*member(&direct, "mode"), text("direct"));
+    assert_eq!(*member(&direct, "default_scopes"), Value::Null);
+    assert_eq!(*member(&direct, "resource_constraints"), Value::Null);
+    assert_eq!(*member(&direct, "max_ttl"), Value::Number("1".to_owned()));
+    assert_eq!(
+        *member(&direct, "valid_until"),
+        Value::Number("-5".to_owned())
+    );
+    assert_eq!(*member(&direct, "status"), text("disabled"));
+    assert_eq!(
+        *member(&direct, "resource_server_ids"),
+        Value::Array(Vec::new())
+    );
+    assert_eq!(*member(&direct, "revision"), Value::Number("4".to_owned()));
+    let grant = id("grnt_3");
+    let body = shared_body("grant_dormant");
+    let dormant = Object::grant(body.as_bytes(), &tenant, &grant).unwrap();
+    assert_eq!(*member(&dormant, "mode"), text("impersonation"));
+    assert_eq!(
+        *member(&dormant, "resource_constraints"),
+        Value::Object(Default::default())
+    );
+    assert_eq!(*member(&dormant, "valid_until"), Value::Null);
+    assert_eq!(*member(&dormant, "status"), text("disabled"));
+    assert_eq!(
+        *member(&dormant, "activation_state"),
+        text("requires_reapproval")
     );
 }
