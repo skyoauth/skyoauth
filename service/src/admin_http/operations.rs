@@ -803,9 +803,9 @@ mod tests {
     /// credential, two role bindings and a page of each, a pending role
     /// binding create and enable, a resource server and a tenant
     /// assignment each as a create and as the short disable (its
-    /// `constraint_versions` unrendered) answer it, and an action as a
-    /// create answers it (`operator/tests/remote/reads.rs` parses the same
-    /// text). Byte for
+    /// `constraint_versions` unrendered) answer it, an action as a create
+    /// answers it, and a checker as a create answers it and with a tenant
+    /// set (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
     #[test]
@@ -1285,6 +1285,36 @@ mod tests {
                 revision: 1,
             },
         );
+        // A checker as a create answers it (an Ed25519 key, no tenant) and
+        // after a rotation to a P-256 key, two tenant adds and a disable
+        // (its tenant set sorted).
+        let checker = |identity: &str, algorithm, tenants: &[&str], status, revision| {
+            crate::admin_http::objects::CheckerObject::from(
+                crate::persistence::registry::ResourceServerChecker {
+                    id: "chk_1".into(),
+                    resource_server_id: "rsrv_1".into(),
+                    public_mtls_identity: identity.into(),
+                    key_algorithm: algorithm,
+                    allowed_tenant_ids: tenants.iter().map(|&tenant| tenant.into()).collect(),
+                    status,
+                    revision,
+                },
+            )
+        };
+        let created_checker = checker(
+            "spki-sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9",
+            crate::persistence::registry::KeyAlgorithm::Ed25519,
+            &[],
+            Status::Enabled,
+            1,
+        );
+        let checker_tenants = checker(
+            "spki-sha256:5a7a78cca4a0f420d9bc62bb669c3c2759e39f723d3ae10dcbe0f0815a07ecd4",
+            crate::persistence::registry::KeyAlgorithm::P256,
+            &["ten_a", "ten_b"],
+            Status::Disabled,
+            4,
+        );
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1343,6 +1373,8 @@ mod tests {
                 serde_json::to_string(&assignment_disabled),
             ),
             ("action", serde_json::to_string(&action)),
+            ("checker", serde_json::to_string(&created_checker)),
+            ("checker_tenants", serde_json::to_string(&checker_tenants)),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }

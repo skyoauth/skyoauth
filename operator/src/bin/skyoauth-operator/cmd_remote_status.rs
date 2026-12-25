@@ -118,27 +118,37 @@
 //! ([`write_action`]), run and printed as a resource server write's; their
 //! exit 5 names the action's read alone (a create's: the resource server's
 //! list, by its `action_name`).
+//!
+//! The checker identities (S10b-4: `remote checkers list` and `get`, of
+//! `--resource-server`) are two more reads, and their writes (`create`,
+//! `update`, `tenants add` and `tenants remove`; the service serves no
+//! short disable) are [`run_checker_write`] ([`write_checker`]): a create's
+//! or a rotation's `--public-key` file is read as an enrollment's
+//! ([`read_public_key`]), every body is the command's own, and the answer
+//! is printed as an action write's; their exit 5 names the checker's read
+//! alone (a create's: the resource server's list, by the key's
+//! `public_mtls_identity`).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    ActionWrite, AssignmentWrite, BodyError, CertificateChain, ClientKey, ClientTls,
+    ActionWrite, AssignmentWrite, BodyError, CertificateChain, CheckerWrite, ClientKey, ClientTls,
     CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite,
     Object, OperatorWrite, Page, PolicyWrite, ReadFailure, Remote, RemoteError, Request, Reread,
     RoleWrite, ServerWrite, SourceWrite, Step, Value, Waits, Written, decide, read_body,
     read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
-    write_action, write_egress, write_enroll, write_keyset, write_operator, write_policy,
-    write_resource_server, write_role, write_source, write_tenant_assignment,
+    write_action, write_checker, write_egress, write_enroll, write_keyset, write_operator,
+    write_policy, write_resource_server, write_role, write_source, write_tenant_assignment,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        ActionWriteFlags, AssignmentWriteFlags, Conn, Decide, EgressWriteFlags, KeysetWriteFlags,
-        OperatorWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite, RemoteDecide,
-        RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
-        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteSourceWrite,
-        RemoteStatus, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
+        ActionWriteFlags, AssignmentWriteFlags, CheckerWriteFlags, Conn, Decide, EgressWriteFlags,
+        KeysetWriteFlags, OperatorWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite,
+        RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite,
+        RemoteOperatorWrite, RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
+        RemoteSourceWrite, RemoteStatus, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -226,6 +236,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         }
         Read::Actions { server, after } => Request::actions_list(server, after.as_ref()),
         Read::Action { server, action } => Request::action(server, action),
+        Read::Checkers { server, after } => Request::checkers_list(server, after.as_ref()),
+        Read::Checker { server, checker } => Request::checker(server, checker),
     };
     let shown = read_route(
         &tls,
@@ -322,6 +334,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             ),
             Read::Action { server, action } => {
                 object(&Object::action(body, server, action)?, conn.json)
+            }
+            Read::Checkers { server, after } => page(
+                &Page::checkers(body, server, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Checker { server, checker } => {
+                object(&Object::checker(body, server, checker)?, conn.json)
             }
         })
     });
@@ -2679,6 +2699,340 @@ fn action_written(write: &ActionWriteFlags, sent: &ActionWrite, error: RemoteErr
         (ActionWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) => {
             "if an earlier attempt of this write may have committed, read the action and compare \
              its revision and values before writing again (remote actions get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A checker identity write: the credential files, then (a create, a
+/// rotation) the `--public-key` file, read as an enrollment's (no byte of
+/// it, nor its path, is ever shown), then the instance read and the write
+/// on one connection; its answer printed as an action write's, the applied
+/// checker as `get` prints it. There is no disable: an update with the
+/// status `disabled` and no key is one.
+pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
+    let conn = &flags.conn;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let server = &flags.server;
+    // A key file that cannot be read is exit 3 or 1 (`failure`); a key that
+    // cannot be checked builds no write, so nothing is sent: exit 6.
+    let built = match &flags.write {
+        CheckerWriteFlags::Create {
+            public_key,
+            enabled,
+        } => read_public_key(public_key)
+            .map_err(failure)
+            .and_then(|key| {
+                CheckerWrite::create(server.clone(), &key, *enabled)
+                    .map_err(|error| refused(flags.write.name(), error))
+            }),
+        CheckerWriteFlags::Update {
+            checker,
+            public_key,
+            enabled,
+            expected_revision,
+        } => public_key
+            .as_deref()
+            .map(read_public_key)
+            .transpose()
+            .map_err(failure)
+            .and_then(|key| {
+                CheckerWrite::update(
+                    server.clone(),
+                    checker.clone(),
+                    key.as_ref(),
+                    *enabled,
+                    *expected_revision,
+                )
+                .map_err(|error| refused(flags.write.name(), error))
+            }),
+        CheckerWriteFlags::Tenant {
+            checker,
+            tenant,
+            added,
+            expected_revision,
+        } => Ok(CheckerWrite::tenant(
+            server.clone(),
+            checker.clone(),
+            tenant.clone(),
+            *added,
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_checker(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(checker)) => Outcome {
+            output: shown(&checker, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a checker write (its 202 is an error,
+        // `CheckerWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => checker_written(
+            &flags.write,
+            &write,
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => checker_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How the `--public-key` file's key is found among the checkers: by the
+/// `public_mtls_identity` the service derives from it, compared as a JSON
+/// value, the list read with `--json`, page by page.
+macro_rules! key_listed {
+    () => {
+        "remote checkers list --json (the same --resource-server), every page (run it again with \
+         --after set to each page's next until next is null), comparing each public_mtls_identity \
+         as a JSON value with the key's (spki-sha256: and the SHA-256 of the --public-key file's \
+         DER in lowercase hexadecimal)"
+    };
+}
+
+/// [`contradicted!`] for a create or a rotation whose key the service
+/// never takes ([`ReadFailure::UnacceptedBody`]).
+const CHECKER_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but the --public-key file holds a key the service \
+     never takes (it cannot apply such a key as sent)",
+    "the resource server's checkers with remote checkers list --json (the same --resource-server, \
+     every page, following next with --after)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a checker write, which
+/// the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const CHECKER_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every checker \
+     write at once)",
+    "the resource server's checkers with remote checkers list --json (the same --resource-server, \
+     every page, following next with --after)",
+    "instance's",
+    ""
+);
+
+/// What to do after the unknown outcome of a create or a rotation whose key
+/// the service never takes (`sends_unaccepted_body`) when no 2xx was seen,
+/// as [`REFUSED_BODY`]: the service never applies such a key as sent, so
+/// the file is to be checked before any write. It claims no answer: which
+/// refusal comes first depends on more than the key (a missing resource
+/// server is answered before it).
+const REFUSED_KEY: &str = "Reconcile first: the --public-key file holds a key the service never \
+                           takes (only the 44 bytes of an Ed25519 SubjectPublicKeyInfo or the \
+                           91 of a P-256 one with an uncompressed point, a valid point either \
+                           way); the \
+                           service cannot apply such a key as sent, so check and correct the \
+                           --public-key file before writing again.";
+
+/// What to run, after a checker write's exit 5, before it is run again, as
+/// [`action_reconcile`]: no write is ever gated. A create's natural key is
+/// its key: the service derives the `public_mtls_identity` from it, unique
+/// across the instance (a second checker of it is refused, `conflict`), so
+/// a checker of that identity in the `--resource-server`'s list (read with
+/// `--json`, every page) means the key is registered (by a create or a
+/// rotation, this write's or another's); its absence is not
+/// proof, since a later update can rotate the key away, so the checkers
+/// not known before are reviewed and independent confirmation is asked
+/// for. Every other write is checked against the stored revision, one
+/// below `--expected-revision` read as for an action (not applied, written
+/// afresh at the stored revision, never repeated as it is); past it, what
+/// the write sets is compared as JSON values, read with `--json`: an
+/// update's status and, with `--public-key`, its identity and algorithm; a
+/// tenant write's `--tenant` in `allowed_tenant_ids` or not. A repeat of an
+/// applied one is refused (`stale_revision`: the service checks the
+/// revision before the tenant set), so the read is enough.
+const fn checker_reconcile(write: &CheckerWriteFlags) -> &'static str {
+    match write {
+        CheckerWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "find the checker by its key in ",
+            key_listed!(),
+            ": a key is held by at most one checker across the instance, so a checker of the \
+             resource server holding it means the key is registered (by this write or another, a \
+             create or a rotation): do not run it again. None is inconclusive: \
+             an applied create's key can since have been replaced by an update (the list shows no \
+             history), so also review each checker of that list not known before, and get \
+             independent confirmation outside this command (from the instance's other operators) \
+             that no checker was created by this write before running it again. A create is \
+             never gated: no pending operation is from it."
+        ),
+        CheckerWriteFlags::Update {
+            public_key: Some(_),
+            ..
+        } => concat!(
+            settled!(),
+            "read the checker with remote checkers get --json (the same --resource-server and \
+             --checker): its revision still --expected-revision means the update was not applied \
+             and may be run again; below it, --expected-revision was too high, so the update was \
+             not applied (the service refuses it, stale_revision), but do not simply run it \
+             again: check that --resource-server and --checker name the checker intended, review \
+             its current state and write afresh at its actual revision; past it, compare its \
+             status with --status, its public_mtls_identity with the key's (spki-sha256: and the \
+             SHA-256 of the --public-key file's DER in lowercase hexadecimal) and its \
+             key_algorithm with the key's (ed25519 or p256), each as a JSON value: all three \
+             equal, it holds what was sent (this write or another committed it): do not run it \
+             again; any differing, another write intervened: review before writing. An update is \
+             never gated: no pending operation is from it, and a repeat of an applied update is \
+             refused (stale_revision), so this read is enough."
+        ),
+        CheckerWriteFlags::Update {
+            public_key: None, ..
+        } => concat!(
+            settled!(),
+            "read the checker with remote checkers get --json (the same --resource-server and \
+             --checker): its revision still --expected-revision means the update was not applied \
+             and may be run again; below it, --expected-revision was too high, so the update was \
+             not applied (the service refuses it, stale_revision), but do not simply run it \
+             again: check that --resource-server and --checker name the checker intended, review \
+             its current state and write afresh at its actual revision; past it, compare its \
+             status with --status as a JSON value: equal, it holds what was sent (this write or \
+             another committed it; an update without --public-key keeps the key): do not run it \
+             again; differing, another write intervened: review before writing. An update is \
+             never gated: no pending operation is from it, and a repeat of an applied update is \
+             refused (stale_revision), so this read is enough."
+        ),
+        CheckerWriteFlags::Tenant { added: true, .. } => concat!(
+            settled!(),
+            "read the checker with remote checkers get --json (the same --resource-server and \
+             --checker): its revision still --expected-revision means the add was not applied and \
+             may be run again; below it, --expected-revision was too high, so the add was not \
+             applied (the service refuses it, stale_revision), but do not simply run it again: \
+             check that --resource-server and --checker name the checker intended, review its \
+             current state and write afresh at its actual revision; past it, look for --tenant in \
+             its allowed_tenant_ids, comparing each with it as a JSON string: there, the tenant is \
+             in the set (this write or another added it): do not run it again; absent, another \
+             write intervened: review before writing. A tenant add is never gated: no pending \
+             operation is from it, and a repeat of an applied add is refused (stale_revision), so \
+             this read is enough."
+        ),
+        CheckerWriteFlags::Tenant { added: false, .. } => concat!(
+            settled!(),
+            "read the checker with remote checkers get --json (the same --resource-server and \
+             --checker): its revision still --expected-revision means the removal was not applied \
+             and may be run again; below it, --expected-revision was too high, so the removal was \
+             not applied (the service refuses it, stale_revision), but do not simply run it \
+             again: check that --resource-server and --checker name the checker intended, review \
+             its current state and write afresh at its actual revision; past it, look for \
+             --tenant in its allowed_tenant_ids, comparing each with it as a JSON string: absent, \
+             the tenant is out of the set (this write or another removed it): do not run it \
+             again; there, another write intervened: review before writing. A tenant removal is \
+             never gated: no pending operation is from it, and a repeat of an applied removal is \
+             refused (stale_revision: the service checks the revision before the set), so this \
+             read is enough."
+        ),
+    }
+}
+
+/// The failure of a checker write, as [`action_written`]'s: exit 1 for a
+/// refusal, with the hint of a `stale_revision` (all but a create), a
+/// `conflict` (a create or a rotation: another checker holds the key; a
+/// tenant add: the tenant is in the set, has no assignment of the resource
+/// server, or the set is full) or a removal's `not_found`; exit 5 when it
+/// was sent and its outcome is unknown, with the reads that reconcile it
+/// ([`CHECKER_PENDING`], [`CHECKER_UNACCEPTED`], [`REFUSED_KEY`] for
+/// another unknown outcome of a key the service refuses, else
+/// [`checker_reconcile`]); else 6. No hint repeats an ID or a value.
+fn checker_written(write: &CheckerWriteFlags, sent: &CheckerWrite, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(CHECKER_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(CHECKER_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_KEY
+        } else {
+            checker_reconcile(write)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The restrictions by kind are kept as defence, as an action write's:
+    // the service answers no `stale_revision` to a create and no `conflict`
+    // to an update without a key or to a removal.
+    let hint = match (write, &error) {
+        (CheckerWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => concat!(
+            "a checker of this key exists already, of this or another resource server, enabled or \
+             not (a key is held by at most one checker across the instance); if an earlier create \
+             may have committed, find it by its key: ",
+            key_listed!()
+        ),
+        (
+            CheckerWriteFlags::Update {
+                public_key: Some(_),
+                ..
+            },
+            RemoteError::Refused("conflict"),
+        ) => concat!(
+            "another checker holds this key already, of this or another resource server, enabled \
+             or not (a key is held by at most one checker across the instance), so the rotation \
+             cannot apply while it does; to look for it among this resource server's checkers: ",
+            key_listed!()
+        ),
+        (
+            CheckerWriteFlags::Update {
+                public_key: Some(_),
+                ..
+            },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the checker with remote \
+             checkers get --json (the same --resource-server and --checker) and compare its \
+             revision with --expected-revision, its status with --status, and its \
+             public_mtls_identity and key_algorithm with the key's, each as a JSON value, before \
+             writing again"
+        }
+        (
+            CheckerWriteFlags::Update {
+                public_key: None, ..
+            },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the checker with remote \
+             checkers get --json (the same --resource-server and --checker) and compare its \
+             revision with --expected-revision and its status with --status as a JSON value (an \
+             update without --public-key keeps the key) before writing again"
+        }
+        (CheckerWriteFlags::Tenant { added: true, .. }, RemoteError::Refused("conflict")) => {
+            "the tenant is in the checker's set already, has no assignment of the resource \
+             server, or the set holds 1,024 tenants: read the checker with remote checkers get \
+             --json (the same --resource-server and --checker) and look for --tenant in its \
+             allowed_tenant_ids, and the tenant's assignment with remote tenant-assignments list \
+             --json (the same --resource-server), every page (run it again with --after set to \
+             each page's next until next is null), comparing each tenant_id with --tenant as a \
+             JSON string"
+        }
+        (CheckerWriteFlags::Tenant { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the checker with remote \
+             checkers get --json (the same --resource-server and --checker) and compare its \
+             revision with --expected-revision and look for --tenant in its allowed_tenant_ids, \
+             comparing each with it as a JSON string, before writing again"
+        }
+        (CheckerWriteFlags::Tenant { added: false, .. }, RemoteError::Refused("not_found")) => {
+            "no such resource server, checker of it or tenant, or the tenant is not in the \
+             checker's set: read the checker with remote checkers get --json (the same \
+             --resource-server and --checker) and look for --tenant in its allowed_tenant_ids, \
+             comparing each with it as a JSON string"
         }
         _ => return refused(name, error),
     };

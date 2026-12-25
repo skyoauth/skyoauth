@@ -684,12 +684,15 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Twenty remote reads (Unix only), `remote operations list` and `get`,
+5. Twenty-two remote reads (Unix only), `remote operations list` and `get`,
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
 `--assignment`), `remote actions list` and `get` (the actions of a
-`--resource-server`; a get's `--action`),
+`--resource-server`; a get's `--action`), `remote checkers list` and
+`get` (the checker identities of a `--resource-server`, each one's key
+identity, algorithm and tenant set, never key material; a get's
+`--checker`),
 `remote trust-sources list` and `get`, `remote keyset-versions list`
 and `get`, `remote egress-allowlist list` and `get`, `remote operators
 list` and `get`, `remote credentials list` and `get` and `remote
@@ -775,7 +778,21 @@ way (create and update the `--body` file: a create's takes the
 since the service serves no short disable of an action: an update whose
 body has the `status` `disabled` disables it, and that body must hold the
 other four members at their current values, as `remote actions get
---json` shows them (an update replaces all five). Two narrowings (Unix
+--json` shows them (an update replaces all five). Four checker writes
+(Unix only), `remote checkers create`, `update`, `tenants add` and
+`tenants remove`, write the checker identities of a `--resource-server`
+the same way, each body the command's own: a create sends the
+`--public-key` file's key (read as an enrollment's) and `--status`; an
+update of a `--checker` at an `--expected-revision` sends `--status` and
+either a new `--public-key` (a rotation) or none (the key kept); `tenants
+add` and `tenants remove` add a `--tenant` to the checker's tenant set or
+remove it (a `DELETE`) at an `--expected-revision`. They have the same
+exit codes; there is no `disable`, since the service serves no short
+disable of a checker: an update with `--status disabled` and no
+`--public-key` disables it. A key the service never takes (other than
+an Ed25519 or uncompressed P-256 `SubjectPublicKeyInfo` with a valid
+point) is still sent,
+and a success to it is exit 5. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -795,7 +812,8 @@ reported (exit 1), and no message shows the key, the file or the
 reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. Every S9b remote family is
 built (the workload object families follow as S10b, of which
-`resource-servers`, `tenant-assignments` and `actions` are built); S9b's are in
+`resource-servers`, `tenant-assignments`, `actions` and `checkers` are
+built); S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.

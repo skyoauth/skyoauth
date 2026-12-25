@@ -45,6 +45,14 @@
 //!   `POST .../actions` (a create) and `PATCH .../actions/{action}` (an
 //!   update, a full replace: the service has no short disable of an
 //!   action).
+//! - the checker identities of a resource server (S10b-4):
+//!   `GET /admin/v1/resource-servers/{rs}/checker-identities` and
+//!   `.../checker-identities/{checker}`; and their writes, crate-internal,
+//!   each body the client's own: `POST .../checker-identities` (a create),
+//!   `PATCH .../checker-identities/{checker}` (an update, a full body: the
+//!   service has no short disable of a checker), `POST .../{checker}/
+//!   tenants` (a tenant add) and `DELETE .../{checker}/tenants/{tenant}`
+//!   (a tenant removal, its revision in its body).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -90,6 +98,7 @@ const OPERATOR_ROLES: &str = "operator-roles";
 const RESOURCE_SERVERS: &str = "resource-servers";
 const TENANT_ASSIGNMENTS: &str = "tenant-assignments";
 const ACTIONS: &str = "actions";
+const CHECKER_IDENTITIES: &str = "checker-identities";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -281,6 +290,21 @@ impl Request {
     pub fn action(server: &PathValue, action: &PathValue) -> Self {
         let mut segments = actions(server);
         segments.push(Segment::Value(action));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the checker identities of the resource server `server`,
+    /// after the cursor `after`, if given.
+    #[must_use]
+    pub fn checkers_list(server: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&checkers(server), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The checker identity `checker` of the resource server `server`.
+    #[must_use]
+    pub fn checker(server: &PathValue, checker: &PathValue) -> Self {
+        let mut segments = checkers(server);
+        segments.push(Segment::Value(checker));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -568,6 +592,65 @@ impl Request {
         Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
     }
 
+    /// The create of a checker identity of the resource server `server`:
+    /// `POST /admin/v1/resource-servers/{rs}/checker-identities` with
+    /// `body`, the client's own
+    /// ([`CheckerWrite::create`](super::CheckerWrite::create)).
+    pub(crate) fn checker_create(server: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&checkers(server), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the checker identity `checker` of the resource server
+    /// `server`: `PATCH .../checker-identities/{checker}` with `body`, the
+    /// client's own ([`CheckerWrite::update`](super::CheckerWrite::update)).
+    /// The service takes no short disable of a checker (S10a-4): a disable
+    /// is this full body with `status` `disabled`.
+    pub(crate) fn checker_update(server: &PathValue, checker: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = checkers(server);
+        segments.push(Segment::Value(checker));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The add of the tenant `tenant` to the checker identity `checker` of
+    /// the resource server `server`: `POST .../checker-identities/
+    /// {checker}/tenants` with exactly
+    /// `{"tenant_id":"<tenant>","expected_revision":N}` (the tenant ID, a
+    /// path value, needs no escape).
+    pub(crate) fn checker_tenant_add(
+        server: &PathValue,
+        checker: &PathValue,
+        tenant: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!(
+            "{{\"tenant_id\":\"{}\",\"expected_revision\":{}}}",
+            tenant.as_str(),
+            expected_revision.get()
+        );
+        Self::post(
+            &checker_tenants(server, checker),
+            body.into_bytes(),
+            MAX_WRITE_BODY_BYTES,
+        )
+    }
+
+    /// The removal of the tenant `tenant` from the checker identity
+    /// `checker` of the resource server `server`: `DELETE
+    /// .../checker-identities/{checker}/tenants/{tenant}` with exactly
+    /// `{"expected_revision":N}` (OQ-WR-8: the revision travels in the
+    /// body, as every other write's does).
+    pub(crate) fn checker_tenant_remove(
+        server: &PathValue,
+        checker: &PathValue,
+        tenant: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = format!("{{\"expected_revision\":{}}}", expected_revision.get());
+        let mut segments = checker_tenants(server, checker);
+        segments.push(Segment::Value(tenant));
+        Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -669,6 +752,23 @@ fn actions(server: &PathValue) -> Vec<Segment<'_>> {
         Segment::Value(server),
         Segment::Fixed(ACTIONS),
     ]
+}
+
+/// The path of the resource server `server`'s checker identities.
+fn checkers(server: &PathValue) -> Vec<Segment<'_>> {
+    vec![
+        Segment::Fixed(RESOURCE_SERVERS),
+        Segment::Value(server),
+        Segment::Fixed(CHECKER_IDENTITIES),
+    ]
+}
+
+/// The path of the tenant set of the checker identity `checker` of the
+/// resource server `server`.
+fn checker_tenants<'a>(server: &'a PathValue, checker: &'a PathValue) -> Vec<Segment<'a>> {
+    let mut segments = checkers(server);
+    segments.extend([Segment::Value(checker), Segment::Fixed(TENANTS)]);
+    segments
 }
 
 /// The body of an operator disable and of a credential revocation: exactly
@@ -903,6 +1003,21 @@ mod tests {
             (
                 Request::action(&value("rsrv_1"), &value("act_0-x")),
                 "GET /admin/v1/resource-servers/rsrv_1/actions/act_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::checkers_list(&value("rsrv_0-x"), None),
+                "GET /admin/v1/resource-servers/rsrv_0-x/checker-identities HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::checkers_list(&value("rsrv_1"), Some(&after)),
+                "GET /admin/v1/resource-servers/rsrv_1/checker-identities?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::checker(&value("rsrv_1"), &value("rsck_0-x")),
+                "GET /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -1164,7 +1279,10 @@ mod tests {
     // operator, either body not exactly `{"status":"disabled"}`. A resource
     // server write under a tenant or with its server dropped; its body
     // changed; the short disable's with another member, another status or
-    // the acknowledgement.
+    // the acknowledgement. A checker write's server, checker or tenant
+    // dropped or swapped; a tenant add's or removal's body with another
+    // member or order; the removal not a `DELETE`, or sent without its
+    // body.
     #[test]
     fn each_egress_write_is_its_method_path_and_body() {
         let entry = value("egr_1");
@@ -1270,6 +1388,40 @@ mod tests {
                 "PATCH /admin/v1/resource-servers/rsrv_1/actions/act_0-x",
                 r#"{"j":8}"#,
             ),
+            (
+                Request::checker_create(&value("rsrv_1"), br#"{"k":9}"#.to_vec()),
+                "POST /admin/v1/resource-servers/rsrv_1/checker-identities",
+                r#"{"k":9}"#,
+            ),
+            (
+                Request::checker_update(
+                    &value("rsrv_1"),
+                    &value("rsck_0-x"),
+                    br#"{"l":0}"#.to_vec(),
+                ),
+                "PATCH /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_0-x",
+                r#"{"l":0}"#,
+            ),
+            (
+                Request::checker_tenant_add(
+                    &value("rsrv_1"),
+                    &value("rsck_0-x"),
+                    &value("ten_a-1"),
+                    max,
+                ),
+                "POST /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_0-x/tenants",
+                r#"{"tenant_id":"ten_a-1","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::checker_tenant_remove(
+                    &value("rsrv_1"),
+                    &value("rsck_0-x"),
+                    &value("ten_a-1"),
+                    max,
+                ),
+                "DELETE /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_0-x/tenants/ten_a-1",
+                r#"{"expected_revision":9223372036854775807}"#,
+            ),
         ] {
             assert_eq!(
                 String::from_utf8(request.bytes("h:1", true)).unwrap(),
@@ -1282,5 +1434,22 @@ mod tests {
             );
             assert_eq!(request.success_cap(), MAX_WRITE_BODY_BYTES);
         }
+        // A tenant removal is a `DELETE` with its body, also on a request
+        // that is not the connection's last; its `Debug` names the method
+        // alone.
+        let remove = Request::checker_tenant_remove(
+            &value("rsrv_1"),
+            &value("rsck_1"),
+            &value("ten_a"),
+            ExpectedRevision::parse("1").unwrap(),
+        );
+        assert_eq!(remove.method(), Method::Delete);
+        assert_eq!(format!("{remove:?}"), "Request(Delete ..)");
+        assert_eq!(
+            String::from_utf8(remove.bytes("h:1", false)).unwrap(),
+            "DELETE /admin/v1/resource-servers/rsrv_1/checker-identities/rsck_1/tenants/ten_a \
+             HTTP/1.1\r\nHost: h:1\r\nAccept: application/json\r\nContent-Type: \
+             application/json\r\nContent-Length: 23\r\n\r\n{\"expected_revision\":1}"
+        );
     }
 }

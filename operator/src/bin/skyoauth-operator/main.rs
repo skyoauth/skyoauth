@@ -86,7 +86,12 @@
 //! `disable`. Two more read a resource server's actions (S10b-3): `remote
 //! actions list` and `get`; two more write one: `create` and `update`, of
 //! which an update whose body has the status `disabled` disables it (the
-//! service serves no short disable).
+//! service serves no short disable). Two more read a resource server's
+//! checker identities (S10b-4): `remote checkers list` and `get`; four
+//! more write one: `create` and `update`, each with its key from a
+//! `--public-key` file (an update without one keeps the stored key, and an
+//! update with `--status disabled` disables it: no short disable either),
+//! and `tenants add` and `tenants remove`, which change its tenant set.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -198,9 +203,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// operators enroll`, `remote credentials add`), a resource server write
 /// (`remote resource-servers create`, `update`, `disable`), a tenant
 /// assignment write (`remote tenant-assignments create`, `update`,
-/// `disable`) and an action write (`remote actions create`, `update`; also
-/// any answer left pending): the next line says what to read before writing
-/// again.
+/// `disable`), an action write (`remote actions create`, `update`) and a
+/// checker write (`remote checkers create`, `update`, `tenants add`,
+/// `tenants remove`; also any answer left pending): the next line says what
+/// to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -426,6 +432,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteCheckerWrite(flags) => cmd_remote_status::run_checker_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteCheckerWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -505,6 +519,11 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::RemoteActionWrite(_) => Some(
             "the server answered the action write, but its output cannot be written: read the \
              resource server's actions (remote actions list or get) before writing again",
+        ),
+        // Never pending, as a resource server write.
+        Command::RemoteCheckerWrite(_) => Some(
+            "the server answered the checker write, but its output cannot be written: read the \
+             resource server's checkers (remote checkers list or get) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)
