@@ -1573,3 +1573,162 @@ fn the_role_names_read_are_the_operator_roles() {
         );
     }
 }
+
+/// A resource server, as the service's `ResourceServerObject` writes it
+/// (`service/src/admin_http/objects.rs`).
+fn resource_server(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","audience":"https://api.example.com","name":"api","allowed_profiles":["human_session","wif"],"scopes":["read"],"constraint_versions":[{{"v":1}}],"status":"disabled","revision":3}}"#
+    )
+}
+
+/// The resource server `server`, read from `body`.
+fn read_server(body: &str, server: &str) -> Result<Object, RemoteError> {
+    Object::resource_server(body.as_bytes(), &id(server))
+}
+
+/// A resource server is exactly its eight members, in the service's order:
+/// `id` 1 to 255 bytes, `audience` an egress destination's column rule,
+/// `name` non-empty, `allowed_profiles` the stored profile names, `scopes`
+/// the scope tokens the column takes (`^[]!#-[^-~]+$`),
+/// `constraint_versions` an array of any values or `null`, `status`
+/// `enabled` or `disabled`, `revision` an integer of at least 1; a get's `id`
+/// the `--resource-server`.
+// Mutants: a member's name, place or type not checked, or the count; a
+// profile outside the three taken, or one of them refused; a scope with a
+// space, a `"`, a `\`, a control or a non-ASCII character taken, an empty
+// one taken, or the edge characters (`!`, `#`, `[`, `]`, `~`) refused;
+// `constraint_versions` an object taken, or `null` refused; an empty name
+// or audience taken; the audience's rule not applied; the `id` not
+// compared with the one asked for.
+#[test]
+fn a_resource_server_is_exactly_its_shape() {
+    let good = resource_server("rsrv_1");
+    let object = read_server(&good, "rsrv_1").unwrap();
+    assert_eq!(
+        names(&object),
+        [
+            "id",
+            "audience",
+            "name",
+            "allowed_profiles",
+            "scopes",
+            "constraint_versions",
+            "status",
+            "revision",
+        ]
+    );
+    for body in [
+        with(&good, r#"["human_session","wif"]"#, "[]"),
+        with(
+            &good,
+            r#"["human_session","wif"]"#,
+            r#"["wif","human_cli","human_session","wif"]"#,
+        ),
+        with(&good, r#"["read"]"#, "[]"),
+        with(&good, r#"["read"]"#, r#"["!#[]~","a:b/c","x"]"#),
+        with(&good, r#"[{"v":1}]"#, "null"),
+        with(&good, r#"[{"v":1}]"#, "[]"),
+        with(&good, r#"[{"v":1}]"#, r#"[1,"a",null,[],true]"#),
+        with(&good, r#""disabled""#, r#""enabled""#),
+        with(&good, r#""name":"api""#, r#""name":" ""#),
+        with(
+            &good,
+            r#""revision":3"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_server(&body, "rsrv_1").is_ok(), "{body}");
+    }
+    for body in [
+        // The profiles: the three stored names only.
+        with(&good, r#""wif""#, r#""WIF""#),
+        with(&good, r#""wif""#, r#""human""#),
+        with(&good, r#""wif""#, "null"),
+        with(&good, r#"["human_session","wif"]"#, "null"),
+        with(&good, r#"["human_session","wif"]"#, r#""wif""#),
+        // The scopes: the column's tokens only.
+        with(&good, r#""read""#, r#""""#),
+        with(&good, r#""read""#, r#""a b""#),
+        with(&good, r#""read""#, r#""a\"b""#),
+        with(&good, r#""read""#, r#""a\\b""#),
+        with(&good, r#""read""#, r#""a\tb""#),
+        with(&good, r#""read""#, "\"a\u{7f}b\""),
+        with(&good, r#""read""#, "\"\u{e9}\""),
+        with(&good, r#""read""#, "1"),
+        with(&good, r#"["read"]"#, "null"),
+        // The versions: an array or `null`.
+        with(&good, r#"[{"v":1}]"#, r#"{"v":1}"#),
+        with(&good, r#"[{"v":1}]"#, "1"),
+        // The audience: a destination the column holds.
+        with(&good, "https://api.example.com", ""),
+        with(
+            &good,
+            "https://api.example.com",
+            "https://api.example.com/ x",
+        ),
+        with(&good, r#""https://api.example.com""#, "null"),
+        // The name: non-empty.
+        with(&good, r#""name":"api""#, r#""name":"""#),
+        with(&good, r#""name":"api""#, r#""name":null"#),
+        // The status, the revision, the id.
+        with(&good, r#""disabled""#, r#""retired""#),
+        with(&good, r#""revision":3"#, r#""revision":0"#),
+        with(&good, r#""id":"rsrv_1""#, r#""id":"""#),
+        // The names, the order and the count.
+        with(&good, r#""scopes""#, r#""allowed_scopes""#),
+        with(&good, r#","revision":3}"#, "}"),
+        with(
+            &good,
+            r#","revision":3}"#,
+            r#","revision":3,"tenant_id":null}"#,
+        ),
+        with(
+            &good,
+            r#""status":"disabled","revision":3"#,
+            r#""revision":3,"status":"disabled""#,
+        ),
+        format!(r#"{{"resource_server":{good}}}"#),
+    ] {
+        assert_eq!(read_server(&body, "rsrv_1").unwrap_err(), SHAPE, "{body}");
+    }
+    // An `id` of 255 bytes, the column's bound, read on a page (a get's
+    // ID is a path value); one of 256 bytes refused.
+    let longest = format!("r{}", "a".repeat(254));
+    let longer = format!("{longest}a");
+    for (server, fits) in [(&longest, true), (&longer, false)] {
+        let body = format!(
+            r#"{{"resource_servers":[{}],"next":null}}"#,
+            resource_server(server)
+        );
+        let read = Page::resource_servers(body.as_bytes(), None);
+        assert_eq!(read.is_ok(), fits, "{}", server.len());
+    }
+    assert_eq!(
+        read_server(&good, "rsrv_2").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+}
+
+/// A resource servers page: `resource_servers` then `next`, each element a
+/// resource server, the page rule of a keyset versions page (the service
+/// sets `next` exactly when one follows the page's last).
+// Mutants: the array's name; an element not checked; the page rule not
+// applied (`advances`).
+#[test]
+fn a_resource_servers_page_advances_and_ends_at_next() {
+    let read = |body: &str, after: Option<&str>| {
+        Page::resource_servers(body.as_bytes(), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    advances_and_ends_at_next("resource_servers", &resource_server, &read);
+    let body = format!(
+        r#"{{"resource_servers":[{}],"next":null}}"#,
+        resource_server("rsrv_1")
+    );
+    let page = Page::resource_servers(body.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "resource_servers");
+    let bad = with(&body, r#""wif""#, r#""x""#);
+    assert_eq!(read(&bad, None), Err(SHAPE));
+}

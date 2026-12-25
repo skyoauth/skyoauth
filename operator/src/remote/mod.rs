@@ -134,6 +134,17 @@
 //!   answer is [`Written`]: the applied operator and credential, or
 //!   credential, or the pending operation of [`ENROLL_KIND`] or
 //!   [`CREDENTIAL_ADD_KIND`], whose approve answers the object of its plan.
+//! - S10b-1, the resource servers: the instance's routes
+//!   ([`Request::resource_servers_list`], [`Request::resource_server`]) and
+//!   their shapes ([`Object::resource_server`], [`Page::resource_servers`]:
+//!   the resource server's eight members, a page as a keyset versions
+//!   page), read by [`read_route`] as the others; and their writes,
+//!   [`write_resource_server`] (`remote resource-servers create`, `update`
+//!   and `disable`, a [`ServerWrite`]), one connection as
+//!   [`write_source`]'s, the `--body` file of a create or an update read
+//!   and checked as a trust source's ([`read_body`]). Never gated: the
+//!   answer is the applied resource server ([`Written::Applied`]) only, a
+//!   202 a contradiction (exit 5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -168,6 +179,8 @@ mod pem;
 mod policy_write;
 #[cfg(unix)]
 mod reads;
+#[cfg(unix)]
+mod resource_server_write;
 #[cfg(unix)]
 mod role_write;
 #[cfg(unix)]
@@ -230,6 +243,8 @@ pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator}
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]
 pub use reads::{Object, Page};
+#[cfg(unix)]
+pub use resource_server_write::{ServerVerb, ServerWrite, write_resource_server};
 #[cfg(unix)]
 pub use role_write::{ROLE_CREATE_KIND, ROLE_ENABLE_KIND, RoleWrite, write_role};
 #[cfg(unix)]

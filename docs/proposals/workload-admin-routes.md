@@ -138,15 +138,15 @@ until this proposal merges):
 | S2a | the egress allowlist writer | merged (#161) | tasks:1038 |
 | S3a | the audited workload writes of `crate::admin` | merged (#154) | `admin_http/mod.rs`:88 |
 | S3b | service identity and grant writes, library level | merged (#235) | `admin/mod.rs`; demo :82 |
-| **S3c** | **defined here:** the lock order of the gated tenant writes, the audited principal binding writes, the grant's binding and audience set writes, and the grant and binding operation kinds (library) | not started | tasks:1038; open rulings R1; demo :82, :584 |
+| **S3c** | **defined here:** the lock order of the gated tenant writes, the audited principal binding writes, the grant's binding and audience set writes, and the grant and binding operation kinds (library) | S3c-0 to S3c-3b merged | tasks:1038; open rulings R1; demo :82, :584 |
 | S4 | the admin read router (#162); the write router's request layer S4-0 (`admin_http/mod.rs`:3, :178; its PR number not verified) and S4-1 to S4-3 (#283, #322, #288) | merged | tasks:1039 |
 | S5 | operators: S5b writes, S5c kinds (#305), S5d routes (#313) | merged | tasks:187 |
 | S6 | folded into S7b (lead, 2026-12-12) | n/a | tasks:1033 |
 | S7 | the admin listener: S7a, S7b-1 to S7b-4 (#393, #398, #399) | merged | tasks:1033 |
 | S8 | the policy mirror (#259 and the writer) | merged | tasks:1034 |
 | S9 | the remote client: S9a (#403, #406), S9b (#412 to #432, hardening #435 to #443), S9c not built | S9a, S9b merged | [remote client](operator-cli-remote.md) |
-| **S10a** | **defined here:** the served routes of the workload objects (service) | not started | tasks:1038; demo :82 |
-| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | not started | tasks:1038; demo :82 |
+| **S10a** | **defined here:** the served routes of the workload objects (service) | S10a-1 to S10a-9 merged | tasks:1038; demo :82 |
+| **S10b** | **defined here:** the `remote` families of those routes (operator CLI) | S10b-1 (`remote resource-servers`) built | tasks:1038; demo :82 |
 
 S10 is "the T13.8 chain", as the demo proposal guessed (demo :82): S10a
 serves the workload provisioning routes, S10b drives them. A slice's PRs

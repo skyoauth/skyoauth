@@ -97,16 +97,24 @@
 //! after the credential files ([`read_public_key`]: exit 3; a key over the
 //! service's bound is sent, its 400 exit 1), printed as a role binding
 //! write's.
+//!
+//! The resource servers (S10b-1: `remote resource-servers list` and `get`)
+//! are two more reads, printed the same way. Their writes (`create`,
+//! `update` and `disable`) are [`run_server_write`]
+//! ([`write_resource_server`]): a create's or an update's `--body` file is
+//! read as a trust source's ([`read_body`]), and the answer printed as a
+//! narrowing's; never gated, a 202 is exit 5, and their exit 5 names the
+//! resource server's read alone (a create's: the list, by its audience).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     BodyError, CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
     DecisionKind, EgressWrite, EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite,
-    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, SourceWrite, Step, Value, Waits,
-    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
-    read_route, reread_operator, write_egress, write_enroll, write_keyset, write_operator,
-    write_policy, write_role, write_source,
+    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, ServerWrite, SourceWrite, Step,
+    Value, Waits, Written, decide, read_body, read_instance_identity, read_keyset_body,
+    read_public_key, read_route, reread_operator, write_egress, write_enroll, write_keyset,
+    write_operator, write_policy, write_resource_server, write_role, write_source,
 };
 
 use crate::{
@@ -114,8 +122,8 @@ use crate::{
     args::{
         Conn, Decide, EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags, Read, RemoteDecide,
         RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
-        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteSourceWrite, RemoteStatus,
-        RoleWriteFlags, SourceWriteFlags,
+        RemotePolicyWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteSourceWrite,
+        RemoteStatus, RoleWriteFlags, ServerWriteFlags, SourceWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -193,6 +201,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         } => Request::credential(operator, credential),
         Read::OperatorRoles { after } => Request::operator_roles_list(after.as_ref()),
         Read::OperatorRole { binding } => Request::operator_role(binding),
+        Read::ResourceServers { after } => Request::resource_servers_list(after.as_ref()),
+        Read::ResourceServer { server } => Request::resource_server(server),
     };
     let shown = read_route(
         &tls,
@@ -264,6 +274,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             ),
             Read::OperatorRole { binding } => {
                 object(&Object::operator_role(body, binding)?, conn.json)
+            }
+            Read::ResourceServers { after } => page(
+                &Page::resource_servers(body, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::ResourceServer { server } => {
+                object(&Object::resource_server(body, server)?, conn.json)
             }
         })
     });
@@ -2038,6 +2056,178 @@ fn enroll_written(flags: &RemoteEnrollWrite, error: RemoteError) -> Failure {
             "a credential of this key exists already, revoked or not (a key's public_identity is \
              unique); if an earlier attempt may have committed, find it (remote credentials list \
              and get)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A resource server write: the credential files, then (a create, an
+/// update) the `--body` file, read and checked as a trust source's, then
+/// the instance read and the write on one connection; its answer printed
+/// as a role binding write's, the applied resource server as `get` prints
+/// it.
+pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let built = match &flags.write {
+        ServerWriteFlags::Create { body } => read_body(body)
+            .map_err(failure)
+            .and_then(|file| ServerWrite::create(&file).map_err(|error| body_failure(name, error))),
+        ServerWriteFlags::Update {
+            server,
+            body,
+            expected_revision,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            ServerWrite::update(server.clone(), &file, *expected_revision)
+                .map_err(|error| body_failure(name, error))
+        }),
+        ServerWriteFlags::Disable {
+            server,
+            expected_revision,
+        } => Ok(ServerWrite::disable(server.clone(), *expected_revision)),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_resource_server(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(server)) => Outcome {
+            output: shown(&server, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for a resource server write (its 202 is an error,
+        // `ServerWrite::answer`): if it were, it is the same contradiction.
+        Ok(Written::Pending(_)) => server_written(
+            &flags.write,
+            write.is_short_disable(),
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => server_written(&flags.write, write.is_short_disable(), error).into(),
+    }
+}
+
+/// [`contradicted!`] for a resource server create or full update whose
+/// body lacks a member the service requires, holds one in a form it
+/// refuses or holds one it does not take ([`ReadFailure::UnacceptedBody`]).
+const SERVER_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
+     invalid_request)",
+    "the resource servers with remote resource-servers list (every page)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a resource server
+/// write, which the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const SERVER_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every resource \
+     server write at once)",
+    "the resource servers with remote resource-servers list (every page)",
+    "instance's",
+    ""
+);
+
+/// What to run, after a resource server write's exit 5, before it is run
+/// again ("Reconcile first"), as a role binding disable's: no write is ever
+/// gated, so none is queued and no operations list is needed. A create's
+/// `audience` is unique and immutable (public-api API-163, the natural key
+/// of a lost create), so a resource server of that audience in the list
+/// means a create committed; its absence, once the request has settled,
+/// means none did. An update or a disable is checked against the stored
+/// revision: a repeat of an applied one is refused (`stale_revision`), so
+/// the resource server's read settles it. A full update replaces five
+/// members, so all five are compared; an update that is the short disable
+/// (`short_disable`, [`ServerWrite::is_short_disable`]) sends no name or
+/// list, so it is reconciled as a disable.
+const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'static str {
+    match write {
+        ServerWriteFlags::Create { .. } => concat!(
+            settled!(),
+            "find the resource server by this body's audience in remote resource-servers list, \
+             every page: an audience is unique and never changes, so a resource server of that \
+             audience means a create committed (this one or another write's; its other values \
+             may have changed since): do not run it again; none means no create of it committed, \
+             and it may be run again. A create is never gated: no pending operation is from it."
+        ),
+        ServerWriteFlags::Update { .. } if !short_disable => concat!(
+            settled!(),
+            "read the resource server with remote resource-servers get (the same \
+             --resource-server): its revision still --expected-revision means the update was not \
+             applied and may be run again; past it, compare its name, allowed_profiles, scopes, \
+             constraint_versions and status with the body sent, each as a JSON value: all five \
+             equal, it holds what \
+             was sent (this write or another committed it): do not run it again; any differing, \
+             another write intervened: review before writing. An update is never gated: no \
+             pending operation is from it, and a repeat of an applied update is refused \
+             (stale_revision), so this read is enough."
+        ),
+        ServerWriteFlags::Update { .. } | ServerWriteFlags::Disable { .. } => concat!(
+            settled!(),
+            "read the resource server with remote resource-servers get (the same \
+             --resource-server): its revision still --expected-revision means the disable was not \
+             applied and may be run again; past it and disabled, the write committed (this one \
+             or another): do not run it again; past it otherwise, another write intervened: \
+             review before writing. A disable is never gated: no pending operation is from it, \
+             and a repeat of an applied disable is refused (stale_revision), so this read is \
+             enough."
+        ),
+    }
+}
+
+/// The failure of a resource server write, as [`role_written`]'s: exit 1
+/// for a refusal, with the hint of a `stale_revision` (an update, a
+/// disable) or a `conflict` (a create: a resource server of that audience
+/// exists); exit 5 when it was sent and its outcome is unknown, with the
+/// reads that reconcile it ([`SERVER_PENDING`] for a 202,
+/// [`SERVER_UNACCEPTED`] for a 2xx to a body the service refuses; else
+/// [`server_reconcile`], `short_disable` whether the write sent the short
+/// disable); else 6. No hint repeats an ID or a value, and none is of a
+/// widening: nothing here is acknowledged.
+fn server_written(write: &ServerWriteFlags, short_disable: bool, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(SERVER_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(SERVER_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(server_reconcile(write, short_disable));
+    }
+    // The restrictions by kind are kept as defence, though no answer the
+    // service gives tells them apart (so no test drives them): it answers
+    // no `stale_revision` to a create and no `conflict` to an update.
+    let hint = match (write, &error) {
+        (ServerWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "a resource server of this audience exists already, enabled or not; if an earlier \
+             create may have committed, find it by its natural key (its audience, in remote \
+             resource-servers list)"
+        }
+        (
+            ServerWriteFlags::Update { .. } | ServerWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the resource server and \
+             compare its revision and values before writing again (remote resource-servers get)"
         }
         _ => return refused(name, error),
     };

@@ -61,11 +61,20 @@
 //!   [`ROLES`]), `tenant_id` (`null` or 1 to [`MAX_ID_BYTES`] bytes; `null`
 //!   exactly for `security_admin`, either for `auditor`, [`is_scope`]),
 //!   `status` and `revision` (an integer of at least 1).
+//! - A resource server (S10b-1): `id` (1 to [`MAX_ID_BYTES`] bytes),
+//!   `audience` (the rule of an egress destination, [`is_destination`]),
+//!   `name` (non-empty), `allowed_profiles` (an array of the stored profile
+//!   names, [`PROFILES`]), `scopes` (an array of scope tokens the column
+//!   takes, [`is_scope_token`]), `constraint_versions` (an array of any
+//!   values, or `null` for a stored value the service cannot render),
+//!   `status` and `revision` (an integer of at least 1). It names no
+//!   tenant: a resource server is the instance's.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
-//!   "next":...}`, `{"credentials":[...],"next":...}` or
-//!   `{"operator_roles":[...],"next":...}`,
+//!   "next":...}`, `{"credentials":[...],"next":...}`,
+//!   `{"operator_roles":[...],"next":...}` or
+//!   `{"resource_servers":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -139,6 +148,12 @@ enum Kind {
     Texts,
     /// An array of strings, or `null`.
     TextsOrNull,
+    /// An array of stored credential profile names ([`PROFILES`]).
+    Profiles,
+    /// An array of scope tokens the column takes ([`is_scope_token`]).
+    Scopes,
+    /// An array of any values, or `null`.
+    ArrayOrNull,
     /// An object of any members, or `null`.
     ObjectOrNull,
     /// An object of any members.
@@ -278,6 +293,28 @@ const ROLE_BINDING: [(&str, Kind); 6] = [
     ("revision", Kind::Positive),
 ];
 
+/// The resource server object's members (`service/src/admin_http/objects.rs`,
+/// `ResourceServerObject`; `service/migrations/0003_resource_servers.sql`
+/// l.77-95): no tenant. Its `audience` has an egress destination's column
+/// checks ([`is_destination`]), its `name` is non-empty, and its
+/// `constraint_versions` is an array, or `null` where the service cannot
+/// render the stored value (a read, and the short disable's answer).
+const RESOURCE_SERVER: [(&str, Kind); 8] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("audience", Kind::Destination),
+    ("name", Kind::NonEmptyUpTo(usize::MAX)),
+    ("allowed_profiles", Kind::Profiles),
+    ("scopes", Kind::Scopes),
+    ("constraint_versions", Kind::ArrayOrNull),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
+/// The stored credential profile names: the domain
+/// `skyoauth_profile_list` (`service/migrations/0003_resource_servers.sql`
+/// l.35-39).
+pub(super) const PROFILES: [&str; 3] = ["wif", "human_cli", "human_session"];
+
 /// The stored role names: the service's `AdminRole`
 /// (`service/src/persistence/registry/model.rs`), the column's check
 /// (`service/migrations/0005_operator.sql` l.174-176); the names of
@@ -359,6 +396,8 @@ const OPERATORS: &str = "operators";
 const CREDENTIALS: &str = "credentials";
 /// The name of the role bindings page's array.
 const OPERATOR_ROLES: &str = "operator_roles";
+/// The name of the resource servers page's array.
+const RESOURCE_SERVERS: &str = "resource_servers";
 /// The member that names a credential's operator.
 const ADMIN_ID: &str = "admin_id";
 /// The name of a page's cursor.
@@ -506,6 +545,17 @@ impl Object {
         one(body, &ROLE_BINDING, &[], binding, is_scope)
     }
 
+    /// The resource server `server`, from the body of
+    /// `GET /admin/v1/resource-servers/{rs}`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that resource server's object.
+    pub fn resource_server(body: &[u8], server: &PathValue) -> Result<Self, RemoteError> {
+        one(body, &RESOURCE_SERVER, &[], server, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -599,6 +649,13 @@ impl Object {
     pub(crate) fn is_credential(value: &Value) -> bool {
         matches!(value, Value::Object(members)
             if fits(members, &CREDENTIAL, &[]) && is_revocation(members))
+    }
+
+    /// Whether `value` is a resource server object, as a `get` reads one (a
+    /// resource server write's applied `object`,
+    /// [`super::resource_server_write`]); checked borrowed.
+    pub(crate) fn is_resource_server(value: &Value) -> bool {
+        matches!(value, Value::Object(members) if fits(members, &RESOURCE_SERVER, &[]))
     }
 
     /// The object's `id`, its first member.
@@ -740,8 +797,25 @@ impl Page {
         advancing(body, OPERATOR_ROLES, &ROLE_BINDING, &[], after, is_scope)
     }
 
+    /// A page of the resource servers after the cursor `after`, from the
+    /// body of `GET /admin/v1/resource-servers`, with a keyset versions
+    /// page's rule (`advances`: the service lists `id > after` by ID,
+    /// byte-wise, and sets `next` to the last ID exactly when a resource
+    /// server follows it, whatever cut the page, so never on an empty page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn resource_servers(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
+        advancing(body, RESOURCE_SERVERS, &RESOURCE_SERVER, &[], after, |_| {
+            true
+        })
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
-    /// `egress_allowlist`, `operators`, `credentials` or `operator_roles`.
+    /// `egress_allowlist`, `operators`, `credentials`, `operator_roles` or
+    /// `resource_servers`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -1084,8 +1158,26 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::Texts | Kind::TextsOrNull, Value::Array(elements)) => elements
             .iter()
             .all(|element| matches!(element, Value::String(_))),
+        (Kind::Profiles, Value::Array(elements)) => elements.iter().all(
+            |element| matches!(element, Value::String(text) if PROFILES.contains(&text.as_str())),
+        ),
+        (Kind::Scopes, Value::Array(elements)) => elements
+            .iter()
+            .all(|element| matches!(element, Value::String(text) if is_scope_token(text))),
+        (Kind::ArrayOrNull, Value::Array(_) | Value::Null) => true,
         _ => false,
     }
+}
+
+/// Whether `text` is a scope token the column takes: the domain
+/// `skyoauth_scope_list` (`service/migrations/0003_resource_servers.sql`
+/// l.29-32, `^[]!#-[^-~]+$`), one or more of `!`, `#` to `[` and `]` to `~`
+/// (RFC 6749 section 3.3's `scope-token`).
+fn is_scope_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
 }
 
 /// Whether `text` is an integer in its shortest form (no fraction, no

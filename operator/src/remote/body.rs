@@ -1,10 +1,12 @@
-//! The `--body` file of `remote trust-sources create` and `update`, and of
+//! The `--body` file of `remote trust-sources create` and `update`, of
 //! `remote keyset-versions create` (`docs/proposals/operator-cli-remote.md`,
-//! "HTTP", JSON bodies, and "Commands"): checked for JSON syntax only, sent
+//! "HTTP", JSON bodies, and "Commands") and of `remote resource-servers
+//! create` and `update` (S10b-1): checked for JSON syntax only, sent
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
 //! nothing here reads a file. The cap is the route's: [`MAX_BODY_BYTES`]
-//! for a trust source write ([`create_body`], [`update_body`]),
+//! for a trust source write ([`create_body`], [`update_body`]) and a
+//! resource server write ([`server_create_body`], [`server_update_body`]),
 //! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
 //! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
@@ -225,6 +227,166 @@ pub(crate) fn update_body(
         && members.len() == 1
         && sent.contains(&("status", "disabled".to_owned()));
     Ok((body, short, sent))
+}
+
+/// The members of a resource server create's body, each required, and no
+/// other taken (`CreateBody` in `service/src/admin_http/resource_servers.rs`,
+/// `deny_unknown_fields`). A full update's are the same but `audience`,
+/// which is immutable (`UpdateBody`, its `expected_revision` appended by
+/// the command).
+const SERVER_MEMBERS: [&str; 6] = [
+    "audience",
+    "name",
+    "allowed_profiles",
+    "scopes",
+    "constraint_versions",
+    "status",
+];
+
+/// What a resource server write's `--body` file sends, as the service
+/// reads it (S10b-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServerBody {
+    /// An update's short disable (`PatchBody::Disable`, as a trust
+    /// source's: exactly `status` `"disabled"` and `expected_revision`):
+    /// the file's one top-level member `status`, the string `disabled`.
+    /// Only its answer may hold `constraint_versions` `null` (the service's
+    /// full replacement answers the list it stored).
+    ShortDisable,
+    /// A body the service takes, with what it copies into the resource
+    /// server ([`ServerCopied`]).
+    Copied(ServerCopied),
+    /// A body the service refuses before it writes anything (400
+    /// `invalid_request`, its schema): a member it requires left out or
+    /// held in another form, or a member it does not take. It is sent all
+    /// the same: the service's 400 is the caller's answer.
+    Unaccepted,
+}
+
+/// What a resource server create or full update copies into the resource
+/// server it writes (`CreateBody`, `UpdateBody`), so an applied answer
+/// holds it as sent: `audience` (a create's), `name` and `status`, decoded
+/// ([`Sent`]), and the lists `allowed_profiles` and `scopes`, each element
+/// decoded, in the file's order with its duplicates (the service stores
+/// each list as given, as `jsonb`:
+/// `service/src/persistence/registry/audience.rs`, `create_resource_server`
+/// and `update_resource_server`). `constraint_versions` is not compared:
+/// stored JSON rendered again, its member order and number forms may
+/// differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServerCopied {
+    pub(crate) strings: Sent,
+    pub(crate) allowed_profiles: Vec<String>,
+    pub(crate) scopes: Vec<String>,
+}
+
+/// The body sent for the `--body` file `file` of a resource server create
+/// (S10b-1): checked, sent as given (the create is never gated, so no flag
+/// adds a member), at most [`MAX_BODY_BYTES`]; with what the service reads
+/// of it ([`ServerBody::Copied`] or [`ServerBody::Unaccepted`]).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn server_create_body(file: &[u8]) -> Result<(Vec<u8>, ServerBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, false)?;
+    Ok((body, server_body(file, &members, &SERVER_MEMBERS)))
+}
+
+/// [`server_create_body`] for a resource server update,
+/// `"expected_revision":N` appended; the short disable is
+/// [`ServerBody::ShortDisable`], any other body read as a full replacement
+/// (`audience` is immutable, so not among its members).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn server_update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+) -> Result<(Vec<u8>, ServerBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, Some(expected_revision), false)?;
+    let short = members.len() == 1
+        && sent_strings(file, &members, &["status"]) == [("status", "disabled".to_owned())];
+    let read = if short {
+        ServerBody::ShortDisable
+    } else {
+        server_body(file, &members, &SERVER_MEMBERS[1..])
+    };
+    Ok((body, read))
+}
+
+/// What the service reads of a resource server body of the top-level
+/// `members`, whose members must be exactly `names` ([`SERVER_MEMBERS`]):
+/// each string member (`audience`, `name`) a string, `status` `enabled` or
+/// `disabled` (its `status` reader), `allowed_profiles` an array of the
+/// stored profile names (its `stored_list` reader), `scopes` an array of
+/// strings and `constraint_versions` an array; else
+/// [`ServerBody::Unaccepted`]. The values the database refuses (an empty
+/// name, a scope that is not a token) are the service's to check.
+fn server_body(file: &[u8], members: &Members, names: &[&'static str]) -> ServerBody {
+    server_copied(file, members, names).map_or(ServerBody::Unaccepted, ServerBody::Copied)
+}
+
+/// [`server_body`]'s [`ServerCopied`], if the service takes the body.
+fn server_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Option<ServerCopied> {
+    if members.len() != names.len() || !names.iter().all(|name| members.contains_key(*name)) {
+        return None;
+    }
+    let value = |name: &str| &file[members[name].clone()];
+    let wanted: Vec<&'static str> = names
+        .iter()
+        .copied()
+        .filter(|name| matches!(*name, "audience" | "name" | "status"))
+        .collect();
+    let strings = sent_strings(file, members, &wanted);
+    let status = strings.iter().find(|(name, _)| *name == "status");
+    if strings.len() != wanted.len()
+        || !status.is_some_and(|(_, status)| matches!(status.as_str(), "enabled" | "disabled"))
+    {
+        return None;
+    }
+    let allowed_profiles = string_array(value("allowed_profiles"))?;
+    if !allowed_profiles
+        .iter()
+        .all(|profile| reads::PROFILES.contains(&profile.as_str()))
+    {
+        return None;
+    }
+    let scopes = string_array(value("scopes"))?;
+    if value("constraint_versions").first() != Some(&b'[') {
+        return None;
+    }
+    Some(ServerCopied {
+        strings,
+        allowed_profiles,
+        scopes,
+    })
+}
+
+/// The strings of `bytes`, a value of a file that passed the syntax check,
+/// each decoded, in order, when it is an array of strings only.
+fn string_array(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut scanner = Scanner { bytes, at: 0 };
+    scanner.expect(b'[').ok()?;
+    let mut strings = Vec::new();
+    scanner.whitespace();
+    if scanner.peek() == Some(b']') {
+        return Some(strings);
+    }
+    loop {
+        scanner.whitespace();
+        if scanner.peek() != Some(b'"') {
+            return None;
+        }
+        strings.push(scanner.string().ok()?);
+        scanner.whitespace();
+        match scanner.next().ok()? {
+            b',' => {}
+            b']' => return Some(strings),
+            _ => return None,
+        }
+    }
 }
 
 /// The members `names` of `file` that `members`, its top-level members as
