@@ -648,7 +648,8 @@ slice 1a)
   another (also through a restart with none), the new sink's stream MUST start
   with that event, and the events before it are not sent to the new sink;
   those the old sink had not received stay in the database chain (IR-055;
-  inferred). Only when the deployment supplies the previous sink's settings
+  inferred). With more than one such change after the acknowledged sequence,
+  the stream starts with the earliest (the lead, 2026-12-25). Only when the deployment supplies the previous sink's settings
   (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`) is the old sink drained, best-effort, so
   it may never receive that event. The forwarder sends periodic heartbeat
   frames carrying the chain's head sequence and hash, so that a receiver

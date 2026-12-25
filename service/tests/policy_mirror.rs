@@ -613,9 +613,17 @@ async fn a_changed_digest_goes_in_without_a_validation_time() {
             micros,
         )
     };
+    // The mirror's digest changes read `success`; the validations' own
+    // `change_sink` events read `validated` (D6d: the handover anchors on
+    // the mirror's alone).
+    let validated = {
+        let mut event = sink(50);
+        event.6 = "validated".into();
+        event
+    };
     assert_eq!(
         mirror_events(&pool).await,
-        [sink(5), sink(50), sink(7), sink(50), sink(9)]
+        [sink(5), validated.clone(), sink(7), validated, sink(9)]
     );
     assert_chain_intact(&runtime).await;
     db.drop([pool, runtime]).await;
@@ -639,16 +647,17 @@ async fn a_failed_validation_of_an_unchanged_digest_clears_the_time() {
     assert_eq!(row.audit_sink_config_digest, Some(D1.to_vec()));
     assert_eq!((row.audit_sink_validated_at, row.revision), (None, 1));
     assert_eq!(event_count(&pool).await, events + 1);
-    assert_eq!(
-        mirror_events(&pool).await.last().unwrap(),
-        &event(
-            "instance_security_policy.change_sink",
-            INSTANCE_ID,
-            Some(1),
-            1,
-            50
-        )
+    // Its outcome is `validation_cleared`, not the mirror's `success`
+    // (D6d).
+    let mut cleared = event(
+        "instance_security_policy.change_sink",
+        INSTANCE_ID,
+        Some(1),
+        1,
+        50,
     );
+    cleared.6 = "validation_cleared".into();
+    assert_eq!(mirror_events(&pool).await.last().unwrap(), &cleared);
     let before = xmin(&pool).await;
     assert_eq!(
         record(&runtime, &D1, Validation::Failed, 4).await,

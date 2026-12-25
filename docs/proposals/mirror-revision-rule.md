@@ -235,9 +235,11 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
   the row but not in which direction: a `mirror` event does not say
   whether `single_actor_mode` went on or off, a `create` event does not
   record the initial mode, and a `change_sink` event does not say whether
-  the sink was set, cleared or validated. Only the WARN line of the start
-  (or of the forwarder) and the row itself show that ("S8 implemented",
-  "Logs and the metric").
+  the sink was set or cleared. Since D6d a validation's `change_sink`
+  reads `validated` or `validation_cleared`, the mirror's `success`
+  (`docs/proposals/audit-sink-forwarder.md`, "D6d as implemented"). Only
+  the WARN line of the start (or of the forwarder) and the row itself show
+  the direction ("S8 implemented", "Logs and the metric").
 - IR-053 places the mirror at startup. A periodic reconcile while running
   is not found in the sources; if S8 adds one, the same rule applies.
 
@@ -336,7 +338,12 @@ a change emits an audit event" (tasks :465; IR-053; ADR-008 OQ-ADR008-3,
   (`event_actions.rs:12-15`, :94-98; identity-registry :571-573). When both
   change, the order is `change_sink`, then `mirror` (inferred);
 - `outcome` `success` (inferred, as the other events; the value set is
-  inferred).
+  inferred). Since D6d the `change_sink` event that records a validation
+  result (S8's `record_validation`) reads `validated` or
+  `validation_cleared` instead, so the mirror's digest change is the one
+  `change_sink` with outcome `success`, the sink-changed record the
+  handover anchors at (`docs/proposals/audit-sink-forwarder.md`, "D6d as
+  implemented").
 
 The sink-changed record that IR-053 sent "first ... to the old sink" is
 the external sink's, not a row write, and is outside this proposal. Since
@@ -692,7 +699,9 @@ all inferred unless a decision is named:
   - a failure clears a stored time under the same compare. Only the first
     failure of a run is recorded, and only for an unchanged digest, since
     a changed one has no time to clear;
-  - each write appends one `change_sink` event;
+  - each write appends one `change_sink` event, with outcome `validated`
+    for a written time and `validation_cleared` for a cleared one (since
+    D6d; the mirror's own read `success`);
   - a result for a digest the row no longer holds writes nothing, for
     example when another replica's start changed the digest meanwhile;
   - a result whose write fails (a lock wait past the acquire timeout, a
@@ -720,9 +729,11 @@ all inferred unless a decision is named:
   built: the service exports no metrics yet. Its inferred name, kept for
   when it does, is `skyoauth_policy_mirror_changed_total`. The events do
   not carry the direction of a change: `mirror` does not say on or off,
-  `create` does not record the initial `single_actor_mode`, and
-  `change_sink` does not say set, cleared or validated. Only these WARN
-  and INFO lines and the row do, so a review of the chain alone cannot
+  `create` does not record the initial `single_actor_mode`, and the
+  mirror's `change_sink` does not say set or cleared (a validation's
+  reads `validated` or `validation_cleared` since D6d, so the
+  sink-changed record, outcome `success`, is the mirror's alone). Only
+  these WARN and INFO lines and the row do, so a review of the chain alone cannot
   tell a stray start that turned single-actor mode on from the start
   that turned it off again.
 - **Startup latency.** Normally one short transaction: a lock, a compare
@@ -764,7 +775,8 @@ time. Neither step is gated, and neither is a widening:
   holds no digest, so its lease reads `Lease::PolicyUnset`; a row that
   holds another sink's digest is `audit_sink.digest_mismatch` instead).
   The `change_sink` event does not say that the sink was cleared rather
-  than set or validated; the WARN line and the row do.
+  than set (a cleared validation time reads `validation_cleared` since
+  D6d); the WARN line and the row do.
 - Turning `single_actor_mode` from `false` to `true` weakens the second
   approver gate. It stays as O7 records it: the deployment is trusted
   (IR-053), and there is no fencing. The `mirror` event shows that a
