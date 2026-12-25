@@ -777,7 +777,8 @@ mod unix {
     // of a stored revision below --expected-revision or past it, or of a
     // binding no longer found; an acknowledged write's not over the open
     // operations; an unacknowledged create's or delete's claiming more than
-    // the service's refusal; a create's taking a name match for proof; an
+    // the service's refusal; a create's taking a name match for proof, or
+    // a match of another trust source or workload principal for a candidate; an
     // answer of another binding or state taken.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
@@ -790,6 +791,10 @@ mod unix {
                 vec![
                     "a pending principal_binding_create whose plan holds the values of this body",
                     "remote bindings list --json (the same --tenant), every page",
+                    "Compare its trust_source_id and workload_principal_id with the body's as \
+                     JSON strings: no write changes them, so either differing rules it out (it \
+                     is not this create's binding: read on as for none). Both equal, compare its \
+                     profile and status",
                     "all equal, it holds what was sent (this write or another committed it)",
                     "any differing, another write intervened (on this create's binding or \
                      another's)",

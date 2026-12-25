@@ -92,7 +92,7 @@ fn pending(operation: &str) -> Vec<u8> {
 /// `CreateBindingPlan::to_plan`, of `ten_a`), copied here as this file
 /// reads no file. Its stored trust source and workload principal are
 /// complete, the source's `proof_bounds` the stored `jsonb` text.
-const CREATE_PLAN_TEXT: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"algorithms":["EdDSA","ES256"],"assertion_profile":"reusable_jwt","audiences":["aud_a","aud\u001fb"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks é\t\"q\"","proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}","replay_mode":"single_use","review_timeout_ms":null,"reviewer_credential_ref":null,"revision":4,"stale_revocation_acknowledged":false,"status":"disabled","tenant_id":"ten_a","token_review_endpoint":null},"trust_source_id":"tsrc_1","workload_principal":{"created_at":1790000000123456,"id":"wld_1","kind":"workload","name":"deployer \"A\" é","revision":1,"status":"enabled","tenant_id":"ten_a"},"workload_principal_id":"wld_1"}"#;
+const CREATE_PLAN_TEXT: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"algorithms":["EdDSA","ES256"],"assertion_profile":"reusable_jwt","audiences":["aud_a","aud_b"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks-a","proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}","replay_mode":"reusable","review_timeout_ms":null,"reviewer_credential_ref":null,"revision":4,"stale_revocation_acknowledged":null,"status":"disabled","tenant_id":"ten_a","token_review_endpoint":null},"trust_source_id":"tsrc_1","workload_principal":{"created_at":1790000000123456,"id":"wld_1","kind":"workload","name":"deployer \"A\" é","revision":1,"status":"enabled","tenant_id":"ten_a"},"workload_principal_id":"wld_1"}"#;
 
 /// [`CREATE_PLAN_TEXT`] with its stored rows cut to their ids and
 /// revisions: a plan the service never writes and cannot approve (its
@@ -755,6 +755,14 @@ fn an_approve_answer_is_the_plan_applied() {
         source(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
         source(r#""ca_bundle_ref":null,"#, ""),
         source(r#""review_timeout_ms":null"#, r#""review_timeout_ms":"1""#),
+        // A timeout the service's `integer` column, checked positive,
+        // never holds.
+        source(r#""review_timeout_ms":null"#, r#""review_timeout_ms":0"#),
+        source(r#""review_timeout_ms":null"#, r#""review_timeout_ms":-1"#),
+        source(
+            r#""review_timeout_ms":null"#,
+            r#""review_timeout_ms":2147483648"#,
+        ),
         source(
             r#""proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}""#,
             r#""proof_bounds":{"max_age_s":60,"n":[true],"ratio":1.5}"#,
@@ -783,6 +791,15 @@ fn an_approve_answer_is_the_plan_applied() {
         moved,
     ] {
         assert!(parse(BINDING_CREATE_KIND, &plan).is_none(), "{plan}");
+    }
+    // The column's bounds, each a timeout the service reads (the shape
+    // alone: which kinds of source set one is the table's to check).
+    for timeout in ["1", "2147483647"] {
+        let plan = source(
+            r#""review_timeout_ms":null"#,
+            &format!(r#""review_timeout_ms":{timeout}"#),
+        );
+        assert!(parse(BINDING_CREATE_KIND, &plan).is_some(), "{plan}");
     }
     for plan in [
         UPDATE_PLAN_TEXT.replace(r#"["claim_match_policy","name"]"#, r#"["name"]"#),

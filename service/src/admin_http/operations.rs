@@ -808,8 +808,8 @@ mod tests {
     /// a tenant as a create and as a disable answer it, and a workload
     /// principal as a create and a service principal as a disable answer
     /// them, a service identity as a create answers it and unrendered, and
-    /// a pending principal binding create (its plan's stored trust source
-    /// and workload principal complete, the source's `proof_bounds` its
+    /// a pending principal binding create (its plan's trust source, one the
+    /// table can store, and workload principal complete, the source's `proof_bounds` its
     /// `jsonb` text) and the binding its approve answers
     /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
     /// byte, so a change of the member order fails here before every client
@@ -1362,8 +1362,11 @@ mod tests {
         let principal_created =
             crate::admin_http::objects::PrincipalObject::try_from(principal_row.clone()).unwrap();
         // A pending principal binding create of `ten_a` (S10b-8), its plan
-        // the service's own ten members: the binding, the stored trust
-        // source above (its `proof_bounds` as PostgreSQL writes the `jsonb`
+        // the service's own ten members: the binding, a trust source the
+        // table can store (the source above, which no row could hold, with
+        // a plain name and audiences, `reusable` replay and no stale
+        // revocation acknowledgement, as `0004_trust_binding_grant.sql`
+        // requires; its `proof_bounds` as PostgreSQL writes the `jsonb`
         // text, keys shortest first, a space after each `:` and `,`) and
         // the workload principal above, each as the service reads it for
         // the plan; then the binding its approve answers.
@@ -1382,6 +1385,10 @@ mod tests {
         };
         let source_text = crate::persistence::registry::TrustSourceText {
             source: TrustSource {
+                name: "jwks-a".into(),
+                audiences: vec!["aud_a".into(), "aud_b".into()],
+                stale_revocation_acknowledged: None,
+                replay_mode: ReplayMode::Reusable,
                 proof_bounds: serde_json::Map::new(),
                 ..source_row
             },

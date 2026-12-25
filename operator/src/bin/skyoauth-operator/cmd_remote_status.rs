@@ -4157,8 +4157,11 @@ const fn binding_reconcile(write: &BindingWriteFlags, short: bool) -> &'static s
             "Then read the tenant's bindings with ",
             bindings_listed!(),
             ": a binding whose name equals the body's name as a JSON string may be this \
-             create's or another write's (the list shows neither which nor its history); compare \
-             its profile and status with the body's as JSON strings and its claim_match_policy \
+             create's or another write's (the list shows neither which nor its history). Compare \
+             its trust_source_id and workload_principal_id with the body's as JSON strings: no \
+             write changes them, so either differing rules it out (it is not this create's \
+             binding: read on as for none). Both equal, compare its profile and status with the \
+             body's as JSON strings and its claim_match_policy \
              with the body's as an object of strings (the same claims and values, in any order): \
              all equal, it holds what was sent (this write or another committed it): do not run \
              this create again; any differing, another write intervened (on this create's \

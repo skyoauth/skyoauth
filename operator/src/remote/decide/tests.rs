@@ -1518,7 +1518,7 @@ fn principal_binding_at(tenant: &str, name: &str, status: &str, revision: &str) 
 /// `operation_principal_binding_create`, the service's serializer's text:
 /// `bnd_9` of `ten_a`, `deploy-main`, enabled, its stored trust source and
 /// workload principal complete), copied here as this file reads no file.
-const SHARED_BINDING_CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"algorithms":["EdDSA","ES256"],"assertion_profile":"reusable_jwt","audiences":["aud_a","aud\u001fb"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks é\t\"q\"","proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}","replay_mode":"single_use","review_timeout_ms":null,"reviewer_credential_ref":null,"revision":4,"stale_revocation_acknowledged":false,"status":"disabled","tenant_id":"ten_a","token_review_endpoint":null},"trust_source_id":"tsrc_1","workload_principal":{"created_at":1790000000123456,"id":"wld_1","kind":"workload","name":"deployer \"A\" é","revision":1,"status":"enabled","tenant_id":"ten_a"},"workload_principal_id":"wld_1"}"#;
+const SHARED_BINDING_CREATE_PLAN: &str = r#"{"binding_id":"bnd_9","claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{"algorithms":["EdDSA","ES256"],"assertion_profile":"reusable_jwt","audiences":["aud_a","aud_b"],"ca_bundle_ref":null,"ca_fingerprint":null,"cluster_id":null,"discovery_url":null,"exact_issuer":"https://issuer.example/a","id":"tsrc_1","jwks_keyset_id":"tks_1","kind":"uploaded_jwks","name":"jwks-a","proof_bounds":"{\"n\": [true], \"ratio\": 1.5, \"max_age_s\": 60}","replay_mode":"reusable","review_timeout_ms":null,"reviewer_credential_ref":null,"revision":4,"stale_revocation_acknowledged":null,"status":"disabled","tenant_id":"ten_a","token_review_endpoint":null},"trust_source_id":"tsrc_1","workload_principal":{"created_at":1790000000123456,"id":"wld_1","kind":"workload","name":"deployer \"A\" é","revision":1,"status":"enabled","tenant_id":"ten_a"},"workload_principal_id":"wld_1"}"#;
 
 /// The plan of a principal binding operation of `kind` on `bnd_9` of
 /// `ten_a`, as the service writes it (`service/src/operation/binding_plan.rs`,
@@ -1652,7 +1652,8 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
 
 // Mutants: the tenant check of a binding kind dropped, made an approve's
 // only, put after the approve's other checks, or applied to a binding
-// operation with `--tenant` or to an instance kind without it.
+// operation with `--tenant` or to an instance kind without it; the
+// answer's tenant check dropped or made an approve's only.
 #[test]
 fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
     let of_kind = |tenant: Option<&str>, kind: &str| {
@@ -1702,5 +1703,26 @@ fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
             revoke(decision).check(&of_kind(None, INSTANCE_KINDS[0])),
             Ok(())
         );
+    }
+    // A cancel's or a reject's answer alone (no read before it): of a
+    // binding kind, without `--tenant`, it never fits; with it, or of an
+    // instance kind, it does.
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    for (decision, outcome) in [
+        (DecisionKind::Cancel, "cancelled"),
+        (DecisionKind::Reject, "rejected"),
+    ] {
+        let body = format!(r#"{{"id":"op_1","outcome":"{outcome}"}}"#);
+        let answer = |decision: Decision, kind| {
+            decision
+                .answer(kind, 200, body.as_bytes())
+                .map(|shown| shown.members()[1].1.clone())
+        };
+        let fits = Ok(Value::String(outcome.to_owned()));
+        for kind in BINDING_KINDS {
+            assert_eq!(answer(revoke(decision.clone()), kind), shape, "{kind}");
+            assert_eq!(answer(with_tenant(decision.clone()), kind), fits, "{kind}");
+        }
+        assert_eq!(answer(revoke(decision), INSTANCE_KINDS[0]), fits);
     }
 }

@@ -319,7 +319,8 @@ impl Decision {
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5.
+    /// other status or shape, and for any answer to a decision of one of
+    /// [`BINDING_KINDS`] without `--tenant` (a tenant's kinds alone): exit 5.
     pub fn answer(&self, kind: &str, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
         self.answer_planned(kind, "", status, body)
     }
@@ -359,6 +360,12 @@ impl Decision {
         body: &[u8],
     ) -> Result<Object, RemoteError> {
         let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+        // A tenant's kind alone: a decision of one without `--tenant`
+        // ([`Mismatch::TenantScope`] in [`Self::check`]) has no answer that
+        // fits, a cancel's or a reject's as an approve's.
+        if self.tenant.is_none() && BINDING_KINDS.contains(&kind) {
+            return Err(shape);
+        }
         let Some(Value::Object(members)) = json::parse(body).filter(|_| status == 200) else {
             return Err(shape);
         };

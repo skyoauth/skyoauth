@@ -184,6 +184,12 @@ enum Kind {
     /// An integer as [`Kind::Integer`] of at least 1 (a revision the
     /// service checks so).
     Positive,
+    /// An integer of 1 to 2147483647, or `null`: an `integer` column
+    /// checked positive, as the service reads one for a plan
+    /// (`review_timeout_ms`: `i32::try_from` in
+    /// `service/src/operation/binding_plan.rs`, and its column's
+    /// `CHECK (review_timeout_ms > 0)` in `0004_trust_binding_grant.sql`).
+    PositiveI32OrNull,
     /// `true` or `false`.
     Bool,
     /// `true`, `false` or `null`.
@@ -573,7 +579,7 @@ const PLANNED_TRUST_SOURCE: [(&str, Kind); 21] = [
     ("name", Kind::Text),
     ("proof_bounds", Kind::Text),
     ("replay_mode", Kind::OneOf(&["reusable", "single_use"])),
-    ("review_timeout_ms", Kind::IntegerOrNull),
+    ("review_timeout_ms", Kind::PositiveI32OrNull),
     ("reviewer_credential_ref", Kind::TextOrNull),
     ("revision", Kind::Positive),
     ("stale_revocation_acknowledged", Kind::BoolOrNull),
@@ -1852,6 +1858,7 @@ fn is(value: &Value, kind: Kind) -> bool {
         | (
             Kind::TextOrNull
             | Kind::IntegerOrNull
+            | Kind::PositiveI32OrNull
             | Kind::BoolOrNull
             | Kind::TextsOrNull
             | Kind::ObjectOrNull
@@ -1873,6 +1880,9 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::Integer | Kind::IntegerOrNull, Value::Number(text)) => is_integer(text),
         (Kind::Positive, Value::Number(text)) => {
             is_integer(text) && !text.starts_with('-') && text != "0"
+        }
+        (Kind::PositiveI32OrNull, Value::Number(text)) => {
+            is_integer(text) && text.parse::<i32>().is_ok_and(|number| number > 0)
         }
         (Kind::Texts | Kind::TextsOrNull, Value::Array(elements)) => elements
             .iter()
