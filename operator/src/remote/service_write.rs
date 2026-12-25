@@ -447,8 +447,9 @@ fn holds(value: &Value, copied: &ServiceCopied) -> bool {
 /// or a `null` the same; an array's elements each the same, in order; an
 /// object's members the same names, each value the same, in any order
 /// (`jsonb` orders an object's members its own way, and the body names
-/// none twice); and a number of the same value ([`same_number`]).
-fn same_json(sent: &Value, stored: &Value) -> bool {
+/// none twice); and a number of the same value ([`same_number`]). A grant
+/// write's `resource_constraints` too ([`super::grant_write`]).
+pub(super) fn same_json(sent: &Value, stored: &Value) -> bool {
     match (sent, stored) {
         (Value::Number(sent), Value::Number(stored)) => same_number(sent, stored),
         (Value::Array(sent), Value::Array(stored)) => {

@@ -16,11 +16,12 @@
 //!    `expected_revision` `--expected-revision`, and its `outcome` must be
 //!    `pending`. Every decision of an operation of the instance's alone
 //!    ([`INSTANCE_KINDS`]) must be without `--tenant`
-//!    ([`Mismatch::Scope`]), and every decision of a principal binding
-//!    operation, a tenant's alone ([`BINDING_KINDS`]), with `--tenant`
-//!    ([`Mismatch::TenantScope`]). Any mismatch is [`RemoteError::Mismatch`],
-//!    exit 1: the decision is not sent (the first connection's reads
-//!    were). A cancel and a reject check nothing else of it.
+//!    ([`Mismatch::Scope`]), and every decision of a principal binding or
+//!    a service grant operation, a tenant's alone ([`BINDING_KINDS`],
+//!    [`GRANT_KINDS`]), with `--tenant` ([`Mismatch::TenantScope`]). Any
+//!    mismatch is [`RemoteError::Mismatch`], exit 1: the decision is not
+//!    sent (the first connection's reads were). A cancel and a reject
+//!    check nothing else of it.
 //! 2. The second connection: its handshake's end-entity certificate must
 //!    be the first's, byte for byte (else exit 6, nothing sent on it);
 //!    then the instance read (a complete refusal or another instance is
@@ -44,7 +45,8 @@
 //! of the plan for [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`]; the
 //! operator and credential, or the credential, of the plan for
 //! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; the principal binding of
-//! the plan, of the `--tenant`, for [`BINDING_KINDS`]; any object for the
+//! the plan, of the `--tenant`, for [`BINDING_KINDS`]; the service grant
+//! of the plan, of the `--tenant`, for [`GRANT_KINDS`]; any object for the
 //! kinds whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
@@ -72,6 +74,10 @@ use super::{
     },
     egress_write::{EGRESS_CREATE_KIND, EGRESS_ENABLE_KIND, EgressPlan},
     enroll_write::{CREDENTIAL_ADD_KIND, ENROLL_KIND, KeyPlan},
+    grant_write::{
+        GRANT_AUDIENCE_ADD_KIND, GRANT_BINDING_ADD_KIND, GRANT_CREATE_KIND, GRANT_DELETE_KIND,
+        GRANT_UPDATE_KIND, GrantPlan,
+    },
     http::Request,
     json::{self, Value, member_in},
     keyset_write::KeysetPlan,
@@ -93,7 +99,8 @@ pub enum Mismatch {
     /// `requester_role`, which refuses each of those kinds with a tenant),
     /// so no decision of it is the service's to answer.
     Scope,
-    /// The operation is of a tenant-only kind ([`BINDING_KINDS`]) and the
+    /// The operation is of a tenant-only kind ([`BINDING_KINDS`],
+    /// [`GRANT_KINDS`]) and the
     /// decision has no `--tenant`: the service finds such an operation on
     /// its tenant's path only (`service/src/operation/read.rs`, "What is
     /// found"), so none on the instance's is the service's to answer.
@@ -145,7 +152,8 @@ impl fmt::Display for Mismatch {
 /// role binding of the plan) and [`ENROLL_KIND`] and
 /// [`CREDENTIAL_ADD_KIND`] (S9b PR 5d: the operator and credential, or the
 /// credential, of the plan) and [`BINDING_KINDS`] (S10b-8: the principal
-/// binding of the plan); the other kinds' `object` is checked to be an
+/// binding of the plan) and [`GRANT_KINDS`] (S10b-10: the service grant of
+/// the plan); the other kinds' `object` is checked to be an
 /// object only, and shown as received: any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
 
@@ -189,6 +197,33 @@ pub const BINDING_KINDS: [&str; 3] = [
     BINDING_UPDATE_KIND,
     BINDING_DELETE_KIND,
 ];
+
+/// The operation kinds whose approve answers a service grant as its
+/// `object` (S10b-10), checked against the grant read's shape, its
+/// `tenant_id` the `--tenant`, a row the table stores, and against the
+/// operation's `plan` (the service's exact members of its kind, every
+/// stored row it carries whole, `GrantPlan::parse`): a create's new grant
+/// of the plan's `grant_id` and members at revision 1, an update's grant
+/// of the plan's `grant_id` and eight new members one revision past
+/// `--expected-revision`, a delete's grant as the plan holds it, at
+/// `--expected-revision`, an addition's the plan's grant one revision on
+/// with the ID added to its list (`GrantPlan::is_applied`). The kinds are
+/// a tenant's alone (`service/src/operation/read.rs`): a decision of one
+/// without `--tenant` is never sent ([`Mismatch::TenantScope`]), and no
+/// answer is an approve's without it.
+pub const GRANT_KINDS: [&str; 5] = [
+    GRANT_CREATE_KIND,
+    GRANT_UPDATE_KIND,
+    GRANT_DELETE_KIND,
+    GRANT_BINDING_ADD_KIND,
+    GRANT_AUDIENCE_ADD_KIND,
+];
+
+/// Whether `kind` is a tenant's alone ([`BINDING_KINDS`], [`GRANT_KINDS`]):
+/// a decision of it needs `--tenant`.
+fn is_tenant_kind(kind: &str) -> bool {
+    BINDING_KINDS.contains(&kind) || GRANT_KINDS.contains(&kind)
+}
 
 /// The decision a command sends on the pending operation `operation` (the
 /// instance's without `tenant`, the tenant's with it). `Debug` prints the
@@ -274,9 +309,7 @@ impl Decision {
         {
             return Err(RemoteError::Mismatch(Mismatch::Scope));
         }
-        if self.tenant.is_none()
-            && text(operation, "kind").is_some_and(|kind| BINDING_KINDS.contains(&kind))
-        {
+        if self.tenant.is_none() && text(operation, "kind").is_some_and(is_tenant_kind) {
             return Err(RemoteError::Mismatch(Mismatch::TenantScope));
         }
         let DecisionKind::Approve {
@@ -320,7 +353,8 @@ impl Decision {
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
     /// other status or shape, and for any answer to a decision of one of
-    /// [`BINDING_KINDS`] without `--tenant` (a tenant's kinds alone): exit 5.
+    /// [`BINDING_KINDS`] or [`GRANT_KINDS`] without `--tenant` (a tenant's
+    /// kinds alone): exit 5.
     pub fn answer(&self, kind: &str, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
         self.answer_planned(kind, "", status, body)
     }
@@ -333,7 +367,8 @@ impl Decision {
     /// [`decide`] compares it, with `--instance-id`), one of
     /// [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`] the plan's entry,
     /// one of [`ROLE_CREATE_KIND`] or [`ROLE_ENABLE_KIND`] the plan's
-    /// binding, one of [`BINDING_KINDS`] the plan's principal binding.
+    /// binding, one of [`BINDING_KINDS`] the plan's principal binding, one
+    /// of [`GRANT_KINDS`] the plan's service grant.
     ///
     /// # Errors
     ///
@@ -363,7 +398,7 @@ impl Decision {
         // A tenant's kind alone: a decision of one without `--tenant`
         // ([`Mismatch::TenantScope`] in [`Self::check`]) has no answer that
         // fits, a cancel's or a reject's as an approve's.
-        if self.tenant.is_none() && BINDING_KINDS.contains(&kind) {
+        if self.tenant.is_none() && is_tenant_kind(kind) {
             return Err(shape);
         }
         let Some(Value::Object(members)) = json::parse(body).filter(|_| status == 200) else {
@@ -545,7 +580,15 @@ pub fn decide(
 /// member, at `expected_revision`; the plan's `requester_credential_id`,
 /// the values of a create's stored trust source and workload principal
 /// (beyond their shape, IDs, tenant and the principal's kind) and an
-/// update's `changed` and `prior` are compared with nothing.
+/// update's `changed` and `prior` are compared with nothing. For
+/// [`GRANT_KINDS`] (S10b-10), only with `tenant`, the service grant of its
+/// read's shape, of `tenant`, a row the table stores
+/// ([`Object::is_grant`]), of the operation's `plan` (the service's exact
+/// members of its kind, of `tenant`, every stored row it carries whole,
+/// [`GrantPlan::parse`]) as its approve writes it at `expected_revision`
+/// ([`GrantPlan::is_applied`]); the plan's `requester_credential_id`, its
+/// stored rows beyond their checks, and an update's `changed` and `prior`
+/// are compared with nothing.
 fn is_of_kind(
     kind: &str,
     plan: &str,
@@ -589,6 +632,13 @@ fn is_of_kind(
         tenant.is_some_and(|tenant| {
             Object::is_binding(object, Some(tenant))
                 && PrincipalBindingPlan::parse(kind, plan, tenant.as_str())
+                    .is_some_and(|plan| plan.is_applied(object, expected_revision))
+        })
+    } else if GRANT_KINDS.contains(&kind) {
+        // A grant operation is a tenant's alone too.
+        tenant.is_some_and(|tenant| {
+            Object::is_grant(object, tenant)
+                && GrantPlan::parse(kind, plan, tenant.as_str())
                     .is_some_and(|plan| plan.is_applied(object, expected_revision))
         })
     } else {

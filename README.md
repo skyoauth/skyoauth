@@ -698,8 +698,7 @@ principal and status; a get's `--binding`),
 `remote grants list` and `get` (the service grants of a `--tenant`, each
 one's name, actor, target service, mode, scopes, default scopes, resource
 constraints, `max_ttl`, `valid_until`, status, activation state, bindings,
-audiences and revision; a get's `--grant`; no grant is written from the
-command line yet),
+audiences and revision; a get's `--grant`),
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
@@ -874,7 +873,33 @@ no flag. A body the service refuses is still sent, and
 a success to it is exit 5. A create has no idempotency key and a pending
 create reads no name, so a repeat can queue a second operation or, once
 the first binding's name has changed, make a second binding: a binding
-or an operation found by the name is only a candidate. Two narrowings (Unix
+or an operation found by the name is only a candidate. Eight service
+grant writes (Unix only), `remote grants create`, `update`, `disable`
+and `delete`, and `remote grants bindings add` and `remove` and `remote
+grants audiences add` and `remove`, write the service grants of a
+`--tenant` the same way, with the same exit codes. A create sends the
+`--body` file (`name`, `actor_principal_id`, `target_service_id`, `mode`,
+`scopes`, `default_scopes`, `resource_constraints`, `max_ttl`,
+`valid_until`, `status`, `activation_state`, `allowed_binding_ids` and
+`resource_server_ids`); an update of a `--grant` at an
+`--expected-revision` sends its file (a full replace of the eight mutable
+members, or `{"status":"disabled"}` alone, the short disable); a disable
+sends the short disable; a delete sends `{"expected_revision":N}` (a
+`DELETE`); `bindings add` and `audiences add` send the `--binding` or the
+`--resource-server` with the revision, and the removals delete it from
+the grant's list. Every create but a dormant impersonation grant's
+(`impersonation`, `disabled`, `requires_reapproval`, applied at once),
+every delete, every addition and every update but a disable-only one
+widens access: without `--acknowledge-widening` the service refuses it;
+with it, the write is applied or left pending for a distinct
+`security_admin`'s approval (a pending plan must hold complete records of
+the rows it names, else exit 5; a decision on a grant operation needs its
+`--tenant`, and an approve checks the answer against the plan). A
+disable and a removal are applied at once and take no flag. A body the
+service refuses is still sent, and a success to it is exit 5. After an
+unknown create, a grant of that name is only a candidate: its actor,
+target and mode, both lists and every other member sent are compared,
+and it is run again only with independent confirmation. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither
@@ -895,7 +920,8 @@ reference. A flag's value may also be given as `--flag=VALUE`, the one
 way to give a value that begins with `--`. Every S9b remote family is
 built (the workload object families follow as S10b, of which
 `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-`tenants`, `principals`, `services` and `bindings` are built); S9b's are in
+`tenants`, `principals`, `services`, `bindings` and `grants` are built);
+S9b's are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md),
 whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
 lists the commands, the exit codes they share and the open rows.

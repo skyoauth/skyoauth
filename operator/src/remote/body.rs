@@ -3,8 +3,9 @@
 //! "HTTP", JSON bodies, and "Commands"), of `remote resource-servers
 //! create` and `update` (S10b-1), of `remote tenant-assignments create`
 //! and `update` (S10b-2), of `remote actions create` and `update`
-//! (S10b-3), of `remote services create` and `update` (S10b-7) and of
-//! `remote bindings create` and `update` (S10b-8): checked
+//! (S10b-3), of `remote services create` and `update` (S10b-7), of
+//! `remote bindings create` and `update` (S10b-8) and of `remote grants
+//! create` and `update` (S10b-10): checked
 //! for JSON syntax only, sent
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
@@ -14,9 +15,10 @@
 //! a tenant assignment write ([`assignment_create_body`],
 //! [`assignment_update_body`]), an action write
 //! ([`action_create_body`], [`action_update_body`]), a service identity
-//! write ([`service_create_body`], [`service_update_body`]) and a
+//! write ([`service_create_body`], [`service_update_body`]), a
 //! principal binding write ([`binding_create_body`],
-//! [`binding_update_body`]),
+//! [`binding_update_body`]) and a service grant write
+//! ([`grant_create_body`], [`grant_update_body`]),
 //! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
 //! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
@@ -1038,6 +1040,311 @@ fn binding_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opt
         claim_match_policy,
         status,
         references,
+    })
+}
+
+/// A service grant create's members (S10b-10; `CreateBody` in
+/// `service/src/admin_http/grants.rs`, `deny_unknown_fields`), each
+/// required (the nullable ones too), and no other taken but the flag's
+/// `acknowledge_widening`.
+const GRANT_CREATE_MEMBERS: [&str; 13] = [
+    "name",
+    "actor_principal_id",
+    "target_service_id",
+    "mode",
+    "scopes",
+    "default_scopes",
+    "resource_constraints",
+    "max_ttl",
+    "valid_until",
+    "status",
+    "activation_state",
+    "allowed_binding_ids",
+    "resource_server_ids",
+];
+
+/// A service grant full replace's members (`UpdateBody`, its
+/// `expected_revision` and the flag's `acknowledge_widening` appended by
+/// the command): the eight mutable ones. The actor, the target, the mode
+/// and the two lists never change here (the lists only by the list-set
+/// routes).
+const GRANT_UPDATE_MEMBERS: [&str; 8] = [
+    "name",
+    "scopes",
+    "default_scopes",
+    "resource_constraints",
+    "max_ttl",
+    "valid_until",
+    "status",
+    "activation_state",
+];
+
+/// The most bindings and audiences a grant create takes in each list, and
+/// the most a grant's list holds when an addition is sent to it: as for a
+/// service identity's audiences ([`MAX_SERVICE_AUDIENCES`], the service's
+/// `MAX_LIST_SET_MEMBERS`).
+pub(crate) const MAX_GRANT_LIST: usize = MAX_SERVICE_AUDIENCES;
+
+/// What a service grant write's `--body` file sends, as the service reads
+/// it (S10b-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrantBody {
+    /// An update's short disable (`PatchBody::Disable`: exactly `status`
+    /// `"disabled"` and `expected_revision`, no `acknowledge_widening`):
+    /// the file's one top-level member `status`, the string `disabled`,
+    /// without `--acknowledge-widening` (with it, the body is a full
+    /// replace that lacks members, [`GrantBody::Unaccepted`]).
+    ShortDisable,
+    /// A body the service takes, with what it copies into the grant it
+    /// writes or the plan it queues ([`GrantCopied`], boxed: it is many
+    /// times the other variants' size).
+    Copied(Box<GrantCopied>),
+    /// A body the service never applies as sent: a member it requires left
+    /// out or held in another form, a member it does not take, or a value
+    /// it or the database refuses. It is sent all the same: the service's
+    /// refusal is the caller's answer, which need not be about the body (a
+    /// missing tenant or grant, a stale revision, an impersonation grant or
+    /// the missing acknowledgement can be answered first).
+    Unaccepted,
+}
+
+/// What a service grant create or full replace copies into the grant it
+/// writes (`CreateBody`, `UpdateBody`) and into its pending operation's
+/// plan (`service/src/operation/grant_plan.rs`): the eight mutable members,
+/// strings decoded, `scopes` and `default_scopes` each element decoded in
+/// the file's order (stored as given, as `jsonb`), `resource_constraints` as
+/// a JSON value (its strings decoded and its numbers as written, compared
+/// as `jsonb` keeps them), `max_ttl` and `valid_until` the integers the
+/// service reads; and a create's references ([`GrantReferences`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantCopied {
+    pub(crate) name: String,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) default_scopes: Option<Vec<String>>,
+    pub(crate) resource_constraints: Value,
+    pub(crate) max_ttl: i64,
+    pub(crate) valid_until: Option<i64>,
+    pub(crate) status: String,
+    pub(crate) activation_state: String,
+    /// A create's members that no update changes; none for an update.
+    pub(crate) references: Option<GrantReferences>,
+}
+
+impl GrantCopied {
+    /// Whether the body is the create of a dormant impersonation grant
+    /// (`impersonation`, `disabled`, `requires_reapproval`), which the
+    /// service applies at once, acknowledged or not, never gated
+    /// (`create_service_grant`, `is_dormant`, `service/src/admin/
+    /// workload.rs`).
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.references
+            .as_ref()
+            .is_some_and(|references| references.mode == "impersonation")
+            && self.status == "disabled"
+            && self.activation_state == "requires_reapproval"
+    }
+}
+
+/// A grant create's members that no update changes: `actor_principal_id`,
+/// `target_service_id` (none for a `null`), `mode`, and the two lists, each
+/// ID decoded, in the file's order (as a create's plan holds them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantReferences {
+    pub(crate) actor_principal_id: String,
+    pub(crate) target_service_id: Option<String>,
+    pub(crate) mode: String,
+    pub(crate) allowed_binding_ids: Vec<String>,
+    pub(crate) resource_server_ids: Vec<String>,
+}
+
+/// The body sent for the `--body` file `file` of a service grant create
+/// (S10b-10): checked, then with `"acknowledge_widening":true` appended
+/// when `acknowledge_widening` (the module docs), at most
+/// [`MAX_BODY_BYTES`]; with what the service reads of it
+/// ([`GrantBody::Copied`] or [`GrantBody::Unaccepted`]).
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn grant_create_body(
+    file: &[u8],
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, GrantBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, acknowledge_widening)?;
+    let read = grant_body(file, &members, &GRANT_CREATE_MEMBERS);
+    Ok((body, read))
+}
+
+/// [`grant_create_body`] for a service grant update,
+/// `"expected_revision":N` appended before the acknowledgement; the short
+/// disable (the file's one member `status`, `disabled`, without
+/// `--acknowledge-widening`) is [`GrantBody::ShortDisable`], any other body
+/// read as a full replace.
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn grant_update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, GrantBody), BodyError> {
+    let (body, members) = scanned_body(
+        file,
+        MAX_BODY_BYTES,
+        Some(expected_revision),
+        acknowledge_widening,
+    )?;
+    let short = !acknowledge_widening
+        && members.len() == 1
+        && sent_strings(file, &members, &["status"]) == [("status", "disabled".to_owned())];
+    let read = if short {
+        GrantBody::ShortDisable
+    } else {
+        grant_body(file, &members, &GRANT_UPDATE_MEMBERS)
+    };
+    Ok((body, read))
+}
+
+/// What the service reads of a service grant body whose top-level members
+/// are `members`, which must be exactly `names` (a create's or a full
+/// replace's), each of its type (`CreateBody`, `UpdateBody`): `name`,
+/// `status`, `activation_state` and a create's `actor_principal_id` and
+/// `mode` strings, a create's `target_service_id` a string or `null`,
+/// `scopes` an array of strings, `default_scopes` one or `null`,
+/// `resource_constraints` an object, `max_ttl` an integer, `valid_until` an
+/// integer or `null`, a create's two lists arrays of strings; `mode`,
+/// `status` and `activation_state` their stored names; and each value one
+/// the service and its tables take, as it checks them before it writes or
+/// queues (`check_grant_values` and `check_grant_create_values`,
+/// `service/src/admin/workload.rs`; `service/migrations/
+/// 0004_trust_binding_grant.sql` l.383-501): `name` not empty, at most 2048
+/// bytes and without a space or a control character
+/// ([`reads::is_destination`]), each scope and default scope a scope token
+/// ([`reads::is_scope_token`]), `max_ttl` from 1 to 300, `valid_until` a
+/// time the registry stores ([`reads::is_stored_micros`]),
+/// `requires_reapproval` exactly for `impersonation` (an update's always
+/// `not_required`: the service updates no impersonation grant), an
+/// impersonation grant `disabled`, `default_scopes` `null` or not empty and
+/// each one of `scopes`, `resource_constraints` nested at most as deep as
+/// the service's reader takes with each number in its range
+/// ([`Scanner::service_value`]); a create's actor and each listed ID 1 to
+/// 255 bytes ([`reads::is_stored_id`]), a target exactly for a mode other
+/// than `direct` (and then 1 to 255 bytes), no binding or audience twice,
+/// at least one binding and at most [`MAX_GRANT_LIST`] of each; else
+/// [`GrantBody::Unaccepted`]. Whether the references name the tenant's
+/// rows, and whether the name is free, are the service's to decide.
+fn grant_body(file: &[u8], members: &Members, names: &[&'static str]) -> GrantBody {
+    grant_copied(file, members, names).map_or(GrantBody::Unaccepted, |copied| {
+        GrantBody::Copied(Box::new(copied))
+    })
+}
+
+/// [`grant_body`]'s [`GrantCopied`], if the service takes the body.
+fn grant_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Option<GrantCopied> {
+    if members.len() != names.len() || !names.iter().all(|name| members.contains_key(*name)) {
+        return None;
+    }
+    let value = |name: &str| &file[members[name].clone()];
+    let strings = sent_strings(file, members, &["name", "status", "activation_state"]);
+    let [(_, name), (_, status), (_, activation_state)] = <[_; 3]>::try_from(strings).ok()?;
+    let scopes = string_array(value("scopes"))?;
+    let default_scopes = match value("default_scopes") {
+        b"null" => None,
+        bytes => Some(string_array(bytes)?),
+    };
+    let mut scanner = Scanner {
+        bytes: value("resource_constraints"),
+        at: 0,
+    };
+    let resource_constraints = scanner
+        .service_value(1)
+        .filter(|value| matches!(value, Value::Object(_)))?;
+    let integer = |name: &str| {
+        whole_number(str::from_utf8(value(name)).ok()?)
+            .and_then(|integer| i64::try_from(integer).ok())
+    };
+    let max_ttl = integer("max_ttl").filter(|ttl| (1..=300).contains(ttl))?;
+    let valid_until = match value("valid_until") {
+        b"null" => None,
+        _ => Some(integer("valid_until").filter(|at| reads::is_stored_micros(*at))?),
+    };
+    let references = if members.contains_key("mode") {
+        Some(grant_references(file, members)?)
+    } else {
+        None
+    };
+    let mode = references
+        .as_ref()
+        .map_or("direct", |references| references.mode.as_str());
+    let impersonation = mode == "impersonation";
+    let defaults_fit = default_scopes.as_ref().is_none_or(|defaults| {
+        !defaults.is_empty() && defaults.iter().all(|scope| scopes.contains(scope))
+    });
+    let fits = reads::is_destination(&name)
+        && matches!(status.as_str(), "enabled" | "disabled")
+        && matches!(
+            activation_state.as_str(),
+            "not_required" | "requires_reapproval"
+        )
+        && (activation_state == "requires_reapproval") == impersonation
+        && (status == "disabled" || !impersonation)
+        && scopes
+            .iter()
+            .chain(default_scopes.iter().flatten())
+            .all(|scope| reads::is_scope_token(scope))
+        && defaults_fit;
+    fits.then_some(GrantCopied {
+        name,
+        scopes,
+        default_scopes,
+        resource_constraints,
+        max_ttl,
+        valid_until,
+        status,
+        activation_state,
+        references,
+    })
+}
+
+/// [`grant_copied`]'s [`GrantReferences`] of a create's `file`, if the
+/// service takes them: `actor_principal_id` and `mode` strings, the mode a
+/// stored name, `target_service_id` a string exactly when the mode is not
+/// `direct`, else `null`, each ID 1 to 255 bytes, and each list an array of
+/// such IDs, none twice, at most [`MAX_GRANT_LIST`], at least one binding.
+fn grant_references(file: &[u8], members: &Members) -> Option<GrantReferences> {
+    let strings = sent_strings(file, members, &["actor_principal_id", "mode"]);
+    let [(_, actor_principal_id), (_, mode)] = <[_; 2]>::try_from(strings).ok()?;
+    let stored = |id: &str| reads::is_stored_id(id, reads::MAX_ID_BYTES);
+    let target_service_id = match &file[members["target_service_id"].clone()] {
+        b"null" => None,
+        _ => {
+            let target = sent_strings(file, members, &["target_service_id"]);
+            let [(_, target)] = <[_; 1]>::try_from(target).ok()?;
+            if !stored(&target) {
+                return None;
+            }
+            Some(target)
+        }
+    };
+    let list = |name: &str| {
+        let ids = string_array(&file[members[name].clone()])?;
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort_unstable();
+        let distinct = sorted.windows(2).all(|pair| pair[0] != pair[1]);
+        (distinct && ids.len() <= MAX_GRANT_LIST && ids.iter().all(|id| stored(id))).then_some(ids)
+    };
+    let allowed_binding_ids = list("allowed_binding_ids").filter(|ids| !ids.is_empty())?;
+    let resource_server_ids = list("resource_server_ids")?;
+    let fits = stored(&actor_principal_id)
+        && matches!(mode.as_str(), "direct" | "delegation" | "impersonation")
+        && target_service_id.is_none() == (mode == "direct");
+    fits.then_some(GrantReferences {
+        actor_principal_id,
+        target_service_id,
+        mode,
+        allowed_binding_ids,
+        resource_server_ids,
     })
 }
 

@@ -168,18 +168,30 @@
 //! names the tenant's open operations (a write with
 //! `--acknowledge-widening`) and the binding's read (a create's: the
 //! tenant's list, where a binding of that name is only a candidate).
+//!
+//! The service grants (S10b-9: `remote grants list` and `get`, of
+//! `--tenant`) are two more reads, and their writes (S10b-10: `create`,
+//! `update`, `disable`, `delete`, `bindings add` and `remove`, `audiences
+//! add` and `remove`) are [`run_grant_write`] ([`write_grant`]): a create's
+//! or an update's `--body` file is read as a trust source's
+//! ([`read_body`]), the other bodies are the command's own, and the answer
+//! is printed as a principal binding write's, applied or pending; their
+//! exit 5 names the tenant's open operations (a write with
+//! `--acknowledge-widening`) and the grant's read (a create's: the tenant's
+//! list, where a grant of that name is only a candidate, its references
+//! compared).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
     ClientKey, ClientTls, CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite,
-    EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite,
+    EnrollWrite, GrantWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite,
     ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, ServerWrite, ServiceWrite,
     SourceWrite, Step, TenantWrite, Value, Waits, Written, decide, read_body,
     read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
-    write_action, write_binding, write_checker, write_egress, write_enroll, write_keyset,
-    write_operator, write_policy, write_principal, write_resource_server, write_role,
+    write_action, write_binding, write_checker, write_egress, write_enroll, write_grant,
+    write_keyset, write_operator, write_policy, write_principal, write_resource_server, write_role,
     write_service, write_source, write_tenant, write_tenant_assignment,
 };
 
@@ -187,12 +199,13 @@ use crate::{
     Failure, Outcome,
     args::{
         ActionWriteFlags, AssignmentWriteFlags, BindingWriteFlags, CheckerWriteFlags, Conn, Decide,
-        EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags, PrincipalWriteFlags, Read,
-        RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite, RemoteCheckerWrite,
-        RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
-        RemotePolicyWrite, RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
-        RemoteServiceWrite, RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags,
-        ServerWriteFlags, ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
+        EgressWriteFlags, GrantList, GrantWriteFlags, KeysetWriteFlags, OperatorWriteFlags,
+        PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite,
+        RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteGrantWrite,
+        RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite, RemotePrincipalWrite,
+        RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite, RemoteSourceWrite,
+        RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags, ServiceWriteFlags,
+        SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -4363,6 +4376,750 @@ fn binding_written(write: &BindingWriteFlags, sent: &BindingWrite, error: Remote
             "the tenant is disabled, and in a disabled tenant a binding takes only a disable (or \
              an update whose name, profile and claim_match_policy equal the stored ones, with \
              status disabled): read it with remote tenants get (the same --tenant)"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A service grant write: the credential files, then (a create, an update)
+/// the `--body` file, read and checked as a trust source's, its flags'
+/// members appended, then the instance read and the write on one
+/// connection; its answer printed as a principal binding write's, applied
+/// (the grant as `get` prints it) or pending.
+pub fn run_grant_write(flags: &RemoteGrantWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let tenant = flags.tenant.clone();
+    let built = match &flags.write {
+        GrantWriteFlags::Create {
+            body,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            GrantWrite::create(tenant, &file, *acknowledge_widening)
+                .map_err(|error| body_failure(name, error))
+        }),
+        GrantWriteFlags::Update {
+            grant,
+            body,
+            expected_revision,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            GrantWrite::update(
+                tenant,
+                grant.clone(),
+                &file,
+                *expected_revision,
+                *acknowledge_widening,
+            )
+            .map_err(|error| body_failure(name, error))
+        }),
+        GrantWriteFlags::Disable {
+            grant,
+            expected_revision,
+        } => Ok(GrantWrite::disable(
+            tenant,
+            grant.clone(),
+            *expected_revision,
+        )),
+        GrantWriteFlags::Delete {
+            grant,
+            expected_revision,
+            acknowledge_widening,
+        } => Ok(GrantWrite::delete(
+            tenant,
+            grant.clone(),
+            *expected_revision,
+            *acknowledge_widening,
+        )),
+        GrantWriteFlags::Add {
+            grant,
+            list: GrantList::Bindings,
+            member,
+            expected_revision,
+            acknowledge_widening,
+        } => Ok(GrantWrite::binding_add(
+            tenant,
+            grant.clone(),
+            member.clone(),
+            *expected_revision,
+            *acknowledge_widening,
+        )),
+        GrantWriteFlags::Add {
+            grant,
+            list: GrantList::Audiences,
+            member,
+            expected_revision,
+            acknowledge_widening,
+        } => Ok(GrantWrite::audience_add(
+            tenant,
+            grant.clone(),
+            member.clone(),
+            *expected_revision,
+            *acknowledge_widening,
+        )),
+        GrantWriteFlags::Remove {
+            grant,
+            list: GrantList::Bindings,
+            member,
+            expected_revision,
+        } => Ok(GrantWrite::binding_remove(
+            tenant,
+            grant.clone(),
+            member.clone(),
+            *expected_revision,
+        )),
+        GrantWriteFlags::Remove {
+            grant,
+            list: GrantList::Audiences,
+            member,
+            expected_revision,
+        } => Ok(GrantWrite::audience_remove(
+            tenant,
+            grant.clone(),
+            member.clone(),
+            *expected_revision,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_grant(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(grant)) => Outcome {
+            output: shown(&grant, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => grant_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How a tenant's service grants are read whole: with `--json`, page by
+/// page.
+macro_rules! grants_listed {
+    () => {
+        "remote grants list --json (the same --tenant), every page (run it again with --after set \
+         to each page's next until next is null)"
+    };
+}
+
+/// What a stored revision below `--expected-revision` means for a service
+/// grant write (`$verb`): not applied, never repeated as it is.
+macro_rules! grant_below {
+    ($verb:literal) => {
+        concat!(
+            "below it, --expected-revision was too high, so the ",
+            $verb,
+            " was not applied (the service refuses it at that revision), but do not simply run \
+             it again: check that --tenant and --grant name the grant intended, review its \
+             current state and write afresh at its actual revision"
+        )
+    };
+}
+
+/// How a grant found by a create's name in the tenant's list is weighed: a
+/// name is unique among the tenant's grants but fixed by nothing (an update
+/// changes it, a delete frees it), so the grant holding it is only a
+/// candidate. Its actor, target and mode no write changes, so any of them
+/// differing rules it out; every other member sent, both lists of
+/// reference IDs included, is compared before it is taken to hold what was
+/// sent.
+macro_rules! grant_candidate {
+    () => {
+        ": a grant whose name equals the body's name as a JSON string may be this create's or \
+         another write's (the list shows neither which nor its history). Compare its \
+         actor_principal_id, target_service_id and mode with the body's as JSON values: no write \
+         changes them, so any differing rules it out (it is not this create's grant: read on as \
+         for none). All equal, compare its allowed_binding_ids and resource_server_ids with the \
+         body's as sets of JSON strings (the same IDs, in any order), and its scopes, \
+         default_scopes, resource_constraints, max_ttl, valid_until, status and activation_state \
+         with the body's as JSON values (an array element for element, in order; an object's \
+         members in any order; a number by its value): all equal, it holds what was sent (this \
+         write or another committed it): do not run this create again; any differing, another \
+         write intervened (on this create's grant or another's): review before writing. None is \
+         inconclusive: an update can have given another name to a grant this create made, or a \
+         delete removed it"
+    };
+}
+
+/// What `remote grants get --json` settles after the unknown outcome of a
+/// list-set write (`$verb`, an addition or a removal) of `$flag` in the
+/// grant's `$member`, `$still` what the revision unchanged means, `$there`
+/// and `$absent` what the ID listed or not means.
+macro_rules! grant_list_read {
+    ($verb:literal, $flag:literal, $member:literal, $still:literal, $there:literal, $absent:literal) => {
+        concat!(
+            "read the grant with remote grants get --json (the same --tenant and --grant): its \
+             revision still --expected-revision ",
+            $still,
+            "; ",
+            grant_below!($verb),
+            "; past it, look for ",
+            $flag,
+            " in its ",
+            $member,
+            ", comparing each with it as a JSON string: there, ",
+            $there,
+            "; absent, ",
+            $absent,
+            "; no such grant, another write deleted it: review before writing."
+        )
+    };
+}
+
+/// [`contradicted!`] for a service grant create (but a dormant
+/// impersonation grant's), delete or addition sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const GRANT_CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged service grant create but a dormant \
+     impersonation grant's, every unacknowledged delete and every unacknowledged addition)",
+    "the tenant's grants with remote grants list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// [`contradicted!`] for a service grant update to the status `enabled`
+/// sent without `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]):
+/// every such update widens.
+const GRANT_ENABLE_CONTRADICTED: &str = contradicted!(
+    "this update to the status enabled, sent without --acknowledge-widening, with a 2xx \
+     (success) status, which it never does (it refuses every unacknowledged service grant update \
+     to enabled)",
+    "the grant with remote grants get --json (the same --tenant and --grant)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to another service grant
+/// update sent without `--acknowledge-widening`
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const GRANT_PENDING: &str = contradicted!(
+    "this update, sent without --acknowledge-widening, with a pending (202) status, which it \
+     never does (it applies a disable-only update at once and refuses any other unacknowledged \
+     update)",
+    "the grant with remote grants get --json (the same --tenant and --grant)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a service grant
+/// disable, short disable or removal, which the service applies at once and
+/// never queues ([`ReadFailure::NeverPending`]).
+const GRANT_NEVER_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every service grant \
+     disable and every removal from a grant's lists at once)",
+    "the grant with remote grants get --json (the same --tenant and --grant)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to the create of a
+/// dormant impersonation grant, which the service applies at once, flag or
+/// not, and never queues ([`ReadFailure::NeverPending`]).
+const GRANT_DORMANT_PENDING: &str = contradicted!(
+    "this create of a dormant impersonation grant with a pending (202) status, which it never \
+     does (it applies such a create at once, with --acknowledge-widening or without it)",
+    "the tenant's grants with remote grants list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// [`contradicted!`] for a service grant create or full replace whose body
+/// the service never applies or queues as sent
+/// ([`ReadFailure::UnacceptedBody`]).
+const GRANT_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     holds one it does not take, or holds one in a form or of a value the service or its \
+     database refuses (it cannot apply or queue such a body as sent)",
+    "the tenant's grants with remote grants list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// What to do after the unknown outcome of a service grant create or full
+/// replace whose body the service never applies or queues as sent
+/// (`sends_unaccepted_body`) when no 2xx was seen, as [`REFUSED_BODY`]. It
+/// names no member's value and claims no answer: which refusal comes first
+/// depends on more than the body.
+const REFUSED_GRANT_BODY: &str = "Reconcile first: this write's body lacks a member the service \
+                                  requires, holds one it does not take, or holds one in a form or \
+                                  of a value the service or its database refuses (a name, a \
+                                  scope, a mode, a status, an activation state or an ID it never \
+                                  stores, default_scopes empty or naming a scope the grant does \
+                                  not, a max_ttl outside 1 to 300, a target for a direct grant or \
+                                  none for another mode, an enabled impersonation grant, an ID \
+                                  listed twice, no binding, more than 1,024 of either list, or, \
+                                  with --acknowledge-widening, an update of the status alone); \
+                                  the service cannot apply or queue such a body as sent, so check \
+                                  and correct the body before writing again.";
+
+/// What to run, after the exit 5 of a service grant disable or short
+/// disable (never gated, applied in a disabled tenant too), before it is
+/// run again.
+const GRANT_DISABLE_RECONCILE: &str = concat!(
+    settled!(),
+    "read the grant with remote grants get (the same --tenant and --grant): its revision still \
+     --expected-revision means the disable was not applied and may be run again; ",
+    grant_below!("disable"),
+    "; past it and disabled, the write committed (this one or another): do not run it again; \
+     past it otherwise, another write intervened: review before writing; no such grant, another \
+     write deleted it: review before writing. A disable is never gated: no pending operation is \
+     from it, and a repeat of an applied disable is refused (its revision has moved), so this \
+     read is enough."
+);
+
+/// What to run, after a service grant write's exit 5, before it is run
+/// again ("Reconcile first"), as [`binding_reconcile`]: never run by the
+/// command itself. Without `--acknowledge-widening` the service refuses
+/// every create but a dormant impersonation grant's, every delete and every
+/// addition before it writes anything, and leaves no update pending (it
+/// applies a disable-only one and refuses any other), so only a write with
+/// the flag can have left a pending operation, and even then an equivalent
+/// one may be an earlier command's. The create of a dormant impersonation
+/// grant (`dormant`) is applied at once, flag or not, and never queued. A
+/// create's name is unique among the tenant's grants but fixed by nothing,
+/// and a create under the gate reads no name, so a grant found by it is
+/// only a candidate ([`grant_candidate!`]). Every other write is checked
+/// against the stored revision: at, below and past `--expected-revision`,
+/// and a grant no longer found.
+const fn grant_reconcile(write: &GrantWriteFlags, short: bool, dormant: bool) -> &'static str {
+    match write {
+        GrantWriteFlags::Create { .. } if dormant => concat!(
+            settled!(),
+            "read the tenant's grants with ",
+            grants_listed!(),
+            grant_candidate!(),
+            ". The create of a dormant impersonation grant (mode impersonation, status disabled, \
+             activation_state requires_reapproval) is applied at once, with \
+             --acknowledge-widening or without it, and never gated: no pending operation is from \
+             it. So in every case, before running this create again, get independent \
+             confirmation outside this command (from the tenant's other operators) that no grant \
+             was created by this write; the service has no idempotency key, and a repeat after an \
+             applied create is refused only while the name is still held."
+        ),
+        GrantWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every service grant create but a \
+             dormant impersonation grant's before it writes anything, so nothing was created by \
+             this command and no operation is pending from it. If the create is intended, review \
+             it, then run it with --acknowledge-widening."
+        }
+        GrantWriteFlags::Create { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending service_grant_create whose plan holds the values of this body ",
+            equivalent!(),
+            decoded!(),
+            ", then compare its name, actor_principal_id, target_service_id, mode, status and \
+             activation_state with the body's as JSON values, its allowed_binding_ids and \
+             resource_server_ids with the body's as lists of JSON strings (the plan lists them as \
+             sent), its scopes, default_scopes, max_ttl and valid_until with the body's as JSON \
+             values, and its resource_constraints (JSON text again: decode it) with the body's \
+             as a JSON value (an object's members in any order); the plan adds bindings, \
+             grant_id, requester_credential_id, resource_servers and service_principal. Then \
+             read the tenant's grants with ",
+            grants_listed!(),
+            grant_candidate!(),
+            ", and a create left pending reads no name, so a repeat queues another operation \
+             whatever the name. So in every case, before running this create again, get \
+             independent confirmation outside this command (from the tenant's other operators \
+             and approvers) that no grant was created and no operation queued by this write.",
+            unqueued!("a pending create leaves no grant")
+        ),
+        GrantWriteFlags::Update { .. } if short => GRANT_DISABLE_RECONCILE,
+        GrantWriteFlags::Disable { .. } => GRANT_DISABLE_RECONCILE,
+        GrantWriteFlags::Update {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!(),
+            "read the grant with remote grants get --json (the same --tenant and --grant). \
+             Without --acknowledge-widening the service applies only a disable-only update, \
+             refuses any other and leaves none pending, so no pending operation is from this \
+             command. Its revision still --expected-revision means the update was not applied \
+             and may be run again; ",
+            grant_below!("update"),
+            "; past it, compare its name, scopes, default_scopes, resource_constraints, max_ttl, \
+             valid_until, status and activation_state with the body's as JSON values (an array \
+             element for element, in order; an object's members in any order; a number by its \
+             value): all equal, it holds what was sent (this write or another committed it): do \
+             not run it again; any differing, another write intervened: review before writing; \
+             no such grant, another write deleted it: review before writing."
+        ),
+        GrantWriteFlags::Update { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending service_grant_update whose expected_revision is --expected-revision and \
+             whose plan holds --grant (as grant_id) and the values of this body ",
+            equivalent!(),
+            decoded!(),
+            ", then compare its name, scopes, default_scopes, max_ttl, valid_until, status and \
+             activation_state with the body's as JSON values, and its resource_constraints (JSON \
+             text again: decode it) with the body's as a JSON value; the plan adds changed, \
+             grant_id, prior and requester_credential_id. Then read the grant with remote grants \
+             get --json (the same --tenant and --grant): its revision still --expected-revision \
+             with no equivalent proposal means the update had not applied when read; ",
+            grant_below!("update"),
+            "; past it, compare its name, scopes, default_scopes, resource_constraints, max_ttl, \
+             valid_until, status and activation_state with the body's as JSON values (an array \
+             element for element, in order; an object's members in any order; a number by its \
+             value): all equal, it holds what was sent (this write or another committed it, \
+             perhaps another operator's equivalent proposal approved): do not run it again; any \
+             differing, another write intervened: review before writing; no such grant, another \
+             write deleted it: review before writing. Run it again only with independent \
+             confirmation outside this command (from the tenant's other operators and approvers) \
+             that this write neither applied nor queued the update.",
+            unqueued!("a pending update leaves the revision unchanged")
+        ),
+        GrantWriteFlags::Delete {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every service grant delete \
+             before it writes anything, so nothing was deleted by this command and no operation \
+             is pending from it. If the delete is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        GrantWriteFlags::Delete { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending service_grant_delete whose expected_revision is --expected-revision and \
+             whose plan's grant_id is --grant ",
+            equivalent!(),
+            "Then read the grant with remote grants get (the same --tenant and --grant): no such \
+             grant means it is deleted (by this delete or by another write; the read does not \
+             show which), or that --tenant and --grant name none: do not run it again; its \
+             revision still --expected-revision with no equivalent proposal means the delete had \
+             not applied when read; ",
+            grant_below!("delete"),
+            "; past it, another write intervened: review before writing.",
+            unqueued!("a pending delete leaves the grant as it was")
+        ),
+        GrantWriteFlags::Add {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every addition to a service \
+             grant's bindings or audiences before it writes anything, so nothing was added by \
+             this command and no operation is pending from it. If the addition is intended, \
+             review it, then run it with --acknowledge-widening."
+        }
+        GrantWriteFlags::Add {
+            list: GrantList::Bindings,
+            ..
+        } => concat!(
+            settled!(),
+            listed!(),
+            "a pending service_grant_binding_add whose expected_revision is --expected-revision \
+             and whose plan's grant_id is --grant and binding_id --binding ",
+            equivalent!(),
+            "Then ",
+            grant_list_read!(
+                "addition",
+                "--binding",
+                "allowed_binding_ids",
+                "with no equivalent proposal means the addition had not applied when read",
+                "the binding is listed (this write or another added it): do not run it again",
+                "another write intervened: review before writing"
+            ),
+            unqueued!("a pending addition leaves the revision unchanged")
+        ),
+        GrantWriteFlags::Add {
+            list: GrantList::Audiences,
+            ..
+        } => concat!(
+            settled!(),
+            listed!(),
+            "a pending service_grant_audience_add whose expected_revision is --expected-revision \
+             and whose plan's grant_id is --grant and resource_server_id --resource-server ",
+            equivalent!(),
+            "Then ",
+            grant_list_read!(
+                "addition",
+                "--resource-server",
+                "resource_server_ids",
+                "with no equivalent proposal means the addition had not applied when read",
+                "the audience is listed (this write or another added it): do not run it again",
+                "another write intervened: review before writing"
+            ),
+            unqueued!("a pending addition leaves the revision unchanged")
+        ),
+        GrantWriteFlags::Remove {
+            list: GrantList::Bindings,
+            ..
+        } => concat!(
+            settled!(),
+            grant_list_read!(
+                "removal",
+                "--binding",
+                "allowed_binding_ids",
+                "means the removal was not applied and may be run again",
+                "another write intervened: review before writing",
+                "the binding is out of the list (this write or another removed it): do not run \
+                 it again"
+            ),
+            " A removal is never gated: no pending operation is from it, and a repeat of an \
+             applied removal is refused (its revision has moved, or the binding is not listed), \
+             so this read is enough."
+        ),
+        GrantWriteFlags::Remove {
+            list: GrantList::Audiences,
+            ..
+        } => concat!(
+            settled!(),
+            grant_list_read!(
+                "removal",
+                "--resource-server",
+                "resource_server_ids",
+                "means the removal was not applied and may be run again",
+                "another write intervened: review before writing",
+                "the audience is out of the list (this write or another removed it): do not run \
+                 it again"
+            ),
+            " A removal is never gated: no pending operation is from it, and a repeat of an \
+             applied removal is refused (its revision has moved, or the audience is not \
+             listed), so this read is enough."
+        ),
+    }
+}
+
+/// The failure of a service grant write: exit 1 for a refusal, with the
+/// hint of a `widening_not_acknowledged` (a write that widens, sent without
+/// `--acknowledge-widening`), a `stale_revision` (all but a create), a
+/// `conflict` (by kind: a name held or a reference not the tenant's, an
+/// impersonation grant, an enabled grant's delete, an ID listed already or
+/// a full list, a grant's last binding), a `tenant_disabled` (a create, a
+/// full replace, a delete, an addition) or a removal's `not_found`; exit 5
+/// when it was sent and its outcome is unknown, with the reads that
+/// reconcile it (a status the service never answers to the write as sent,
+/// which contradicts it: [`GRANT_CONTRADICTED`],
+/// [`GRANT_ENABLE_CONTRADICTED`], [`GRANT_PENDING`],
+/// [`GRANT_NEVER_PENDING`], [`GRANT_DORMANT_PENDING`]; a 2xx to a body it
+/// refuses, [`GRANT_UNACCEPTED`]; [`REFUSED_GRANT_BODY`] for another
+/// unknown outcome of such a body, else [`grant_reconcile`]); else 6. No
+/// hint repeats an ID or a value.
+fn grant_written(write: &GrantWriteFlags, sent: &GrantWrite, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    let contradiction = match (&error, write) {
+        (RemoteError::WriteFailed(ReadFailure::Unacknowledged), GrantWriteFlags::Update { .. }) => {
+            Some(GRANT_ENABLE_CONTRADICTED)
+        }
+        (RemoteError::WriteFailed(ReadFailure::Unacknowledged), _) => Some(GRANT_CONTRADICTED),
+        (RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending), _) => Some(GRANT_PENDING),
+        (RemoteError::WriteFailed(ReadFailure::NeverPending), GrantWriteFlags::Create { .. }) => {
+            Some(GRANT_DORMANT_PENDING)
+        }
+        (RemoteError::WriteFailed(ReadFailure::NeverPending), _) => Some(GRANT_NEVER_PENDING),
+        (RemoteError::WriteFailed(ReadFailure::UnacceptedBody), _) => Some(GRANT_UNACCEPTED),
+        _ => None,
+    };
+    if let Some(text) = contradiction {
+        return Failure::Unknown(message).with_line(text);
+    }
+    let short = sent.is_short_disable();
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_GRANT_BODY
+        } else {
+            grant_reconcile(write, short, sent.is_dormant_create())
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The widening hint repeats with the flag: never once it was given, and
+    // never for a disable, a removal or a dormant impersonation grant's
+    // create, which the service applies without it (the first two take no
+    // flag).
+    let acknowledged = sent.is_dormant_create()
+        || match write {
+            GrantWriteFlags::Create {
+                acknowledge_widening,
+                ..
+            }
+            | GrantWriteFlags::Update {
+                acknowledge_widening,
+                ..
+            }
+            | GrantWriteFlags::Delete {
+                acknowledge_widening,
+                ..
+            }
+            | GrantWriteFlags::Add {
+                acknowledge_widening,
+                ..
+            } => *acknowledge_widening,
+            GrantWriteFlags::Disable { .. } | GrantWriteFlags::Remove { .. } => true,
+        };
+    // The restrictions by kind are kept as defence: the service answers no
+    // `stale_revision` to a create, and no `tenant_disabled` to a disable
+    // or a removal (both apply in a disabled tenant too).
+    let hint = match (write, &error) {
+        (_, RemoteError::Refused("widening_not_acknowledged")) if !acknowledged && !short => {
+            "this write widens access: review it, then repeat with --acknowledge-widening"
+        }
+        (GrantWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "another grant of the tenant holds the body's name, enabled or not; or a reference \
+             the body names is not the tenant's (its actor_principal_id no workload principal of \
+             the tenant, its target_service_id no service identity of the tenant, an \
+             allowed_binding_ids entry no binding of the tenant and of that actor, a \
+             resource_server_ids entry not assigned to the tenant or only by a disabled \
+             assignment); or the body lists no binding: if an earlier create may have committed, \
+             look for the name in remote grants list --json (the same --tenant, every page), \
+             comparing each name with the body's as a JSON string: the grant holding the name now \
+             does not show which write created it"
+        }
+        (GrantWriteFlags::Update { .. }, RemoteError::Refused("conflict")) if !short => {
+            "the grant is an impersonation grant, which the service never changes, or another \
+             grant of the tenant holds the body's name, enabled or not: read the grant with \
+             remote grants get (the same --tenant and --grant), and find the name in remote \
+             grants list --json (the same --tenant, every page), comparing each name with the \
+             body's as a JSON string, before choosing another name"
+        }
+        (
+            GrantWriteFlags::Update { .. } | GrantWriteFlags::Disable { .. },
+            RemoteError::Refused("conflict"),
+        ) => {
+            "the grant is an impersonation grant, which the service never changes (it is stored \
+             disabled already): read it with remote grants get (the same --tenant and --grant)"
+        }
+        (GrantWriteFlags::Delete { .. }, RemoteError::Refused("conflict")) => {
+            "the grant is enabled (the service deletes only a disabled grant: disable it first) \
+             or is an impersonation grant, which the service never deletes: read it with remote \
+             grants get (the same --tenant and --grant)"
+        }
+        (
+            GrantWriteFlags::Add {
+                list: GrantList::Bindings,
+                ..
+            },
+            RemoteError::Refused("conflict"),
+        ) => {
+            "the binding is among the grant's allowed bindings already, is no binding of the \
+             tenant and of the grant's actor, the grant holds 1,024 bindings, or the grant is an \
+             impersonation grant, whose lists never change: read the grant with remote grants get \
+             --json (the same --tenant and --grant) and look for --binding in its \
+             allowed_binding_ids, comparing each with it as a JSON string, and the binding with \
+             remote bindings get --json (the same --tenant and --binding), comparing its \
+             workload_principal_id with the grant's actor_principal_id as a JSON string"
+        }
+        (
+            GrantWriteFlags::Add {
+                list: GrantList::Audiences,
+                ..
+            },
+            RemoteError::Refused("conflict"),
+        ) => {
+            "the resource server is among the grant's audiences already, is not assigned to the \
+             tenant or only by a disabled assignment, the grant holds 1,024 audiences, or the \
+             grant is an impersonation grant, whose lists never change: read the grant with remote \
+             grants get --json (the same --tenant and --grant) and look for --resource-server in \
+             its resource_server_ids, comparing each with it as a JSON string, and the tenant's \
+             assignment with remote tenant-assignments list --json (the same --resource-server), \
+             every page (run it again with --after set to each page's next until next is null), \
+             comparing each tenant_id with --tenant as a JSON string and reading its status"
+        }
+        (
+            GrantWriteFlags::Remove {
+                list: GrantList::Bindings,
+                ..
+            },
+            RemoteError::Refused("conflict"),
+        ) => {
+            "the binding is the grant's last (a grant keeps at least one: add another first), or \
+             the grant is an impersonation grant, whose lists never change: read the grant with \
+             remote grants get --json (the same --tenant and --grant)"
+        }
+        (GrantWriteFlags::Remove { .. }, RemoteError::Refused("conflict")) => {
+            "the grant is an impersonation grant, whose lists never change: read it with remote \
+             grants get (the same --tenant and --grant)"
+        }
+        (GrantWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) if !short => {
+            "if an earlier attempt of this write may have committed, read the grant with remote \
+             grants get --json (the same --tenant and --grant) and compare its revision with \
+             --expected-revision, and its name, scopes, default_scopes, resource_constraints, \
+             max_ttl, valid_until, status and activation_state with the body's, each as a JSON \
+             value, before writing again: equal values show what the service holds now, not \
+             which write set them"
+        }
+        (
+            GrantWriteFlags::Update { .. } | GrantWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the grant with remote \
+             grants get (the same --tenant and --grant) and compare its revision with \
+             --expected-revision and its status with disabled before writing again: a disabled \
+             grant shows its state now, not which write disabled it"
+        }
+        (GrantWriteFlags::Delete { .. }, RemoteError::Refused("stale_revision")) => {
+            "the grant is not at --expected-revision: read it with remote grants get (the same \
+             --tenant and --grant) and review its current state before deleting it at its actual \
+             revision"
+        }
+        (
+            GrantWriteFlags::Add {
+                list: GrantList::Bindings,
+                ..
+            }
+            | GrantWriteFlags::Remove {
+                list: GrantList::Bindings,
+                ..
+            },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the grant with remote \
+             grants get --json (the same --tenant and --grant) and compare its revision with \
+             --expected-revision and look for --binding in its allowed_binding_ids, comparing \
+             each with it as a JSON string, before writing again"
+        }
+        (
+            GrantWriteFlags::Add { .. } | GrantWriteFlags::Remove { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the grant with remote \
+             grants get --json (the same --tenant and --grant) and compare its revision with \
+             --expected-revision and look for --resource-server in its resource_server_ids, \
+             comparing each with it as a JSON string, before writing again"
+        }
+        (GrantWriteFlags::Create { .. }, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and a disabled tenant takes no new grant: read it with \
+             remote tenants get (the same --tenant)"
+        }
+        (
+            GrantWriteFlags::Update { .. }
+            | GrantWriteFlags::Delete { .. }
+            | GrantWriteFlags::Add { .. },
+            RemoteError::Refused("tenant_disabled"),
+        ) if !short => {
+            "the tenant is disabled, and in a disabled tenant a grant takes only a disable (or an \
+             update whose members but status equal the stored ones, with status disabled) and a \
+             removal from its lists: read it with remote tenants get (the same --tenant)"
+        }
+        (
+            GrantWriteFlags::Remove {
+                list: GrantList::Bindings,
+                ..
+            },
+            RemoteError::Refused("not_found"),
+        ) => {
+            "no such tenant or grant of it, or the binding is not among the grant's allowed \
+             bindings: read the grant with remote grants get --json (the same --tenant and \
+             --grant) and look for --binding in its allowed_binding_ids, comparing each with it \
+             as a JSON string"
+        }
+        (GrantWriteFlags::Remove { .. }, RemoteError::Refused("not_found")) => {
+            "no such tenant or grant of it, or the resource server is not among the grant's \
+             audiences: read the grant with remote grants get --json (the same --tenant and \
+             --grant) and look for --resource-server in its resource_server_ids, comparing each \
+             with it as a JSON string"
         }
         _ => return refused(name, error),
     };

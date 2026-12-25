@@ -32,7 +32,8 @@
 //! writes in [`remote_services`] and [`remote_service_writes`] (S10b-7);
 //! the principal binding reads and writes in [`remote_bindings`] and
 //! [`remote_binding_writes`] (S10b-8); the service grant reads in
-//! [`remote_grants`] (S10b-9).
+//! [`remote_grants`] (S10b-9) and writes in [`remote_grant_writes`]
+//! (S10b-10).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -54,6 +55,7 @@ mod remote_decisions;
 mod remote_egress;
 mod remote_egress_writes;
 mod remote_enroll_writes;
+mod remote_grant_writes;
 mod remote_grants;
 mod remote_keyset_writes;
 mod remote_operator_writes;

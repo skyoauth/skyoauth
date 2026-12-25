@@ -289,22 +289,26 @@ pub enum ReadFailure {
     /// `acknowledge_widening` (a keyset version create or enable, a trust
     /// source create: `authorize_widening_write`,
     /// `service/src/trust/write.rs`; a principal binding create, delete, or
-    /// update to `enabled`, S10b-8), sent without it, whether or not the
+    /// update to `enabled`, S10b-8; a service grant create but a dormant
+    /// impersonation grant's, delete, addition, or update to `enabled`,
+    /// S10b-10), sent without it, whether or not the
     /// rest of the response came whole: the service never answers one so,
     /// so the answer contradicts it and the outcome is unknown (S9b PR 2b).
     Unacknowledged,
     /// The 202 (pending) status to a write sent without
     /// `acknowledge_widening` that the service applies or refuses but
     /// never queues without it (a trust source update, a principal binding
-    /// full replace), whether or not
+    /// or service grant full replace), whether or not
     /// the rest of the response came whole: the answer contradicts the
     /// service and the outcome is unknown (S9b PR 2b).
     UnacknowledgedPending,
     /// The 202 (pending) status to a write that is never gated and takes
     /// no `--acknowledge-widening` (an operator disable, a credential
     /// revocation, a trust source, keyset version, egress allowlist entry,
-    /// role binding or principal binding disable: the service applies each
-    /// at once),
+    /// role binding, principal binding or service grant disable, a removal
+    /// from a service grant's lists, or the create of a dormant
+    /// impersonation grant, which takes the flag but is never gated: the
+    /// service applies each at once),
     /// whether or not the rest of the response came whole: as
     /// [`Self::UnacknowledgedPending`], its text naming no flag.
     NeverPending,
@@ -338,10 +342,11 @@ pub enum ReadFailure {
     /// `CreateBody` and `UpdateBody`), or a principal binding create or
     /// full replace of the same kind (`service/src/admin_http/bindings.rs`;
     /// a policy without a predicate its profile requires among the values
-    /// it refuses): the
+    /// it refuses), or a service grant create or full replace of the same
+    /// kind (`service/src/admin_http/grants.rs`): the
     /// service never applies such a body as sent, so a 2xx (success)
     /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
-    /// S10b-5, S10b-6, S10b-7, S10b-8).
+    /// S10b-5, S10b-6, S10b-7, S10b-8, S10b-10).
     UnacceptedBody,
 }
 

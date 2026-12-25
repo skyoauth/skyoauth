@@ -1533,10 +1533,119 @@ mod tests {
                 status: Status::Disabled,
                 activation_state: crate::persistence::registry::ActivationState::RequiresReapproval,
                 resource_server_ids: vec!["rsrv_1".into()],
-                ..grant_row
+                ..grant_row.clone()
             },
         )
         .unwrap();
+        // A pending service grant create of `ten_a` (S10b-10), its plan the
+        // service's own eighteen members: the delegation grant above as
+        // sent (its two lists out of order), the two bindings of its actor,
+        // the two resource servers (one disabled, its versions with a
+        // number the writer renders in its own form) and the service
+        // principal of its target, each a row the tables store, as the
+        // service reads it for the plan.
+        let plan_binding = |id: &str, revision| crate::persistence::registry::PrincipalBinding {
+            id: id.into(),
+            tenant_id: "ten_a".into(),
+            name: format!("deploy-{id}"),
+            trust_source_id: "tsrc_1".into(),
+            profile: crate::persistence::registry::BindingProfile::GenericProduction,
+            claim_match_policy: [("aud", "x"), ("sub", "repo:o/r")]
+                .into_iter()
+                .map(|(claim, value)| (claim.to_owned(), value.to_owned()))
+                .collect(),
+            workload_principal_id: "wld_1".into(),
+            status: Status::Enabled,
+            revision,
+        };
+        let plan_server = |id: &str, audience: &str, status, revision| {
+            crate::persistence::registry::ResourceServer {
+                id: id.into(),
+                audience: audience.into(),
+                name: format!("API {id}"),
+                allowed_profiles: vec![crate::persistence::registry::Profile::Wif],
+                scopes: vec!["orders:read".into(), "orders:write".into()],
+                constraint_versions: vec![serde_json::json!({"v": 1}), serde_json::json!(1e20)],
+                status,
+                revision,
+            }
+        };
+        let grant_create = shared_operation_at(
+            "op_grant_1",
+            Some("ten_a"),
+            OperationKind::ServiceGrantCreate,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::grant_plan::CreateGrantPlan::new(
+                    "crd_1",
+                    &crate::persistence::registry::NewServiceGrant {
+                        id: grant_row.id.clone(),
+                        tenant_id: grant_row.tenant_id.clone(),
+                        name: grant_row.name.clone(),
+                        actor_principal_id: grant_row.actor_principal_id.clone(),
+                        target_service_id: grant_row.target_service_id.clone(),
+                        mode: grant_row.mode,
+                        scopes: grant_row.scopes.clone(),
+                        default_scopes: grant_row.default_scopes.clone(),
+                        resource_constraints: grant_row.resource_constraints.clone(),
+                        max_ttl: grant_row.max_ttl,
+                        valid_until: grant_row.valid_until,
+                        status: grant_row.status,
+                        activation_state: grant_row.activation_state,
+                        allowed_binding_ids: vec!["bnd_9".into(), "bnd_1".into()],
+                        resource_server_ids: vec!["rsrv_2".into(), "rsrv_1".into()],
+                    },
+                    &crate::operation::grant_plan::CreateReferences {
+                        bindings: &[plan_binding("bnd_9", 1), plan_binding("bnd_1", 3)],
+                        resource_servers: &[
+                            plan_server("rsrv_2", "https://two.example", Status::Disabled, 2),
+                            plan_server("rsrv_1", "https://one.example", Status::Enabled, 1),
+                        ],
+                        service_principal: Some(&crate::persistence::registry::Principal {
+                            id: "svc_1".into(),
+                            tenant_id: "ten_a".into(),
+                            kind: crate::persistence::registry::PrincipalKind::Service,
+                            name: "billing".into(),
+                            status: Status::Enabled,
+                            created_at: at(1_790_000_000_123_456),
+                            revision: 2,
+                        }),
+                    },
+                )
+                .unwrap()
+                .to_plan(),
+            ),
+        );
+        // A pending audience addition of `rsrv_3` to that grant at
+        // revision 4 (S10b-10): its plan's stored grant and the enabled
+        // assignment of `rsrv_3` to `ten_a`, as the service reads them.
+        let grant_audience_add = shared_operation_at(
+            "op_grant_2",
+            Some("ten_a"),
+            OperationKind::ServiceGrantAudienceAdd,
+            4,
+            &serde_json::Value::Object(
+                crate::operation::grant_plan::AudienceAddPlan::new(
+                    "crd_1",
+                    &crate::persistence::registry::ServiceGrant {
+                        revision: 4,
+                        ..grant_row
+                    },
+                    &crate::persistence::registry::AudienceTenantAssignment {
+                        id: "ata_3".into(),
+                        resource_server_id: "rsrv_3".into(),
+                        tenant_id: "ten_a".into(),
+                        allowed_profiles: vec![crate::persistence::registry::Profile::Wif],
+                        allowed_scopes: vec!["orders:read".into()],
+                        constraint_versions: vec![serde_json::json!({"v": 2})],
+                        status: Status::Enabled,
+                        revision: 1,
+                    },
+                )
+                .unwrap()
+                .to_plan(),
+            ),
+        );
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1620,6 +1729,14 @@ mod tests {
             ("grant", serde_json::to_string(&grant_created)),
             ("grant_unrendered", serde_json::to_string(&grant_unrendered)),
             ("grant_dormant", serde_json::to_string(&grant_dormant)),
+            (
+                "operation_service_grant_create",
+                serde_json::to_string(&grant_create),
+            ),
+            (
+                "operation_service_grant_audience_add",
+                serde_json::to_string(&grant_audience_add),
+            ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
         }
