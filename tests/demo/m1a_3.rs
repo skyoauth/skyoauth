@@ -24,8 +24,8 @@
 //! 2. one audience: a resource server, assigned to both tenants, through
 //!    the audited writes of the instance `security_admin`;
 //! 3. tenant A's two workloads, two services and source through the
-//!    audited writes of its `trust_admin`, and the two bindings through
-//!    the bare binding writer (no audited binding write exists yet): the
+//!    audited writes of its `trust_admin`, and the two bindings, seeded
+//!    through the bare registry writer, not the audited admin path: the
 //!    repository-wide binding of `audit-pipeline`, created first so its
 //!    ID sorts lowest, and the deployment binding of `release-pipeline`;
 //! 4. four grants of that one audience through the S3b grant write
@@ -807,7 +807,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.caption(
         "Tenant A's bindings: audit-pipeline's repository-wide one first, so its ID sorts lowest",
     );
-    t.note("The bare binding writer: no audited binding write exists yet");
+    t.note("This demo seeds bindings through the bare registry writer and skips the audited admin path");
     t.command(
         "registry::test_support::create_principal_binding(audit-repo, audit-pipeline), (release-deploy, release-pipeline)",
     );
@@ -1186,7 +1186,7 @@ async fn journey(pool: &PgPool) -> Transcript {
 
     t.note(
         "Not shown: proof verification at the source, a subject or target override and the wire \
-         invalid_grant (M2)\nNot driven here: the served form, through the admin listener",
+         invalid_grant (M2)\nEvery step of this journey is a library call: none goes over HTTP",
     );
     t.caption("Each generated grant ID selects its own actor; another mode, a name or the wrong tenant selects nothing");
     t
