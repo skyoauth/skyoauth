@@ -8,10 +8,13 @@
 //!   `"expected_revision":N` appended; a disable, exactly the short body),
 //!   with `Connection: close`, the connection ended with `close_notify`;
 //! - the resource server the write applied: a create's of the audience,
-//!   name and status sent at revision 1, an update's or a disable's of the
-//!   ID sent at the next revision;
+//!   name, status and lists sent at revision 1, an update's or a disable's
+//!   of the ID sent at the next revision (a full update's of the name,
+//!   status and lists sent);
 //! - a 202, whole or failed after its status line, exit 5 of that
 //!   contradiction: no resource server write is ever gated;
+//! - a create or full update whose body the service refuses still sent,
+//!   its 400 exit 1, any 2xx to it exit 5 of that contradiction;
 //! - another instance sends no write; after the write was sent, an error
 //!   of the catalogue is exit 1, `server_error` or a cut-off exit 5.
 //!
@@ -45,9 +48,10 @@ const WAITS: Waits = Waits {
 /// name (escaped otherwise than the service writes it) and its status.
 const CREATE: &str = r#"{"audience":"https://api.example.com","name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[{"v":1}],"status":"enabled"}"#;
 
-/// An update's file: the fixture's name and status, the other members the
-/// service replaces.
-const UPDATE: &str = r#"{"name":"API \"one\" é","allowed_profiles":["wif"],"scopes":[],"constraint_versions":[],"status":"enabled"}"#;
+/// An update's file: the fixture's name, lists (a scope escaped otherwise
+/// than the service writes it) and status, the other member the service
+/// replaces.
+const UPDATE: &str = r#"{"name":"API \"one\" é","allowed_profiles":["human_session","wif"],"scopes":["read","write:\u0061ll"],"constraint_versions":[],"status":"enabled"}"#;
 
 /// The short disable, as sent.
 const DISABLE: &str = r#"{"status":"disabled","expected_revision":1}"#;
@@ -239,13 +243,31 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
 // another revision, taken; an update's or a disable's answer of another
 // resource server, or at another revision, taken; a disable's enabled
 // answer taken; a full replace's `null` versions taken; a created
-// answer's status code swapped with an update's.
+// answer's status code swapped with an update's; a create's or a full
+// update's answer of other lists than those sent (reordered, one element
+// dropped or repeated) taken.
 #[test]
 fn an_answer_of_another_resource_server_or_state_is_exit_5() {
     let object = shared_body("resource_server");
     let answered = |status: &str, object: &str| response(status, &applied(object));
     let other_server = |object: &str| object.replace(r#""id":"rsrv_1""#, r#""id":"rsrv_2""#);
     let disabled_object = shared_body("resource_server_disabled");
+    let profiles = r#""allowed_profiles":["human_session","wif"]"#;
+    let scopes = r#""scopes":["read","write:all"]"#;
+    for (from, to) in [
+        (profiles, r#""allowed_profiles":["wif","human_session"]"#),
+        (profiles, r#""allowed_profiles":["human_session"]"#),
+        (scopes, r#""scopes":["read","write:all","read"]"#),
+        (scopes, r#""scopes":["write:all","read"]"#),
+    ] {
+        assert!(object.contains(from), "{from}");
+        let listed = object.replace(from, to);
+        let wrote = write_answered(&create(), answered("201 Created", &listed));
+        assert_eq!(wrote.result.unwrap_err(), SHAPE, "{to}");
+        let listed = listed.replace(r#""revision":1"#, r#""revision":2"#);
+        let wrote = write_answered(&update(UPDATE), answered("200 OK", &listed));
+        assert_eq!(wrote.result.unwrap_err(), SHAPE, "{to}");
+    }
     for (write, answer) in [
         (
             create(),
@@ -376,6 +398,56 @@ fn a_202_to_a_resource_server_write_contradicts_the_service() {
         for at in [9, 10, 11] {
             let wrote = write_answered(&write, accepted[..at].to_vec());
             assert_eq!(wrote.result.unwrap_err(), cut_off, "{at}");
+        }
+    }
+}
+
+// Mutants: a create or full update whose body the service refuses not sent
+// as given (or not sent); its 400 not exit 1; a 2xx (success) to it, whole
+// or failed after its status line, taken as applied, or as another
+// failure.
+#[test]
+fn a_success_to_a_body_the_service_refuses_is_exit_5() {
+    let unaccepted = RemoteError::WriteFailed(ReadFailure::UnacceptedBody);
+    let without_scopes = CREATE.replace(r#""scopes":["read","write:all"],"#, "");
+    let enable = r#"{"status":"enabled"}"#;
+    let with_audience = UPDATE.replacen('{', r#"{"audience":"https://api.example.com","#, 1);
+    let applied_created = applied(&shared_body("resource_server"));
+    let applied_updated =
+        applied(&shared_body("resource_server").replace(r#""revision":1"#, r#""revision":2"#));
+    for (write, body, status, answer) in [
+        (
+            ServerWrite::create(without_scopes.as_bytes()).unwrap(),
+            without_scopes.clone(),
+            "201 Created",
+            applied_created.clone(),
+        ),
+        (
+            update(enable),
+            r#"{"status":"enabled","expected_revision":1}"#.to_owned(),
+            "200 OK",
+            applied_updated.clone(),
+        ),
+        (
+            update(&with_audience),
+            with_audience.replacen(r#""enabled"}"#, r#""enabled","expected_revision":1}"#, 1),
+            "200 OK",
+            applied_updated.clone(),
+        ),
+    ] {
+        let refused = response("400 Bad Request", r#"{"error":"invalid_request"}"#);
+        let wrote = write_answered(&write, refused);
+        assert_eq!(
+            wrote.result.unwrap_err(),
+            RemoteError::Refused("invalid_request")
+        );
+        assert!(wrote.seen.requests[1].ends_with(body.as_bytes()), "{body}");
+        let mut answers = vec![response(status, &answer), response("202 Accepted", &answer)];
+        answers.extend(failed_after(status, &answer));
+        for answer in answers {
+            let wrote = write_answered(&write, answer);
+            assert_eq!(wrote.result.unwrap_err(), unaccepted, "{body}");
+            assert!(unaccepted.is_unknown());
         }
     }
 }

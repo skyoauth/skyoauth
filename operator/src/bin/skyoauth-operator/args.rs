@@ -773,10 +773,14 @@ is exit 2. --expected-revision is from 1 (0: exit 2, before any
 connection). None is ever gated, and none takes --acknowledge-widening.
 The answer must be 201 (create) or 200 (update, disable) applied, the
 resource server printed as get prints it, then result: applied; a created
-one must have the audience, name and status sent at revision 1, an
-updated or disabled one the --resource-server at the revision after
---expected-revision (a disable's disabled, an update's the name and status
-sent), else exit 5. A 202, whole or failed after its status line,
+one must have the audience, name, status, allowed_profiles and scopes
+sent (each list in its order) at revision 1, an updated or disabled one
+the --resource-server at the revision after --expected-revision (a
+disable's disabled, an update's the name, status and lists sent), else
+exit 5. A create or full update whose file lacks a member the server
+requires, or holds one in another form or one it does not take, is sent
+all the same (its 400 is exit 1), and a 2xx to it is exit 5.
+A 202, whole or failed after its status line,
 contradicts the service: exit 5. The waits are those of cancel and
 reject, the exit codes those of the role binding writes (not_found: no
 such resource server; stale_revision: read it again with remote

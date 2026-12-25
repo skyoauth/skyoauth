@@ -473,30 +473,42 @@ fn each_message_names_the_flag_and_the_kind() {
 // the acknowledgement; the update's revision dropped; `acknowledge_widening`
 // or (an update's) `expected_revision` taken from the file; the cap not
 // checked; a sent member not taken, its escape not decoded, or one the
-// service does not copy as given taken (`audience` of an update, a list);
-// the short disable taken for a body of another member or another status.
+// service does not copy as given taken (`audience` of an update); a list
+// reordered, its duplicates dropped or its escapes not decoded; the short
+// disable taken for a body of another member or another status.
 #[test]
 fn a_resource_server_body_is_sent_as_given_with_its_revision() {
-    let file = br#"{"audience":"https://a.example/x","name":"a\u0070i","scopes":["r"],"status":"enabled"}"#;
-    let (body, sent) = server_create_body(file).unwrap();
-    assert_eq!(body, file.to_vec());
+    let members = r#""name":"a\u0070i","allowed_profiles":["wif","human_cli","wif"],"scopes":["w","r\u0021","w"],"constraint_versions":[{"v":1}],"status":"enabled""#;
+    let file = format!(r#"{{"audience":"https://a.example/x",{members}}}"#);
+    let copied = |strings: Sent| {
+        ServerBody::Copied(ServerCopied {
+            strings,
+            allowed_profiles: ["wif", "human_cli", "wif"].map(str::to_owned).to_vec(),
+            scopes: ["w", "r!", "w"].map(str::to_owned).to_vec(),
+        })
+    };
+    let (body, read) = server_create_body(file.as_bytes()).unwrap();
+    assert_eq!(body, file.as_bytes().to_vec());
     assert_eq!(
-        sent,
-        [
+        read,
+        copied(vec![
             ("audience", "https://a.example/x".to_owned()),
             ("name", "api".to_owned()),
             ("status", "enabled".to_owned()),
-        ]
+        ])
     );
-    let (body, short, sent) = server_update_body(file, revision("7").unwrap()).unwrap();
+    let file = format!("{{{members}}}");
+    let (body, read) = server_update_body(file.as_bytes(), revision("7").unwrap()).unwrap();
     assert_eq!(
         String::from_utf8(body).unwrap(),
-        r#"{"audience":"https://a.example/x","name":"a\u0070i","scopes":["r"],"status":"enabled","expected_revision":7}"#
+        format!(r#"{{{members},"expected_revision":7}}"#)
     );
-    assert!(!short);
     assert_eq!(
-        sent,
-        [("name", "api".to_owned()), ("status", "enabled".to_owned())]
+        read,
+        copied(vec![
+            ("name", "api".to_owned()),
+            ("status", "enabled".to_owned())
+        ])
     );
     // The short disable: the file's one member `status`, `disabled`.
     for (file, is_short) in [
@@ -507,8 +519,11 @@ fn a_resource_server_body_is_sent_as_given_with_its_revision() {
         (r#"{"status":["disabled"]}"#, false),
         ("{}", false),
     ] {
-        let (_, short, _) = server_update_body(file.as_bytes(), revision("1").unwrap()).unwrap();
-        assert_eq!(short, is_short, "{file}");
+        let (_, read) = server_update_body(file.as_bytes(), revision("1").unwrap()).unwrap();
+        assert_eq!(read == ServerBody::ShortDisable, is_short, "{file}");
+        if !is_short {
+            assert_eq!(read, ServerBody::Unaccepted, "{file}");
+        }
     }
     let widening = Err(BodyError::FlagMember(FlagMember::AcknowledgeWidening));
     let named = br#"{"acknowledge_widening":false}"#;
@@ -531,6 +546,97 @@ fn a_resource_server_body_is_sent_as_given_with_its_revision() {
     assert_eq!(
         server_update_body(full.as_bytes(), revision("1").unwrap()).map(|(body, ..)| body),
         Err(BodyError::TooLarge(MAX_BODY_BYTES))
+    );
+}
+
+// Mutants: a required member not required (each in turn), a member the
+// service does not take accepted (an update's `audience`), a string member
+// or a list taken in another form, a status or a profile the service does
+// not read taken, a non-array `constraint_versions` taken; or a body the
+// service takes refused (an empty list, whitespace inside a list).
+#[test]
+fn a_resource_server_body_the_service_refuses_is_still_sent() {
+    let create = |members: &str| {
+        let file = format!("{{{members}}}");
+        let (body, read) = server_create_body(file.as_bytes()).unwrap();
+        assert_eq!(body, file.as_bytes().to_vec(), "{members}");
+        read
+    };
+    let update = |members: &str| {
+        let file = format!("{{{members}}}");
+        server_update_body(file.as_bytes(), revision("1").unwrap())
+            .unwrap()
+            .1
+    };
+    let audience = r#""audience":"https://a.example/x""#;
+    let rest = [
+        r#""name":"api""#,
+        r#""allowed_profiles":[ "human_session" , "wif" ]"#,
+        r#""scopes":[]"#,
+        r#""constraint_versions":[]"#,
+        r#""status":"disabled""#,
+    ];
+    let whole = |members: &[&str]| members.join(",");
+    assert!(matches!(
+        create(&format!("{audience},{}", whole(&rest))),
+        ServerBody::Copied(ServerCopied { ref scopes, ref allowed_profiles, .. })
+            if scopes.is_empty() && allowed_profiles == &["human_session", "wif"]
+    ));
+    assert!(matches!(update(&whole(&rest)), ServerBody::Copied(_)));
+    // Each member left out.
+    for index in 0..rest.len() {
+        let mut members = rest.to_vec();
+        members.remove(index);
+        assert_eq!(
+            create(&format!("{audience},{}", whole(&members))),
+            ServerBody::Unaccepted,
+            "{index}"
+        );
+        assert_eq!(update(&whole(&members)), ServerBody::Unaccepted, "{index}");
+    }
+    assert_eq!(create(&whole(&rest)), ServerBody::Unaccepted);
+    // A member the service does not take.
+    assert_eq!(
+        update(&format!("{audience},{}", whole(&rest))),
+        ServerBody::Unaccepted
+    );
+    assert_eq!(
+        create(&format!(r#"{audience},{},"extra":1"#, whole(&rest))),
+        ServerBody::Unaccepted
+    );
+    // Each member in a form the service refuses.
+    for (index, refused) in [
+        (0, r#""name":1"#),
+        (0, r#""name":null"#),
+        (1, r#""allowed_profiles":"wif""#),
+        (1, r#""allowed_profiles":["wif",1]"#),
+        (1, r#""allowed_profiles":["admin"]"#),
+        (1, r#""allowed_profiles":["WIF"]"#),
+        (1, r#""allowed_profiles":[["wif"]]"#),
+        (2, r#""scopes":"read""#),
+        (2, r#""scopes":[null]"#),
+        (2, r#""scopes":{}"#),
+        (3, r#""constraint_versions":{}"#),
+        (3, r#""constraint_versions":null"#),
+        (4, r#""status":"Enabled""#),
+        (4, r#""status":true"#),
+    ] {
+        let mut members = rest.to_vec();
+        members[index] = refused;
+        assert_eq!(
+            update(&whole(&members)),
+            ServerBody::Unaccepted,
+            "{refused}"
+        );
+        assert_eq!(
+            create(&format!("{audience},{}", whole(&members))),
+            ServerBody::Unaccepted,
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        create(&format!(r#""audience":["x"],{}"#, whole(&rest))),
+        ServerBody::Unaccepted
     );
 }
 

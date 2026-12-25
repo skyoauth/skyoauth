@@ -313,7 +313,7 @@ const RESOURCE_SERVER: [(&str, Kind); 8] = [
 /// The stored credential profile names: the domain
 /// `skyoauth_profile_list` (`service/migrations/0003_resource_servers.sql`
 /// l.35-39).
-const PROFILES: [&str; 3] = ["wif", "human_cli", "human_session"];
+pub(super) const PROFILES: [&str; 3] = ["wif", "human_cli", "human_session"];
 
 /// The stored role names: the service's `AdminRole`
 /// (`service/src/persistence/registry/model.rs`), the column's check

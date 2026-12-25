@@ -244,8 +244,9 @@ mod unix {
     /// (escaped otherwise than the service writes it) and status.
     const CREATE: &str = r#"{"audience":"https://api.example.com","name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[{"v":1}],"status":"enabled"}"#;
 
-    /// An update's file: the shared resource server's name and status.
-    const UPDATE: &str = r#"{"name":"API \"one\" \u00e9","allowed_profiles":["wif"],"scopes":[],"constraint_versions":[],"status":"enabled"}"#;
+    /// An update's file: the shared resource server's name, lists and
+    /// status.
+    const UPDATE: &str = r#"{"name":"API \"one\" \u00e9","allowed_profiles":["human_session","wif"],"scopes":["read","write:all"],"constraint_versions":[],"status":"enabled"}"#;
 
     fn applied(object: &str) -> String {
         format!(r#"{{"result":"applied","object":{object}}}"#)
@@ -603,18 +604,33 @@ mod unix {
         assert_eq!(seen.requests.len(), 1);
     }
 
+    /// The end of a disable's reconcile, and of an update's that sends the
+    /// short disable.
+    const DISABLE_RECONCILE: &str = "Then read the resource server with remote resource-servers \
+                                     get (the same --resource-server): its revision still \
+                                     --expected-revision means the disable was not applied and \
+                                     may be run again; past it and disabled, the write committed \
+                                     (this one or another): do not run it again; past it \
+                                     otherwise, another write intervened: review before writing. \
+                                     A disable is never gated: no pending operation is from it, \
+                                     and a repeat of an applied disable is refused \
+                                     (stale_revision), so this read is enough.\n";
+
     // Mutants: an unknown outcome without the read that reconciles it, or
-    // with another write's; the settle wait dropped; an operations list or
-    // a widening clause added; an answer of another resource server or
-    // state taken.
+    // with another write's; a full update's reconcile comparing fewer than
+    // the five members it replaces, or an update that sends the short
+    // disable not reconciled as a disable; the settle wait dropped; an
+    // operations list or a widening clause added; an answer of another
+    // resource server or state taken.
     #[test]
     fn each_unknown_outcome_has_its_reconcile() {
         let server_error = || error("500 Internal Server Error", "server_error");
         let settle = "\nReconcile first: wait until the request has settled, at least the \
                       write's request deadline (50 s at";
-        for (command, end) in [
+        for (command, body, end) in [
             (
                 "create",
+                CREATE,
                 "Then find the resource server by this body's audience in remote resource-servers \
                  list, every page: an audience is unique and never changes, so a resource server \
                  of that audience means a create committed (this one or another write's; its \
@@ -624,26 +640,20 @@ mod unix {
             ),
             (
                 "update",
+                UPDATE,
                 "Then read the resource server with remote resource-servers get (the same \
                  --resource-server): its revision still --expected-revision means the update was \
-                 not applied and may be run again; past it and with the name and status sent, the \
-                 write committed (this one or another): do not run it again; past it otherwise, \
-                 another write intervened: review before writing. An update is never gated: no \
-                 pending operation is from it, and a repeat of an applied update is refused \
-                 (stale_revision), so this read is enough.\n",
+                 not applied and may be run again; past it, compare its name, allowed_profiles, \
+                 scopes, constraint_versions and status with the body sent: all five equal, it \
+                 holds what was sent (this write or another committed it): do not run it again; \
+                 any differing, another write intervened: review before writing. An update is \
+                 never gated: no pending operation is from it, and a repeat of an applied update \
+                 is refused (stale_revision), so this read is enough.\n",
             ),
-            (
-                "disable",
-                "Then read the resource server with remote resource-servers get (the same \
-                 --resource-server): its revision still --expected-revision means the disable \
-                 was not applied and may be run again; past it and disabled, the write committed \
-                 (this one or another): do not run it again; past it otherwise, another write \
-                 intervened: review before writing. A disable is never gated: no pending \
-                 operation is from it, and a repeat of an applied disable is refused \
-                 (stale_revision), so this read is enough.\n",
-            ),
+            ("update", r#" {"status" : "disabled"} "#, DISABLE_RECONCILE),
+            ("disable", UPDATE, DISABLE_RECONCILE),
         ] {
-            let (printed, _) = run(command, &[], server_error());
+            let (printed, _) = run_at(command, &[], body, INSTANCE, server_error());
             assert_eq!(printed.code, 5, "{printed:?}");
             assert!(printed.stdout.is_empty(), "{printed:?}");
             assert!(
@@ -653,7 +663,7 @@ mod unix {
                 "{printed:?}"
             );
             assert!(printed.stderr.contains(settle), "{printed:?}");
-            assert!(printed.stderr.ends_with(end), "{printed:?}");
+            assert!(printed.stderr.ends_with(end), "{body}: {printed:?}");
             assert!(
                 !printed.stderr.contains("remote operations list"),
                 "{printed:?}"
@@ -695,6 +705,77 @@ mod unix {
                 )),
                 "{printed:?}"
             );
+        }
+    }
+
+    /// The reconcile of a 2xx to a body the service refuses.
+    const UNACCEPTED: &str = "Reconcile first: the service answered this write with a 2xx \
+                              (success) status, but its body lacks a member the service \
+                              requires, or holds one in a form it refuses or one it does not \
+                              take (it answers such a body 400 invalid_request), so its outcome \
+                              is unknown. Do not run this command again now: read the resource \
+                              servers with remote resource-servers list (every page) and the \
+                              instance's open operations with remote operations list --json \
+                              (every page), and get independent confirmation outside this \
+                              command (from the instance's other operators and approvers) of \
+                              what was applied or queued before any retry.";
+
+    // Mutants: a create or full update whose body the service refuses not
+    // sent as given, or its 400 not exit 1; a 2xx (success) to it printed
+    // as applied, or given another write's reconcile; the short disable
+    // taken for such a body.
+    #[test]
+    fn a_success_to_a_body_the_service_refuses_is_exit_5() {
+        let without_scopes = CREATE.replace(r#""scopes":["read","write:all"],"#, "");
+        let enable = r#"{"status":"enabled"}"#;
+        let updated_enabled = response(
+            "200 OK",
+            &applied(&shared("resource_server").replace(r#""revision":1"#, r#""revision":2"#)),
+        );
+        for (command, body, answer) in [
+            ("create", without_scopes.as_str(), created()),
+            ("update", enable, updated_enabled.clone()),
+            ("update", enable, response("202 Accepted", "{}")),
+        ] {
+            let (printed, seen) = run_at(command, &[], body, INSTANCE, answer);
+            assert_eq!(
+                printed,
+                failed(
+                    5,
+                    &format!(
+                        "remote resource-servers {command}: the write was sent, but it was \
+                         answered with a 2xx (success) status although its body lacks a member \
+                         the service requires, or holds one in a form it refuses or one it does \
+                         not take, which the service never accepts\n{UNACCEPTED}"
+                    )
+                ),
+                "{command} {body}"
+            );
+            assert_eq!(seen.requests.len(), 2);
+            let invalid = error("400 Bad Request", "invalid_request");
+            let (printed, seen) = run_at(command, &[], body, INSTANCE, invalid);
+            assert_eq!(
+                printed,
+                failed(
+                    1,
+                    &format!(
+                        "remote resource-servers {command}: refused by the server: \
+                         invalid_request"
+                    )
+                ),
+                "{command} {body}"
+            );
+            let start = if command == "create" {
+                "POST /admin/v1/resource-servers HTTP/1.1\r\n".to_owned()
+            } else {
+                "PATCH /admin/v1/resource-servers/rsrv_1 HTTP/1.1\r\n".to_owned()
+            };
+            let sent_body = if command == "create" {
+                body.to_owned()
+            } else {
+                format!("{},\"expected_revision\":1}}", &body[..body.len() - 1])
+            };
+            sent(&seen, &start, &sent_body);
         }
     }
 

@@ -310,6 +310,14 @@ pub enum ReadFailure {
     /// whole: the service refuses such a body (400), so the answer
     /// contradicts it and the outcome is unknown (S9b PR 2b).
     Unaccepted,
+    /// As [`Self::Unaccepted`], for a resource server create or full
+    /// update whose body lacks a member the service requires, holds one in
+    /// a form it refuses or holds one it does not take
+    /// (`service/src/admin_http/resource_servers.rs`, `CreateBody` and
+    /// `UpdateBody`, each member required, every other one refused): the
+    /// service refuses such a body (400), so a 2xx (success) status to it
+    /// contradicts it (S10b-1).
+    UnacceptedBody,
 }
 
 /// Why a remote read did not answer.
@@ -530,6 +538,11 @@ impl ReadFailure {
                 "it was answered with a 2xx (success) status although its body lacks a status, \
                  effective_at or expires_at in the form the service takes, or a window it \
                  refuses, which the service never accepts",
+            ),
+            Self::UnacceptedBody => f.write_str(
+                "it was answered with a 2xx (success) status although its body lacks a member \
+                 the service requires, or holds one in a form it refuses or one it does not \
+                 take, which the service never accepts",
             ),
         }
     }

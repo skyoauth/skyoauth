@@ -26,20 +26,27 @@
 //! stored), or `null` only in the short disable's answer (a stored value
 //! the service cannot render), its `revision` the one the service writes:
 //! 1 for a create, `--expected-revision` plus one for an update and a
-//! disable (from 1: [`ExpectedRevision::is_stored`]), and its `audience`
-//! (a create's), `name` and `status` each the body's, where the body holds
-//! that member as a string ([`Sent`]: the service copies them; its lists
-//! are not compared). Any other 2xx, or one of another shape, is
+//! disable (from 1: [`ExpectedRevision::is_stored`]), and, for a create
+//! and a full update, its `audience` (a create's), `name` and `status`
+//! each the body's, and its `allowed_profiles` and `scopes` the body's
+//! lists, element for element, in order and with their duplicates
+//! ([`ServerCopied`]: the service copies them and stores each list as
+//! given). Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
-//! write may have been applied. The 202 (pending) status, whole or failed
-//! after it, is exit 5 of [`ReadFailure::NeverPending`]: the service
-//! applies each write at once and never queues one. No error holds a byte
-//! of the body, of the answer or of the command line.
+//! write may have been applied. A create or full update whose body the
+//! service refuses ([`ServerBody::Unaccepted`]: a member it requires left
+//! out or in another form, or one it does not take) is still sent, the
+//! service's 400 the caller's answer; any 2xx (success) status to it, whole
+//! or failed after it, is exit 5 of [`ReadFailure::UnacceptedBody`]. The
+//! 202 (pending) status to any other, whole or failed after it, is exit 5
+//! of [`ReadFailure::NeverPending`]: the service applies each write at once
+//! and never queues one. No error holds a byte of the body, of the answer
+//! or of the command line.
 
 use std::fmt;
 
 use super::{
-    body::{BodyError, Sent, server_create_body, server_update_body},
+    body::{BodyError, ServerBody, ServerCopied, server_create_body, server_update_body},
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
@@ -75,18 +82,17 @@ impl fmt::Debug for ServerWrite {
 
 /// What the write sends.
 enum Target {
-    /// A create, its body and what it sends that the service copies
-    /// ([`Sent`]).
-    Create { body: Vec<u8>, sent: Sent },
-    /// An update of `server`, its body (the revision appended to it),
-    /// whether that body is the service's short disable
-    /// ([`server_update_body`]) and what it sends that the service copies.
+    /// A create, its body and what the service reads of it
+    /// ([`server_create_body`]).
+    Create { body: Vec<u8>, read: ServerBody },
+    /// An update of `server`, its body (the revision appended to it) and
+    /// what the service reads of it ([`server_update_body`]): the short
+    /// disable or a full replacement.
     Update {
         server: PathValue,
         expected_revision: ExpectedRevision,
         body: Vec<u8>,
-        short_disable: bool,
-        sent: Sent,
+        read: ServerBody,
     },
     /// The short disable of `server`.
     Disable {
@@ -102,9 +108,9 @@ impl ServerWrite {
     ///
     /// [`BodyError`]: nothing is sent.
     pub fn create(file: &[u8]) -> Result<Self, BodyError> {
-        let (body, sent) = server_create_body(file)?;
+        let (body, read) = server_create_body(file)?;
         Ok(Self {
-            target: Target::Create { body, sent },
+            target: Target::Create { body, read },
         })
     }
 
@@ -122,14 +128,13 @@ impl ServerWrite {
         file: &[u8],
         expected_revision: ExpectedRevision,
     ) -> Result<Self, BodyError> {
-        let (body, short_disable, sent) = server_update_body(file, expected_revision)?;
+        let (body, read) = server_update_body(file, expected_revision)?;
         Ok(Self {
             target: Target::Update {
                 server,
                 expected_revision,
                 body,
-                short_disable,
-                sent,
+                read,
             },
         })
     }
@@ -157,6 +162,22 @@ impl ServerWrite {
         }
     }
 
+    /// Whether the write sends the service's short disable: a disable, or
+    /// an update whose body file is exactly `{"status":"disabled"}`
+    /// (`ServerBody::ShortDisable`). Its applied state is a disabled
+    /// resource server, whatever else it holds.
+    #[must_use]
+    pub const fn is_short_disable(&self) -> bool {
+        matches!(
+            self.target,
+            Target::Disable { .. }
+                | Target::Update {
+                    read: ServerBody::ShortDisable,
+                    ..
+                }
+        )
+    }
+
     /// The write's request.
     pub(crate) fn request(&self) -> Request {
         match &self.target {
@@ -177,10 +198,11 @@ impl ServerWrite {
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
-    /// other status or shape: exit 5; with [`ReadFailure::NeverPending`]
-    /// for a 202.
+    /// other status or shape: exit 5; with [`ReadFailure::UnacceptedBody`]
+    /// for any 2xx to a body the service refuses (`Self::refused`); with
+    /// [`ReadFailure::NeverPending`] for a 202 to any other.
     pub fn answer(&self, status: u16, body: &[u8]) -> Result<Written, RemoteError> {
-        if let Some(failure) = contradicted(Seen::of(status)) {
+        if let Some(failure) = self.contradicted(Seen::of(status)) {
             return Err(RemoteError::WriteFailed(failure));
         }
         let applied_status = match self.target {
@@ -200,61 +222,107 @@ impl ServerWrite {
     /// than a stored `--expected-revision` for an update and a disable. Its
     /// `constraint_versions` is an array, except for the short disable,
     /// whose answer, always a disabled resource server, holds `null` for a
-    /// stored value the service cannot render. What the body sends of
-    /// `audience`, `name` and `status` ([`Sent`]) is the resource server's.
+    /// stored value the service cannot render. What a create or a full
+    /// update sends that the service copies ([`ServerCopied`]) is the
+    /// resource server's: each string member, and each list element for
+    /// element, in order.
     fn is_applied(&self, value: &Value) -> bool {
         if !Object::is_resource_server(value) {
             return false;
         }
-        let (server, revision, short_disable, sent) = match &self.target {
-            Target::Create { sent, .. } => (None, Some(1), false, &sent[..]),
+        let (server, revision, read) = match &self.target {
+            Target::Create { read, .. } => (None, Some(1), Some(read)),
             Target::Update {
                 server,
                 expected_revision,
-                short_disable,
-                sent,
+                read,
                 ..
             } => (
                 Some(server),
                 stored_successor(*expected_revision),
-                *short_disable,
-                &sent[..],
+                Some(read),
             ),
             Target::Disable {
                 server,
                 expected_revision,
-            } => (
-                Some(server),
-                stored_successor(*expected_revision),
-                true,
-                &[][..],
-            ),
+            } => (Some(server), stored_successor(*expected_revision), None),
         };
-        let is_disabled = text(value, "status") == Some("disabled");
+        let shown = match read {
+            Some(ServerBody::Copied(copied)) => holds(value, copied),
+            Some(ServerBody::Unaccepted) => false,
+            None | Some(ServerBody::ShortDisable) => text(value, "status") == Some("disabled"),
+        };
+        let short_disable = self.is_short_disable();
         let has_versions = matches!(value.member("constraint_versions"), Some(Value::Array(_)));
-        sent.iter()
-            .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
+        shown
             && server.is_none_or(|server| text(value, "id") == Some(server.as_str()))
-            && (!short_disable || is_disabled)
             && (has_versions || short_disable)
             && revision.is_some_and(|revision| is_integer(value, "revision", revision))
     }
+
+    /// The failure the service's answer to this write cannot avoid, if it
+    /// is a 2xx: [`ReadFailure::UnacceptedBody`] for a create or full
+    /// update whose body the service refuses before it writes anything
+    /// ([`ServerBody::Unaccepted`]); else none.
+    const fn refused(&self) -> Option<ReadFailure> {
+        match self.target {
+            Target::Create {
+                read: ServerBody::Unaccepted,
+                ..
+            }
+            | Target::Update {
+                read: ServerBody::Unaccepted,
+                ..
+            } => Some(ReadFailure::UnacceptedBody),
+            Target::Create { .. } | Target::Update { .. } | Target::Disable { .. } => None,
+        }
+    }
+
+    /// The failure that a response of the status `seen` (whole, or what
+    /// was received of it) shows: for a write the service refuses
+    /// ([`Self::refused`]), any 2xx (success) status, that refusal's; else
+    /// the 202 (pending), which the service never answers to a resource
+    /// server write (`create` and `update` in
+    /// `service/src/admin_http/resource_servers.rs`: `Written::Created` and
+    /// `Written::Updated` only), [`ReadFailure::NeverPending`]; else none.
+    const fn contradicted(&self, seen: Seen) -> Option<ReadFailure> {
+        match (self.refused(), seen) {
+            (Some(failure), Seen::Success | Seen::Pending) => Some(failure),
+            (None, Seen::Pending) => Some(ReadFailure::NeverPending),
+            _ => None,
+        }
+    }
+
+    /// The failure `error` of the write once sent, `seen` what its
+    /// response had shown of its status ([`Session::write_seen`]): a status
+    /// [`Self::contradicted`] refuses, whatever failed after it, is that
+    /// failure, exit 5 as any; else `error`.
+    fn failed(&self, error: RemoteError, seen: Seen) -> RemoteError {
+        self.contradicted(seen)
+            .map_or(error, RemoteError::WriteFailed)
+    }
 }
 
-/// The failure that a response of the status `seen` (whole, or what was
-/// received of it) shows: the 202 (pending), which the service never
-/// answers to a resource server write (`create` and `update` in
-/// `service/src/admin_http/resource_servers.rs`: `Written::Created` and
-/// `Written::Updated` only), [`ReadFailure::NeverPending`]; else none.
-fn contradicted(seen: Seen) -> Option<ReadFailure> {
-    (seen == Seen::Pending).then_some(ReadFailure::NeverPending)
-}
-
-/// The failure `error` of the write once sent, `seen` what its response
-/// had shown of its status ([`Session::write_seen`]): a 202 whatever failed
-/// after it is [`contradicted`]'s, exit 5 as any; else `error`.
-fn failed(error: RemoteError, seen: Seen) -> RemoteError {
-    contradicted(seen).map_or(error, RemoteError::WriteFailed)
+/// Whether the resource server `value` holds what the body sent that the
+/// service copies (`copied`): each string member, and `allowed_profiles`
+/// and `scopes` each the list sent, element for element, in order.
+fn holds(value: &Value, copied: &ServerCopied) -> bool {
+    let list = |name: &str, sent: &[String]| match value.member(name) {
+        Some(Value::Array(items)) => {
+            items.len() == sent.len()
+                && items
+                    .iter()
+                    .zip(sent)
+                    .all(|(item, sent)| matches!(item, Value::String(item) if item == sent))
+        }
+        _ => false,
+    };
+    copied
+        .strings
+        .iter()
+        .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
+        && list("allowed_profiles", &copied.allowed_profiles)
+        && list("scopes", &copied.scopes)
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then
@@ -283,7 +351,7 @@ pub fn write_resource_server(
     session.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = session
         .write_seen(&write.request(), progress)
-        .map_err(|(error, seen)| failed(error, seen))?;
+        .map_err(|(error, seen)| write.failed(error, seen))?;
     write.answer(status, answer.as_bytes())
 }
 

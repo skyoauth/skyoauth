@@ -2111,12 +2111,25 @@ pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
         // `ServerWrite::answer`): if it were, it is the same contradiction.
         Ok(Written::Pending(_)) => server_written(
             &flags.write,
+            write.is_short_disable(),
             RemoteError::WriteFailed(ReadFailure::NeverPending),
         )
         .into(),
-        Err(error) => server_written(&flags.write, error).into(),
+        Err(error) => server_written(&flags.write, write.is_short_disable(), error).into(),
     }
 }
+
+/// [`contradicted!`] for a resource server create or full update whose
+/// body lacks a member the service requires, holds one in a form it
+/// refuses or holds one it does not take ([`ReadFailure::UnacceptedBody`]).
+const SERVER_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     or holds one in a form it refuses or one it does not take (it answers such a body 400 \
+     invalid_request)",
+    "the resource servers with remote resource-servers list (every page)",
+    "instance's",
+    ""
+);
 
 /// [`contradicted!`] for the 202 (pending) status to a resource server
 /// write, which the service applies at once and never queues
@@ -2129,22 +2142,6 @@ const SERVER_PENDING: &str = contradicted!(
     ""
 );
 
-/// What `remote resource-servers get` settles after an update's or a
-/// disable's exit 5, as [`binding_read!`] for a role binding.
-macro_rules! server_read {
-    ($status:literal, $still:literal) => {
-        concat!(
-            "read the resource server with remote resource-servers get (the same \
-             --resource-server): its revision still --expected-revision ",
-            $still,
-            "; past it and ",
-            $status,
-            ", the write committed (this one or another): do not run it again; past it ",
-            "otherwise, another write intervened: review before writing."
-        )
-    };
-}
-
 /// What to run, after a resource server write's exit 5, before it is run
 /// again ("Reconcile first"), as a role binding disable's: no write is ever
 /// gated, so none is queued and no operations list is needed. A create's
@@ -2153,8 +2150,11 @@ macro_rules! server_read {
 /// means a create committed; its absence, once the request has settled,
 /// means none did. An update or a disable is checked against the stored
 /// revision: a repeat of an applied one is refused (`stale_revision`), so
-/// the resource server's read settles it.
-const fn server_reconcile(write: &ServerWriteFlags) -> &'static str {
+/// the resource server's read settles it. A full update replaces five
+/// members, so all five are compared; an update that is the short disable
+/// (`short_disable`, [`ServerWrite::is_short_disable`]) sends no name or
+/// list, so it is reconciled as a disable.
+const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'static str {
     match write {
         ServerWriteFlags::Create { .. } => concat!(
             settled!(),
@@ -2164,23 +2164,26 @@ const fn server_reconcile(write: &ServerWriteFlags) -> &'static str {
              may have changed since): do not run it again; none means no create of it committed, \
              and it may be run again. A create is never gated: no pending operation is from it."
         ),
-        ServerWriteFlags::Update { .. } => concat!(
+        ServerWriteFlags::Update { .. } if !short_disable => concat!(
             settled!(),
-            server_read!(
-                "with the name and status sent",
-                "means the update was not applied and may be run again"
-            ),
-            " An update is never gated: no pending operation is from it, and a repeat of an \
-             applied update is refused (stale_revision), so this read is enough."
+            "read the resource server with remote resource-servers get (the same \
+             --resource-server): its revision still --expected-revision means the update was not \
+             applied and may be run again; past it, compare its name, allowed_profiles, scopes, \
+             constraint_versions and status with the body sent: all five equal, it holds what \
+             was sent (this write or another committed it): do not run it again; any differing, \
+             another write intervened: review before writing. An update is never gated: no \
+             pending operation is from it, and a repeat of an applied update is refused \
+             (stale_revision), so this read is enough."
         ),
-        ServerWriteFlags::Disable { .. } => concat!(
+        ServerWriteFlags::Update { .. } | ServerWriteFlags::Disable { .. } => concat!(
             settled!(),
-            server_read!(
-                "disabled",
-                "means the disable was not applied and may be run again"
-            ),
-            " A disable is never gated: no pending operation is from it, and a repeat of an \
-             applied disable is refused (stale_revision), so this read is enough."
+            "read the resource server with remote resource-servers get (the same \
+             --resource-server): its revision still --expected-revision means the disable was not \
+             applied and may be run again; past it and disabled, the write committed (this one \
+             or another): do not run it again; past it otherwise, another write intervened: \
+             review before writing. A disable is never gated: no pending operation is from it, \
+             and a repeat of an applied disable is refused (stale_revision), so this read is \
+             enough."
         ),
     }
 }
@@ -2189,17 +2192,25 @@ const fn server_reconcile(write: &ServerWriteFlags) -> &'static str {
 /// for a refusal, with the hint of a `stale_revision` (an update, a
 /// disable) or a `conflict` (a create: a resource server of that audience
 /// exists); exit 5 when it was sent and its outcome is unknown, with the
-/// reads that reconcile it ([`SERVER_PENDING`] for a 202); else 6. No hint
-/// repeats an ID or a value, and none is of a widening: nothing here is
-/// acknowledged.
-fn server_written(write: &ServerWriteFlags, error: RemoteError) -> Failure {
+/// reads that reconcile it ([`SERVER_PENDING`] for a 202,
+/// [`SERVER_UNACCEPTED`] for a 2xx to a body the service refuses; else
+/// [`server_reconcile`], `short_disable` whether the write sent the short
+/// disable); else 6. No hint repeats an ID or a value, and none is of a
+/// widening: nothing here is acknowledged.
+fn server_written(write: &ServerWriteFlags, short_disable: bool, error: RemoteError) -> Failure {
     let name = write.name();
     let message = format!("{name}: {error}");
-    if error == RemoteError::WriteFailed(ReadFailure::NeverPending) {
-        return Failure::Unknown(message).with_line(SERVER_PENDING);
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(SERVER_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(SERVER_UNACCEPTED);
+        }
+        _ => {}
     }
     if error.is_unknown() {
-        return Failure::Unknown(message).with_line(server_reconcile(write));
+        return Failure::Unknown(message).with_line(server_reconcile(write, short_disable));
     }
     // The restrictions by kind are kept as defence, though no answer the
     // service gives tells them apart (so no test drives them): it answers

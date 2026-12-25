@@ -10,10 +10,10 @@ fn revision(text: &str) -> ExpectedRevision {
 }
 
 /// A create's `--body` file.
-const CREATE_FILE: &[u8] = br#"{"audience":"https://api.example/\u0061","name":"API","allowed_profiles":["wif"],"scopes":["read"],"constraint_versions":[],"status":"enabled"}"#;
+const CREATE_FILE: &[u8] = br#"{"audience":"https://api.example/\u0061","name":"API","allowed_profiles":["human_session","\u0077if"],"scopes":["read"],"constraint_versions":[],"status":"enabled"}"#;
 
 /// An update's `--body` file: the full replacement.
-const UPDATE_FILE: &[u8] = br#"{"name":"API 2","allowed_profiles":[],"scopes":[],"constraint_versions":[{"v":1}],"status":"disabled"}"#;
+const UPDATE_FILE: &[u8] = br#"{"name":"API 2","allowed_profiles":["human_session","wif"],"scopes":["read"],"constraint_versions":[{"v":1}],"status":"disabled"}"#;
 
 /// The create of [`CREATE_FILE`].
 fn create() -> ServerWrite {
@@ -44,6 +44,38 @@ fn applied(object: &str) -> Vec<u8> {
 
 const SHAPE: RemoteError = RemoteError::WriteFailed(ReadFailure::Shape);
 const PENDING: RemoteError = RemoteError::WriteFailed(ReadFailure::NeverPending);
+const UNACCEPTED: RemoteError = RemoteError::WriteFailed(ReadFailure::UnacceptedBody);
+
+/// `object` with its `allowed_profiles` and `scopes` (as [`server`] writes
+/// them) replaced by `profiles` and `scopes`.
+fn listed(object: &str, profiles: &str, scopes: &str) -> String {
+    object
+        .replace(
+            r#""allowed_profiles":["human_session","wif"]"#,
+            &format!(r#""allowed_profiles":{profiles}"#),
+        )
+        .replace(r#""scopes":["read"]"#, &format!(r#""scopes":{scopes}"#))
+}
+
+/// The answers whose lists are not those [`CREATE_FILE`] and
+/// [`UPDATE_FILE`] send (`["human_session","wif"]` and `["read"]`), in
+/// order and with their duplicates, to `object`.
+fn other_lists(object: &str) -> Vec<String> {
+    let both = r#"["human_session","wif"]"#;
+    [
+        (r#"["wif","human_session"]"#, r#"["read"]"#),
+        (r#"["human_session","wif","wif"]"#, r#"["read"]"#),
+        (r#"["human_session"]"#, r#"["read"]"#),
+        ("[]", r#"["read"]"#),
+        (both, "[]"),
+        (both, r#"["read","read"]"#),
+        (both, r#"["write"]"#),
+        (both, r#"["READ"]"#),
+    ]
+    .into_iter()
+    .map(|(profiles, scopes)| listed(object, profiles, scopes))
+    .collect()
+}
 
 fn is_applied(write: &ServerWrite, status: u16, object: &str) -> bool {
     matches!(
@@ -59,7 +91,7 @@ fn is_applied(write: &ServerWrite, status: u16, object: &str) -> bool {
 // tenant; `Debug` showing a value; a verb swapped.
 #[test]
 fn each_write_sends_its_route_and_body() {
-    let update_body = r#"{"name":"API 2","allowed_profiles":[],"scopes":[],"constraint_versions":[{"v":1}],"status":"disabled","expected_revision":4}"#;
+    let update_body = r#"{"name":"API 2","allowed_profiles":["human_session","wif"],"scopes":["read"],"constraint_versions":[{"v":1}],"status":"disabled","expected_revision":4}"#;
     let create_body = String::from_utf8(CREATE_FILE.to_vec()).unwrap();
     for (write, method, target, body, verb) in [
         (
@@ -99,18 +131,27 @@ fn each_write_sends_its_route_and_body() {
 // `status` not compared with the body's (or its escape not decoded); its
 // revision not 1; a `null` `constraint_versions` taken; the shape not
 // checked (a member more, fewer, out of order, a profile or a scope the
-// column refuses); the lists compared with the body's.
+// column refuses); the lists not compared with the body's (reordered,
+// deduplicated, of another element), or the file's escapes in them not
+// decoded; the versions compared.
 #[test]
 fn an_applied_create_is_the_resource_server_sent() {
     let write = create();
     let good = server("rsrv_9", "API", "enabled", "[]", 1);
     assert!(is_applied(&write, 201, &good));
-    // The lists are the service's, as it stored them.
-    let listed = good.replace(r#"["human_session","wif"]"#, "[]").replace(
+    // The versions are the service's, as it renders them.
+    let rendered = good.replace(
         r#""constraint_versions":[]"#,
         r#""constraint_versions":[1,{"a":[null]}]"#,
     );
-    assert!(is_applied(&write, 201, &listed));
+    assert!(is_applied(&write, 201, &rendered));
+    for object in other_lists(&good) {
+        assert_eq!(
+            write.answer(201, &applied(&object)).err(),
+            Some(SHAPE),
+            "{object}"
+        );
+    }
     for object in [
         good.replace("https://api.example/a", "https://api.example/b"),
         good.replace("https://api.example/a", r"https://api.example/\u0061"),
@@ -139,23 +180,70 @@ fn an_applied_create_is_the_resource_server_sent() {
     for code in [200, 204, 299] {
         assert_eq!(write.answer(code, &applied(&good)).err(), Some(SHAPE));
     }
-    // A body that holds no `audience` string: nothing of it is compared,
-    // and the service refuses it (400) before any 2xx.
-    let unnamed = ServerWrite::create(br#"{"audience":7}"#).unwrap();
-    assert!(is_applied(&unnamed, 201, &good));
+}
+
+// Mutants: a 2xx (success) status, whole or failed after its status line,
+// to a create or full update whose body the service refuses taken as
+// applied, or as a shape or pending failure; a failure before any 2xx, or
+// the service's 400, taken for it; the short disable or a disable taken
+// for one.
+#[test]
+fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
+    let good = server("rsrv_2", "API 2", "disabled", r#"[{"v":1}]"#, 5);
+    let cut = RemoteError::WriteFailed(ReadFailure::CutOff);
+    let refused = br#"{"error":"invalid_request"}"#;
+    for write in [
+        ServerWrite::create(br#"{"audience":7}"#).unwrap(),
+        ServerWrite::create(br#"{"audience":"https://api.example/a","name":"API","allowed_profiles":["wif"],"scopes":["read"],"constraint_versions":[],"status":"enabled","extra":1}"#).unwrap(),
+        update(br#"{"status":"enabled"}"#),
+        update(br#"{"name":"API 2","status":"disabled"}"#),
+    ] {
+        for status in [200, 201, 202, 204] {
+            assert_eq!(
+                write.answer(status, &applied(&good)).err(),
+                Some(UNACCEPTED),
+                "{status}"
+            );
+        }
+        assert_eq!(write.answer(202, b"").err(), Some(UNACCEPTED));
+        // A 400 is the session's refusal, before any answer is checked:
+        // here it is no contradiction.
+        assert_eq!(write.answer(400, refused).err(), Some(SHAPE));
+        assert_eq!(write.failed(cut, Seen::Success), UNACCEPTED);
+        assert_eq!(write.failed(cut, Seen::Pending), UNACCEPTED);
+        assert_eq!(write.failed(cut, Seen::Other), cut);
+    }
+    for write in [
+        create(),
+        update(UPDATE_FILE),
+        disable(),
+        update(br#"{"status":"disabled"}"#),
+    ] {
+        assert_eq!(write.failed(cut, Seen::Success), cut);
+        assert_eq!(write.contradicted(Seen::Success), None);
+        assert_eq!(write.refused(), None);
+    }
 }
 
 // Mutants: an update's or a disable's applied status not 200; its `id` not
 // the `--resource-server`; its revision not the successor of
 // `--expected-revision`, or one taken from 0 or past the largest; the
 // short disable's `null` `constraint_versions` refused, or taken from a full
-// replacement; a short disable not held to `disabled`; the update's `name`
-// or `status` not compared with the body's.
+// replacement; a short disable not held to `disabled`; the update's `name`,
+// `status` or lists not compared with the body's; the short disable's
+// lists compared.
 #[test]
 fn an_applied_update_or_disable_is_the_resource_server_at_its_next_revision() {
     let full = update(UPDATE_FILE);
     let good = server("rsrv_2", "API 2", "disabled", r#"[{"v":1}]"#, 5);
     assert!(is_applied(&full, 200, &good));
+    for object in other_lists(&good) {
+        assert_eq!(
+            full.answer(200, &applied(&object)).err(),
+            Some(SHAPE),
+            "{object}"
+        );
+    }
     for object in [
         server("rsrv_3", "API 2", "disabled", r#"[{"v":1}]"#, 5),
         server("rsrv_2", "API", "disabled", r#"[{"v":1}]"#, 5),
@@ -178,6 +266,7 @@ fn an_applied_update_or_disable_is_the_resource_server_at_its_next_revision() {
         for versions in ["[]", "null", r#"[{"v":1}]"#] {
             let object = server("rsrv_2", "any", "disabled", versions, 5);
             assert!(is_applied(&write, 200, &object), "{object}");
+            assert!(is_applied(&write, 200, &listed(&object, "[]", "[]")));
         }
         for object in [
             server("rsrv_2", "any", "enabled", "[]", 5),
@@ -197,12 +286,11 @@ fn an_applied_update_or_disable_is_the_resource_server_at_its_next_revision() {
             Some(SHAPE)
         );
     }
-    // An update to `enabled` is no short disable: its versions are stored.
-    let enable = update(br#"{"status":"enabled"}"#);
-    let enabled = server("rsrv_2", "x", "enabled", "[]", 5);
-    assert!(is_applied(&enable, 200, &enabled));
-    let unrendered = server("rsrv_2", "x", "enabled", "null", 5);
-    assert_eq!(enable.answer(200, &applied(&unrendered)).err(), Some(SHAPE));
+    assert!(disable().is_short_disable());
+    assert!(update(br#"{"status":"disabled"}"#).is_short_disable());
+    assert!(!full.is_short_disable());
+    assert!(!update(br#"{"status":"enabled"}"#).is_short_disable());
+    assert!(!create().is_short_disable());
     // No stored revision is 0, and the largest has no successor.
     let zero = ServerWrite::disable(value("rsrv_2"), revision("0"));
     let first = server("rsrv_2", "x", "disabled", "[]", 1);
@@ -229,10 +317,12 @@ fn a_pending_answer_to_a_resource_server_write_is_a_contradiction() {
         assert_eq!(write.answer(200, queued).err(), Some(SHAPE));
         assert_eq!(write.answer(201, queued).err(), Some(SHAPE));
     }
-    assert_eq!(failed(cut, Seen::Pending), PENDING);
-    assert_eq!(failed(cut, Seen::Success), cut);
-    assert_eq!(failed(cut, Seen::Other), cut);
-    assert_eq!(contradicted(Seen::Success), None);
+    for write in [create(), update(UPDATE_FILE), disable()] {
+        assert_eq!(write.failed(cut, Seen::Pending), PENDING);
+        assert_eq!(write.failed(cut, Seen::Success), cut);
+        assert_eq!(write.failed(cut, Seen::Other), cut);
+        assert_eq!(write.contradicted(Seen::Success), None);
+    }
 }
 
 // Mutants: a body fault not refused before anything is sent; the
