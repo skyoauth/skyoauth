@@ -2782,6 +2782,44 @@ fn a_principal_binding_is_exactly_its_shape() {
     assert!(!Object::is_binding(&value, Some(&id("ten_b"))));
 }
 
+// Mutants: a required claim of a profile left out, added, misspelt or
+// moved; a profile the column refuses given a list.
+#[test]
+fn the_required_claims_are_the_services() {
+    // The service's table (`service/src/persistence/registry/predicate.rs`,
+    // `required_claims`), in its order.
+    assert_eq!(
+        super::required_claims("github_production"),
+        Some(
+            &[
+                "repository_owner_id",
+                "repository_id",
+                "event_name",
+                "ref",
+                "environment",
+                "workflow_ref",
+            ][..]
+        )
+    );
+    assert_eq!(
+        super::required_claims("kubernetes_production"),
+        Some(
+            &[
+                "kubernetes.io/serviceaccount/namespace",
+                "kubernetes.io/serviceaccount/service-account.name",
+                "kubernetes.io/serviceaccount/service-account.uid",
+            ][..]
+        )
+    );
+    assert_eq!(
+        super::required_claims("generic_production"),
+        Some(&["sub"][..])
+    );
+    for profile in ["", "other", "Generic_production", "job_workflow_ref"] {
+        assert_eq!(super::required_claims(profile), None, "{profile}");
+    }
+}
+
 /// A bindings page: `bindings` then `next`, each element a principal
 /// binding of the `--tenant`, the page rule of a tenants page.
 // Mutants: the array's name; an element not checked, or its `tenant_id`

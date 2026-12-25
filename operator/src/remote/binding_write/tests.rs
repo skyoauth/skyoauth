@@ -368,7 +368,8 @@ fn an_applied_update_or_disable_is_the_binding_at_the_next_revision() {
 }
 
 // Mutants: a delete's answer not the binding at --expected-revision itself,
-// or not disabled, or of another id; its 201 taken.
+// or not disabled, or of another id, or with a policy lacking a claim its
+// profile requires; its 201 taken.
 #[test]
 fn an_applied_delete_is_the_binding_as_it_was() {
     let write = delete(true);
@@ -379,6 +380,8 @@ fn an_applied_delete_is_the_binding_as_it_was() {
         binding("bnd_2", "deploy-main", "disabled", CREATED_POLICY, 3),
         binding("bnd_2", "deploy-main", "enabled", CREATED_POLICY, 4),
         binding("bnd_3", "deploy-main", "disabled", CREATED_POLICY, 4),
+        // `generic_production` without its required `sub`: no stored row.
+        binding("bnd_2", "deploy-main", "disabled", r#"{"aud":"x"}"#, 4),
     ] {
         assert_eq!(refused_as(&write, 200, &object), Some(SHAPE), "{object}");
     }
@@ -419,6 +422,8 @@ fn a_pending_answer_is_the_operation_of_the_write() {
         ),
         good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_2""#),
         good.replace(r#""outcome":"pending""#, r#""outcome":"approved""#),
+        // An outcome of the operation read's shape, but not pending.
+        good.replace(r#""outcome":"pending""#, r#""outcome":"applied""#),
         good.replace(r#""revision":1}"#, r#""revision":2}"#),
     ] {
         assert_eq!(
@@ -812,4 +817,30 @@ fn an_approve_answer_is_the_plan_applied() {
     ] {
         assert!(parse(BINDING_DELETE_KIND, &plan).is_none(), "{plan}");
     }
+    // Each kind's plan with a member after its last, or without its
+    // `requester_credential_id`.
+    for (kind, plan) in [
+        (BINDING_CREATE_KIND, CREATE_PLAN_TEXT),
+        (BINDING_UPDATE_KIND, UPDATE_PLAN_TEXT),
+        (BINDING_DELETE_KIND, DELETE_PLAN_TEXT),
+    ] {
+        assert!(parse(kind, plan).is_some(), "{kind}");
+        let trailing = format!(r#"{},"zz":1}}"#, plan.strip_suffix('}').unwrap());
+        let missing = plan
+            .replace(r#","requester_credential_id":"crd_1""#, "")
+            .replace(r#""requester_credential_id":"crd_1","#, "");
+        assert_ne!(missing, plan, "{kind}");
+        for plan in [trailing, missing] {
+            assert!(parse(kind, &plan).is_none(), "{kind} {plan}");
+        }
+    }
+    // An update's `changed` naming one member and its `prior` another.
+    let mismatched = UPDATE_PLAN_TEXT
+        .replace(r#"["claim_match_policy","name"]"#, r#"["name"]"#)
+        .replace(
+            r#"{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"name":"deploy-main"}"#,
+            r#"{"status":"disabled"}"#,
+        );
+    assert_ne!(mismatched, UPDATE_PLAN_TEXT);
+    assert!(parse(BINDING_UPDATE_KIND, &mismatched).is_none());
 }

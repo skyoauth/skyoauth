@@ -1596,6 +1596,8 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
             good.replace(r#""aud":"x""#, r#""aud":"y""#),
             good.replace("deploy-", "deploy_"),
             good.replace(r#""sub":"repo:o/r""#, r#""sub":"""#),
+            // Without the `sub` its profile requires (a delete's too).
+            good.replace(r#","sub":"repo:o/r""#, ""),
             good.replace(r#","revision":"#, r#","revision":1"#),
         ];
         // An update's plan holds no reference (an update never changes

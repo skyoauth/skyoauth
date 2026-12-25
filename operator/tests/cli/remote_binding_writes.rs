@@ -752,6 +752,21 @@ mod unix {
                 "{printed:?}"
             );
         }
+        // A short disable's stale_revision gets the disable's hint (its
+        // status alone compared), not the full replace's.
+        let disabled_hint = "compare its revision with --expected-revision and its status with \
+                             disabled before writing again: a disabled binding shows its state \
+                             now, not which write disabled it";
+        let full_hint = "its name, profile, status and claim_match_policy with the body's";
+        for (write, hint, other) in [
+            (&SHORT, disabled_hint, full_hint),
+            (&DISABLE, disabled_hint, full_hint),
+            (&UPDATE, full_hint, disabled_hint),
+        ] {
+            let (printed, _) = run(write, error("409 Conflict", "stale_revision"));
+            assert!(printed.stderr.contains(hint), "{printed:?}");
+            assert!(!printed.stderr.contains(other), "{printed:?}");
+        }
         let (printed, seen) = run_at(&CREATE, OTHER_INSTANCE, writes().remove(0).1);
         assert_eq!(printed.code, 1, "{printed:?}");
         assert_eq!(seen.requests.len(), 1);
