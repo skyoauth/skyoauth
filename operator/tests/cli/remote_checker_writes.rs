@@ -336,7 +336,8 @@ fn the_help_shows_the_checker_writes() {
         "tenant_disabled: tenants add of a disabled tenant",
         "a resource server, tenant\nassignment, action or checker write: applied;",
         "the --tenant in its allowed_tenant_ids, at most 1,024 of them (add), or\nnot (remove)",
-        "a create has no idempotency key; a checker holding the key means a\ncreate committed, \
+        "a create has no idempotency key; a checker holding the key means\n\
+         the key is registered (by this write or another, a create or a rotation),\n\
          so do not run it again, but none is inconclusive (an\nupdate can have replaced an \
          applied create's key since, and a repeat then\nmakes a second checker), so also review \
          each checker of that list not\nknown before and get independent confirmation outside \
@@ -882,8 +883,8 @@ mod unix {
         let create_end = format!(
             "Then find the checker by its key in {KEY_LISTED}: a key is held by at most one \
              checker across the instance, so a checker of the resource server holding it means \
-             a create committed (this one or another write's; its other values may have changed \
-             since): do not run it again. None is inconclusive: an applied create's key can \
+             the key is registered (by this write or another, a create or a rotation): do not \
+             run it again. None is inconclusive: an applied create's key can \
              since have been replaced by an update (the list shows no history), so also review \
              each checker of that list not known before, and get independent confirmation \
              outside this command (from the instance's other operators) that no checker was \

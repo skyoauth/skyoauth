@@ -414,7 +414,8 @@ get, remote tenant-assignments list and get, remote actions list and get
 and remote checkers list and get are reads of the admin API: each makes
 one connection as remote status does, reads and compares the instance
 identity on it, then sends its one GET on the same connection, after the
-identity's response. remote operations reads the instance's operations, or with --tenant the tenant's;
+identity's response. remote operations reads the instance's operations,
+or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
 required; remote keyset-versions reads the versions of a tenant's keyset
 (--tenant and --keyset required), each version's fingerprint, window,
@@ -990,8 +991,9 @@ not proof), then read the checker (remote checkers get --json, to compare
 its revision, status, tenant set and key with what was sent as JSON
 values) or, after a create, look for the key's public_mtls_identity among
 the --resource-server's checkers (remote checkers list --json, every
-page): a create has no idempotency key; a checker holding the key means a
-create committed, so do not run it again, but none is inconclusive (an
+page): a create has no idempotency key; a checker holding the key means
+the key is registered (by this write or another, a create or a rotation),
+so do not run it again, but none is inconclusive (an
 update can have replaced an applied create's key since, and a repeat then
 makes a second checker), so also review each checker of that list not
 known before and get independent confirmation outside this command (from

@@ -2836,7 +2836,8 @@ const REFUSED_KEY: &str = "Reconcile first: the --public-key file holds a key th
 /// its key: the service derives the `public_mtls_identity` from it, unique
 /// across the instance (a second checker of it is refused, `conflict`), so
 /// a checker of that identity in the `--resource-server`'s list (read with
-/// `--json`, every page) means a create committed; its absence is not
+/// `--json`, every page) means the key is registered (by a create or a
+/// rotation, this write's or another's); its absence is not
 /// proof, since a later update can rotate the key away, so the checkers
 /// not known before are reviewed and independent confirmation is asked
 /// for. Every other write is checked against the stored revision, one
@@ -2854,8 +2855,8 @@ const fn checker_reconcile(write: &CheckerWriteFlags) -> &'static str {
             "find the checker by its key in ",
             key_listed!(),
             ": a key is held by at most one checker across the instance, so a checker of the \
-             resource server holding it means a create committed (this one or another write's; \
-             its other values may have changed since): do not run it again. None is inconclusive: \
+             resource server holding it means the key is registered (by this write or another, a \
+             create or a rotation): do not run it again. None is inconclusive: \
              an applied create's key can since have been replaced by an update (the list shows no \
              history), so also review each checker of that list not known before, and get \
              independent confirmation outside this command (from the instance's other operators) \
