@@ -299,6 +299,9 @@ check (document an outside directory or check early). Temporary branch
   Follow-ups recorded in tasks (unparseable constraint_versions; other
   families' below-expected-revision text).
 
+- 12-25 05:22: #503 (S10b-3 remote actions) merged. Next S10b-4; it carries a
+  tasks line for the exit-1 hint wording.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
