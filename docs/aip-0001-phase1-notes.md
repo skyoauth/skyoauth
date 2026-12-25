@@ -295,6 +295,10 @@ check (document an outside directory or check early). Temporary branch
   Carry into it: constraint_versions count check; `get --json` in the
   full-update reconcile hint.
 
+- 12-25 03:36: #502 (S10b-2 remote tenant-assignments) merged. Next S10b-3.
+  Follow-ups recorded in tasks (unparseable constraint_versions; other
+  families' below-expected-revision text).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
