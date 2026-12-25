@@ -1106,6 +1106,151 @@ async fn a_create_on_a_damaged_reference_writes_nothing() {
     db.drop([pool]).await;
 }
 
+/// A create naming the resource server `rs_deep`, whose stored
+/// `constraint_versions` no strict reader decodes (nested 200 levels deep,
+/// written outside the service), behind the enabled assignment `ata_deep`,
+/// applies (201): the applied create counts its audiences' servers by ID
+/// and reads no column of them. So with the gate off, and for a dormant
+/// create with the gate on, which applies at once.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_naming_an_undecodable_resource_server_applies() {
+    let (db, pool) = seeded().await;
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    sqlx::query(
+        "INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+         VALUES ('rs_deep', 'https://api-deep.example', 'api-deep', '[\"wif\"]', \
+           '[\"read\"]', $1::jsonb, 'enabled')",
+    )
+    .bind(&deep)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO audience_tenant_assignment (id, resource_server_id, tenant_id, \
+           allowed_profiles, allowed_scopes, constraint_versions, status) VALUES \
+           ('ata_deep', 'rs_deep', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let router = router(&pool);
+    let a = list_uri("ten_a");
+    let servers = json!(["rs_1", "rs_deep"]);
+
+    set_policy(&pool, false, false).await;
+    let body = with(create_body("deep"), "resource_server_ids", servers.clone());
+    let object = applied(
+        &post(&router, KEY_TRUST, &a, &body).await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(object["resource_server_ids"], servers);
+
+    set_policy(&pool, true, false).await;
+    let body = with(
+        dormant_body("dormant"),
+        "resource_server_ids",
+        servers.clone(),
+    );
+    let object = applied(
+        &post(&router, KEY_TRUST, &a, &body).await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(object["resource_server_ids"], servers);
+    assert_eq!(object["status"], "disabled");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// On a database a restore damaged, an audience addition onto an enabled
+/// assignment whose resource server is gone (`asg_ghost` of `rs_ghost`) is
+/// 409 `conflict`, as the assignment's foreign key, and writes nothing:
+/// applied at once (gate off, and the one actor under `single_actor_mode`)
+/// and pending (gate on) alike, so nothing is queued that no approve can
+/// read. The removal of such an audience, written past the foreign keys
+/// too, still applies (200).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_audience_addition_onto_a_lost_resource_server_writes_nothing() {
+    let (db, pool) = seeded().await;
+    sqlx::raw_sql(
+        "ALTER TABLE audience_tenant_assignment \
+           DROP CONSTRAINT audience_tenant_assignment_resource_server_id_fkey; \
+         INSERT INTO audience_tenant_assignment \
+           (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+            constraint_versions, status) \
+           VALUES ('asg_ghost', 'rs_ghost', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', \
+            'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let router = router(&pool);
+    let uri = audiences_uri("ten_a", "grt_a");
+    let before = snapshot(&pool).await;
+    for (gate, single, key) in [
+        (true, false, KEY_TRUST),
+        (false, false, KEY_TRUST),
+        (true, true, KEY_BOTH),
+    ] {
+        set_policy(&pool, gate, single).await;
+        let answer = post(&router, key, &uri, &add_audience_body("rs_ghost", 1)).await;
+        assert_error(&answer, StatusCode::CONFLICT, "conflict");
+        assert_eq!(snapshot(&pool).await, before, "{gate} {single}");
+    }
+
+    // An addition queued while the server was there is refused at its
+    // approve once the server is gone, the operation still pending.
+    sqlx::raw_sql(
+        "INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+           VALUES ('rs_ghost', 'https://ghost.example', 'ghost', '[\"wif\"]', '[\"read\"]', \
+            '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_policy(&pool, true, false).await;
+    let queued = post(&router, KEY_TRUST, &uri, &add_audience_body("rs_ghost", 1)).await;
+    let (id, echo, _) = pending_operation(&queued, ("service_grant_audience_add", "adm_trust", 1));
+    sqlx::raw_sql(
+        "ALTER TABLE resource_server DISABLE TRIGGER USER; \
+         DELETE FROM resource_server WHERE id = 'rs_ghost'; \
+         ALTER TABLE resource_server ENABLE TRIGGER USER",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    let answer = post(&router, KEY_SEC1, &approve_uri(&id), &echo).await;
+    assert_error(&answer, StatusCode::CONFLICT, "not_approvable");
+    assert_eq!(snapshot(&pool).await, before, "approve");
+
+    // The removal of the lost server's audience (its row is the
+    // assignment's, which is there) applies at once, gate on.
+    sqlx::raw_sql(
+        "INSERT INTO service_grant_resource_server (grant_id, tenant_id, resource_server_id) \
+           VALUES ('grt_a', 'ten_a', 'rs_ghost')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_policy(&pool, true, false).await;
+    let answer = delete(
+        &router,
+        KEY_TRUST,
+        &audience_uri("ten_a", "grt_a", "rs_ghost"),
+        &remove_body(1),
+    )
+    .await;
+    let object = applied(&answer, StatusCode::OK);
+    assert_eq!(object["resource_server_ids"], json!(["rs_1"]));
+    assert_eq!(object["revision"], 2);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// Under the gate a create, a widening update, a delete and the two list
 /// additions are each a pending operation (202) of the path's tenant, with
 /// nothing written to the grants; the requester reads them on the tenant's

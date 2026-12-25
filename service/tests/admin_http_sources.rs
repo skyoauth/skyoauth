@@ -17,8 +17,8 @@
 //! (409; at the approve, a moved revision and a name taken since the
 //! request are 409 `not_approvable`), another tenant, an unknown tenant and a caller without the role
 //! (403), an unknown source or another tenant's (404), a member of another
-//! kind (400 when the write applies, 409 `not_approvable` at the approve),
-//! each refusal writing nothing; the peer before the body (401); the signature
+//! kind and any other `CHECK` of the caller's own values (400 in every gate
+//! mode, nothing queued), each refusal writing nothing; the peer before the body (401); the signature
 //! algorithm policy's refusals (400 at the request, 409 `not_approvable` at
 //! the approve) and its unreadable row (503, a disable-only update still
 //! applied); a replayed create (409) and a lost one found among the
@@ -720,18 +720,17 @@ async fn a_create_applies_at_once_when_the_gate_allows_it() {
 
 /// Every refusal of a create, under the gate and with it off, writes
 /// nothing: a malformed body, a tenant or an ID in the body, a destination
-/// that is not canonical, an unknown algorithm name and a `CHECK` the
-/// source breaks (400); a destination with no enabled egress entry of its
-/// purpose (409); a tenant the caller holds no `trust_admin` binding on, an
-/// unknown tenant included, and a caller without the role (403); a
-/// credential that authenticates no one, and no peer at all, whatever the
-/// body (401); a `cluster_id` in the body, `null` included, is 400 (the
-/// server generates it). With the gate off, a name already used and a
-/// keyset the tenant does not hold are 409 too, two tenants (and one
-/// tenant's two sources) each enrol the same physical cluster under their
-/// own generated `cluster_id`, and a member of another
-/// kind (a `CHECK` the database keeps) is 400; under the gate such a
-/// create is pending and its approve is 409 `not_approvable`.
+/// that is not canonical, an unknown algorithm name and any `CHECK` the
+/// caller's own values break, a member of another kind included (400, in
+/// every gate mode: nothing is queued that no approve can apply); a
+/// destination with no enabled egress entry of its purpose (409); a tenant
+/// the caller holds no `trust_admin` binding on, an unknown tenant included,
+/// and a caller without the role (403); a credential that authenticates no
+/// one, and no peer at all, whatever the body (401); a `cluster_id` in the
+/// body, `null` included, is 400 (the server generates it). With the gate
+/// off, a name already used and a keyset the tenant does not hold are 409
+/// too, and two tenants (and one tenant's two sources) each enrol the same
+/// physical cluster under their own generated `cluster_id`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_refused_create_writes_nothing() {
@@ -797,12 +796,63 @@ async fn every_refused_create_writes_nothing() {
             "stale_revocation_acknowledged",
             json!(false),
         ),
+        // The other checks of the caller's own values, where the insert
+        // would run them and so never queued (lead ruling, 2026-12-24): a
+        // space or a control character (a C1 one included) and over 2048
+        // bytes in a free-text member, a keyset ID over 255 bytes, and the
+        // kind, profile and replay checks.
+        with(oidc("issuer"), "name", json!("issuer one")),
+        with(oidc("issuer"), "name", json!("issuer\u{85}")),
+        with(oidc("issuer"), "name", json!("n".repeat(2049))),
+        with(
+            oidc("issuer"),
+            "exact_issuer",
+            json!("https://issuer.example\t"),
+        ),
+        with(oidc("issuer"), "exact_issuer", json!("i".repeat(2049))),
+        with(k8s("cluster"), "ca_bundle_ref", json!("ca k3s")),
+        with(k8s("cluster"), "ca_fingerprint", json!("f".repeat(2049))),
+        with(k8s("cluster"), "reviewer_credential_ref", json!("r\u{9f}")),
+        uploaded("keys", &"k".repeat(256)),
+        with(oidc("issuer"), "token_review_endpoint", json!(TOKEN_REVIEW)),
+        with(oidc("issuer"), "ca_bundle_ref", json!("ca_k3s")),
+        with(k8s("cluster-9"), "jwks_keyset_id", json!("ks_1")),
+        with(uploaded("keys", "ks_1"), "discovery_url", json!(DISCOVERY)),
+        with(oidc("issuer"), "algorithms", Value::Null),
+        with(k8s("cluster"), "algorithms", json!(["ES256"])),
+        with(k8s("cluster"), "review_timeout_ms", Value::Null),
+        with(k8s("cluster"), "assertion_profile", json!("on_demand_jwt")),
+        with(uploaded("keys", "ks_1"), "replay_mode", json!("single_use")),
+        with(oidc("issuer"), "stale_revocation_acknowledged", json!(true)),
+        with(
+            with(
+                oidc("issuer"),
+                "assertion_profile",
+                json!("projected_service_account"),
+            ),
+            "replay_mode",
+            json!("reusable"),
+        ),
     ];
     let conflicts = [
         with(oidc("issuer"), "discovery_url", json!(DISCOVERY_OFF)),
         with(oidc("issuer"), "discovery_url", json!(DISCOVERY_UNLISTED)),
         // A TokenReview entry does not list a discovery URL.
         with(oidc("issuer"), "discovery_url", json!(TOKEN_REVIEW)),
+        // The entries before the checks of the values, as the insert comes
+        // after them: with a member of another kind too, 409.
+        with(
+            with(oidc("issuer"), "discovery_url", json!(DISCOVERY_UNLISTED)),
+            "review_timeout_ms",
+            json!(5000),
+        ),
+        // No entry lists a destination over 2048 bytes (the entry's own
+        // bound), so its length is the entry check's.
+        with(
+            oidc("issuer"),
+            "discovery_url",
+            json!(format!("https://issuer.example/{}", "a".repeat(2048))),
+        ),
     ];
     let forbidden = [
         (KEY_TRUST, SOURCES_B),
@@ -889,37 +939,7 @@ async fn every_refused_create_writes_nothing() {
             "conflict",
         );
     }
-    // The kind's `CHECK`s stay the database's: a member of another kind is
-    // 400 when the create applies.
-    let other_kind = [
-        with(oidc("issuer"), "token_review_endpoint", json!(TOKEN_REVIEW)),
-        with(oidc("issuer"), "ca_bundle_ref", json!("ca_k3s")),
-        with(k8s("cluster-9"), "jwks_keyset_id", json!("ks_1")),
-    ];
-    for body in &other_kind {
-        assert_error(
-            &post(&router, KEY_TRUST, SOURCES_A, body).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-        );
-    }
     assert_eq!(snapshot(&pool).await, before);
-    // Under the gate such a create is pending, and its approve is 409
-    // `not_approvable`, applying nothing.
-    set_policy(&pool, true, false).await;
-    for body in &other_kind {
-        let pending = post(&router, KEY_TRUST, SOURCES_A, body).await;
-        let (operation, approve, _) =
-            pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
-        let before = snapshot(&pool).await;
-        assert_error(
-            &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
-            StatusCode::CONFLICT,
-            "not_approvable",
-        );
-        assert_eq!(snapshot(&pool).await, before);
-    }
-    set_policy(&pool, false, false).await;
     // The same creates, valid, apply: the refusals above were the request's.
     let answer = post(&router, KEY_TRUST, SOURCES_A, &oidc("issuer")).await;
     assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
@@ -1094,8 +1114,11 @@ async fn the_update_classes_on_the_route() {
 /// other tenant's path, an unknown tenant and a caller without the role
 /// (403); a malformed body, an immutable, read-only or unknown member, a
 /// missing one (400); a changed destination that is not canonical or an
-/// added unknown algorithm name (400); a changed destination with no
-/// enabled entry (409); a credential that authenticates no one (401). A
+/// added unknown algorithm name (400); a `CHECK` the caller's own values
+/// break, a member of another kind on the stored kind included (400, in
+/// every gate mode: nothing is queued that no approve can apply); a changed
+/// destination with no enabled entry (409); a credential that authenticates
+/// no one (401). A
 /// destination whose entry was disabled after it was stored still takes a
 /// disable-only update.
 #[tokio::test]
@@ -1297,6 +1320,111 @@ async fn every_refused_update_writes_nothing() {
             StatusCode::BAD_REQUEST,
             "invalid_request",
         ),
+        // The other checks of the caller's own values, where the
+        // compare-and-set would run them and so never queued (lead ruling,
+        // 2026-12-24): a space, a control character and over 2048 bytes in
+        // a free-text member, and the kind, profile and replay checks on
+        // the stored kind.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "name", json!("renamed one")),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "exact_issuer", json!("i".repeat(2049))),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "reviewer_credential_ref", json!("r\u{7f}")),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        // They come after the egress entries: a changed destination no
+        // entry lists is the 409 first.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(
+                    widen.clone(),
+                    "discovery_url",
+                    json!("https://unlisted.example/.well-known/openid-configuration"),
+                ),
+                "name",
+                json!("renamed one"),
+            ),
+            StatusCode::CONFLICT,
+            "conflict",
+        ),
+        // Unlike D27's, they wait for the source: an unknown one is 404.
+        (
+            KEY_TRUST,
+            source_uri("ten_a", "tsrc_missing"),
+            with(disable.clone(), "ca_bundle_ref", json!("ca\u{7f}")),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "token_review_endpoint", json!(TOKEN_REVIEW)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "review_timeout_ms", json!(5000)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "algorithms", Value::Null),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "stale_revocation_acknowledged", json!(true)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(widen.clone(), "assertion_profile", json!("reusable_jwt")),
+                "replay_mode",
+                json!("single_use"),
+            ),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(
+                    widen.clone(),
+                    "assertion_profile",
+                    json!("projected_service_account"),
+                ),
+                "replay_mode",
+                json!("reusable"),
+            ),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
     ];
     let mut malformed = Vec::new();
     for member in MUTABLE.iter().chain(&["expected_revision"]) {
@@ -1342,27 +1470,21 @@ async fn every_refused_update_writes_nothing() {
         assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
     }
 
-    // The kind's `CHECK`s stay the database's: a member of another kind is
-    // 400 when the update applies (gate off).
-    set_policy(&pool, false, false).await;
-    let before = snapshot(&pool).await;
-    for (member, value) in [
-        ("token_review_endpoint", json!(TOKEN_REVIEW)),
-        ("review_timeout_ms", json!(5000)),
-    ] {
+    // A disabled tenant is refused before the checks of the values, in
+    // every gate mode.
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let spaced = with(widen.clone(), "name", json!("renamed one"));
+    for (widening, single) in [(true, false), (false, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
         assert_error(
-            &patch(
-                &router,
-                KEY_TRUST,
-                &uri,
-                &with(widen.clone(), member, value),
-            )
-            .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
+            &patch(&router, KEY_TRUST, &uri, &spaced).await,
+            StatusCode::CONFLICT,
+            "tenant_disabled",
         );
+        assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
     }
-    assert_eq!(snapshot(&pool).await, before);
+    set_tenant(&pool, "ten_a", "enabled").await;
 
     // The stored destination's entry disabled since: an update that leaves
     // the destination unchanged is never refused for it, so the disable

@@ -85,13 +85,12 @@
 //!   flow, change nothing until approved, and are then written as
 //!   requested, the update at revision 2
 //!   (`a54_neg_gated_single_use_write_is_refused_by_the_second_approver_flow`).
-//!   The test accepts both refusal points on purpose. Today the request
-//!   pre-validates only the plainly typed checks and leaves the kind,
-//!   profile and replay checks to the database (`trust::source`, "The
-//!   gate"), so a `single_use` TokenReview request goes pending and is
-//!   refused at its approval. That split is D27's explicit pick, accepted
-//!   as an implementation choice; a later D27 extension that refuses it at
-//!   the request would keep this test green.
+//!   The test accepts both refusal points on purpose. Since the lead
+//!   ruling of 2026-12-24 a pending request runs the database's checks of
+//!   the caller's own values, the replay check among them, before it
+//!   queues the write (`trust::source`, "The gate"), so a `single_use`
+//!   request is refused at the request; before it, D27 left the kind,
+//!   profile and replay checks to the approval.
 //!
 //! # Spec and registry picks
 //!

@@ -731,12 +731,17 @@
 //! of a missing source and the 409 of a moved revision; for both writes an
 //! algorithm name the signature algorithm policy refuses is 400, and a
 //! destination with no enabled egress allowlist entry of its purpose is
-//! 409 `conflict`. The database's own checks refuse only when the write
-//! applies: a kind-specific member of another kind is 400 (at the approve,
-//! 409 `not_approvable`), a name already used in the tenant is 409
-//! `conflict` (at the approve, 409 `not_approvable`), and a
-//! `jwks_keyset_id` the tenant does not hold is 409 `conflict` (at the
-//! approve too); a pending create checks none of them. A tenant
+//! 409 `conflict`. Then the database's other checks of the caller's own
+//! values are 400, applied or pending alike, where the write's statement
+//! runs them, so nothing is queued that no approve can apply (lead ruling,
+//! 2026-12-24): a space or control character or more than 2048 bytes in a
+//! free-text member, an ID over 255 bytes, a kind-specific member of
+//! another kind, a profile, replay mode or stale revocation acknowledgement
+//! the kind refuses. The checks that read stored rows refuse only when the
+//! write applies: a name already used in the tenant is 409 `conflict` (at
+//! the approve, 409 `not_approvable`), and a `jwks_keyset_id` the tenant
+//! does not hold is 409 `conflict` (at the approve, 409 `not_approvable`);
+//! a pending create checks neither. A tenant
 //! that does not exist is 403, as a tenant on which the caller holds no
 //! `trust_admin` binding.
 //!

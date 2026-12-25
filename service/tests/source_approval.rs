@@ -5015,3 +5015,466 @@ async fn a_cancel_and_a_reject_read_no_tenant_row() {
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
+
+/// The constraint a refusal names when it is a `CHECK`'s or the string-list
+/// domain's ([`RegistryError::Invariant`] of kind `Check`); any other
+/// refusal fails the test, so that it never counts as an acceptance.
+#[track_caller]
+fn check_named(err: &RegistryError) -> Option<String> {
+    match err {
+        RegistryError::Invariant {
+            kind: registry::InvariantKind::Check,
+            constraint: Some(constraint),
+        } => Some((*constraint).to_owned()),
+        other => panic!("a refusal that is no check: {other:?}"),
+    }
+}
+
+/// The check the gated create of `new` (the gate on, acknowledged) is
+/// refused with, if any, rolled back.
+async fn create_refusal(pool: &PgPool, new: &NewTrustSource) -> Option<String> {
+    let mut transaction = pool.begin().await.unwrap();
+    let submitted = submission("key_trust", "op_v", "evt_op_v", true);
+    let result = submit_create_source(&mut transaction, &submitted, new).await;
+    transaction.rollback().await.unwrap();
+    match result {
+        Ok(_) => None,
+        Err(SourceWriteError::Registry(err)) => check_named(&err),
+        Err(other) => panic!("{new:?}: {other:?}"),
+    }
+}
+
+/// The check the database refuses the insert of `new` with (the bare
+/// registry writer), if any, rolled back.
+async fn insert_refusal(pool: &PgPool, new: &NewTrustSource) -> Option<String> {
+    let mut transaction = pool.begin().await.unwrap();
+    let result = registry::test_support::create_trust_source(&mut *transaction, new).await;
+    transaction.rollback().await.unwrap();
+    result.err().as_ref().and_then(check_named)
+}
+
+/// The check the gated update of `source` to `changes` (the gate on,
+/// acknowledged) is refused with, if any, rolled back.
+async fn update_refusal(
+    pool: &PgPool,
+    source: &TrustSource,
+    changes: &TrustSourceChanges,
+) -> Option<String> {
+    let mut transaction = pool.begin().await.unwrap();
+    let submitted = submission("key_trust", "op_v", "evt_op_v", true);
+    let target = ("ten_a", source.id.as_str(), source.revision);
+    let result = submit_update_source(
+        &mut transaction,
+        &submitted,
+        target.0,
+        target.1,
+        target.2,
+        changes,
+    )
+    .await;
+    transaction.rollback().await.unwrap();
+    match result {
+        Ok(_) => None,
+        Err(SourceWriteError::Registry(err)) => check_named(&err),
+        Err(other) => panic!("{changes:?}: {other:?}"),
+    }
+}
+
+/// The check the database refuses the update of `source` to `changes`
+/// with (the bare registry writer), if any, rolled back.
+async fn compare_and_set_refusal(
+    pool: &PgPool,
+    source: &TrustSource,
+    changes: &TrustSourceChanges,
+) -> Option<String> {
+    let mut transaction = pool.begin().await.unwrap();
+    let result = registry::test_support::update_trust_source(
+        &mut *transaction,
+        "ten_a",
+        &source.id,
+        source.revision,
+        changes,
+    )
+    .await;
+    transaction.rollback().await.unwrap();
+    result.err().as_ref().and_then(check_named)
+}
+
+/// D27's plainly typed checks, which a request runs before any statement,
+/// so before the others.
+const TYPED_CHECKS: [&str; 11] = [
+    "trust_source_algorithms_check",
+    "trust_source_audiences_check",
+    "trust_source_ca_bundle_ref_check",
+    "trust_source_ca_fingerprint_check",
+    "trust_source_cluster_id_check",
+    "trust_source_exact_issuer_check",
+    "trust_source_id_check",
+    "trust_source_name_check",
+    "trust_source_review_timeout_ms_check",
+    "trust_source_reviewer_credential_ref_check",
+    "trust_source_stale_revocation_acknowledged_check",
+];
+
+/// Asserts that a request's refusal agrees with the database's: the same
+/// constraint, or, where a typed check and another both refuse, the typed
+/// one for the request (refused before any statement) and for the database
+/// the other, which sorts first. Whether the two differ.
+#[track_caller]
+fn assert_agrees(request: Option<&str>, database: Option<&str>, what: &str) -> bool {
+    if request == database {
+        return false;
+    }
+    let (Some(request), Some(database)) = (request, database) else {
+        panic!("{what}: the request {request:?}, the database {database:?}");
+    };
+    assert!(
+        TYPED_CHECKS.contains(&request) && !TYPED_CHECKS.contains(&database) && database < request,
+        "{what}: the request {request}, the database {database}"
+    );
+    true
+}
+
+/// Values of a free-text member: a space, a C1 control, one byte over the
+/// bound, both, the bound itself, empty, and one the checks accept.
+fn text_values() -> Vec<String> {
+    let long = "a".repeat(2049);
+    vec![
+        "a b".into(),
+        "a\u{85}b".into(),
+        long.clone(),
+        format!("{long} "),
+        "a".repeat(2048),
+        String::new(),
+        "a\u{a0}b".into(),
+        // The bound is in bytes: 2048 of two-byte characters, then 2050.
+        "é".repeat(1024),
+        "é".repeat(1025),
+    ]
+}
+
+/// The mutable members of a source, varied one at a time, then the
+/// profile, the replay mode and the stale revocation acknowledgement
+/// together: each a variant of `base` through `set`.
+fn mutable_variants<T: Clone>(base: &T, set: impl Fn(&mut T, &Variant)) -> Vec<T> {
+    let mut variants = Vec::new();
+    let mut push = |variant: Variant| {
+        let mut value = base.clone();
+        set(&mut value, &variant);
+        variants.push(value);
+    };
+    for value in text_values() {
+        for member in [
+            TextMember::Name,
+            TextMember::Issuer,
+            TextMember::CaBundle,
+            TextMember::CaFingerprint,
+            TextMember::Reviewer,
+        ] {
+            push(Variant::Text(member, value.clone()));
+        }
+    }
+    for member in [
+        TextMember::CaBundle,
+        TextMember::CaFingerprint,
+        TextMember::Reviewer,
+    ] {
+        push(Variant::Unset(member));
+    }
+    for value in [None, Some(DISCOVERY.to_owned())] {
+        push(Variant::Discovery(value));
+    }
+    for value in [None, Some(TOKEN_REVIEW.to_owned())] {
+        push(Variant::TokenReview(value));
+    }
+    for value in [None, Some(0), Some(-1), Some(5)] {
+        push(Variant::Timeout(value));
+    }
+    for value in [
+        None,
+        Some(vec![]),
+        Some(vec!["ES256".to_owned()]),
+        Some(vec![String::new()]),
+    ] {
+        push(Variant::Algorithms(value));
+    }
+    for value in [
+        vec![],
+        vec![String::new()],
+        vec!["a".to_owned(), "b".to_owned()],
+    ] {
+        push(Variant::Audiences(value));
+    }
+    for profile in [
+        AssertionProfile::OnDemandJwt,
+        AssertionProfile::ReusableJwt,
+        AssertionProfile::ProjectedServiceAccount,
+    ] {
+        for replay in [ReplayMode::Reusable, ReplayMode::SingleUse] {
+            for stale in [None, Some(true), Some(false)] {
+                push(Variant::Shape(profile, replay, stale));
+            }
+        }
+    }
+    variants
+}
+
+/// A free-text member of a source.
+#[derive(Clone, Copy, Debug)]
+enum TextMember {
+    Name,
+    Issuer,
+    CaBundle,
+    CaFingerprint,
+    Reviewer,
+}
+
+/// One change of [`mutable_variants`].
+#[derive(Debug)]
+enum Variant {
+    Text(TextMember, String),
+    Unset(TextMember),
+    Discovery(Option<String>),
+    TokenReview(Option<String>),
+    Timeout(Option<i32>),
+    Algorithms(Option<Vec<String>>),
+    Audiences(Vec<String>),
+    Shape(AssertionProfile, ReplayMode, Option<bool>),
+}
+
+/// The mutable members of a create or an update, as [`Variant`] sets them.
+struct Mutable<'a> {
+    name: &'a mut String,
+    exact_issuer: &'a mut String,
+    discovery_url: &'a mut Option<String>,
+    token_review_endpoint: &'a mut Option<String>,
+    ca_bundle_ref: &'a mut Option<String>,
+    ca_fingerprint: &'a mut Option<String>,
+    reviewer_credential_ref: &'a mut Option<String>,
+    review_timeout_ms: &'a mut Option<i32>,
+    audiences: &'a mut Vec<String>,
+    algorithms: &'a mut Option<Vec<String>>,
+    assertion_profile: &'a mut AssertionProfile,
+    stale_revocation_acknowledged: &'a mut Option<bool>,
+    replay_mode: &'a mut ReplayMode,
+}
+
+impl Mutable<'_> {
+    fn apply(self, variant: &Variant) {
+        match variant {
+            Variant::Text(TextMember::Name, value) => value.clone_into(self.name),
+            Variant::Text(TextMember::Issuer, value) => value.clone_into(self.exact_issuer),
+            Variant::Text(TextMember::CaBundle, value) => *self.ca_bundle_ref = Some(value.clone()),
+            Variant::Text(TextMember::CaFingerprint, value) => {
+                *self.ca_fingerprint = Some(value.clone());
+            }
+            Variant::Text(TextMember::Reviewer, value) => {
+                *self.reviewer_credential_ref = Some(value.clone());
+            }
+            Variant::Unset(TextMember::CaBundle) => *self.ca_bundle_ref = None,
+            Variant::Unset(TextMember::CaFingerprint) => *self.ca_fingerprint = None,
+            Variant::Unset(_) => *self.reviewer_credential_ref = None,
+            Variant::Discovery(value) => value.clone_into(self.discovery_url),
+            Variant::TokenReview(value) => value.clone_into(self.token_review_endpoint),
+            Variant::Timeout(value) => *self.review_timeout_ms = *value,
+            Variant::Algorithms(value) => value.clone_into(self.algorithms),
+            Variant::Audiences(value) => value.clone_into(self.audiences),
+            Variant::Shape(profile, replay, stale) => {
+                *self.assertion_profile = *profile;
+                *self.replay_mode = *replay;
+                *self.stale_revocation_acknowledged = *stale;
+            }
+        }
+    }
+}
+
+fn set_new(new: &mut NewTrustSource, variant: &Variant) {
+    Mutable {
+        name: &mut new.name,
+        exact_issuer: &mut new.exact_issuer,
+        discovery_url: &mut new.discovery_url,
+        token_review_endpoint: &mut new.token_review_endpoint,
+        ca_bundle_ref: &mut new.ca_bundle_ref,
+        ca_fingerprint: &mut new.ca_fingerprint,
+        reviewer_credential_ref: &mut new.reviewer_credential_ref,
+        review_timeout_ms: &mut new.review_timeout_ms,
+        audiences: &mut new.audiences,
+        algorithms: &mut new.algorithms,
+        assertion_profile: &mut new.assertion_profile,
+        stale_revocation_acknowledged: &mut new.stale_revocation_acknowledged,
+        replay_mode: &mut new.replay_mode,
+    }
+    .apply(variant);
+}
+
+fn set_changes(changes: &mut TrustSourceChanges, variant: &Variant) {
+    Mutable {
+        name: &mut changes.name,
+        exact_issuer: &mut changes.exact_issuer,
+        discovery_url: &mut changes.discovery_url,
+        token_review_endpoint: &mut changes.token_review_endpoint,
+        ca_bundle_ref: &mut changes.ca_bundle_ref,
+        ca_fingerprint: &mut changes.ca_fingerprint,
+        reviewer_credential_ref: &mut changes.reviewer_credential_ref,
+        review_timeout_ms: &mut changes.review_timeout_ms,
+        audiences: &mut changes.audiences,
+        algorithms: &mut changes.algorithms,
+        assertion_profile: &mut changes.assertion_profile,
+        stale_revocation_acknowledged: &mut changes.stale_revocation_acknowledged,
+        replay_mode: &mut changes.replay_mode,
+    }
+    .apply(variant);
+}
+
+/// The checks a gated request runs on the caller's own values before it
+/// queues a write (lead ruling, 2026-12-24) agree with the database's: for
+/// each kind of source, every mutable member varied (the free-text members
+/// with a space, a C1 control, over 2048 bytes, empty; a member of another
+/// kind set or one of the kind unset; the lists; every profile, replay
+/// mode and stale revocation acknowledgement together), and a create's IDs
+/// over 255 bytes, the gated create and update (the gate on) are refused
+/// with a `CHECK` exactly when the bare registry writer's statement is,
+/// naming the same constraint, so the order by name holds where several
+/// refuse (where one of D27's typed checks and another both refuse, the
+/// request names the typed one, which it runs before any statement).
+/// Then every character from U+0001 to U+00A0 (U+0000 is not `text`) in
+/// each free-text member: refused exactly when `[[:space:][:cntrl:]]`
+/// under `"C"` matches it, by the request and the insert alike. Nothing is
+/// written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_value_checks_agree_with_the_database() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, true, false).await;
+    let bases = [oidc("src_v", DISCOVERY), k8s("src_v"), uploaded("src_v")];
+    let before = snapshot(&pool).await;
+    let (mut refusals, mut both) = (0, 0);
+    for base in &bases {
+        let mut creates = mutable_variants(base, set_new);
+        for id in ["a".repeat(256), "a".repeat(255), String::new()] {
+            creates.push(NewTrustSource { id, ..base.clone() });
+        }
+        for cluster in [None, Some(String::new()), Some("c".repeat(256))] {
+            creates.push(NewTrustSource {
+                cluster_id: cluster,
+                ..base.clone()
+            });
+        }
+        for keyset in [None, Some("ks_1".to_owned()), Some("k".repeat(256))] {
+            creates.push(NewTrustSource {
+                jwks_keyset_id: keyset,
+                ..base.clone()
+            });
+        }
+        let mut accepted = 0;
+        for new in &creates {
+            let database = insert_refusal(&pool, new).await;
+            refusals += usize::from(database.is_some());
+            accepted += usize::from(database.is_none());
+            let request = create_refusal(&pool, new).await;
+            let what = format!("{new:?}");
+            both += usize::from(assert_agrees(
+                request.as_deref(),
+                database.as_deref(),
+                &what,
+            ));
+        }
+        // Each kind accepts some of them.
+        assert!(accepted > 10, "{:?} {accepted}", base.kind);
+    }
+    assert!(refusals > 100 && both < refusals, "{refusals} {both}");
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The bounds count bytes, not characters.
+    let base = oidc("src_b", DISCOVERY);
+    let named = |name: String| NewTrustSource {
+        name,
+        ..base.clone()
+    };
+    let new = named("é".repeat(1024));
+    assert_eq!(create_refusal(&pool, &new).await, None);
+    let new = named("é".repeat(1025));
+    assert_eq!(
+        create_refusal(&pool, &new).await.as_deref(),
+        Some("trust_source_name_octet_length_check")
+    );
+    let new = NewTrustSource {
+        id: "é".repeat(128),
+        ..base.clone()
+    };
+    for refusal in [
+        create_refusal(&pool, &new).await,
+        insert_refusal(&pool, &new).await,
+    ] {
+        assert_eq!(
+            refusal.as_deref(),
+            Some("trust_source_id_octet_length_check")
+        );
+    }
+
+    let mut stored = Vec::new();
+    for new in [oidc("src_o", DISCOVERY), k8s("src_k"), uploaded("src_u")] {
+        stored.push(direct_create(&pool, &new).await);
+    }
+    let before = snapshot(&pool).await;
+    let (mut refused, mut both) = (0, 0);
+    for source in &stored {
+        for update in mutable_variants(&changes(source), set_changes) {
+            let database = compare_and_set_refusal(&pool, source, &update).await;
+            let request = update_refusal(&pool, source, &update).await;
+            refused += usize::from(database.is_some());
+            let what = format!("{:?} {update:?}", source.kind);
+            both += usize::from(assert_agrees(
+                request.as_deref(),
+                database.as_deref(),
+                &what,
+            ));
+        }
+    }
+    assert!(refused > 100 && both < refused, "{refused} {both}");
+    assert_eq!(snapshot(&pool).await, before);
+
+    // An update's refusals keep their order: an unknown algorithm name
+    // before a member of another kind, as with the gate off.
+    let oidc_stored = &stored[0];
+    let update = TrustSourceChanges {
+        algorithms: Some(vec!["EdDSA".into(), "bogus".into()]),
+        review_timeout_ms: Some(5000),
+        ..changes(oidc_stored)
+    };
+    let target = (oidc_stored.id.as_str(), oidc_stored.revision);
+    let refused = submit_update(&pool, "key_trust", "op_order", true, target, &update).await;
+    assert!(
+        matches!(refused, Err(SourceWriteError::AlgorithmName { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Every character from U+0001 to U+00A0 in each free-text member.
+    let base = k8s("src_c");
+    for member in [
+        TextMember::Name,
+        TextMember::Issuer,
+        TextMember::CaBundle,
+        TextMember::CaFingerprint,
+        TextMember::Reviewer,
+    ] {
+        let mut refused_count = 0;
+        for code in 1..=0xa0_u32 {
+            let c = char::from_u32(code).unwrap();
+            let mut new = base.clone();
+            set_new(&mut new, &Variant::Text(member, format!("a{c}{code}")));
+            let database = insert_refusal(&pool, &new).await;
+            refused_count += usize::from(database.is_some());
+            assert_eq!(
+                create_refusal(&pool, &new).await,
+                database,
+                "{member:?} U+{code:04X}"
+            );
+        }
+        // U+0001 to U+0020, U+007F to U+009F.
+        assert_eq!(refused_count, 32 + 33, "{member:?}");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}

@@ -627,8 +627,11 @@ pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
 // writes; tests reach them through `test_support`.
 pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant};
 // Crate-private: the locked reads of the gated grant writes of
-// `crate::admin` and their approve (`crate::operation`).
-pub(crate) use audience::{lock_audience_tenant_assignment_shared, read_resource_servers};
+// `crate::admin` and their approve (`crate::operation`), and the batched
+// existence check of the resource servers a grant names.
+pub(crate) use audience::{
+    check_resource_servers, lock_audience_tenant_assignment_shared, read_resource_servers,
+};
 // Crate-private: the admin API's resource server, assignment, action and
 // checker lists read with them, and its routes under a resource server's
 // path check the path's resource server and its child with the checks.

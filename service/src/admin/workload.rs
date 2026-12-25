@@ -2004,7 +2004,12 @@ pub async fn create_service_grant(
 /// the foreign keys do not require the target identity's service principal
 /// to be there (a restore can lose it), and a grant without it would be 404
 /// to every read and write. Refused as the target's foreign key, before any
-/// event; the savepoint takes the insert back.
+/// event; the savepoint takes the insert back. Then each audience's
+/// resource server, whatever its status, counted by ID
+/// (`registry::check_resource_servers`, no column read, so a stored
+/// `constraint_versions` that no strict reader decodes is no refusal): one
+/// missing is the assignment's foreign key
+/// (`audience_tenant_assignment_resource_server_id_fkey`).
 async fn check_created_parents(
     transaction: &mut Transaction<'_, Postgres>,
     row: &ServiceGrant,
@@ -2017,19 +2022,27 @@ async fn check_created_parents(
         other => other?,
     }
     // Nor do the audiences' foreign keys require the resource server behind
-    // an assignment (a disabled server that is there stays valid).
-    let ids = &row.resource_server_ids;
-    let servers = registry::read_resource_servers(&mut **transaction, ids, false).await?;
-    check_servers_there(&servers, ids)
+    // an assignment (a disabled server that is there stays valid). Counted
+    // by ID, no column read: the applied create carries no server in a plan,
+    // so a stored `constraint_versions` no strict reader decodes is no
+    // refusal here (the pending request's plan reads each server whole).
+    match registry::check_resource_servers(&mut **transaction, &row.resource_server_ids).await {
+        Err(RegistryError::NotFound) => Err(lost_resource_server()),
+        other => other.map_err(AdminWriteError::from),
+    }
+}
+
+/// The refusal of a write naming an assignment whose resource server is not
+/// there (a database a restore damaged), as the assignment's foreign key.
+fn lost_resource_server() -> AdminWriteError {
+    foreign_key("audience_tenant_assignment_resource_server_id_fkey")
 }
 
 /// Refuses a create naming an assigned resource server that is not there, as
 /// the assignment's foreign key; `ids` name no server twice.
 fn check_servers_there(servers: &[ResourceServer], ids: &[String]) -> Result<(), AdminWriteError> {
     if servers.len() != ids.len() {
-        return Err(foreign_key(
-            "audience_tenant_assignment_resource_server_id_fkey",
-        ));
+        return Err(lost_resource_server());
     }
     Ok(())
 }
@@ -3094,6 +3107,7 @@ pub(crate) async fn apply_grant_audience_add(
         resource_server_id,
     )
     .await?;
+    check_added_server(transaction, resource_server_id).await?;
     let row =
         registry::get_service_grant(&mut **transaction, &before.tenant_id, &before.id).await?;
     let event = grant_event(
@@ -3181,13 +3195,19 @@ pub async fn remove_service_grant_binding(
 /// [`RegistryError::Invariant`]) by an enabled assignment (the `0010`
 /// guard, [`RegistryError::Invariant`] with
 /// `service_grant_resource_server_assignment_active`, which locks the
-/// assignment `FOR SHARE` until the transaction ends).
+/// assignment `FOR SHARE` until the transaction ends); then the resource
+/// server behind the assignment, which no foreign key requires (on a
+/// database a restore damaged): missing, it is the assignment's foreign key
+/// (`audience_tenant_assignment_resource_server_id_fkey`,
+/// [`RegistryError::Invariant`]), as a create's, and the savepoint takes
+/// the insert back.
 ///
 /// Pending, after the tenant row: the same refusals as reads, in the same
 /// order (an ID over 255 bytes; an audience listed in the stored grant;
 /// then the assignment locked
 /// `FOR SHARE`, `lock_added_assignment`: none is the foreign key's
-/// [`RegistryError::Invariant`], a disabled one the `0010` guard's); then a
+/// [`RegistryError::Invariant`], a disabled one the `0010` guard's; then
+/// its resource server, missing the assignment's foreign key); then a
 /// `service_grant_audience_add` operation of the tenant at
 /// `expected_revision`, whose plan holds the grant's ID, the resource
 /// server's ID, the stored grant and the stored assignment with its
@@ -3229,6 +3249,7 @@ pub async fn add_service_grant_resource_server(
                     .await?
                     .ok_or_else(|| foreign_key("service_grant_resource_server_assignment_fkey"))?;
                 check_assignment_active(&assignment)?;
+                check_added_server(transaction, resource_server_id).await?;
                 let plan =
                     AudienceAddPlan::new(&gated.requester.credential_id, &before, &assignment)
                         .ok_or_else(time_out_of_range)?;
@@ -3263,6 +3284,25 @@ pub async fn add_service_grant_resource_server(
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
+}
+
+/// The resource server behind the assignment an audience addition names,
+/// which the foreign keys do not require (a restore can lose it): checked
+/// by ID, whatever its status, reading no column of it
+/// (`registry::check_resource_server`), after the assignment's own
+/// refusals, as a grant create checks its audiences'. Missing, it is the
+/// assignment's foreign key (`audience_tenant_assignment_resource_server_id_fkey`,
+/// 409 `conflict`): the pending request queues nothing, and the savepoint of
+/// an applied addition or of an approve ([`apply_grant_audience_add`], there
+/// 409 `not_approvable`) takes the insert back.
+async fn check_added_server(
+    transaction: &mut Transaction<'_, Postgres>,
+    resource_server_id: &str,
+) -> Result<(), AdminWriteError> {
+    match registry::check_resource_server(&mut **transaction, resource_server_id).await {
+        Err(RegistryError::NotFound) => Err(lost_resource_server()),
+        other => other.map_err(AdminWriteError::from),
+    }
 }
 
 /// The `0004` length check of a list row's member column, as a read: the
