@@ -291,6 +291,10 @@ check (document an outside directory or check early). Temporary branch
   (remote resource-servers), proposal order 1..10. #500 test-only P3s go in
   S10b-1's tasks entry.
 
+- 12-25 02:15: #501 (S10b-1 remote resource-servers) merged. Next S10b-2.
+  Carry into it: constraint_versions count check; `get --json` in the
+  full-update reconcile hint.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
