@@ -320,6 +320,9 @@ check (document an outside directory or check early). Temporary branch
   the update plan prior-policy-vs-profile check. Trust source/keyset approve
   without --tenant is in tasks.
 
+- 12-25 16:45: #509 (S10b-9 remote grant reads) merged without a vicaya review
+  (none in 70+ min; check for a late one). Next S10b-10, the last S10b row.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
