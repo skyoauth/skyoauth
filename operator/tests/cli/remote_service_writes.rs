@@ -733,7 +733,7 @@ mod unix {
                 "remote services {command}: --body: an update that sends back the file's name, \
                  max_scopes and max_resource_constraints (the one way to enable a disabled \
                  service) could be larger than 65536 bytes even with no whitespace, so a service \
-                 written so could not be enabled again once disabled"
+                 written so could not be enabled again with these values once disabled"
             ),
         )
     }
@@ -820,11 +820,11 @@ mod unix {
                  larger than 65536 bytes"
             )
         );
-        // A create grows by 16 bytes into its widest update (its audiences
+        // A create grows by 15 bytes into its widest update (its audiences
         // out, `"expected_revision":9223372036854775807` in), a disabling
-        // update by 40.
-        let crowded = padded(CREATE_PADDED, cap - 15);
-        let crowded_update = padded(UPDATE_PADDED, cap - 39);
+        // update by 39.
+        let crowded = padded(CREATE_PADDED, cap - 14);
+        let crowded_update = padded(UPDATE_PADDED, cap - 38);
         for (write, body, command) in [
             (&CREATE, &crowded, "create"),
             (&UPDATE, &crowded_update, "update"),
@@ -837,8 +837,8 @@ mod unix {
         }
         // One byte less, each leaves room; an update that enables is held
         // to its own body only: each is sent.
-        let roomy = padded(CREATE_PADDED, cap - 16);
-        let roomy_update = padded(UPDATE_PADDED, cap - 40);
+        let roomy = padded(CREATE_PADDED, cap - 15);
+        let roomy_update = padded(UPDATE_PADDED, cap - 39);
         let enabling = crowded_update.replace(r#""disabled""#, r#""enabled""#);
         for (write, body) in [
             (&CREATE, &roomy),

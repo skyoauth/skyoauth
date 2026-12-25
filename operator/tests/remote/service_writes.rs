@@ -400,8 +400,8 @@ fn padded(template: &str, total: usize) -> String {
 }
 
 // Mutants: the room left for the update that enables a service measured
-// otherwise (the create's audiences counted, the widest revision or the
-// `disabled` status not counted), so that a body that leaves it is
+// otherwise (the create's audiences counted, the widest revision not
+// counted, the status `disabled` counted), so that a body that leaves it is
 // refused, or one that does not is built; that rule applied to an update
 // that enables; the widest update it leaves room for refused by the
 // route's bound.
@@ -410,15 +410,18 @@ fn a_body_leaves_room_for_the_update_that_enables_it() {
     let create_padded = r#"{"name":"billing","max_scopes":[],"max_resource_constraints":{"p":"PAD"},"resource_server_ids":[],"status":"enabled"}"#;
     let update_padded = r#"{"name":"billing","max_scopes":[],"max_resource_constraints":{"p":"PAD"},"status":"disabled"}"#;
     let cap = 65_536;
-    // A create grows by 16 bytes into its widest update, a disabling
-    // update by 40.
-    assert!(ServiceWrite::create(id("ten_a"), padded(create_padded, cap - 16).as_bytes()).is_ok());
+    // A create grows by 15 bytes into its widest update, a disabling
+    // update by 39.
+    assert!(ServiceWrite::create(id("ten_a"), padded(create_padded, cap - 15).as_bytes()).is_ok());
     assert_eq!(
-        ServiceWrite::create(id("ten_a"), padded(create_padded, cap - 15).as_bytes()).err(),
+        ServiceWrite::create(id("ten_a"), padded(create_padded, cap - 14).as_bytes()).err(),
         Some(BodyError::NoRoomToEnable(cap))
     );
+    let fits = padded(update_padded, cap - 39);
+    assert!(ServiceWrite::update(id("ten_a"), id("svc_1"), fits.as_bytes(), revision("1")).is_ok());
+    // One byte shorter, so that its own body fits at the widest revision.
     let room = padded(update_padded, cap - 40);
-    let crowded = padded(update_padded, cap - 39);
+    let crowded = padded(update_padded, cap - 38);
     assert_eq!(
         ServiceWrite::update(id("ten_a"), id("svc_1"), crowded.as_bytes(), revision("1")).err(),
         Some(BodyError::NoRoomToEnable(cap))

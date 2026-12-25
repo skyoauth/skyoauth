@@ -1392,7 +1392,7 @@ fn a_service_body_leaves_room_for_the_update_that_enables_it() {
     let base = widest_update(&copied_of(&service_padded("n", 0, "enabled")));
     assert_eq!(
         base,
-        r#"{"name":"n","max_scopes":["read"],"max_resource_constraints":{"p":""},"status":"disabled","expected_revision":9223372036854775807}"#.len()
+        r#"{"name":"n","max_scopes":["read"],"max_resource_constraints":{"p":""},"status":"enabled","expected_revision":9223372036854775807}"#.len()
     );
     let fill = MAX_BODY_BYTES - base;
     let fits = service_padded("n", fill, "enabled");
@@ -1451,6 +1451,7 @@ fn a_service_body_leaves_room_for_the_update_that_enables_it() {
         "--body: an update that sends back the file's name, max_scopes and \
          max_resource_constraints \
          (the one way to enable a disabled service) could be larger than 65536 bytes even with \
-         no whitespace, so a service written so could not be enabled again once disabled"
+         no whitespace, so a service written so could not be enabled again with these values once \
+         disabled"
     );
 }

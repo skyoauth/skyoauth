@@ -153,7 +153,7 @@ impl fmt::Display for BodyError {
                 "an update that sends back the file's name, max_scopes and \
                  max_resource_constraints (the one way to enable a disabled service) could be \
                  larger than {cap} bytes even with no whitespace, so a service written so could \
-                 not be enabled again once disabled"
+                 not be enabled again with these values once disabled"
             ),
         }
     }
@@ -763,8 +763,8 @@ pub(crate) struct ServiceCopied {
 /// by a full replace, which carries its `name`, `max_scopes` and
 /// `max_resource_constraints` back. So a body the service takes is refused
 /// here when the widest such update could not fit the route's bound
-/// ([`widest_update`]), or a service written so could never be enabled again
-/// once disabled.
+/// ([`widest_update`]), or a service written so could not be enabled again
+/// with those values once disabled.
 ///
 /// # Errors
 ///
@@ -880,7 +880,7 @@ fn service_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opt
 
 /// The bytes of the widest full replace that carries `copied`'s `name`,
 /// `max_scopes` and `max_resource_constraints` back: `{"name":...,
-/// "max_scopes":...,"max_resource_constraints":...,"status":"disabled",
+/// "max_scopes":...,"max_resource_constraints":...,"status":"enabled",
 /// "expected_revision":9223372036854775807}`, each value written with no
 /// whitespace, each string with the fewest escapes JSON allows (only `"`,
 /// `\` and the control characters escaped, each as `\n` and the like where
@@ -889,7 +889,7 @@ fn service_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opt
 /// update can send.
 fn widest_update(copied: &ServiceCopied) -> usize {
     const FRAME: &str = "{\"name\":,\"max_scopes\":,\"max_resource_constraints\":,\"status\":\
-                         \"disabled\",\"expected_revision\":}";
+                         \"enabled\",\"expected_revision\":}";
     let scopes = Value::Array(
         copied
             .max_scopes

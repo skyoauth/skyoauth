@@ -475,15 +475,34 @@ fn same_json(sent: &Value, stored: &Value) -> bool {
 /// integer, written as one. It reads any other number as a binary64,
 /// correctly rounded (`-0` included), which the service writes again in
 /// its own form (`1e20`, `100.0`, `0.0`): then `stored` must be of the
-/// same binary64 value.
+/// same binary64 value, and, where `stored` is a whole integer, that
+/// integer must be the one the binary64 is written as ([`written_integer`]),
+/// which no rounding of `stored` can show.
 fn same_number(sent: &str, stored: &str) -> bool {
-    match whole_number(sent) {
-        Some(sent) => whole_number(stored) == Some(sent),
-        None => matches!(
-            (sent.parse::<f64>(), stored.parse::<f64>()),
-            (Ok(sent), Ok(stored)) if sent == stored
-        ),
+    if let Some(sent) = whole_number(sent) {
+        return whole_number(stored) == Some(sent);
     }
+    let Ok(sent) = sent.parse::<f64>() else {
+        return false;
+    };
+    match whole_number(stored) {
+        Some(stored) => written_integer(sent) == Some(stored),
+        None => stored.parse::<f64>().is_ok_and(|stored| stored == sent),
+    }
+}
+
+/// The integer the binary64 `value` is written as: its fewest digits that
+/// read back as it (what the service stores), if they name an integer.
+fn written_integer(value: f64) -> Option<i128> {
+    let scientific = format!("{value:e}");
+    let (mantissa, exponent) = scientific.split_once('e')?;
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let scale = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    let digits: i128 = format!("{whole}{fraction}").parse().ok()?;
+    digits.checked_mul(10_i128.checked_pow(u32::try_from(scale).ok()?)?)
 }
 
 /// Whether the service identity `value`'s `resource_server_ids` holds
