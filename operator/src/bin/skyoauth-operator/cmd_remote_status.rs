@@ -290,6 +290,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Service { tenant, service } => Request::service(tenant, service),
         Read::Bindings { tenant, after } => Request::bindings_list(tenant, after.as_ref()),
         Read::Binding { tenant, binding } => Request::binding(tenant, binding),
+        Read::Grants { tenant, after } => Request::grants_list(tenant, after.as_ref()),
+        Read::Grant { tenant, grant } => Request::grant(tenant, grant),
     };
     let shown = read_route(
         &tls,
@@ -420,6 +422,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             ),
             Read::Binding { tenant, binding } => {
                 object(&Object::binding(body, tenant, binding)?, conn.json)
+            }
+            Read::Grants { tenant, after } => page(
+                &Page::grants(body, tenant, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Grant { tenant, grant } => {
+                object(&Object::grant(body, tenant, grant)?, conn.json)
             }
         })
     });

@@ -230,6 +230,14 @@
 //!   applied binding or the pending operation of [`BINDING_CREATE_KIND`],
 //!   [`BINDING_UPDATE_KIND`] or [`BINDING_DELETE_KIND`], whose approve
 //!   answers the binding of its plan.
+//! - S10b-9, a tenant's service grants, read only (their writes are
+//!   S10b-10's): their routes ([`Request::grants_list`],
+//!   [`Request::grant`]) and their shapes ([`Object::grant`],
+//!   [`Page::grants`]: the grant's sixteen members, each a value its
+//!   tables store, its mode, target, activation state and status
+//!   consistent, its default scopes among its scopes, at least one
+//!   binding; a page as a bindings page, no two of its grants with one
+//!   name), read by [`read_route`] as the others.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.

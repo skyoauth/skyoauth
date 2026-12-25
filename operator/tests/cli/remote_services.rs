@@ -165,15 +165,15 @@ fn the_help_shows_the_service_reads() {
     for text in [
         list.as_str(),
         get.as_str(),
-        "principals list and get, remote services list and get and remote\nbindings list and get \
-         are reads of the admin API",
+        "principals list and get, remote services list and get, remote bindings\nlist and get \
+         and remote grants list and get are reads of the admin\nAPI",
         "remote services reads the\nservice identities of --tenant (required), each one's id, \
          tenant_id,\nname, max_scopes, max_resource_constraints (null for a stored value the\n\
          service cannot render), resource_server_ids (its audiences), status and\nrevision, and \
          get takes its ID as --service (an ID as --after is).",
-        "principals: N, services: N, bindings: N),",
-        "tenants, principals, services or bindings\ncarries null",
-        "actions, checkers, tenants, principals, services or bindings page's the\nsame",
+        "principals: N, services: N, bindings: N, grants: N),",
+        "tenants, principals, services, bindings\nor grants carries null",
+        "actions, checkers, tenants, principals, services, bindings or grants\npage's the same",
         "a service's tenant_id the --tenant, its name as an entry's\nexact_destination, its \
          max_scopes as a resource server's scopes, its\nmax_resource_constraints an object or \
          null, its resource_server_ids each\n1 to 255 bytes without a NUL, in strictly \

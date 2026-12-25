@@ -116,6 +116,20 @@
 //!   byte-wise, holding each claim its profile requires with a value that
 //!   is not empty), `workload_principal_id`, `status` and `revision` (an
 //!   integer of at least 1); each ID 1 to [`MAX_ID_BYTES`] bytes.
+//! - A service grant (S10b-9): `id` and `tenant_id` (the `--tenant`),
+//!   `name` (as a service identity's), `actor_principal_id`,
+//!   `target_service_id` (`null` exactly for a `direct` grant), `mode`
+//!   (`direct`, `delegation` or `impersonation`), `scopes` (as a resource
+//!   server's), `default_scopes` (`null`, or not empty and each one of
+//!   `scopes`), `resource_constraints` (an object holding no NUL, or
+//!   `null` for a stored value the service cannot render), `max_ttl` (an
+//!   integer from 1 to 300), `valid_until` (a stored time or `null`),
+//!   `status`, `activation_state` (`requires_reapproval` exactly for an
+//!   `impersonation` grant, which is `disabled`, else `not_required`),
+//!   `allowed_binding_ids` (as a checker's tenants, not empty) and
+//!   `resource_server_ids` (as a checker's tenants) and `revision` (an
+//!   integer of at least 1); each ID 1 to [`MAX_ID_BYTES`] bytes. No two
+//!   grants of a page share a name.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
@@ -127,8 +141,9 @@
 //!   `{"checker_identities":[...],"next":...}`,
 //!   `{"tenants":[...],"next":...}`,
 //!   `{"principals":[...],"next":...}`,
-//!   `{"services":[...],"next":...}` or
-//!   `{"bindings":[...],"next":...}`,
+//!   `{"services":[...],"next":...}`,
+//!   `{"bindings":[...],"next":...}` or
+//!   `{"grants":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -190,6 +205,10 @@ enum Kind {
     /// `service/src/operation/binding_plan.rs`, and its column's
     /// `CHECK (review_timeout_ms > 0)` in `0004_trust_binding_grant.sql`).
     PositiveI32OrNull,
+    /// An integer of 1 to 300: a service grant's `max_ttl`, in seconds (its
+    /// `integer` column's `CHECK (max_ttl BETWEEN 1 AND 300)`,
+    /// `service/migrations/0004_trust_binding_grant.sql`, read as an `i32`).
+    Ttl,
     /// `true` or `false`.
     Bool,
     /// `true`, `false` or `null`.
@@ -214,6 +233,9 @@ enum Kind {
     Profiles,
     /// An array of scope tokens the column takes ([`is_scope_token`]).
     Scopes,
+    /// An array as [`Kind::Scopes`], or `null` (a service grant's
+    /// `default_scopes`).
+    ScopesOrNull,
     /// An array of names the column takes ([`is_name`]): the domain
     /// `skyoauth_string_list` (`service/migrations/0003_resource_servers.sql`
     /// l.41-44).
@@ -228,6 +250,11 @@ enum Kind {
     ObjectOrNull,
     /// An object of any members.
     Object,
+    /// An object a `jsonb` column stores ([`is_jsonb`]: no NUL in a member
+    /// name or a string, at any depth), or `null`: a service grant's
+    /// `resource_constraints`, `null` where the service cannot render the
+    /// stored value.
+    JsonbObjectOrNull,
     /// A principal binding's `claim_match_policy` as the `0004` check keeps
     /// it and the service renders it ([`is_claim_policy`]).
     ClaimPolicy,
@@ -698,6 +725,110 @@ fn is_bound(members: &[(String, Value)]) -> bool {
     }
 }
 
+/// The service grant object's members (`service/src/admin_http/objects.rs`,
+/// `ServiceGrantObject`; `service/migrations/0004_trust_binding_grant.sql`
+/// l.383-501, the `service_grant`, `service_grant_binding` and
+/// `service_grant_resource_server` tables, and the range of `valid_until`,
+/// `0007_registry_shape.sql` l.94-97): its `id`, `tenant_id`,
+/// `actor_principal_id` and `target_service_id` (or `null`) each non-empty
+/// and at most [`MAX_ID_BYTES`] bytes (the actor and the target a stored
+/// row's, by their foreign keys); its `name` the column's checks of an
+/// egress destination ([`is_destination`]); its `mode` and
+/// `activation_state` their columns' names; its `scopes` and
+/// `default_scopes` scope tokens the domain `skyoauth_scope_list` takes;
+/// its `resource_constraints` an object `jsonb` stores, or `null` where the
+/// service cannot render the stored value (the list and the single read);
+/// its `max_ttl` from 1 to 300; its `valid_until` whole microseconds in
+/// the registry's range or `null`; its two lists their rows' IDs, read
+/// `ORDER BY ... COLLATE "C"` under a primary key, so strictly increasing
+/// byte-wise. The checks across its members are [`is_stored_grant`]'s.
+const GRANT: [(&str, Kind); 16] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::Destination),
+    ("actor_principal_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("target_service_id", Kind::NonEmptyUpToOrNull(MAX_ID_BYTES)),
+    ("mode", Kind::OneOf(&GRANT_MODES)),
+    ("scopes", Kind::Scopes),
+    ("default_scopes", Kind::ScopesOrNull),
+    ("resource_constraints", Kind::JsonbObjectOrNull),
+    ("max_ttl", Kind::Ttl),
+    ("valid_until", Kind::TimeOrNull),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    (
+        "activation_state",
+        Kind::OneOf(&["not_required", "requires_reapproval"]),
+    ),
+    ("allowed_binding_ids", Kind::SortedIds),
+    ("resource_server_ids", Kind::SortedIds),
+    ("revision", Kind::Positive),
+];
+
+/// The stored names of a service grant's mode: the column's check
+/// (`service/migrations/0004_trust_binding_grant.sql` l.404-405), the
+/// service's `GrantMode`.
+const GRANT_MODES: [&str; 3] = ["direct", "delegation", "impersonation"];
+
+/// Whether the service grant of `members` (of [`GRANT`]'s shape) is one
+/// the `service_grant` table stores (`0004_trust_binding_grant.sql`
+/// l.433-449, and l.595-668 for its bindings): a target exactly when its
+/// mode is not `direct` (`service_grant_target_mode_check`);
+/// `requires_reapproval` exactly for `impersonation`
+/// (`service_grant_activation_mode_check`), which is `disabled`
+/// (`service_grant_impersonation_disabled_check`); `default_scopes` `null`,
+/// or not empty and each one of `scopes` (`service_grant_default_scopes_check`,
+/// `jsonb` containment); and at least one binding (the deferred
+/// `service_grant_binding_keeps_one` check: no committed grant is without
+/// one).
+fn is_stored_grant(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| json::member_in(members, name);
+    let mode = member("mode").and_then(Value::as_str);
+    let impersonation = mode == Some("impersonation");
+    let targeted = !matches!(member("target_service_id"), Some(Value::Null) | None);
+    let reapproval =
+        member("activation_state").and_then(Value::as_str) == Some("requires_reapproval");
+    let disabled = member("status").and_then(Value::as_str) == Some("disabled");
+    let defaults = match (member("default_scopes"), member("scopes")) {
+        (Some(Value::Null), Some(_)) => true,
+        (Some(Value::Array(defaults)), Some(Value::Array(scopes))) => {
+            !defaults.is_empty() && defaults.iter().all(|scope| scopes.contains(scope))
+        }
+        _ => false,
+    };
+    let bound = matches!(member("allowed_binding_ids"), Some(Value::Array(ids)) if !ids.is_empty());
+    mode.is_some()
+        && targeted == (mode != Some("direct"))
+        && reapproval == impersonation
+        && (disabled || !impersonation)
+        && defaults
+        && bound
+}
+
+/// Whether no two grants of `page` share a name: the table's
+/// `UNIQUE (tenant_id, name)`, and a page reads one snapshot of one tenant.
+fn has_distinct_names(page: &Page) -> bool {
+    let mut names = std::collections::BTreeSet::new();
+    page.objects.iter().all(|object| {
+        json::member_in(object.members(), "name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| names.insert(name))
+    })
+}
+
+/// Whether `value` holds no NUL in a member name or a string, at any
+/// depth: PostgreSQL's `jsonb` refuses `\u0000`, so no stored `jsonb`
+/// value holds one, though JSON can escape it.
+fn is_jsonb(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.contains('\0'),
+        Value::Array(elements) => elements.iter().all(is_jsonb),
+        Value::Object(members) => members
+            .iter()
+            .all(|(name, value)| !name.contains('\0') && is_jsonb(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
 /// The stored names of a checker key's algorithm: the column's check
 /// `resource_server_checker_key_algorithm_check`
 /// (`service/migrations/0003_resource_servers.sql` l.157-159).
@@ -805,6 +936,8 @@ const PRINCIPALS: &str = "principals";
 const SERVICES: &str = "services";
 /// The name of a tenant's principal bindings page's array.
 const BINDINGS: &str = "bindings";
+/// The name of a tenant's service grants page's array.
+const GRANTS: &str = "grants";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -1079,6 +1212,19 @@ impl Object {
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant))];
         one(body, &BINDING, &pinned, binding, is_bound)
+    }
+
+    /// The service grant `grant` of `tenant`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/grants/{grant}`: its `tenant_id` the
+    /// one asked for, a grant the table stores (`is_stored_grant`).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that grant's object.
+    pub fn grant(body: &[u8], tenant: &PathValue, grant: &PathValue) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        one(body, &GRANT, &pinned, grant, is_stored_grant)
     }
 
     /// The object's members, in the service's order.
@@ -1535,11 +1681,38 @@ impl Page {
         advancing(body, BINDINGS, &BINDING, &pinned, after, is_bound)
     }
 
+    /// A page of the service grants of `tenant` after the cursor `after`,
+    /// from the body of `GET /admin/v1/tenants/{tenant}/grants`: each of
+    /// that tenant (its `tenant_id`) and one the table stores
+    /// (`is_stored_grant`), no two with the same name (the table's
+    /// `UNIQUE (tenant_id, name)`), with a principals page's rule
+    /// (`advances`: the service lists the tenant's grants `id > after` by
+    /// ID, byte-wise, enabled and disabled alike, and sets `next` to the
+    /// last ID exactly when one follows it, whatever cut the page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn grants(
+        body: &[u8],
+        tenant: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        let page = advancing(body, GRANTS, &GRANT, &pinned, after, is_stored_grant)?;
+        if has_distinct_names(&page) {
+            Ok(page)
+        } else {
+            Err(SHAPE)
+        }
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
     /// `resource_servers`, `tenant_assignments`, `actions`,
-    /// `checker_identities`, `tenants`, `principals`, `services` or
-    /// `bindings`.
+    /// `checker_identities`, `tenants`, `principals`, `services`,
+    /// `bindings` or `grants`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -1863,7 +2036,9 @@ fn is(value: &Value, kind: Kind) -> bool {
             | Kind::TextsOrNull
             | Kind::ObjectOrNull
             | Kind::NonEmptyUpToOrNull(_)
-            | Kind::TimeOrNull,
+            | Kind::TimeOrNull
+            | Kind::ScopesOrNull
+            | Kind::JsonbObjectOrNull,
             Value::Null,
         )
         | (Kind::Bool | Kind::BoolOrNull, Value::Bool(_))
@@ -1884,13 +2059,20 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::PositiveI32OrNull, Value::Number(text)) => {
             is_integer(text) && text.parse::<i32>().is_ok_and(|number| number > 0)
         }
+        (Kind::Ttl, Value::Number(text)) => {
+            is_integer(text)
+                && text
+                    .parse::<i32>()
+                    .is_ok_and(|seconds| (1..=300).contains(&seconds))
+        }
+        (Kind::JsonbObjectOrNull, Value::Object(_)) => is_jsonb(value),
         (Kind::Texts | Kind::TextsOrNull, Value::Array(elements)) => elements
             .iter()
             .all(|element| matches!(element, Value::String(_))),
         (Kind::Profiles, Value::Array(elements)) => elements.iter().all(
             |element| matches!(element, Value::String(text) if PROFILES.contains(&text.as_str())),
         ),
-        (Kind::Scopes, Value::Array(elements)) => elements
+        (Kind::Scopes | Kind::ScopesOrNull, Value::Array(elements)) => elements
             .iter()
             .all(|element| matches!(element, Value::String(text) if is_scope_token(text))),
         (Kind::Names, Value::Array(elements)) => elements

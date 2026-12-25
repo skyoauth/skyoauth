@@ -165,15 +165,15 @@ fn the_help_shows_the_principal_reads() {
         list.as_str(),
         get.as_str(),
         "remote checkers list and get, remote tenants list and get, remote\nprincipals list and \
-         get, remote services list and get and remote\nbindings list and get are reads of the \
-         admin API",
+         get, remote services list and get, remote bindings\nlist and get and remote grants list \
+         and get are reads of the admin\nAPI",
         "remote principals reads the workload\nand service principals of --tenant (required; a \
          human principal is never\nlisted, and its get is the 404 of a missing one), each one's \
          id,\ntenant_id, kind, name, status, created_at and revision, and get takes its\nID as \
          --principal (an ID as --after is).",
-        "tenants: N,\nprincipals: N, services: N, bindings: N),\nthe page's length",
-        "actions, checkers, tenants, principals, services or bindings\ncarries null",
-        "actions, checkers, tenants, principals, services or bindings page's the\nsame",
+        "tenants: N,\nprincipals: N, services: N, bindings: N, grants: N),\nthe page's length",
+        "actions, checkers, tenants, principals, services, bindings\nor grants carries null",
+        "actions, checkers, tenants, principals, services, bindings or grants\npage's the same",
         "a principal's\ntenant_id the --tenant, its kind workload or service, its name 1 to 2048\n\
          bytes with no control character, its created_at in that range, no member\nnull;",
     ] {

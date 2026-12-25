@@ -684,7 +684,7 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Thirty remote reads (Unix only), `remote operations list` and `get`,
+5. Thirty-two remote reads (Unix only), `remote operations list` and `get`,
 `remote tenants list` and `get` (the instance's tenants, each one's name,
 `secret_namespace`, status and the instance policy's two mirrors; a get's
 `--tenant`), `remote principals list` and `get` (the workload and service
@@ -695,6 +695,11 @@ human principal; a get's `--principal`), `remote services list` and `get`
 `remote bindings list` and `get` (the principal bindings of a `--tenant`,
 each one's name, trust source, profile, `claim_match_policy`, workload
 principal and status; a get's `--binding`),
+`remote grants list` and `get` (the service grants of a `--tenant`, each
+one's name, actor, target service, mode, scopes, default scopes, resource
+constraints, `max_ttl`, `valid_until`, status, activation state, bindings,
+audiences and revision; a get's `--grant`; no grant is written from the
+command line yet),
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
