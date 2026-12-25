@@ -182,8 +182,8 @@
 //! "nothing written" line after a refusal, the bare-writer operator, an
 //! admin write's request, and a grant's input and the bindings' `sub`; and the
 //! committed transaction probed usable first, now `security::a43_admin`'s
-//! alone);
-//! it is a helper module, with no tests of its own. A journey's
+//! and `security::a49`'s);
+//! it is a helper module, whose one test pins that probe. A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
 //! matches `a\d\d_`, and the registry does not list them.

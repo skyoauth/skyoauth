@@ -78,10 +78,9 @@ use serde_json::{Value, json};
 
 use super::helpers::{PIPELINE_SUB, unchanged_line};
 use super::installation::{
-    Installation, SECURITY_ADMIN, TRUST_ADMIN, Written, assert_written, hex, line,
+    Bootstrapped, Installation, SECURITY_ADMIN, TRUST_ADMIN, Written, assert_written, line,
     security_admin_actor, shown, text,
 };
-use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
 use crate::security::ledger::{audit_head, ledger};
@@ -94,11 +93,9 @@ pub(super) static JOURNEY: Journey = Journey {
     title: "Provision an empty installation with no SQL",
 };
 
-/// The stored `actor` of the start's event, the reserved system actor, and
-/// of the bootstrap's, the deployment operator (IR-057, IR-058), as their
-/// canonical JSON texts.
+/// The stored `actor` of the start's event, the reserved system actor
+/// (IR-057, IR-058), as its canonical JSON text.
 const SYSTEM_ACTOR: &str = r#"{"id":"system","type":"system"}"#;
-const DEPLOYMENT_ACTOR: &str = r#"{"id":"deployment_operator","type":"operator"}"#;
 /// The names the journey gives its objects.
 const TENANT: &str = "example";
 const SERVER_NAME: &str = "deploy";
@@ -220,65 +217,16 @@ async fn journey(installation: &mut Installation) -> Transcript {
         &instance_id,
     ));
 
-    let recovery_public_key = test_recovery_public_key();
-    let key_file = installation.key_file(SECURITY_ADMIN);
-    let recovery = hex(&recovery_public_key);
     t.note("The recovery key is the public key of the committed TEST-ONLY recovery.test-key.json");
     t.command(format!(
         "operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor {CLIENT_CA_REF} --recovery-key HEX"
     ));
-    let mark = audit_head(installation.pool()).await;
-    let printed = installation.local(
-        "bootstrap",
-        &[
-            "--instance-id",
-            &instance_id,
-            "--credential-spki",
-            &key_file,
-            "--trust-anchor",
-            CLIENT_CA_REF,
-            "--recovery-key",
-            &recovery,
-        ],
-    );
-    let quoted = |name: &str| {
-        printed
-            .lines()
-            .find_map(|line| line.strip_prefix(&format!("{name}: \"")))
-            .and_then(|value| value.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("no {name}: {printed}"))
-            .to_owned()
-    };
-    let (first, first_credential, first_binding) = (
-        quoted("admin_id"),
-        quoted("credential_id"),
-        quoted("binding_id"),
-    );
-    let recovery_state = installation
-        .recovery_state()
-        .await
-        .expect("a recovery state after the bootstrap");
-    assert!(
-        recovery_state.instance_id == instance_id
-            && recovery_state.bootstrap_closed
-            && recovery_state.recovery_public_key == recovery_public_key
-            && recovery_state.recovery_key_epoch == 1,
-        "the recovery state was not written as requested"
-    );
-    let bootstrap_events = installation.events_after(mark).await;
-    assert_eq!(
-        bootstrap_events.len(),
-        1,
-        "the bootstrap's events: {bootstrap_events:?}"
-    );
-    assert_eq!(
-        (
-            bootstrap_events[0].action.as_str(),
-            bootstrap_events[0].actor.as_str(),
-            bootstrap_events[0].outcome.as_str()
-        ),
-        ("recovery_state.create", DEPLOYMENT_ACTOR, "success")
-    );
+    let Bootstrapped {
+        printed,
+        admin: first,
+        credential: first_credential,
+        binding: first_binding,
+    } = installation.bootstrap().await;
     t.output(&shown(printed.lines(), &instance_id));
 
     // The admin listener's writes, each with its events.

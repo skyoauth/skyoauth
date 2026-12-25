@@ -10,13 +10,15 @@
 //! (`spki`). What one journey alone uses, or shows in text of its own, stays
 //! in that journey. It also holds the committed transaction checked usable
 //! first, which no journey runs any longer: the A43 admin writer tests
-//! (`security::a43_admin`) do, and
-//! `demo::m1a_2::the_probe_finds_an_aborted_transaction` pins its probe.
+//! (`security::a43_admin`) and the A49 tests (`security::a49`) do, and this
+//! module's one test, `the_probe_finds_an_aborted_transaction`, pins its
+//! probe.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
+use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::admin::{AdminRequest, GrantCreate};
 use skyoauth_service::identity::canonical_public_identity;
 use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
@@ -27,7 +29,7 @@ use skyoauth_service::persistence::{
         NewAdminIdentity, NewAdminRoleBinding, Status,
     },
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 
 use super::runner::count;
 use crate::security::ledger::{Ledger, assert_unchanged, ledger};
@@ -162,7 +164,7 @@ pub(crate) async fn committed<T, E>(
 
 /// Runs `SELECT 1` on `transaction`: an `Err` (SQLSTATE `25P02`) when an
 /// earlier statement failed outside a savepoint and aborted it
-/// (`demo::m1a_2::the_probe_finds_an_aborted_transaction`).
+/// ([`the_probe_finds_an_aborted_transaction`]).
 pub(crate) async fn usable(transaction: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1")
         .execute(&mut **transaction)
@@ -256,4 +258,46 @@ pub(super) async fn operator(
     .await
     .unwrap();
     (admin_id, binding_id, credential_id)
+}
+
+// ---------------------------------------------------------------------------
+// The probe's test
+
+/// The guard of [`committed`], through which `security::a43_admin` and
+/// `security::a49` run their writes, sees an aborted transaction: a
+/// failed statement outside a savepoint leaves it unusable, one inside a
+/// rolled-back savepoint does not.
+#[tokio::test]
+async fn the_probe_finds_an_aborted_transaction() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    let failing = "SELECT 1 / 0";
+
+    let mut transaction = pool.begin().await.unwrap();
+    let mut savepoint = transaction.begin().await.unwrap();
+    assert!(sqlx::query(failing).execute(&mut *savepoint).await.is_err());
+    savepoint.rollback().await.unwrap();
+    usable(&mut transaction)
+        .await
+        .expect("a failure inside a rolled-back savepoint leaves the transaction usable");
+    transaction.rollback().await.unwrap();
+
+    let mut transaction = pool.begin().await.unwrap();
+    assert!(
+        sqlx::query(failing)
+            .execute(&mut *transaction)
+            .await
+            .is_err()
+    );
+    let err = usable(&mut transaction)
+        .await
+        .expect_err("a failure outside a savepoint aborts the transaction");
+    let code = err
+        .as_database_error()
+        .and_then(|database| database.code())
+        .map(|code| code.into_owned());
+    assert_eq!(code.as_deref(), Some("25P02"), "{err}");
+    transaction.rollback().await.unwrap();
+
+    db.drop([pool]).await;
 }

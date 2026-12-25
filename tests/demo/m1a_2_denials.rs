@@ -36,6 +36,8 @@
 //! of refusal every table and the audit chain are read back against the
 //! ledger taken before it, and the journey fails if anything changed.
 
+use std::collections::BTreeSet;
+
 use serde_json::json;
 use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
 
@@ -75,11 +77,39 @@ fn refusal<const N: usize>(
         ),
         "{words:?}: {stderr}"
     );
-    // `_00000` is in every sequential ID.
-    for held in ["_00000", "example-", WORKLOAD, SERVICE, BINDING, GRANT] {
-        assert!(!stderr.contains(held), "{words:?} names {held}: {stderr}");
-    }
+    assert_eq!(held(&stderr), None, "{words:?}: {stderr}");
     stderr
+}
+
+/// The labels a refusal may not hold: the names the journey gives, those of
+/// the refused writes included.
+const LABELS: [&str; 13] = [
+    "example-a",
+    "example-b",
+    WORKLOAD,
+    SERVICE,
+    "ci",
+    BINDING,
+    GRANT,
+    SERVER_NAME,
+    "crossed",
+    "crossed-direct",
+    "audit-api",
+    "taken-over",
+    // Every sequential ID holds it.
+    "_00000",
+];
+
+/// The first of [`LABELS`] that `text` holds: as a token (a run of letters,
+/// digits, `_` and `-`), so a `principals` of the advice is not the label
+/// `ci`, and a label of eight bytes or more, or `_00000`, anywhere.
+pub(super) fn held(text: &str) -> Option<&'static str> {
+    let tokens: BTreeSet<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .collect();
+    LABELS.into_iter().find(|label| {
+        tokens.contains(label) || ((label.len() >= 8 || *label == "_00000") && text.contains(label))
+    })
 }
 
 /// The refusal line of `stderr` as the transcript shows it, the binary's

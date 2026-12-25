@@ -59,18 +59,15 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use skyoauth_scenarios::pg::TestDb;
-use sqlx::Acquire;
 
-use super::helpers::{PIPELINE_SUB, usable};
+use super::helpers::PIPELINE_SUB;
 use super::installation::{
-    Installation, SECURITY_ADMIN, TRUST_ADMIN, assert_written, hex, security_admin_actor, text,
+    Installation, SECURITY_ADMIN, TRUST_ADMIN, assert_written, security_admin_actor, text,
 };
 use super::m1a_2_denials;
-use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{audit_head, ledger};
+use crate::security::ledger::audit_head;
 use crate::security::tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF};
 
 /// The journey's ids and title (§6.1, §6.2).
@@ -195,7 +192,7 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> [Side
         "Setup: the service starts, the first security_admin, then two tenants and their trust_admins",
     );
     t.command("registry::mirror::sync(deployment), the call the server makes at start");
-    let instance_id = installation.start().await;
+    installation.start().await;
     let policy = installation.policy().await;
     assert!(!policy.widening_second_approver && !policy.single_actor_mode);
     t.output(&[
@@ -203,31 +200,12 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> [Side
         "widening_second_approver: off: a widening write, acknowledged, applies at once",
     ]);
 
-    let recovery_public_key = test_recovery_public_key();
-    let key_file = installation.key_file(SECURITY_ADMIN);
     t.note("The recovery key is the public key of the committed TEST-ONLY recovery.test-key.json");
     t.command(format!(
         "operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor {CLIENT_CA_REF} --recovery-key HEX"
     ));
-    let printed = installation.local(
-        "bootstrap",
-        &[
-            "--instance-id",
-            &instance_id,
-            "--credential-spki",
-            &key_file,
-            "--trust-anchor",
-            CLIENT_CA_REF,
-            "--recovery-key",
-            &hex(&recovery_public_key),
-        ],
-    );
-    let first = printed
-        .lines()
-        .find_map(|line| line.strip_prefix("admin_id: \""))
-        .and_then(|value| value.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("no admin_id: {printed}"))
-        .to_owned();
+    let bootstrapped = installation.bootstrap().await;
+    let first = bootstrapped.admin;
     let head = audit_head(installation.pool()).await;
     assert_eq!(head, installation.asserted_events());
     t.output(&[
@@ -628,10 +606,6 @@ async fn journey(installation: &mut Installation) -> Transcript {
         installation.asserted_events(),
         "an event no step asserted"
     );
-    assert_eq!(
-        ledger(installation.pool()).await.head,
-        installation.asserted_events()
-    );
     t.caption(
         "The same names, distinct IDs; a crossed reference is refused as if the object were never written",
     );
@@ -656,43 +630,23 @@ async fn the_transcript_matches_its_golden() {
     runner::finish(&transcript, &secrets);
 }
 
-/// The guard of `demo::helpers::committed`, through which
-/// `security::a43_admin` runs its writes, sees an aborted transaction: a
-/// failed statement outside a savepoint leaves it unusable, one inside a
-/// rolled-back savepoint does not.
-#[tokio::test]
-async fn the_probe_finds_an_aborted_transaction() {
-    let db = TestDb::create().await;
-    let pool = db.pool().await;
-    let failing = "SELECT 1 / 0";
-
-    let mut transaction = pool.begin().await.unwrap();
-    let mut savepoint = transaction.begin().await.unwrap();
-    assert!(sqlx::query(failing).execute(&mut *savepoint).await.is_err());
-    savepoint.rollback().await.unwrap();
-    usable(&mut transaction)
-        .await
-        .expect("a failure inside a rolled-back savepoint leaves the transaction usable");
-    transaction.rollback().await.unwrap();
-
-    let mut transaction = pool.begin().await.unwrap();
-    assert!(
-        sqlx::query(failing)
-            .execute(&mut *transaction)
-            .await
-            .is_err()
-    );
-    let err = usable(&mut transaction)
-        .await
-        .expect_err("a failure outside a savepoint aborts the transaction");
-    let code = err
-        .as_database_error()
-        .and_then(|database| database.code())
-        .map(|code| code.into_owned());
-    assert_eq!(code.as_deref(), Some("25P02"), "{err}");
-    transaction.rollback().await.unwrap();
-
-    db.drop([pool]).await;
+/// A refusal's advice line naming a label of the journey is found even
+/// though its twin would carry the same line, short labels as whole tokens.
+#[test]
+fn a_label_in_the_advice_of_a_refusal_is_found() {
+    let refused = "skyoauth-operator: remote grants create: refused by the server: conflict\n";
+    let advice = "look for it in remote principals list --json, comparing each name with --name\n";
+    assert_eq!(m1a_2_denials::held(&format!("{refused}{advice}")), None);
+    for (line, label) in [
+        ("name: crossed\n", "crossed"),
+        ("source ci\n", "ci"),
+        ("\"api\"\n", SERVER_NAME),
+        ("the audit-api service\n", "audit-api"),
+        ("wld_00000000000010000000000001\n", "_00000"),
+    ] {
+        let stderr = format!("{refused}{advice}{line}");
+        assert_eq!(m1a_2_denials::held(&stderr), Some(label), "{stderr}");
+    }
 }
 
 /// Two runs on two fresh databases give byte-identical transcripts (§6.6).

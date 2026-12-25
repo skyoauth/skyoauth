@@ -26,6 +26,7 @@ use skyoauth_service::{
     },
 };
 
+use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::count;
 use crate::harness::{
@@ -33,8 +34,11 @@ use crate::harness::{
     local_client_round_trip::{operator_bin, run_checked},
 };
 use crate::security::{
+    ledger::audit_head,
     local_fixture::{Server, TestClock},
-    tls_fixture::{DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, PrivateDir, ServedListener},
+    tls_fixture::{
+        CLIENT_CA_REF, DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, PrivateDir, ServedListener,
+    },
     wire_fixture::at,
 };
 
@@ -63,6 +67,18 @@ pub(super) fn hex(bytes: &[u8]) -> String {
 /// The stored `actor` of the operator `id` (the canonical JSON text).
 pub(super) fn security_admin_actor(id: &str) -> String {
     format!(r#"{{"id":"{id}","type":"operator"}}"#)
+}
+
+/// The stored `actor` of the bootstrap's event, the deployment operator
+/// (IR-057, IR-058), as its canonical JSON text.
+const DEPLOYMENT_ACTOR: &str = r#"{"id":"deployment_operator","type":"operator"}"#;
+
+/// What [`Installation::bootstrap`] printed, and the IDs in it.
+pub(super) struct Bootstrapped {
+    pub(super) printed: String,
+    pub(super) admin: String,
+    pub(super) credential: String,
+    pub(super) binding: String,
 }
 
 /// One audit event's columns.
@@ -296,6 +312,70 @@ impl Installation {
             self.asserted += 1;
         }
         stdout
+    }
+
+    /// `bootstrap` on the socket of the first `security_admin`, whose key is
+    /// [`SECURITY_ADMIN`]'s, with the committed TEST-ONLY recovery key:
+    /// asserts the recovery state it stored and its one audit event, and
+    /// returns the printed IDs.
+    pub(super) async fn bootstrap(&mut self) -> Bootstrapped {
+        let instance_id = self.served().instance_id.clone();
+        let recovery_public_key = test_recovery_public_key();
+        let key_file = self.key_file(SECURITY_ADMIN);
+        let mark = audit_head(&self.pool).await;
+        let printed = self.local(
+            "bootstrap",
+            &[
+                "--instance-id",
+                &instance_id,
+                "--credential-spki",
+                &key_file,
+                "--trust-anchor",
+                CLIENT_CA_REF,
+                "--recovery-key",
+                &hex(&recovery_public_key),
+            ],
+        );
+        let quoted = |name: &str| {
+            printed
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}: \"")))
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("no {name}: {printed}"))
+                .to_owned()
+        };
+        let (admin, credential, binding) = (
+            quoted("admin_id"),
+            quoted("credential_id"),
+            quoted("binding_id"),
+        );
+        let state = self
+            .recovery_state()
+            .await
+            .expect("a recovery state after the bootstrap");
+        assert!(
+            state.instance_id == instance_id
+                && state.bootstrap_closed
+                && state.recovery_public_key == recovery_public_key
+                && state.recovery_key_epoch == 1,
+            "the recovery state was not written as requested"
+        );
+        let events = self.events_after(mark).await;
+        assert_eq!(events.len(), 1, "the bootstrap's events: {events:?}");
+        assert_eq!(
+            (
+                events[0].action.as_str(),
+                events[0].actor.as_str(),
+                events[0].outcome.as_str()
+            ),
+            ("recovery_state.create", DEPLOYMENT_ACTOR, "success")
+        );
+        Bootstrapped {
+            printed,
+            admin,
+            credential,
+            binding,
+        }
     }
 
     /// `remote WORDS` as `leaf`, with every connection flag, then `flags`.

@@ -241,15 +241,14 @@ impl Fixture {
 }
 
 /// Runs `steps` in a transaction of its own and commits it, also after an
-/// error, so a refusal shows that the write's savepoint left nothing.
+/// error, so a refusal shows that the write's savepoint left nothing, once
+/// the transaction is found usable (`demo::helpers::committed`, so a write
+/// that failed outside its savepoint fails the test).
 pub(super) async fn committed<T>(
     pool: &PgPool,
     steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, AdminWriteError>,
 ) -> Result<T, AdminWriteError> {
-    let mut transaction = pool.begin().await.unwrap();
-    let result = steps(&mut transaction).await;
-    transaction.commit().await.unwrap();
-    result
+    crate::demo::helpers::committed(pool, steps).await
 }
 
 /// One enabled operator `admin` with the credential `crd_<admin>` (`key`)
