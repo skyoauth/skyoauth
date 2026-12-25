@@ -69,9 +69,9 @@ The journeys are Rust tests of the `pg` target of `skyoauth-scenarios`, in
 journey, today `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_5`,
 `demo::m1a_6`, `demo::m1a_8` and `demo::m1a_9`; layout §1.2, "Demo
 journeys"). Each drives
-the service libraries on fresh test databases (M1a-1 instead runs the
-built `skyoauth-operator` against the service's local socket and admin
-listener, and so needs `SKYOAUTH_OPERATOR_BIN`, the absolute path of the
+the service libraries on fresh test databases (M1a-1 and M1a-2 instead run
+the built `skyoauth-operator` against the service's local socket and admin
+listener, and so need `SKYOAUTH_OPERATOR_BIN`, the absolute path of the
 binary, and a role with `CREATEROLE`; M1a-4 and M1a-6 also the
 admin router's reads with an already-verified peer, M1a-5 also the service's
 deployment-local transport on a private socket, with raw JSON lines, and
@@ -826,7 +826,7 @@ published one (its id is `M1a`, but it is invented).
   e2e test and the sample transcript's render) plus, for each golden
   milestone, twice its video length in minutes plus 2, rounded up; with no
   golden milestone it is 15; with `m1a` (M1a-1, M1a-2, M1a-3, M1a-4, M1a-5,
-  M1a-6, M1a-8 and M1a-9) it is 65.
+  M1a-6, M1a-8 and M1a-9) it is 66.
   `workflows.test.mjs` computes the value from the committed golden
   directories (`expectedTimeoutMinutes`: the length of the stream as
   played with `--commit`) and fails until the workflow has it.

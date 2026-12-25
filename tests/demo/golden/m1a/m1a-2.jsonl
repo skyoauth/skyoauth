@@ -1,77 +1,96 @@
 {"step":0,"type":"chapter","text":"M1a-2: Two tenants, the same labels, crossed references"}
 {"step":1,"type":"caption","text":"Two tenants, the same labels: each object its own generated ID, each crossed reference refused"}
-{"step":2,"type":"note","text":"Captioned library calls, not the wire: no request goes through the admin listener"}
-{"step":3,"type":"caption","text":"Setup: two tenants, the bootstrapped instance, its egress allowlist, a trust_admin each"}
-{"step":4,"type":"command","text":"registry::test_support::create_tenant(name: \"example-a\"), (name: \"example-b\")"}
-{"step":5,"type":"output","text":"tenant A: ten_00000000000000000000000001\ntenant B: ten_00000000000000000000000002"}
-{"step":6,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
-{"step":7,"type":"output","text":"security_admin: adm_00000000000000000000000001\nrecovery key: the public key of recovery.test-key.json (its seed is never shown)\naudit chain intact, last sequence 1"}
-{"step":8,"type":"command","text":"admin::create_egress_entry(oidc_discovery, https://ci.example/.well-known/openid-configuration)"}
-{"step":9,"type":"output","text":"egress entry: egr_00000000000000000000000001, egress_allowlist_entry.create, outcome success_widening"}
-{"step":10,"type":"command","text":"registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of A, of B)"}
-{"step":11,"type":"output","text":"trust_admin of tenant A: adm_00000000000000000000000002\ntrust_admin of tenant B: adm_00000000000000000000000003\nwidening_second_approver: off (a widening grant write applies at once)"}
-{"step":12,"type":"caption","text":"Two audiences, by the instance security_admin: both named \"api\", each assigned to one tenant"}
-{"step":13,"type":"command","text":"admin::create_resource_server(\"api\", https://a.api.example), (\"api\", https://b.api.example)"}
-{"step":14,"type":"output","text":"tenant A's audience: rsrv_00000000000000000000000001, name api, https://a.api.example\ntenant B's audience: rsrv_00000000000000000000000002, name api, https://b.api.example\none name, two IDs; an audience is unique in the instance, so each tenant's is its own"}
-{"step":15,"type":"command","text":"admin::create_audience_tenant_assignment(A's api, tenant A only), (B's api, tenant B only)"}
-{"step":16,"type":"output","text":"tenant A: assignment asgn_00000000000000000000000001 of rsrv_00000000000000000000000001 only\ntenant B: assignment asgn_00000000000000000000000002 of rsrv_00000000000000000000000002 only"}
-{"step":17,"type":"caption","text":"The same names in both tenants, each written by its own trust_admin: every ID is generated"}
-{"step":18,"type":"command","text":"admin::create_workload_principal(tenant A, \"release-pipeline\"), (tenant B, \"release-pipeline\")"}
-{"step":19,"type":"output","text":"tenant A: wld_00000000000000000000000001\ntenant B: wld_00000000000000000000000002"}
-{"step":20,"type":"command","text":"admin::create_service_principal(tenant A, \"deploy-api\", A's api), (tenant B, \"deploy-api\", B's api)"}
-{"step":21,"type":"output","text":"tenant A: svc_00000000000000000000000001, audience rsrv_00000000000000000000000001\ntenant B: svc_00000000000000000000000002, audience rsrv_00000000000000000000000002"}
-{"step":22,"type":"command","text":"trust::submit_create_source(tenant A, \"ci\", oidc_discovery, on_demand_jwt), (tenant B, the same)"}
-{"step":23,"type":"output","text":"tenant A: tsrc_00000000000000000000000001\ntenant B: tsrc_00000000000000000000000002"}
-{"step":24,"type":"note","text":"This demo seeds bindings through the bare registry writer and skips the audited admin path"}
-{"step":25,"type":"command","text":"registry::test_support::create_principal_binding(tenant A, \"release-deploy\", release-pipeline on ci), (B, the same)"}
-{"step":26,"type":"output","text":"tenant A: bind_00000000000000000000000001, generic_production\ntenant B: bind_00000000000000000000000002, generic_production"}
-{"step":27,"type":"command","text":"admin::create_service_grant(tenant A, \"release-to-deploy\", delegation to deploy-api, its api), (B, the same)"}
-{"step":28,"type":"output","text":"tenant A: grnt_00000000000000000000000001, service_grant.create, outcome success_widening\ntenant B: grnt_00000000000000000000000002, service_grant.create, outcome success_widening\n5 names, 10 objects, 10 distinct generated IDs; no ID holds a name"}
-{"step":29,"type":"caption","text":"Each ID is found under its own tenant only; under the other, as an ID never written: not found"}
-{"step":30,"type":"command","text":"registry::get_principal, _service_identity, _trust_source, _principal_binding, _service_grant"}
-{"step":31,"type":"output","text":"tenant A's 5 IDs under tenant A: found; under tenant B: not found\ntenant B's 5 IDs under tenant B: found; under tenant A: not found\nan ID of each kind never written, under either tenant: not found"}
-{"step":32,"type":"caption","text":"A name is unique within its tenant only: a duplicate is refused, naming only the unique key"}
-{"step":33,"type":"command","text":"admin::create_workload_principal(tenant B, \"release-pipeline\"), a second time"}
-{"step":34,"type":"output","text":"refused: already exists principal_tenant_id_kind_name_key\nit names no tenant, ID or label; tenant A's own release-pipeline never blocked B's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
-{"step":35,"type":"caption","text":"Crossed references: tenant B's trust_admin names one of tenant A's objects in a tenant B write"}
-{"step":36,"type":"note","text":"Beside each, the same write naming an ID never written: the same error, value and text\nSo the refusal tells nothing about tenant A"}
-{"step":37,"type":"command","text":"admin::create_service_grant(tenant B, \"crossed\", actor: tenant A's release-pipeline), then actor: never written"}
-{"step":38,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000000000000000001\n  refused: invariant foreign_key service_grant_actor_principal_id_fkey\nnames an ID never written: wld_00000000000000000000000005\n  refused: invariant foreign_key service_grant_actor_principal_id_fkey, the same error"}
-{"step":39,"type":"command","text":"admin::create_service_grant(tenant B, \"crossed\", target: tenant A's deploy-api), then target: never written"}
-{"step":40,"type":"output","text":"names tenant A's deploy-api: svc_00000000000000000000000001\n  refused: invariant foreign_key service_grant_target_service_id_fkey\nnames an ID never written: svc_00000000000000000000000004\n  refused: invariant foreign_key service_grant_target_service_id_fkey, the same error"}
-{"step":41,"type":"command","text":"admin::create_service_grant(tenant B, \"crossed\", binding: tenant A's release-deploy), then binding: never written"}
-{"step":42,"type":"output","text":"names tenant A's release-deploy: bind_00000000000000000000000001\n  refused: invariant foreign_key service_grant_binding_binding_id_fkey\nnames an ID never written: bind_00000000000000000000000004\n  refused: invariant foreign_key service_grant_binding_binding_id_fkey, the same error"}
-{"step":43,"type":"command","text":"registry::test_support::create_principal_binding(tenant B, source: tenant A's ci), then never written"}
-{"step":44,"type":"output","text":"names tenant A's ci: tsrc_00000000000000000000000001\n  refused: invariant foreign_key principal_binding_trust_source_id_fkey\nnames an ID never written: tsrc_00000000000000000000000004\n  refused: invariant foreign_key principal_binding_trust_source_id_fkey, the same error"}
-{"step":45,"type":"command","text":"registry::test_support::create_principal_binding(tenant B, workload: tenant A's release-pipeline), then never written"}
-{"step":46,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000000000000000001\n  refused: invariant foreign_key principal_binding_workload_principal_id_fkey\nnames an ID never written: wld_00000000000000000000000005\n  refused: invariant foreign_key principal_binding_workload_principal_id_fkey, the same error\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
-{"step":47,"type":"caption","text":"A write addressed to tenant A's object through tenant B finds nothing, as an ID never written"}
-{"step":48,"type":"command","text":"admin::update_principal(tenant B, tenant A's release-pipeline, revision 1), then never written"}
-{"step":49,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000000000000000001\n  refused: not found\nnames an ID never written: wld_00000000000000000000000005\n  refused: not found, the same error\nat revision 2 as well: refused: not found, never a stale revision"}
-{"step":50,"type":"command","text":"admin::disable_service_grant(tenant B, tenant A's release-to-deploy, revision 1), then never written"}
-{"step":51,"type":"output","text":"names tenant A's release-to-deploy: grnt_00000000000000000000000001\n  refused: not found\nnames an ID never written: grnt_0000000000000000000000000a\n  refused: not found, the same error"}
-{"step":52,"type":"command","text":"admin::add_service_identity_resource_server(tenant B, tenant A's deploy-api, B's api), then never written"}
-{"step":53,"type":"output","text":"names tenant A's deploy-api: svc_00000000000000000000000001\n  refused: not found\nnames an ID never written: svc_00000000000000000000000004\n  refused: not found, the same error\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
-{"step":54,"type":"caption","text":"Tenant B's trust_admin writing in tenant A: one Unauthorized, as in a tenant never written"}
-{"step":55,"type":"command","text":"admin::create_workload_principal(tenant A, \"release-pipeline\") by B's trust_admin, then a tenant never written"}
-{"step":56,"type":"output","text":"names tenant A: ten_00000000000000000000000001\n  refused: unauthorized\nnames a tenant never written: ten_00000000000000000000000003\n  refused: unauthorized, the same error"}
-{"step":57,"type":"command","text":"admin::update_principal(tenant A, its release-pipeline) by B's trust_admin, then one never written"}
-{"step":58,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000000000000000001\n  refused: unauthorized\nnames an ID never written: wld_00000000000000000000000005\n  refused: unauthorized, the same error\nnot the not found of a write through tenant B: this key may not write in tenant A, whatever exists there\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
-{"step":59,"type":"caption","text":"Tenant A's audience: tenant B's trust_admin can neither write on it nor grant it"}
-{"step":60,"type":"command","text":"admin::create_resource_server(\"api\", https://a.api.example) by B's trust_admin, then an audience never registered"}
-{"step":61,"type":"output","text":"names tenant A's audience: https://a.api.example\n  refused: unauthorized\nnames an audience never registered: https://c.api.example\n  refused: unauthorized, the same error\ninstance authority: refused before the audience is looked up"}
-{"step":62,"type":"command","text":"admin::update_resource_server(tenant A's api, revision 1) by B's trust_admin, then never written"}
-{"step":63,"type":"output","text":"names tenant A's api: rsrv_00000000000000000000000001\n  refused: unauthorized\nnames an ID never written: rsrv_00000000000000000000000003\n  refused: unauthorized, the same error"}
-{"step":64,"type":"command","text":"admin::create_service_grant(tenant B, \"crossed\", direct, audience: A's api), then never written"}
-{"step":65,"type":"output","text":"names tenant A's api: rsrv_00000000000000000000000001\n  refused: invariant foreign_key service_grant_resource_server_assignment_fkey\nnames an ID never written: rsrv_00000000000000000000000003\n  refused: invariant foreign_key service_grant_resource_server_assignment_fkey, the same error"}
-{"step":66,"type":"command","text":"admin::create_service_principal(tenant B, \"audit-api\", audience: A's api), then never written"}
-{"step":67,"type":"output","text":"names tenant A's api: rsrv_00000000000000000000000001\n  refused: invariant foreign_key service_identity_resource_server_assignment_fkey\nnames an ID never written: rsrv_00000000000000000000000003\n  refused: invariant foreign_key service_identity_resource_server_assignment_fkey, the same error"}
-{"step":68,"type":"command","text":"admin::add_service_identity_resource_server(tenant B, B's deploy-api, A's api), then never written"}
-{"step":69,"type":"output","text":"names tenant A's api: rsrv_00000000000000000000000001\n  refused: invariant foreign_key service_identity_resource_server_assignment_fkey\nnames an ID never written: rsrv_00000000000000000000000003\n  refused: invariant foreign_key service_identity_resource_server_assignment_fkey, the same error\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
-{"step":70,"type":"caption","text":"Control: tenant A writes and grants on its own audience"}
-{"step":71,"type":"command","text":"admin::create_service_principal(tenant A, \"audit-api\", audience: A's api) by A's trust_admin"}
-{"step":72,"type":"output","text":"applied: svc_00000000000000000000000007, audience rsrv_00000000000000000000000001\n  service_identity.create, outcome success"}
-{"step":73,"type":"command","text":"admin::create_service_grant(tenant A, \"release-direct\", direct, audience: A's api) by A's trust_admin"}
-{"step":74,"type":"output","text":"applied: grnt_0000000000000000000000000d, audience rsrv_00000000000000000000000001\n  service_grant.create, outcome success_widening"}
-{"step":75,"type":"note","text":"Not shown: the exchange side (M2), export and reapply (not built), and the operation guards of A29\nNot driven here: the served form, through the admin listener"}
-{"step":76,"type":"caption","text":"The same names, distinct IDs; a crossed reference is refused as if the object were never written"}
+{"step":2,"type":"note","text":"operator: the built workstation CLI. Its commands are shown shortened, without --json, their\nconnection flags and some other flags and file contents, the main ones in a note. Of a refusal's\nlines the first is shown: the advice after it is left out\n(A, B) marks one command run for each tenant. ID stands for an ID printed above\nA refusal over the wire is forbidden, not_found or conflict: it does not say which rule refused"}
+{"step":3,"type":"caption","text":"Setup: the service starts, the first security_admin, then two tenants and their trust_admins"}
+{"step":4,"type":"command","text":"registry::mirror::sync(deployment), the call the server makes at start"}
+{"step":5,"type":"output","text":"instance_id: a new UUIDv7, random, so shown as ID\nwidening_second_approver: off: a widening write, acknowledged, applies at once"}
+{"step":6,"type":"note","text":"The recovery key is the public key of the committed TEST-ONLY recovery.test-key.json"}
+{"step":7,"type":"command","text":"operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor deployment/operator-ca --recovery-key HEX"}
+{"step":8,"type":"output","text":"security_admin: adm_0000000000000g000000000001\naudit chain intact, last sequence 2"}
+{"step":9,"type":"note","text":"--exact-destination https://ci.example/.well-known/openid-configuration"}
+{"step":10,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery --status enabled --acknowledge-widening"}
+{"step":11,"type":"output","text":"egress entry: egr_00000000000010000000000001, enabled"}
+{"step":12,"type":"command","text":"operator remote tenants create --name example-a --status enabled, then example-b"}
+{"step":13,"type":"output","text":"tenant A: ten_00000000000010000000000001\ntenant B: ten_00000000000010000000000002"}
+{"step":14,"type":"note","text":"Each trust_admin's certificate key: A's under deployment/operator-ca-2, B's under deployment/operator-ca\nAlso enroll --public-key key.der --trust-anchor-ref, operator-roles create --operator ID,\nand --acknowledge-widening on both"}
+{"step":15,"type":"command","text":"operator remote operators enroll, then operator-roles create --role trust_admin --tenant ID (A, B)"}
+{"step":16,"type":"output","text":"trust_admin of tenant A: adm_00000000000010000000000001\ntrust_admin of tenant B: adm_00000000000010000000000002"}
+{"step":17,"type":"caption","text":"Two audiences, by the security_admin: both named \"api\", each assigned to one tenant"}
+{"step":18,"type":"note","text":"server.json: name api, audience https://a.api.example (then b), profiles wif, scopes read"}
+{"step":19,"type":"command","text":"operator remote resource-servers create --body server.json (A's, B's)"}
+{"step":20,"type":"output","text":"tenant A's audience: rsrv_00000000000010000000000001, name api, https://a.api.example\ntenant B's audience: rsrv_00000000000010000000000002, name api, https://b.api.example\none name, two IDs; an audience is unique in the instance, so each tenant's is its own"}
+{"step":21,"type":"command","text":"operator remote tenant-assignments create --resource-server ID --body assignment.json (A's, B's)"}
+{"step":22,"type":"output","text":"tenant A: assignment asgn_00000000000010000000000001 of rsrv_00000000000010000000000001 only\ntenant B: assignment asgn_00000000000010000000000002 of rsrv_00000000000010000000000002 only"}
+{"step":23,"type":"caption","text":"The same names in both tenants, each written by its own trust_admin: every ID is generated"}
+{"step":24,"type":"command","text":"operator remote principals create --tenant ID --name release-pipeline --status enabled (A, B)"}
+{"step":25,"type":"output","text":"tenant A: wld_00000000000010000000000001\ntenant B: wld_00000000000010000000000002"}
+{"step":26,"type":"note","text":"service.json: name deploy-api, scopes read, the tenant's resource server"}
+{"step":27,"type":"command","text":"operator remote services create --tenant ID --body service.json (A, B)"}
+{"step":28,"type":"output","text":"tenant A: svc_00000000000010000000000001, audience rsrv_00000000000010000000000001\ntenant B: svc_00000000000010000000000002, audience rsrv_00000000000010000000000002"}
+{"step":29,"type":"note","text":"source.json: ci, oidc_discovery, on_demand_jwt, issuer https://ci.example, the same for both"}
+{"step":30,"type":"command","text":"operator remote trust-sources create --tenant ID --body source.json --acknowledge-widening (A, B)"}
+{"step":31,"type":"output","text":"tenant A: tsrc_00000000000010000000000001\ntenant B: tsrc_00000000000010000000000002"}
+{"step":32,"type":"note","text":"binding.json: release-deploy, the tenant's release-pipeline on its ci, sub pipeline:example/release"}
+{"step":33,"type":"command","text":"operator remote bindings create --tenant ID --body binding.json --acknowledge-widening (A, B)"}
+{"step":34,"type":"output","text":"tenant A: bind_00000000000010000000000001, generic_production\ntenant B: bind_00000000000010000000000002, generic_production"}
+{"step":35,"type":"note","text":"grant.json: release-to-deploy, delegation, release-pipeline to deploy-api, the tenant's binding and audience"}
+{"step":36,"type":"command","text":"operator remote grants create --tenant ID --body grant.json --acknowledge-widening (A, B)"}
+{"step":37,"type":"output","text":"tenant A: grnt_00000000000010000000000001\ntenant B: grnt_00000000000010000000000002\n5 names, 10 objects, 10 distinct generated IDs; no ID holds a name"}
+{"step":38,"type":"caption","text":"Each ID is read under its own tenant only; under the other, as an ID never written: not found"}
+{"step":39,"type":"command","text":"operator remote principals get, services get, trust-sources get, bindings get, grants get"}
+{"step":40,"type":"output","text":"tenant A's 5 IDs under tenant A: read, as written; under tenant B: not_found\ntenant B's 5 IDs under tenant B: read, as written; under tenant A: not_found\nan ID of each kind never written: not_found, the same bytes\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 27)"}
+{"step":41,"type":"caption","text":"A name is unique within its tenant only: a duplicate in one tenant is refused"}
+{"step":42,"type":"command","text":"operator remote principals create --tenant ID --name release-pipeline --status enabled (B, again)"}
+{"step":43,"type":"output","text":"operator: remote principals create: refused by the server: conflict\nthe line names no tenant, ID or label; tenant A's own release-pipeline never blocked B's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 27)"}
+{"step":44,"type":"caption","text":"Crossed references: tenant B's trust_admin names one of tenant A's objects in a tenant B write"}
+{"step":45,"type":"note","text":"crossed.json: a grant or binding named crossed, tenant B's own objects but for the one named\nThe direct grant tried later is crossed-direct: the control below takes the name crossed,\nand a taken name is a conflict too\nEvery bindings and grants create from here on also has --acknowledge-widening\nBeside each, the same command naming an ID never written: the same bytes\nSo the refusal tells nothing about tenant A"}
+{"step":46,"type":"command","text":"operator remote grants create --tenant ID --body crossed.json (actor: tenant A's release-pipeline)"}
+{"step":47,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000010000000000001\n  operator: remote grants create: refused by the server: conflict\nnames an ID never written: wld_0000000000004g000000000001\n  the same bytes"}
+{"step":48,"type":"command","text":"operator remote grants create --tenant ID --body crossed.json (target: tenant A's deploy-api)"}
+{"step":49,"type":"output","text":"names tenant A's deploy-api: svc_00000000000010000000000001\n  operator: remote grants create: refused by the server: conflict\nnames an ID never written: svc_0000000000004g000000000001\n  the same bytes"}
+{"step":50,"type":"command","text":"operator remote grants create --tenant ID --body crossed.json (binding: tenant A's release-deploy)"}
+{"step":51,"type":"output","text":"names tenant A's release-deploy: bind_00000000000010000000000001\n  operator: remote grants create: refused by the server: conflict\nnames an ID never written: bind_0000000000004g000000000001\n  the same bytes"}
+{"step":52,"type":"command","text":"operator remote bindings create --tenant ID --body crossed.json (source: tenant A's ci)"}
+{"step":53,"type":"output","text":"names tenant A's ci: tsrc_00000000000010000000000001\n  operator: remote bindings create: refused by the server: conflict\nnames an ID never written: tsrc_0000000000004g000000000001\n  the same bytes"}
+{"step":54,"type":"command","text":"operator remote bindings create --tenant ID --body crossed.json (workload: tenant A's release-pipeline)"}
+{"step":55,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000010000000000001\n  operator: remote bindings create: refused by the server: conflict\nnames an ID never written: wld_0000000000004g000000000001\n  the same bytes\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 27)"}
+{"step":56,"type":"caption","text":"Control: the same two writes, naming only tenant B's own objects, apply"}
+{"step":57,"type":"command","text":"operator remote bindings create --tenant ID --body crossed.json (all tenant B's)"}
+{"step":58,"type":"output","text":"applied: bind_00000000000010000000000007"}
+{"step":59,"type":"command","text":"operator remote grants create --tenant ID --body crossed.json (all tenant B's)"}
+{"step":60,"type":"output","text":"applied: grnt_00000000000010000000000009"}
+{"step":61,"type":"caption","text":"A write addressed to tenant A's object through tenant B finds nothing, as an ID never written"}
+{"step":62,"type":"note","text":"Also --name taken-over --status enabled; the first one is tried at revision 2 too"}
+{"step":63,"type":"command","text":"operator remote principals update --tenant ID (B) --principal ID (A's release-pipeline) --expected-revision 1"}
+{"step":64,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000010000000000001\n  operator: remote principals update: refused by the server: not_found\nnames an ID never written: wld_0000000000004g000000000001\n  the same bytes\nat revision 2 as well: not_found, never stale_revision"}
+{"step":65,"type":"command","text":"operator remote grants disable --tenant ID (B) --grant ID (A's release-to-deploy) --expected-revision 1"}
+{"step":66,"type":"output","text":"names tenant A's release-to-deploy: grnt_00000000000010000000000001\n  operator: remote grants disable: refused by the server: not_found\nnames an ID never written: grnt_0000000000004g000000000001\n  the same bytes"}
+{"step":67,"type":"note","text":"Also --expected-revision 1, on this command and on the later audiences add"}
+{"step":68,"type":"command","text":"operator remote services audiences add --tenant ID (B) --service ID (A's deploy-api) --resource-server ID (B's)"}
+{"step":69,"type":"output","text":"names tenant A's deploy-api: svc_00000000000010000000000001\n  operator: remote services audiences add: refused by the server: not_found\nnames an ID never written: svc_0000000000004g000000000001\n  the same bytes\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 29)"}
+{"step":70,"type":"caption","text":"Tenant B's trust_admin writing in tenant A: forbidden, as in a tenant never written"}
+{"step":71,"type":"command","text":"operator remote principals create --tenant ID (A) --name release-pipeline --status enabled, by B's trust_admin"}
+{"step":72,"type":"output","text":"names tenant A: ten_00000000000010000000000001\n  operator: remote principals create: refused by the server: forbidden\nnames a tenant never written: ten_0000000000004g000000000001\n  the same bytes"}
+{"step":73,"type":"command","text":"operator remote principals update --tenant ID (A) --principal ID (A's release-pipeline), by B's trust_admin"}
+{"step":74,"type":"output","text":"names tenant A's release-pipeline: wld_00000000000010000000000001\n  operator: remote principals update: refused by the server: forbidden\nnames an ID never written: wld_0000000000004g000000000001\n  the same bytes"}
+{"step":75,"type":"command","text":"operator remote grants disable --tenant ID (A) --grant ID (A's release-to-deploy) --expected-revision 1, by B's"}
+{"step":76,"type":"output","text":"names tenant A's release-to-deploy: grnt_00000000000010000000000001\n  operator: remote grants disable: refused by the server: forbidden\nnames an ID never written: grnt_0000000000004g000000000001\n  the same bytes\nnot the not_found of a write through tenant B: this key may not write in tenant A at all\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 29)"}
+{"step":77,"type":"caption","text":"Tenant A's audience: tenant B's trust_admin can neither write on it nor grant it"}
+{"step":78,"type":"command","text":"operator remote resource-servers create --body server.json (https://a.api.example), by B's trust_admin"}
+{"step":79,"type":"output","text":"names tenant A's audience: https://a.api.example\n  operator: remote resource-servers create: refused by the server: forbidden\nnames an audience never registered: https://c.api.example\n  the same bytes"}
+{"step":80,"type":"note","text":"server.json: name taken-over, the other members as before; also --expected-revision 1"}
+{"step":81,"type":"command","text":"operator remote resource-servers update --resource-server ID (A's), by B's trust_admin"}
+{"step":82,"type":"output","text":"names tenant A's api: rsrv_00000000000010000000000001\n  operator: remote resource-servers update: refused by the server: forbidden\nnames an ID never written: rsrv_0000000000004g000000000001\n  the same bytes"}
+{"step":83,"type":"command","text":"operator remote grants create --tenant ID (B) --body crossed.json (direct, audience: A's api)"}
+{"step":84,"type":"output","text":"names tenant A's api: rsrv_00000000000010000000000001\n  operator: remote grants create: refused by the server: conflict\nnames an ID never written: rsrv_0000000000004g000000000001\n  the same bytes"}
+{"step":85,"type":"command","text":"operator remote services create --tenant ID (B) --body service.json (audit-api, audience: A's api)"}
+{"step":86,"type":"output","text":"names tenant A's api: rsrv_00000000000010000000000001\n  operator: remote services create: refused by the server: conflict\nnames an ID never written: rsrv_0000000000004g000000000001\n  the same bytes"}
+{"step":87,"type":"command","text":"operator remote services audiences add --tenant ID (B) --service ID (B's) --resource-server ID (A's)"}
+{"step":88,"type":"output","text":"names tenant A's api: rsrv_00000000000010000000000001\n  operator: remote services audiences add: refused by the server: conflict\nnames an ID never written: rsrv_0000000000004g000000000001\n  the same bytes\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 29)"}
+{"step":89,"type":"caption","text":"Control: tenant A writes and grants on its own audience"}
+{"step":90,"type":"command","text":"operator remote services create --tenant ID (A) --body service.json (audit-api, audience: A's api)"}
+{"step":91,"type":"output","text":"applied: svc_00000000000010000000000005, audience rsrv_00000000000010000000000001"}
+{"step":92,"type":"command","text":"operator remote grants create --tenant ID (A) --body grant.json (release-direct, direct, A's api)"}
+{"step":93,"type":"output","text":"applied: grnt_0000000000001000000000000c, audience rsrv_00000000000010000000000001"}
+{"step":94,"type":"note","text":"Not shown: the exchange side (M2), export and reapply (not built), and the operation guards of A29"}
+{"step":95,"type":"caption","text":"The same names, distinct IDs; a crossed reference is refused as if the object were never written"}

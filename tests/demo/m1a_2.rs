@@ -1,88 +1,51 @@
 //! Demo journey M1a-2 (docs/proposals/demo-walkthroughs.md §1, M1a): two
-//! tenants, the same labels, crossed references. The viewer sees two
-//! tenants give their objects the same names and each object get its own
-//! generated ID; each write by one tenant's `trust_admin` that names the
-//! other tenant's object refused with the very error the same write gives
-//! for an ID never written, so the refusal tells nothing about the other
-//! tenant; and tenant B unable to write on or grant tenant A's audience,
-//! while tenant A writes and grants on it. It maps to A49, A29 and A43 (the
-//! write side; the exchange side is M2), as `security::a49`,
-//! `security::a29` and `security::a43` test them, with the same refusals:
-//! the audited writes of `skyoauth_service::admin` here, where those tests
-//! call the registry writers, and the bare binding writer, as
-//! `security::a29` does. It is a walk-through, not evidence: these tests
-//! are not scenario tests, no name in them matches `a\d\d_` and no stage
-//! lists them; A29's, A43's and A49's own tests stay the proof.
+//! tenants, the same labels, crossed references, over the wire. The viewer
+//! sees two tenants give their objects the same names and each object get
+//! its own generated ID; each write by one tenant's `trust_admin` that names
+//! the other tenant's object refused with the very bytes the same write
+//! gives for an ID never written, so the refusal tells nothing about the
+//! other tenant; and tenant B unable to write on or grant tenant A's
+//! audience, while tenant A writes and grants on it. It maps to A49, A29 and
+//! A43 (the write side; the exchange side is M2), as `security::a49`,
+//! `security::a29` and `security::a43` test them. It is a walk-through, not
+//! evidence: these tests are not scenario tests, no name in them matches
+//! `a\d\d_` and no stage lists them; A29's, A43's and A49's own tests stay
+//! the proof. A refusal over the wire is one of the codes `forbidden`,
+//! `not_found` and `conflict` and names no rule, so the journey does not
+//! show which rule refused: `security::a29` asserts each constraint by name.
 //!
-//! Library level, with captioned library calls as `command` records,
-//! against a fresh test database, with `widening_second_approver` off. This
-//! journey calls the library, not the admin router
-//! (`skyoauth_service::admin_http`):
+//! Against a fresh test database, served as the server serves it
+//! ([`Installation`]), with `widening_second_approver` off. Every row comes
+//! from the built `skyoauth-operator` (its `bootstrap` and `remote`
+//! commands) or from the service's start; no `psql`, no SQL and no registry
+//! writer. The commands are shown shortened and the binary as `operator`,
+//! as in `demo::m1a_1`.
 //!
-//! 1. the setup: two tenants (A and B) through the bare tenant writer (with a
-//!    fixed `secret_namespace`, not a generated one, IR-034), the instance
-//!    bootstrapped with the committed test recovery key (its public key;
-//!    the seed is never shown), the egress allowlist entry of the sources'
-//!    discovery document, and each tenant's `trust_admin` (the bare
-//!    writers, `demo::helpers::operator`);
+//! 1. the setup: the start, the bootstrapped `security_admin`, the egress
+//!    allowlist entry of the sources' discovery document, two tenants and
+//!    each tenant's `trust_admin`;
 //! 2. two audiences: two resource servers both named `api`, each assigned
-//!    to one tenant only, through the audited writes of the instance
-//!    `security_admin` (an audience is unique in the instance, so each
+//!    to one tenant only (an audience is unique in the instance, so each
 //!    tenant's is its own);
 //! 3. the same names in both tenants, each written by its own tenant's
 //!    `trust_admin`: a workload `release-pipeline`, a service `deploy-api`
 //!    on its tenant's audience, a source `ci`, a binding `release-deploy`
-//!    (seeded through the bare registry writer, not the audited path) and a
-//!    grant `release-to-deploy`; ten objects, ten distinct generated IDs,
-//!    none a name;
-//! 4. each ID is found under its own tenant only: under the other tenant
-//!    it is `NotFound`, as an ID of its kind never written;
-//! 5. a duplicate name within one tenant is refused naming only the unique
-//!    key, no tenant, ID or label (the other tenant's same name never
-//!    blocked it);
-//! 6. crossed references (A29): tenant B's grant write naming tenant A's
-//!    workload as its actor, tenant A's service as its target or tenant
-//!    A's binding, and tenant B's binding naming tenant A's source or
-//!    workload, are each refused by their `0004` composite foreign key,
-//!    the same error, value and text, as the same write naming an ID never
-//!    written;
-//! 7. a write addressed to tenant A's object through tenant B (A49's
-//!    probe): a principal update at its revision and at another, a grant
-//!    disable and an audience added to a service identity, each the
-//!    `NotFound` of an ID never written;
-//! 8. tenant B's `trust_admin` writing in tenant A: one `Unauthorized`, a
-//!    different error from the `NotFound` of step 7, but the same for
-//!    tenant A as for a tenant never written, and for tenant A's principal
-//!    as for one never written;
-//! 9. tenant A's audience (A43's write side): tenant B's `trust_admin`
-//!    registering it again or updating its resource server is the one
-//!    `Unauthorized` an audience never registered or a resource server
-//!    never written gives; tenant B's grant, service principal and service
-//!    audience naming it are each refused by the assignment foreign key, as
-//!    for a resource server never written; tenant A's own service and grant
-//!    on it apply (the control).
-//!
-//! After each class of denial, [`unchanged_line`] (`demo::helpers`, as
-//! every helper this journey shares with others) reads every table and the
-//! audit chain back against the ledger taken before it
-//! ([`crate::security::ledger`]) and fails the journey if anything
-//! changed. Every transaction is committed whatever the call returned, so a
-//! savepoint's leftovers would show, and is first checked to be usable, not
-//! aborted, so a write that failed outside its savepoint fails the journey
-//! (`demo::helpers::committed`).
+//!    and a grant `release-to-deploy`; ten objects, ten distinct generated
+//!    IDs, none holding a name;
+//! 4. to 9. the reads and refusals of [`super::m1a_2_denials`], and tenant
+//!    A's control writes on its own audience.
 //!
 //! The journey asserts every outcome as it goes, so it fails, whatever its
-//! golden says, if two objects share an ID or an ID is a name, if an ID is
-//! found under the other tenant, if a crossed reference is accepted or
-//! refused otherwise than the same write naming an ID never written (its
-//! `Debug` and its `Display` are compared), if a refusal names a tenant, an
-//! ID or a label, if a control does not apply, or if a denial writes
-//! anything.
+//! golden says, if a write does not apply, writes other values than
+//! requested or appends other audit events than its own, if two objects
+//! share an ID or an ID holds a name, or as [`super::m1a_2_denials`] says.
 //!
-//! Every ID comes from one `SequentialIds` (seed 0) and every time from
-//! the fixed clock [`at`], so two runs give the same transcript
-//! ([`two_runs_give_byte_identical_transcripts`]); the golden test
-//! ([`the_transcript_matches_its_golden`]) compares with
+//! The IDs are the service's, from `SequentialIds` given to the mirror, the
+//! socket and the listener, and their clocks are fixed, so two runs give the
+//! same transcript ([`two_runs_give_byte_identical_transcripts`]); the one
+//! random value, the `instance_id` the start generates, is shown as `ID`,
+//! and no time, path, address or tenant `secret_namespace` is shown. The
+//! golden test ([`the_transcript_matches_its_golden`]) compares with
 //! `tests/demo/golden/m1a/m1a-2.jsonl` (`runner::finish`).
 //!
 //! Not shown: the exchange side (M2: a proof from one tenant's source with
@@ -91,41 +54,21 @@
 //! `administrative_operation` (A29: an approve, an audit event or a
 //! revocation naming another tenant's operation), which only the
 //! registry's test-support operation insert reaches, the second-approver
-//! flow refusing another tenant's operation as not found first; and the
-//! served form, through the admin listener and its routes (this journey
-//! calls the library).
+//! flow refusing another tenant's operation as not found first.
 
 use std::collections::BTreeSet;
-use std::fmt::{Debug, Display};
-use std::time::SystemTime;
 
-use skyoauth_scenarios::pg::TestDb;
-use skyoauth_service::admin::{
-    self, AdminRequest, AdminWriteError, AssignmentCreate, EgressEntryCreate, GrantCreate,
-    PrincipalCreate, ResourceServerCreate, ServiceCreate,
-};
-use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
-use skyoauth_service::operation::{Gated, Submission};
-use skyoauth_service::persistence::{
-    PgPool,
-    registry::{
-        self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose, GrantMode,
-        InvariantKind, JsonObject, NewTenant, PrincipalPatch, Profile, RegistryError,
-        ResourceServerChanges, Status, TrustSourceKind, bootstrap_instance,
-    },
-};
-use skyoauth_service::trust::submit_create_source;
-use sqlx::Acquire;
+use serde_json::{Value, json};
 
-use super::helpers::{
-    TRUST_ANCHOR, at, binding_input, committed, grant_input, new_id, operator, request, strings,
-    unchanged_line, usable,
+use super::helpers::PIPELINE_SUB;
+use super::installation::{
+    Installation, SECURITY_ADMIN, TRUST_ADMIN, assert_written, security_admin_actor, text,
 };
-use super::m1a_9::{on_demand_source, test_recovery_public_key};
+use super::m1a_2_denials;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{audit_head, ledger};
-use crate::security::wire_fixture::key;
+use crate::security::ledger::audit_head;
+use crate::security::tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF};
 
 /// The journey's ids and title (§6.1, §6.2).
 pub(super) static JOURNEY: Journey = Journey {
@@ -134,426 +77,288 @@ pub(super) static JOURNEY: Journey = Journey {
     title: "Two tenants, the same labels, crossed references",
 };
 
-/// The instance's ID, a UUIDv7 (IR-057); not shown.
-const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000002";
-/// The seeds of the operators' keys (`security::wire_fixture::key`): the
-/// bootstrapped `security_admin` and the two tenants' `trust_admin`s.
-const FIRST: u8 = 0x21;
-const TRUST_A: u8 = 0x22;
-const TRUST_B: u8 = 0x23;
+/// The TLS fixture leaf of tenant B's `trust_admin`, under `client_ca`
+/// (tenant A's is [`TRUST_ADMIN`], under `client_ca_2`).
+const TRUST_ADMIN_B: &str = "client_p256";
 /// The names both tenants give their objects.
-const WORKLOAD: &str = "release-pipeline";
-const SERVICE: &str = "deploy-api";
-const BINDING: &str = "release-deploy";
-const GRANT: &str = "release-to-deploy";
+pub(super) const WORKLOAD: &str = "release-pipeline";
+pub(super) const SERVICE: &str = "deploy-api";
+pub(super) const BINDING: &str = "release-deploy";
+pub(super) const GRANT: &str = "release-to-deploy";
+const SOURCE: &str = "ci";
 /// The name both resource servers share.
-const SERVER_NAME: &str = "api";
-/// An audience no resource server has.
-const UNREGISTERED_AUDIENCE: &str = "https://c.api.example";
+pub(super) const SERVER_NAME: &str = "api";
+/// The sources' issuer, discovery document and accepted audience.
+const ISSUER: &str = "https://ci.example";
+const DISCOVERY: &str = "https://ci.example/.well-known/openid-configuration";
+const SOURCE_AUDIENCE: &str = "https://api.example";
 
-/// One tenant as the journey built it: its ID, its `trust_admin`'s key, its
+/// One tenant as the journey built it: its ID, its `trust_admin`, its
 /// audience (the resource server assigned to it alone) and its objects,
 /// which the other tenant's have the names of.
-#[derive(Default)]
-struct Side {
+pub(super) struct Side {
     /// `A` or `B`, as the captions name it.
-    label: &'static str,
-    id: String,
-    key: String,
-    audience: String,
-    workload: String,
-    service: String,
-    source: String,
-    binding: String,
-    grant: String,
+    pub(super) label: &'static str,
+    pub(super) id: String,
+    /// The `trust_admin`'s TLS leaf and its audit `actor`.
+    pub(super) leaf: &'static str,
+    actor: String,
+    pub(super) audience_url: &'static str,
+    pub(super) audience: String,
+    /// The objects as their writes answered them: the workload principal,
+    /// the service identity, the source, the binding and the grant.
+    pub(super) objects: Vec<Value>,
 }
 
 impl Side {
-    /// An admin write's request by this tenant's `trust_admin`, at `now`.
-    fn request<'a>(&'a self, ids: &'a SequentialIds, now: SystemTime) -> AdminRequest<'a> {
-        request(&self.key, ids, now)
-    }
-}
-
-/// A refusal as the transcript shows it, with its `Debug` and `Display`,
-/// which two refusals must share to be the same error.
-#[derive(Debug, PartialEq, Eq)]
-struct Refused {
-    shown: String,
-    debug: String,
-    display: String,
-}
-
-impl Refused {
-    /// `result`'s refusal; panics if it was accepted.
-    #[track_caller]
-    fn of<T, E: Debug + Display>(
-        what: &str,
-        result: Result<T, E>,
-        shown: fn(&E) -> String,
-    ) -> Self {
-        match result {
-            Ok(_) => panic!("{what}: accepted"),
-            Err(err) => Self {
-                shown: shown(&err),
-                debug: format!("{err:?}"),
-                display: err.to_string(),
-            },
-        }
+    fn id_of(&self, at: usize) -> &str {
+        text(&self.objects[at], "id")
     }
 
-    /// An admin write's refusal.
-    #[track_caller]
-    fn admin<T>(what: &str, result: Result<T, AdminWriteError>) -> Self {
-        Self::of(what, result, admin_refusal)
+    pub(super) fn workload(&self) -> &str {
+        self.id_of(0)
     }
 
-    /// A registry call's refusal.
-    #[track_caller]
-    fn registry<T>(what: &str, result: Result<T, RegistryError>) -> Self {
-        Self::of(what, result, registry_refusal)
+    pub(super) fn service(&self) -> &str {
+        self.id_of(1)
     }
-}
 
-/// An admin write's error as a transcript shows it.
-fn admin_refusal(err: &AdminWriteError) -> String {
-    match err {
-        AdminWriteError::Unauthorized => "refused: unauthorized".into(),
-        AdminWriteError::Registry(err) => registry_refusal(err),
-        _ => "refused: another write error".into(),
+    pub(super) fn source(&self) -> &str {
+        self.id_of(2)
     }
-}
 
-/// A registry error as a transcript shows it: the variant, and the
-/// constraint where it names one.
-fn registry_refusal(err: &RegistryError) -> String {
-    match err {
-        RegistryError::NotFound => "refused: not found".into(),
-        RegistryError::StaleRevision => "refused: stale revision".into(),
-        RegistryError::AlreadyExists { constraint } => {
-            format!("refused: already exists {constraint}")
-        }
-        RegistryError::Invariant {
-            kind: InvariantKind::ForeignKey,
-            constraint: Some(constraint),
-        } => format!("refused: invariant foreign_key {constraint}"),
-        _ => "refused: another registry error".into(),
+    pub(super) fn binding(&self) -> &str {
+        self.id_of(3)
     }
-}
 
-/// The lines of one denial and of its twin: the same call naming what does
-/// not exist. Asserts that the denial is `expected` and that the twin is
-/// the very same error (its `Debug` and its `Display`).
-#[track_caller]
-fn denial_lines(
-    what: &str,
-    (named, denied): (String, Refused),
-    (twin, twin_denied): (String, Refused),
-    expected: &str,
-) -> Vec<String> {
-    assert!(
-        denied.shown == expected,
-        "{what}: {}, where {expected} was expected",
-        denied.shown
-    );
-    assert!(
-        denied == twin_denied,
-        "{what}: {denied:?}, but the twin naming what does not exist gives {twin_denied:?}"
-    );
-    vec![
-        format!("names {named}"),
-        format!("  {}", denied.shown),
-        format!("names {twin}"),
-        format!("  {}, the same error", twin_denied.shown),
-    ]
-}
+    pub(super) fn grant(&self) -> &str {
+        self.id_of(4)
+    }
 
-/// The grant write of `new` by `side`'s `trust_admin` in `tenant`,
-/// acknowledged as widening, in a committed transaction. The gate is off,
-/// so a create that is not refused applies at once.
-async fn grant_write(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    side: &Side,
-    tenant: &str,
-    new: &GrantCreate,
-    now: SystemTime,
-) -> Result<admin::Audited<registry::ServiceGrant>, AdminWriteError> {
-    let request = side.request(ids, now);
-    committed(pool, async |tx| {
-        admin::create_service_grant(tx, &request, tenant, new, true).await
-    })
-    .await
-    .map(|gated| match gated {
-        Gated::Applied(audited) => audited,
-        Gated::Pending(pending) => panic!("the grant went pending: {pending:?}"),
-    })
-}
-
-/// The service principal write `name` on `audience` by `side`'s
-/// `trust_admin` in its tenant, in a committed transaction.
-async fn service_write(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    side: &Side,
-    name: &str,
-    audience: &str,
-    now: SystemTime,
-) -> Result<admin::ServiceCreated, AdminWriteError> {
-    let request = side.request(ids, now);
-    let new = ServiceCreate {
-        name: name.into(),
-        max_scopes: strings(&["read"]),
-        max_resource_constraints: JsonObject::new(),
-        resource_server_ids: vec![audience.into()],
-        status: Status::Enabled,
-    };
-    committed(pool, async |tx| {
-        admin::create_service_principal(tx, &request, &side.id, &new).await
-    })
-    .await
-}
-
-/// The workload principal write `name` by `side`'s `trust_admin` in
-/// `tenant`, in a committed transaction.
-async fn workload_write(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    side: &Side,
-    tenant: &str,
-    now: SystemTime,
-) -> Result<admin::Audited<registry::Principal>, AdminWriteError> {
-    let request = side.request(ids, now);
-    let new = PrincipalCreate {
-        name: WORKLOAD.into(),
-        status: Status::Enabled,
-    };
-    committed(pool, async |tx| {
-        admin::create_workload_principal(tx, &request, tenant, &new).await
-    })
-    .await
-}
-
-/// The rename of the principal `id` of `tenant` at `revision` by `side`'s
-/// `trust_admin`, in a committed transaction.
-async fn rename_write(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    side: &Side,
-    (tenant, id, revision): (&str, &str, i64),
-    now: SystemTime,
-) -> Result<admin::Audited<registry::Principal>, AdminWriteError> {
-    let request = side.request(ids, now);
-    let patch = PrincipalPatch {
-        name: Some("taken-over".into()),
-        status: None,
-    };
-    committed(pool, async |tx| {
-        admin::update_principal(tx, &request, tenant, id, revision, &patch).await
-    })
-    .await
-}
-
-/// The addition of `audience` to the service identity `service` of
-/// `side`'s tenant at revision 1, by its `trust_admin`, in a committed
-/// transaction.
-async fn add_audience_write(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    side: &Side,
-    service: &str,
-    audience: &str,
-    now: SystemTime,
-) -> Result<admin::Audited<registry::ServiceIdentity>, AdminWriteError> {
-    let request = side.request(ids, now);
-    committed(pool, async |tx| {
-        admin::add_service_identity_resource_server(tx, &request, &side.id, service, 1, audience)
+    /// The `trust_admin`'s write `words` with `flags`, applied, with exactly
+    /// `events`.
+    pub(super) async fn created<const N: usize>(
+        &self,
+        installation: &mut Installation,
+        words: [&str; N],
+        flags: &[&str],
+        events: &[(&str, &str)],
+    ) -> Value {
+        installation
+            .created(self.leaf, words, flags, &self.actor, events)
             .await
+    }
+}
+
+/// The body of a service create.
+pub(super) fn service_body(name: &str, audience: &str) -> Value {
+    json!({
+        "name": name, "max_scopes": ["read"], "max_resource_constraints": {},
+        "resource_server_ids": [audience], "status": "enabled",
     })
-    .await
 }
 
-/// What a read found, as a transcript shows it.
-fn read_outcome<T>(result: &Result<T, RegistryError>) -> String {
-    match result {
-        Ok(_) => "found".into(),
-        Err(RegistryError::NotFound) => "not found".into(),
-        Err(_) => "another registry error".into(),
-    }
+/// The body of a binding create: the pipeline's `sub`.
+pub(super) fn binding_body(name: &str, source: &str, workload: &str) -> Value {
+    json!({
+        "name": name, "trust_source_id": source, "profile": "generic_production",
+        "claim_match_policy": {"sub": PIPELINE_SUB}, "workload_principal_id": workload,
+        "status": "enabled",
+    })
 }
 
-/// The reads of `ids` (a principal, a service identity, a source, a
-/// binding and a grant, in that order) under `tenant`, as
-/// [`read_outcome`] shows each.
-async fn reads(pool: &PgPool, tenant: &str, ids: [&str; 5]) -> Vec<String> {
-    let [workload, service, source, binding, grant] = ids;
-    vec![
-        read_outcome(&registry::get_principal(pool, tenant, workload).await),
-        read_outcome(&registry::get_service_identity(pool, tenant, service).await),
-        read_outcome(&registry::get_trust_source(pool, tenant, source).await),
-        read_outcome(&registry::get_principal_binding(pool, tenant, binding).await),
-        read_outcome(&registry::get_service_grant(pool, tenant, grant).await),
-    ]
+/// The body of a grant create of `actor`, a delegation to `target` or, with
+/// none, direct.
+pub(super) fn grant_body(
+    name: &str,
+    actor: &str,
+    target: Option<&str>,
+    binding: &str,
+    audience: &str,
+) -> Value {
+    json!({
+        "name": name, "actor_principal_id": actor, "target_service_id": target,
+        "mode": if target.is_some() { "delegation" } else { "direct" }, "scopes": ["read"],
+        "default_scopes": ["read"], "resource_constraints": {}, "max_ttl": 300,
+        "valid_until": null, "status": "enabled", "activation_state": "not_required",
+        "allowed_binding_ids": [binding], "resource_server_ids": [audience],
+    })
 }
 
-/// The one outcome every read of `outcomes` had; panics unless they all
-/// had `expected`.
-#[track_caller]
-fn one_outcome(what: &str, outcomes: &[String], expected: &str) -> String {
-    let distinct: BTreeSet<&str> = outcomes.iter().map(String::as_str).collect();
-    assert!(
-        distinct.len() == 1 && distinct.contains(expected),
-        "{what}: {outcomes:?}, where {expected} was expected of each"
-    );
-    expected.into()
-}
-
-/// Runs the journey on `pool` (a fresh test database) and returns its
-/// transcript. Panics on any outcome the journey does not expect.
-async fn journey(pool: &PgPool) -> Transcript {
-    let ids = SequentialIds::new();
-    let mut t = Transcript::new(&JOURNEY);
-    t.caption("Two tenants, the same labels: each object its own generated ID, each crossed reference refused");
-    t.note("Captioned library calls, not the wire: no request goes through the admin listener");
-
-    // 1. The setup.
+/// The setup, the audiences and the same names in both tenants: the two
+/// sides.
+async fn provision(installation: &mut Installation, t: &mut Transcript) -> [Side; 2] {
     t.caption(
-        "Setup: two tenants, the bootstrapped instance, its egress allowlist, a trust_admin each",
+        "Setup: the service starts, the first security_admin, then two tenants and their trust_admins",
     );
-    t.command("registry::test_support::create_tenant(name: \"example-a\"), (name: \"example-b\")");
-    let mut sides = Vec::new();
-    for (label, name, seed) in [("A", "example-a", TRUST_A), ("B", "example-b", TRUST_B)] {
-        let id = new_id(&ids, IdKind::Tenant);
-        registry::test_support::create_tenant(
-            pool,
-            &NewTenant {
-                id: id.clone(),
-                name: name.into(),
-                secret_namespace: format!("ns_{name}"),
-                status: Status::Enabled,
-            },
-        )
-        .await
-        .unwrap();
-        sides.push(Side {
-            label,
-            id,
-            key: key(seed),
-            ..Side::default()
-        });
-    }
+    t.command("registry::mirror::sync(deployment), the call the server makes at start");
+    installation.start().await;
+    let policy = installation.policy().await;
+    assert!(!policy.widening_second_approver && !policy.single_actor_mode);
     t.output(&[
-        format!("tenant A: {}", sides[0].id),
-        format!("tenant B: {}", sides[1].id),
+        "instance_id: a new UUIDv7, random, so shown as ID",
+        "widening_second_approver: off: a widening write, acknowledged, applies at once",
     ]);
 
-    let (first, first_credential, first_binding, bootstrap_event) = (
-        new_id(&ids, IdKind::AdminIdentity),
-        new_id(&ids, IdKind::AdminCredential),
-        new_id(&ids, IdKind::AdminRoleBinding),
-        new_id(&ids, IdKind::AuditEvent),
-    );
-    t.command("registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")");
-    let first_key = key(FIRST);
-    let recovery_public_key = test_recovery_public_key();
-    let mut transaction = pool.begin().await.unwrap();
-    bootstrap_instance(
-        &mut transaction,
-        &BootstrapRequest {
-            instance_id: INSTANCE_ID,
-            admin_id: &first,
-            credential_id: &first_credential,
-            public_identity: &first_key,
-            trust_anchor_ref: TRUST_ANCHOR,
-            binding_id: &first_binding,
-            recovery_public_key: &recovery_public_key,
-            audit_event_id: &bootstrap_event,
-            now: at(0),
-        },
-    )
-    .await
-    .unwrap();
-    transaction.commit().await.unwrap();
+    t.note("The recovery key is the public key of the committed TEST-ONLY recovery.test-key.json");
+    t.command(format!(
+        "operator bootstrap --instance-id ID --credential-spki sec.der --trust-anchor {CLIENT_CA_REF} --recovery-key HEX"
+    ));
+    let bootstrapped = installation.bootstrap().await;
+    let first = bootstrapped.admin;
+    let head = audit_head(installation.pool()).await;
+    assert_eq!(head, installation.asserted_events());
     t.output(&[
         format!("security_admin: {first}"),
-        "recovery key: the public key of recovery.test-key.json (its seed is never shown)".into(),
-        format!(
-            "audit chain intact, last sequence {}",
-            count(audit_head(pool).await)
-        ),
+        format!("audit chain intact, last sequence {}", count(head)),
     ]);
-    let first_request = |now| request(&first_key, &ids, now);
+    let sec = security_admin_actor(&first);
 
-    // Both tenants' sources are the shared builder's: its discovery document
-    // is the egress entry's destination.
-    let discovery = on_demand_source(&sides[0].id, String::new())
-        .discovery_url
-        .expect("the source's discovery document");
-    t.command(format!(
-        "admin::create_egress_entry(oidc_discovery, {discovery})"
-    ));
-    let request = first_request(at(1));
-    let new = EgressEntryCreate {
-        purpose: EgressPurpose::OidcDiscovery,
-        exact_destination: discovery.clone(),
-        status: Status::Enabled,
-    };
-    let outcome = committed(pool, async |tx| {
-        admin::create_egress_entry(tx, &request, &new, true).await
-    })
-    .await;
-    // The gate is off: the create applies at once.
-    let entry = match outcome {
-        Ok(Gated::Applied(entry)) => entry,
-        other => panic!("the egress entry: {other:?}"),
-    };
-    t.output(&[format!(
-        "egress entry: {}, {}, outcome {}",
-        entry.row.id, entry.event.action, entry.event.outcome
-    )]);
+    t.note(format!("--exact-destination {DISCOVERY}"));
+    t.command(
+        "operator remote egress-allowlist create --purpose oidc_discovery --status enabled --acknowledge-widening",
+    );
+    let entry = installation
+        .created(
+            SECURITY_ADMIN,
+            ["egress-allowlist", "create"],
+            &[
+                "--purpose",
+                "oidc_discovery",
+                "--exact-destination",
+                DISCOVERY,
+                "--status",
+                "enabled",
+                "--acknowledge-widening",
+            ],
+            &sec,
+            &[("egress_allowlist_entry.create", "success_widening")],
+        )
+        .await;
+    t.output(&[format!("egress entry: {}, enabled", text(&entry, "id"))]);
 
-    t.command("registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of A, of B)");
-    let mut lines = Vec::new();
-    for (side, seed) in sides.iter().zip([TRUST_A, TRUST_B]) {
-        let (admin_id, _, _) =
-            operator(pool, &ids, seed, AdminRole::TrustAdmin, Some(&side.id)).await;
-        lines.push(format!("trust_admin of tenant {}: {admin_id}", side.label));
+    t.command("operator remote tenants create --name example-a --status enabled, then example-b");
+    let mut tenants = Vec::new();
+    for name in ["example-a", "example-b"] {
+        let tenant = installation
+            .created(
+                SECURITY_ADMIN,
+                ["tenants", "create"],
+                &["--name", name, "--status", "enabled"],
+                &sec,
+                &[("tenant.create", "success")],
+            )
+            .await;
+        assert_written(name, &tenant, &json!({"name": name, "status": "enabled"}));
+        tenants.push(text(&tenant, "id").to_owned());
     }
-    let policy = registry::get_instance_security_policy(pool).await.unwrap();
-    assert!(!policy.widening_second_approver && !policy.single_actor_mode);
-    lines.push("widening_second_approver: off (a widening grant write applies at once)".into());
+    t.output(&[
+        format!("tenant A: {}", tenants[0]),
+        format!("tenant B: {}", tenants[1]),
+    ]);
+
+    t.note(format!(
+        "Each trust_admin's certificate key: A's under {CLIENT_CA_2_REF}, B's under {CLIENT_CA_REF}\n\
+         Also enroll --public-key key.der --trust-anchor-ref, operator-roles create --operator ID,\n\
+         and --acknowledge-widening on both"
+    ));
+    t.command("operator remote operators enroll, then operator-roles create --role trust_admin --tenant ID (A, B)");
+    let mut sides = Vec::new();
+    let mut lines = Vec::new();
+    for (tenant, (label, leaf, anchor, audience_url)) in tenants.into_iter().zip([
+        ("A", TRUST_ADMIN, CLIENT_CA_2_REF, "https://a.api.example"),
+        ("B", TRUST_ADMIN_B, CLIENT_CA_REF, "https://b.api.example"),
+    ]) {
+        let key_file = installation.key_file(leaf);
+        let enrolled = installation
+            .created(
+                SECURITY_ADMIN,
+                ["operators", "enroll"],
+                &[
+                    "--public-key",
+                    &key_file,
+                    "--trust-anchor-ref",
+                    anchor,
+                    "--acknowledge-widening",
+                ],
+                &sec,
+                &[
+                    ("admin_identity.create", "success_widening"),
+                    ("admin_credential.create", "success_widening"),
+                ],
+            )
+            .await;
+        let admin = text(&enrolled["operator"], "id").to_owned();
+        assert_eq!(
+            text(&enrolled["credential"], "public_identity"),
+            installation.identity(leaf)
+        );
+        let binding = installation
+            .created(
+                SECURITY_ADMIN,
+                ["operator-roles", "create"],
+                &[
+                    "--operator",
+                    &admin,
+                    "--role",
+                    "trust_admin",
+                    "--tenant",
+                    &tenant,
+                    "--acknowledge-widening",
+                ],
+                &sec,
+                &[("admin_role_binding.create", "success_widening")],
+            )
+            .await;
+        assert_written(
+            "the role binding",
+            &binding,
+            &json!({"admin_id": admin, "role": "trust_admin", "tenant_id": tenant,
+                    "status": "enabled"}),
+        );
+        lines.push(format!("trust_admin of tenant {label}: {admin}"));
+        sides.push(Side {
+            label,
+            id: tenant,
+            leaf,
+            actor: security_admin_actor(&admin),
+            audience_url,
+            audience: String::new(),
+            objects: Vec::new(),
+        });
+    }
     t.output(&lines);
 
-    // 2. Two audiences, one per tenant.
-    t.caption("Two audiences, by the instance security_admin: both named \"api\", each assigned to one tenant");
-    t.command(
-        "admin::create_resource_server(\"api\", https://a.api.example), (\"api\", https://b.api.example)",
+    // Two audiences, one per tenant.
+    t.caption(
+        "Two audiences, by the security_admin: both named \"api\", each assigned to one tenant",
     );
+    t.note(format!(
+        "server.json: name {SERVER_NAME}, audience https://a.api.example (then b), profiles wif, scopes read"
+    ));
+    t.command("operator remote resource-servers create --body server.json (A's, B's)");
     let mut lines = Vec::new();
-    for (side, audience) in sides
-        .iter_mut()
-        .zip(["https://a.api.example", "https://b.api.example"])
-    {
-        let request = first_request(at(2));
-        let new = ResourceServerCreate {
-            audience: audience.into(),
-            name: SERVER_NAME.into(),
-            allowed_profiles: vec![Profile::Wif],
-            scopes: strings(&["read"]),
-            constraint_versions: vec![],
-            status: Status::Enabled,
-        };
-        let server = committed(pool, async |tx| {
-            admin::create_resource_server(tx, &request, &new).await
-        })
-        .await
-        .unwrap_or_else(|err| panic!("the resource server {audience}: {err:?}"));
-        assert!(server.row.name == SERVER_NAME && server.row.audience == audience);
+    for side in &mut sides {
+        let body = json!({
+            "audience": side.audience_url, "name": SERVER_NAME, "allowed_profiles": ["wif"],
+            "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+        });
+        let file = installation.body_file("server.json", &body);
+        let server = installation
+            .created(
+                SECURITY_ADMIN,
+                ["resource-servers", "create"],
+                &["--body", &file],
+                &sec,
+                &[("resource_server.create", "success")],
+            )
+            .await;
+        assert_written("the resource server", &server, &body);
+        side.audience = text(&server, "id").to_owned();
         lines.push(format!(
-            "tenant {}'s audience: {}, name {}, {}",
-            side.label, server.row.id, server.row.name, server.row.audience
+            "tenant {}'s audience: {}, name {SERVER_NAME}, {}",
+            side.label, side.audience, side.audience_url
         ));
-        side.audience = server.row.id;
     }
     assert!(sides[0].audience != sides[1].audience);
     lines.push(
@@ -562,176 +367,210 @@ async fn journey(pool: &PgPool) -> Transcript {
     );
     t.output(&lines);
 
-    t.command("admin::create_audience_tenant_assignment(A's api, tenant A only), (B's api, tenant B only)");
+    t.command("operator remote tenant-assignments create --resource-server ID --body assignment.json (A's, B's)");
     let mut lines = Vec::new();
     for side in &sides {
-        let request = first_request(at(3));
-        let new = AssignmentCreate {
-            resource_server_id: side.audience.clone(),
-            tenant_id: side.id.clone(),
-            allowed_profiles: vec![Profile::Wif],
-            allowed_scopes: strings(&["read"]),
-            constraint_versions: vec![],
-            status: Status::Enabled,
-        };
-        let assignment = committed(pool, async |tx| {
-            admin::create_audience_tenant_assignment(tx, &request, &new).await
-        })
-        .await
-        .unwrap_or_else(|err| panic!("the assignment to tenant {}: {err:?}", side.label));
+        let body = json!({
+            "tenant_id": side.id, "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
+            "constraint_versions": [], "status": "enabled",
+        });
+        let file = installation.body_file("assignment.json", &body);
+        let assignment = installation
+            .created(
+                SECURITY_ADMIN,
+                ["tenant-assignments", "create"],
+                &["--resource-server", &side.audience, "--body", &file],
+                &sec,
+                &[("audience_tenant_assignment.create", "success")],
+            )
+            .await;
+        assert_written("the assignment", &assignment, &body);
         lines.push(format!(
             "tenant {}: assignment {} of {} only",
-            side.label, assignment.row.id, assignment.row.resource_server_id
+            side.label,
+            text(&assignment, "id"),
+            side.audience
         ));
     }
     t.output(&lines);
 
-    // 3. The same names in both tenants.
-    t.caption("The same names in both tenants, each written by its own trust_admin: every ID is generated");
+    same_names(installation, t, &mut sides).await;
+    sides.try_into().unwrap_or_else(|_| panic!("two tenants"))
+}
+
+/// The same names in both tenants, each written by its own `trust_admin`.
+async fn same_names(installation: &mut Installation, t: &mut Transcript, sides: &mut [Side]) {
+    t.caption(
+        "The same names in both tenants, each written by its own trust_admin: every ID is generated",
+    );
     t.command(format!(
-        "admin::create_workload_principal(tenant A, \"{WORKLOAD}\"), (tenant B, \"{WORKLOAD}\")"
+        "operator remote principals create --tenant ID --name {WORKLOAD} --status enabled (A, B)"
     ));
     let mut lines = Vec::new();
-    for side in &mut sides {
-        let principal = workload_write(pool, &ids, side, &side.id, at(4))
-            .await
-            .unwrap_or_else(|err| panic!("tenant {}'s workload: {err:?}", side.label));
-        assert!(principal.row.name == WORKLOAD && principal.row.tenant_id == side.id);
-        lines.push(format!("tenant {}: {}", side.label, principal.row.id));
-        side.workload = principal.row.id;
+    for side in sides.iter_mut() {
+        let workload = side
+            .created(
+                installation,
+                ["principals", "create"],
+                &[
+                    "--tenant", &side.id, "--name", WORKLOAD, "--status", "enabled",
+                ],
+                &[("principal.create", "success")],
+            )
+            .await;
+        assert_written(
+            "the workload",
+            &workload,
+            &json!({"tenant_id": side.id, "name": WORKLOAD, "kind": "workload",
+                    "status": "enabled"}),
+        );
+        lines.push(format!("tenant {}: {}", side.label, text(&workload, "id")));
+        side.objects.push(workload);
     }
     t.output(&lines);
 
-    t.command(format!(
-        "admin::create_service_principal(tenant A, \"{SERVICE}\", A's api), (tenant B, \"{SERVICE}\", B's api)"
+    t.note(format!(
+        "service.json: name {SERVICE}, scopes read, the tenant's resource server"
     ));
+    t.command("operator remote services create --tenant ID --body service.json (A, B)");
     let mut lines = Vec::new();
-    for side in &mut sides {
-        let created = service_write(pool, &ids, side, SERVICE, &side.audience, at(5))
-            .await
-            .unwrap_or_else(|err| panic!("tenant {}'s service: {err:?}", side.label));
-        let identity = created.identity.row;
-        assert!(identity.name == SERVICE && identity.tenant_id == side.id);
-        assert!(identity.resource_server_ids == [side.audience.clone()]);
+    for side in sides.iter_mut() {
+        let body = service_body(SERVICE, &side.audience);
+        let file = installation.body_file("service.json", &body);
+        let service = side
+            .created(
+                installation,
+                ["services", "create"],
+                &["--tenant", &side.id, "--body", &file],
+                &[
+                    ("principal.create", "success"),
+                    ("service_identity.create", "success"),
+                ],
+            )
+            .await;
+        assert_written("the service", &service, &body);
         lines.push(format!(
             "tenant {}: {}, audience {}",
             side.label,
-            identity.id,
-            identity.resource_server_ids.join(", ")
+            text(&service, "id"),
+            side.audience
         ));
-        side.service = identity.id;
+        side.objects.push(service);
     }
     t.output(&lines);
 
-    t.command(
-        "trust::submit_create_source(tenant A, \"ci\", oidc_discovery, on_demand_jwt), (tenant B, the same)",
-    );
-    let mut lines = Vec::new();
-    for side in &mut sides {
-        let new = on_demand_source(&side.id, new_id(&ids, IdKind::TrustSource));
-        // The command above names these fields: they are asserted, not taken
-        // on trust from the shared builder.
-        assert!(
-            new.name == "ci"
-                && matches!(new.kind, TrustSourceKind::OidcDiscovery)
-                && matches!(new.assertion_profile, AssertionProfile::OnDemandJwt)
-                && new.discovery_url.as_deref() == Some(discovery.as_str()),
-            "the command text names a \"ci\" oidc_discovery, on_demand_jwt source"
-        );
-        let (operation, event) = (
-            new_id(&ids, IdKind::AdministrativeOperation),
-            new_id(&ids, IdKind::AuditEvent),
-        );
-        let submission = Submission {
-            public_identity: &side.key,
-            acknowledge_widening: true,
-            operation_id: &operation,
-            event_id: &event,
-            now: at(6),
-        };
-        let outcome = committed(pool, async |tx| {
-            submit_create_source(tx, &submission, &new).await
-        })
-        .await;
-        let source = match outcome {
-            Ok(Gated::Applied(row)) => row,
-            other => panic!("tenant {}'s source: {other:?}", side.label),
-        };
-        assert!(source.tenant_id == side.id && source.name == "ci");
-        lines.push(format!("tenant {}: {}", side.label, source.id));
-        side.source = source.id;
-    }
-    t.output(&lines);
-
-    t.note("This demo seeds bindings through the bare registry writer and skips the audited admin path");
-    t.command(format!(
-        "registry::test_support::create_principal_binding(tenant A, \"{BINDING}\", {WORKLOAD} on ci), (B, the same)"
+    t.note(format!(
+        "source.json: {SOURCE}, oidc_discovery, on_demand_jwt, issuer {ISSUER}, the same for both"
     ));
+    t.command(
+        "operator remote trust-sources create --tenant ID --body source.json --acknowledge-widening (A, B)",
+    );
+    let body = json!({
+        "name": SOURCE, "kind": "oidc_discovery", "exact_issuer": ISSUER,
+        "discovery_url": DISCOVERY, "jwks_keyset_id": null, "token_review_endpoint": null,
+        "ca_bundle_ref": null, "ca_fingerprint": null, "reviewer_credential_ref": null,
+        "review_timeout_ms": null, "audiences": [SOURCE_AUDIENCE], "algorithms": ["RS256"],
+        "proof_bounds": {"max_ttl_s": 600}, "assertion_profile": "on_demand_jwt",
+        "stale_revocation_acknowledged": null, "replay_mode": "single_use",
+        "status": "enabled",
+    });
+    let file = installation.body_file("source.json", &body);
     let mut lines = Vec::new();
-    for side in &mut sides {
-        let new = binding_input(
-            &side.id,
-            new_id(&ids, IdKind::PrincipalBinding),
-            BINDING,
-            &side.source,
-            &side.workload,
-        );
-        let row = registry::test_support::create_principal_binding(pool, &new)
-            .await
-            .unwrap_or_else(|err| panic!("tenant {}'s binding: {err:?}", side.label));
-        assert!(row.name == BINDING && row.tenant_id == side.id);
+    for side in sides.iter_mut() {
+        let source = side
+            .created(
+                installation,
+                ["trust-sources", "create"],
+                &[
+                    "--tenant",
+                    &side.id,
+                    "--body",
+                    &file,
+                    "--acknowledge-widening",
+                ],
+                &[("trust_source.create", "success_widening")],
+            )
+            .await;
+        assert_written("the source", &source, &body);
+        lines.push(format!("tenant {}: {}", side.label, text(&source, "id")));
+        side.objects.push(source);
+    }
+    t.output(&lines);
+
+    t.note(format!(
+        "binding.json: {BINDING}, the tenant's {WORKLOAD} on its {SOURCE}, sub {PIPELINE_SUB}"
+    ));
+    t.command("operator remote bindings create --tenant ID --body binding.json --acknowledge-widening (A, B)");
+    let mut lines = Vec::new();
+    for side in sides.iter_mut() {
+        let body = binding_body(BINDING, side.source(), side.workload());
+        let file = installation.body_file("binding.json", &body);
+        let binding = side
+            .created(
+                installation,
+                ["bindings", "create"],
+                &[
+                    "--tenant",
+                    &side.id,
+                    "--body",
+                    &file,
+                    "--acknowledge-widening",
+                ],
+                &[("principal_binding.create", "success_widening")],
+            )
+            .await;
+        assert_written("the binding", &binding, &body);
         lines.push(format!(
             "tenant {}: {}, {}",
             side.label,
-            row.id,
-            row.profile.as_str()
+            text(&binding, "id"),
+            text(&binding, "profile")
         ));
-        side.binding = row.id;
+        side.objects.push(binding);
     }
     t.output(&lines);
 
-    t.command(format!(
-        "admin::create_service_grant(tenant A, \"{GRANT}\", delegation to {SERVICE}, its api), (B, the same)"
+    t.note(format!(
+        "grant.json: {GRANT}, delegation, {WORKLOAD} to {SERVICE}, the tenant's binding and audience"
     ));
+    t.command(
+        "operator remote grants create --tenant ID --body grant.json --acknowledge-widening (A, B)",
+    );
     let mut lines = Vec::new();
-    for side in &mut sides {
-        let new = grant_input(
+    for side in sides.iter_mut() {
+        let body = grant_body(
             GRANT,
-            GrantMode::Delegation,
-            &side.workload,
-            Some(&side.service),
-            &[&side.binding],
+            side.workload(),
+            Some(side.service()),
+            side.binding(),
             &side.audience,
         );
-        let grant = grant_write(pool, &ids, side, &side.id, &new, at(7))
-            .await
-            .unwrap_or_else(|err| panic!("tenant {}'s grant: {err:?}", side.label));
-        let row = &grant.row;
-        assert!(row.name == GRANT && row.tenant_id == side.id);
-        assert!(
-            row.allowed_binding_ids == new.allowed_binding_ids
-                && row.resource_server_ids == new.resource_server_ids
-        );
-        lines.push(format!(
-            "tenant {}: {}, {}, outcome {}",
-            side.label, row.id, grant.event.action, grant.event.outcome
-        ));
-        side.grant = grant.row.id;
+        let file = installation.body_file("grant.json", &body);
+        let grant = side
+            .created(
+                installation,
+                ["grants", "create"],
+                &[
+                    "--tenant",
+                    &side.id,
+                    "--body",
+                    &file,
+                    "--acknowledge-widening",
+                ],
+                &[("service_grant.create", "success_widening")],
+            )
+            .await;
+        assert_written("the grant", &grant, &body);
+        lines.push(format!("tenant {}: {}", side.label, text(&grant, "id")));
+        side.objects.push(grant);
     }
-    let names = [WORKLOAD, SERVICE, "ci", BINDING, GRANT];
+    let names = [WORKLOAD, SERVICE, SOURCE, BINDING, GRANT];
     let objects: Vec<&str> = sides
         .iter()
-        .flat_map(|side| {
-            [
-                side.workload.as_str(),
-                side.service.as_str(),
-                side.source.as_str(),
-                side.binding.as_str(),
-                side.grant.as_str(),
-            ]
-        })
+        .flat_map(|side| side.objects.iter().map(|object| text(object, "id")))
         .collect();
     let distinct: BTreeSet<&str> = objects.iter().copied().collect();
+    assert_eq!(objects.len(), 2 * names.len());
     assert!(distinct.len() == objects.len(), "two objects share an ID");
     for id in &objects {
         for label in names.iter().chain(&[SERVER_NAME]) {
@@ -745,579 +584,39 @@ async fn journey(pool: &PgPool) -> Transcript {
         distinct.len()
     ));
     t.output(&lines);
-    let (a, b) = (&sides[0], &sides[1]);
+}
 
-    // 4. Each ID under its own tenant only.
-    t.caption("Each ID is found under its own tenant only; under the other, as an ID never written: not found");
-    t.command("registry::get_principal, _service_identity, _trust_source, _principal_binding, _service_grant");
-    let never_read = [
-        new_id(&ids, IdKind::WorkloadPrincipal),
-        new_id(&ids, IdKind::ServicePrincipal),
-        new_id(&ids, IdKind::TrustSource),
-        new_id(&ids, IdKind::PrincipalBinding),
-        new_id(&ids, IdKind::ServiceGrant),
-    ];
-    let mut lines = Vec::new();
-    for (owner, other) in [(a, b), (b, a)] {
-        let own = [
-            owner.workload.as_str(),
-            owner.service.as_str(),
-            owner.source.as_str(),
-            owner.binding.as_str(),
-            owner.grant.as_str(),
-        ];
-        let found = reads(pool, &owner.id, own).await;
-        let crossed = reads(pool, &other.id, own).await;
-        let what = format!("tenant {}'s IDs", owner.label);
-        lines.push(format!(
-            "tenant {}'s 5 IDs under tenant {}: {}; under tenant {}: {}",
-            owner.label,
-            owner.label,
-            one_outcome(&what, &found, "found"),
-            other.label,
-            one_outcome(&what, &crossed, "not found")
-        ));
-    }
-    let never = [
-        never_read[0].as_str(),
-        never_read[1].as_str(),
-        never_read[2].as_str(),
-        never_read[3].as_str(),
-        never_read[4].as_str(),
-    ];
-    let mut outcomes = reads(pool, &a.id, never).await;
-    outcomes.extend(reads(pool, &b.id, never).await);
-    lines.push(format!(
-        "an ID of each kind never written, under either tenant: {}",
-        one_outcome("the IDs never written", &outcomes, "not found")
-    ));
-    t.output(&lines);
-
-    // 5. A duplicate name within a tenant.
-    t.caption("A name is unique within its tenant only: a duplicate is refused, naming only the unique key");
-    let before = ledger(pool).await;
-    t.command(format!(
-        "admin::create_workload_principal(tenant B, \"{WORKLOAD}\"), a second time"
-    ));
-    let refused = Refused::admin(
-        "the duplicate",
-        workload_write(pool, &ids, b, &b.id, at(8)).await,
-    );
-    assert!(
-        refused.shown == "refused: already exists principal_tenant_id_kind_name_key",
-        "the duplicate: {refused:?}"
-    );
-    // Compared token by token (an ID, a name or a constraint is one token),
-    // so the constraint's `principal` does not count as the label `ci`.
-    for text in [&refused.debug, &refused.display] {
-        let tokens: BTreeSet<&str> = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .collect();
-        for value in objects
-            .iter()
-            .copied()
-            .chain([a.id.as_str(), b.id.as_str(), "example-a", "example-b"])
-            .chain(names)
-        {
-            assert!(
-                !tokens.contains(value) && (value.len() < 8 || !text.contains(value)),
-                "the duplicate's error {text} names {value}"
-            );
-        }
-    }
-    t.output(&[
-        refused.shown,
-        "it names no tenant, ID or label; tenant A's own release-pipeline never blocked B's".into(),
-        unchanged_line(pool, "the duplicate", &before).await,
-    ]);
-
-    // 6. Crossed references at write.
-    t.caption("Crossed references: tenant B's trust_admin names one of tenant A's objects in a tenant B write");
+/// Runs the journey on `installation` and returns its transcript. Panics on
+/// any outcome the journey does not expect.
+async fn journey(installation: &mut Installation) -> Transcript {
+    let mut t = Transcript::new(&JOURNEY);
+    t.caption("Two tenants, the same labels: each object its own generated ID, each crossed reference refused");
     t.note(
-        "Beside each, the same write naming an ID never written: the same error, value and text\n\
-         So the refusal tells nothing about tenant A",
+        "operator: the built workstation CLI. Its commands are shown shortened, without --json, their\n\
+         connection flags and some other flags and file contents, the main ones in a note. Of a refusal's\n\
+         lines the first is shown: the advice after it is left out\n\
+         (A, B) marks one command run for each tenant. ID stands for an ID printed above\n\
+         A refusal over the wire is forbidden, not_found or conflict: it does not say which rule refused",
     );
-    let before = ledger(pool).await;
-    let never_workload = new_id(&ids, IdKind::WorkloadPrincipal);
-    let never_service = new_id(&ids, IdKind::ServicePrincipal);
-    let never_binding = new_id(&ids, IdKind::PrincipalBinding);
-    let never_source = new_id(&ids, IdKind::TrustSource);
-    // (what, the field named, what it names, the ID never written, B's
-    // grant naming A's object, B's grant naming the ID never written, the
-    // constraint)
-    let grant_crossings: [(&str, &str, &str, &str, GrantCreate, GrantCreate, &str); 3] = [
-        (
-            "the actor",
-            "actor",
-            "tenant A's release-pipeline",
-            &never_workload,
-            grant_input(
-                "crossed",
-                GrantMode::Delegation,
-                &a.workload,
-                Some(&b.service),
-                &[&b.binding],
-                &b.audience,
-            ),
-            grant_input(
-                "crossed",
-                GrantMode::Delegation,
-                &never_workload,
-                Some(&b.service),
-                &[&b.binding],
-                &b.audience,
-            ),
-            "service_grant_actor_principal_id_fkey",
-        ),
-        (
-            "the target",
-            "target",
-            "tenant A's deploy-api",
-            &never_service,
-            grant_input(
-                "crossed",
-                GrantMode::Delegation,
-                &b.workload,
-                Some(&a.service),
-                &[&b.binding],
-                &b.audience,
-            ),
-            grant_input(
-                "crossed",
-                GrantMode::Delegation,
-                &b.workload,
-                Some(&never_service),
-                &[&b.binding],
-                &b.audience,
-            ),
-            "service_grant_target_service_id_fkey",
-        ),
-        (
-            "the binding",
-            "binding",
-            "tenant A's release-deploy",
-            &never_binding,
-            grant_input(
-                "crossed",
-                GrantMode::Delegation,
-                &b.workload,
-                Some(&b.service),
-                &[&a.binding],
-                &b.audience,
-            ),
-            grant_input(
-                "crossed",
-                GrantMode::Delegation,
-                &b.workload,
-                Some(&b.service),
-                &[&never_binding],
-                &b.audience,
-            ),
-            "service_grant_binding_binding_id_fkey",
-        ),
-    ];
-    for (i, (what, field, named, never, crossed, twin, constraint)) in
-        grant_crossings.iter().enumerate()
-    {
-        let crossed_id = match *field {
-            "actor" => &crossed.actor_principal_id,
-            "target" => crossed.target_service_id.as_ref().unwrap(),
-            _ => &crossed.allowed_binding_ids[0],
-        };
-        t.command(format!(
-            "admin::create_service_grant(tenant B, \"crossed\", {field}: {named}), then {field}: never written"
-        ));
-        let now = at(10 + i as u64);
-        let denied = Refused::admin(what, grant_write(pool, &ids, b, &b.id, crossed, now).await);
-        let twin_denied = Refused::admin(what, grant_write(pool, &ids, b, &b.id, twin, now).await);
-        t.output(&denial_lines(
-            what,
-            (format!("{named}: {crossed_id}"), denied),
-            (format!("an ID never written: {never}"), twin_denied),
-            &format!("refused: invariant foreign_key {constraint}"),
-        ));
-    }
+    let [a, b] = provision(installation, &mut t).await;
+    m1a_2_denials::denials(installation, &mut t, &a, &b).await;
 
-    // (what, the field named, what it names, A's object, the ID never
-    // written, the constraint)
-    let binding_crossings: [(&str, &str, &str, &str, &str, &str); 2] = [
-        (
-            "the binding's source",
-            "source",
-            "tenant A's ci",
-            &a.source,
-            &never_source,
-            "principal_binding_trust_source_id_fkey",
-        ),
-        (
-            "the binding's workload",
-            "workload",
-            "tenant A's release-pipeline",
-            &a.workload,
-            &never_workload,
-            "principal_binding_workload_principal_id_fkey",
-        ),
-    ];
-    for (i, (what, field, named, crossed_id, never, constraint)) in
-        binding_crossings.into_iter().enumerate()
-    {
-        t.command(format!(
-            "registry::test_support::create_principal_binding(tenant B, {field}: {named}), then never written"
-        ));
-        let input = |named: &str| {
-            let (source, workload) = if field == "source" {
-                (named, b.workload.as_str())
-            } else {
-                (b.source.as_str(), named)
-            };
-            binding_input(
-                &b.id,
-                new_id(&ids, IdKind::PrincipalBinding),
-                "crossed",
-                source,
-                workload,
-            )
-        };
-        let denied = Refused::registry(
-            what,
-            registry::test_support::create_principal_binding(pool, &input(crossed_id)).await,
-        );
-        let twin_denied = Refused::registry(
-            what,
-            registry::test_support::create_principal_binding(pool, &input(never)).await,
-        );
-        let mut lines = denial_lines(
-            what,
-            (format!("{named}: {crossed_id}"), denied),
-            (format!("an ID never written: {never}"), twin_denied),
-            &format!("refused: invariant foreign_key {constraint}"),
-        );
-        if i + 1 == binding_crossings.len() {
-            lines.push(unchanged_line(pool, "the crossed references", &before).await);
-        }
-        t.output(&lines);
-    }
-
-    // 7. A write addressed to A's object through B.
-    t.caption("A write addressed to tenant A's object through tenant B finds nothing, as an ID never written");
-    let before = ledger(pool).await;
-    t.command("admin::update_principal(tenant B, tenant A's release-pipeline, revision 1), then never written");
-    let denied = Refused::admin(
-        "the rename at revision 1",
-        rename_write(pool, &ids, b, (&b.id, &a.workload, 1), at(20)).await,
+    assert_eq!(
+        audit_head(installation.pool()).await,
+        installation.asserted_events(),
+        "an event no step asserted"
     );
-    let at_two = Refused::admin(
-        "the rename at revision 2",
-        rename_write(pool, &ids, b, (&b.id, &a.workload, 2), at(20)).await,
+    t.caption(
+        "The same names, distinct IDs; a crossed reference is refused as if the object were never written",
     );
-    assert!(denied == at_two, "another revision gives another error");
-    let twin = Refused::admin(
-        "the rename of an ID never written",
-        rename_write(pool, &ids, b, (&b.id, &never_workload, 1), at(20)).await,
-    );
-    let mut lines = denial_lines(
-        "the rename",
-        (
-            format!("tenant A's release-pipeline: {}", a.workload),
-            denied,
-        ),
-        (format!("an ID never written: {never_workload}"), twin),
-        "refused: not found",
-    );
-    lines.push(format!(
-        "at revision 2 as well: {}, never a stale revision",
-        at_two.shown
-    ));
-    t.output(&lines);
-
-    t.command(
-        "admin::disable_service_grant(tenant B, tenant A's release-to-deploy, revision 1), then never written",
-    );
-    let never_grant = new_id(&ids, IdKind::ServiceGrant);
-    let mut denials = Vec::new();
-    for grant in [&a.grant, &never_grant] {
-        let request = b.request(&ids, at(21));
-        denials.push(Refused::admin(
-            "the grant disable",
-            committed(pool, async |tx| {
-                admin::disable_service_grant(tx, &request, &b.id, grant, 1).await
-            })
-            .await,
-        ));
-    }
-    let twin = denials.pop().unwrap();
-    let denied = denials.pop().unwrap();
-    t.output(&denial_lines(
-        "the grant disable",
-        (format!("tenant A's release-to-deploy: {}", a.grant), denied),
-        (format!("an ID never written: {never_grant}"), twin),
-        "refused: not found",
-    ));
-
-    t.command(
-        "admin::add_service_identity_resource_server(tenant B, tenant A's deploy-api, B's api), then never written",
-    );
-    let denied = Refused::admin(
-        "the audience added to A's service",
-        add_audience_write(pool, &ids, b, &a.service, &b.audience, at(22)).await,
-    );
-    let twin = Refused::admin(
-        "the audience added to a service never written",
-        add_audience_write(pool, &ids, b, &never_service, &b.audience, at(22)).await,
-    );
-    let mut lines = denial_lines(
-        "the audience added",
-        (format!("tenant A's deploy-api: {}", a.service), denied),
-        (format!("an ID never written: {never_service}"), twin),
-        "refused: not found",
-    );
-    lines.push(unchanged_line(pool, "the writes through tenant B", &before).await);
-    t.output(&lines);
-
-    // 8. B's trust_admin writing in tenant A.
-    t.caption("Tenant B's trust_admin writing in tenant A: one Unauthorized, as in a tenant never written");
-    let before = ledger(pool).await;
-    let never_tenant = new_id(&ids, IdKind::Tenant);
-    t.command(format!(
-        "admin::create_workload_principal(tenant A, \"{WORKLOAD}\") by B's trust_admin, then a tenant never written"
-    ));
-    let denied = Refused::admin(
-        "the create in tenant A",
-        workload_write(pool, &ids, b, &a.id, at(30)).await,
-    );
-    let twin = Refused::admin(
-        "the create in a tenant never written",
-        workload_write(pool, &ids, b, &never_tenant, at(30)).await,
-    );
-    t.output(&denial_lines(
-        "the create in tenant A",
-        (format!("tenant A: {}", a.id), denied),
-        (format!("a tenant never written: {never_tenant}"), twin),
-        "refused: unauthorized",
-    ));
-
-    t.command("admin::update_principal(tenant A, its release-pipeline) by B's trust_admin, then one never written");
-    let denied = Refused::admin(
-        "the rename in tenant A",
-        rename_write(pool, &ids, b, (&a.id, &a.workload, 1), at(31)).await,
-    );
-    let twin = Refused::admin(
-        "the rename of a principal never written in tenant A",
-        rename_write(pool, &ids, b, (&a.id, &never_workload, 1), at(31)).await,
-    );
-    let mut lines = denial_lines(
-        "the rename in tenant A",
-        (
-            format!("tenant A's release-pipeline: {}", a.workload),
-            denied,
-        ),
-        (format!("an ID never written: {never_workload}"), twin),
-        "refused: unauthorized",
-    );
-    lines.push(
-        "not the not found of a write through tenant B: this key may not write in tenant A, \
-         whatever exists there"
-            .into(),
-    );
-    lines.push(unchanged_line(pool, "the writes in tenant A", &before).await);
-    t.output(&lines);
-
-    // 9. Tenant A's audience (A43, the write side).
-    t.caption("Tenant A's audience: tenant B's trust_admin can neither write on it nor grant it");
-    let before = ledger(pool).await;
-    let never_server = new_id(&ids, IdKind::ResourceServer);
-    let a_audience = registry::get_resource_server(pool, &a.audience)
-        .await
-        .unwrap();
-    t.command(format!(
-        "admin::create_resource_server(\"api\", {}) by B's trust_admin, then an audience never registered",
-        a_audience.audience
-    ));
-    let mut denials = Vec::new();
-    for audience in [a_audience.audience.as_str(), UNREGISTERED_AUDIENCE] {
-        let request = b.request(&ids, at(40));
-        let new = ResourceServerCreate {
-            audience: audience.into(),
-            name: SERVER_NAME.into(),
-            allowed_profiles: vec![Profile::Wif],
-            scopes: strings(&["read"]),
-            constraint_versions: vec![],
-            status: Status::Enabled,
-        };
-        denials.push(Refused::admin(
-            "the resource server by B",
-            committed(pool, async |tx| {
-                admin::create_resource_server(tx, &request, &new).await
-            })
-            .await,
-        ));
-    }
-    let twin = denials.pop().unwrap();
-    let denied = denials.pop().unwrap();
-    let mut lines = denial_lines(
-        "the resource server by B",
-        (
-            format!("tenant A's audience: {}", a_audience.audience),
-            denied,
-        ),
-        (
-            format!("an audience never registered: {UNREGISTERED_AUDIENCE}"),
-            twin,
-        ),
-        "refused: unauthorized",
-    );
-    lines.push("instance authority: refused before the audience is looked up".into());
-    t.output(&lines);
-
-    t.command("admin::update_resource_server(tenant A's api, revision 1) by B's trust_admin, then never written");
-    let mut denials = Vec::new();
-    for server in [&a.audience, &never_server] {
-        let request = b.request(&ids, at(41));
-        let changes = ResourceServerChanges {
-            name: "taken-over".into(),
-            allowed_profiles: vec![Profile::Wif],
-            scopes: strings(&["read"]),
-            constraint_versions: vec![],
-            status: Status::Enabled,
-        };
-        denials.push(Refused::admin(
-            "the resource server update by B",
-            committed(pool, async |tx| {
-                admin::update_resource_server(tx, &request, server, 1, &changes).await
-            })
-            .await,
-        ));
-    }
-    let twin = denials.pop().unwrap();
-    let denied = denials.pop().unwrap();
-    t.output(&denial_lines(
-        "the resource server update by B",
-        (format!("tenant A's api: {}", a.audience), denied),
-        (format!("an ID never written: {never_server}"), twin),
-        "refused: unauthorized",
-    ));
-
-    t.command("admin::create_service_grant(tenant B, \"crossed\", direct, audience: A's api), then never written");
-    let mut denials = Vec::new();
-    for server in [&a.audience, &never_server] {
-        let new = grant_input(
-            "crossed",
-            GrantMode::Direct,
-            &b.workload,
-            None,
-            &[&b.binding],
-            server,
-        );
-        denials.push(Refused::admin(
-            "B's grant of A's audience",
-            grant_write(pool, &ids, b, &b.id, &new, at(42)).await,
-        ));
-    }
-    let twin = denials.pop().unwrap();
-    let denied = denials.pop().unwrap();
-    t.output(&denial_lines(
-        "B's grant of A's audience",
-        (format!("tenant A's api: {}", a.audience), denied),
-        (format!("an ID never written: {never_server}"), twin),
-        "refused: invariant foreign_key service_grant_resource_server_assignment_fkey",
-    ));
-
-    t.command("admin::create_service_principal(tenant B, \"audit-api\", audience: A's api), then never written");
-    let denied = Refused::admin(
-        "B's service on A's audience",
-        service_write(pool, &ids, b, "audit-api", &a.audience, at(43)).await,
-    );
-    let twin = Refused::admin(
-        "B's service on a resource server never written",
-        service_write(pool, &ids, b, "audit-api", &never_server, at(43)).await,
-    );
-    t.output(&denial_lines(
-        "B's service on A's audience",
-        (format!("tenant A's api: {}", a.audience), denied),
-        (format!("an ID never written: {never_server}"), twin),
-        "refused: invariant foreign_key service_identity_resource_server_assignment_fkey",
-    ));
-
-    t.command(
-        "admin::add_service_identity_resource_server(tenant B, B's deploy-api, A's api), then never written",
-    );
-    let denied = Refused::admin(
-        "A's audience added to B's service",
-        add_audience_write(pool, &ids, b, &b.service, &a.audience, at(44)).await,
-    );
-    let twin = Refused::admin(
-        "a resource server never written added to B's service",
-        add_audience_write(pool, &ids, b, &b.service, &never_server, at(44)).await,
-    );
-    let mut lines = denial_lines(
-        "A's audience added to B's service",
-        (format!("tenant A's api: {}", a.audience), denied),
-        (format!("an ID never written: {never_server}"), twin),
-        "refused: invariant foreign_key service_identity_resource_server_assignment_fkey",
-    );
-    lines.push(unchanged_line(pool, "tenant B on tenant A's audience", &before).await);
-    t.output(&lines);
-
-    t.caption("Control: tenant A writes and grants on its own audience");
-    t.command(
-        "admin::create_service_principal(tenant A, \"audit-api\", audience: A's api) by A's trust_admin",
-    );
-    let created = service_write(pool, &ids, a, "audit-api", &a.audience, at(45))
-        .await
-        .unwrap_or_else(|err| panic!("A's service on its audience: {err:?}"));
-    let identity = &created.identity;
-    assert!(identity.row.resource_server_ids == [a.audience.clone()]);
-    t.output(&[
-        format!(
-            "applied: {}, audience {}",
-            identity.row.id,
-            identity.row.resource_server_ids.join(", ")
-        ),
-        format!(
-            "  {}, outcome {}",
-            identity.event.action, identity.event.outcome
-        ),
-    ]);
-    t.command("admin::create_service_grant(tenant A, \"release-direct\", direct, audience: A's api) by A's trust_admin");
-    let new = grant_input(
-        "release-direct",
-        GrantMode::Direct,
-        &a.workload,
-        None,
-        &[&a.binding],
-        &a.audience,
-    );
-    let grant = grant_write(pool, &ids, a, &a.id, &new, at(46))
-        .await
-        .unwrap_or_else(|err| panic!("A's grant of its audience: {err:?}"));
-    assert!(
-        grant.row.resource_server_ids == [a.audience.clone()]
-            && grant.event.outcome == "success_widening"
-    );
-    t.output(&[
-        format!(
-            "applied: {}, audience {}",
-            grant.row.id,
-            grant.row.resource_server_ids.join(", ")
-        ),
-        format!("  {}, outcome {}", grant.event.action, grant.event.outcome),
-    ]);
-
-    t.note(
-        "Not shown: the exchange side (M2), export and reapply (not built), and the operation \
-         guards of A29\nNot driven here: the served form, through the admin listener",
-    );
-    t.caption("The same names, distinct IDs; a crossed reference is refused as if the object were never written");
     t
 }
 
 /// The journey on a fresh test database, with the secrets of that run.
 async fn run() -> (Transcript, Secrets) {
-    let db = TestDb::create().await;
-    let pool = db.pool().await;
-    let transcript = journey(&pool).await;
-    let secrets = Secrets::for_database(&db);
-    db.drop([pool]).await;
+    let mut installation = Installation::new().await;
+    let transcript = journey(&mut installation).await;
+    let secrets = installation.finish().await;
     (transcript, secrets)
 }
 
@@ -1325,54 +624,33 @@ async fn run() -> (Transcript, Secrets) {
 /// written to `SKYOAUTH_DEMO_OUT` when that is set, and equals the
 /// committed golden `tests/demo/golden/m1a/m1a-2.jsonl` (or is written as
 /// it with `SKYOAUTH_DEMO_BLESS=1`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_transcript_matches_its_golden() {
     let (transcript, secrets) = run().await;
     runner::finish(&transcript, &secrets);
 }
 
-/// The probe of [`committed`] can fail: after a statement that fails inside
-/// a savepoint rolled back, [`usable`] succeeds; after one that fails
-/// outside a savepoint, it fails with SQLSTATE `25P02`
-/// (`in_failed_sql_transaction`), the aborted transaction whose `COMMIT`
-/// would roll back.
-#[tokio::test]
-async fn the_probe_finds_an_aborted_transaction() {
-    let db = TestDb::create().await;
-    let pool = db.pool().await;
-    let failing = "SELECT 1 / 0";
-
-    let mut transaction = pool.begin().await.unwrap();
-    let mut savepoint = transaction.begin().await.unwrap();
-    assert!(sqlx::query(failing).execute(&mut *savepoint).await.is_err());
-    savepoint.rollback().await.unwrap();
-    usable(&mut transaction)
-        .await
-        .expect("a failure inside a rolled-back savepoint leaves the transaction usable");
-    transaction.rollback().await.unwrap();
-
-    let mut transaction = pool.begin().await.unwrap();
-    assert!(
-        sqlx::query(failing)
-            .execute(&mut *transaction)
-            .await
-            .is_err()
-    );
-    let err = usable(&mut transaction)
-        .await
-        .expect_err("a failure outside a savepoint aborts the transaction");
-    let code = err
-        .as_database_error()
-        .and_then(|database| database.code())
-        .map(|code| code.into_owned());
-    assert_eq!(code.as_deref(), Some("25P02"), "{err}");
-    transaction.rollback().await.unwrap();
-
-    db.drop([pool]).await;
+/// A refusal's advice line naming a label of the journey is found even
+/// though its twin would carry the same line, short labels as whole tokens.
+#[test]
+fn a_label_in_the_advice_of_a_refusal_is_found() {
+    let refused = "skyoauth-operator: remote grants create: refused by the server: conflict\n";
+    let advice = "look for it in remote principals list --json, comparing each name with --name\n";
+    assert_eq!(m1a_2_denials::held(&format!("{refused}{advice}")), None);
+    for (line, label) in [
+        ("name: crossed\n", "crossed"),
+        ("source ci\n", "ci"),
+        ("\"api\"\n", SERVER_NAME),
+        ("the audit-api service\n", "audit-api"),
+        ("wld_00000000000010000000000001\n", "_00000"),
+    ] {
+        let stderr = format!("{refused}{advice}{line}");
+        assert_eq!(m1a_2_denials::held(&stderr), Some(label), "{stderr}");
+    }
 }
 
 /// Two runs on two fresh databases give byte-identical transcripts (§6.6).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn two_runs_give_byte_identical_transcripts() {
     let (first, first_secrets) = run().await;
     let (second, second_secrets) = run().await;
