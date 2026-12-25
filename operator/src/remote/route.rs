@@ -72,6 +72,12 @@
 //!   (an audience add, its body the client's own) and `DELETE
 //!   .../{service}/audiences/{rs}` (an audience removal, its revision in its
 //!   body).
+//! - the principal bindings of a tenant (S10b-8):
+//!   `GET /admin/v1/tenants/{tenant}/bindings` and `.../bindings/{binding}`;
+//!   and their writes, crate-internal: `POST .../bindings` (a create),
+//!   `PATCH .../bindings/{binding}` (an update, a full replace, and the
+//!   short disable) and `DELETE .../bindings/{binding}` (a delete, its
+//!   revision and acknowledgement in its body, the client's own).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -121,6 +127,7 @@ const CHECKER_IDENTITIES: &str = "checker-identities";
 const PRINCIPALS: &str = "principals";
 const SERVICES: &str = "services";
 const AUDIENCES: &str = "audiences";
+const BINDINGS: &str = "bindings";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -374,6 +381,21 @@ impl Request {
     pub fn service(tenant: &PathValue, service: &PathValue) -> Self {
         let mut segments = services(tenant);
         segments.push(Segment::Value(service));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the principal bindings of `tenant`, after the cursor
+    /// `after`, if given.
+    #[must_use]
+    pub fn bindings_list(tenant: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&bindings(tenant), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The principal binding `binding` of `tenant`.
+    #[must_use]
+    pub fn binding(tenant: &PathValue, binding: &PathValue) -> Self {
+        let mut segments = bindings(tenant);
+        segments.push(Segment::Value(binding));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -842,6 +864,59 @@ impl Request {
         Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
     }
 
+    /// The create of a principal binding of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/bindings` with `body`, the `--body`
+    /// file as checked ([`BindingWrite::create`](super::BindingWrite::create)).
+    pub(crate) fn binding_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&bindings(tenant), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the principal binding `binding` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/bindings/{binding}` with `body`
+    /// ([`BindingWrite::update`](super::BindingWrite::update)).
+    pub(crate) fn binding_update(tenant: &PathValue, binding: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = bindings(tenant);
+        segments.push(Segment::Value(binding));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The short disable of the principal binding `binding` of `tenant`:
+    /// the update's `PATCH` with exactly
+    /// `{"status":"disabled","expected_revision":<N>}`, as a principal's
+    /// ([`Self::principal_disable`]).
+    pub(crate) fn binding_disable(
+        tenant: &PathValue,
+        binding: &PathValue,
+        expected_revision: ExpectedRevision,
+    ) -> Self {
+        let body = status_body(false, expected_revision, false);
+        Self::binding_update(tenant, binding, body)
+    }
+
+    /// The delete of the principal binding `binding` of `tenant`:
+    /// `DELETE .../bindings/{binding}` with exactly
+    /// `{"expected_revision":N}`, `,"acknowledge_widening":true` before its
+    /// `}` for `acknowledge_widening`.
+    pub(crate) fn binding_delete(
+        tenant: &PathValue,
+        binding: &PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    ) -> Self {
+        let acknowledgement = if acknowledge_widening {
+            ",\"acknowledge_widening\":true"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{{\"expected_revision\":{}{acknowledgement}}}",
+            expected_revision.get()
+        );
+        let mut segments = bindings(tenant);
+        segments.push(Segment::Value(binding));
+        Self::delete(&segments, body.into_bytes(), MAX_WRITE_BODY_BYTES)
+    }
+
     /// The instance security policy, a single row with no ID:
     /// `GET /admin/v1/instance-security-policy`.
     #[must_use]
@@ -948,6 +1023,14 @@ fn services(tenant: &PathValue) -> Vec<Segment<'_>> {
 fn service_audiences<'a>(tenant: &'a PathValue, service: &'a PathValue) -> Vec<Segment<'a>> {
     let mut segments = services(tenant);
     segments.extend([Segment::Value(service), Segment::Fixed(AUDIENCES)]);
+    segments
+}
+
+/// The path of the tenant `tenant`'s principal bindings: `tenants/{tenant}/
+/// bindings`.
+fn bindings(tenant: &PathValue) -> Vec<Segment<'_>> {
+    let mut segments = scope(Some(tenant));
+    segments.push(Segment::Fixed(BINDINGS));
     segments
 }
 
@@ -1278,6 +1361,21 @@ mod tests {
             (
                 Request::service(&value("ten_a"), &value("svc_0-x")),
                 "GET /admin/v1/tenants/ten_a/services/svc_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::bindings_list(&value("ten_0-x"), None),
+                "GET /admin/v1/tenants/ten_0-x/bindings HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::bindings_list(&value("ten_a"), Some(&after)),
+                "GET /admin/v1/tenants/ten_a/bindings?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::binding(&value("ten_a"), &value("bnd_0-x")),
+                "GET /admin/v1/tenants/ten_a/bindings/bnd_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -1757,6 +1855,35 @@ mod tests {
                 ),
                 "DELETE /admin/v1/tenants/ten_0-x/services/svc_1-y/audiences/rsrv_1",
                 r#"{"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::binding_create(&value("ten_0-x"), br#"{"t":7}"#.to_vec()),
+                "POST /admin/v1/tenants/ten_0-x/bindings",
+                r#"{"t":7}"#,
+            ),
+            (
+                Request::binding_update(
+                    &value("ten_0-x"),
+                    &value("bnd_1-y"),
+                    br#"{"u":8}"#.to_vec(),
+                ),
+                "PATCH /admin/v1/tenants/ten_0-x/bindings/bnd_1-y",
+                r#"{"u":8}"#,
+            ),
+            (
+                Request::binding_disable(&value("ten_0-x"), &value("bnd_1-y"), max),
+                "PATCH /admin/v1/tenants/ten_0-x/bindings/bnd_1-y",
+                r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::binding_delete(&value("ten_0-x"), &value("bnd_1-y"), max, false),
+                "DELETE /admin/v1/tenants/ten_0-x/bindings/bnd_1-y",
+                r#"{"expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::binding_delete(&value("ten_0-x"), &value("bnd_1-y"), max, true),
+                "DELETE /admin/v1/tenants/ten_0-x/bindings/bnd_1-y",
+                r#"{"expected_revision":9223372036854775807,"acknowledge_widening":true}"#,
             ),
         ] {
             assert_eq!(

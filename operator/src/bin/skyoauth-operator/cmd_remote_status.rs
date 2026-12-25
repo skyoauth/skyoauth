@@ -154,33 +154,45 @@
 //! `--body` file is read as a resource server's ([`read_body`]), the
 //! other bodies are the command's own, and the answer is printed as a
 //! resource server write's; their exit 5 names the service's read alone (a
-//! create's: the tenant's list, where a service identity of that name shows
-//! the name held, and none is reviewed with independent confirmation, since
-//! an update can have given an applied create's identity another name).
+//! create's: the tenant's lists of service identities and of principals,
+//! where either of that name shows the name held, and none is reviewed with
+//! independent confirmation, since updates can have given an applied
+//! create's identity and its service principal other names).
+//!
+//! The principal bindings (S10b-8: `remote bindings list` and `get`, of
+//! `--tenant`) are two more reads, and their writes (`create`, `update`,
+//! `disable` and `delete`) are [`run_binding_write`] ([`write_binding`]): a
+//! create's or an update's `--body` file is read as a trust source's
+//! ([`read_body`]), the other bodies are the command's own, and the answer
+//! is printed as a trust source write's, applied or pending; their exit 5
+//! names the tenant's open operations (a write with
+//! `--acknowledge-widening`) and the binding's read (a create's: the
+//! tenant's list, where a binding of that name is only a candidate).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    ActionWrite, AssignmentWrite, BodyError, CertificateChain, CheckerWrite, ClientKey, ClientTls,
-    CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite, EnrollWrite, KeysetWrite,
-    Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite, ReadFailure, Remote, RemoteError,
-    Request, Reread, RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value,
-    Waits, Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
-    read_route, reread_operator, write_action, write_checker, write_egress, write_enroll,
-    write_keyset, write_operator, write_policy, write_principal, write_resource_server, write_role,
+    ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
+    ClientKey, ClientTls, CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite,
+    EnrollWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite,
+    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, ServerWrite, ServiceWrite,
+    SourceWrite, Step, TenantWrite, Value, Waits, Written, decide, read_body,
+    read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
+    write_action, write_binding, write_checker, write_egress, write_enroll, write_keyset,
+    write_operator, write_policy, write_principal, write_resource_server, write_role,
     write_service, write_source, write_tenant, write_tenant_assignment,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
-        ActionWriteFlags, AssignmentWriteFlags, CheckerWriteFlags, Conn, Decide, EgressWriteFlags,
-        KeysetWriteFlags, OperatorWriteFlags, PrincipalWriteFlags, Read, RemoteActionWrite,
-        RemoteAssignmentWrite, RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite,
-        RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
-        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite,
-        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
-        ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
+        ActionWriteFlags, AssignmentWriteFlags, BindingWriteFlags, CheckerWriteFlags, Conn, Decide,
+        EgressWriteFlags, KeysetWriteFlags, OperatorWriteFlags, PrincipalWriteFlags, Read,
+        RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite, RemoteCheckerWrite,
+        RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteKeysetWrite, RemoteOperatorWrite,
+        RemotePolicyWrite, RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
+        RemoteServiceWrite, RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags,
+        ServerWriteFlags, ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -276,6 +288,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Principal { tenant, principal } => Request::principal(tenant, principal),
         Read::Services { tenant, after } => Request::services_list(tenant, after.as_ref()),
         Read::Service { tenant, service } => Request::service(tenant, service),
+        Read::Bindings { tenant, after } => Request::bindings_list(tenant, after.as_ref()),
+        Read::Binding { tenant, binding } => Request::binding(tenant, binding),
     };
     let shown = read_route(
         &tls,
@@ -398,6 +412,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             ),
             Read::Service { tenant, service } => {
                 object(&Object::service(body, tenant, service)?, conn.json)
+            }
+            Read::Bindings { tenant, after } => page(
+                &Page::bindings(body, tenant, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Binding { tenant, binding } => {
+                object(&Object::binding(body, tenant, binding)?, conn.json)
             }
         })
     });
@@ -3707,12 +3729,13 @@ const fn service_reconcile(write: &ServiceWriteFlags, short: bool) -> &'static s
              service identities and among its service principals, so a service identity, or a \
              service principal, whose name equals the body's name as a JSON string means the \
              name is held (by this create or another write; the lists do not show which): do not \
-             run this create again. None is inconclusive: an update can have given another name \
-             to a service this create made (the lists show no history), and a repeat would then \
-             make a second service; so review each service identity of that list not known \
-             before (its id, name, status and revision, against when this command ran), and get \
-             independent confirmation outside this command (from the tenant's other operators) \
-             that no service was created by this write before running it again. A create is \
+             run this create again. None is inconclusive: updates can have given other names to \
+             the service identity and the service principal this create made (the lists show no \
+             history), and a repeat would then make a second service; so review each service \
+             identity of that list not known before (its id, name, status and revision, against \
+             when this command ran), and get independent confirmation outside this command (from \
+             the tenant's other operators) that no service was created by this write before \
+             running it again. A create is \
              never gated: no pending operation is from it."
         ),
         ServiceWriteFlags::Update { .. } if !short => concat!(
@@ -3895,6 +3918,430 @@ fn service_written(write: &ServiceWriteFlags, sent: &ServiceWrite, error: Remote
              audiences: read the service with remote services get --json (the same --tenant and \
              --service) and look for --resource-server in its resource_server_ids, comparing \
              each with it as a JSON string"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A principal binding write: the credential files, then (a create, an
+/// update) the `--body` file, read and checked as a trust source's, its
+/// flags' members appended, then the instance read and the write on one
+/// connection; its answer printed as a trust source write's, applied (the
+/// binding as `get` prints it) or pending.
+pub fn run_binding_write(flags: &RemoteBindingWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.write.name();
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let tenant = flags.tenant.clone();
+    let built = match &flags.write {
+        BindingWriteFlags::Create {
+            body,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            BindingWrite::create(tenant, &file, *acknowledge_widening)
+                .map_err(|error| body_failure(name, error))
+        }),
+        BindingWriteFlags::Update {
+            binding,
+            body,
+            expected_revision,
+            acknowledge_widening,
+        } => read_body(body).map_err(failure).and_then(|file| {
+            BindingWrite::update(
+                tenant,
+                binding.clone(),
+                &file,
+                *expected_revision,
+                *acknowledge_widening,
+            )
+            .map_err(|error| body_failure(name, error))
+        }),
+        BindingWriteFlags::Disable {
+            binding,
+            expected_revision,
+        } => Ok(BindingWrite::disable(
+            tenant,
+            binding.clone(),
+            *expected_revision,
+        )),
+        BindingWriteFlags::Delete {
+            binding,
+            expected_revision,
+            acknowledge_widening,
+        } => Ok(BindingWrite::delete(
+            tenant,
+            binding.clone(),
+            *expected_revision,
+            *acknowledge_widening,
+        )),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_binding(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(binding)) => Outcome {
+            output: shown(&binding, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => binding_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How a tenant's principal bindings are read whole: with `--json`, page
+/// by page.
+macro_rules! bindings_listed {
+    () => {
+        "remote bindings list --json (the same --tenant), every page (run it again with --after \
+         set to each page's next until next is null)"
+    };
+}
+
+/// What a stored revision below `--expected-revision` means for a binding
+/// write (`$verb`): not applied, never repeated as it is.
+macro_rules! binding_below {
+    ($verb:literal) => {
+        concat!(
+            "below it, --expected-revision was too high, so the ",
+            $verb,
+            " was not applied (the service refuses it at that revision), but do not simply run \
+             it again: check that --tenant and --binding name the binding intended, review its \
+             current state and write afresh at its actual revision"
+        )
+    };
+}
+
+/// How a pending binding operation's plan is compared with a create's or a
+/// full replace's body: the plan holds each body member under its name,
+/// `claim_match_policy` an object of strings.
+macro_rules! binding_matched {
+    ($members:literal, $adds:literal) => {
+        concat!(
+            decoded!(),
+            ", then compare its ",
+            $members,
+            " with the body's as JSON strings and its claim_match_policy with the body's as an \
+             object of strings (the same claims and values, in any order); the plan adds ",
+            $adds,
+            ". "
+        )
+    };
+}
+
+/// [`contradicted!`] for a principal binding create or delete sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const BINDING_CONTRADICTED: &str = contradicted!(
+    "this write, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged principal binding create and delete)",
+    "the tenant's bindings with remote bindings list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// [`contradicted!`] for a principal binding update to the status
+/// `enabled` sent without `--acknowledge-widening`
+/// ([`ReadFailure::Unacknowledged`]): every such update widens.
+const BINDING_ENABLE_CONTRADICTED: &str = contradicted!(
+    "this update to the status enabled, sent without --acknowledge-widening, with a 2xx \
+     (success) status, which it never does (it refuses every unacknowledged principal binding \
+     update to enabled)",
+    "the binding with remote bindings get --json (the same --tenant and --binding)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to another principal
+/// binding update sent without `--acknowledge-widening`
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const BINDING_PENDING: &str = contradicted!(
+    "this update, sent without --acknowledge-widening, with a pending (202) status, which it \
+     never does (it applies a disable-only update at once and refuses any other unacknowledged \
+     update)",
+    "the binding with remote bindings get --json (the same --tenant and --binding)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a principal binding
+/// disable or short disable, which the service applies at once and never
+/// queues ([`ReadFailure::NeverPending`]).
+const BINDING_DISABLE_PENDING: &str = contradicted!(
+    "this disable with a pending (202) status, which it never does (it applies every principal \
+     binding disable at once)",
+    "the binding with remote bindings get (the same --tenant and --binding)"
+);
+
+/// [`contradicted!`] for a principal binding create or full replace whose
+/// body the service never applies or queues as sent
+/// ([`ReadFailure::UnacceptedBody`]).
+const BINDING_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its body lacks a member the service requires, \
+     holds one it does not take, or holds one in a form or of a value the service or its \
+     database refuses (it cannot apply or queue such a body as sent)",
+    "the tenant's bindings with remote bindings list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// What to do after the unknown outcome of a principal binding create or
+/// full replace whose body the service never applies or queues as sent
+/// (`sends_unaccepted_body`) when no 2xx was seen, as [`REFUSED_BODY`]. It
+/// names no member's value and claims no answer: which refusal comes first
+/// depends on more than the body.
+const REFUSED_BINDING_BODY: &str = "Reconcile first: this write's body lacks a member the \
+                                    service requires, holds one it does not take, or holds one \
+                                    in a form or of a value the service or its database refuses \
+                                    (a name, a profile, a claim policy or an id it never stores, \
+                                    a claim policy without a claim its profile requires, or, \
+                                    with --acknowledge-widening, an update of the status alone); \
+                                    the service cannot apply or queue such a body as sent, so \
+                                    check and correct the body before writing again.";
+
+/// What to run, after the exit 5 of a principal binding disable or short
+/// disable (never gated, applied in a disabled tenant too), before it is
+/// run again.
+const BINDING_DISABLE_RECONCILE: &str = concat!(
+    settled!(),
+    "read the binding with remote bindings get (the same --tenant and --binding): its revision \
+     still --expected-revision means the disable was not applied and may be run again; ",
+    binding_below!("disable"),
+    "; past it and disabled, the write committed (this one or another): do not run it again; \
+     past it otherwise, another write intervened: review before writing; no such binding, \
+     another write deleted it: review before writing. A disable is never gated: no pending \
+     operation is from it, and a repeat of an applied disable is refused (its revision has \
+     moved), so this read is enough."
+);
+
+/// What to run, after a principal binding write's exit 5, before it is run
+/// again ("Reconcile first"), as [`reconcile`] for a trust source write:
+/// never run by the command itself. Without `--acknowledge-widening` the
+/// service refuses every create and every delete before it writes anything
+/// and leaves no update pending (it applies a disable-only one and refuses
+/// any other), so only a write with the flag can have left a pending
+/// operation, and even then an equivalent one may be an earlier command's.
+/// A create's name is unique among the tenant's bindings but fixed by
+/// nothing (an update changes it, a delete frees it), and a create under
+/// the gate reads no name, so a repeat queues another operation whatever
+/// the name: a match is only a candidate. Every other write is checked
+/// against the stored revision: at, below and past `--expected-revision`,
+/// and a binding no longer found.
+const fn binding_reconcile(write: &BindingWriteFlags, short: bool) -> &'static str {
+    match write {
+        BindingWriteFlags::Create {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every principal binding create \
+             before it writes anything, so nothing was created by this command and no operation \
+             is pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        BindingWriteFlags::Create { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending principal_binding_create whose plan holds the values of this body ",
+            equivalent!(),
+            binding_matched!(
+                "name, profile, status, trust_source_id and workload_principal_id",
+                "binding_id, requester_credential_id, trust_source and workload_principal"
+            ),
+            "Then read the tenant's bindings with ",
+            bindings_listed!(),
+            ": a binding whose name equals the body's name as a JSON string, with the body's \
+             other values, may be this create's or another write's (the list does not show \
+             which): do not run this create again; with other values, another write made it: \
+             review before writing. None is inconclusive: an update can have given another name \
+             to a binding this create made, or a delete removed it (the list shows no history), \
+             and a create left pending reads no name, so a repeat queues another operation \
+             whatever the name; so get independent confirmation outside this command (from the \
+             tenant's other operators and approvers) that no binding was created and no \
+             operation queued by this write.",
+            unqueued!("a pending create leaves no binding")
+        ),
+        BindingWriteFlags::Update { .. } if short => BINDING_DISABLE_RECONCILE,
+        BindingWriteFlags::Disable { .. } => BINDING_DISABLE_RECONCILE,
+        BindingWriteFlags::Update {
+            acknowledge_widening: false,
+            ..
+        } => concat!(
+            settled!(),
+            "read the binding with remote bindings get --json (the same --tenant and --binding). \
+             Without --acknowledge-widening the service applies only a disable-only update, \
+             refuses any other and leaves none pending, so no pending operation is from this \
+             command. Its revision still --expected-revision means the update was not applied \
+             and may be run again; ",
+            binding_below!("update"),
+            "; past it, compare its name, profile and status with the body's as JSON strings and \
+             its claim_match_policy with the body's as an object of strings (the same claims and \
+             values, in any order): all equal, it holds what was sent (this write or another \
+             committed it): do not run it again; any differing, another write intervened: review \
+             before writing; no such binding, another write deleted it: review before writing."
+        ),
+        BindingWriteFlags::Update { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending principal_binding_update whose expected_revision is --expected-revision \
+             and whose plan holds --binding (as binding_id) and the values of this body ",
+            equivalent!(),
+            binding_matched!(
+                "name, profile and status",
+                "binding_id, changed, prior and requester_credential_id"
+            ),
+            "Then read the binding with remote bindings get --json (the same --tenant and \
+             --binding): its revision still --expected-revision with no equivalent proposal \
+             means the update had not applied when read; ",
+            binding_below!("update"),
+            "; past it with the values sent, it committed: do not run it again; past it with \
+             other values, another write intervened: review before writing; no such binding, \
+             another write deleted it: review before writing.",
+            unqueued!("a pending update leaves the revision unchanged")
+        ),
+        BindingWriteFlags::Delete {
+            acknowledge_widening: false,
+            ..
+        } => {
+            "Without --acknowledge-widening the service refuses every principal binding delete \
+             before it writes anything, so nothing was deleted by this command and no operation \
+             is pending from it. If the delete is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        BindingWriteFlags::Delete { .. } => concat!(
+            settled!(),
+            listed!(),
+            "a pending principal_binding_delete whose expected_revision is --expected-revision \
+             and whose plan's binding_id is --binding ",
+            equivalent!(),
+            "Then read the binding with remote bindings get (the same --tenant and --binding): \
+             no such binding means it is deleted (by this delete or by another write; the read \
+             does not show which), or that --tenant and --binding name none: do not run it \
+             again; its revision still --expected-revision with no equivalent proposal means the \
+             delete had not applied when read; ",
+            binding_below!("delete"),
+            "; past it, another write intervened: review before writing.",
+            unqueued!("a pending delete leaves the binding as it was")
+        ),
+    }
+}
+
+/// The failure of a principal binding write: exit 1 for a refusal, with
+/// the hint of a `widening_not_acknowledged` (a write that widens, sent
+/// without `--acknowledge-widening`), a `stale_revision` (all but a
+/// create), a `conflict` (a create, a full replace, a delete) or a
+/// `tenant_disabled` (a create, a full replace, a delete); exit 5 when it
+/// was sent and its outcome is unknown, with the reads that reconcile it
+/// (a status the service never answers to the write as sent, which
+/// contradicts it: [`BINDING_CONTRADICTED`], [`BINDING_ENABLE_CONTRADICTED`],
+/// [`BINDING_PENDING`], [`BINDING_DISABLE_PENDING`]; a 2xx to a body it
+/// refuses, [`BINDING_UNACCEPTED`]; [`REFUSED_BINDING_BODY`] for another
+/// unknown outcome of such a body, else [`binding_reconcile`]); else 6. No
+/// hint repeats an ID or a value.
+fn binding_written(write: &BindingWriteFlags, sent: &BindingWrite, error: RemoteError) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    let contradiction = match (&error, write) {
+        (
+            RemoteError::WriteFailed(ReadFailure::Unacknowledged),
+            BindingWriteFlags::Update { .. },
+        ) => Some(BINDING_ENABLE_CONTRADICTED),
+        (RemoteError::WriteFailed(ReadFailure::Unacknowledged), _) => Some(BINDING_CONTRADICTED),
+        (RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending), _) => Some(BINDING_PENDING),
+        (RemoteError::WriteFailed(ReadFailure::NeverPending), _) => Some(BINDING_DISABLE_PENDING),
+        (RemoteError::WriteFailed(ReadFailure::UnacceptedBody), _) => Some(BINDING_UNACCEPTED),
+        _ => None,
+    };
+    if let Some(text) = contradiction {
+        return Failure::Unknown(message).with_line(text);
+    }
+    let short = sent.is_short_disable();
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_BINDING_BODY
+        } else {
+            binding_reconcile(write, short)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The widening hint repeats with the flag: never once it was given, and
+    // never for a disable, which the service applies without it.
+    let acknowledged = matches!(
+        write,
+        BindingWriteFlags::Create {
+            acknowledge_widening: true,
+            ..
+        } | BindingWriteFlags::Update {
+            acknowledge_widening: true,
+            ..
+        } | BindingWriteFlags::Delete {
+            acknowledge_widening: true,
+            ..
+        }
+    );
+    // The restrictions by kind are kept as defence: the service answers no
+    // `stale_revision` to a create, and no `conflict` or `tenant_disabled`
+    // to a disable (it applies in a disabled tenant too).
+    let hint = match (write, &error) {
+        (_, RemoteError::Refused("widening_not_acknowledged")) if !acknowledged && !short => {
+            "this write widens access: review it, then repeat with --acknowledge-widening"
+        }
+        (BindingWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
+            "another binding of the tenant holds the body's name, enabled or not, or the body's \
+             trust_source_id or workload_principal_id names no trust source or no workload \
+             principal of the tenant: if an earlier create may have committed, look for the name \
+             in remote bindings list --json (the same --tenant, every page), comparing each name \
+             with the body's as a JSON string: the binding holding the name now does not show \
+             which write created it"
+        }
+        (BindingWriteFlags::Update { .. }, RemoteError::Refused("conflict")) if !short => {
+            "another binding of the tenant holds the body's name, enabled or not: find it in \
+             remote bindings list --json (the same --tenant, every page), comparing each name \
+             with the body's as a JSON string, before choosing another name"
+        }
+        (BindingWriteFlags::Delete { .. }, RemoteError::Refused("conflict")) => {
+            "the binding is enabled (the service deletes only a disabled binding: disable it \
+             first), or a service grant, or an open operation on one, names it: read it with \
+             remote bindings get (the same --tenant and --binding)"
+        }
+        (BindingWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) if !short => {
+            "if an earlier attempt of this write may have committed, read the binding with remote \
+             bindings get --json (the same --tenant and --binding) and compare its revision with \
+             --expected-revision, and its name, profile, status and claim_match_policy with the \
+             body's, each as a JSON value, before writing again: equal values show what the \
+             service holds now, not which write set them"
+        }
+        (
+            BindingWriteFlags::Update { .. } | BindingWriteFlags::Disable { .. },
+            RemoteError::Refused("stale_revision"),
+        ) => {
+            "if an earlier attempt of this write may have committed, read the binding with remote \
+             bindings get (the same --tenant and --binding) and compare its revision with \
+             --expected-revision and its status with disabled before writing again: a disabled \
+             binding shows its state now, not which write disabled it"
+        }
+        (BindingWriteFlags::Delete { .. }, RemoteError::Refused("stale_revision")) => {
+            "the binding is not at --expected-revision: read it with remote bindings get (the \
+             same --tenant and --binding) and review its current state before deleting it at its \
+             actual revision"
+        }
+        (BindingWriteFlags::Create { .. }, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and a disabled tenant takes no new binding: read it with \
+             remote tenants get (the same --tenant)"
+        }
+        (
+            BindingWriteFlags::Update { .. } | BindingWriteFlags::Delete { .. },
+            RemoteError::Refused("tenant_disabled"),
+        ) if !short => {
+            "the tenant is disabled, and in a disabled tenant a binding takes only a disable (or \
+             an update whose name, profile and claim_match_policy equal the stored ones, with \
+             status disabled): read it with remote tenants get (the same --tenant)"
         }
         _ => return refused(name, error),
     };

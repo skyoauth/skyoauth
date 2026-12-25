@@ -106,7 +106,13 @@
 //! both) and `update` (a full replace of its name, `max_scopes`,
 //! `max_resource_constraints` and status, or the short disable), each from
 //! a `--body` file, `disable`, and `audiences add` and `audiences remove`,
-//! which change its audiences; never gated.
+//! which change its audiences; never gated. Two more read a tenant's
+//! principal bindings (S10b-8): `remote bindings list` and `get`; four
+//! more write one: `create` and `update` (a full replace of its name,
+//! profile, claim policy and status, or the short disable), each from a
+//! `--body` file, `disable` and `delete`; every one but a disable and a
+//! disable-only update widens access, and with `--acknowledge-widening`
+//! may be left pending for a second approver (exit 0, not applied).
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -222,9 +228,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// checker write (`remote checkers create`, `update`, `tenants add`,
 /// `tenants remove`), a tenant write (`remote tenants create`, `update`,
 /// `disable`), a principal write (`remote principals create`, `update`,
-/// `disable`) and a service identity write (`remote services create`,
+/// `disable`), a service identity write (`remote services create`,
 /// `update`, `disable`, `audiences add`, `audiences remove`; also any
-/// answer left pending): the next line says what to
+/// answer left pending) and a principal binding write (`remote bindings
+/// create`, `update`, `disable`, `delete`): the next line says what to
 /// read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
@@ -483,6 +490,14 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteBindingWrite(flags) => cmd_remote_status::run_binding_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteBindingWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -608,16 +623,21 @@ const fn committed(command: &Command) -> Option<&'static str> {
         ),
         // Never pending, as a principal write. An applied create is never
         // to be repeated: its name is unique among a tenant's service
-        // identities, but an update can change it, after which a repeat
-        // makes a second service. So a name match is only a candidate.
+        // identities and among its service principals, and its service
+        // principal (the same id) keeps the name when an update changes
+        // the identity's; once updates have changed both, a repeat makes a
+        // second service. So a name match in either list is only a
+        // candidate.
         Command::RemoteServiceWrite(args::RemoteServiceWrite {
             write: args::ServiceWriteFlags::Create { .. },
             ..
         }) => Some(
             "the service create applied, but its output cannot be written: do not run it again \
-             (a service's name can be changed by an update, after which a repeat makes a second \
-             service); to find its id, read every page of remote services list --json (the same \
-             --tenant): a service whose name equals the body's name as a JSON string is only a \
+             (its service identity and its service principal, one id for both, each hold its \
+             name until an update changes it, and once both have been changed a repeat makes a \
+             second service); to find its id, read every page of remote services list --json and \
+             of remote principals list --json (the same --tenant): a service identity or a \
+             service principal whose name equals the body's name as a JSON string is only a \
              candidate (an update can free a name for another service), so get independent \
              confirmation of the id before using it",
         ),
@@ -625,6 +645,28 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the server answered the service write, but its output cannot be written: read the \
              tenant's services (remote services list or get, the same --tenant) before writing \
              again",
+        ),
+        // Applied (a pending answer's line is `queued`'s). An applied
+        // create is never to be repeated: a name is unique among a tenant's
+        // bindings, but an update can change it and a delete free it, and
+        // a create under the gate reads no name, so a repeat can make a
+        // second binding or queue another operation. A name match is only
+        // a candidate.
+        Command::RemoteBindingWrite(args::RemoteBindingWrite {
+            write: args::BindingWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the binding create applied, but its output cannot be written: do not run it again \
+             (a repeat left pending queues another operation whatever the name, and once an \
+             update has changed this binding's name a repeat can make a second binding); to find \
+             its id, read every page of remote bindings list --json (the same --tenant): a \
+             binding whose name equals the body's name as a JSON string is only a candidate (an \
+             update or a delete can free a name for another binding), so get independent \
+             confirmation of the id before using it",
+        ),
+        Command::RemoteBindingWrite(_) => Some(
+            "the binding write applied, but its output cannot be written: read the tenant's \
+             bindings (remote bindings list or get, the same --tenant) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)
@@ -635,6 +677,48 @@ const fn committed(command: &Command) -> Option<&'static str> {
         | Command::RemoteStatus(_)
         | Command::RemoteRead(_) => None,
     }
+}
+
+/// What a write that succeeded left pending (its output that of a pending
+/// answer, [`is_pending`]), said after its output could not be written in
+/// place of [`committed`]'s line; none for a write that [`committed`]'s
+/// line covers either way. Nothing was applied, and a repeat queues
+/// another operation: a pending create reads no name, and a pending update
+/// or delete leaves the binding's revision as it was.
+const fn queued(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::RemoteBindingWrite(args::RemoteBindingWrite {
+            write: args::BindingWriteFlags::Create { .. },
+            ..
+        }) => Some(
+            "the binding create was queued, pending and not applied, but its output cannot be \
+             written: do not run it again (a repeat queues another pending operation); to find \
+             the operation, read every page of remote operations list --tenant --json (the same \
+             --tenant): an open principal_binding_create whose plan holds the body's values is \
+             only a candidate (an earlier create can have queued the same), so get independent \
+             confirmation of its id before deciding it",
+        ),
+        Command::RemoteBindingWrite(_) => Some(
+            "the binding write was queued, pending and not applied, but its output cannot be \
+             written: do not run it again (a repeat queues another pending operation, as the \
+             binding's revision does not move until one is approved); to find the operation, \
+             read every page of remote operations list --tenant --json (the same --tenant): an \
+             open operation of the write's kind whose plan names --binding and whose \
+             expected_revision is --expected-revision is only a candidate (an earlier write can \
+             have queued the same), so get independent confirmation of its id before deciding \
+             it",
+        ),
+        _ => None,
+    }
+}
+
+/// Whether `output` is a pending answer's (`result: pending` first, or,
+/// with `--json`, `"result":"pending"` last: `cmd_remote_status`'s
+/// `pending`). An applied answer's ends with its `result: applied` line or
+/// member, and a member's value is escaped, so neither is ever taken for
+/// it.
+fn is_pending(output: &str) -> bool {
+    output.starts_with("result: pending,") || output.ends_with(",\"result\":\"pending\"}\n")
 }
 
 /// An online command on a platform without Unix sockets: parsed, then
@@ -691,8 +775,13 @@ fn write_locked<L: Write>(mut lock: L, bytes: &[u8]) -> io::Result<()> {
 fn main() -> ExitCode {
     let (outcome, committed) = match args::parse(std::env::args_os().skip(1)) {
         Ok(command) => {
-            let committed = committed(&command);
-            (run(command), committed)
+            let (committed, queued) = (committed(&command), queued(&command));
+            let outcome = run(command);
+            let committed = match queued {
+                Some(queued) if is_pending(&outcome.output) => Some(queued),
+                _ => committed,
+            };
+            (outcome, committed)
         }
         Err(failure) => (failure.into(), None),
     };

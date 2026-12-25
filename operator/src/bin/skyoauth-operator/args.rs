@@ -28,8 +28,8 @@
 //! operator-roles`, `remote resource-servers list` and `get`, `remote
 //! tenant-assignments list` and `get`, `remote actions list` and `get`,
 //! `remote checkers list` and `get`, `remote tenants list` and `get`,
-//! `remote principals list` and `get` and `remote services list` and
-//! `get`) take CONN and their IDs
+//! `remote principals list` and `get`, `remote services list` and `get`
+//! and `remote bindings list` and `get`) take CONN and their IDs
 //! (`--tenant`, `--operation`, `--source`, `--keyset`, `--version`,
 //! `--entry`, `--operator`, `--credential`, `--binding`,
 //! `--resource-server`, `--assignment`, `--action`, `--checker`,
@@ -103,7 +103,12 @@
 //! `--tenant`, `--service` (but a create), `--body` (a create and an
 //! update; the file is read by the command, not here), `--resource-server`
 //! (an audience write) and `--expected-revision` (but a create), and no
-//! switch of their own, with the write class's waits.
+//! switch of their own, with the write class's waits. The principal
+//! binding writes (`remote bindings create`, `update`, `disable` and
+//! `delete`) take CONN, `--tenant`, `--binding` (but a create), `--body` (a
+//! create and an update; the file is read by the command, not here),
+//! `--expected-revision` (but a create) and the switch
+//! `--acknowledge-widening` (but a disable), with the write class's waits.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -291,6 +296,20 @@ Usage:
   skyoauth-operator remote services audiences add|remove CONN
       --tenant ID --service ID --resource-server ID
       --expected-revision N                                        (Unix only)
+  skyoauth-operator remote bindings list CONN --tenant ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote bindings get CONN --tenant ID
+      --binding ID                                                 (Unix only)
+  skyoauth-operator remote bindings create CONN --tenant ID
+      --body FILE [--acknowledge-widening]                         (Unix only)
+  skyoauth-operator remote bindings update CONN --tenant ID
+      --binding ID --body FILE --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote bindings disable CONN --tenant ID
+      --binding ID --expected-revision N                           (Unix only)
+  skyoauth-operator remote bindings delete CONN --tenant ID
+      --binding ID --expected-revision N
+      [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -463,10 +482,11 @@ and get, remote operators list and get, remote credentials list and get,
 remote operator-roles list and get, remote resource-servers list and
 get, remote tenant-assignments list and get, remote actions list and get,
 remote checkers list and get, remote tenants list and get, remote
-principals list and get and remote services list and get are reads of
-the admin API: each makes one connection as remote status does, reads
-and compares the instance identity on it, then sends its one GET on the
-same connection, after the identity's response. remote operations reads
+principals list and get, remote services list and get and remote
+bindings list and get are reads of the admin API: each makes one
+connection as remote status does, reads and compares the instance
+identity on it, then sends its one GET on the same connection, after the
+identity's response. remote operations reads
 the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
 required; remote keyset-versions reads the versions of a tenant's keyset
@@ -511,6 +531,10 @@ service identities of --tenant (required), each one's id, tenant_id,
 name, max_scopes, max_resource_constraints (null for a stored value the
 service cannot render), resource_server_ids (its audiences), status and
 revision, and get takes its ID as --service (an ID as --after is).
+remote bindings reads the principal bindings of --tenant (required),
+each one's id, tenant_id, name, trust_source_id, profile,
+claim_match_policy, workload_principal_id, status and revision, and get
+takes its ID as --binding (an ID as --after is).
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
@@ -518,7 +542,7 @@ read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, versions: N, egress_allowlist: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
 tenant_assignments: N, actions: N, checker_identities: N, tenants: N,
-principals: N, services: N),
+principals: N, services: N, bindings: N),
 the page's length, then each element's members as operations[I].NAME:
 (sources[I].NAME: and so on, by the page's name), then
 next:,
@@ -526,8 +550,8 @@ the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
 entries, operators, credentials, role bindings, resource servers, tenant
-assignments, actions, checkers, tenants, principals or services carries
-null). A get
+assignments, actions, checkers, tenants, principals, services or bindings
+carries null). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -537,7 +561,8 @@ route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
 above --after, so that paging advances; an entries, operators,
 credentials, role bindings, resource servers, tenant assignments,
-actions, checkers, tenants, principals or services page's the same), and
+actions, checkers, tenants, principals, services or bindings page's the
+same), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
 a tenant assignment, an action or a checker of the --resource-server (its
@@ -570,7 +595,19 @@ bytes with no control character, its created_at in that range, no member
 null; a service's tenant_id the --tenant, its name as an entry's
 exact_destination, its max_scopes as a resource server's scopes, its
 max_resource_constraints an object or null, its resource_server_ids each
-1 to 255 bytes without a NUL, in strictly increasing byte order.
+1 to 255 bytes without a NUL, in strictly increasing byte order; a
+principal binding's tenant_id the --tenant, its name as an entry's
+exact_destination, its trust_source_id and workload_principal_id each 1
+to 255 bytes without a NUL, its profile github_production,
+kubernetes_production or generic_production, its claim_match_policy a
+non-empty object of strings in strictly increasing byte order of its
+claims, without a NUL, holding each claim its profile requires with a
+value that is not empty (github_production: repository_owner_id,
+repository_id, event_name, ref, environment and workflow_ref;
+kubernetes_production: kubernetes.io/serviceaccount/namespace,
+kubernetes.io/serviceaccount/service-account.name and
+kubernetes.io/serviceaccount/service-account.uid; generic_production:
+sub), no member null.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -601,7 +638,10 @@ create or enable, a keyset version of the tenant; a create's at revision
 --expected-revision from 1, an enable's enabled; for an egress allowlist
 create or enable, the entry of the operation's plan, at the same
 revisions; for a role binding create or enable, the binding of the
-operation's plan, enabled, at the same revisions; else exit 5),
+operation's plan, enabled, at the same revisions; for a principal binding
+create or update, the binding of the operation's plan, of the tenant, at
+the same revisions, and for its delete the binding as the plan holds it,
+at --expected-revision; else exit 5),
 printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
@@ -1218,11 +1258,85 @@ it as JSON values) or, after a create, read the --tenant's services
 principals list --json, every page): a create has no idempotency key; a
 service or a service principal of that name means the name is held (by
 this write or another), so do not run it again, but none is inconclusive
-(an update can have given an applied create's service another name since,
-and a repeat then makes a second service), so also review each service of
+(an applied create's service identity and its service principal can each
+have been given another name since, and once both have, a repeat makes a
+second service), so also review each service of
 that list not known before and get independent confirmation outside this
 command (from the tenant's other operators) that no service was created
 by this write before running it again.
+
+remote bindings create, update, disable and delete write a principal
+binding of --tenant (required) over one connection, as service writes do.
+create sends the --body file (POST to the --tenant's bindings), its body
+exactly name, trust_source_id, profile, claim_match_policy (an object of
+strings) and workload_principal_id and status; the binding's id is the
+server's, never sent. update sends the file to --binding with
+\"expected_revision\":N appended (PATCH, a full replace of name, profile,
+claim_match_policy and status; the trust source and the workload
+principal never change), or, a file of {\"status\":\"disabled\"} alone
+without --acknowledge-widening, the short disable; disable sends exactly
+{\"status\":\"disabled\",\"expected_revision\":N} to --binding; delete sends
+{\"expected_revision\":N} to --binding (DELETE). --acknowledge-widening
+appends \"acknowledge_widening\":true to the body of a create, an update
+or a delete (a body over 65536 bytes with the appended members: exit 3);
+disable takes none. --body is read and checked as a trust source's.
+The service has no short enable: a disabled binding is enabled by an
+update with status enabled. --tenant and --binding are IDs as --after
+is; --expected-revision is from 1 (0: exit 2, before any connection).
+Every create, every delete and every update but a disable-only one
+(status disabled, every other member the stored one) widens access:
+without --acknowledge-widening the service refuses each of them before
+it writes anything (widening_not_acknowledged; the delete of an enabled
+binding is conflict first); with it, the write is applied, or pending
+(202), not applied until a distinct security_admin approves it. A
+disable, and a disable-only update, is applied at once, with the flag or
+without it, in a disabled tenant too. The answer must be 201 (create) or
+200 (the others) applied, the binding printed as get prints it, then
+result: applied: a created one of the --tenant with the name,
+trust_source_id, profile, claim_match_policy (the same claims and values,
+in any order), workload_principal_id and status sent, at revision 1; an
+updated one the --binding at the revision after --expected-revision with
+the name, profile, claim_match_policy and status sent (the short disable:
+disabled); a disabled one the --binding at that revision, disabled; a
+deleted one the --binding as it was, at --expected-revision, disabled; or
+pending (202, never for disable), printed as a trust source write's: the
+operation of the --tenant of its kind (principal_binding_create, _update
+or _delete), its expected_revision 0 (create) or --expected-revision, its
+plan the service's members of its kind holding what was sent (a delete's:
+the --binding at --expected-revision); else exit 5. A file the server
+refuses (a member left out, in another form or one it does not take, or
+a value it or its database refuses: a name empty, over 2048 bytes or
+holding a space or a control character, a profile other than
+github_production, kubernetes_production and generic_production, a
+claim_match_policy that is not a non-empty object of strings or lacks a
+claim its profile requires or holds it empty, a trust_source_id or
+workload_principal_id empty or over 255 bytes; an update file of status
+alone with --acknowledge-widening) is sent all the same, and a 2xx to it
+is exit 5, as is any other unknown outcome of it (check the file before
+writing again). A 2xx, whole or failed after its status line, to a
+create or a delete sent without --acknowledge-widening or to an update
+to status enabled sent without it, a 202 to any other update sent
+without it, or a 202 to a disable or to the short disable, contradicts
+the service: exit 5. The waits are those of cancel and reject. Exit 1:
+another instance ID, an error of the catalogue (widening_not_acknowledged:
+review the write, then repeat it with --acknowledge-widening;
+stale_revision: read it again with remote bindings get --json; conflict:
+another binding of the tenant holds the name, or the trust source or the
+workload principal is not one of the tenant's (create), or the binding is
+enabled (disable it first) or a service grant or a pending operation
+names it (delete); not_found: no such tenant or binding; tenant_disabled:
+a disabled tenant takes only a disable), or auth_unavailable answered
+with Retry-After: 1 (nothing was applied). Exit 6: the write was not
+sent. Exit 5: the write was sent and its outcome is unknown: reconcile
+as the message says before running the command again. A create has no
+idempotency key, and the service checks no name before it queues one: a
+create run again with --acknowledge-widening may queue a second pending
+operation (whose approve is refused, not_approvable, once the name is
+taken), or apply a second binding once the first one's name has been
+changed; a binding or a pending operation found by the name or the
+members sent is only a candidate, so a create is run again only with
+independent confirmation outside this command that it neither applied
+nor queued.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -1230,11 +1344,11 @@ issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
 read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
-keyset version, policy, egress allowlist or role binding write, an
-enrollment or a credential add: the same; a resource server, tenant
-assignment, action, checker, tenant, principal or service write:
-applied; an operator disable or a credential revocation: applied, or
-already so after stale_revision),
+keyset version, policy, egress allowlist, role binding or principal
+binding write, an enrollment or a credential add: the same; a resource
+server, tenant assignment, action, checker, tenant, principal or service
+write: applied; an operator disable or a credential revocation: applied,
+or already so after stale_revision),
 or the help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
@@ -1248,18 +1362,19 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
 a remote decision, a remote trust source, keyset version, policy, egress
-allowlist or role binding write, an operator disable or a credential
-revocation, an enrollment or a credential add, a resource server,
-tenant assignment, action, checker, tenant, principal or service write)
+allowlist, role binding or principal binding write, an operator disable
+or a credential revocation, an enrollment or a credential add, a
+resource server, tenant assignment, action, checker, tenant, principal
+or service write)
 is unknown: do not repeat a bootstrap, a restore or a remote write,
 reconcile first as the message says; an issue-challenge cannot be
 reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
 decision was not sent; a remote trust source, keyset version, policy,
-egress allowlist or role binding write, an operator disable or a
-credential revocation, an enrollment or a credential add, a resource
-server, tenant assignment, action, checker, tenant, principal or service
-write: the write was not sent), or the reply of
+egress allowlist, role binding or principal binding write, an operator
+disable or a credential revocation, an enrollment or a credential add, a
+resource server, tenant assignment, action, checker, tenant, principal
+or service write: the write was not sent), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
 ";
@@ -1357,6 +1472,10 @@ pub enum Command {
     /// `audiences remove` (their flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteServiceWrite(RemoteServiceWrite),
+    /// `remote bindings create`, `update`, `disable` or `delete` (their
+    /// flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteBindingWrite(RemoteBindingWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1673,6 +1792,17 @@ pub enum Read {
         tenant: PathValue,
         service: PathValue,
     },
+    /// `remote bindings list`: the principal bindings of `--tenant`, the
+    /// page after `--after`.
+    Bindings {
+        tenant: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote bindings get`: `--binding` of `--tenant`.
+    Binding {
+        tenant: PathValue,
+        binding: PathValue,
+    },
 }
 
 impl Read {
@@ -1709,6 +1839,8 @@ impl Read {
             Self::Principal { .. } => "remote principals get",
             Self::Services { .. } => "remote services list",
             Self::Service { .. } => "remote services get",
+            Self::Bindings { .. } => "remote bindings list",
+            Self::Binding { .. } => "remote bindings get",
         }
     }
 }
@@ -2307,6 +2439,60 @@ impl ServiceWriteFlags {
     }
 }
 
+/// The flags of `remote bindings create`, `update`, `disable` or `delete`:
+/// a write of one of the principal bindings of `--tenant`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteBindingWrite {
+    pub conn: Conn,
+    pub tenant: PathValue,
+    pub write: BindingWriteFlags,
+}
+
+/// Which principal binding write, with its flags beside `--tenant`. The
+/// `--body` file is read by the command, not here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum BindingWriteFlags {
+    /// `create`: `--body`, `--acknowledge-widening`.
+    Create {
+        body: PathBuf,
+        acknowledge_widening: bool,
+    },
+    /// `update`: `--binding`, `--body`, `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Update {
+        binding: PathValue,
+        body: PathBuf,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+    /// `disable`: `--binding`, `--expected-revision` (the service's short
+    /// disable, never gated).
+    Disable {
+        binding: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+    /// `delete`: `--binding`, `--expected-revision`,
+    /// `--acknowledge-widening`.
+    Delete {
+        binding: PathValue,
+        expected_revision: ExpectedRevision,
+        acknowledge_widening: bool,
+    },
+}
+
+impl BindingWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "remote bindings create",
+            Self::Update { .. } => "remote bindings update",
+            Self::Disable { .. } => "remote bindings disable",
+            Self::Delete { .. } => "remote bindings delete",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -2337,7 +2523,8 @@ impl Command {
             | Self::RemoteCheckerWrite(_)
             | Self::RemoteTenantWrite(_)
             | Self::RemotePrincipalWrite(_)
-            | Self::RemoteServiceWrite(_) => None,
+            | Self::RemoteServiceWrite(_)
+            | Self::RemoteBindingWrite(_) => None,
         }
     }
 }
@@ -2372,6 +2559,7 @@ const PRINCIPALS: &str = "principals";
 const SERVICES: &str = "services";
 /// `audiences`, the group of `remote services audiences add` and `remove`.
 const AUDIENCES: &str = "audiences";
+const BINDINGS: &str = "bindings";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -2385,6 +2573,7 @@ const REVOKE: &str = "revoke";
 const ENROLL: &str = "enroll";
 const ADD: &str = "add";
 const REMOVE: &str = "remove";
+const DELETE: &str = "delete";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -2738,6 +2927,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(TENANTS) => remote_read(TENANTS, flags),
         Some(PRINCIPALS) => remote_read(PRINCIPALS, flags),
         Some(SERVICES) => remote_read(SERVICES, flags),
+        Some(BINDINGS) => remote_read(BINDINGS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -2746,7 +2936,8 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
 /// `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-/// `tenants`, `principals` or `services`), from the arguments after the family: its
+/// `tenants`, `principals`, `services` or `bindings`), from the arguments
+/// after the family: its
 /// command, `list` or `get` (where the help may also be asked for), then
 /// its flags, the connection flags first and the IDs after them, each a
 /// path value.
@@ -2823,6 +3014,11 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (SERVICES, Some(AUDIENCES)) = (family, command.to_str()) {
         return remote_service_audiences(flags);
     }
+    if let (BINDINGS, Some(write @ (CREATE | UPDATE | DISABLE | DELETE))) =
+        (family, command.to_str())
+    {
+        return remote_binding_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -2859,6 +3055,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (PRINCIPALS, Some(GET)) => ("remote principals get", &[TENANT, PRINCIPAL]),
         (SERVICES, Some(LIST)) => ("remote services list", &[TENANT, AFTER]),
         (SERVICES, Some(GET)) => ("remote services get", &[TENANT, SERVICE]),
+        (BINDINGS, Some(LIST)) => ("remote bindings list", &[TENANT, AFTER]),
+        (BINDINGS, Some(GET)) => ("remote bindings get", &[TENANT, BINDING]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -2974,6 +3172,14 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (SERVICES, false) => Read::Service {
             tenant: given.required_path_value(TENANT)?,
             service: given.required_path_value(SERVICE)?,
+        },
+        (BINDINGS, true) => Read::Bindings {
+            tenant: given.required_path_value(TENANT)?,
+            after: given.path_value(AFTER)?,
+        },
+        (BINDINGS, false) => Read::Binding {
+            tenant: given.required_path_value(TENANT)?,
+            binding: given.required_path_value(BINDING)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -3098,6 +3304,79 @@ fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, F
         },
     };
     Ok(Command::RemoteSourceWrite(RemoteSourceWrite {
+        conn,
+        tenant,
+        write,
+    }))
+}
+
+/// A principal binding write (`create`, `update`, `disable` or `delete`,
+/// `write`), from its flags: CONN and `--tenant`; `--binding` for all but a
+/// create; `--body` for a create and an update; `--expected-revision` for
+/// all but a create, from 1 ([`Given::stored_revision`]); the switch
+/// `--acknowledge-widening` for all but a disable (never gated). Its waits
+/// are the write class's (51 s at least, 60 s idle by default). Nothing
+/// here reads a file: the `--body` file is read by the command, after the
+/// credential files.
+fn remote_binding_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => ("remote bindings create", &[TENANT, BODY]),
+        UPDATE => (
+            "remote bindings update",
+            &[TENANT, BINDING, BODY, EXPECTED_REVISION],
+        ),
+        DISABLE => (
+            "remote bindings disable",
+            &[TENANT, BINDING, EXPECTED_REVISION],
+        ),
+        _ => (
+            "remote bindings delete",
+            &[TENANT, BINDING, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let widening: &[&'static str] = if write == DISABLE {
+        &[]
+    } else {
+        &[ACKNOWLEDGE_WIDENING]
+    };
+    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    let tenant = given.required_path_value(TENANT)?;
+    // Each field in the order of its flag's check: `--binding`, `--body`,
+    // `--expected-revision`.
+    let write = match write {
+        CREATE => BindingWriteFlags::Create {
+            body: given.required_text(BODY)?.into(),
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        UPDATE => BindingWriteFlags::Update {
+            binding: given.required_path_value(BINDING)?,
+            body: given.required_text(BODY)?.into(),
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+        DISABLE => BindingWriteFlags::Disable {
+            binding: given.required_path_value(BINDING)?,
+            expected_revision: given.stored_revision()?,
+        },
+        _ => BindingWriteFlags::Delete {
+            binding: given.required_path_value(BINDING)?,
+            expected_revision: given.stored_revision()?,
+            acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+        },
+    };
+    Ok(Command::RemoteBindingWrite(RemoteBindingWrite {
         conn,
         tenant,
         write,

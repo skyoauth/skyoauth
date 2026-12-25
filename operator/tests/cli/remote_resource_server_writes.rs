@@ -190,10 +190,10 @@ fn the_help_shows_the_resource_server_writes() {
         "remote resource-servers create, update and disable write a resource\nserver",
         "None is ever gated, and none takes --acknowledge-widening.",
         "A 202, whole or failed after its status\nline, contradicts the service: exit 5.",
-        "a resource server, tenant\nassignment, action, checker, tenant, principal or service \
-         write:\napplied;",
-        "a credential add, a resource server,\ntenant assignment, action, checker, tenant, \
-         principal or service write)\nis unknown",
+        "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
+         applied;",
+        "a credential add, a\nresource server, tenant assignment, action, checker, tenant, \
+         principal\nor service write)\nis unknown",
         "with --json to\ncompare an update's members with the body as JSON values",
         "any other unknown outcome of it, whose message asks for the file to be\nchecked",
     ] {

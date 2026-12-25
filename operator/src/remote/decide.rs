@@ -41,8 +41,9 @@
 //! for [`EGRESS_CREATE_KIND`] and [`EGRESS_ENABLE_KIND`]; the role binding
 //! of the plan for [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`]; the
 //! operator and credential, or the credential, of the plan for
-//! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; any object for the kinds
-//! whose read the client lacks), a cancel's
+//! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; the principal binding of
+//! the plan, of the `--tenant`, for [`BINDING_KINDS`]; any object for the
+//! kinds whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
@@ -59,6 +60,9 @@ use sha2::{Digest as _, Sha256};
 use crate::recovery::canonical::push_string;
 
 use super::{
+    binding_write::{
+        BINDING_CREATE_KIND, BINDING_DELETE_KIND, BINDING_UPDATE_KIND, PrincipalBindingPlan,
+    },
     client::{Deadline, NotSent, ReadFailure, RemoteError, Session, Step, Waits},
     config::{
         DIGEST_TEXT_BYTES, Endpoint, ExpectedRevision, InstanceId, PathValue, RequestDigest,
@@ -129,7 +133,8 @@ impl fmt::Display for Mismatch {
 /// plan), [`ROLE_CREATE_KIND`] and [`ROLE_ENABLE_KIND`] (S9b PR 5b: the
 /// role binding of the plan) and [`ENROLL_KIND`] and
 /// [`CREDENTIAL_ADD_KIND`] (S9b PR 5d: the operator and credential, or the
-/// credential, of the plan); the other kinds' `object` is checked to be an
+/// credential, of the plan) and [`BINDING_KINDS`] (S10b-8: the principal
+/// binding of the plan); the other kinds' `object` is checked to be an
 /// object only, and shown as received: any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
 
@@ -156,6 +161,20 @@ pub const INSTANCE_KINDS: [&str; 7] = [
 /// past `--expected-revision`, itself from 1, `enabled`.
 pub const KEYSET_VERSION_KINDS: [&str; 2] =
     ["trust_keyset_version_create", "trust_keyset_version_enable"];
+
+/// The operation kinds whose approve answers a principal binding as its
+/// `object` (S10b-8), checked against the binding read's shape, its
+/// `tenant_id` the `--tenant`, and against the operation's `plan` (the
+/// service's exact members of its kind, `PrincipalBindingPlan::parse`):
+/// a create's new binding of the plan's ID and six members at revision 1,
+/// an update's binding of the plan's ID and new members one revision past
+/// `--expected-revision`, a delete's binding as the plan holds it, at
+/// `--expected-revision` (`PrincipalBindingPlan::is_applied`).
+pub const BINDING_KINDS: [&str; 3] = [
+    BINDING_CREATE_KIND,
+    BINDING_UPDATE_KIND,
+    BINDING_DELETE_KIND,
+];
 
 /// The decision a command sends on the pending operation `operation` (the
 /// instance's without `tenant`, the tenant's with it). `Debug` prints the
@@ -274,8 +293,9 @@ impl Decision {
     /// ([`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`]), else only an
     /// object. The operation's plan is not given: an approve of a trust
     /// source or a keyset version kind, of [`POLICY_UPDATE_KIND`], of an
-    /// egress or of a role binding kind, whose `object` is checked against
-    /// its plan, is answered by [`Self::answer_planned`] only.
+    /// egress, a role binding or a principal binding kind, whose `object`
+    /// is checked against its plan, is answered by
+    /// [`Self::answer_planned`] only.
     ///
     /// # Errors
     ///
@@ -293,7 +313,7 @@ impl Decision {
     /// [`decide`] compares it, with `--instance-id`), one of
     /// [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`] the plan's entry,
     /// one of [`ROLE_CREATE_KIND`] or [`ROLE_ENABLE_KIND`] the plan's
-    /// binding.
+    /// binding, one of [`BINDING_KINDS`] the plan's principal binding.
     ///
     /// # Errors
     ///
@@ -487,7 +507,18 @@ pub fn decide(
 /// an enrollment's operator of the plan's `admin_id` and `created_at_us`,
 /// `enabled`, and its credential; a credential add's credential; the
 /// credential of the plan's `credential_id`, `admin_id`, key (its public
-/// identity) and trust anchor reference, `enabled` and unrevoked.
+/// identity) and trust anchor reference, `enabled` and unrevoked. For
+/// [`BINDING_KINDS`] (S10b-8), the principal binding of its read's shape,
+/// of `tenant` when given, of the operation's `plan` (the service's exact
+/// members of its kind, [`PrincipalBindingPlan::parse`]) as its approve
+/// writes it at `expected_revision` ([`PrincipalBindingPlan::is_applied`]):
+/// a create's of the plan's `binding_id` and six binding members at
+/// revision 1, an update's of the plan's `binding_id` and four new members
+/// one past `expected_revision`, a delete's the plan's `binding`, member
+/// for member, at `expected_revision`; the plan's
+/// `requester_credential_id`, a create's stored trust source and workload
+/// principal and an update's `changed` and `prior` are compared with
+/// nothing.
 fn is_of_kind(
     kind: &str,
     plan: &str,
@@ -525,6 +556,10 @@ fn is_of_kind(
         // no revision): any other is not one of theirs.
         expected_revision.get() == 0
             && KeyPlan::parse(plan, kind).is_some_and(|plan| plan.is_object(object))
+    } else if BINDING_KINDS.contains(&kind) {
+        Object::is_binding(object, tenant)
+            && PrincipalBindingPlan::parse(kind, plan)
+                .is_some_and(|plan| plan.is_applied(object, expected_revision))
     } else {
         true
     }

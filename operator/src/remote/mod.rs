@@ -217,6 +217,19 @@
 //!   body the client's own, a removal a `DELETE`. Never gated: the answer
 //!   is the applied identity ([`Written::Applied`]) only, a 202 a
 //!   contradiction (exit 5).
+//! - S10b-8, a tenant's principal bindings: their routes
+//!   ([`Request::bindings_list`], [`Request::binding`]) and their shapes
+//!   ([`Object::binding`], [`Page::bindings`]: the binding's nine members,
+//!   its policy holding the predicates its profile requires; a page as a
+//!   services page), read by [`read_route`] as the others; and their
+//!   writes, [`write_binding`] (`remote bindings create`, `update`,
+//!   `disable` and `delete`, a [`BindingWrite`]), one connection as
+//!   [`write_source`]'s, a create's or an update's `--body` file read and
+//!   checked as a trust source's ([`read_body`]), a delete's body the
+//!   client's own. Gated but a disable: the answer is [`Written`], the
+//!   applied binding or the pending operation of [`BINDING_CREATE_KIND`],
+//!   [`BINDING_UPDATE_KIND`] or [`BINDING_DELETE_KIND`], whose approve
+//!   answers the binding of its plan.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -225,6 +238,8 @@
 mod action_write;
 #[cfg(unix)]
 mod assignment_write;
+#[cfg(unix)]
+mod binding_write;
 #[cfg(unix)]
 mod body;
 #[cfg(unix)]
@@ -279,6 +294,11 @@ pub use action_write::{ActionVerb, ActionWrite, write_action};
 #[cfg(unix)]
 pub use assignment_write::{AssignmentVerb, AssignmentWrite, write_tenant_assignment};
 #[cfg(unix)]
+pub use binding_write::{
+    BINDING_CREATE_KIND, BINDING_DELETE_KIND, BINDING_UPDATE_KIND, BindingVerb, BindingWrite,
+    write_binding,
+};
+#[cfg(unix)]
 pub use body::{
     BodyError, FlagMember, MAX_BODY_BYTES, MAX_BODY_DEPTH, MAX_KEYSET_BODY_BYTES, Syntax,
 };
@@ -305,7 +325,7 @@ pub use credential::{
 };
 #[cfg(unix)]
 pub use decide::{
-    Decision, DecisionKind, INSTANCE_KINDS, KEYSET_VERSION_KINDS, Mismatch, Remote,
+    BINDING_KINDS, Decision, DecisionKind, INSTANCE_KINDS, KEYSET_VERSION_KINDS, Mismatch, Remote,
     TRUST_SOURCE_KINDS, decide, recomputed_digest,
 };
 #[cfg(unix)]

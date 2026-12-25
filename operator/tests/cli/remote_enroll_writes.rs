@@ -235,7 +235,7 @@ fn the_help_shows_the_enrollment_and_the_credential_add() {
         "a key it cannot read, whose DER is over its bound of 4096 bytes\nor whose algorithm its \
          signature algorithm policy refuses is 400 (exit\n1); an approve after the policy came \
          to refuse it is 409\nnot_approvable (exit 1)",
-        "an\nenrollment or a credential add: the same;",
+        "an enrollment or a credential add: the same;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }

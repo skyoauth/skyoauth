@@ -87,8 +87,8 @@ pub const MAX_OBJECT_BODY_BYTES: usize = 1024 * 1024;
 /// page budget. The service trims a page to it (`page_body::trim`) in the
 /// operations, the trust sources, the keyset versions and every workload
 /// list this client reads (the resource servers, tenant assignments,
-/// actions, checker identities, tenants, principals and service
-/// identities). Each holds a page
+/// actions, checker identities, tenants, principals, service identities
+/// and principal bindings). Each holds a page
 /// to it except a page of one element, listed alone whatever its size: an
 /// envelope and cursor can push a one-element page over the cap. The other
 /// lists (the egress allowlist, the operators, the credentials and the

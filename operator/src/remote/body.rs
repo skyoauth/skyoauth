@@ -3,7 +3,8 @@
 //! "HTTP", JSON bodies, and "Commands"), of `remote resource-servers
 //! create` and `update` (S10b-1), of `remote tenant-assignments create`
 //! and `update` (S10b-2), of `remote actions create` and `update`
-//! (S10b-3) and of `remote services create` and `update` (S10b-7): checked
+//! (S10b-3), of `remote services create` and `update` (S10b-7) and of
+//! `remote bindings create` and `update` (S10b-8): checked
 //! for JSON syntax only, sent
 //! as given, the flags' members appended to it as text. The file is read by
 //! the caller (at most its route's cap, as the credential files are read);
@@ -12,8 +13,10 @@
 //! resource server write ([`server_create_body`], [`server_update_body`]),
 //! a tenant assignment write ([`assignment_create_body`],
 //! [`assignment_update_body`]), an action write
-//! ([`action_create_body`], [`action_update_body`]) and a service identity
-//! write ([`service_create_body`], [`service_update_body`]),
+//! ([`action_create_body`], [`action_update_body`]), a service identity
+//! write ([`service_create_body`], [`service_update_body`]) and a
+//! principal binding write ([`binding_create_body`],
+//! [`binding_update_body`]),
 //! [`MAX_KEYSET_BODY_BYTES`] for a keyset version's create
 //! ([`keyset_body`]), each counted on the file and again on the body sent.
 //!
@@ -847,6 +850,194 @@ fn service_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opt
         max_scopes,
         max_resource_constraints,
         resource_server_ids,
+    })
+}
+
+/// A principal binding create's members (S10b-8; `CreateBody` in
+/// `service/src/admin_http/bindings.rs`, `deny_unknown_fields`), each
+/// required, and no other taken but the flag's `acknowledge_widening`.
+const BINDING_CREATE_MEMBERS: [&str; 6] = [
+    "name",
+    "trust_source_id",
+    "profile",
+    "claim_match_policy",
+    "workload_principal_id",
+    "status",
+];
+
+/// A principal binding full replace's members (`UpdateBody`, its
+/// `expected_revision` and the flag's `acknowledge_widening` appended by
+/// the command): a create's but the two references, which no update
+/// changes.
+const BINDING_UPDATE_MEMBERS: [&str; 4] = ["name", "profile", "claim_match_policy", "status"];
+
+/// What a principal binding write's `--body` file sends, as the service
+/// reads it (S10b-8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BindingBody {
+    /// An update's short disable (`PatchBody::Disable`: exactly `status`
+    /// `"disabled"` and `expected_revision`, no `acknowledge_widening`):
+    /// the file's one top-level member `status`, the string `disabled`,
+    /// without `--acknowledge-widening` (with it, the body is a full
+    /// replace that lacks members, [`BindingBody::Unaccepted`]).
+    ShortDisable,
+    /// A body the service takes, with what it copies into the binding it
+    /// writes or the plan it queues ([`BindingCopied`]).
+    Copied(BindingCopied),
+    /// A body the service never applies as sent: a member it requires left
+    /// out or held in another form, a member it does not take, or a value
+    /// it or the database refuses (a name the column refuses, an unknown
+    /// profile, a policy that is not a non-empty object of strings or that
+    /// lacks a predicate its profile requires, a reference that is empty or
+    /// over 255 bytes). It is sent all the same: the service's refusal is
+    /// the caller's answer, which need not be about the body (a missing
+    /// tenant or binding, a stale revision, or the missing acknowledgement
+    /// can be answered first).
+    Unaccepted,
+}
+
+/// What a principal binding create or full replace copies into the binding
+/// it writes (`CreateBody`, `UpdateBody`) and into its pending
+/// operation's plan (`service/src/operation/binding_plan.rs`): `name`,
+/// `profile` and `status`, decoded; `claim_match_policy`, each claim and
+/// value decoded, sorted byte-wise by claim (the service stores a map and
+/// answers it in that order); and a create's `trust_source_id` and
+/// `workload_principal_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindingCopied {
+    pub(crate) name: String,
+    pub(crate) profile: String,
+    pub(crate) claim_match_policy: Vec<(String, String)>,
+    pub(crate) status: String,
+    /// The create's references: `trust_source_id` and
+    /// `workload_principal_id`, in that order; none for an update.
+    pub(crate) references: Option<(String, String)>,
+}
+
+/// The body sent for the `--body` file `file` of a principal binding
+/// create (S10b-8): checked, then with `"acknowledge_widening":true`
+/// appended when `acknowledge_widening` (the module docs), at most
+/// [`MAX_BODY_BYTES`]; with what the service reads of it
+/// ([`BindingBody::Copied`] or [`BindingBody::Unaccepted`]).
+///
+/// The service has no short enable: a disabled binding is enabled by a
+/// full replace, which carries its own name, profile and policy, so no
+/// value a create sends can leave a binding that cannot be enabled again;
+/// the body is held to the route's bound only.
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn binding_create_body(
+    file: &[u8],
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, BindingBody), BodyError> {
+    let (body, members) = scanned_body(file, MAX_BODY_BYTES, None, acknowledge_widening)?;
+    let read = binding_body(file, &members, &BINDING_CREATE_MEMBERS);
+    Ok((body, read))
+}
+
+/// [`binding_create_body`] for a principal binding update,
+/// `"expected_revision":N` appended before the acknowledgement; the short
+/// disable (the file's one member `status`, `disabled`, without
+/// `--acknowledge-widening`) is [`BindingBody::ShortDisable`], any other
+/// body read as a full replace.
+///
+/// # Errors
+///
+/// [`BodyError`]: the file is not sent.
+pub(crate) fn binding_update_body(
+    file: &[u8],
+    expected_revision: ExpectedRevision,
+    acknowledge_widening: bool,
+) -> Result<(Vec<u8>, BindingBody), BodyError> {
+    let (body, members) = scanned_body(
+        file,
+        MAX_BODY_BYTES,
+        Some(expected_revision),
+        acknowledge_widening,
+    )?;
+    let short = !acknowledge_widening
+        && members.len() == 1
+        && sent_strings(file, &members, &["status"]) == [("status", "disabled".to_owned())];
+    let read = if short {
+        BindingBody::ShortDisable
+    } else {
+        binding_body(file, &members, &BINDING_UPDATE_MEMBERS)
+    };
+    Ok((body, read))
+}
+
+/// What the service reads of a principal binding body whose top-level
+/// members are `members`, which must be exactly `names` (a create's or a
+/// full replace's): `name`, `profile`, `status` and a create's two
+/// references strings, `claim_match_policy` an object of strings; and each
+/// value one the service and its table take
+/// (`service/migrations/0004_trust_binding_grant.sql` l.273-319 and the
+/// `0008` checks, which the service checks before it writes or queues):
+/// `name` not empty, at most 2048 bytes and without whitespace or a control
+/// character ([`reads::is_destination`], the service's
+/// `check_binding_name`), `profile` one of [`reads::BINDING_PROFILES`],
+/// `status` `enabled` or `disabled`, the policy not empty and holding each
+/// claim its profile requires with a value that is not empty
+/// ([`reads::has_required_claims`]; a NUL, which `jsonb` refuses, is
+/// refused before, as every body's), and each reference 1 to 255 bytes (its
+/// column's bound; an empty one is no stored row's); else
+/// [`BindingBody::Unaccepted`]. Whether the references name the tenant's
+/// trust source and workload principal, and whether the name is free, are
+/// the service's to decide.
+fn binding_body(file: &[u8], members: &Members, names: &[&'static str]) -> BindingBody {
+    binding_copied(file, members, names).map_or(BindingBody::Unaccepted, BindingBody::Copied)
+}
+
+/// [`binding_body`]'s [`BindingCopied`], if the service takes the body.
+fn binding_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Option<BindingCopied> {
+    if members.len() != names.len() || !names.iter().all(|name| members.contains_key(*name)) {
+        return None;
+    }
+    let strings = sent_strings(file, members, &["name", "profile", "status"]);
+    let [(_, name), (_, profile), (_, status)] = <[_; 3]>::try_from(strings).ok()?;
+    // The file's own JSON (whitespace, any escape), decoded; it passed the
+    // syntax check, so no claim is named twice.
+    let mut scanner = Scanner {
+        bytes: &file[members["claim_match_policy"].clone()],
+        at: 0,
+    };
+    let Some(Value::Object(policy)) = scanner.service_value(1) else {
+        return None;
+    };
+    if !reads::is_destination(&name)
+        || !matches!(status.as_str(), "enabled" | "disabled")
+        || policy.is_empty()
+        || !reads::has_required_claims(&profile, &policy)
+    {
+        return None;
+    }
+    let mut claim_match_policy = policy
+        .into_iter()
+        .map(|(claim, value)| match value {
+            Value::String(value) => Some((claim, value)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    claim_match_policy.sort_unstable();
+    let references = if members.contains_key("trust_source_id") {
+        let ids = sent_strings(file, members, &["trust_source_id", "workload_principal_id"]);
+        let [(_, source), (_, principal)] = <[_; 2]>::try_from(ids).ok()?;
+        let stored = |id: &str| reads::is_stored_id(id, reads::MAX_ID_BYTES);
+        if !stored(&source) || !stored(&principal) {
+            return None;
+        }
+        Some((source, principal))
+    } else {
+        None
+    };
+    Some(BindingCopied {
+        name,
+        profile,
+        claim_match_policy,
+        status,
+        references,
     })
 }
 

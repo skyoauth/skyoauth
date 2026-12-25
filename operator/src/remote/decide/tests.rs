@@ -1496,3 +1496,104 @@ fn a_role_binding_approves_plan_holds_stored_ids_in_its_roles_scope() {
         shape
     );
 }
+
+/// A `generic_production` principal binding `bnd_1` of `tenant` as the
+/// service answers it, named `name`, at `status` and `revision`.
+fn principal_binding_at(tenant: &str, name: &str, status: &str, revision: &str) -> String {
+    format!(
+        r#"{{"id":"bnd_1","tenant_id":"{tenant}","name":"{name}","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{{"aud":"x","sub":"repo:o/r"}},"workload_principal_id":"wp_1","status":"{status}","revision":{revision}}}"#
+    )
+}
+
+/// The plan of a principal binding operation of `kind` on `bnd_1` of
+/// `ten_a`, as the service writes it (`service/src/operation/binding_plan.rs`,
+/// its canonical text): a create's and an update's to `deploy-2`, enabled;
+/// a delete's of the binding at revision 3, disabled.
+fn principal_binding_plan(kind: &str) -> String {
+    let policy = r#"{"aud":"x","sub":"repo:o/r"}"#;
+    match kind {
+        BINDING_CREATE_KIND => format!(
+            r#"{{"binding_id":"bnd_1","claim_match_policy":{policy},"name":"deploy-2","profile":"generic_production","requester_credential_id":"crd_1","status":"enabled","trust_source":{{"id":"tsrc_1","revision":3}},"trust_source_id":"tsrc_1","workload_principal":{{"id":"wp_1","revision":2}},"workload_principal_id":"wp_1"}}"#
+        ),
+        BINDING_UPDATE_KIND => format!(
+            r#"{{"binding_id":"bnd_1","changed":["name","status"],"claim_match_policy":{policy},"name":"deploy-2","prior":{{"name":"deploy-1","status":"disabled"}},"profile":"generic_production","requester_credential_id":"crd_1","status":"enabled"}}"#
+        ),
+        _ => format!(
+            r#"{{"binding":{{"claim_match_policy":{policy},"id":"bnd_1","name":"deploy-1","profile":"generic_production","revision":3,"status":"disabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wp_1"}},"binding_id":"bnd_1","requester_credential_id":"crd_1"}}"#
+        ),
+    }
+}
+
+// Mutants: a principal binding kind's answer not checked against the
+// binding read's shape, its `tenant_id` not against `--tenant`, or not
+// against the plan reviewed (a member, the id, the revision the write
+// leaves: 1 for a create, one past --expected-revision for an update, a
+// delete's binding as it was); a plan of another kind or shape taken.
+#[test]
+fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(
+        BINDING_KINDS,
+        [
+            "principal_binding_create",
+            "principal_binding_update",
+            "principal_binding_delete",
+        ]
+    );
+    for (kind, expected, good) in [
+        (
+            BINDING_CREATE_KIND,
+            "0",
+            principal_binding_at("ten_a", "deploy-2", "enabled", "1"),
+        ),
+        (
+            BINDING_UPDATE_KIND,
+            "3",
+            principal_binding_at("ten_a", "deploy-2", "enabled", "4"),
+        ),
+        (
+            BINDING_DELETE_KIND,
+            "3",
+            principal_binding_at("ten_a", "deploy-1", "disabled", "3"),
+        ),
+    ] {
+        let plan = principal_binding_plan(kind);
+        let check = |plan: &str, expected: &str, object: &str| {
+            tenant_approve(expected)
+                .answer_planned(kind, plan, 200, &approved(object))
+                .map(|_| ())
+        };
+        assert_eq!(check(&plan, expected, &good), Ok(()), "{kind}");
+        let mut objects = vec![
+            good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            good.replace(r#""id":"bnd_1""#, r#""id":"bnd_2""#),
+            good.replace(r#""aud":"x""#, r#""aud":"y""#),
+            good.replace("deploy-", "deploy_"),
+            good.replace(r#""sub":"repo:o/r""#, r#""sub":"""#),
+            good.replace(r#","revision":"#, r#","revision":1"#),
+        ];
+        // An update's plan holds no reference (an update never changes
+        // one): a create's and a delete's are compared.
+        let other_source = good.replace(r#""tsrc_1""#, r#""tsrc_2""#);
+        if kind == BINDING_UPDATE_KIND {
+            assert_eq!(check(&plan, expected, &other_source), Ok(()));
+        } else {
+            objects.push(other_source);
+        }
+        for object in objects {
+            assert_eq!(check(&plan, expected, &object), shape, "{kind} {object}");
+        }
+        for other in BINDING_KINDS.into_iter().filter(|other| *other != kind) {
+            let other_plan = principal_binding_plan(other);
+            assert_eq!(check(&other_plan, expected, &good), shape, "{kind} {other}");
+        }
+        assert_eq!(check("{}", expected, &good), shape, "{kind}");
+        // The revision the write leaves is the approve's own.
+        let past = if kind == BINDING_CREATE_KIND {
+            "1"
+        } else {
+            "4"
+        };
+        assert_eq!(check(&plan, past, &good), shape, "{kind}");
+    }
+}

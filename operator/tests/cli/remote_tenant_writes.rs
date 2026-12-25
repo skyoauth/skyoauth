@@ -250,11 +250,11 @@ fn the_help_shows_the_tenant_writes() {
          a tenant of that name nor none is proof; review each\ntenant of that list not known \
          before and get independent confirmation\noutside this command (from the instance's \
          other operators) that no\ntenant was created by this write before running it again.",
-        "a resource server, tenant\nassignment, action, checker, tenant, principal or service \
-         write:\napplied;",
-        "tenant assignment, action, checker, tenant, principal or service write)\nis unknown",
-        "server, tenant assignment, action, checker, tenant, principal or service\nwrite: the \
-         write was not sent",
+        "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
+         applied;",
+        "tenant assignment, action, checker, tenant, principal\nor service write)\nis unknown",
+        "resource server, tenant assignment, action, checker, tenant, principal\nor service \
+         write: the write was not sent",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
