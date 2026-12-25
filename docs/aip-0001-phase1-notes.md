@@ -283,6 +283,10 @@ check (document an outside directory or check early). Temporary branch
   create case, audience-ADD existence check); TEST A48 wire/library chain and
   stage text; then S10b. Leftover branch claude/s10a-9-signoff too.
 
+- 12-25 00:29: #499 (A48 served grant chain, demo text) merged. TEST carried:
+  Stage::approved reads as APPROVER; a48_grants_tls missing from CREATEROLE
+  lists. #500 (trust-source pre-gate checks) with CODING for review fixes.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
