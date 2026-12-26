@@ -42,7 +42,7 @@ pub(super) const TRUST_ANCHOR: &str = "deployment/operator-ca";
 pub(super) const PIPELINE_SUB: &str = "pipeline:example/release";
 
 /// The fixed clock: `micros` after an origin in microseconds from the
-/// Unix epoch. Never shown. (`demo::m1a_4` and `demo::m1a_6` use the wire
+/// Unix epoch. Never shown. (`demo::m1a_4_library` uses the wire
 /// fixture's clock in seconds instead, `security::wire_fixture::at`.)
 pub(super) fn at(micros: u64) -> SystemTime {
     const T0: u64 = 1_790_000_000_000_000;
@@ -79,25 +79,6 @@ pub(super) fn spki(seed: u8) -> Vec<u8> {
             .as_bytes(),
     );
     der
-}
-
-/// Unpadded base64url (RFC 4648 §5) of `bytes`: how the router writes a
-/// request digest, and the parts of an ID-token-shaped JWT.
-pub(super) fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
-        for i in 0..=chunk.len() {
-            out.push(char::from(
-                ALPHABET[((group >> (18 - 6 * i)) & 0x3f) as usize],
-            ));
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------

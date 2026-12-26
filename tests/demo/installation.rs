@@ -1,5 +1,6 @@
 //! The served installation of the demo journeys that run over the wire
-//! ([`super::m1a_1`], [`super::m1a_2`] and [`super::m1a_4`]): a fresh test database, the startup
+//! ([`super::m1a_1`], [`super::m1a_2`], [`super::m1a_4`] and
+//! [`super::m1a_6`]): a fresh test database, the startup
 //! mirror, the
 //! deployment-local socket and the admin listener, and the built
 //! `skyoauth-operator` run against both, with what a journey reads from
@@ -12,7 +13,9 @@
 //! printable ASCII only). Its key and body files are in a private
 //! directory, and no run may print their paths or the listener's address.
 
-use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{
+    ffi::OsString, fs, net::SocketAddr, os::unix::fs::PermissionsExt, sync::Arc, time::Duration,
+};
 
 use serde_json::Value;
 use skyoauth_scenarios::pg::TestDb;
@@ -160,6 +163,8 @@ pub(super) struct Installation {
     pool: PgPool,
     served: Option<Served>,
     tls: Fixture,
+    /// The listener's trust bundles.
+    bundles: &'static [(&'static str, &'static [&'static str])],
     files: PrivateDir,
     /// The sequence of the last event a step asserted.
     asserted: i64,
@@ -175,9 +180,19 @@ impl Installation {
             pool,
             served: None,
             tls: Fixture::load(),
+            bundles: DEFAULT_BUNDLES,
             files: PrivateDir::new(),
             asserted: 0,
         }
+    }
+
+    /// With the listener trusting `bundles` in place of [`DEFAULT_BUNDLES`].
+    pub(super) fn trusting(
+        mut self,
+        bundles: &'static [(&'static str, &'static [&'static str])],
+    ) -> Self {
+        self.bundles = bundles;
+        self
     }
 
     /// The owner's pool, for the ledger and the registry's reads.
@@ -210,7 +225,7 @@ impl Installation {
         let (_, served_pool) = self.db.runtime_pool(SERVED_CONNECTIONS).await;
         let listener = ServedListener::start_with_ids(
             &served_pool,
-            DEFAULT_BUNDLES,
+            self.bundles,
             Some(Arc::new(SequentialIds::with_seed(LISTENER_SEED))),
         )
         .await;
@@ -295,9 +310,8 @@ impl Installation {
         (code, stdout, stderr)
     }
 
-    /// The socket's `command` with `rest`, which must succeed: its standard
-    /// output. The bootstrap's event is accounted for.
-    pub(super) fn local(&mut self, command: &str, rest: &[&str]) -> String {
+    /// The socket's `command` with `rest`: its exit code and both outputs.
+    pub(super) fn local_run(&self, command: &str, rest: &[&str]) -> (i32, String, String) {
         let socket = &self.served().socket;
         let mut arguments: Vec<OsString> = vec![
             command.into(),
@@ -307,12 +321,33 @@ impl Installation {
             socket.service_uid().to_string().into(),
         ];
         arguments.extend(rest.iter().map(OsString::from));
-        let (code, stdout, stderr) = self.binary(&arguments, command);
+        self.binary(&arguments, command)
+    }
+
+    /// The socket's `command` with `rest`, which must succeed: its standard
+    /// output. The bootstrap's event is accounted for.
+    pub(super) fn local(&mut self, command: &str, rest: &[&str]) -> String {
+        let (code, stdout, stderr) = self.local_run(command, rest);
         assert_eq!((code, stderr.as_str()), (0, ""), "{command}: {stdout}");
         if command == "bootstrap" {
             self.asserted += 1;
         }
         stdout
+    }
+
+    /// The listener's address, for a test client of it; never shown.
+    pub(super) fn address(&self) -> SocketAddr {
+        self.served().listener.address()
+    }
+
+    /// The TLS fixture the listener and the operators' files come from.
+    pub(super) fn tls(&self) -> &Fixture {
+        &self.tls
+    }
+
+    /// The mirrored `instance_id`, never shown.
+    pub(super) fn instance_id(&self) -> &str {
+        &self.served().instance_id
     }
 
     /// `bootstrap` on the socket of the first `security_admin`, whose key is
