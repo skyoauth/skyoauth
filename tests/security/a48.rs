@@ -5,10 +5,10 @@
 //! T13.10; identity-registry IR-052 to IR-054; design §7.2; ADR-008 item
 //! 12).
 //!
-//! **A48 partial: the second-approver toggle through the library only; A48
-//! M1a stays planned (scope "workload").** These tests are registered on
-//! A48's planned M1a stage, so they are no evidence for it: the reporter
-//! lists their results as not counted, and they are no claim. They test
+//! **One part of A48 M1a** (scope "workload", `implemented`): the
+//! second-approver toggle and the gated operator writes through the library;
+//! the chain from an empty installation through the served surfaces is in
+//! the other `security::a48*` modules. These tests cover
 //! the `widening_second_approver` toggle legs of A48's row through the
 //! public API of `skyoauth_service` against a real PostgreSQL, one fresh
 //! database per test: [`submit_widening_toggle`], [`prepare_approval`],
@@ -376,19 +376,10 @@
 //!   service tests only (`service/tests/serve_policy_mirror.rs`,
 //!   `serve_audit_sink.rs` and `policy_mirror.rs`).
 //!
-//! **Missing, so not a claim.** A48 M1a needs its row end to end on the
-//! workload chain: the full chain from an empty installation through the
-//! operator API with no SQL, the OP harness component
-//! (`skyoauth-operator`, T13.10) as the client and the service-local
-//! verifier (T13.3), each step of that chain refused without its role
-//! (tenants, audiences, sources, grants; T13.2, T13.8), and the toggle
-//! through the operator endpoints, with the request layer they need
-//! (generated IDs, T10.2; the role of each endpoint; T13.3). None of that
-//! is built. The read path of a pending operation (OQ-API-14; proposal Q1
-//! ruled) and
-//! the external audit sink to which T13.3 emits admin-operation events
-//! (OQ-TM-12) are not tested here either. A48's M1b stage, "human", is not
-//! touched.
+//! **Not here.** The chain's steps and their role refusals are
+//! `security::a48_chain_workload`'s and `security::a48_grants_tls`'s, the
+//! server binary's start is `security::a48_server_start`'s. A48's M1b stage,
+//! "human", is not touched.
 //!
 //! # Overlap
 //!

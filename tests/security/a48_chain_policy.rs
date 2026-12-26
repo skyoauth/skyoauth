@@ -32,8 +32,7 @@
 //! mode off, where it would have queued an operation, 202 `pending`. Each
 //! answer leaves the mirrored columns as the last start wrote them.
 //!
-//! **A48 partial: no claim.** Registered on A48's planned M1a stage, these
-//! count for nothing until it says otherwise.
+//! **One part of A48 M1a** (scope "workload", `implemented`).
 
 use serde_json::{Value, json};
 use skyoauth_service::admin_http::INSTANCE_SECURITY_POLICY;

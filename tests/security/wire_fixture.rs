@@ -271,11 +271,9 @@ pub(crate) async fn write_with(
 // ---------------------------------------------------------------------------
 // Keys
 
-/// The canonical public identity of the Ed25519 key with secret `seed`
-/// repeated: `identity::canonical_public_identity` of its DER
-/// `SubjectPublicKeyInfo` (RFC 8410), the form the acceptor will compute.
-/// `harness::wire_fixture_keys` pins `key(1)` and `key(2)`.
-pub(crate) fn key(seed: u8) -> String {
+/// The DER `SubjectPublicKeyInfo` (RFC 8410) of the Ed25519 key with secret
+/// `seed` repeated.
+pub(crate) fn spki_der(seed: u8) -> Vec<u8> {
     const ED25519_SPKI_PREFIX: [u8; 12] = [
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
@@ -284,7 +282,14 @@ pub(crate) fn key(seed: u8) -> String {
         .to_bytes();
     let mut spki = ED25519_SPKI_PREFIX.to_vec();
     spki.extend_from_slice(&public);
-    canonical_public_identity(&spki).unwrap()
+    spki
+}
+
+/// The canonical public identity of [`spki_der`]`(seed)`:
+/// `identity::canonical_public_identity` of it, the form the acceptor will
+/// compute. `harness::wire_fixture_keys` pins `key(1)` and `key(2)`.
+pub(crate) fn key(seed: u8) -> String {
+    canonical_public_identity(&spki_der(seed)).unwrap()
 }
 
 // ---------------------------------------------------------------------------
