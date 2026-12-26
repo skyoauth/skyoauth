@@ -14,13 +14,12 @@
 //! cannot put tenant A's audience on its own service or grant; and A uses
 //! its own audience.
 //!
-//! **A43 partial: the tenant-admin negative over the served routes; A43 M1a
-//! stays planned (scope "write").** Registered on A43's planned M1a stage
-//! beside `security::a43`'s and `security::a43_admin`'s tests, so they are
-//! no evidence for it: the reporter lists their results as not counted.
-//! The lead's ruling (2026-12-26) puts this negative in A43, proven over the
-//! served assignment and resource server routes; the row's harness names
-//! the admin listener for it.
+//! **A43 M1a (`implemented`): the tenant-admin negative over the served
+//! routes.** Part of the stage's evidence, beside `security::a43`'s (whose
+//! module docs say what the stage claims), `security::a43_admin`'s and
+//! [`super::a43_wire_recheck`]'s. The lead's ruling (2026-12-26) puts this
+//! negative in A43, proven over the served assignment and resource server
+//! routes; the row's harness names the admin listener for it.
 //!
 //! **The stage** is A48's grant chain stage ([`super::a48_grants_fixture`]):
 //! one fresh database per test, the instance bootstrapped with `adm_first`
@@ -64,16 +63,15 @@
 //! `security::a43` asserts under that label, and a tenant admin could not
 //! register one over these routes anyway (403 for every audience).
 //!
-//! **Not covered.** The approve's recheck of a pending grant audience add
-//! whose assignment is disabled or moved after the request; the A31 live
-//! check of a disabled resource server behind an enabled assignment; the
+//! **Not covered here.** The approve's recheck, a disabled assignment and
+//! delegation grants are [`super::a43_wire_recheck`]'s. Not covered: the
+//! A31 live check of a disabled resource server behind an enabled
+//! assignment; the
 //! checker and action writes of a resource server (A22's write refusals
 //! refuse their roles, `security::a22_tls_write_refusals`); tenant roles
 //! other than `trust_admin` and the instance `auditor` (A22's
 //! `a22_neg_scope_and_role_never_inherit` and the library writers'
-//! `security::a43_admin`); an assignment disabled before a tenant names its
-//! audience over these routes (the registry's `0010` guard,
-//! `security::a43`); the built `skyoauth-operator`'s `remote
+//! `security::a43_admin`); the built `skyoauth-operator`'s `remote
 //! resource-servers` and `remote tenant-assignments` families (S10b) as a
 //! tenant `trust_admin`; issuance and the backend (A43 M2).
 //!
@@ -114,41 +112,41 @@ const AUD_FREE: &str = "https://free.a43.example";
 /// An audience no resource server has.
 const AUD_NEW: &str = "https://new.a43.example";
 /// An ID no row holds, wherever an ID is expected.
-const MISSING: &str = "a43_missing";
+pub(super) const MISSING: &str = "a43_missing";
 
 /// The tenant `trust_admin`s: of the audience's owner and of the other
 /// tenant.
 const TRUST_ADMINS: [&str; 2] = [TRUST_A, TRUST_B];
 
 /// The tables an applied write of `tables` changes: those and its event's.
-fn written(tables: &[&'static str]) -> Vec<&'static str> {
+pub(super) fn written(tables: &[&'static str]) -> Vec<&'static str> {
     [&["audit_chain_head", "audit_event"], tables].concat()
 }
 
 /// The IDs [`audiences`] provisions.
-struct Audiences {
+pub(super) struct Audiences {
     /// `rs_a`, its assignment to `ten_a` and `ten_a`'s chain.
-    a: Provisioned,
-    assignment_a: String,
+    pub(super) a: Provisioned,
+    pub(super) assignment_a: String,
     /// `ten_a`'s grant and its binding.
-    grant_a: (String, String),
-    rs_b: String,
-    assignment_b: String,
-    service_b: String,
-    principal_b: String,
+    pub(super) grant_a: (String, String),
+    pub(super) rs_b: String,
+    pub(super) assignment_b: String,
+    pub(super) service_b: String,
+    pub(super) principal_b: String,
     /// `ten_b`'s grant and its binding.
-    grant_b: (String, String),
-    rs_free: String,
+    pub(super) grant_b: (String, String),
+    pub(super) rs_free: String,
 }
 
 impl Audiences {
-    fn rs_a(&self) -> &str {
+    pub(super) fn rs_a(&self) -> &str {
         &self.a.server
     }
 
     /// `ten_a`'s service, grant, binding and principal, for
     /// [`audience_writes`].
-    fn of_a(&self) -> Writer<'_> {
+    pub(super) fn of_a(&self) -> Writer<'_> {
         (
             &self.a.service,
             &self.grant_a.0,
@@ -158,7 +156,7 @@ impl Audiences {
     }
 
     /// `ten_b`'s, likewise.
-    fn of_b(&self) -> Writer<'_> {
+    pub(super) fn of_b(&self) -> Writer<'_> {
         (
             &self.service_b,
             &self.grant_b.0,
@@ -169,15 +167,15 @@ impl Audiences {
 }
 
 /// A tenant's service, grant, binding and workload principal.
-type Writer<'a> = (&'a str, &'a str, &'a str, &'a str);
+pub(super) type Writer<'a> = (&'a str, &'a str, &'a str, &'a str);
 
 /// A grant's audience add, applied: its status and tables.
-const GRANT_AUDIENCE_ADDED: (StatusCode, &[&str]) = (
+pub(super) const GRANT_AUDIENCE_ADDED: (StatusCode, &[&str]) = (
     StatusCode::OK,
     &["service_grant", "service_grant_resource_server"],
 );
 /// The table of an assignment write.
-const ASSIGNMENT: &[&str] = &["audience_tenant_assignment"];
+pub(super) const ASSIGNMENT: &[&str] = &["audience_tenant_assignment"];
 
 /// A resource server create body of `audience`: both profiles, `read` and
 /// `write`, no schema version, enabled.
@@ -207,7 +205,7 @@ fn service_body(name: &str, audiences: &[&str]) -> Value {
 
 /// `POST` of the audience `rs` to a list set at `revision`, acknowledged
 /// for a grant (`acknowledge`).
-fn audience_add(target: &str, rs: &str, revision: i64, acknowledge: bool) -> Request {
+pub(super) fn audience_add(target: &str, rs: &str, revision: i64, acknowledge: bool) -> Request {
     let mut body = json!({"resource_server_id": rs, "expected_revision": revision});
     if acknowledge {
         body["acknowledge_widening"] = json!(true);
@@ -219,7 +217,7 @@ fn assignments_uri(rs: &str) -> String {
     TENANT_ASSIGNMENTS.replace("{rs}", rs)
 }
 
-fn assignment_uri(rs: &str, assignment: &str) -> String {
+pub(super) fn assignment_uri(rs: &str, assignment: &str) -> String {
     TENANT_ASSIGNMENT
         .replace("{rs}", rs)
         .replace("{assignment}", assignment)
@@ -244,7 +242,7 @@ async fn create_as(
 
 /// The objects of the module docs, every one through a served route, each
 /// read back.
-async fn audiences(stage: &Stage) -> Audiences {
+pub(super) async fn audiences(stage: &Stage) -> Audiences {
     let a = provision(stage).await;
     let page = stage.read(SEC, &assignments_uri(&a.server)).await;
     let [assignment_a] = page["tenant_assignments"].as_array().unwrap().as_slice() else {
@@ -310,7 +308,7 @@ async fn grant_of(
 /// Each of `requests` as each of `leaves` is `code`'s catalogue error and
 /// writes nothing (the ledger after it is the one before), and every answer
 /// is the first one's bytes, modulo `date`: one answer for the family.
-async fn assert_one_refusal(
+pub(super) async fn assert_one_refusal(
     stage: &Stage,
     leaves: &[&'static str],
     requests: &[(Request, String)],
@@ -349,7 +347,7 @@ async fn assert_refused_alone(
 
 /// `leaf`'s `request` is applied with `status`, writing exactly `tables`:
 /// the object.
-async fn assert_control(
+pub(super) async fn assert_control(
     stage: &Stage,
     leaf: &'static str,
     request: Request,
@@ -574,7 +572,7 @@ async fn a43_neg_tenant_trust_admins_cannot_assign_or_change_an_assignment_over_
 /// `tenant`'s path with the audience `rs`: the service's audience add (at
 /// revision 1), a service create, the grant's audience add (at revision 1,
 /// acknowledged) and a grant create naming the grant's binding (acknowledged).
-fn audience_writes(
+pub(super) fn audience_writes(
     tenant: &str,
     (service, grant, binding, principal): Writer<'_>,
     rs: &str,
@@ -607,7 +605,7 @@ fn audience_writes(
 }
 
 /// What [`audience_writes`]' four writes write when applied, by status.
-const AUDIENCE_WRITES_APPLIED: [(StatusCode, &[&str]); 4] = [
+pub(super) const AUDIENCE_WRITES_APPLIED: [(StatusCode, &[&str]); 4] = [
     (
         StatusCode::OK,
         &["service_identity", "service_identity_resource_server"],
@@ -633,9 +631,10 @@ const AUDIENCE_WRITES_APPLIED: [(StatusCode, &[&str]); 4] = [
 
 /// Tenant B and A's audience, the gate off. Each of `ten_b`'s service
 /// audience add, service create, grant audience add and grant create
-/// naming `rs_a` (assigned to `ten_a` only) is 409 `conflict`, the same
-/// bytes as naming `rs_free` (assigned to no tenant) or [`MISSING`], and
-/// writes nothing; so is `ten_a`'s grant audience add naming `rs_b`.
+/// naming `rs_a` (assigned to `ten_a` only), or its audience string or A's
+/// assignment ID where a resource server ID goes, is 409 `conflict`, the
+/// same bytes as naming `rs_free` (assigned to no tenant) or [`MISSING`],
+/// and writes nothing; so is `ten_a`'s grant audience add naming `rs_b`.
 /// `ten_b`'s `trust_admin` adding `rs_a` to A's grant on `ten_a`'s path is
 /// 403 `forbidden`, the same bytes as for a grant [`MISSING`] there, nothing
 /// written. Controls: the same four requests naming `rs_b` are applied for
@@ -647,7 +646,7 @@ async fn a43_neg_tenant_b_cannot_put_tenant_a_audience_on_its_service_or_grant_o
     let stage = stage().await;
     let x = audiences(&stage).await;
     let mut refusals_b = Vec::new();
-    for rs in [x.rs_a(), &x.rs_free, MISSING] {
+    for rs in [x.rs_a(), AUD_A, &x.assignment_a, &x.rs_free, MISSING] {
         refusals_b.extend(audience_writes("ten_b", x.of_b(), rs));
     }
     let grants_a = uri(GRANT_AUDIENCES, "ten_a", &[("grant", &x.grant_a.0)]);

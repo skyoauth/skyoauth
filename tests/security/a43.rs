@@ -3,10 +3,12 @@
 //! audience are refused (tasks §8; T14.1, T14.2, T52.6; identity-registry
 //! IR-070, IR-071, IR-080, IR-082; ADR-018 items 1, 3 and 4; design §7.1).
 //!
-//! **A43 partial: the registry-level write slice only; A43 M1a stays
-//! planned (scope "write").** These tests are registered on A43's planned
-//! M1a stage, so they are no evidence for it: the reporter lists their
-//! results as not counted, and they are no claim. They run through the
+//! **A43 M1a (`implemented`, scope `write (exact registered audience; syntax open, OQ-IR-9)`): the
+//! registry-level part.** These tests are part of the stage's evidence,
+//! with [`super::a43_admin`] (the audited library writers),
+//! [`super::a43_wire`] and [`super::a43_wire_recheck`] (the served admin
+//! routes over real mutual TLS); "What A43 M1a claims" below says what the
+//! stage claims and what it does not. They run through the
 //! typed registry API (`skyoauth_service::persistence::registry`: the
 //! resource server and assignment writes and reads, and the service
 //! identity and service grant writes that name an audience) against a real
@@ -178,7 +180,7 @@
 //!   only `security_admin` may make (IR-070, API-147). That scoped tenant
 //!   admins cannot self-assign or shadow another audience is T14.1's own
 //!   tenant-admin clause, enforced by T13.2's scoped roles at the T13.8
-//!   endpoints (API-147), not a registry rule; its partial tests are at the
+//!   endpoints (API-147), not a registry rule; its tests are at the
 //!   audited library writers ([`super::a43_admin`]) and over the served
 //!   admin routes ([`super::a43_wire`]). An assignment's
 //!   tenant and resource server and a resource server's audience cannot be
@@ -187,25 +189,26 @@
 //!   re-pointing one has no API to test; the immutability guards behind
 //!   them are the service tests'.
 //!
-//! **Missing, so not a claim.** A43 M1a needs its row end to end at write;
-//! these tests reach only the registry, and the stage stays planned until
-//! the lead decides. The rest of the row at write, with its owner:
-//!
-//! - The tenant-admin negative at the endpoint: T14.1 (its tenant-admin
-//!   clause), enforced by T13.2's scoped roles at the T13.8 endpoints
-//!   (API-147). The lead ruled (2026-12-26) that it is A43's, proven over
-//!   the served resource server and assignment routes, and the row's
-//!   harness names the admin listener for it; its partial tests are
-//!   [`super::a43_wire`]'s (over real mutual TLS) and
-//!   [`super::a43_admin`]'s (the library writers). Not yet: the approve's
-//!   recheck of a pending grant audience add.
-//!
-//! Not needed for the stage (lead, 2026-12-26): audience syntax and Unicode
-//! normalization (OQ-IR-9, open; a service rule per migrations README
-//! "What 0003 adds"; T14.1). The stage claims the isolation of the exact
-//! registered audience only; the known gap above (the NFD spelling, the
-//! no-break space and the zero-width space accepted as new audiences) stays
-//! stated, and nothing beyond the exact bytes is claimed.
+//! **What A43 M1a claims** (the row at write; lead rulings of 2026-12-26).
+//! For the exact bytes of a registered audience, named by its resource
+//! server's ID: only an instance `security_admin` registers, assigns or
+//! changes it, and a tenant's `trust_admin` (of the owning tenant or
+//! another) cannot self-assign, shadow, re-register, change or disable an
+//! audience or an assignment, at the library writers and over the served
+//! routes, one answer for existing and missing targets (T14.1); one
+//! resource server per exact audience and one assignment per tenant and
+//! audience, also under concurrency; a tenant's service identity and its
+//! direct and delegation grants name only audiences with an enabled
+//! same-tenant assignment, at the registry and over the served routes,
+//! another tenant's audience being the answer of a missing one, with the
+//! gate on refused before an operation is stored, and an approve refused
+//! when the assignment was disabled after the request (T14.2, IR-080); and
+//! each tenant uses its own audience. It claims nothing about another
+//! spelling of an audience: audience syntax and Unicode normalization are
+//! open (OQ-IR-9; a service rule per migrations README "What 0003 adds";
+//! T14.1) and do not block the stage; the known gap above (the NFD
+//! spelling, the no-break space and the zero-width space accepted as new
+//! audiences) stays stated. Issuance and the backend are its M2 stage.
 //!
 //! Not A43 M1a's, with their owners:
 //!
