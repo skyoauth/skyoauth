@@ -60,7 +60,11 @@
 //! tenant `trust_admin`) and the three principal binding kinds
 //! (`principal_binding_create`, `principal_binding_update`,
 //! `principal_binding_delete`; S3c-3b, tenant operations of a tenant
-//! `trust_admin` too); any
+//! `trust_admin` too) and the two trust keyset kinds
+//! (`trust_keyset_create`, `trust_keyset_enable`, whose requests are
+//! [`crate::trust::submit_create_keyset`] and
+//! [`crate::trust::submit_update_keyset`]'s re-enable, tenant operations of a
+//! tenant `trust_admin` too); any
 //! other stored kind is [`NotApprovableReason::WrongKind`] (inferred).
 //! `0005` stores the kind as an open, bounded name, so a kind needs no
 //! migration (`service/migrations/README.md`).
@@ -99,7 +103,10 @@
 //! ID, `purpose`, `exact_destination` and `status`: a create's the new
 //! entry's, its ID generated at the request, an enable's the stored
 //! entry's, read at the request ([`crate::admin::egress`]); both are
-//! instance operations. No plan
+//! instance operations. A trust keyset create's plan holds the new keyset's
+//! ID, name and status, its tenant being the operation's; a trust keyset
+//! enable's holds the keyset's ID and the name the request asks for, the
+//! stored one or a new one ([`crate::trust::keyset_parent`]). No plan
 //! holds a secret: a source names its CA bundle and reviewer credential by
 //! reference only.
 //!
@@ -271,7 +278,20 @@
 //!    plan's, then its guard (enabled since: `Guard`), then its references
 //!    read again, a reference that appeared since the request being
 //!    `Guard`, then the delete. Its refusal is the direct write's error in
-//!    [`ApprovalError::Binding`], and the operation stays pending. Each
+//!    [`ApprovalError::Binding`], and the operation stays pending. A trust
+//!    keyset kind reads no policy row: the operation's tenant row
+//!    `FOR SHARE` first, a disabled tenant being
+//!    [`KeysetWriteError::TenantDisabled`] (a create and a re-enable widen).
+//!    A create: the insert of the plan's keyset in the operation's tenant,
+//!    where a name or an ID already taken, at the request already or only
+//!    since, is `AlreadyExists`. An enable: the keyset row
+//!    `FOR NO KEY UPDATE` at `expected_revision` (`NotFound`,
+//!    `StaleRevision`), which must still be disabled
+//!    ([`ApprovalError::PlanIntegrity`] otherwise, inferred: the request
+//!    queues only the enable of a disabled keyset, and the revision pins the
+//!    row it read), then the compare-and-set to `enabled` with the plan's
+//!    name, where a name taken since is `AlreadyExists`. Its refusal is
+//!    [`ApprovalError::Keyset`], and the operation stays pending. Each
 //!    returns the row and its domain event, unstamped (an enrollment two
 //!    rows and two events);
 //! 6. **the clock** (D28): the injected [`Clock`] is sampled once, after
@@ -454,7 +474,7 @@ use crate::admin::AdminWriteError;
 use crate::persistence::registry::{
     AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AuditActor, EgressAllowlistEntry,
     InstanceSecurityPolicy, NewAuditEvent, OperatorScope, PrincipalBinding, RegistryError,
-    ServiceGrant, TrustKeysetVersion, TrustSource,
+    ServiceGrant, TrustKeyset, TrustKeysetVersion, TrustSource,
 };
 use crate::trust::{
     KeysetWriteError, SourceWriteError,
@@ -548,6 +568,13 @@ pub enum OperationKind {
     PrincipalBindingUpdate,
     /// A principal binding delete ([`crate::admin::delete_principal_binding`]).
     PrincipalBindingDelete,
+    /// A trust keyset create, enabled or disabled
+    /// ([`crate::trust::submit_create_keyset`]).
+    TrustKeysetCreate,
+    /// A trust keyset re-enable: a disabled keyset made enabled, renamed in
+    /// the same write or not ([`crate::trust::submit_update_keyset`]). No
+    /// other keyset update is gated.
+    TrustKeysetEnable,
 }
 
 impl OperationKind {
@@ -572,6 +599,8 @@ impl OperationKind {
         Self::PrincipalBindingCreate,
         Self::PrincipalBindingUpdate,
         Self::PrincipalBindingDelete,
+        Self::TrustKeysetCreate,
+        Self::TrustKeysetEnable,
     ];
 
     /// The `kind` column's value.
@@ -596,6 +625,8 @@ impl OperationKind {
             Self::PrincipalBindingCreate => "principal_binding_create",
             Self::PrincipalBindingUpdate => "principal_binding_update",
             Self::PrincipalBindingDelete => "principal_binding_delete",
+            Self::TrustKeysetCreate => "trust_keyset_create",
+            Self::TrustKeysetEnable => "trust_keyset_enable",
         }
     }
 
@@ -637,7 +668,9 @@ impl OperationKind {
                 | Self::ServiceGrantAudienceAdd
                 | Self::PrincipalBindingCreate
                 | Self::PrincipalBindingUpdate
-                | Self::PrincipalBindingDelete,
+                | Self::PrincipalBindingDelete
+                | Self::TrustKeysetCreate
+                | Self::TrustKeysetEnable,
                 Some(tenant_id),
             ) => Some((OperatorScope::Tenant(tenant_id), AdminRole::TrustAdmin)),
             (
@@ -662,7 +695,9 @@ impl OperationKind {
                 | Self::ServiceGrantAudienceAdd
                 | Self::PrincipalBindingCreate
                 | Self::PrincipalBindingUpdate
-                | Self::PrincipalBindingDelete,
+                | Self::PrincipalBindingDelete
+                | Self::TrustKeysetCreate
+                | Self::TrustKeysetEnable,
                 None,
             ) => None,
         }
@@ -822,6 +857,8 @@ impl UnstampedEvent {
 pub enum Applied {
     /// A keyset version created or enabled.
     KeysetVersion(TrustKeysetVersion),
+    /// A trust keyset created or re-enabled.
+    Keyset(TrustKeyset),
     /// A trust source created or updated.
     Source(TrustSource),
     InstanceSecurityPolicy(InstanceSecurityPolicy),
@@ -907,7 +944,12 @@ pub enum ApprovalError {
     /// ([`KeysetWriteError::ValidationBusy`], retryable), a database
     /// constraint, a tenant disabled since the request
     /// ([`KeysetWriteError::TenantDisabled`]); or, at [`prepare_approval`],
-    /// the plan's projection refused against the allowed algorithms (D25). The operation stays
+    /// the plan's projection refused against the allowed algorithms (D25).
+    /// The keyset write of an approved trust keyset kind (a keyset create or
+    /// re-enable) refuses it here too: a moved keyset
+    /// ([`RegistryError::StaleRevision`] inside), a name or an ID already
+    /// taken ([`RegistryError::AlreadyExists`]), a tenant disabled since the
+    /// request. The operation stays
     /// pending (D14).
     Keyset(KeysetWriteError),
     /// The trust source write of an approved source kind refused it, as it
@@ -1204,6 +1246,10 @@ mod tests {
                 OperationKind::PrincipalBindingDelete,
                 "principal_binding_delete",
             ),
+            // The keyset parent kinds: a create and a re-enable, tenant
+            // operations of the tenant's `trust_admin`.
+            (OperationKind::TrustKeysetCreate, "trust_keyset_create"),
+            (OperationKind::TrustKeysetEnable, "trust_keyset_enable"),
         ] {
             assert_eq!(kind.as_str(), name);
             assert_eq!(OperationKind::from_name(name), Some(kind));
@@ -1246,7 +1292,7 @@ mod tests {
             );
             assert_eq!(kind.requester_role(Some("ten_a")), None);
         }
-        assert_eq!(OperationKind::ALL.len(), 19);
+        assert_eq!(OperationKind::ALL.len(), 21);
         for name in [
             // No grant enable kind (an enable is an update), and no kind of
             // a list removal (never gated).
@@ -1261,6 +1307,11 @@ mod tests {
             "principal_binding_create ",
             "trust_keyset_version_disable",
             "trust_keyset_version_update",
+            // No keyset update or disable kind: a rename and a disable
+            // apply directly, never gated.
+            "trust_keyset_update",
+            "trust_keyset_disable",
+            "trust_keyset_create ",
             "trust_source_disable",
             "trust_source_enable",
             "trust_source_update ",
@@ -1388,9 +1439,10 @@ mod tests {
         assert!(std::error::Error::source(&err).is_none());
         let err = ApprovalError::Keyset(KeysetWriteError::Registry(RegistryError::StaleRevision));
         assert_eq!(format!("{err:?}"), "Keyset(Registry(StaleRevision))");
-        assert!(err.to_string().starts_with(
-            "the approved keyset write was refused: trust keyset version write failed: "
-        ));
+        assert!(
+            err.to_string()
+                .starts_with("the approved keyset write was refused: trust keyset write failed: ")
+        );
         assert!(std::error::Error::source(&err).is_some());
     }
 

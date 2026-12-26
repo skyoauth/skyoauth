@@ -13,6 +13,17 @@
 //!   [`validate_upload`] has validated the upload outside it. See the
 //!   [`keyset`] module for the rules, the lock order and what is not done
 //!   here.
+//! - **Trust keysets** (T11.9): [`submit_create_keyset`] and
+//!   [`submit_update_keyset`] are the audited write path of a keyset
+//!   itself, the parent of its versions, through the second-approver gate:
+//!   a create and a re-enable (a disabled keyset made enabled) applied at
+//!   once or pending, every other update (a rename, a disable, an unchanged
+//!   write) applied at once as not widening. Each authorizes the tenant's
+//!   `trust_admin`, checks the expected revision of an update and, when the
+//!   write is applied, writes the row with the registry's crate-private
+//!   keyset writers and appends its audit event, in the caller's
+//!   transaction. See the [`keyset_parent`] module for the rules and the
+//!   lock order.
 //! - **Trust sources** (T11.2; identity-registry IR-152):
 //!   [`submit_create_source`] and [`submit_update_source`] are the audited
 //!   write path of a trust source, through the second-approver gate: a
@@ -44,9 +55,14 @@
 //! Its gated writes are called by the admin router's keyset version routes
 //! (S4-3) and trust source routes (S4-2; see [`crate::admin_http`]), which
 //! the server does not serve until S7 wires the admin listener; nothing
-//! wires the module at startup (provisional lead pick, 2026-11-22).
+//! wires the module at startup (provisional lead pick, 2026-11-22). The
+//! keyset writes of [`keyset_parent`] have no route and no command yet; the
+//! approval of their pending operations ([`crate::operation`]) and the
+//! admin API's approve route, which renders the keyset it wrote, are their
+//! only other path.
 
 pub mod keyset;
+pub mod keyset_parent;
 pub mod source;
 // The ungated writes for this package's integration tests (see the module
 // docs). Absent from a normal build; `service/tests/ungated_writes_private.rs`
@@ -62,6 +78,7 @@ pub use keyset::{
     submit_create_version, submit_create_version_with_flagged_event, submit_enable_version,
     submit_enable_version_with_flagged_event, validate_upload,
 };
+pub use keyset_parent::{submit_create_keyset, submit_update_keyset};
 pub use source::{
     ALGORITHMS, AlgorithmNameReason, DISCOVERY_URL, DisabledSource, SourceAudit, SourceWriteError,
     TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_create_source_with_flagged_event,

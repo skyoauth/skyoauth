@@ -188,8 +188,9 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// them), the egress allowlist writers (`pub(crate)`: `crate::admin::egress`
 /// calls them), and the principal binding create, update and delete writers
 /// (`pub(crate)`: the audited, authorized writes of `crate::admin` call
-/// them), and the trust keyset writers that nothing in the crate calls
-/// (`pub(super)`, each with the update's `expect(dead_code)`).
+/// them), and the trust keyset create and update writers (`pub(crate)`: the
+/// audited, authorized writes of `crate::trust::keyset_parent` and the
+/// approval call them).
 const REGISTRY_PRIVATE: [(&str, &str); 45] = [
     ("operator", "create_admin_identity"),
     ("operator", "create_admin_credential"),
@@ -248,9 +249,7 @@ const REGISTRY_PRIVATE: [(&str, &str); 45] = [
 /// `crate::admin::workload` calls. The
 /// unconditional `disable_admin_identity` and `revoke_admin_credential` are
 /// here: `crate::admin::operator` calls the status compare-and-sets instead.
-const REGISTRY_DEAD: [(&str, &str); 4] = [
-    ("persistence/registry/trust.rs", "create_trust_keyset"),
-    ("persistence/registry/trust.rs", "update_trust_keyset"),
+const REGISTRY_DEAD: [(&str, &str); 2] = [
     ("persistence/registry/operator.rs", "disable_admin_identity"),
     (
         "persistence/registry/operator.rs",
@@ -615,9 +614,13 @@ const MIRROR_PUBLIC: [&str; 1] = ["mirror::sync_with_algorithms"];
 /// and from the approval's `apply_egress_enable`), each appending its event
 /// through `crate::admin`'s private `append_applied_event`, as the grant
 /// and principal binding writes applied at once do; `request_pending` is
-/// `pub(super)` and is also called by the egress writes. The writers of [`REGISTRY_DEAD`] are named only by
-/// their definition and their wrapper, but `create_trust_keyset`, which the same `seed` also names through
-/// `test_support`. The last rows list where each caller of [`CALLERS`] is
+/// `pub(super)` and is also called by the egress writes. The writers of
+/// [`REGISTRY_DEAD`] are named only by their definition and their wrapper.
+/// `create_trust_keyset` and `update_trust_keyset` are defined and
+/// re-exported `pub(crate)`, named by their wrapper, and called by the
+/// private steps of `crate::trust::keyset_parent` and of the approval
+/// (`create_trust_keyset` also by the same `seed`, through `test_support`).
+/// The last rows list where each caller of [`CALLERS`] is
 /// named: its definition, the `use`s and the crate-private re-export of
 /// `insert_pending`, the other callers, and the public entry points that call
 /// it (`bootstrap_instance`, `issue_recovery_challenge`, `restore_operator`,
@@ -1060,8 +1063,23 @@ persistence/registry/grant.rs | pub(crate) async fn add_service_grant_resource_s
 persistence/registry/grant.rs | pub(crate) async fn remove_service_grant_resource_server<'e>( | remove_service_grant_resource_server | 1
 persistence/registry/tenant.rs | pub(crate) async fn create_tenant<'e>( | create_tenant | 1
 persistence/registry/tenant.rs | pub(crate) async fn create_principal<'e>( | create_principal | 1
-persistence/registry/trust.rs | pub(super) async fn create_trust_keyset<'e>( | create_trust_keyset | 1
-persistence/registry/trust.rs | pub(super) async fn update_trust_keyset<'e>( | update_trust_keyset | 1
+persistence/registry/trust.rs | pub(crate) async fn create_trust_keyset<'e>( | create_trust_keyset | 1
+persistence/registry/trust.rs | pub(crate) async fn update_trust_keyset<'e>( | update_trust_keyset | 1
+persistence/registry/mod.rs | pub(crate) use trust::{ | create_trust_keyset | 1
+persistence/registry/mod.rs | pub(crate) use trust::{ | update_trust_keyset | 1
+trust/keyset_parent.rs | use crate::persistence::registry::{ | create_trust_keyset | 1
+trust/keyset_parent.rs | use crate::persistence::registry::{ | update_trust_keyset | 1
+trust/keyset_parent.rs | use crate::persistence::registry::{ | append_audit_event | 1
+trust/keyset_parent.rs | use crate::operation::{ | insert_pending | 1
+trust/keyset_parent.rs | async fn append_keyset_event( | append_audit_event | 1
+trust/keyset_parent.rs | async fn create_keyset_steps( | create_trust_keyset | 1
+trust/keyset_parent.rs | async fn create_keyset_steps( | insert_pending | 1
+trust/keyset_parent.rs | async fn update_keyset_steps( | update_trust_keyset | 1
+trust/keyset_parent.rs | async fn update_keyset_steps( | insert_pending | 1
+operation/approval.rs | use crate::persistence::registry::{ | create_trust_keyset | 1
+operation/approval.rs | use crate::persistence::registry::{ | update_trust_keyset | 1
+operation/approval.rs | async fn approve_keyset_create( | create_trust_keyset | 1
+operation/approval.rs | async fn approve_keyset_enable( | update_trust_keyset | 1
 persistence/registry/operator.rs | pub(super) async fn disable_admin_identity<'e>( | disable_admin_identity | 1
 persistence/registry/operator.rs | pub(super) async fn revoke_admin_credential<'e>( | revoke_admin_credential | 1
 persistence/registry/test_support.rs | pub async fn create_resource_server<'e>( | create_resource_server | 2

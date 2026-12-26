@@ -549,6 +549,8 @@ mod tests {
                 "principal_binding_create",
                 "principal_binding_update",
                 "principal_binding_delete",
+                "trust_keyset_create",
+                "trust_keyset_enable",
             ]
         );
     }

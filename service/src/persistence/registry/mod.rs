@@ -401,12 +401,13 @@
 //!   [`crate::admin::workload`] call them, the grant and binding writes that
 //!   widen through the D3 gate (inferred, as above);
 //! - the other writers of the trust keyset table: `create_trust_keyset`
-//!   and `update_trust_keyset`, `pub(super)` with no caller in the crate,
-//!   so
-//!   each carries the `expect(dead_code)` that `update_admin_role_binding`
-//!   carried before S5b (inferred: the narrowest visibility; the
-//!   follow-up of the same survey; the scenario tests under
-//!   `tests/security` name them through `test_support` too);
+//!   and `update_trust_keyset` (a re-enable included), `pub(crate)` since
+//!   the keyset parent writes (`pub(super)` with `expect(dead_code)` before
+//!   them): only the audited, authorized and gated writes of
+//!   [`crate::trust::keyset_parent`] and the approval of their pending
+//!   operations in [`crate::operation`] call them (inferred, as above; the
+//!   scenario tests under `tests/security` name them through
+//!   `test_support` too);
 //! - the operator writers that only narrow, `disable_admin_identity` and
 //!   `revoke_admin_credential` (unconditional and idempotent, unlike the
 //!   status compare-and-sets), `pub(super)` with no caller in the crate
@@ -661,9 +662,9 @@ pub use trust::{
     get_trust_source, list_trust_keyset_versions, list_trust_keysets, list_trust_sources,
 };
 pub(crate) use trust::{
-    KeysetVersionText, create_trust_keyset_version, create_trust_source,
-    read_enabled_keyset_versions, read_keyset_version, update_trust_keyset_version,
-    update_trust_source,
+    KeysetVersionText, create_trust_keyset, create_trust_keyset_version, create_trust_source,
+    read_enabled_keyset_versions, read_keyset_version, update_trust_keyset,
+    update_trust_keyset_version, update_trust_source,
 };
 // Crate-private: the admin API's keyset versions read lists with it, and
 // its single version read reads with it.
