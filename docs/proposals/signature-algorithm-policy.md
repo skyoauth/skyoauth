@@ -955,11 +955,19 @@ bodies unchanged (section 4); M1a-7 (the audit trail) gains the new
 actions. M1a-8 (the replay primitive) also bootstraps
 (`tests/demo/m1a_8.rs`:152-153, :399-418), with the first operator's
 identity a hash string and no DER, so slice 1's new bootstrap parameter
-(the algorithm) changes its setup code, though not what it shows. M1a-1, M1a-5 and M1a-6 use Ed25519 test keys
-(`tests/security/a32.rs`:49, `tests/security/a22_wire.rs`:30,
-`tests/harness/wire_fixture_keys.rs`:20-22, `tests/demo/m1a_6.rs`:128),
-so `p256` does not touch them; flagging `ed25519` would add WARN lines
-and audit events to them (their local socket replies stay v1, byte for
+(the algorithm) changes its setup code, though not what it shows. M1a-2,
+M1a-4 and M1a-6 also enrol an operator with a P-256 certificate key
+(`client_p256`: `tests/demo/m1a_2.rs`:82, `m1a_4.rs`:93, `m1a_6.rs`:100),
+so under that setting their runs would likewise gain the WARN line and
+`admin_credential.use_flagged_algorithm` at that enrolment (inferred). The
+demos start with the default algorithms and assert only the two creation
+events there, so a journey run under `p256 = flagged` would have to expect
+the third. M1a-1 and M1a-5 use Ed25519 keys
+(`tests/demo/installation.rs`:51-53, `tests/security/a32.rs`:49,
+`tests/security/a22_wire.rs`:30,
+`tests/harness/wire_fixture_keys.rs`:20-22), so `p256` does not touch
+them. Flagging `ed25519` would add WARN lines and audit events to all of
+these that use an Ed25519 key (the local socket replies stay v1, byte for
 byte, section 4), and the goldens `tests/demo/golden/m1a/m1a-6.jsonl` and
 `m1a-9.jsonl` would change if their journeys enrol a key (inferred; no
 algorithm text is in them today). M2-4 (issuer rotation) waits for
