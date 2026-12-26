@@ -92,6 +92,49 @@ pub(crate) const DEFAULT_BUNDLES: &[(&str, &[&str])] = &[
 /// pool below its `ADMIN_MIN_POOL_SIZE`; a stage's pool keeps that floor.
 pub(crate) const MIN_SERVED_CONNECTIONS: u32 = 3;
 
+/// The admin listener's variables of the server with the TLS fixture's
+/// server certificate and key and the trust anchors `bundles`, their files
+/// written to `files`, on `127.0.0.1:0` (also the server binary's
+/// environment: `security::a48_server_start`).
+pub(crate) fn listener_variables(
+    fixture: &Fixture,
+    files: &PrivateDir,
+    bundles: &[(&str, &[&str])],
+) -> HashMap<&'static str, OsString> {
+    let chain = format!(
+        "{}{}",
+        fixture.certificate_pem("server_localhost"),
+        fixture.certificate_pem("server_ca")
+    );
+    let cert = files.file("server-chain.pem", &chain);
+    let key = files.file(
+        "server-key.pem",
+        fixture.private_key_pem("server_localhost"),
+    );
+    let mut anchors = Map::new();
+    for (index, (reference, cas)) in bundles.iter().enumerate() {
+        let pem: String = cas.iter().map(|ca| fixture.certificate_pem(ca)).collect();
+        let bundle = files.file(&format!("bundle-{index}.pem"), &pem);
+        let previous = anchors.insert((*reference).to_owned(), Value::from(utf8(&bundle)));
+        assert!(previous.is_none(), "the reference {reference} twice");
+    }
+    let anchors = files.file(
+        "trust-anchors.json",
+        &serde_json::to_string(&Value::Object(anchors)).unwrap(),
+    );
+    [
+        ("SKYOAUTH_ADMIN_ADDR", OsString::from("127.0.0.1:0")),
+        ("SKYOAUTH_ADMIN_TLS_CERT_FILE", cert.into_os_string()),
+        ("SKYOAUTH_ADMIN_TLS_KEY_FILE", key.into_os_string()),
+        (
+            "SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE",
+            anchors.into_os_string(),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
 /// A directory only this process's user can enter, removed with what it
 /// holds when dropped.
 pub(crate) struct PrivateDir(PathBuf);
@@ -189,38 +232,7 @@ impl ServedListener {
         );
         let fixture = Fixture::load();
         let files = PrivateDir::new();
-        let chain = format!(
-            "{}{}",
-            fixture.certificate_pem("server_localhost"),
-            fixture.certificate_pem("server_ca")
-        );
-        let cert = files.file("server-chain.pem", &chain);
-        let key = files.file(
-            "server-key.pem",
-            fixture.private_key_pem("server_localhost"),
-        );
-        let mut anchors = Map::new();
-        for (index, (reference, cas)) in bundles.iter().enumerate() {
-            let pem: String = cas.iter().map(|ca| fixture.certificate_pem(ca)).collect();
-            let bundle = files.file(&format!("bundle-{index}.pem"), &pem);
-            let previous = anchors.insert((*reference).to_owned(), Value::from(utf8(&bundle)));
-            assert!(previous.is_none(), "the reference {reference} twice");
-        }
-        let anchors = files.file(
-            "trust-anchors.json",
-            &serde_json::to_string(&Value::Object(anchors)).unwrap(),
-        );
-        let variables: HashMap<&'static str, OsString> = [
-            ("SKYOAUTH_ADMIN_ADDR", OsString::from("127.0.0.1:0")),
-            ("SKYOAUTH_ADMIN_TLS_CERT_FILE", cert.into_os_string()),
-            ("SKYOAUTH_ADMIN_TLS_KEY_FILE", key.into_os_string()),
-            (
-                "SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE",
-                anchors.into_os_string(),
-            ),
-        ]
-        .into_iter()
-        .collect();
+        let variables = listener_variables(&fixture, &files, bundles);
         // It blocks (the files, the resolver): off the runtime's workers.
         let listener = tokio::task::spawn_blocking(move || {
             AdminListener::from_lookup(|variable| variables.get(variable).cloned())

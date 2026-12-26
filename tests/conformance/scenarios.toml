@@ -1437,7 +1437,8 @@ matrix_sha256 = "b8a76c42ecc0b3468a3c006debfde7a70ba2459b3024ee44de57c474227cea8
 milestone = "M1a"
 scope = "workload"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "5e0a9180e9411ad1c97aabe0fcd213913f85284b194da0260371eda8bb2fc5ad"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_distinct_security_admin_approval_applies_the_toggle",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once",
@@ -1487,6 +1488,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a48_chain::a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_served_surfaces",
   "nextest:skyoauth-scenarios/pg/security::a48_chain_policy::a48_pos_single_actor_mode_from_the_deployment_lets_the_bootstrapped_admin_toggle_at_once",
   "nextest:skyoauth-scenarios/pg/security::a48_chain_policy::a48_neg_an_online_write_of_single_actor_mode_or_the_audit_sink_fields_is_refused_over_the_listener",
+  "nextest:skyoauth-scenarios/pg/security::a48_chain_workload::a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_step_needs_its_role",
+  "nextest:skyoauth-scenarios/pg/security::a48_server_start::a48_pos_the_server_start_mirrors_single_actor_mode_and_one_admin_toggles_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a48_server_start::a48_neg_a_server_start_without_single_actor_mode_leaves_the_toggle_pending",
 ]
 
 [[scenario.stage]]
