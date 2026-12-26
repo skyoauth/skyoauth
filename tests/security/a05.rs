@@ -10,11 +10,13 @@
 //! **A05 partial: the upload rejection and the write-time egress rejection
 //! of the M1a stage ("upload, token-header and egress-allowlist
 //! rejection") only, on `scenarios-pg/x86_64`; the stage stays `planned`,
-//! with no stamp, and cannot be implemented until a `scenarios-hermetic`
-//! job exists for its hermetic legs.** These tests are registered on A05's
-//! planned M1a stage, so they are no evidence for it: the reporter lists
-//! their results as not counted, and they are no claim. They run against a
-//! real PostgreSQL, one fresh database per test, through these library
+//! with no stamp.** Its hermetic legs have partial tests of the upload
+//! rejection only, `security::a05_hermetic` of the `hermetic` target, which
+//! the `scenarios-hermetic` job runs on x86_64 and on aarch64. These tests
+//! are registered on A05's planned M1a stage, so they are no evidence for
+//! it: the reporter lists their results as not counted, and they are no
+//! claim (so are `security::a05_hermetic`'s). They run against a real
+//! PostgreSQL, one fresh database per test, through these library
 //! paths:
 //!
 //! - the keyset version upload: Stage A, `trust::validate_upload`, which
@@ -181,7 +183,12 @@
 //!   entry disabled after the source was written (IR-152; the degraded
 //!   health signal).
 //! - **The hermetic legs** (`scenarios-hermetic/x86_64`,
-//!   `scenarios-hermetic/aarch64`): the job does not exist.
+//!   `scenarios-hermetic/aarch64`): not here. The `scenarios-hermetic` job
+//!   runs the `hermetic` target on both; A05's tests there are
+//!   `security::a05_hermetic`'s (partial, no claim), the upload rejection
+//!   through the validator, Stage A and the stored read-back only. The
+//!   floor, the write, the provenance and the egress rejection need a
+//!   database and are tested on the `pg` target only.
 //! - **A05's M2 stage** ("generic issuer keysets"): disallowed issuer or
 //!   algorithm, conflicting `kid`, cross-tenant keyset.
 //! - **Endpoints.** The admin write routes of the keyset versions, the

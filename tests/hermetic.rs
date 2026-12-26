@@ -17,6 +17,8 @@
 //! `security::a65`, with no tests of its own.
 
 mod security {
+    #[path = "a05_hermetic.rs"]
+    mod a05_hermetic;
     #[path = "a64_hermetic.rs"]
     mod a64_hermetic;
     #[path = "a65_hermetic.rs"]
