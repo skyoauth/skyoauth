@@ -18,6 +18,8 @@
 
 use std::ffi::OsString;
 
+use serde_json::Value;
+
 use super::{
     Chain, Database, TRUST_ANCHOR, TempDir, artifact, helper, identity, operator, read_json,
     test_key,
@@ -156,14 +158,35 @@ fn a64_neg_the_offline_response_is_refused_for_another_instance() {
     // The registry: another instance issued a challenge of the same
     // operation ID, plan and clock, but its `M` names that instance, so the
     // chain's response does not verify over it.
-    let database = Database::new("other");
+    let ours = read_json(&artifact("emit", "challenge"));
+    let response = artifact("sign", "response");
+    let (database, theirs) = issued_again(&chain, "other", other_instance);
+    assert_eq!(theirs["operation_id"], ours["operation_id"]);
+    assert_ne!(theirs["challenge"], ours["challenge"]);
+    assert_refused(
+        &database.restore(&response, chain.applied_at()),
+        "BadSignature",
+    );
+
+    // The control: the same steps for the chain's own instance issue the
+    // same `M`, and the response restores there, so the instance is what
+    // was refused.
+    let (database, same) = issued_again(&chain, "same", &chain.instance_id);
+    assert_eq!(same["challenge"], ours["challenge"]);
+    assert_restored(&chain, &database.restore(&response, chain.applied_at()));
+}
+
+/// A new database in which the instance `instance_id` issued a challenge of
+/// the chain's operation ID and clock, and that challenge.
+fn issued_again(chain: &Chain, tag: &str, instance_id: &str) -> (Database, Value) {
+    let database = Database::new(tag);
     let emitted = TempDir::new();
     let issued = helper(&[
         OsString::from("emit"),
         "--database".into(),
         database.0.clone().into(),
         "--instance-id".into(),
-        other_instance.into(),
+        instance_id.into(),
         "--operation-id".into(),
         chain.operation_id.clone().into(),
         "--issued-at".into(),
@@ -171,17 +194,10 @@ fn a64_neg_the_offline_response_is_refused_for_another_instance() {
         "--out".into(),
         emitted.0.clone().into_os_string(),
     ])
-    .ok("emit for another instance");
+    .ok("emit again");
     assert_eq!(issued.line("expires_at"), chain.expires_at.to_string());
-    let theirs = read_json(&emitted.path("challenge"));
-    let ours = read_json(&artifact("emit", "challenge"));
-    assert_eq!(theirs["operation_id"], ours["operation_id"]);
-    assert_ne!(theirs["challenge"], ours["challenge"]);
-    let response = artifact("sign", "response");
-    assert_refused(
-        &database.restore(&response, chain.applied_at()),
-        "BadSignature",
-    );
+    let challenge = read_json(&emitted.path("challenge"));
+    (database, challenge)
 }
 
 #[test]

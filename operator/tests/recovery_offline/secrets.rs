@@ -4,7 +4,7 @@
 //! it), each artifact the chain handed on, and the served binary's log
 //! (`real_time`) hold no seed of any of the three test keys, raw, as
 //! lowercase or uppercase hexadecimal, or as base64 (standard and URL-safe,
-//! padded and not). The scan is shown to find a seed planted in the dump's
+//! padded and not), alone or in its PKCS #8 DER. The scan is shown to find a seed planted in the dump's
 //! own text in each encoding, so a scan that reads nothing, or an encoding
 //! it misses, fails. The dump is shown to hold the public halves (the
 //! recovery key as PostgreSQL's `\x` hexadecimal of a `bytea`, the plan's
@@ -16,14 +16,14 @@
 
 use super::{
     TEST_KEYS, artifact, from_hex,
-    secret_scan::{encodings, found, holds},
+    secret_scan::{encodings, found, holds, seed_and_pkcs8},
     test_key,
 };
 
 /// The seed encodings `bytes` holds: "<key> as <encoding>" each.
 pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
     let seeds: Vec<(String, Vec<u8>)> = (TEST_KEYS.iter())
-        .map(|name| ((*name).to_owned(), from_hex(&test_key(name).0)))
+        .flat_map(|name| seed_and_pkcs8(name, &from_hex(&test_key(name).0)))
         .collect();
     found(bytes, &seeds)
 }
@@ -53,13 +53,14 @@ fn a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed() {
     // The control: each encoding of a seed planted in the dump's middle is
     // found, and nothing else.
     let middle = dump.len() / 2;
-    let seed = from_hex(&test_key("recovery").0);
-    for (encoding, needle) in encodings(&seed) {
-        let planted = [&dump[..middle], &needle, &dump[middle..]].concat();
-        let found = seeds_in(&planted);
-        assert!(
-            found.contains(&format!("recovery as {encoding}")),
-            "{encoding}: {found:?}"
-        );
+    for (name, secret) in seed_and_pkcs8("recovery", &from_hex(&test_key("recovery").0)) {
+        for (encoding, needle) in encodings(&secret) {
+            let planted = [&dump[..middle], &needle, &dump[middle..]].concat();
+            let found = seeds_in(&planted);
+            assert!(
+                found.contains(&format!("{name} as {encoding}")),
+                "{name} as {encoding}: {found:?}"
+            );
+        }
     }
 }

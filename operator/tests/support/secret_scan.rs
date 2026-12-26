@@ -8,6 +8,23 @@
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+/// The DER of an Ed25519 PKCS #8 private key before its 32-byte seed
+/// (RFC 8410 sections 7 and 10.3).
+const ED25519_PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+/// The secrets of the Ed25519 key `name` with the seed `seed`: the seed,
+/// and its PKCS #8 DER. The DER's base64, a PEM section's body, does not
+/// hold the seed's base64: the seed is at byte 16, not at a multiple of 3.
+pub fn seed_and_pkcs8(name: &str, seed: &[u8]) -> [(String, Vec<u8>); 2] {
+    let der = [&ED25519_PKCS8_PREFIX[..], seed].concat();
+    [
+        (name.to_owned(), seed.to_vec()),
+        (format!("{name} PKCS#8"), der),
+    ]
+}
+
 /// `bytes` in base64 with `alphabet`, padded with `=` when `pad`.
 fn base64(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     let mut out = String::new();

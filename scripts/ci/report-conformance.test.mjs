@@ -18,7 +18,6 @@ import { fileURLToPath } from 'node:url';
 
 import { parse as parseStrict } from 'smol-toml';
 
-import { OWN_LIST_JOBS } from './check-conformance-registry.mjs';
 import { DESIGN, LAYOUT, parseEnvironments, SCENARIOS, sha256, stageStamp, SUBCASES, TASKS } from './gen-conformance-registry.mjs';
 import { assertGitImmune, GIT_ENV, normaliseRegistry, reLiteral, scenarioValue } from './registry-fixtures.mjs';
 import { checkoutHead, clean, code, exitStatus, InputError, JOB_RUNNER, jobOf, judge, MAX_BYTES, MAX_DEPTH, MAX_LIST, MAX_TEXT, NOT_CONFORMANCE, parseXml, readJUnit, renderMarkdown, run, runnerOf, TEST_JOBS, testId, testInfo, text, worst } from './report-conformance.mjs';
@@ -1851,7 +1850,7 @@ describe('the resolution check in scenarios-pg', () => {
     const [step] = stepsOf(body()).filter((x) => CHECK.test(x));
     const run = blockOf(step, 'run', 8);
     assert.equal(run.length, 2, step);
-    const m = /^cargo nextest list --locked((?: -p [a-z0-9_-]+)+) --profile ci --message-format json > "(\$RUNNER_TEMP\/[a-z.-]+)"$/.exec(run[0]);
+    const m = /^cargo nextest list --locked((?: -p [a-z0-9_-]+)+) --lib --bins --test '\*' --profile ci --message-format json > "(\$RUNNER_TEMP\/[a-z.-]+)"$/.exec(run[0]);
     assert.ok(m, run[0]);
     assert.equal(run[1], `node scripts/ci/check-conformance-registry.mjs --nextest-list "${m[2]}"`);
     const listed = m[1].trim().split(/\s*-p\s+/).filter(Boolean).sort();
@@ -1915,11 +1914,22 @@ describe('the resolution check in scenarios-hermetic', () => {
 // The operator job runs the per-job mode on its list of the `operator`
 // target alone; A64's recovery-offline chain hands files from job to job,
 // and only its last job runs registered tests (layout §5 Q6). Its target
-// has `test = false`, so it leaves every other job's run and the all-jobs
-// list (OWN_LIST_JOBS in check-conformance-registry.mjs).
+// has `test = false`, so it leaves every default run; the all-jobs list of
+// scenarios-pg names it with `--test '*'`.
 describe('the resolution check in operator and the recovery-offline chain', () => {
   const jobs = () => workflowJobs(ciText());
   const checkOf = (job) => new RegExp(`node scripts/ci/check-conformance-registry\\.mjs --job ${job} --nextest-list `);
+  // setup-node, npm ci and the check run whatever the tests did, and neither
+  // they nor the job may hide a failure.
+  const assertCheckGates = (body, check) => {
+    const steps = stepsOf(body).filter((x) => ['node', 'npm', 'check'].includes(afterUpload(check)(x)));
+    assert.deepEqual(steps.map(afterUpload(check)), ['node', 'npm', 'check']);
+    for (const x of steps) {
+      assert.match(x, /^ {8}if: success\(\) \|\| failure\(\)$/m, x);
+      assert.doesNotMatch(x, /continue-on-error/, x);
+    }
+    assert.doesNotMatch(body, /^ {4}continue-on-error:/m);
+  };
   // The steps from the test run on, by kind (afterUpload), the test run and
   // the upload as 'tests' and 'upload'.
   const tail = (body, check) => {
@@ -1935,7 +1945,7 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.deepEqual(tail(body, check), ['tests', 'leg', 'upload', 'node', 'npm', 'check', 'count']);
     const steps = stepsOf(body);
     assert.match(steps.find((x) => /cargo nextest run /.test(x)), /^ {8}run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci$/m);
-    for (const x of steps.slice(-4, -1)) assert.match(x, /^ {8}if: success\(\) \|\| failure\(\)$/m, x);
+    assertCheckGates(body, check);
     assert.deepEqual(blockOf(steps.find((x) => check.test(x)), 'run', 8), [
       'cargo nextest list --locked -p skyoauth-operator --test operator --all-features --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"',
       'node scripts/ci/check-conformance-registry.mjs --job operator --nextest-list "$RUNNER_TEMP/nextest-list.json"',
@@ -1956,6 +1966,7 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.match(steps[0], /if \[ "\$EMIT" != success \] \|\| \[ "\$SIGN" != success \]; then\n[^\n]*\n {12}exit 1$/m);
     assert.deepEqual(tail(body, check), ['tests', 'leg', 'upload', 'node', 'npm', 'check', 'count']);
     assert.match(steps.find((x) => /cargo nextest run /.test(x)), /^ {8}run: cargo nextest run --locked -p skyoauth-operator --test recovery_offline --profile ci$/m);
+    assertCheckGates(body, check);
     assert.deepEqual(blockOf(steps.find((x) => check.test(x)), 'run', 8), [
       'cargo nextest list --locked -p skyoauth-operator --test recovery_offline --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"',
       'node scripts/ci/check-conformance-registry.mjs --job recovery-offline --nextest-list "$RUNNER_TEMP/nextest-list.json"',
@@ -1972,25 +1983,20 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     }
   });
 
-  test('each job with its own list runs the check on it, is required, and its target leaves every default run', () => {
-    const members = JSON.parse(`[${/^members = \[(.*)\]$/m.exec(repoText('Cargo.toml'))[1]}]`);
-    const manifests = members.map((d) => repoText(join(d, 'Cargo.toml')));
-    for (const job of OWN_LIST_JOBS) {
-      assert.equal(stepNamed(jobs().get(job), checkOf(job)).length, 1, `${job} runs the check with --job ${job}`);
-      assert.ok(needsOf(jobs().get('ci-passed')).includes(job), `ci-passed needs ${job}`);
-      for (const [, pkg, target] of TEST_JOBS.filter((x) => x[3].includes(job))) {
-        assert.ok(target, `${job}: a target`);
-        const toml = manifests.find((t) => new RegExp(`^name = "${pkg}"$`, 'm').test(t));
-        const block = toml.split(/^\[\[test\]\]$/m).slice(1).map((b) => b.split(/^\[/m)[0]).find((b) => new RegExp(`^name = "${target}"$`, 'm').test(b));
-        assert.match(block ?? '', /^test = false$/m, `${pkg} [[test]] ${target}: test = false`);
-        // No other job builds or runs it as a test; the rust job lints it
-        // and msrv checks it, by name.
-        for (const [other, body] of jobs()) {
-          if (other === job) continue;
-          for (const line of body.split('\n').filter((l) => l.includes(`--test ${target}`))) {
-            assert.match(line, new RegExp(`^ {8}run: cargo (clippy|check) --locked -p ${pkg} --test ${target} --all-features`), `${other}: ${line}`);
-          }
-        }
+  test('the sign job is offline: no service, no database and no database variable', () => {
+    const body = jobs().get('recovery-offline-sign');
+    assert.doesNotMatch(body, /^ {4}services:/m);
+    assert.doesNotMatch(body, /DATABASE|PG_CONTAINER|PG[A-Z]+:|postgres/);
+  });
+
+  test('the recovery_offline target leaves every default run: only its job runs it, the rust and msrv jobs lint and check it by name', () => {
+    assert.deepEqual(TEST_JOBS.filter((x) => x[3].includes('recovery-offline')), [['nextest', 'skyoauth-operator', 'recovery_offline', ['recovery-offline']]]);
+    const block = repoText(join('operator', 'Cargo.toml')).split(/^\[\[test\]\]$/m).slice(1).map((b) => b.split(/^\[/m)[0]).find((b) => /^name = "recovery_offline"$/m.test(b));
+    assert.match(block ?? '', /^test = false$/m);
+    for (const [job, body] of jobs()) {
+      if (job === 'recovery-offline') continue;
+      for (const line of body.split('\n').filter((l) => l.includes('--test recovery_offline'))) {
+        assert.match(line, /^ {8}run: cargo (clippy|check) --locked -p skyoauth-operator --test recovery_offline --all-features/, `${job}: ${line}`);
       }
     }
   });

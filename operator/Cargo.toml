@@ -72,8 +72,10 @@ path = "tests/operator.rs"
 # them. `test = false` keeps it out of every run that selects test targets
 # by default (`cargo test`, `cargo nextest run` and `list`, `cargo llvm-cov`,
 # `--all-targets` included): of the `rust`, `msrv`, `service-nextest`,
-# coverage and `operator` jobs. Only `--test recovery_offline` builds and
-# runs it, in the chain's last job; the `rust` job lints it on its own.
+# coverage and `operator` jobs. The chain's last job builds and runs it
+# (`--test recovery_offline`), the `rust` and `msrv` jobs lint and check it
+# by name, and the registry check's list in `scenarios-pg` builds it
+# (`--test '*'`).
 [[test]]
 name = "recovery_offline"
 path = "tests/recovery_offline/main.rs"

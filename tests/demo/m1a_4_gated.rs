@@ -97,8 +97,8 @@ fn version_line(kid: &str, version: &Value) -> String {
 }
 
 /// The tenant's keyset and its first version, written while the gate is
-/// off: the last of the setup. No `skyoauth-operator` command writes a keyset
-/// parent yet (its admin route is served), so the bare writer makes it.
+/// off: the last of the setup. This journey does not yet use `remote
+/// keysets create` for the keyset parent, so the bare writer makes it.
 pub(super) async fn first_version(
     installation: &mut Installation,
     t: &mut Transcript,
@@ -106,7 +106,7 @@ pub(super) async fn first_version(
     tenant: &str,
 ) -> (String, Value) {
     let keyset = new_id(&SequentialIds::with_seed(KEYSET_SEED), IdKind::TrustKeyset);
-    t.note("No operator command makes a keyset parent yet (its route is served): this one step is a library call");
+    t.note("This journey does not yet use `operator remote keysets create`: the keyset parent is a library call");
     t.command("registry::test_support::create_trust_keyset(\"uploaded-keys\")");
     registry::test_support::create_trust_keyset(
         installation.pool(),

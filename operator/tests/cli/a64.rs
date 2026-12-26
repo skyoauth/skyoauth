@@ -62,7 +62,7 @@ use crate::{
     signature::TEST_KEY_FIXTURE,
     support::{
         list, recovery_fixture,
-        secret_scan::{decode_base64, found, holds},
+        secret_scan::{decode_base64, found, holds, seed_and_pkcs8},
         text, unhex,
     },
 };
@@ -95,8 +95,9 @@ fn test_key(name: &str) -> (String, String) {
 /// Every test key's seed, as the scan's secrets.
 fn seeds() -> Vec<(String, Vec<u8>)> {
     ["recovery", "other", "rfc8032_test1"]
-        .map(|name| (name.to_owned(), unhex(&test_key(name).0)))
-        .into()
+        .iter()
+        .flat_map(|name| seed_and_pkcs8(name, &unhex(&test_key(name).0)))
+        .collect()
 }
 
 /// The Ed25519 SPKI DER of the test key `name`.

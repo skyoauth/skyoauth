@@ -101,7 +101,7 @@ sign() {
     [ -f "$emit/$file" ] || fail "the emit artifact has no $file"
   done
   new_dir "$out"
-  local instance epoch issued now identity new_key recovery_key private
+  local instance epoch issued now identity new_key recovery_key
   instance=$(jq -er .instance_id "$emit/instance")
   epoch=$(jq -er .recovery_key_epoch "$emit/instance")
   issued=$(jq -er .issued_at "$emit/clock")
@@ -111,6 +111,7 @@ sign() {
     | tr a-f A-F | basenc --base16 -d | sha256sum | cut -d' ' -f1)"
   new_key=$(key other public_key)
   recovery_key=$(key recovery public_key)
+  # Not local: the EXIT trap also runs when a command below fails.
   private=$(mktemp -d)
   trap 'rm -rf "$private"' EXIT
   (umask 077 && key recovery seed > "$private/seed")

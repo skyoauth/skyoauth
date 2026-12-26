@@ -16,9 +16,9 @@
 //! Against a fresh test database, served as the server serves it
 //! ([`Installation`]). Every row but the keyset parent comes from the built
 //! `skyoauth-operator` (its `bootstrap` and `remote` commands) or from the
-//! service's start; no `psql` and no SQL writes. The keyset parent's admin
-//! route is served, but no `skyoauth-operator` command writes a keyset yet,
-//! so the bare writer makes it, and the transcript says so. The commands are shown shortened and the binary as `operator`, as in
+//! service's start; no `psql` and no SQL writes. This journey does not
+//! yet use `skyoauth-operator remote keysets create` for the keyset parent:
+//! the bare writer makes it, and the transcript says so. The commands are shown shortened and the binary as `operator`, as in
 //! `demo::m1a_1`.
 //!
 //! 1. the setup, with `widening_second_approver` off: the start, the

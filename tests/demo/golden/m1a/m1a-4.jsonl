@@ -16,7 +16,7 @@
 {"step":15,"type":"note","text":"--exact-destination https://ci.release.example/.well-known/openid-configuration"}
 {"step":16,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery --status enabled --acknowledge-widening"}
 {"step":17,"type":"output","text":"egress entry: egr_00000000000010000000000002, enabled"}
-{"step":18,"type":"note","text":"No operator command makes a keyset parent yet (its route is served): this one step is a library call"}
+{"step":18,"type":"note","text":"This journey does not yet use `operator remote keysets create`: the keyset parent is a library call"}
 {"step":19,"type":"command","text":"registry::test_support::create_trust_keyset(\"uploaded-keys\")"}
 {"step":20,"type":"output","text":"keyset: kset_0000000000003g000000000001"}
 {"step":21,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body signing-a.json --acknowledge-widening"}

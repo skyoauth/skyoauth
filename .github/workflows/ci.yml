@@ -1318,9 +1318,8 @@ jobs:
         working-directory: scripts/ci
         run: npm ci --ignore-scripts
 
-      # Its own list of the target: it leaves the list of the run without
-      # `--job` (`test = false`), so this run is the one that resolves its
-      # tests (layout §6 "Still open", item 8).
+      # Its own list of the target, on the runner that runs it (layout §6
+      # "Still open", item 8); scenarios-pg's all-jobs list holds it too.
       - name: Check that the registered tests exist
         if: success() || failure()
         run: |
@@ -1665,8 +1664,11 @@ jobs:
       # but no database. A test of a package missing from the list fails the
       # check, so the list names, with -p, every package that TEST_JOBS in
       # scripts/ci/report-conformance.mjs names, from the PR that adds that
-      # package to the workspace (the reporter self-test checks this). One
-      # list covers them all; the per-job mode (`--job`, layout §6 "Still
+      # package to the workspace (the reporter self-test checks this).
+      # `--test '*'` names every test target, one with `test = false` too
+      # (`recovery_offline` of skyoauth-operator, which the test run above
+      # leaves out and this step so builds; listing needs none of its
+      # inputs). One list covers them all; the per-job mode (`--job`, layout §6 "Still
       # open", item 8) of scenarios-hermetic does not replace it. The check
       # runs the static part too, so a static failure also fails this job;
       # it runs whatever the tests did, after the leg artifact is uploaded
@@ -1687,7 +1689,7 @@ jobs:
       - name: Check that the registered tests exist
         if: success() || failure()
         run: |
-          cargo nextest list --locked -p skyoauth-operator -p skyoauth-scenarios --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
+          cargo nextest list --locked -p skyoauth-operator -p skyoauth-scenarios --lib --bins --test '*' --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
           node scripts/ci/check-conformance-registry.mjs --nextest-list "$RUNNER_TEMP/nextest-list.json"
 
       # Runs only after a passing test run and check (no `if:`). It counts
