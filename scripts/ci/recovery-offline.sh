@@ -105,13 +105,15 @@ sign() {
     [ -f "$emit/$file" ] || fail "the emit artifact has no $file"
   done
   new_dir "$out"
-  local instance epoch issued now identity new_key recovery_key
+  local instance epoch issued now identity new_key recovery_key replacement_key
   instance=$(jq -er .instance_id "$emit/instance")
   epoch=$(jq -er .recovery_key_epoch "$emit/instance")
   issued=$(jq -er .issued_at "$emit/clock")
   now=$((issued + STEP))
+  # Its own line, so that a failed lookup stops the script here.
+  replacement_key=$(key rfc8032_test1 public_key)
   # spki-sha256: and the lowercase hex SHA-256 of the replacement's SPKI.
-  identity="spki-sha256:$(printf '%s%s' "$ED25519_SPKI_PREFIX" "$(key rfc8032_test1 public_key)" \
+  identity="spki-sha256:$(printf '%s%s' "$ED25519_SPKI_PREFIX" "$replacement_key" \
     | tr a-f A-F | basenc --base16 -d | sha256sum | cut -d' ' -f1)"
   new_key=$(key other public_key)
   recovery_key=$(key recovery public_key)
