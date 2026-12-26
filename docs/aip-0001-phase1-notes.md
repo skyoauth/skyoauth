@@ -336,6 +336,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 03:34: #519 merged (49e9037). #520 (M1a-5 on the built binary, head 3b65980, signed off) open. A48 stage branch 5c41ed5+4195ab8 in my review. A65 not stampable yet (TEST adds three items after A48). CODING on keyset A1.
 
+- 12-26 04:50: #521 merged (398c5f8): A48 M1a implemented (11/20 M1a stages). #520 to re-resolve README/pg.rs after it (TEST sends resolution first). #522 (keyset A1) in my review. Next: TEST A65 items; CODING A2/A3 and M1a-5 docs follow-up.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
