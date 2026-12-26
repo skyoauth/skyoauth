@@ -634,8 +634,8 @@ pub(super) const AUDIENCE_WRITES_APPLIED: [(StatusCode, &[&str]); 4] = [
 
 /// Tenant B and A's audience, the gate off. Each of `ten_b`'s service
 /// audience add, service create, grant audience add and grant create
-/// naming `rs_a` (assigned to `ten_a` only), or its audience string or A's
-/// assignment ID where a resource server ID goes, is 409 `conflict`, the
+/// naming `rs_a` (assigned to `ten_a` only), or A's or B's own audience
+/// string or assignment ID where a resource server ID goes, is 409 `conflict`, the
 /// same bytes as naming `rs_free` (assigned to no tenant) or [`MISSING`],
 /// and writes nothing; so is `ten_a`'s grant audience add naming `rs_b`.
 /// `ten_b`'s `trust_admin` adding `rs_a` to A's grant on `ten_a`'s path is
@@ -649,7 +649,15 @@ async fn a43_neg_tenant_b_cannot_put_tenant_a_audience_on_its_service_or_grant_o
     let stage = stage().await;
     let x = audiences(&stage).await;
     let mut refusals_b = Vec::new();
-    for rs in [x.rs_a(), AUD_A, &x.assignment_a, &x.rs_free, MISSING] {
+    for rs in [
+        x.rs_a(),
+        AUD_A,
+        AUD_B,
+        &x.assignment_a,
+        &x.assignment_b,
+        &x.rs_free,
+        MISSING,
+    ] {
         refusals_b.extend(audience_writes("ten_b", x.of_b(), rs));
     }
     let grants_a = uri(GRANT_AUDIENCES, "ten_a", &[("grant", &x.grant_a.0)]);

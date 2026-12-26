@@ -199,8 +199,8 @@
 //! resource server per exact audience and one assignment per tenant and
 //! audience, also under concurrency; a tenant's service identity and its
 //! direct and delegation grants are refused a write that adds an audience
-//! unless it has an enabled same-tenant assignment (at the registry, and
-//! over the served routes),
+//! unless it has an enabled same-tenant assignment (over the served routes;
+//! at the registry, the service identity and the direct grant),
 //! another tenant's audience being the answer of a missing one, with the
 //! gate on refused before an operation is stored, and an approve refused
 //! when the assignment was disabled after the request (T14.2, IR-080); and
