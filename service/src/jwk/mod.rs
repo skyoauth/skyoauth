@@ -62,8 +62,10 @@
 //!   bounds the whole request body at
 //!   [`crate::admin_http::KEYSET_UPLOAD_BODY_LIMIT`] (128 KiB), room for
 //!   the set and the request's other members. Duplicate member names are
-//!   resolved by the JSON parser (`serde_json` and `jsonb` both keep the
-//!   last), not seen here;
+//!   not seen here: the JSON parser resolves them (`serde_json` and
+//!   `jsonb` both keep the last). The admin API refuses an upload with a
+//!   name twice in any object (400 `invalid_request`) before this module
+//!   runs;
 //! - has no two keys with the same `kid`, and (inferred) no two keys with
 //!   the same thumbprint under different `kid`s, the in-set form of the
 //!   cross-version key conflict below.
