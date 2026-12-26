@@ -344,6 +344,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 06:10: #523 merged (9220d35). CODING A2 needs a22_tls_write_refusals sign-off. TEST on claude/a65-m1a-stage.
 
+- 12-26 06:28: #524 (keyset A2 routes, b721de1) open, in review. A65 branch a1c6edd in review (sign-off pending). A64 harness plan accepted (starts after A65 PR). TEST follow-up: m1a_4 demo text says no keyset parent route; CODING A3 (CLI) after #524.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
