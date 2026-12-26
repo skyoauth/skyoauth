@@ -334,6 +334,8 @@ check (document an outside directory or check early). Temporary branch
 - 12-26 02:50: merged #517 (docs) and #518 (M1a-6 over the wire). Over-the-wire journeys done: M1a-1, -2, -4, -6. Next: CODING M1a-6 docs; then assess what M1a work remains.
 - 12-26 02:55: #519 open. Gate M1a audit (main bdadf54): 10/20 M1a stages implemented; planned: A03 A04 A05 A43 A48 A49 A53 A54 A64 A65; no gate job in ci.yml. Three scope questions in OWNER_ITEMS. Working meanwhile: keyset parent writer/route (CODING), A48 stage, A65, A64 harness (TEST), gate job.
 
+- 12-26 03:34: #519 merged (49e9037). #520 (M1a-5 on the built binary, head 3b65980, signed off) open. A48 stage branch 5c41ed5+4195ab8 in my review. A65 not stampable yet (TEST adds three items after A48). CODING on keyset A1.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
