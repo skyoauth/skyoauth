@@ -975,7 +975,12 @@ OQ-TP-3. A demo of the feature itself fits M1a-4 or M1a-7 (pick: M1a-7).
 
 ### Conformance scenarios
 
-Not edited here (`docs/testing/`, `tests/conformance/` untouched).
+Not edited here (`docs/testing/`, `tests/conformance/` untouched). The
+test session has since registered the cases as their own row, A65 (tasks
+§8), whose M1a stage is `implemented`; what that stage covers and what it
+does not claim is in `docs/testing/conformance-layout.md`, "Signature
+algorithm policy coverage (A65)". The notes on A04, A05, A22, A32, A48
+and A64 point there. The lists below are the proposal's, not that claim.
 Affected rows: A04 (keyset lifecycle: re-enable under a narrowed set),
 A05 (upload rejection: `AlgorithmNotAllowed` by policy, a 2048-bit RSA
 key refused under `rsa2048 = refused` while a larger one is accepted, the
@@ -1005,11 +1010,7 @@ unchanged; a narrowing committed between
 `prepare_approval` and `approve_operation`, for a keyset create, a
 keyset enable and a trust source create and update, answering 409
 `not_approvable`; a block between two requests on one connection, for an
-operator credential and for a checker (slice 4, release scope, enforcement pending); and the local socket's mixed-version test (section 4). Registering
-them needs either a new scenario row in tasks §8 (a task and an ID the
-lead assigns) or a declared required sub-ID range under A05 or A22,
-which only A58 has today (`docs/testing/conformance-layout.md`:193): a
-test-session decision (L2).
+operator credential and for a checker (slice 4, release scope, enforcement pending); and the local socket's mixed-version test (section 4).
 
 ## 7. Slices, sizes and gates
 
@@ -1225,7 +1226,8 @@ For the lead (L):
 
 - **L1.** Slice 0 now, ahead of the user's answers? Done: slice 0 is
   implemented (#274).
-- **L2.** The conformance ID or sub-ID range for the new cases.
+- **L2.** The conformance ID or sub-ID range for the new cases. Done: they
+  are A65 (tasks §8), whose M1a stage is `implemented`.
 - **L3.** Enforce the mirrored row read under each request's lock, as
   `single_actor_mode` is, with checker writes gaining a `FOR SHARE`
   read, `approve_operation` re-reading it under its lock for the four
