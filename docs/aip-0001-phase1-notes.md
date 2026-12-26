@@ -351,6 +351,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-26 08:30: #526 (7b737e6) and #527 (keyset CLI, A3) merged: keyset parent work complete. Follow-up: operator help wording (args.rs not_found, approve tenant kinds). A64 harness branch 4c9a664 in review.
 - 12-26 10:15: #528 merged (4ebae24). #529 (A64 harness) open; second vicaya-fix round (0267eb1) signed, waiting for CI.
 - 12-26 11:30: #529 merged (f1dbac2): A64 harness; A64 stays planned (14 partial tests). TEST asked to list what blocks the 8 planned M1a stages, then do the unblocked ones.
+- 12-26 11:35: rulings on TEST's gap table: A43 tenant-admin negative is A43's own (served routes); OQ-IR-9 does not block A43 M1a, raised in OWNER_ITEMS; unwired live_keys is not A04 evidence. TEST order: A49 cross-tenant probes, A43, A64 pg leg, M1a-4 keysets create, A53 partials. CODING idle.
 
 ## Environment facts
 
