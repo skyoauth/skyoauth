@@ -18,20 +18,22 @@
 //!
 //! **The stage** ([`remote`]): `security::a65_server_start`'s installation
 //! (a fresh, migrated database; the server's whole environment, no variable
-//! of the test's) and its server started with `RUST_LOG=debug`, its
-//! standard output and standard error both kept whole ([`serve_logged`],
-//! read to the server's exit after a `SIGTERM` stop). Then, with no SQL
+//! of the test's) and its server started with `RUST_LOG=debug`, its log
+//! (its standard output) kept whole ([`serve_logged`], read to the server's
+//! exit after a `SIGTERM` stop). Its standard error is read too, but a
+//! running server writes nothing there, so no assertion rests on it. Then,
+//! with no SQL
 //! write: the built operator's `bootstrap` over the deployment-local socket
 //! with [`SECURITY_ADMIN`]'s key (an instance `security_admin`), and, by
 //! that operator over the admin listener (`remote`, mutual TLS), two
 //! tenants, the enrollment of [`TRUST_ADMIN`]'s key under the other client
 //! CA and its `trust_admin` binding in the first tenant only. The gate is
 //! off, as the first start leaves it, so an authorized write applies at
-//! once. Every operator run goes through `security::a22_binary`'s
+//! once. Every `remote` run goes through `security::a22_binary`'s
 //! `Workstation` (the leaf's certificate and PEM private key in a private
-//! directory, mode 0600; `run_checked`: an empty environment, printable
-//! ASCII, no path or endpoint printed), and its standard output and error
-//! are kept ([`Remote::output`]).
+//! directory, mode 0600); it and the `bootstrap` run by `run_checked` (an
+//! empty environment, printable ASCII, no path or endpoint printed), and
+//! every run's standard output and error are kept ([`Remote::output`]).
 //!
 //! **Read back** with read-only SQL: the stored principal, the audit events
 //! after a head, the credential of a key's canonical public identity
@@ -563,7 +565,7 @@ fn found(bytes: &[u8], secrets: &[(String, Vec<u8>)]) -> Vec<String> {
 /// workload principal in its tenant with `remote principals create`
 /// against the served binary: exit 0, the principal applied with the
 /// requested tenant, name, kind and status, stored as answered (read-only
-/// SQL) and read back byte for byte by `remote principals get`. The write
+/// SQL) and read back as the same JSON object by `remote principals get`. The write
 /// is audited for the operator's key: exactly one event is appended,
 /// `principal.create` on the principal in the tenant, `success`, whose actor
 /// is the operator of the one credential registered for the canonical
@@ -644,8 +646,10 @@ async fn a64_pos_a_scoped_remote_write_applies_on_the_served_binary_audited_for_
 /// request was sent over the connection the key authenticated, and the
 /// server refused it. The ledger (every table, the audit chain head) is
 /// unchanged by each, and no principal or tenant of the refused names is
-/// stored. The control: the same create with only `--tenant` changed to its
-/// own tenant applies, one `principal.create` event by the operator.
+/// stored. The controls: the same create with only `--tenant` changed to its
+/// own tenant applies, one `principal.create` event by the operator; and
+/// the same `security_admin` binding request by the instance
+/// `security_admin` applies.
 #[tokio::test(flavor = "multi_thread")]
 async fn a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_writes_nothing() {
     let remote = remote().await;
@@ -699,6 +703,13 @@ async fn a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_write
         .collect();
     let actor = operator(&remote.trust_admin_id);
     assert_eq!(events, [(actor.as_str(), "principal.create")]);
+    // And the refused binding, by a caller who may write it.
+    let binding = remote.applied(
+        &remote.security_admin,
+        &["operator-roles", "create"],
+        &escalation,
+    );
+    assert_eq!(binding["role"], json!("security_admin"), "{binding}");
     remote.finish().await;
 }
 
@@ -707,8 +718,9 @@ async fn a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_write
 /// base64url, padded or not, reach the service's side or the operator's
 /// output, after the stage, a scoped write and a refused write (both with
 /// `--verbose`) and a read: not in the database (every row of every table
-/// as text, [`dump`]), not in the server's whole log at `debug` (both
-/// streams, read to its exit) and not in what the operator runs printed.
+/// as text, [`dump`]), not in the server's whole log at `debug` (its
+/// standard output, read to its exit) and not in what the operator runs
+/// printed.
 /// Each haystack is shown to be the one meant: the dump holds the
 /// `trust_admin`'s credential identity and the principal's ID, the log the
 /// listener's start line and the principal's insert (the write's handling
@@ -718,14 +730,21 @@ async fn a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_write
 /// found, so a scan that reads nothing, or an encoding it misses, fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a64_neg_no_private_key_bytes_reach_the_served_database_log_or_output() {
-    // The encodings are RFC 4648's (its section 10 vectors), so a wrong
-    // encoder fails here, not as a scan that finds nothing.
-    for (input, standard) in [("f", "Zg=="), ("fo", "Zm8="), ("foobar", "Zm9vYmFy")] {
-        assert_eq!(base64(input.as_bytes(), STANDARD, true), standard);
-        let unpadded = standard.trim_end_matches('=');
-        assert_eq!(base64(input.as_bytes(), STANDARD, false), unpadded);
+    // Each encoding is pinned to fixed vectors (RFC 4648), so a wrong
+    // alphabet, case or padding fails here, not as a scan that finds
+    // nothing. In the order of [`encodings`], the raw bytes first.
+    for (input, expected) in [
+        (
+            &[0xfb, 0xff, 0xbf][..],
+            ["fbffbf", "FBFFBF", "+/+/", "+/+/", "-_-_", "-_-_"],
+        ),
+        (&[0xfb][..], ["fb", "FB", "+w==", "+w", "-w==", "-w"]),
+    ] {
+        let produced: Vec<Vec<u8>> = encodings(input).into_iter().map(|(_, e)| e).collect();
+        assert_eq!(produced[0], input, "raw");
+        let text: Vec<&[u8]> = produced[1..].iter().map(Vec::as_slice).collect();
+        assert_eq!(text, expected.map(str::as_bytes), "{input:02x?}");
     }
-    assert_eq!(base64(&[0xfb, 0xff], URL_SAFE, true), "-_8=");
     let remote = remote().await;
     let mut secrets = Vec::new();
     for leaf in [SECURITY_ADMIN, TRUST_ADMIN] {
