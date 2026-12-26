@@ -48,8 +48,7 @@
 //! operators here are seeded; [`super::a48_chain`] starts from an empty
 //! database but stops at the toggle).
 //!
-//! **A48 partial: no claim.** Registered (by the test session) on A48's
-//! planned M1a stage, these count for nothing until it says otherwise.
+//! **One part of A48 M1a** (scope "workload", `implemented`).
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
