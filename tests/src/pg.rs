@@ -91,6 +91,7 @@ use std::{
 use skyoauth_service::persistence::{self, DatabaseConfig, MIGRATOR, PgPool};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions};
 use tokio::time::Instant;
+use url::Url;
 
 /// The variable that names the PostgreSQL server of the `pg` environment.
 pub const IT_DATABASE_URL_VAR: &str = "SKYOAUTH_IT_DATABASE_URL";
@@ -111,24 +112,45 @@ pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// test processes (an arbitrary constant; "skyoauth" in ASCII, truncated).
 const TEMPLATE_LOCK_KEY: i64 = 0x736b_796f_6175_7468;
 
-/// `admin_url` with `login` and `password` as its user information and
-/// `database` as its path, its query as written.
-fn login_url(admin_url: &str, database: &str, login: &str, password: &str) -> String {
-    let (scheme, rest) = admin_url
-        .split_once("://")
-        .unwrap_or_else(|| panic!("{IT_DATABASE_URL_VAR} is not a URL"));
-    let (rest, query) = match rest.split_once('?') {
-        Some((rest, query)) => (rest, format!("?{query}")),
-        None => (rest, String::new()),
-    };
-    let authority = rest
-        .split_once('/')
-        .map_or(rest, |(authority, _)| authority);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    assert!(!host.is_empty(), "{IT_DATABASE_URL_VAR} names no host");
-    format!("{scheme}://{login}:{password}@{host}/{database}{query}")
+/// `admin_url` naming `database` and authenticating as `login` with
+/// `password`, for a server binary run against a test's own database. sqlx
+/// applies a `dbname`, `user` or `password` query pair after the path and
+/// the user information, so every such pair is removed, matched as sqlx
+/// matches it (on its decoded key, case-sensitively); the other pairs are
+/// kept as written, in their order. The login goes in the user information,
+/// or, for a URL without a host (`postgres:///db?host=/socket/dir`), which
+/// cannot carry any, in `user` and `password` pairs appended to the query.
+/// The service's `url_with_database` and `url_with_login` test helpers do
+/// the same, each for its half.
+///
+/// # Panics
+///
+/// When `admin_url` does not parse as a URL.
+pub fn login_url(admin_url: &str, database: &str, login: &str, password: &str) -> String {
+    let mut url = Url::parse(admin_url)
+        .unwrap_or_else(|err| panic!("{IT_DATABASE_URL_VAR} is not a URL: {err}"));
+    url.set_path(&format!("/{database}"));
+    if let Some(query) = url.query() {
+        // Split as `form_urlencoded::parse`, which sqlx uses, splits.
+        let kept = query
+            .split('&')
+            .filter(|pair| {
+                !url::form_urlencoded::parse(pair.as_bytes())
+                    .any(|(key, _)| matches!(&*key, "dbname" | "user" | "password"))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    }
+    if url.set_username(login).is_ok() {
+        url.set_password(Some(password))
+            .expect("a URL that takes a username takes a password");
+    } else {
+        url.query_pairs_mut()
+            .append_pair("user", login)
+            .append_pair("password", password);
+    }
+    url.into()
 }
 
 /// A fresh database, copied from the migrated template, for one test.
@@ -277,7 +299,7 @@ impl TestDb {
     /// # Panics
     ///
     /// As [`TestDb::runtime_pool`], and when
-    /// `SKYOAUTH_IT_DATABASE_URL` is not a URL with a host.
+    /// `SKYOAUTH_IT_DATABASE_URL` is not a URL.
     pub async fn runtime_login_url(&mut self) -> String {
         let (login, pool) = self.runtime_pool(1).await;
         // Hex digits only; the pool's own password is not readable.

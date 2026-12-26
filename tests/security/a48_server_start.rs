@@ -24,14 +24,14 @@
 //! nothing.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     fs,
     io::{BufRead as _, BufReader},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -54,6 +54,8 @@ const SERVICE_BIN_VAR: &str = "SKYOAUTH_SERVICE_BIN";
 /// A bound on the start, so a server that never listens fails the test;
 /// never reached by a passing run.
 const START_GUARD: Duration = Duration::from_secs(60);
+/// The log lines kept for a failed start.
+const LOG_TAIL: usize = 50;
 
 fn service_bin() -> PathBuf {
     let path = std::env::var_os(SERVICE_BIN_VAR)
@@ -102,16 +104,24 @@ fn serve(variables: &HashMap<&'static str, OsString>) -> (Server, String) {
             let _ = line.send(read);
         }
     });
-    let mut log = Vec::new();
+    // One deadline for the whole start, so that a server that keeps logging
+    // and never listens fails too; the last lines say why.
+    let deadline = Instant::now() + START_GUARD;
+    let mut log = VecDeque::new();
     loop {
-        let Ok(read) = lines.recv_timeout(START_GUARD) else {
-            panic!("the server did not listen: {log:#?}");
+        let left = deadline.saturating_duration_since(Instant::now());
+        let read = match lines.recv_timeout(left) {
+            Ok(read) if !left.is_zero() => read,
+            _ => panic!("the server did not listen: {log:#?}"),
         };
         if read.contains("admin listener listening") {
             let address = logged_address(&read);
             return (server, address);
         }
-        log.push(read);
+        if log.len() == LOG_TAIL {
+            log.pop_front();
+        }
+        log.push_back(read);
     }
 }
 

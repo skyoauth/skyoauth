@@ -101,7 +101,8 @@
 //! `harness::pg_teardown`
 //! tests the harness's own database teardown (`src/pg.rs`),
 //! `harness::pg_runtime_role` its runtime role (one per test database,
-//! reaching no other database, and the runtime pool's inheriting login),
+//! reaching no other database, the runtime pool's inheriting login and the
+//! database URL of a server process's login),
 //! `harness::wire_errors` the wire error catalogue
 //! `tests/conformance/fixtures/_wire/errors.v1.json` against the service's
 //! `admin_http::ErrorCode` (no server needed),

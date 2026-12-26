@@ -25,6 +25,9 @@ sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "
 # `sync` and `time` for the replica harness (src/rep.rs): its barrier and
 # deadlines.
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
+# `TestDb::runtime_login_url` rewrites the database URL: the same version
+# as the service's.
+url = "2.5.8"
 
 [dev-dependencies]
 # The service with `test-support`, for the scenario tests only: they set up

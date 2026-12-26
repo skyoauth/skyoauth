@@ -50,7 +50,7 @@ use super::{
     a48_chain_fixture::{
         AUDITOR, Chain, FIRST, SECOND, actions, events_after, line_value, operator, start,
     },
-    ledger::assert_unchanged,
+    ledger::{assert_unchanged, audit_head},
     tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
     wire_fixture::{key, spki_der},
 };
@@ -157,7 +157,7 @@ impl Steps {
         actor: &str,
         expected: &[&str],
     ) -> Value {
-        let head = self.chain.ledger().await.head;
+        let head = audit_head(&self.chain.pool).await;
         let mut flags = flags.to_vec();
         flags.push("--json");
         let answered = object(&right.run(words, &flags), "applied");
@@ -185,7 +185,7 @@ impl Steps {
         event: &str,
     ) {
         self.denied(&self.first, words, flags).await;
-        let head = self.chain.ledger().await.head;
+        let head = audit_head(&self.chain.pool).await;
         let run = self.trust.run(words, flags);
         assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
         assert!(

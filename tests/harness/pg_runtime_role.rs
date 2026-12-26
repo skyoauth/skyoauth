@@ -4,15 +4,17 @@
 //! in no other, so that R8's refusal of a role with privileges in another
 //! database of the cluster does not fire in the template's copies, their
 //! sibling databases or a rebuilt template; and a runtime pool whose login
-//! inherits it. They test the harness, not the service, so they are not
+//! inherits it, and of the URL rewrite that gives a server process that
+//! login (`login_url`, which needs no database). They test the harness, not the service, so they are not
 //! scenario tests: no name here matches `a\d\d_`, and no stage of
 //! `tests/conformance/scenarios.toml` lists them (layout §3: the registry
 //! checks only scenario-named tests).
 
 use std::collections::BTreeSet;
 
-use skyoauth_scenarios::pg::{INSUFFICIENT_PRIVILEGE, TestDb};
+use skyoauth_scenarios::pg::{INSUFFICIENT_PRIVILEGE, TestDb, login_url};
 use skyoauth_service::persistence::{self, PgPool, RoleSubject};
+use sqlx::postgres::PgConnectOptions;
 
 /// Every privilege `grantee` holds directly on the schema of `pool`, its
 /// tables and their columns, as `schema privilege`, `table privilege` or
@@ -458,4 +460,64 @@ async fn the_runtime_pool_inherits_the_grants_file() {
         );
     }
     db.drop([pool, runtime]).await;
+}
+
+// `TestDb::runtime_login_url`'s rewrite of the database URL, read back as
+// sqlx reads it: the server binary a test starts must reach the test's own
+// database as the runtime login, whatever the query of
+// `SKYOAUTH_IT_DATABASE_URL` says. No database is needed.
+
+const URL_DATABASE: &str = "test_database";
+const URL_LOGIN: &str = "test_login";
+const URL_PASSWORD: &str = "0123456789abcdef";
+
+/// The options sqlx parses from the rewrite of `admin_url`, after asserting
+/// they name [`URL_DATABASE`], [`URL_LOGIN`] and [`URL_PASSWORD`].
+fn rewritten(admin_url: &str) -> (String, PgConnectOptions) {
+    let url = login_url(admin_url, URL_DATABASE, URL_LOGIN, URL_PASSWORD);
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert_eq!(options.get_database(), Some(URL_DATABASE), "{admin_url}");
+    assert_eq!(options.get_username(), URL_LOGIN, "{admin_url}");
+    // There is no getter for the password.
+    assert!(
+        format!("{options:?}").contains(&format!("password: Some(\"{URL_PASSWORD}\")")),
+        "{admin_url}"
+    );
+    (url, options)
+}
+
+#[test]
+fn login_url_replaces_the_path_and_the_user_information() {
+    let (url, options) = rewritten("postgres://admin:secret@db.test:6432/admin_db");
+    assert_eq!(
+        url,
+        format!("postgres://{URL_LOGIN}:{URL_PASSWORD}@db.test:6432/{URL_DATABASE}")
+    );
+    assert_eq!((options.get_host(), options.get_port()), ("db.test", 6432));
+    rewritten("postgres://db.test");
+}
+
+#[test]
+fn login_url_removes_query_overrides_and_keeps_other_pairs() {
+    let (url, options) = rewritten(
+        "postgres://admin:secret@db.test/admin_db?dbname=a&user=b&application_name=kept\
+         &password=c&db%6Eame=d&us%65r=e&pass%77ord=f&dbname=g&DBNAME=h",
+    );
+    assert_eq!(
+        url,
+        format!(
+            "postgres://{URL_LOGIN}:{URL_PASSWORD}@db.test/{URL_DATABASE}?application_name=kept&DBNAME=h"
+        )
+    );
+    assert_eq!(options.get_application_name(), Some("kept"));
+}
+
+#[test]
+fn login_url_carries_the_login_of_a_hostless_url_in_its_query() {
+    let (_, options) =
+        rewritten("postgres:///admin_db?host=/run/postgresql&user=admin&password=secret");
+    assert_eq!(
+        options.get_socket().map(|path| path.to_str().unwrap()),
+        Some("/run/postgresql")
+    );
 }
