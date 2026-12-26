@@ -21,8 +21,8 @@
 //! these tests until it is probed.
 //!
 //! **The stage** ([`instance_stage`]): [`super::a49_workload_wire`]'s, and,
-//! with `registry::test_support`'s unaudited writers, the tenant `ten_c`
-//! (no operator), the egress allowlist entry `egr_inst`, the resource
+//! with `registry::test_support`'s unaudited writers, the tenants `ten_c`
+//! and `ten_d` (no operator; `ten_d` the tenant `PATCH`'s), the egress allowlist entry `egr_inst`, the resource
 //! servers `rsrv_inst` (the parent) and `rsrv_inst_p` (the `PATCH`'s), the
 //! assignments of `ten_a` (`asgn_inst_a`) and `ten_b` (`asgn_inst_b`, the
 //! `PATCH`'s) to `rsrv_inst`, its action `act_inst` and its checkers
@@ -35,7 +35,7 @@
 //!   (`a49_pos_the_instance_security_admin_applies_the_instance_writes`):
 //!   the instance `security_admin` sends every instance route's request
 //!   ([`instance_write`]: a create of each kind, the short disable of
-//!   `egr_inst`, `rsrv_inst_p`, `asgn_inst_b` and `ten_c`, the full replace
+//!   `egr_inst`, `rsrv_inst_p`, `asgn_inst_b` and `ten_d`, the full replace
 //!   that disables `act_inst` and `chk_inst_x`, `ten_a` added to
 //!   `chk_inst_y` and removed from `chk_inst_z`): each is applied (201 for
 //!   a create, 200 otherwise) and reads back as the write answered it.
@@ -93,7 +93,8 @@ use skyoauth_service::{
 
 use super::a49_wire::{Fixture, SEC, UNENROLLED, base64url, list_uri, short_disable};
 use super::a49_workload_wire::{
-    Of, RIGHTFUL, Write, probed_by_a49_wire, stage, tenant, tenant_routes, tenant_write,
+    Of, RIGHTFUL, Write, assert_requested, probed_by_a49_wire, stage, tenant, tenant_routes,
+    tenant_write,
 };
 use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{assert_wire_error, get_with, key, spki_der, wire_error};
@@ -136,8 +137,8 @@ fn applied_status(route: &str) -> StatusCode {
 /// The one request of the instance write route `(method, route)`, naming
 /// the stage's rows if `exists`, else IDs no row holds (`_missing`), and
 /// the tenant `named` where the route names one (`None`: the one its
-/// applied request names, `ten_c` for the assignment create and the tenant
-/// `PATCH`, `ten_a` for the checker set; `ten_zzz` for a missing tenant
+/// applied request names, `ten_c` for the assignment create, `ten_d` for the
+/// tenant `PATCH`, `ten_a` for the checker set; `ten_zzz` for a missing tenant
 /// `PATCH`): a create of each kind named after `tag`, the short disable
 /// of `egr_inst`, `rsrv_inst_p`, `asgn_inst_b` and the tenant, the full
 /// replace that disables `act_inst` and `chk_inst_x` (neither has a short
@@ -226,7 +227,7 @@ pub(super) fn instance_write(
         ),
         ("POST", TENANTS) => (route.to_owned(), json!({"name": name, "status": "enabled"})),
         ("PATCH", TENANT) => {
-            let default = if exists { "ten_c" } else { "ten_zzz" };
+            let default = if exists { "ten_d" } else { "ten_zzz" };
             (route.replace("{tenant}", named.unwrap_or(default)), short)
         }
         _ => panic!("no request for the instance write route {method} {route}: probe it here"),
@@ -277,6 +278,17 @@ async fn instance_stage() -> Fixture {
             id: "ten_c".into(),
             name: "Tenant ten_c".into(),
             secret_namespace: "ns_c".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_tenant(
+        pool,
+        &NewTenant {
+            id: "ten_d".into(),
+            name: "Tenant ten_d".into(),
+            secret_namespace: "ns_d".into(),
             status: Status::Enabled,
         },
     )
@@ -371,8 +383,8 @@ async fn instance_stage() -> Fixture {
 
 /// The instance `security_admin` applies every instance route's request
 /// ([`instance_write`] naming the stage's rows): each with its route's
-/// status, and each object reads back on its own path exactly as the write
-/// answered it.
+/// status, its object holding what was asked for ([`assert_requested`]) and
+/// reading back on its own path exactly as the write answered it.
 #[tokio::test]
 async fn a49_pos_the_instance_security_admin_applies_the_instance_writes() {
     let fixture = instance_stage().await;
@@ -381,6 +393,7 @@ async fn a49_pos_the_instance_security_admin_applies_the_instance_writes() {
     for (method, route) in &routes {
         let write = instance_write(method, route, true, None, "pos");
         let object = fixture.apply_instance(route, &write).await;
+        assert_requested(route, &write, &object);
         let read = read_uri(route, &write.1, &object);
         let what = format!("the security_admin {method} {}: GET {read}", write.1);
         let json = fixture.assert_ok(&fixture.get(SEC, &read).await, &what);

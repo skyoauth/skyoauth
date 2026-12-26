@@ -115,9 +115,9 @@ use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, BINDING, BINDINGS, GRANT, GRANT_AUDIENCE, GRANT_AUDIENCES,
-        GRANT_BINDING, GRANT_BINDINGS, GRANTS, PRINCIPAL, PRINCIPALS, SERVICE, SERVICE_AUDIENCE,
-        SERVICE_AUDIENCES, SERVICES,
+        ADMIN_WRITE_ROUTES, BINDING, BINDINGS, CHECKER_TENANT, CHECKER_TENANTS, GRANT,
+        GRANT_AUDIENCE, GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, PRINCIPAL,
+        PRINCIPALS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES,
     },
     persistence::{
         PgPool,
@@ -385,6 +385,47 @@ fn short() -> Value {
     serde_json::from_str(&short_disable(1)).unwrap()
 }
 
+/// `object` holds what the applied `write` of `route` asked for, so that an
+/// unchanged row does not pass: its revision is the request's next (1 for a
+/// create); a set route's added member is in the set and its removed one is
+/// not; else every member of the request that the object has is as asked.
+/// Not for a delete of a whole row, which its 404 after shows.
+pub(super) fn assert_requested(route: &str, write: &Write, object: &Value) {
+    let (method, uri, body) = write;
+    let what = format!("{method} {uri} {body}: {object}");
+    let body: Value = serde_json::from_str(body).unwrap();
+    let revision = body["expected_revision"]
+        .as_u64()
+        .map_or(1, |held| held + 1);
+    assert_eq!(object["revision"], revision, "{what}");
+    let set = match route {
+        SERVICE_AUDIENCES | SERVICE_AUDIENCE | GRANT_AUDIENCES | GRANT_AUDIENCE => {
+            Some(("resource_server_ids", "resource_server_id"))
+        }
+        GRANT_BINDINGS | GRANT_BINDING => Some(("allowed_binding_ids", "binding_id")),
+        CHECKER_TENANTS | CHECKER_TENANT => Some(("allowed_tenant_ids", "tenant_id")),
+        _ => None,
+    };
+    if let Some((set, member)) = set {
+        let held = object[set].as_array().expect("a set");
+        if *method == Method::POST {
+            assert!(held.contains(&body[member]), "{what}: not added");
+        } else {
+            let removed = json!(uri.rsplit_once('/').unwrap().1);
+            assert!(!held.contains(&removed), "{what}: not removed");
+        }
+        return;
+    }
+    let mut compared = 0;
+    for (member, asked) in body.as_object().expect("an object") {
+        if let Some(held) = object.get(member).filter(|_| member != "expected_revision") {
+            assert_eq!(held, asked, "{what}: {member}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "{what}: nothing compared");
+}
+
 /// The single read of the object `object` an applied write of `route` at
 /// `uri` answered: the object's own path (a create's path and its ID, an
 /// audience or binding set's object, or the path written).
@@ -606,8 +647,9 @@ fn pages(tenant: &str) -> [String; 4] {
 /// Each tenant's `trust_admin` applies every tenant write route of
 /// [`tenant_routes`] on its own path, naming its own rows
 /// ([`tenant_write`] with [`Of::all`] of its letter): each is applied with
-/// its route's status, its object is of the caller's tenant and, for a
-/// route with a parent, is that row; each object but a deleted one reads
+/// its route's status, its object is of the caller's tenant, holds what was
+/// asked for ([`assert_requested`]) and, for a route with a parent, is that
+/// row; each object but a deleted one reads
 /// back on the caller's path exactly as the write answered it, and a
 /// deleted one is the 404 of a missing ID there. The other tenant's pages
 /// of principals, services, bindings and grants read before and after as
@@ -625,7 +667,12 @@ async fn a49_pos_each_trust_admin_applies_its_workload_writes_on_its_own_path() 
         let own = tenant(l);
         let mut before = Vec::new();
         for uri in pages(tenant(other)) {
-            before.push(fixture.get(other_seed, &uri).await);
+            let answer = fixture.get(other_seed, &uri).await;
+            let page = fixture.assert_ok(&answer, &uri);
+            let rows = page.as_object().unwrap().values().find_map(Value::as_array);
+            assert!(rows.is_some_and(|rows| !rows.is_empty()), "{uri}: no rows");
+            assert!(page["next"].is_null(), "{uri}: not the whole list");
+            before.push(answer);
         }
         for (method, route) in &routes {
             let write = tenant_write(method, route, own, Of::all(l), &format!("{l}-pos"));
@@ -639,8 +686,12 @@ async fn a49_pos_each_trust_admin_applies_its_workload_writes_on_its_own_path() 
                     "{what}: the object is not its path's"
                 );
             }
+            let whole_row = *method == Method::DELETE && [BINDING, GRANT].contains(route);
+            if !whole_row {
+                assert_requested(route, &write, &object);
+            }
             let answer = fixture.get(seed, &read).await;
-            if *method == Method::DELETE && [BINDING, GRANT].contains(route) {
+            if whole_row {
                 assert_wire_error(&answer, &not_found, &format!("{what}: GET {read}"));
             } else {
                 let json = fixture.assert_ok(&answer, &format!("{what}: GET {read}"));
