@@ -188,7 +188,7 @@
 //!   `security::a05_hermetic`'s (partial, no claim), the upload rejection
 //!   through the validator, Stage A and the stored read-back only. The
 //!   floor, the write, the provenance and the egress rejection need a
-//!   database and are tested here only.
+//!   database and are tested on the `pg` target only.
 //! - **A05's M2 stage** ("generic issuer keysets"): disallowed issuer or
 //!   algorithm, conflicting `kid`, cross-tenant keyset.
 //! - **Endpoints.** The admin write routes of the keyset versions, the

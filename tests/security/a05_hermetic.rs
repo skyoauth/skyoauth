@@ -67,8 +67,8 @@
 //!   `null`. The upload carries no key URL at all, safe or not, so no
 //!   later reader can take one as a source of keys
 //!   (`a05_neg_a_key_url_or_certificate_reference_refuses_the_whole_upload_whatever_its_target`).
-//! - **Negative, embedded keys and header members.** A key with an
-//!   embedded `jwk` (a public key, or a private one with `d`), in each
+//! - **Negative, embedded keys and header members.** An EC, RSA or Ed25519
+//!   key with an embedded `jwk` (a public key, or a private one with `d`), in each
 //!   placement, is `Key { index, UnexpectedMember }`; a set with a `jwk`,
 //!   `jku`, `x5u` or `x5c` member beside its `keys` is the set's
 //!   `UnexpectedMember`
@@ -536,7 +536,8 @@ async fn a05_neg_a_key_url_or_certificate_reference_refuses_the_whole_upload_wha
 async fn a05_neg_an_embedded_jwk_or_a_header_member_refuses_the_whole_upload() {
     control().await;
 
-    // A key embedding another key, public or private, in each placement.
+    // A key of each type embedding another key, public or private, in each
+    // placement.
     for (label, embedded) in [
         ("a public key", p256("inner", P256_1G)),
         (
@@ -544,18 +545,20 @@ async fn a05_neg_an_embedded_jwk_or_a_header_member_refuses_the_whole_upload() {
             with(p256("inner", (P256_X, P256_Y)), "d", json!(P256_D)),
         ),
     ] {
-        let bad = with(p256("bad", P256_2G), "jwk", embedded);
-        for (placement, value, index) in placements(&bad) {
-            assert_refused(
-                &format!("jwk embedding {label}, {placement}"),
-                &value,
-                &[P256_D],
-                &JwkSetError::Key {
-                    index,
-                    error: JwkError::UnexpectedMember,
-                },
-            )
-            .await;
+        for (kty, key) in public_keys() {
+            let bad = with(key, "jwk", embedded.clone());
+            for (placement, value, index) in placements(&bad) {
+                assert_refused(
+                    &format!("jwk embedding {label} on {kty}, {placement}"),
+                    &value,
+                    &[P256_D],
+                    &JwkSetError::Key {
+                        index,
+                        error: JwkError::UnexpectedMember,
+                    },
+                )
+                .await;
+            }
         }
     }
 
