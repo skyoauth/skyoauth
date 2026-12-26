@@ -76,12 +76,11 @@ macro_rules! source_text_columns {
     };
 }
 
-/// Creates a keyset at revision 1.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn create_trust_keyset<'e>(
+/// Creates a keyset at revision 1. No authorization and no audit event:
+/// within the crate only the audited, authorized and gated keyset writes of
+/// `crate::trust::keyset_parent` and the approval of their pending
+/// operations in `crate::operation` call it.
+pub(crate) async fn create_trust_keyset<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewTrustKeyset,
 ) -> Result<TrustKeyset, RegistryError> {
@@ -133,12 +132,10 @@ pub async fn list_trust_keysets<'e>(
 }
 
 /// Replaces the mutable columns of a keyset of `tenant_id` at
-/// `expected_revision` and advances its revision by one.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn update_trust_keyset<'e>(
+/// `expected_revision` and advances its revision by one, a re-enable
+/// included. No authorization and no audit event: its callers are those of
+/// [`create_trust_keyset`].
+pub(crate) async fn update_trust_keyset<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     id: &str,

@@ -27,7 +27,7 @@ use super::{
         assignment_object, binding_object, grant_object, principal_object, prior_members,
         resource_server_object,
     },
-    keyset_plan::{CreatePlan, EnablePlan},
+    keyset_plan::{CreateKeysetPlan, CreatePlan, EnableKeysetPlan, EnablePlan},
     operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan},
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
     toggle::{TogglePlan, apply_policy_toggle, lock_policy_at},
@@ -54,18 +54,20 @@ use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
     AuthorizedOperator, GrantMode, JsonObject, NewAdministrativeOperation, NewAuditEvent,
-    NewEgressAllowlistEntry, OperatorRequest, OperatorScope, RegistryError, Status,
-    append_audit_event, authorize_approval_locked, authorize_operator, authorize_operator_locked,
-    consume_administrative_operation, floor_to_microsecond, insert_administrative_operation,
-    lock_administrative_operation, revoke_administrative_operation,
+    NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope, RegistryError, Status,
+    TrustKeysetChanges, append_audit_event, authorize_approval_locked, authorize_operator,
+    authorize_operator_locked, consume_administrative_operation, create_trust_keyset,
+    floor_to_microsecond, insert_administrative_operation, lock_administrative_operation,
+    revoke_administrative_operation, update_trust_keyset,
 };
 use crate::trust::{
-    NewKeysetVersion,
+    KeysetWriteError, NewKeysetVersion,
     keyset::{
         CREATE_SURFACE as KEYSET_CREATE_SURFACE, apply_create_version, apply_enable_version,
         check_key_policy, check_provenance, read_version_identity, require_enabled_tenant,
         warn_flagged_keys,
     },
+    keyset_parent::{created_event, lock_keyset_row, updated_event},
     source::{
         UpdateClass, apply_create_source, apply_locked_update, lock_source, proof_bounds_equal,
         require_enabled_tenant as require_enabled_source_tenant, update_class,
@@ -123,6 +125,8 @@ enum Payload {
     PrincipalBindingCreate(CreateBindingPlan),
     PrincipalBindingUpdate(UpdateBindingPlan),
     PrincipalBindingDelete(DeleteBindingPlan),
+    TrustKeysetCreate(CreateKeysetPlan),
+    TrustKeysetEnable(EnableKeysetPlan),
 }
 
 impl Payload {
@@ -184,6 +188,12 @@ impl Payload {
             OperationKind::PrincipalBindingDelete => {
                 DeleteBindingPlan::from_plan(plan).map(Self::PrincipalBindingDelete)
             }
+            OperationKind::TrustKeysetCreate => {
+                CreateKeysetPlan::from_plan(plan).map(Self::TrustKeysetCreate)
+            }
+            OperationKind::TrustKeysetEnable => {
+                EnableKeysetPlan::from_plan(plan).map(Self::TrustKeysetEnable)
+            }
         }
     }
 
@@ -208,6 +218,8 @@ impl Payload {
             Self::PrincipalBindingCreate(_) => OperationKind::PrincipalBindingCreate,
             Self::PrincipalBindingUpdate(_) => OperationKind::PrincipalBindingUpdate,
             Self::PrincipalBindingDelete(_) => OperationKind::PrincipalBindingDelete,
+            Self::TrustKeysetCreate(_) => OperationKind::TrustKeysetCreate,
+            Self::TrustKeysetEnable(_) => OperationKind::TrustKeysetEnable,
         }
     }
 }
@@ -549,7 +561,9 @@ impl ApprovalRead {
             | Payload::ServiceGrantAudienceAdd(_)
             | Payload::PrincipalBindingCreate(_)
             | Payload::PrincipalBindingUpdate(_)
-            | Payload::PrincipalBindingDelete(_) => None,
+            | Payload::PrincipalBindingDelete(_)
+            | Payload::TrustKeysetCreate(_)
+            | Payload::TrustKeysetEnable(_) => None,
         };
         Ok(PreparedApproval {
             operation_id: self.operation_id,
@@ -864,6 +878,16 @@ async fn approve_steps(
                 approve_binding_delete(transaction, &locked, &requester, &plan).await?;
             (applied, event, None)
         }
+        Payload::TrustKeysetCreate(plan) => {
+            let (applied, event) =
+                approve_keyset_create(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::TrustKeysetEnable(plan) => {
+            let (applied, event) =
+                approve_keyset_enable(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
     };
     // Step 6: the one clock sample (D28).
     let now = floor_to_microsecond(clock.now());
@@ -1060,6 +1084,90 @@ async fn apply_source_create(
         apply_create_source(transaction, requester, &new, Some(&policy)).await?;
     let flagged_use = flagged_use(&event, &flagged, TRUST_SOURCE_FLAGGED);
     Ok((Applied::Source(row), event, flagged_use))
+}
+
+/// Step 5 of a keyset create's approve (`trust_keyset_create`): the
+/// operation's tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`KeysetWriteError::TenantDisabled`] (as for a keyset version
+/// create), then the insert of the plan's keyset in the operation's tenant
+/// at revision 1 and its `trust_keyset.create` event, the requester its
+/// actor (D26). An ID or a name taken since the request, or at it, which the
+/// request does not read, is [`KeysetWriteError::Registry`]
+/// ([`RegistryError::AlreadyExists`]), 409 `not_approvable`. No policy row
+/// is read: the plan holds no key.
+async fn approve_keyset_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &CreateKeysetPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    require_enabled_tenant(transaction, tenant_id).await?;
+    let new = NewTrustKeyset {
+        id: plan.keyset_id.clone(),
+        tenant_id: tenant_id.to_owned(),
+        name: plan.name.clone(),
+        status: plan.status,
+    };
+    let row = create_trust_keyset(&mut **transaction, &new)
+        .await
+        .map_err(KeysetWriteError::from)?;
+    let event = created_event(requester, &row);
+    Ok((Applied::Keyset(row), event))
+}
+
+/// Step 5 of a keyset re-enable's approve (`trust_keyset_enable`): the
+/// operation's tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`KeysetWriteError::TenantDisabled`], then the keyset row
+/// `FOR NO KEY UPDATE` at the operation's `expected_revision` (another
+/// revision is [`RegistryError::StaleRevision`], 409 `not_approvable`, as
+/// for every keyset kind), which must still be disabled (inferred: the
+/// request found it disabled at that revision, so an enabled row at it is a
+/// data-integrity error, [`ApprovalError::PlanIntegrity`]), then the
+/// compare-and-set to the plan's name and `enabled` and its event, as the
+/// request's would have been (`trust_keyset.enable`, or
+/// `trust_keyset.update` with a new name), the requester its actor (D26). A
+/// name another keyset of the tenant took since the request is
+/// [`RegistryError::AlreadyExists`], 409 `not_approvable`.
+async fn approve_keyset_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &EnableKeysetPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    require_enabled_tenant(transaction, tenant_id).await?;
+    let stored = lock_keyset_row(
+        transaction,
+        tenant_id,
+        &plan.keyset_id,
+        locked.expected_revision,
+    )
+    .await?;
+    if stored.status != Status::Disabled {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let changes = TrustKeysetChanges {
+        name: plan.name.clone(),
+        status: Status::Enabled,
+    };
+    let row = update_trust_keyset(
+        &mut **transaction,
+        tenant_id,
+        &stored.id,
+        stored.revision,
+        &changes,
+    )
+    .await
+    .map_err(KeysetWriteError::from)?;
+    let event = updated_event(requester, &stored, &row);
+    Ok((Applied::Keyset(row), event))
 }
 
 /// Step 5's result: the row an approval wrote, the write's event and,

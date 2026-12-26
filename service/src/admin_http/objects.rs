@@ -2,9 +2,10 @@
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
-//! grant, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does, and, since S10a-1 to S10a-5 and S10a-7, a resource
-//! server, an audience tenant assignment, a resource action, a checker, a
+//! grant and a trust keyset (the parent of its versions, which only an
+//! approval returns so far: its writes have no route), as an approval
+//! returns them ([`AppliedObject`]) and as a direct write does, and, since
+//! S10a-1 to S10a-5 and S10a-7, a resource server, an audience tenant assignment, a resource action, a checker, a
 //! tenant, a workload or service principal and a service identity, which no
 //! approval returns (their writes are never gated); a keyset's versions
 //! read lists each version as the same [`KeysetVersionObject`], and each
@@ -35,7 +36,7 @@ use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject, Principal,
     PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
-    ResourceServerChecker, ServiceGrant, ServiceIdentity, Tenant, TrustKeysetVersion,
+    ResourceServerChecker, ServiceGrant, ServiceIdentity, Tenant, TrustKeyset, TrustKeysetVersion,
     TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
@@ -777,6 +778,31 @@ pub(super) enum AppliedObject {
     /// A `principal_binding_create`'s or `_update`'s binding, or a
     /// `principal_binding_delete`'s as it was.
     PrincipalBinding(PrincipalBindingObject),
+    /// A `trust_keyset_create`'s or `_enable`'s keyset.
+    Keyset(KeysetObject),
+}
+
+/// A trust keyset, the parent of its versions: every column of its row,
+/// as the approve of a keyset kind answers it, `status` by its stored name.
+#[derive(Debug, Serialize)]
+pub(super) struct KeysetObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<TrustKeyset> for KeysetObject {
+    fn from(keyset: TrustKeyset) -> Self {
+        Self {
+            id: keyset.id,
+            tenant_id: keyset.tenant_id,
+            name: keyset.name,
+            status: keyset.status.as_str(),
+            revision: keyset.revision,
+        }
+    }
 }
 
 /// A principal binding: every column of its row, as the approve of a
@@ -924,6 +950,7 @@ impl TryFrom<Applied> for AppliedObject {
             Applied::EgressAllowlistEntry(entry) => Self::EgressAllowlistEntry(entry.into()),
             Applied::ServiceGrant(grant) => Self::ServiceGrant(Box::new(grant.try_into()?)),
             Applied::PrincipalBinding(binding) => Self::PrincipalBinding(binding.into()),
+            Applied::Keyset(keyset) => Self::Keyset(keyset.into()),
         })
     }
 }
@@ -962,6 +989,29 @@ mod tests {
 
     fn body(object: &impl Serialize) -> Value {
         serde_json::to_value(object).unwrap()
+    }
+
+    /// A keyset, the parent of its versions: every column, the status by
+    /// its stored name.
+    #[test]
+    fn a_keyset_body() {
+        for (status, name) in [(Status::Enabled, "enabled"), (Status::Disabled, "disabled")] {
+            let keyset = TrustKeyset {
+                id: "tks_1".into(),
+                tenant_id: "ten_a".into(),
+                name: "partner-keys".into(),
+                status,
+                revision: 2,
+            };
+            let applied = AppliedObject::try_from(Applied::Keyset(keyset)).unwrap();
+            assert_eq!(
+                body(&applied),
+                json!({
+                    "id": "tks_1", "tenant_id": "ten_a", "name": "partner-keys",
+                    "status": name, "revision": 2,
+                })
+            );
+        }
     }
 
     /// A keyset version: its members, times in microseconds, no key set.
