@@ -355,6 +355,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-26 14:20: merged #530 (A64 remote write), #531 (M1a-4 remote keysets), #532 (A49 route probes), #533 (walkthrough docs). Open: #534 (A43 implemented; coverage-claim fix pending), #535 (A53 partials). Follow-ups: checker public_mtls_identity compare, A49 request generator, shared secret scanner (operator/tests), demo-walkthroughs A43 line after #534.
 - 12-26 14:47: #534 merged (556535f): A43 M1a implemented, M1a 13 of 20. #535 (A53 partials) awaiting main merge + CI. CODING doing the demo-walkthroughs A43 line. Remaining M1a planned: A03 A04 A05 A49 A53 A54 A64, mostly waiting on OWNER_ITEMS decisions.
 - 12-26 15:12: #535 (44e7d77) and #536 (9908a30) merged. M1a 13 of 20; planned A03 A04 A05 A49 A53 A54 A64, mostly waiting on OWNER_ITEMS. TEST: small follow-ups PR, then A05 hermetic partials. CODING idle.
+- 12-26 16:55: merged #537 (test follow-ups), #538 (jwk module docs), #539 (public-api status wording), #540 (A05 hermetic partials; A05 stays planned, 29 partials). M1a 13 of 20. All sessions idle. Next work waits on OWNER_ITEMS decisions. Follow-ups: share A05 fixture builders, A49 request generator, shared secret scanner.
 
 ## Environment facts
 
