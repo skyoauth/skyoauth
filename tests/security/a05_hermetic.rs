@@ -63,9 +63,10 @@
 //!   KeyReference(member) }`, whatever the target: a listed-looking `https`
 //!   URL, plain `http`, the link-local metadata address, loopback over IPv4
 //!   and IPv6, `file:`, a scheme-relative URL, an empty string, `null` and
-//!   a number; `x5c` with a certificate, an empty chain, a bare string or
-//!   `null`. The upload carries no key URL at all, safe or not, so no
-//!   later reader can take one as a source of keys
+//!   a number; `x5c` with a complete certificate of the key it is on, a
+//!   truncated one, an empty chain, a bare string or `null`. The upload
+//!   carries no key URL at all, safe or not, so no later reader can take
+//!   one as a source of keys
 //!   (`a05_neg_a_key_url_or_certificate_reference_refuses_the_whole_upload_whatever_its_target`).
 //! - **Negative, embedded keys and header members.** An EC, RSA or Ed25519
 //!   key with an embedded `jwk` (a public key, or a private one with `d`), in each
@@ -150,6 +151,23 @@ const PRIVATE: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
 /// The members referring to keys or certificates outside the upload
 /// (RFC 7517 sections 4.6 and 4.7; RFC 7515 section 4.1.2).
 const KEY_REFERENCE: [&str; 3] = ["x5u", "x5c", "jku"];
+
+/// A complete self-signed certificate (DER, base64), generated for this
+/// test; its private key was never written.
+const CERT: &str = concat!(
+    "MIIBjDCCATGgAwIBAgIUTn70WZOILj1mmIlNECFY4tPTMjkwCgYIKoZIzj0EAwIw",
+    "GjEYMBYGA1UEAwwPYTA1LXg1Yy1maXh0dXJlMCAXDTI2MTIyNjE2MDcwOFoYDzIx",
+    "MjYxMjAyMTYwNzA4WjAaMRgwFgYDVQQDDA9hMDUteDVjLWZpeHR1cmUwWTATBgcq",
+    "hkjOPQIBBggqhkjOPQMBBwNCAAQJQZxlzm1M7E12jZBuIVQjk7ar9h0i9xD+aPqX",
+    "K+zDR8Nj5AWnl39APa2xr0iuVZ35jzd0Q4ICPESv4+EkE2Z4o1MwUTAdBgNVHQ4E",
+    "FgQU6kWtKcdzmWOyLrc7SIk4Tap9LtkwHwYDVR0jBBgwFoAU6kWtKcdzmWOyLrc7",
+    "SIk4Tap9LtkwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA+306",
+    "VXC9XnLogZQvu8L7mxjqBWwIIshipPdCxBXt5JQCIQDsfrIqiFR9BIB9HCt06/Nf",
+    "VN1CXoaGpJqyYApBWoRSxw==",
+);
+/// The public key [`CERT`] certifies.
+const CERT_X: &str = "CUGcZc5tTOxNdo2QbiFUI5O2q_YdIvcQ_mj6lyvsw0c";
+const CERT_Y: &str = "w2PkBaeXf0A9rbGvSK5VnfmPN3RDggI8RK_j4SQTZng";
 
 /// The one-key set's projection and fingerprint (`security::a05`).
 const GOOD_FINGERPRINT: &str = "QaEpbe93pWl7PXKJD4lsM55i9Xh0IzQquiGvQYGrsRo";
@@ -492,6 +510,24 @@ async fn a05_neg_a_key_url_or_certificate_reference_refuses_the_whole_upload_wha
             }
         }
     }
+
+    // A complete certificate on the key it certifies, which is accepted
+    // without it.
+    let certified = p256("bad", (CERT_X, CERT_Y));
+    let value = set(vec![good_key(), certified.clone()]);
+    for (surface, verdict) in verdicts(&value).await {
+        assert!(verdict.is_ok(), "certified key, {surface}: {verdict:?}");
+    }
+    assert_refused(
+        "x5c = a complete certificate of the key",
+        &set(vec![good_key(), with(certified, "x5c", json!([CERT]))]),
+        &[CERT],
+        &JwkSetError::Key {
+            index: 1,
+            error: JwkError::KeyReference("x5c"),
+        },
+    )
+    .await;
 
     // Any target: safe-looking or not, well-formed or not.
     let urls = [
