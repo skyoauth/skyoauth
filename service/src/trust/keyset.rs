@@ -466,7 +466,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::write::{
     GatedWriteError, Mode, WriteError, append_flagged_use, authorize_trust_admin,
-    authorize_widening_write, in_savepoint, read_algorithm_policy, require_read_committed,
+    authorize_widening_write, in_savepoint, lock_tenant_enabled, read_algorithm_policy,
+    require_read_committed,
 };
 use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, warn_flagged, warn_refused};
 use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
@@ -567,14 +568,6 @@ const VERSION_ID_CHECK: &str = "trust_keyset_version_id_check";
 /// other column is fetched.
 const TARGET_REVISION: &str =
     "SELECT revision FROM trust_keyset_version WHERE tenant_id = $1 AND id = $2";
-
-/// Step 4 of a gated create or enable (see "The gate"): whether the version's tenant
-/// is enabled, its row `FOR SHARE` (as the audited operator writes of
-/// [`crate::admin`] lock a tenant they write in), held until the
-/// transaction ends once the write succeeds. The trust source writes read
-/// it the same way ([`crate::trust::source`], "The gate").
-pub(super) const TENANT_ENABLED: &str =
-    "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
 
 /// Step 3: the parent keyset, locked for the rest of the transaction.
 const LOCK_KEYSET: &str =
@@ -1120,8 +1113,10 @@ fn names_a_private_member(provenance: &JsonObject) -> bool {
 
 /// Step 4 of a gated create or enable (see "The gate"), after the
 /// authorization, the flag and the policy row and before the version's
-/// identity or the parent lock: the tenant row `FOR SHARE`; a disabled
-/// tenant is
+/// identity or the parent lock: the tenant row `FOR SHARE`
+/// ([`lock_tenant_enabled`], held until the transaction ends once the write
+/// succeeds; the trust source writes read it the same way,
+/// [`crate::trust::source`], "The gate"); a disabled tenant is
 /// [`KeysetWriteError::TenantDisabled`]. A tenant that does not exist is
 /// [`RegistryError::NotFound`], which the authorization before it makes
 /// unreachable (a `trust_admin` binding names an existing tenant).
@@ -1135,14 +1130,10 @@ pub(crate) async fn require_enabled_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
 ) -> Result<(), KeysetWriteError> {
-    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
-        .bind(tenant_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-    match enabled {
-        Some(true) => Ok(()),
-        Some(false) => Err(KeysetWriteError::TenantDisabled),
-        None => Err(RegistryError::NotFound.into()),
+    if lock_tenant_enabled::<KeysetWriteError>(transaction, tenant_id).await? {
+        Ok(())
+    } else {
+        Err(KeysetWriteError::TenantDisabled)
     }
 }
 

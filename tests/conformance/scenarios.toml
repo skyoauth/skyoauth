@@ -1960,7 +1960,7 @@ layers = ["integration"]
 envs = ["hermetic", "pg", "native-3os"]
 harness = ["OP on Linux", "Linux service", "SoftHSM2"]
 owners = ["T13.3", "T13.5", "T13.7", "T13.10"]
-note = "The signature algorithm policy's refusals of the remote client's key forms are A65's (slice 2: the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`; the remote client's key forms are not built)."
+note = "The remote client loads Ed25519 and P-256 keys; enforcing the signature algorithm policy on them at the TLS handshake is deferred to a later stage, and neither this entry nor A65's M1a stage claims it (the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`)."
 positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic)"
 negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly"
 matrix_sha256 = "147b7741442d35b778535e29e4db4e3160d2560d85cfdc41500f295b02c27c35"
@@ -2008,7 +2008,8 @@ matrix_sha256 = "6e1bc258e5a134855e3ef1305502e472cc257337bed295a90bfd6c11a32bb56
 milestone = "M1a"
 scope = "full row"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "2d111d12f5270377c74eba03757fdabb246dc4d6d256c35534c39b038b591b54"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_each_key_takes_each_state_and_a_key_not_named_stays_allowed",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_malformed_setting_refuses_the_start_naming_only_the_variable",
@@ -2058,6 +2059,16 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_no_flagged_use_event_on_a_pending_a_refused_or_a_bootstrap_write",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_policy_refuses_every_key_entry_with_policy_unavailable",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_stored_blocked_policy_refuses_the_policy_dependent_writes",
+  "nextest:skyoauth-scenarios/pg/security::a65_issue::a65_neg_a_challenge_issue_for_a_refused_replacement_key_is_algorithm_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_issue::a65_neg_a_socket_issue_challenge_for_a_refused_replacement_key_is_an_invalid_request",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_neg_the_server_binary_refuses_a_malformed_or_nothing_usable_policy_without_listening",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_pos_the_server_binary_mirrors_a_narrowing_at_restart",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_neg_the_server_binary_refuses_a_widening_without_its_acknowledgement",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_pos_the_server_binary_applies_a_widening_with_its_exact_acknowledgement",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_operator_enrollment_and_credential_add_of_a_refused_key_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_checker_create_of_a_refused_key_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_keyset_upload_of_a_refused_key_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_socket_issue_of_a_refused_replacement_key_is_refused",
   "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_each_key_takes_each_state_and_unset_or_empty_is_every_key_allowed",
   "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_malformed_setting_is_refused_naming_only_the_variable",
   "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_refusing_ed25519_and_p256_or_every_key_leaves_nothing_usable",

@@ -26,7 +26,8 @@
 //! one valid request of each of the twenty-three write routes
 //! (`ADMIN_WRITE_ROUTES`, the test's list checked against it), the operator
 //! routes, the egress allowlist routes, the resource server routes, the
-//! tenant assignment routes and the keyset version disable among them,
+//! tenant assignment routes, the keyset create and rename and the keyset
+//! version disable among them,
 //! times out the same
 //! way. That the bounds are set for
 //! the transaction only, before the credential check, and that a
@@ -1221,7 +1222,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 47] = [
+    let cases: [(Method, &str, &str, String, Value); 49] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1270,6 +1271,22 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             POLICY.to_owned(),
             toggle(false, policy_revision),
+        ),
+        (
+            Method::POST,
+            admin_http::KEYSETS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/keysets".to_owned(),
+            json!({"name": "keyset-new", "status": "enabled", "acknowledge_widening": true}),
+        ),
+        (
+            // A rename of `ks_1` that keeps it enabled, so the version
+            // write below still finds its parent as seeded.
+            Method::PATCH,
+            admin_http::KEYSET,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/keysets/ks_1".to_owned(),
+            json!({"name": "keyset-1b", "status": "enabled", "expected_revision": 1}),
         ),
         (
             Method::POST,

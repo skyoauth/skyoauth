@@ -189,6 +189,31 @@ pub(crate) async fn lock_policy_shared<E: From<RegistryError>>(
     }
 }
 
+/// Whether a write's tenant is enabled, its row `FOR SHARE` (as the audited
+/// operator writes of [`crate::admin`] lock a tenant they write in), held
+/// until the transaction ends once the write succeeds: the statement of
+/// [`lock_tenant_enabled`].
+pub(super) const TENANT_ENABLED: &str =
+    "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
+
+/// The tenant row of `tenant_id` `FOR SHARE` ([`TENANT_ENABLED`]): whether
+/// the tenant is enabled. The keyset version, keyset and trust source writes
+/// take it, at the request and at the approve; each decides what a disabled
+/// tenant means. A tenant that does not exist is [`RegistryError::NotFound`],
+/// which the authorization before it makes unreachable at a request (a
+/// `trust_admin` binding names an existing tenant) and the `0005` foreign key
+/// at an approval (the operation's tenant exists).
+pub(super) async fn lock_tenant_enabled<E: From<sqlx::Error> + From<RegistryError>>(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+) -> Result<bool, E> {
+    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
+        .bind(tenant_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    Ok(enabled.ok_or(RegistryError::NotFound)?)
+}
+
 /// The signature algorithm policy of the row
 /// (`docs/proposals/signature-algorithm-policy.md`, section 2, L3): read
 /// `FOR SHARE` after request step 4's read of the same row, or after the

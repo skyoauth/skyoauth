@@ -8,8 +8,9 @@
 //! `demo::redaction` tests) run without it, and the job always sets it. The two binary tests of
 //! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
 //! absolute path of the built `skyoauth-operator`, and fail loudly without
-//! it, and `security::a48_server_start` also needs `SKYOAUTH_SERVICE_BIN`,
-//! the built `skyoauth-service`. Modules come from the layer
+//! it, and `security::a48_server_start`, `security::a65_server_start` and
+//! `security::a65_served` also need `SKYOAUTH_SERVICE_BIN`, the built
+//! `skyoauth-service` (`security::a65_served` needs both variables). Modules come from the layer
 //! directories, so a test's full name is module-qualified, for example
 //! `security::a29::a29_neg_binding_on_other_tenants_source`, and its
 //! registry test ID is `nextest:skyoauth-scenarios/pg/<that name>`
@@ -29,7 +30,8 @@
 //! bootstraps the instance, or adopts one the test bootstrapped, and writes
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
-//! and A49 wire tests, of `security::a32_binary_forged` and of `demo::m1a_6`,
+//! and A49 wire tests, of `security::a32_binary_forged`, of
+//! `security::a65_served` (its SPKI encoder) and of `demo::m1a_6`,
 //! `demo::m1a_4`, `demo::m1a_1` and `demo::m1a_2`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
@@ -43,7 +45,7 @@
 //! (the unpadded base64url encoder and the RSA JWK builder) is a helper
 //! module of the A65 tests, here and in the `hermetic` target.
 //! `security::tls_fixture`
-//! is a helper module of the A22, A32, A48 and A49 tests over real mutual TLS
+//! is a helper module of the A22, A32, A48, A49 and A65 tests over real mutual TLS
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
 //! `security::a48_tls`, `security::a48_grants_tls`,
@@ -55,7 +57,15 @@
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
-//! connection, and the comparison of a TLS answer with the oneshot one.
+//! connection, and the comparison of a TLS answer with the oneshot one;
+//! its listener variables and private directory are also the environment
+//! of the built server's starts (`security::a48_server_start`,
+//! `security::a65_server_start`, and through it `security::a65_served`).
+//! `security::a65_server_start` (Linux on x86_64, aarch64 and riscv64
+//! only) starts the built server as `security::a48_server_start` does,
+//! whose start it shares, and is the stage of `security::a65_served`;
+//! `security::a65_issue` (the same targets) runs the deployment-local
+//! socket server of `security::a65`, whose recovery stage it shares.
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
 //! a helper module of the A32 tests over the real local socket
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
@@ -137,7 +147,8 @@
 //! directory (on a database): the bootstrap, a signed restore and their
 //! reconcile, the page walk over more than a page with a tie, and every
 //! operation state; `harness::admin_tls` is the client side of the A22
-//! and A49 stages over real mutual TLS: the reader of
+//! and A49 stages over real mutual TLS (its fixture and leaf identity also
+//! serve the built server's starts of A48 and A65): the reader of
 //! `_tls/tls.test-key.json` by entry name, a blocking `rustls` client at
 //! the fixture's clock, sockets with read and write timeouts, a
 //! hand-written HTTP/1.1 client and a leaf's credential identity, with
@@ -572,6 +583,38 @@ mod security {
     mod a54_wire;
     #[path = "a65.rs"]
     mod a65;
+    // The A65 issue on the local socket, and the built server's start and
+    // served routes: the same targets as `security::local_fixture`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a65_issue.rs"]
+    mod a65_issue;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a65_served.rs"]
+    mod a65_served;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a65_server_start.rs"]
+    mod a65_server_start;
     // The stage of the `a32_binary*` modules: the same targets.
     #[cfg(all(
         target_os = "linux",

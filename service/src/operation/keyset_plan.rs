@@ -29,6 +29,7 @@ const EXPIRES_AT_US: &str = "expires_at_us";
 const STATUS: &str = "status";
 const PROVENANCE: &str = "provenance";
 const NAME: &str = "name";
+const PRIOR_NAME: &str = "prior_name";
 
 /// The plan of a `trust_keyset_version_create` (section 2): ten members.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,14 +250,17 @@ impl CreateKeysetPlan {
     }
 }
 
-/// The plan of a `trust_keyset_enable`: the keyset and the name it takes
+/// The plan of a `trust_keyset_enable`: the keyset, the name it takes
 /// when it is enabled again (its stored name, or a new one when the request
-/// renames it too). The status is `enabled` by the kind.
+/// renames it too) and `prior_name`, the stored name at the request, so the
+/// approver sees a rename as the plans of a grant or a binding show their
+/// `prior` members. The status is `enabled` by the kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EnableKeysetPlan {
     pub(crate) requester_credential_id: String,
     pub(crate) keyset_id: String,
     pub(crate) name: String,
+    pub(crate) prior_name: String,
 }
 
 impl EnableKeysetPlan {
@@ -268,13 +272,14 @@ impl EnableKeysetPlan {
             ),
             (KEYSET_ID.into(), Value::String(self.keyset_id.clone())),
             (NAME.into(), Value::String(self.name.clone())),
+            (PRIOR_NAME.into(), Value::String(self.prior_name.clone())),
         ])
     }
 
     /// The plan of a stored keyset enable, or `None` when it is not exactly
-    /// the three string members.
+    /// the four string members.
     pub(crate) fn from_plan(plan: &JsonObject) -> Option<Self> {
-        if plan.len() != 3 {
+        if plan.len() != 4 {
             return None;
         }
         let text = |name: &str| plan.get(name)?.as_str().map(str::to_owned);
@@ -282,6 +287,7 @@ impl EnableKeysetPlan {
             requester_credential_id: text(PLAN_REQUESTER_CREDENTIAL_ID)?,
             keyset_id: text(KEYSET_ID)?,
             name: text(NAME)?,
+            prior_name: text(PRIOR_NAME)?,
         })
     }
 }
@@ -474,23 +480,30 @@ mod tests {
     }
 
     #[test]
-    fn a_keyset_enable_plan_is_exactly_its_three_members() {
+    fn a_keyset_enable_plan_is_exactly_its_four_members() {
         let plan = EnableKeysetPlan {
             requester_credential_id: "crd_1".into(),
             keyset_id: "ks_1".into(),
             name: "renamed".into(),
+            prior_name: "old".into(),
         };
         let stored = plan.to_plan();
         assert_eq!(
             Value::Object(stored.clone()),
-            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "renamed"})
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "renamed",
+                   "prior_name": "old"})
         );
         assert_eq!(EnableKeysetPlan::from_plan(&stored), Some(plan));
         for bad in [
-            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1"}),
-            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": null}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1",
+                   "prior_name": "o"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": null,
+                   "prior_name": "o"}),
             json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n",
-                   "status": "enabled"}),
+                   "prior_name": 1}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n",
+                   "prior_name": "o", "status": "enabled"}),
         ] {
             assert_eq!(
                 EnableKeysetPlan::from_plan(&object(bad.clone())),

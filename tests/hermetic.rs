@@ -10,10 +10,9 @@
 //! name is module-qualified, for example
 //! `security::a65_hermetic::a65_neg_a_malformed_setting_is_refused_naming_only_the_variable`,
 //! and its registry test ID is `nextest:skyoauth-scenarios/hermetic/<that
-//! name>` (layout §3). Some modules hold partial tests, registered on a
-//! planned stage and counting for nothing; the stages' `tests` in the
-//! registry (`tests/conformance/scenarios.toml`) are the source, and each
-//! module's docs say what its tests cover. `security::rsa_fixture` is a
+//! name>` (layout §3). The stages' `tests` in the registry
+//! (`tests/conformance/scenarios.toml`) are the source, and each module's
+//! docs say what its tests cover. `security::rsa_fixture` is a
 //! helper module of `security::a65_hermetic`, shared with the `pg` target's
 //! `security::a65`, with no tests of its own.
 

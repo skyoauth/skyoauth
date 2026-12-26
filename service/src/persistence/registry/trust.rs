@@ -131,6 +131,89 @@ pub async fn list_trust_keysets<'e>(
     )
 }
 
+/// The keysets [`list_trust_keyset_page`] fetched, by ID, and whether the
+/// tenant holds a keyset after the last of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrustKeysetPage {
+    pub(crate) keysets: Vec<TrustKeyset>,
+    /// A further keyset exists after the last one fetched: the fetch was
+    /// cut by its budget, or it is full and one follows. Never set on an
+    /// empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_trust_keyset_page`]: the keysets of the tenant `$1`
+/// after the ID `$2` (`NULL`: from the first), at most `$3`, by ID
+/// byte-wise, each row only its ID and its size, measured as the trust
+/// source probe measures a source (`row_to_json` of every column of
+/// [`TrustKeyset`], plus its ID as a JSON string). An estimate: it only
+/// bounds what is fetched. A keyset's ID is at most 255 bytes and its name
+/// at most 2,048 (`0004`), but a name's `"` or `\` is written as two bytes,
+/// so 500 keysets can be a page of over 2 MiB.
+const KEYSET_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    keyset_columns!(),
+    " FROM trust_keyset WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_trust_keyset_page`]: every column of the keysets of
+/// the tenant `$1` whose IDs are in `$2`, by ID byte-wise, read as
+/// [`get_trust_keyset`] reads one.
+const KEYSET_ROWS: &str = concat!(
+    "SELECT ",
+    keyset_columns!(),
+    " FROM trust_keyset WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
+);
+
+/// The leading keysets of `tenant_id` by ID byte-wise (the order and cursor
+/// of [`list_trust_keysets`]) that a page of the admin API may hold: at most
+/// `page.limit()`, and while the running sum of their sizes as
+/// [`KEYSET_PROBE`] estimates them stays at most `fetch_budget`, but always
+/// the first, whatever its size, as [`list_trust_source_page`] reads
+/// sources. [`TrustKeysetPage::more`] says whether a keyset follows the last
+/// one fetched. A tenant with none, or one that does not exist, is an empty
+/// page.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// keyset list does). Takes no lock and writes nothing.
+pub(crate) async fn list_trust_keyset_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<TrustKeysetPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(KEYSET_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(TrustKeysetPage {
+            keysets: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let keysets = sqlx::query_as(KEYSET_ROWS)
+        .bind(tenant_id)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(TrustKeysetPage {
+        keysets,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of a keyset of `tenant_id` at
 /// `expected_revision` and advances its revision by one, a re-enable
 /// included. No authorization and no audit event: its callers are those of
@@ -366,7 +449,8 @@ pub(crate) async fn get_trust_keyset_version_summary<'e>(
 /// while the running sum of their sizes stays at most `budget`, but always
 /// the first (a page never stops short of one row). The sizes are
 /// PostgreSQL's estimates, so this only bounds what
-/// [`list_trust_keyset_version_summaries`], [`list_trust_source_page`],
+/// [`list_trust_keyset_page`], [`list_trust_keyset_version_summaries`],
+/// [`list_trust_source_page`],
 /// [`list_resource_server_page`](super::list_resource_server_page),
 /// [`list_assignment_page`](super::list_assignment_page),
 /// [`list_action_page`](super::list_action_page),
@@ -1167,6 +1251,36 @@ mod tests {
                 "{sizes:?} {limit}"
             );
         }
+    }
+
+    /// The keyset probe measures each keyset by its `row_to_json` text and
+    /// its ID's JSON string, over every column of [`TrustKeyset`], of the
+    /// tenant `$1` only, after the cursor `$2` byte-wise, at most `$3`, and
+    /// returns only the ID and that size; the rows statement reads the
+    /// probed IDs of the same tenant only, every column as
+    /// [`get_trust_keyset`] reads one, in the same order.
+    #[test]
+    fn the_keyset_page_statements_measure_and_read_one_tenants_keysets() {
+        assert_eq!(
+            KEYSET_PROBE,
+            concat!(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT ",
+                keyset_columns!(),
+                " FROM trust_keyset WHERE tenant_id = $1 \
+                 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )
+        );
+        assert_eq!(
+            KEYSET_ROWS,
+            concat!(
+                "SELECT ",
+                keyset_columns!(),
+                " FROM trust_keyset WHERE tenant_id = $1 AND id = ANY($2) \
+                 ORDER BY id COLLATE \"C\""
+            )
+        );
     }
 
     /// The source probe measures each source by its `row_to_json` text and
