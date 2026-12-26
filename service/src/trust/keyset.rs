@@ -42,8 +42,8 @@
 //!   S4-1 (`POST /admin/v1/tenants/{tenant}/operations/{operation}/approve`)
 //!   apply a pending create or enable through
 //!   [`crate::operation::approve_operation`], which calls this module's
-//!   `apply_*` steps. The admin router is served nowhere until S7 wires its
-//!   listener (D5).
+//!   `apply_*` steps. The server serves the admin router only when its
+//!   admin listener is configured (`SKYOAUTH_ADMIN_*`).
 //! - **Ungated writes.** `create_version` and `enable_version` take
 //!   effect at once on one operator's authority: with
 //!   `widening_second_approver` on, they would apply a widening write
@@ -150,8 +150,9 @@
 //! semaphore is tokio's: this crate's manifest names
 //! tokio's `sync` feature, which `sqlx` and `hyper` already compiled in, so
 //! the lockfile did not change. The raw request body must be bounded before
-//! it is parsed into the `Value` this function takes (64 KiB is consistent;
-//! [`crate::jwk`], "Rules"): that is the wiring's.
+//! it is parsed into the `Value` this function takes: that is the caller's
+//! (the admin API's create bounds it at
+//! [`crate::admin_http::KEYSET_UPLOAD_BODY_LIMIT`]).
 //!
 //! The write functions take that `&ValidatedKeyset`, never a
 //! [`StoredKeyset`](crate::jwk::StoredKeyset) or a bare string, so only a

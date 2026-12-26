@@ -17,7 +17,7 @@
 //! implementation choices that ordinary review can change, and a change to
 //! a user ruling goes back to the user.
 //!
-//! # Wired to the admin router, served nowhere
+//! # Wired to the admin router
 //!
 //! The admin write routes of S4-1, S4-2 and S4-3
 //! ([`crate::admin_http::ADMIN_WRITE_ROUTES`], on the request layer of
@@ -41,9 +41,9 @@
 //! trust source routes (`POST /admin/v1/tenants/{tenant}/trust-sources` and
 //! `PATCH .../trust-sources/{source}`; S4-2) call the gated trust source
 //! requests ([`crate::trust::submit_create_source`],
-//! [`crate::trust::submit_update_source`]). The admin
-//! router itself is served nowhere until S7 wires its listener (D5): `main`
-//! does not name it.
+//! [`crate::trust::submit_update_source`]). The server
+//! serves the admin router only when its admin listener is configured
+//! (`SKYOAUTH_ADMIN_*`).
 //!
 //! [`OperationKind`] has the toggle, the two keyset kinds
 //! (`trust_keyset_version_create`, `_enable`), the two trust source

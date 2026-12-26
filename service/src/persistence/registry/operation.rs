@@ -7,8 +7,8 @@
 //! ([`crate::operation`]: the digest, the approve, cancel and reject, and
 //! the toggle of `widening_second_approver`) and the gated trust writes
 //! (`submit_*`) call them; the admin write routes of S4-1
-//! ([`crate::admin_http`]) reach them through that flow, and that router
-//! is served nowhere until S7 wires its listener (D5).
+//! ([`crate::admin_http`]) reach them through that flow; the server serves
+//! that router only when its admin listener is configured.
 //!
 //! # Operation rows
 //!
