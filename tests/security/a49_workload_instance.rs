@@ -394,6 +394,10 @@ async fn a49_pos_the_instance_security_admin_applies_the_instance_writes() {
         let write = instance_write(method, route, true, None, "pos");
         let object = fixture.apply_instance(route, &write).await;
         assert_requested(route, &write, &object);
+        // The request's DER is not a member the object has: its key is.
+        if *route == CHECKER_IDENTITIES {
+            assert_eq!(object["public_mtls_identity"], key(NEW_CHECKER), "{object}");
+        }
         let read = read_uri(route, &write.1, &object);
         let what = format!("the security_admin {method} {}: GET {read}", write.1);
         let json = fixture.assert_ok(&fixture.get(SEC, &read).await, &what);
