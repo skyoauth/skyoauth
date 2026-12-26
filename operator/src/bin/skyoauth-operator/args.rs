@@ -702,8 +702,8 @@ integer from 0, in its shortest form), and its outcome must be pending,
 else the command exits 1 and the decision is not sent (as is any decision
 with --tenant of an operation of the instance's alone: a policy update,
 an egress allowlist create or enable, an operator write; and any
-decision without --tenant of a principal binding or a trust keyset
-operation, a tenant's alone); a review that
+decision without --tenant of a principal binding, a service grant or a
+trust keyset operation, a tenant's alone); a review that
 cannot be written is exit 3, the decision not sent. The second
 connection must show the server's same end-entity certificate, byte for
 byte, else exit 6 and nothing is sent on it; it reads the instance
@@ -834,7 +834,7 @@ The waits are those of cancel and reject. Exit 1: another instance ID,
 an error of the catalogue (widening_not_acknowledged: review the write,
 then repeat it with --acknowledge-widening; stale_revision: read it
 again with remote keysets get --json; conflict: another keyset of the
-tenant holds the name; not_found: no such tenant or keyset;
+tenant holds the name; not_found: the tenant has no such keyset;
 tenant_disabled: a disabled tenant takes only an update that keeps the
 name and sets status disabled), or auth_unavailable answered with
 Retry-After: 1 (nothing was applied). Exit 6: the write was not sent.
