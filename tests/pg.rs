@@ -8,9 +8,10 @@
 //! `demo::redaction` tests) run without it, and the job always sets it. The two binary tests of
 //! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
 //! absolute path of the built `skyoauth-operator`, and fail loudly without
-//! it, and `security::a48_server_start`, `security::a65_server_start` and
-//! `security::a65_served` also need `SKYOAUTH_SERVICE_BIN`, the built
-//! `skyoauth-service` (`security::a65_served` needs both variables). Modules come from the layer
+//! it, and `security::a48_server_start`, `security::a65_server_start`,
+//! `security::a65_served` and `security::a64_remote` also need
+//! `SKYOAUTH_SERVICE_BIN`, the built `skyoauth-service`
+//! (`security::a65_served` and `security::a64_remote` need both variables). Modules come from the layer
 //! directories, so a test's full name is module-qualified, for example
 //! `security::a29::a29_neg_binding_on_other_tenants_source`, and its
 //! registry test ID is `nextest:skyoauth-scenarios/pg/<that name>`
@@ -35,7 +36,7 @@
 //! `demo::m1a_4`, `demo::m1a_1` and `demo::m1a_2`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
-//! of the A48 and A65 tests, of the A43 tests of the admin writers
+//! of the A48 and A65 tests, of `security::a64_remote`, of the A43 tests of the admin writers
 //! (`security::a43_admin`), of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
 //! which reads the audit head only) with their helpers, of the A32 tests over
 //! the local socket (`security::a32_local`, `security::binary_local_fixture`
@@ -60,10 +61,14 @@
 //! connection, and the comparison of a TLS answer with the oneshot one;
 //! its listener variables and private directory are also the environment
 //! of the built server's starts (`security::a48_server_start`,
-//! `security::a65_server_start`, and through it `security::a65_served`).
+//! `security::a65_server_start`, and through it `security::a65_served` and
+//! `security::a64_remote`).
 //! `security::a65_server_start` (Linux on x86_64, aarch64 and riscv64
 //! only) starts the built server as `security::a48_server_start` does,
-//! whose start it shares, and is the stage of `security::a65_served`;
+//! whose start it shares, and is the stage of `security::a65_served` and
+//! of `security::a64_remote` (the same targets), whose installation it
+//! lends: A64's remote scoped write by the built operator against that
+//! server, its log kept whole, on `security::a22_binary`'s workstations;
 //! `security::a65_issue` (the same targets) runs the deployment-local
 //! socket server of `security::a65`, whose recovery stage it shares.
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
@@ -98,7 +103,11 @@
 //! turned on through the binaries. None of them is a scenario.
 //! `security::a49_services` takes its fixture, generator and assertions
 //! from the scenario module `security::a49`, and
-//! `security::a49_services_probe` its stage from `security::a49_services`.
+//! `security::a49_services_probe` its stage from `security::a49_services`;
+//! `security::a49_workload_wire` builds its stage on the fixture of
+//! `security::a49_wire`, and `security::a49_workload_refs` and
+//! `security::a49_workload_instance` take that stage and its requests from
+//! it.
 //! A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
@@ -573,6 +582,12 @@ mod security {
     mod a49_tls;
     #[path = "a49_wire.rs"]
     mod a49_wire;
+    #[path = "a49_workload_instance.rs"]
+    mod a49_workload_instance;
+    #[path = "a49_workload_refs.rs"]
+    mod a49_workload_refs;
+    #[path = "a49_workload_wire.rs"]
+    mod a49_workload_wire;
     #[path = "a50.rs"]
     mod a50;
     #[path = "a53.rs"]
@@ -581,6 +596,18 @@ mod security {
     mod a54;
     #[path = "a54_wire.rs"]
     mod a54_wire;
+    // The built operator's remote writes to the built server's start: the
+    // same targets as `security::a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a64_remote.rs"]
+    mod a64_remote;
     #[path = "a65.rs"]
     mod a65;
     // The A65 issue on the local socket, and the built server's start and
