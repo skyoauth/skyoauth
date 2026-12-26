@@ -273,18 +273,21 @@ on a listed destination goes pending and the second `security_admin`'s
 approve writes it, `remote trust-sources get` answering what the body
 asked, its operation then `applied`. The audit chain is then verified
 intact by a library call. The journey compares every table and the chain
-before and after each pending request, decision and refused write (the
-test harness reads the database directly, not by a command). Against the
-row: every step is shown on the wire; "one transaction applies it" is not
-visible through the CLI, so a library-level test of the same module
+before and after each pending request, decision and refused write, and
+reads the audit events its output shows: both are the test harness reading
+the database directly, not a command. Against the row: the gated requests
+and their decisions are shown on the wire (the service's start, the keyset
+parent and the chain check are library calls); "one transaction applies
+it" is not visible through the CLI, so a library-level test of the same module
 asserts, apart from the transcript, that another connection sees nothing
 of an approve until it commits. A refusal over the wire is a code that
 names no rule (`security::a48` and `security::a05` assert each by its
 type). Not shown: `single_actor_mode` (a deployment setting mirrored at
 start; `security::a48` covers it), an audited operator write under the
-gate, a keyset parent's create, and the egress allowlist writes under the
-gate (an egress create or enable goes pending there as the operation kinds
-`egress_allowlist_entry_create` and `egress_allowlist_entry_enable`,
+gate, a remote create of the keyset parent (there is no route), and an
+egress allowlist create or enable under the gate (each goes pending there,
+as the operation kinds `egress_allowlist_entry_create` and
+`egress_allowlist_entry_enable`,
 [egress-gated-operation-kinds](egress-gated-operation-kinds.md); the
 journey adds its entries with the gate off).
 
