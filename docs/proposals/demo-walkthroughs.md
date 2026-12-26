@@ -168,9 +168,11 @@ source `ci`, a binding `release-deploy` and a grant `release-to-deploy`;
 the ten objects get ten distinct generated IDs, none holding a name
 (A49's positive). Each ID is read under its own tenant only: under the
 other it is `not_found`, as an ID of its kind never written (A29's and
-A49's reads). A duplicate name within one tenant is `conflict`. The
-crossed references are each set beside the same write naming an ID never
-written, and each pair gives the same bytes: tenant B's grant write naming
+A49's reads). A duplicate name within one tenant is `conflict`, naming no
+tenant, ID or label. The crossed references are each set beside the same
+write naming an ID never written, and in each pair the operator exits 1
+with nothing on standard output and the same bytes on standard error, as
+for the other paired cases below: tenant B's grant write naming
 tenant A's workload as actor, tenant A's service as target or tenant A's
 binding, and tenant B's binding naming tenant A's source or workload, are
 `conflict` (A29), and the same grant and binding naming only tenant B's
@@ -186,14 +188,16 @@ audience never registered or a resource server never written; tenant B's
 grant, service principal and service audience naming it are `conflict`, as
 for a resource server never written; tenant A's own service and grant on
 it apply (the control). After each class of refusal every table and the
-audit chain are read back against the ledger taken before it, and nothing
-has changed. Against the row: "reveals nothing" holds for every refusal
-shown, compared with an ID (or audience, or tenant) never written; a
+audit chain are read back against the ledger taken before it (by the test
+harness, directly from the database, not by a command), and nothing has
+changed. Against the row: "reveals nothing" holds for every paired
+refusal, compared with an ID (or audience, or tenant) never written; a
 refusal over the wire is a code that names no rule, so the journey does
 not show which rule refused (`security::a29` asserts each constraint by
-name). Not shown: the `0005` operation guards of A29 (reached only through
-the registry's test-support operation insert; the second-approver flow
-refuses another tenant's operation as not found first), export and
+name). Not shown: the `0005` operation guards of A29 (`security::a29`
+reaches them through the registry's test-support operation insert and
+revocation update; the second-approver flow refuses another tenant's
+operation as not found first), export and
 reapply (A49, not built), and the exchange side (M2).
 
 M1a-3 as built (`demo::m1a_3`): two tenants assigned one resource server
