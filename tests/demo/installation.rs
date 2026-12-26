@@ -1,5 +1,6 @@
 //! The served installation of the demo journeys that run over the wire
-//! ([`super::m1a_1`] and [`super::m1a_2`]): a fresh test database, the startup mirror, the
+//! ([`super::m1a_1`], [`super::m1a_2`] and [`super::m1a_4`]): a fresh test database, the startup
+//! mirror, the
 //! deployment-local socket and the admin listener, and the built
 //! `skyoauth-operator` run against both, with what a journey reads from
 //! their answers. A helper module with no tests of its own.
@@ -378,8 +379,15 @@ impl Installation {
         }
     }
 
+    /// Accounts for `events` audit events that a step asserted itself (a
+    /// pending request or a decision, which [`Installation::created`] does
+    /// not make).
+    pub(super) fn account(&mut self, events: usize) {
+        self.asserted += i64::try_from(events).unwrap();
+    }
+
     /// `remote WORDS` as `leaf`, with every connection flag, then `flags`.
-    fn remote<const N: usize>(
+    pub(super) fn remote<const N: usize>(
         &self,
         leaf: &str,
         words: [&str; N],
