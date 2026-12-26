@@ -343,6 +343,17 @@ async fn journey(installation: &mut Installation) -> (Transcript, Held) {
     t.output(&shown(first.printed.lines(), &instance_id));
     let state = installation.recovery_state().await.unwrap();
     assert_eq!(hex(&state.recovery_public_key), recovery.public);
+    let operator = authorized(installation.pool(), &installation.identity(SECURITY_ADMIN))
+        .await
+        .expect("the bootstrapped key authorizes");
+    assert!(
+        (
+            &operator.admin_id,
+            &operator.credential_id,
+            &operator.binding_id
+        ) == (&first.admin, &first.credential, &first.binding),
+        "the bootstrapped key authorizes as another operator than the reply's"
+    );
     t.command("operator remote status, as the bootstrapped key, then as the replacement's key");
     t.output(&[
         authenticated(installation, "the bootstrapped key", SECURITY_ADMIN),
