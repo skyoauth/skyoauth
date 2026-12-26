@@ -338,6 +338,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 04:50: #521 merged (398c5f8): A48 M1a implemented (11/20 M1a stages). #520 to re-resolve README/pg.rs after it (TEST sends resolution first). #522 (keyset A1) in my review. Next: TEST A65 items; CODING A2/A3 and M1a-5 docs follow-up.
 
+- 12-26 05:08: #522 (keyset A1) merged (2177057); vicaya and lead P3s routed to A2. #520 (cd9e5fd) in CI.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
