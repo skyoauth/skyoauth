@@ -283,6 +283,18 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::grant(&id("ten_1"), &id("grnt_1")),
             "/admin/v1/tenants/ten_1/grants/grnt_1",
         ),
+        (
+            Request::keysets_list(&id("ten_1"), None),
+            "/admin/v1/tenants/ten_1/keysets",
+        ),
+        (
+            Request::keysets_list(&id("ten_1"), Some(&id("kset_9"))),
+            "/admin/v1/tenants/ten_1/keysets?after=kset_9",
+        ),
+        (
+            Request::keyset(&id("ten_1"), &id("kset_1")),
+            "/admin/v1/tenants/ten_1/keysets/kset_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -1449,4 +1461,79 @@ fn the_services_grant_bodies_are_read() {
         *member(&dormant, "activation_state"),
         text("requires_reapproval")
     );
+}
+
+// Mutants: a trust keyset's shape drifting from the service's (a member
+// given another name, reordered, missing or one more; a status of another
+// type); its name's escapes read wrong; its `id` or `tenant_id` not
+// compared with the one asked for; a page not read under `keysets`; a
+// pending keyset operation's plan read otherwise than written.
+#[test]
+fn the_services_keyset_bodies_are_read() {
+    let tenant = id("ten_a");
+    for (name, keyset) in [("keyset", "kset_1"), ("keyset_disabled", "kset_2")] {
+        let keyset = id(keyset);
+        let body = received(&Request::keyset(&tenant, &keyset), name);
+        let object = Object::keyset(body.as_bytes(), &tenant, &keyset).unwrap();
+        assert_eq!(
+            names(&object),
+            ["id", "tenant_id", "name", "status", "revision"],
+            "{name}"
+        );
+        assert!(Object::keyset(body.as_bytes(), &tenant, &id("kset_3")).is_err());
+        assert!(Object::keyset(body.as_bytes(), &id("ten_b"), &keyset).is_err());
+        let page = format!(r#"{{"keysets":[{body}],"next":null}}"#);
+        let read = Page::keysets(page.as_bytes(), &tenant, None).unwrap();
+        assert_eq!(read.name(), "keysets");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::keysets(page.as_bytes(), &id("ten_b"), None).is_err());
+        let other = format!(r#"{{"principals":[{body}],"next":null}}"#);
+        assert!(Page::keysets(other.as_bytes(), &tenant, None).is_err());
+    }
+    let body = shared_body("keyset");
+    let created = Object::keyset(body.as_bytes(), &tenant, &id("kset_1")).unwrap();
+    assert_eq!(*member(&created, "tenant_id"), text("ten_a"));
+    assert_eq!(*member(&created, "name"), text("partner-\"keys\"-\u{e9}"));
+    assert_eq!(*member(&created, "status"), text("enabled"));
+    assert_eq!(*member(&created, "revision"), Value::Number("1".to_owned()));
+    let body = shared_body("keyset_disabled");
+    let disabled = Object::keyset(body.as_bytes(), &tenant, &id("kset_2")).unwrap();
+    assert_eq!(*member(&disabled, "name"), text("legacy"));
+    assert_eq!(*member(&disabled, "status"), text("disabled"));
+    assert_eq!(
+        *member(&disabled, "revision"),
+        Value::Number("3".to_owned())
+    );
+    // The page of both, in the service's order and with its cursor.
+    let both = format!(
+        r#"{{"keysets":[{},{}],"next":"kset_2"}}"#,
+        shared_body("keyset"),
+        shared_body("keyset_disabled")
+    );
+    let page = Page::keysets(both.as_bytes(), &tenant, None).unwrap();
+    assert_eq!(page.objects().len(), 2);
+    assert!(Page::keysets(both.as_bytes(), &tenant, Some(&id("kset_1"))).is_err());
+    for (name, operation, kind, plan) in [
+        (
+            "operation_keyset_create",
+            "op_keyset_1",
+            "trust_keyset_create",
+            "{\"keyset_id\":\"kset_1\",\"name\":\"partner-\\\"keys\\\"-\u{e9}\",\
+             \"requester_credential_id\":\"crd_1\",\"status\":\"enabled\"}",
+        ),
+        (
+            "operation_keyset_enable",
+            "op_keyset_2",
+            "trust_keyset_enable",
+            "{\"keyset_id\":\"kset_2\",\"name\":\"legacy-2\",\"prior_name\":\"legacy\",\
+             \"requester_credential_id\":\"crd_1\"}",
+        ),
+    ] {
+        let operation = id(operation);
+        let body = received(&Request::operation(Some(&tenant), &operation), name);
+        let read = Object::operation(body.as_bytes(), Some(&tenant), &operation).unwrap();
+        assert_eq!(*member(&read, "kind"), text(kind), "{name}");
+        assert_eq!(*member(&read, "plan"), text(plan), "{name}");
+        assert!(Object::operation(body.as_bytes(), None, &operation).is_err());
+    }
 }

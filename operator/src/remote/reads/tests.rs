@@ -3159,3 +3159,174 @@ fn a_grants_page_is_of_its_tenant_and_advances() {
     let another_name = with(&body, r#"{"grants""#, r#"{"services""#);
     assert_eq!(read(&another_name, None), Err(SHAPE));
 }
+
+/// A trust keyset of `ten_a`, as the service's `KeysetObject` writes it
+/// (`service/src/admin_http/objects.rs`), named after its ID: two of a
+/// tenant never share a name.
+fn trust_keyset(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","name":"jwks-{id}","status":"enabled","revision":2}}"#
+    )
+}
+
+/// The keyset `keyset` of `tenant`, read from `body`.
+fn read_keyset(body: &str, tenant: &str, keyset: &str) -> Result<Object, RemoteError> {
+    Object::keyset(body.as_bytes(), &id(tenant), &id(keyset))
+}
+
+/// A trust keyset is exactly its five members, in the service's order: `id`
+/// and `tenant_id` each 1 to 255 bytes with no NUL, `name` as its column
+/// stores one (1 to 2048 bytes, no space and no control character),
+/// `status` `enabled` or `disabled`, `revision` an integer of at least 1, no
+/// member `null`; a get's `id` the `--keyset`, its `tenant_id` the
+/// `--tenant`.
+// Mutants: a member's name, place or type not checked, or the count; an
+// empty name, one with a space, a control character (C0, DEL or C1) or of
+// 2049 bytes taken, or one with a no-break space, an escaped quote or 2048
+// bytes refused; the `id` or the `tenant_id` not compared with the one
+// asked for; `is_keyset` not pinning the tenant.
+#[test]
+fn a_trust_keyset_is_exactly_its_shape() {
+    let good = trust_keyset("tks_1");
+    let object = read_keyset(&good, "ten_a", "tks_1").unwrap();
+    assert_eq!(
+        names(&object),
+        ["id", "tenant_id", "name", "status", "revision"]
+    );
+    let longest = format!("zq{}", "\u{20ac}".repeat(682));
+    assert_eq!(longest.len(), 2048);
+    for body in [
+        with(&good, r#""enabled""#, r#""disabled""#),
+        with(&good, "jwks-tks_1", "jwks-\\\"A\\\"-\u{e9}\u{a0}\\\\"),
+        with(&good, "jwks-tks_1", "\u{202e}\u{200b}"),
+        with(&good, "jwks-tks_1", &longest),
+        with(
+            &good,
+            r#""revision":2"#,
+            r#""revision":9223372036854775807"#,
+        ),
+    ] {
+        assert!(read_keyset(&body, "ten_a", "tks_1").is_ok(), "{body}");
+    }
+    for body in [
+        // The name: as the column stores one.
+        with(&good, r#""name":"jwks-tks_1""#, r#""name":"""#),
+        with(&good, "jwks-tks_1", "jwks tks_1"),
+        with(&good, "jwks-tks_1", r"jwks\ttks_1"),
+        with(&good, "jwks-tks_1", r"jwks\u0000tks_1"),
+        with(&good, "jwks-tks_1", r"jwks\ntks_1"),
+        with(&good, "jwks-tks_1", r"jwks\u000btks_1"),
+        // DEL and C1 as the service writes them, unescaped (the reader
+        // takes no `\u` escape above U+001F).
+        with(&good, "jwks-tks_1", "jwks\u{7f}tks_1"),
+        with(&good, "jwks-tks_1", "jwks\u{85}tks_1"),
+        with(&good, "jwks-tks_1", "jwks\u{9f}tks_1"),
+        with(&good, "jwks-tks_1", &format!("{longest}a")),
+        with(&good, r#""name":"jwks-tks_1""#, r#""name":null"#),
+        with(&good, r#""name":"jwks-tks_1""#, r#""name":1"#),
+        // The status, the revision, the IDs.
+        with(&good, r#""enabled""#, r#""retired""#),
+        with(&good, r#""enabled""#, "true"),
+        with(&good, r#""revision":2"#, r#""revision":0"#),
+        with(&good, r#""revision":2"#, r#""revision":-1"#),
+        with(&good, r#""revision":2"#, r#""revision":null"#),
+        with(&good, r#""revision":2"#, r#""revision":2.0"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":null"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"""#),
+        // The names, the order and the count.
+        with(&good, r#""name""#, r#""keyset_name""#),
+        with(&good, r#","revision":2}"#, "}"),
+        with(&good, "2}", r#"2,"keyset_id":"tks_1"}"#),
+        with(
+            &good,
+            r#""name":"jwks-tks_1","status":"enabled""#,
+            r#""status":"enabled","name":"jwks-tks_1""#,
+        ),
+        format!(r#"{{"keyset":{good}}}"#),
+        principal("tks_1"),
+    ] {
+        assert_eq!(
+            read_keyset(&body, "ten_a", "tks_1").unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    // An `id` of 255 bytes, the column's bound, read on a page (a get's ID
+    // is a path value); one of 256 bytes refused.
+    let longest_id = "k".repeat(255);
+    let longer_id = format!("{longest_id}k");
+    for (keyset_id, fits) in [(&longest_id, true), (&longer_id, false)] {
+        let body = format!(r#"{{"keysets":[{}],"next":null}}"#, trust_keyset(keyset_id));
+        let read = Page::keysets(body.as_bytes(), &id("ten_a"), None);
+        assert_eq!(read.is_ok(), fits, "{}", keyset_id.len());
+    }
+    assert_eq!(
+        read_keyset(&good, "ten_a", "tks_2").unwrap_err(),
+        SHAPE,
+        "the id asked for"
+    );
+    assert_eq!(
+        read_keyset(&good, "ten_b", "tks_1").unwrap_err(),
+        SHAPE,
+        "the tenant asked for"
+    );
+    let value = crate::remote::json::parse(good.as_bytes()).unwrap();
+    assert!(Object::is_keyset(&value, &id("ten_a")));
+    assert!(!Object::is_keyset(&value, &id("ten_b")));
+    let spaced = crate::remote::json::parse(with(&good, "jwks-", "jwks ").as_bytes()).unwrap();
+    assert!(!Object::is_keyset(&spaced, &id("ten_a")));
+}
+
+/// A keysets page: `keysets` then `next`, each element a keyset of the
+/// `--tenant`, no two of one name, the page rule of a principals page.
+// Mutants: the array's name; an element not checked, or its `tenant_id`
+// not compared; the page rule not applied (`advances`); two keysets of one
+// name taken.
+#[test]
+fn a_keysets_page_is_of_its_tenant_and_advances() {
+    let read_of = |tenant: &str, body: &str, after: Option<&str>| {
+        Page::keysets(body.as_bytes(), &id(tenant), after.map(id).as_ref())
+            .map(|page| page.objects().len())
+    };
+    let read = |body: &str, after: Option<&str>| read_of("ten_a", body, after);
+    advances_and_ends_at_next("keysets", &trust_keyset, &read);
+    let body = format!(
+        r#"{{"keysets":[{},{}],"next":null}}"#,
+        trust_keyset("tks_1"),
+        with(&trust_keyset("tks_2"), r#""enabled""#, r#""disabled""#)
+    );
+    let page = Page::keysets(body.as_bytes(), &id("ten_a"), None).unwrap();
+    assert_eq!(page.name(), "keysets");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(read_of("ten_b", &body, None), Err(SHAPE));
+    let other = format!(
+        r#"{{"keysets":[{},{}],"next":null}}"#,
+        trust_keyset("tks_1"),
+        with(&trust_keyset("tks_2"), "ten_a", "ten_b")
+    );
+    assert_eq!(read(&other, None), Err(SHAPE));
+    let spaced = format!(
+        r#"{{"keysets":[{},{}],"next":null}}"#,
+        trust_keyset("tks_1"),
+        with(&trust_keyset("tks_2"), "jwks-", "jwks ")
+    );
+    assert_eq!(read(&spaced, None), Err(SHAPE));
+    // The same name twice: the table's `UNIQUE (tenant_id, name)` stores
+    // no such page; other names are taken.
+    let named = |id: &str, name: &str| with(&trust_keyset(id), &format!("jwks-{id}"), name);
+    for (first, second, read_as) in [
+        ("jwks", "jwks", Err(SHAPE)),
+        ("jwks", "JWKS", Ok(2)),
+        ("jwks", "jwks2", Ok(2)),
+    ] {
+        let body = format!(
+            r#"{{"keysets":[{},{}],"next":null}}"#,
+            named("tks_1", first),
+            named("tks_2", second)
+        );
+        assert_eq!(read(&body, None), read_as, "{body}");
+    }
+    let another_name = with(&body, r#"{"keysets""#, r#"{"versions""#);
+    assert_eq!(read(&another_name, None), Err(SHAPE));
+}

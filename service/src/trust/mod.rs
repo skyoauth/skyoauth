@@ -58,7 +58,8 @@
 //! wires the module at startup (provisional lead pick, 2026-11-22). The
 //! keyset writes of [`keyset_parent`] are called by the admin router's
 //! keyset routes (`/admin/v1/tenants/{tenant}/keysets` and
-//! `.../keysets/{keyset}`) and by no command yet; the approval of their
+//! `.../keysets/{keyset}`), which the operator's `remote keysets create`
+//! and `update` send; the approval of their
 //! pending operations ([`crate::operation`]) and the admin API's approve
 //! route, which renders the keyset it wrote, are their only other path.
 

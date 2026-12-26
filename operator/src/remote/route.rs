@@ -87,6 +87,11 @@
 //!   its body the client's own) and `DELETE .../{grant}/bindings/{binding}`
 //!   and `.../{grant}/audiences/{rs}` (a list removal, its revision in its
 //!   body).
+//! - the trust keysets of a tenant, the parents of their versions:
+//!   `GET /admin/v1/tenants/{tenant}/keysets` and `.../keysets/{keyset}`;
+//!   and their writes, crate-internal, each body the client's own: `POST
+//!   .../keysets` (a create) and `PATCH .../keysets/{keyset}` (an update, a
+//!   full replace: the service has no short disable of a keyset).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -421,6 +426,21 @@ impl Request {
     pub fn grant(tenant: &PathValue, grant: &PathValue) -> Self {
         let mut segments = grants(tenant);
         segments.push(Segment::Value(grant));
+        Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the trust keysets of `tenant`, after the cursor `after`,
+    /// if given.
+    #[must_use]
+    pub fn keysets_list(tenant: &PathValue, after: Option<&PathValue>) -> Self {
+        Self::get(&keysets(tenant), &cursor(after), MAX_PAGE_BODY_BYTES)
+    }
+
+    /// The trust keyset `keyset` of `tenant`.
+    #[must_use]
+    pub fn keyset(tenant: &PathValue, keyset: &PathValue) -> Self {
+        let mut segments = keysets(tenant);
+        segments.push(Segment::Value(keyset));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
     }
 
@@ -822,6 +842,23 @@ impl Request {
         Self::principal_update(tenant, principal, body)
     }
 
+    /// The create of a trust keyset of `tenant`:
+    /// `POST /admin/v1/tenants/{tenant}/keysets` with `body`, the client's
+    /// own ([`KeysetParentWrite::create`](super::KeysetParentWrite::create)).
+    pub(crate) fn keyset_create(tenant: &PathValue, body: Vec<u8>) -> Self {
+        Self::post(&keysets(tenant), body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// The update of the trust keyset `keyset` of `tenant`:
+    /// `PATCH /admin/v1/tenants/{tenant}/keysets/{keyset}` with `body`, the
+    /// client's own
+    /// ([`KeysetParentWrite::update`](super::KeysetParentWrite::update)).
+    pub(crate) fn keyset_update(tenant: &PathValue, keyset: &PathValue, body: Vec<u8>) -> Self {
+        let mut segments = keysets(tenant);
+        segments.push(Segment::Value(keyset));
+        Self::patch(&segments, body, MAX_WRITE_BODY_BYTES)
+    }
+
     /// The create of a service principal and its service identity of
     /// `tenant`: `POST /admin/v1/tenants/{tenant}/services` with `body`, the
     /// `--body` file as checked ([`ServiceWrite::create`](super::ServiceWrite::create)).
@@ -1165,12 +1202,16 @@ fn scope(tenant: Option<&PathValue>) -> Vec<Segment<'_>> {
 /// The segments of a keyset's versions: `tenants/{tenant}/keysets/
 /// {keyset}/versions`.
 fn versions<'a>(tenant: &'a PathValue, keyset: &'a PathValue) -> Vec<Segment<'a>> {
+    let mut segments = keysets(tenant);
+    segments.extend([Segment::Value(keyset), Segment::Fixed(VERSIONS)]);
+    segments
+}
+
+/// The path of the tenant `tenant`'s trust keysets: `tenants/{tenant}/
+/// keysets`.
+fn keysets(tenant: &PathValue) -> Vec<Segment<'_>> {
     let mut segments = scope(Some(tenant));
-    segments.extend([
-        Segment::Fixed(KEYSETS),
-        Segment::Value(keyset),
-        Segment::Fixed(VERSIONS),
-    ]);
+    segments.push(Segment::Fixed(KEYSETS));
     segments
 }
 
@@ -1599,6 +1640,21 @@ mod tests {
             (
                 Request::grant(&value("ten_a"), &value("grnt_0-x")),
                 "GET /admin/v1/tenants/ten_a/grants/grnt_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::keysets_list(&value("ten_0-x"), None),
+                "GET /admin/v1/tenants/ten_0-x/keysets HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::keysets_list(&value("ten_a"), Some(&after)),
+                "GET /admin/v1/tenants/ten_a/keysets?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::keyset(&value("ten_a"), &value("tks_0-x")),
+                "GET /admin/v1/tenants/ten_a/keysets/tks_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
         ] {
@@ -2043,6 +2099,20 @@ mod tests {
                 Request::principal_disable(&value("ten_0-x"), &value("wld_1-y"), max),
                 "PATCH /admin/v1/tenants/ten_0-x/principals/wld_1-y",
                 r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            ),
+            (
+                Request::keyset_create(&value("ten_0-x"), br#"{"t":7}"#.to_vec()),
+                "POST /admin/v1/tenants/ten_0-x/keysets",
+                r#"{"t":7}"#,
+            ),
+            (
+                Request::keyset_update(
+                    &value("ten_0-x"),
+                    &value("tks_1-y"),
+                    br#"{"u":8}"#.to_vec(),
+                ),
+                "PATCH /admin/v1/tenants/ten_0-x/keysets/tks_1-y",
+                r#"{"u":8}"#,
             ),
             (
                 Request::service_create(&value("ten_0-x"), br#"{"r":5}"#.to_vec()),

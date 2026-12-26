@@ -180,19 +180,32 @@
 //! `--acknowledge-widening`) and the grant's read (a create's: the tenant's
 //! list, where a grant of that name is only a candidate, its references
 //! compared).
+//!
+//! The trust keysets (IR-052: `remote keysets list` and `get`, of
+//! `--tenant`, the parents of the keyset versions) are two more reads, and
+//! their writes (`create` and `update`; the service serves no short
+//! disable) are [`run_keyset_parent_write`] ([`write_keyset_parent`]):
+//! every body is the command's own, built from `--name` and `--status`,
+//! and the answer is printed as a principal binding write's, applied or
+//! pending; their exit 5 names the tenant's open operations (a write with
+//! `--acknowledge-widening`) and the keyset's read (a create's: the
+//! tenant's list, where a keyset of that name shows the name held, and none
+//! is inconclusive, since an update can have given an applied create's
+//! keyset another name).
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
     ClientKey, ClientTls, CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite,
-    EnrollWrite, GrantWrite, KeysetWrite, Object, OperatorWrite, Page, PolicyWrite, PrincipalWrite,
-    ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite, ServerWrite, ServiceWrite,
-    SourceWrite, Step, TenantWrite, Value, Waits, Written, decide, read_body,
-    read_instance_identity, read_keyset_body, read_public_key, read_route, reread_operator,
-    write_action, write_binding, write_checker, write_egress, write_enroll, write_grant,
-    write_keyset, write_operator, write_policy, write_principal, write_resource_server, write_role,
-    write_service, write_source, write_tenant, write_tenant_assignment,
+    EnrollWrite, GrantWrite, KeysetParentWrite, KeysetWrite, Object, OperatorWrite, Page,
+    PolicyWrite, PrincipalWrite, ReadFailure, Remote, RemoteError, Request, Reread, RoleWrite,
+    ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written, decide,
+    read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
+    reread_operator, write_action, write_binding, write_checker, write_egress, write_enroll,
+    write_grant, write_keyset, write_keyset_parent, write_operator, write_policy, write_principal,
+    write_resource_server, write_role, write_service, write_source, write_tenant,
+    write_tenant_assignment,
 };
 
 use crate::{
@@ -202,10 +215,10 @@ use crate::{
         EgressWriteFlags, GrantList, GrantWriteFlags, KeysetWriteFlags, OperatorWriteFlags,
         PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite,
         RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteGrantWrite,
-        RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite, RemotePrincipalWrite,
-        RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite, RemoteSourceWrite,
-        RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags, ServiceWriteFlags,
-        SourceWriteFlags, TenantWriteFlags,
+        RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
+        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite,
+        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
+        ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -305,6 +318,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Binding { tenant, binding } => Request::binding(tenant, binding),
         Read::Grants { tenant, after } => Request::grants_list(tenant, after.as_ref()),
         Read::Grant { tenant, grant } => Request::grant(tenant, grant),
+        Read::Keysets { tenant, after } => Request::keysets_list(tenant, after.as_ref()),
+        Read::Keyset { tenant, keyset } => Request::keyset(tenant, keyset),
     };
     let shown = read_route(
         &tls,
@@ -443,6 +458,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             ),
             Read::Grant { tenant, grant } => {
                 object(&Object::grant(body, tenant, grant)?, conn.json)
+            }
+            Read::Keysets { tenant, after } => page(
+                &Page::keysets(body, tenant, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::Keyset { tenant, keyset } => {
+                object(&Object::keyset(body, tenant, keyset)?, conn.json)
             }
         })
     });
@@ -5120,6 +5143,305 @@ fn grant_written(write: &GrantWriteFlags, sent: &GrantWrite, error: RemoteError)
              audiences: read the grant with remote grants get --json (the same --tenant and \
              --grant) and look for --resource-server in its resource_server_ids, comparing each \
              with it as a JSON string"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// A trust keyset write: the body built from the flags (one over the
+/// route's bound is exit 3, nothing sent; no name the column stores reaches
+/// it), then the credential files, then the instance read and the write on
+/// one connection; its answer printed as a principal binding write's,
+/// applied (the keyset as `get` prints it) or pending.
+pub fn run_keyset_parent_write(flags: &RemoteKeysetParentWrite) -> Outcome {
+    let conn = &flags.conn;
+    let name = flags.name();
+    let tenant = flags.tenant.clone();
+    let built = match &flags.keyset {
+        None => KeysetParentWrite::create(
+            tenant,
+            flags.name.as_str(),
+            flags.enabled,
+            flags.acknowledge_widening,
+        ),
+        Some((keyset, expected_revision)) => KeysetParentWrite::update(
+            tenant,
+            keyset.clone(),
+            flags.name.as_str(),
+            flags.enabled,
+            *expected_revision,
+            flags.acknowledge_widening,
+        ),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
+    };
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match write_keyset_parent(&remote, &write, &mut |step| progress(conn, step)) {
+        Ok(Written::Applied(keyset)) => Outcome {
+            output: shown(&keyset, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Ok(Written::Pending(operation)) => Outcome {
+            output: pending(&operation, conn.json),
+            result: Ok(()),
+        },
+        Err(error) => keyset_parent_written(flags, &write, error).into(),
+    }
+}
+
+/// How a tenant's trust keysets are read whole: with `--json`, page by
+/// page.
+macro_rules! keysets_listed {
+    () => {
+        "remote keysets list --json (the same --tenant), every page (run it again with --after \
+         set to each page's next until next is null)"
+    };
+}
+
+/// What a stored revision below `--expected-revision` means for a trust
+/// keyset update: not applied, never repeated as it is.
+macro_rules! keyset_below {
+    () => {
+        "below it, --expected-revision was too high, so the update was not applied (the service \
+         refuses it at that revision), but do not simply run it again: check that --tenant and \
+         --keyset name the keyset intended, review its current state and write afresh at its \
+         actual revision"
+    };
+}
+
+/// What a keyset read past `--expected-revision` shows of an update.
+macro_rules! keyset_past {
+    () => {
+        "past it, compare its name with --name and its status with --status, each as a JSON \
+         value: both equal, it holds what was sent (this write or another committed it): do not \
+         run it again; either differing, another write intervened: review before writing"
+    };
+}
+
+/// [`contradicted!`] for a trust keyset create sent without
+/// `--acknowledge-widening` ([`ReadFailure::Unacknowledged`]).
+const KEYSET_PARENT_CONTRADICTED: &str = contradicted!(
+    "this create, sent without --acknowledge-widening, with a 2xx (success) status, which it \
+     never does (it refuses every unacknowledged trust keyset create)",
+    "the tenant's keysets with remote keysets list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a trust keyset update
+/// to the status `enabled` sent without `--acknowledge-widening`
+/// ([`ReadFailure::UnacknowledgedPending`]).
+const KEYSET_PARENT_PENDING: &str = contradicted!(
+    "this update, sent without --acknowledge-widening, with a pending (202) status, which it \
+     never does (it refuses an unacknowledged re-enable and applies every other update at once)",
+    "the keyset with remote keysets get --json (the same --tenant and --keyset)"
+);
+
+/// [`contradicted!`] for the 202 (pending) status to a trust keyset update
+/// to the status `disabled`, which the service applies at once and never
+/// queues ([`ReadFailure::NeverPending`]).
+const KEYSET_PARENT_DISABLE_PENDING: &str = contradicted!(
+    "this update to the status disabled with a pending (202) status, which it never does (it \
+     applies at once every update that does not enable a disabled keyset)",
+    "the keyset with remote keysets get --json (the same --tenant and --keyset)"
+);
+
+/// [`contradicted!`] for a trust keyset write whose name the column never
+/// stores ([`ReadFailure::UnacceptedBody`]). The command line sends none
+/// (it refuses such a `--name` before any connection): it and
+/// [`REFUSED_KEYSET_NAME`] are kept as defence, so that every failure of
+/// [`write_keyset_parent`] has its reconcile.
+const KEYSET_PARENT_UNACCEPTED: &str = contradicted!(
+    "this write with a 2xx (success) status, but its name is one the service never stores (an \
+     empty one, one over 2048 bytes, or one holding a space or a control character; it cannot \
+     apply or queue such a body as sent)",
+    "the tenant's keysets with remote keysets list --json (the same --tenant, every page, \
+     following next with --after)"
+);
+
+/// What to do after the unknown outcome of a trust keyset write whose name
+/// the column never stores (`sends_unaccepted_body`) when no 2xx was seen,
+/// as [`REFUSED_PRINCIPAL_NAME`]. It claims no answer: which refusal comes
+/// first depends on more than the name.
+const REFUSED_KEYSET_NAME: &str = "Reconcile first: this write's name is one the service never \
+                                   stores (an empty one, one over 2048 bytes, or one holding a \
+                                   space or a control character); the service cannot apply or \
+                                   queue such a body as sent, so correct --name before writing \
+                                   again.";
+
+/// The reconcile of a trust keyset update that can have left no pending
+/// operation: `$why`, then the stored revision's cases.
+macro_rules! keyset_direct {
+    ($why:literal) => {
+        concat!(
+            settled!(),
+            "read the keyset with remote keysets get --json (the same --tenant and --keyset). ",
+            $why,
+            " Its revision still --expected-revision means the update was not applied and may \
+             be run again; ",
+            keyset_below!(),
+            "; ",
+            keyset_past!(),
+            ". A repeat of an applied update is refused (stale_revision), so this read is enough."
+        )
+    };
+}
+
+/// What to run, after a trust keyset write's exit 5, before it is run
+/// again ("Reconcile first"), as [`binding_reconcile`]: never run by the
+/// command itself. Without `--acknowledge-widening` the service refuses
+/// every create before it writes anything, and of the updates refuses a
+/// re-enable and applies every other at once, and it never queues an update
+/// to `disabled`, so only a create, or an update to `enabled`, sent with
+/// the flag can have left a pending operation, and even then an equivalent
+/// one may be an earlier command's. A create's name is unique among the
+/// tenant's keysets but fixed by nothing (an update changes it), and a
+/// create under the gate reads no name, so a keyset of that name shows the
+/// name held and none is inconclusive. An update is checked against the
+/// stored revision: at, below and past `--expected-revision`.
+const fn keyset_parent_reconcile(flags: &RemoteKeysetParentWrite) -> &'static str {
+    match (&flags.keyset, flags.acknowledge_widening) {
+        (None, false) => {
+            "Without --acknowledge-widening the service refuses every trust keyset create before \
+             it writes anything, so nothing was created by this command and no operation is \
+             pending from it. If the create is intended, review it, then run it with \
+             --acknowledge-widening."
+        }
+        (None, true) => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_keyset_create whose plan holds --name and --status ",
+            equivalent!(),
+            decoded!(),
+            ", then compare its name with --name and its status with --status as JSON strings \
+             (the plan adds keyset_id and requester_credential_id). Then read the tenant's \
+             keysets with ",
+            keysets_listed!(),
+            ": a keyset whose name equals --name as a JSON string means the name is held (by this \
+             create or another write; the list does not show which): do not run this create \
+             again. None is inconclusive: an update can have given another name to a keyset this \
+             create made (the list shows no history), and a create left pending reads no name, so \
+             a repeat makes or queues a second keyset whatever the name. So before running this \
+             create again, get independent confirmation outside this command (from the tenant's \
+             other operators and approvers) that no keyset was created and no operation queued \
+             by this write.",
+            unqueued!("a pending create leaves no keyset")
+        ),
+        (Some(_), false) => keyset_direct!(
+            "Without --acknowledge-widening the service refuses a re-enable and applies every \
+             other update at once, leaving none pending, so no pending operation is from this \
+             command."
+        ),
+        (Some(_), true) if !flags.enabled => keyset_direct!(
+            "The service applies an update with --status disabled at once and never queues it, \
+             so no pending operation is from this command."
+        ),
+        (Some(_), true) => concat!(
+            settled!(),
+            listed!(),
+            "a pending trust_keyset_enable whose expected_revision is --expected-revision and \
+             whose plan holds --keyset (as keyset_id) and --name ",
+            equivalent!(),
+            decoded!(),
+            ", then compare its name with --name as a JSON string (the plan adds prior_name and \
+             requester_credential_id; only an update to enabled of a disabled keyset is ever \
+             pending). Then read the keyset with remote keysets get --json (the same --tenant \
+             and --keyset): its revision still --expected-revision with no equivalent proposal \
+             means the update had not applied when read; ",
+            keyset_below!(),
+            "; ",
+            keyset_past!(),
+            " (perhaps another operator's equivalent proposal approved).",
+            unqueued!("a pending enable leaves the revision unchanged")
+        ),
+    }
+}
+
+/// The failure of a trust keyset write: exit 1 for a refusal, with the hint
+/// of a `widening_not_acknowledged` (a write sent without
+/// `--acknowledge-widening`), a `conflict` (the name is held), a
+/// `stale_revision` (an update) or a `tenant_disabled`; exit 5 when it was
+/// sent and its outcome is unknown, with the reads that reconcile it (a
+/// status the service never answers to the write as sent, which
+/// contradicts it: [`KEYSET_PARENT_CONTRADICTED`],
+/// [`KEYSET_PARENT_PENDING`], [`KEYSET_PARENT_DISABLE_PENDING`]; a 2xx to a
+/// name the column never stores, [`KEYSET_PARENT_UNACCEPTED`];
+/// [`REFUSED_KEYSET_NAME`] for another unknown outcome of such a name, else
+/// [`keyset_parent_reconcile`]); else 6. No hint repeats an ID or a value.
+fn keyset_parent_written(
+    flags: &RemoteKeysetParentWrite,
+    sent: &KeysetParentWrite,
+    error: RemoteError,
+) -> Failure {
+    let name = flags.name();
+    let message = format!("{name}: {error}");
+    let contradiction = match &error {
+        RemoteError::WriteFailed(ReadFailure::Unacknowledged) => Some(KEYSET_PARENT_CONTRADICTED),
+        RemoteError::WriteFailed(ReadFailure::UnacknowledgedPending) => Some(KEYSET_PARENT_PENDING),
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => Some(KEYSET_PARENT_DISABLE_PENDING),
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => Some(KEYSET_PARENT_UNACCEPTED),
+        _ => None,
+    };
+    if let Some(text) = contradiction {
+        return Failure::Unknown(message).with_line(text);
+    }
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_KEYSET_NAME
+        } else {
+            keyset_parent_reconcile(flags)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    let create = flags.keyset.is_none();
+    // The widening hint repeats with the flag: never once it was given. The
+    // restrictions by kind are kept as defence: the service answers no
+    // `stale_revision` to a create.
+    let hint = match (create, &error) {
+        (_, RemoteError::Refused("widening_not_acknowledged")) if !flags.acknowledge_widening => {
+            "this write widens access (a create, or an update that enables a disabled keyset): \
+             review it, then repeat with --acknowledge-widening"
+        }
+        (true, RemoteError::Refused("conflict")) => {
+            "a keyset of this name exists in the tenant already, enabled or not (a name is unique \
+             among a tenant's keysets); if an earlier create may have committed, look for it in \
+             remote keysets list --json (the same --tenant, every page), comparing each name with \
+             --name as a JSON string: the keyset holding the name now does not show which write \
+             created it"
+        }
+        (false, RemoteError::Refused("conflict")) => {
+            "another keyset of the tenant holds this name, enabled or not: find it in remote \
+             keysets list --json (the same --tenant, every page), comparing each name with --name \
+             as a JSON string, before choosing another --name"
+        }
+        (false, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the keyset with remote \
+             keysets get --json (the same --tenant and --keyset) and compare its revision with \
+             --expected-revision, its name with --name and its status with --status, each as a \
+             JSON value, before writing again: equal values show what the keyset holds now, not \
+             which write set them"
+        }
+        (true, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and a disabled tenant takes no new keyset: read it with \
+             remote tenants get (the same --tenant)"
+        }
+        (false, RemoteError::Refused("tenant_disabled")) => {
+            "the tenant is disabled, and in a disabled tenant a keyset takes only an update that \
+             keeps its name with --status disabled: read the keyset with remote keysets get \
+             --json (the same --tenant and --keyset) and compare its name with --name as a JSON \
+             value"
         }
         _ => return refused(name, error),
     };

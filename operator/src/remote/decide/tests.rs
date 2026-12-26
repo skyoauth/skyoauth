@@ -1650,9 +1650,9 @@ fn a_principal_binding_approves_object_is_the_binding_of_its_plan() {
     }
 }
 
-// Mutants: the tenant check of a binding or a grant kind dropped, made an
-// approve's only, put after the approve's other checks, or applied to a
-// binding or grant operation with `--tenant` or to an instance kind
+// Mutants: the tenant check of a binding, a grant or a trust keyset kind
+// dropped, made an approve's only, put after the approve's other checks, or
+// applied to such an operation with `--tenant` or to an instance kind
 // without it; the answer's tenant check dropped or made an approve's only.
 #[test]
 fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
@@ -1671,7 +1671,13 @@ fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
         ..revoke(kind)
     };
     let tenant_scope = Err(RemoteError::Mismatch(Mismatch::TenantScope));
-    for kind in BINDING_KINDS.into_iter().chain(GRANT_KINDS) {
+    let tenant_kinds = || {
+        BINDING_KINDS
+            .into_iter()
+            .chain(GRANT_KINDS)
+            .chain(TRUST_KEYSET_KINDS)
+    };
+    for kind in tenant_kinds() {
         for decision in [
             approve(FIRST, "3").kind,
             DecisionKind::Cancel,
@@ -1719,7 +1725,7 @@ fn a_decision_of_a_binding_kind_without_tenant_is_never_sent() {
                 .map(|shown| shown.members()[1].1.clone())
         };
         let fits = Ok(Value::String(outcome.to_owned()));
-        for kind in BINDING_KINDS.into_iter().chain(GRANT_KINDS) {
+        for kind in tenant_kinds() {
             assert_eq!(answer(revoke(decision.clone()), kind), shape, "{kind}");
             assert_eq!(answer(with_tenant(decision.clone()), kind), fits, "{kind}");
         }
@@ -1898,4 +1904,141 @@ fn a_grant_approves_object_is_the_grant_of_its_plan() {
     ] {
         assert_eq!(check(&plan), shape, "{plan}");
     }
+}
+
+/// The trust keyset `tks_1` of `tenant` as a `get` reads it
+/// (`service/src/admin_http/objects.rs`, `KeysetObject`), named `name`, at
+/// `status` and `revision`.
+fn trust_keyset_at(tenant: &str, name: &str, status: &str, revision: &str) -> String {
+    format!(
+        r#"{{"id":"tks_1","tenant_id":"{tenant}","name":"{name}","status":"{status}","revision":{revision}}}"#
+    )
+}
+
+/// The plan of a trust keyset operation of `kind` on `tks_1`, as the
+/// service writes it (`service/src/operation/keyset_plan.rs`, its canonical
+/// text): a create's of `jwks-main`, disabled; a re-enable's to `jwks-2`
+/// from `jwks-1`.
+fn trust_keyset_plan(kind: &str) -> String {
+    if kind == KEYSET_PARENT_CREATE_KIND {
+        r#"{"keyset_id":"tks_1","name":"jwks-main","requester_credential_id":"crd_1","status":"disabled"}"#.to_owned()
+    } else {
+        r#"{"keyset_id":"tks_1","name":"jwks-2","prior_name":"jwks-1","requester_credential_id":"crd_1"}"#.to_owned()
+    }
+}
+
+// Mutants: a trust keyset kind's answer not checked against the keyset
+// read's shape, its `tenant_id` not against `--tenant`, or not against the
+// plan reviewed (its `keyset_id`, its name, a create's status, a
+// re-enable's `enabled`, the revision the write leaves: 1 for a create, one
+// past --expected-revision for a re-enable); a plan of the other kind or of
+// another shape taken (a member added, missing, out of order, of another
+// name or type, an empty ID, a name the column never stores, an unknown
+// status); an answer taken without `--tenant`.
+#[test]
+fn a_trust_keyset_approves_object_is_the_keyset_of_its_plan() {
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    assert_eq!(
+        TRUST_KEYSET_KINDS,
+        ["trust_keyset_create", "trust_keyset_enable"]
+    );
+    for (kind, expected, name, good, other_status) in [
+        (
+            KEYSET_PARENT_CREATE_KIND,
+            "0",
+            "jwks-main",
+            trust_keyset_at("ten_a", "jwks-main", "disabled", "1"),
+            trust_keyset_at("ten_a", "jwks-main", "enabled", "1"),
+        ),
+        (
+            KEYSET_PARENT_ENABLE_KIND,
+            "3",
+            "jwks-2",
+            trust_keyset_at("ten_a", "jwks-2", "enabled", "4"),
+            trust_keyset_at("ten_a", "jwks-2", "disabled", "4"),
+        ),
+    ] {
+        let plan = trust_keyset_plan(kind);
+        let check = |plan: &str, expected: &str, object: &str| {
+            tenant_approve(expected)
+                .answer_planned(kind, plan, 200, &approved(object))
+                .map(|_| ())
+        };
+        assert_eq!(check(&plan, expected, &good), Ok(()), "{kind}");
+        // A trust keyset operation is a tenant's alone.
+        assert_eq!(
+            approve(FIRST, expected)
+                .answer_planned(kind, &plan, 200, &approved(&good))
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+        for object in [
+            good.replace(r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+            good.replace(r#""id":"tks_1""#, r#""id":"tks_2""#),
+            good.replace("jwks-", "jwks_"),
+            other_status,
+            good.replace(r#","revision":"#, r#","revision":1"#),
+            good.replace(r#","revision":"#, r#","x":1,"revision":"#),
+            good.replace(r#","revision":"#, "}"),
+        ] {
+            assert_eq!(check(&plan, expected, &object), shape, "{kind} {object}");
+        }
+        let other = TRUST_KEYSET_KINDS
+            .into_iter()
+            .find(|other| *other != kind)
+            .unwrap();
+        assert_eq!(
+            check(&trust_keyset_plan(other), expected, &good),
+            shape,
+            "{kind}"
+        );
+        // The revision the write leaves is the approve's own.
+        let past = if kind == KEYSET_PARENT_CREATE_KIND {
+            "1"
+        } else {
+            "4"
+        };
+        assert_eq!(check(&plan, past, &good), shape, "{kind}");
+        // Exactly the service's four members of the kind, each a string.
+        let first_two = format!(r#"{{"keyset_id":"tks_1","name":"{name}","#);
+        let swapped = format!(r#"{{"name":"{name}","keyset_id":"tks_1","#);
+        for other_plan in [
+            "{}".to_owned(),
+            "[]".to_owned(),
+            plan.replacen('{', r#"{"a":"b","#, 1),
+            format!(r#"{},"zz":"b"}}"#, plan.strip_suffix('}').unwrap()),
+            plan.replace(&first_two, &swapped),
+            plan.replace(r#""keyset_id""#, r#""keyset""#),
+            plan.replace(r#""keyset_id":"tks_1""#, r#""keyset_id":"""#),
+            plan.replace(r#""crd_1""#, r#""""#),
+            plan.replace(r#""crd_1""#, "1"),
+            plan.replace(r#","requester_credential_id":"crd_1""#, ""),
+        ] {
+            assert_eq!(check(&other_plan, expected, &good), shape, "{other_plan}");
+        }
+    }
+    // A create's status is the plan's, enabled or disabled; an unknown one
+    // is no plan of the service's.
+    let enabled_plan = trust_keyset_plan(KEYSET_PARENT_CREATE_KIND).replace("disabled", "enabled");
+    let enabled = trust_keyset_at("ten_a", "jwks-main", "enabled", "1");
+    let check = |plan: &str| {
+        tenant_approve("0")
+            .answer_planned(KEYSET_PARENT_CREATE_KIND, plan, 200, &approved(&enabled))
+            .map(|_| ())
+    };
+    assert_eq!(check(&enabled_plan), Ok(()));
+    assert_eq!(check(&enabled_plan.replace("enabled", "paused")), shape);
+    // A re-enable's prior name is compared with nothing, but is one the
+    // column stores.
+    let enable_plan = trust_keyset_plan(KEYSET_PARENT_ENABLE_KIND);
+    let enabled = trust_keyset_at("ten_a", "jwks-2", "enabled", "4");
+    let check = |plan: &str| {
+        tenant_approve("3")
+            .answer_planned(KEYSET_PARENT_ENABLE_KIND, plan, 200, &approved(&enabled))
+            .map(|_| ())
+    };
+    assert_eq!(check(&enable_plan.replace("jwks-1", "jwks-0")), Ok(()));
+    assert_eq!(check(&enable_plan.replace("jwks-1", "jwks 1")), shape);
+    assert_eq!(check(&enable_plan.replace("jwks-1", "")), shape);
 }

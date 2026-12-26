@@ -248,6 +248,21 @@
 //!   [`GRANT_UPDATE_KIND`], [`GRANT_DELETE_KIND`],
 //!   [`GRANT_BINDING_ADD_KIND`] or [`GRANT_AUDIENCE_ADD_KIND`], whose
 //!   approve answers the grant of its plan.
+//! - A tenant's trust keysets, the parents of their versions (identity-
+//!   registry IR-052): their routes ([`Request::keysets_list`],
+//!   [`Request::keyset`]) and their shapes ([`Object::keyset`],
+//!   [`Page::keysets`]: the keyset's five members, its `name` one the
+//!   column stores, [`KeysetName`]; a page as a principals page, no two of
+//!   its keysets with one name), read by [`read_route`] as the others; and
+//!   their writes, [`write_keyset_parent`] (`remote keysets create` and
+//!   `update`, a [`KeysetParentWrite`]), one connection as
+//!   [`write_principal`]'s, each body the client's own, built from its
+//!   flags ([`KeysetBodyTooLarge`] past [`MAX_BODY_BYTES`], which no name
+//!   the column stores reaches). Gated, a create always and an update when
+//!   it enables a disabled keyset: the answer is [`Written`], the applied
+//!   keyset or the pending operation of [`KEYSET_PARENT_CREATE_KIND`] or
+//!   [`KEYSET_PARENT_ENABLE_KIND`] ([`TRUST_KEYSET_KINDS`]), whose approve
+//!   answers the keyset of its plan.
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -281,6 +296,8 @@ mod grant_write;
 pub mod http;
 #[cfg(unix)]
 mod json;
+#[cfg(unix)]
+mod keyset_parent_write;
 #[cfg(unix)]
 mod keyset_write;
 #[cfg(unix)]
@@ -332,10 +349,10 @@ pub use client::{
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
     ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
-    MAX_PATH_VALUE_BYTES, MAX_PRINCIPAL_NAME_BYTES, MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT,
-    MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole,
-    PathValue, PrincipalName, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
-    TrustAnchorRef, ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
+    KeysetName, MAX_KEYSET_NAME_BYTES, MAX_PATH_VALUE_BYTES, MAX_PRINCIPAL_NAME_BYTES,
+    MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
+    MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName, READ_IDLE_WAIT, READ_REQUEST_DEADLINE,
+    RequestDigest, ServerName, TrustAnchorRef, ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
@@ -346,7 +363,7 @@ pub use credential::{
 #[cfg(unix)]
 pub use decide::{
     BINDING_KINDS, Decision, DecisionKind, GRANT_KINDS, INSTANCE_KINDS, KEYSET_VERSION_KINDS,
-    Mismatch, Remote, TRUST_SOURCE_KINDS, decide, recomputed_digest,
+    Mismatch, Remote, TRUST_KEYSET_KINDS, TRUST_SOURCE_KINDS, decide, recomputed_digest,
 };
 #[cfg(unix)]
 pub use der::KeyKind;
@@ -368,6 +385,11 @@ pub use http::{
 };
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};
+#[cfg(unix)]
+pub use keyset_parent_write::{
+    KEYSET_PARENT_CREATE_KIND, KEYSET_PARENT_ENABLE_KIND, KeysetBodyTooLarge, KeysetParentVerb,
+    KeysetParentWrite, write_keyset_parent,
+};
 #[cfg(unix)]
 pub use keyset_write::{
     KEYSET_CREATE_KIND, KEYSET_ENABLE_KIND, KeysetVerb, KeysetWrite, write_keyset,

@@ -25,7 +25,8 @@
 //! (`service_writes`, S10b-7) the service identity writes, the same way,
 //! and (`binding_writes`, S10b-8) the principal binding writes, the same
 //! way, and (`grant_writes`, S10b-10) the service grant writes and their
-//! list-set writes, the same way.
+//! list-set writes, the same way, and (`keyset_parent_writes`, IR-052) the
+//! trust keyset writes, the same way.
 
 #[cfg(unix)]
 mod action_writes;
@@ -43,6 +44,8 @@ mod enroll_writes;
 pub(crate) mod exchange;
 #[cfg(unix)]
 mod grant_writes;
+#[cfg(unix)]
+mod keyset_parent_writes;
 #[cfg(unix)]
 mod keyset_writes;
 #[cfg(unix)]

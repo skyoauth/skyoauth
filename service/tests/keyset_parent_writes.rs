@@ -14,7 +14,8 @@
 //! the order of the acknowledgement and the tenant's status, the lock order
 //! (the tenant row before the keyset row), a re-enable plan's
 //! `prior_name`, and the admin API's keyset routes
-//! (`/admin/v1/tenants/{tenant}/keysets` and `.../keysets/{keyset}`).
+//! (`/admin/v1/tenants/{tenant}/keysets` and `.../keysets/{keyset}`), also
+//! as the runtime role, their reads with no write privilege (A3).
 //!
 //! Every helper commits the outer transaction even when the call returned
 //! an error, so each refusal also shows that the call's savepoint left
@@ -2187,4 +2188,116 @@ async fn the_keyset_routes_write_and_read_a_tenants_keysets() {
     assert_eq!(body["object"]["revision"], 2);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
+}
+
+/// The keyset routes' statements as the runtime role. The writes on a
+/// router over the runtime pool: a create pending under the gate (202) and
+/// applied without it (201), an update applied at once (200) and a gated
+/// re-enable (202). Then the reads write nothing and need no write
+/// privilege: with every `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` of the
+/// runtime role revoked (so that the database refuses any write as that
+/// role, as the control shows), each read as that role answers exactly what
+/// it answers as the owner: the pages, the single reads, a 404, a 403 and a
+/// 401.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_keyset_routes_run_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let as_runtime = router(&runtime);
+    let keysets = "/admin/v1/tenants/ten_a/keysets";
+    let create =
+        json!({"name": "keyset-rt", "status": "enabled", "acknowledge_widening": true}).to_string();
+
+    // The writes as the runtime role.
+    let (status, body) = send(&as_runtime, KEY_TRUST, Method::POST, keysets, &create).await;
+    let plan = pending_answer(status, &body, "trust_keyset_create");
+    assert_eq!(plan["name"], "keyset-rt");
+    let (status, body) = send(
+        &as_runtime,
+        KEY_TRUST,
+        Method::PATCH,
+        &format!("{keysets}/ks_off"),
+        &json!({"name": "keyset-off-rt", "status": "enabled", "expected_revision": 1,
+                "acknowledge_widening": true})
+        .to_string(),
+    )
+    .await;
+    let plan = pending_answer(status, &body, "trust_keyset_enable");
+    assert_eq!(plan["prior_name"], "keyset-off");
+    set_policy(&pool, false, false).await;
+    let (status, body) = send(&as_runtime, KEY_TRUST, Method::POST, keysets, &create).await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    let created_id = body["object"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        body,
+        json!({"result": "applied", "object": {"id": created_id, "tenant_id": "ten_a",
+               "name": "keyset-rt", "status": "enabled", "revision": 1}})
+    );
+    let (status, body) = send(
+        &as_runtime,
+        KEY_TRUST,
+        Method::PATCH,
+        &format!("{keysets}/ks_on"),
+        &json!({"name": "keyset-on-rt", "status": "disabled", "expected_revision": 1}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body,
+        json!({"result": "applied", "object": {"id": "ks_on", "tenant_id": "ten_a",
+               "name": "keyset-on-rt", "status": "disabled", "revision": 2}})
+    );
+    assert_chain_intact(&pool).await;
+
+    // The reads with the runtime role's writes revoked.
+    let role = db.runtime_role_name();
+    // The name is the test database's: digits, letters and underscores.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM {role};"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The control: a write as the runtime role is refused.
+    let refused = sqlx::query("UPDATE trust_keyset SET name = name")
+        .execute(&runtime)
+        .await
+        .unwrap_err();
+    let code = refused.as_database_error().and_then(|err| err.code());
+    assert_eq!(code.as_deref(), Some("42501"), "{refused}");
+
+    let before = snapshot(&pool).await;
+    let as_owner = router(&pool);
+    let mut reads: Vec<(&str, String)> = vec![
+        (KEY_TRUST, keysets.to_owned()),
+        (KEY_TRUST, format!("{keysets}?limit=1")),
+        (KEY_OTHER, format!("{keysets}?limit=2&after=ks_off")),
+        (KEY_TRUST, format!("{keysets}/ks_b")),
+        (KEY_TRUST, format!("{keysets}/ks_none")),
+        (KEY_SEC, keysets.to_owned()),
+        (KEY_TRUST_B, format!("{keysets}/ks_on")),
+        ("spki-sha256:unknown", format!("{keysets}/ks_on")),
+        ("spki-sha256:unknown", keysets.to_owned()),
+    ];
+    for id in ["ks_on", "ks_x", "ks_off", created_id.as_str()] {
+        reads.push((KEY_TRUST, format!("{keysets}/{id}")));
+    }
+    let mut statuses = Vec::new();
+    for (key, uri) in &reads {
+        let owner = send(&as_owner, key, Method::GET, uri, "").await;
+        let answer = send(&as_runtime, key, Method::GET, uri, "").await;
+        assert_eq!(answer, owner, "{key} {uri}");
+        statuses.push(answer.0.as_u16());
+    }
+    assert_eq!(
+        statuses,
+        [
+            200, 200, 200, 404, 404, 403, 403, 401, 401, 200, 200, 200, 200
+        ]
+    );
+    let (_, page) = send(&as_runtime, KEY_TRUST, Method::GET, keysets, "").await;
+    assert_eq!(page["keysets"].as_array().unwrap().len(), 4, "{page:?}");
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([runtime, pool]).await;
 }
