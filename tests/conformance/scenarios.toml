@@ -1301,7 +1301,7 @@ id = "A43"
 kind = "scenario"
 layers = ["security"]
 envs = ["pg", "envoy-k3s"]
-harness = ["PG", "RB"]
+harness = ["PG", "admin listener (mTLS)", "RB"]
 owners = ["T14.1", "T14.2", "T52.6"]
 positive = "A uses its own audience"
 negative = "B writes, grants or issues on A's audience, RB tenant mismatch"
@@ -1326,6 +1326,11 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_change_an_assignment",
   "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_register_or_shadow_an_audience",
   "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_self_assign_an_audience",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_pos_instance_security_admin_assigns_and_tenant_a_uses_its_own_audience_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_tenant_b_cannot_put_tenant_a_audience_on_its_service_or_grant_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_tenant_trust_admins_cannot_assign_or_change_an_assignment_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_tenant_trust_admins_cannot_register_shadow_or_change_a_resource_server_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_with_the_gate_on_naming_another_tenants_audience_stores_no_operation",
 ]
 
 [[scenario.stage]]

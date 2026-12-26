@@ -82,22 +82,17 @@
 //!
 //! # Not covered here
 //!
-//! - **The endpoint negative.** No admin route serves these four writers
-//!   (the workload admin routes proposal's S10a slices); the refusals here
-//!   are typed library errors, not wire answers. The tenant-admin negative
-//!   at the T13.8 endpoints (T13.2's scoped roles, API-147) is unowned until
-//!   the maintainer rules between widening A43's harness (PG and RB, no
-//!   operator endpoint) and crediting it to A22 M1a; these tests do not
-//!   claim it. The review of these tests (#478) recommends A22 M1a, which
-//!   already drives authenticated route refusals, once the S10a routes
-//!   serve these writers (the proposal's route test plan), with a reference
-//!   from A43, which keeps the assignment and tenant rules here, so the
-//!   same wire case is not counted twice.
+//! - **The endpoint negative.** The refusals here are typed library errors,
+//!   not wire answers. The admin routes now serve these writers (S10a-1,
+//!   S10a-2 and S10a-9), and the lead ruled (2026-12-26) that the
+//!   tenant-admin negative at them is A43's: its partial tests over the
+//!   served routes, over real mutual TLS, are [`super::a43_wire`]'s.
 //! - **The gate on.** With `widening_second_approver` on, a grant's
 //!   audience add by B's `trust_admin` goes pending; its refusal of A's
-//!   audience before an operation is stored, and the approve's recheck, are
-//!   not tested here. The authorization refusals come before the mode, so
-//!   they do not depend on it.
+//!   audience before an operation is stored is [`super::a43_wire`]'s (over
+//!   the served route); the approve's recheck is tested nowhere for A43.
+//!   The authorization refusals come before the mode, so they do not depend
+//!   on it.
 //! - **The other writers of an audience** through `admin`
 //!   (`update_resource_server`, `disable_resource_server`,
 //!   `disable_audience_tenant_assignment`, the checker writers,

@@ -178,8 +178,9 @@
 //!   only `security_admin` may make (IR-070, API-147). That scoped tenant
 //!   admins cannot self-assign or shadow another audience is T14.1's own
 //!   tenant-admin clause, enforced by T13.2's scoped roles at the T13.8
-//!   endpoints (API-147), not a registry rule; its partial tests at the
-//!   audited library writers are in [`super::a43_admin`]. An assignment's
+//!   endpoints (API-147), not a registry rule; its partial tests are at the
+//!   audited library writers ([`super::a43_admin`]) and over the served
+//!   admin routes ([`super::a43_wire`]). An assignment's
 //!   tenant and resource server and a resource server's audience cannot be
 //!   changed by any registry update (their change types have no such
 //!   field), so
@@ -187,18 +188,24 @@
 //!   them are the service tests'.
 //!
 //! **Missing, so not a claim.** A43 M1a needs its row end to end at write;
-//! these tests reach only the registry. Still needed, with the owner of
-//! each part:
+//! these tests reach only the registry, and the stage stays planned until
+//! the lead decides. The rest of the row at write, with its owner:
 //!
-//! - Audience syntax and Unicode normalization (OQ-IR-9, open; a service
-//!   rule per migrations README "What 0003 adds"; T14.1).
 //! - The tenant-admin negative at the endpoint: T14.1 (its tenant-admin
 //!   clause), enforced by T13.2's scoped roles at the T13.8 endpoints
-//!   (API-147); [`super::a43_admin`] covers only the library writers.
-//!   A43's harness is PG and RB, with no operator endpoint, so that
-//!   negative cannot be finished in A43 as its row stands. It is
-//!   unowned until the maintainer rules between widening A43's harness (a
-//!   tasks-row change) and crediting it to A22 M1a.
+//!   (API-147). The lead ruled (2026-12-26) that it is A43's, proven over
+//!   the served resource server and assignment routes, and the row's
+//!   harness names the admin listener for it; its partial tests are
+//!   [`super::a43_wire`]'s (over real mutual TLS) and
+//!   [`super::a43_admin`]'s (the library writers). Not yet: the approve's
+//!   recheck of a pending grant audience add.
+//!
+//! Not needed for the stage (lead, 2026-12-26): audience syntax and Unicode
+//! normalization (OQ-IR-9, open; a service rule per migrations README
+//! "What 0003 adds"; T14.1). The stage claims the isolation of the exact
+//! registered audience only; the known gap above (the NFD spelling, the
+//! no-break space and the zero-width space accepted as new audiences) stays
+//! stated, and nothing beyond the exact bytes is claimed.
 //!
 //! Not A43 M1a's, with their owners:
 //!
