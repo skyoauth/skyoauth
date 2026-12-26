@@ -348,6 +348,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 07:50: #524 (fa868f1) and #525 (5881809, A65 implemented) merged. Next: CODING A3 (CLI + runtime-role test + T24.2) and A65 proposal docs follow-up; TEST A64 harness (+ challenge_algorithm reuse, PrivateDir path, m1a_4 keyset text + layout:41). OWNER_ITEMS scope questions still open.
 
+- 12-26 08:30: #526 (7b737e6) and #527 (keyset CLI, A3) merged: keyset parent work complete. Follow-up: operator help wording (args.rs not_found, approve tenant kinds). A64 harness branch 4c9a664 in review.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
