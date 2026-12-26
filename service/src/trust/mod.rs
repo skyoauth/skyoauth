@@ -54,7 +54,7 @@
 //!
 //! Its gated writes are called by the admin router's keyset version routes
 //! (S4-3) and trust source routes (S4-2; see [`crate::admin_http`]), which
-//! the server does not serve until S7 wires the admin listener; nothing
+//! the server serves only when its admin listener is configured; nothing
 //! wires the module at startup (provisional lead pick, 2026-11-22). The
 //! keyset writes of [`keyset_parent`] are called by the admin router's
 //! keyset routes (`/admin/v1/tenants/{tenant}/keysets` and
