@@ -1670,6 +1670,10 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_enabled_reapproval_cleared_create_refused",
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_enabling_patch_refused",
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_reapproval_cleared_create_refused",
+  "nextest:skyoauth-scenarios/pg/security::a53_server_start::a53_pos_a_dormant_impersonation_grant_is_unchanged_across_restarts_of_the_built_server",
+  "nextest:skyoauth-scenarios/pg/security::a53_wire::a53_pos_a_dormant_impersonation_grant_created_over_tls_reads_back_unchanged_gate_off_and_on",
+  "nextest:skyoauth-scenarios/pg/security::a53_wire::a53_neg_an_enabled_or_reapproval_cleared_impersonation_create_over_tls_is_refused_writing_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a53_wire::a53_neg_an_activating_patch_or_list_addition_of_a_dormant_grant_over_tls_is_refused_writing_nothing",
 ]
 
 [[scenario.stage]]
