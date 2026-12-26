@@ -158,6 +158,10 @@ scope = "upload, token-header and egress-allowlist rejection"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = [
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_pos_a_public_only_set_is_accepted_as_its_public_projection",
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_a_private_member_refuses_the_whole_upload_whatever_its_value",
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_a_key_url_or_certificate_reference_refuses_the_whole_upload_whatever_its_target",
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_an_embedded_jwk_or_a_header_member_refuses_the_whole_upload",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_pos_destination_with_an_enabled_matching_egress_entry_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_pos_public_only_jwks_upload_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_neg_approval_after_its_egress_entry_is_disabled_is_refused",
