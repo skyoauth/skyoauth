@@ -63,7 +63,9 @@
 //! - Trust-source IDs: the sources here are set up through the bare writer;
 //!   the audited trust-source writes are A22's and A54's.
 //! - The request layer: these are typed errors of the library writes, not
-//!   wire responses.
+//!   wire responses; the routes that serve these writes are probed across
+//!   tenants over the wire in [`super::a49_workload_wire`] and
+//!   [`super::a49_workload_refs`].
 
 use std::{
     collections::{BTreeMap, HashSet},
