@@ -16,74 +16,73 @@
 {"step":15,"type":"note","text":"--exact-destination https://ci.release.example/.well-known/openid-configuration"}
 {"step":16,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery --status enabled --acknowledge-widening"}
 {"step":17,"type":"output","text":"egress entry: egr_00000000000010000000000002, enabled"}
-{"step":18,"type":"note","text":"This journey does not yet use `operator remote keysets create`: the keyset parent is a library call"}
-{"step":19,"type":"command","text":"registry::test_support::create_trust_keyset(\"uploaded-keys\")"}
-{"step":20,"type":"output","text":"keyset: kset_0000000000003g000000000001"}
-{"step":21,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body signing-a.json --acknowledge-widening"}
-{"step":22,"type":"output","text":"version kver_00000000000010000000000001 (the signing-a upload): day 0 to day 30, enabled, revision 1"}
-{"step":23,"type":"note","text":"widening_second_approver is off: each widening write so far applied at once"}
-{"step":24,"type":"caption","text":"The toggle (A48): the first security_admin asks to turn widening_second_approver on"}
-{"step":25,"type":"command","text":"operator remote instance-security-policy update --widening-second-approver true --expected-revision 1"}
-{"step":26,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000002, expected revision 1\n  sequence 13: administrative_operation.create, actor adm_0000000000000g000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 0 -> 1\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 12 -> 13\npolicy: widening_second_approver off, revision 1"}
-{"step":27,"type":"command","text":"operator remote operations get --operation ID, the second security_admin"}
-{"step":28,"type":"output","text":"oper_00000000000010000000000002: instance_security_policy_update\n  requester adm_0000000000000g000000000001, outcome pending\n  plan: widening_second_approver true, and the requester's credential\n  its request_digest and expected_revision: what an approve echoes"}
-{"step":29,"type":"caption","text":"The requester may not approve it, and the trust_admin may not even read it"}
-{"step":30,"type":"note","text":"The first security_admin, the requester: the CLI reads the operation and sends the approve"}
-{"step":31,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
-{"step":32,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: refused by the server: forbidden\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 13)"}
-{"step":33,"type":"note","text":"The trust_admin: the CLI's read of the operation is refused, so no approve is sent"}
-{"step":34,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
-{"step":35,"type":"output","text":"no review printed: the read was refused, so nothing was sent\noperator: remote operations approve: refused by the server: forbidden\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 13)"}
-{"step":36,"type":"caption","text":"A distinct security_admin approves: the change and its events are applied"}
-{"step":37,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
-{"step":38,"type":"output","text":"result: applied: widening_second_approver on, revision 2\n  sequence 14: administrative_operation.approve, actor adm_00000000000010000000000001, outcome success\n  sequence 15: instance_security_policy.update, actor adm_0000000000000g000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 1 -> 2\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 13 -> 15\n  instance_security_policy: rows 1, updated in place\nthe operation is applied\npolicy: widening_second_approver on, revision 2"}
-{"step":39,"type":"caption","text":"An applied operation cannot be decided again"}
-{"step":40,"type":"note","text":"The CLI reads the operation as applied and sends no approve"}
-{"step":41,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
-{"step":42,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: the decision was not sent: the operation is not pending\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 15)"}
-{"step":43,"type":"note","text":"A reject is sent whatever the operation's outcome: the service refuses it"}
-{"step":44,"type":"command","text":"operator remote operations reject --operation ID, the second security_admin"}
-{"step":45,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations reject: refused by the server: not_approvable\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 15)"}
-{"step":46,"type":"caption","text":"Turning it off is widening too: it waits, and the second security_admin rejects it"}
-{"step":47,"type":"note","text":"Turning it off is widening, so the command also takes --acknowledge-widening"}
-{"step":48,"type":"command","text":"operator remote instance-security-policy update --widening-second-approver false --expected-revision 2"}
-{"step":49,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000005, expected revision 2\n  sequence 16: administrative_operation.create, actor adm_0000000000000g000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 2 -> 3\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 15 -> 16"}
-{"step":50,"type":"command","text":"operator remote operations reject --operation ID, the second security_admin"}
-{"step":51,"type":"output","text":"oper_00000000000010000000000005: instance_security_policy_update\n  requester adm_0000000000000g000000000001, outcome rejected\n  sequence 17: administrative_operation.reject, actor adm_00000000000010000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 3 -> 4\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 16 -> 17\npolicy: widening_second_approver on, revision 2"}
-{"step":52,"type":"caption","text":"A gated keyset version (A04, A05): the trust_admin uploads a rotation key"}
-{"step":53,"type":"note","text":"The body holds a P-256 key \"signing-b\" with its private \"d\""}
-{"step":54,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body private.json --acknowledge-widening"}
-{"step":55,"type":"output","text":"operator: remote keyset-versions create: refused by the server: invalid_request\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 17)"}
-{"step":56,"type":"note","text":"The body holds \"signing-b\" with \"use\": \"sig\", from day 20, enabled"}
-{"step":57,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body signing-b.json --acknowledge-widening"}
-{"step":58,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000007, expected revision 0\n  sequence 18: administrative_operation.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 4 -> 5\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 17 -> 18"}
-{"step":59,"type":"command","text":"operator remote operations get --tenant ID --operation ID, the trust_admin"}
-{"step":60,"type":"output","text":"oper_00000000000010000000000007: trust_keyset_version_create\n  requester adm_00000000000010000000000002, outcome pending\n  plan: version kver_00000000000010000000000002, public_jwks: kid signing-b, members crv, kid, kty, x, y\n  (the upload's public projection, without its \"use\"; never the raw upload)"}
-{"step":61,"type":"command","text":"operator remote keyset-versions list --tenant ID --keyset ID"}
-{"step":62,"type":"output","text":"one version: kver_00000000000010000000000001 (the signing-a upload): day 0 to day 30, enabled, revision 1"}
-{"step":63,"type":"caption","text":"The trust_admin cannot approve its own upload; the first security_admin approves it"}
-{"step":64,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
-{"step":65,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: refused by the server: forbidden\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
-{"step":66,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
-{"step":67,"type":"output","text":"result: applied: version kver_00000000000010000000000002 as uploaded, enabled, from day 20\n  sequence 19: administrative_operation.approve, actor adm_0000000000000g000000000001, outcome success\n  sequence 20: trust_keyset_version.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 5 -> 6\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 18 -> 20\n  trust_keyset_version: rows 1 -> 2\nthe operation is applied"}
-{"step":68,"type":"command","text":"operator remote keyset-versions list --tenant ID --keyset ID"}
-{"step":69,"type":"output","text":"keyset kset_0000000000003g000000000001, its ID unchanged, two versions:\n  kver_00000000000010000000000001 (the signing-a upload): day 0 to day 30, enabled, revision 1\n  kver_00000000000010000000000002 (the signing-b upload): from day 20, enabled, revision 1\n  the windows overlap from day 20 to day 30; signing-a is untouched"}
-{"step":70,"type":"caption","text":"A gated trust source (A05): the trust_admin asks for a partner CI source"}
-{"step":71,"type":"command","text":"operator remote trust-sources create --tenant ID --body partner-ci.json --acknowledge-widening"}
-{"step":72,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000009, expected revision 0\n  sequence 21: administrative_operation.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 6 -> 7\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 20 -> 21\nsource tsrc_00000000000010000000000001, as the operation plans it: not found"}
-{"step":73,"type":"caption","text":"Its egress entry is disabled before the approval: the approval writes nothing"}
-{"step":74,"type":"command","text":"operator remote egress-allowlist disable --entry ID --expected-revision 1"}
-{"step":75,"type":"output","text":"egress entry egr_00000000000010000000000001: disabled, revision 2 (not widening: applied at once)"}
-{"step":76,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
-{"step":77,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: refused by the server: conflict\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 22)\nthe operation is still pending"}
-{"step":78,"type":"command","text":"operator remote operations cancel --tenant ID --operation ID, the trust_admin"}
-{"step":79,"type":"output","text":"oper_00000000000010000000000009: trust_source_create\n  requester adm_00000000000010000000000002, outcome cancelled\n  sequence 23: administrative_operation.cancel, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 7 -> 8\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 22 -> 23"}
-{"step":80,"type":"caption","text":"A source on a listed destination: a distinct security_admin's approval writes it"}
-{"step":81,"type":"command","text":"operator remote trust-sources create --tenant ID --body release-ci.json --acknowledge-widening"}
-{"step":82,"type":"output","text":"result: pending, not applied: operation oper_0000000000001000000000000c, expected revision 0\n  sequence 24: administrative_operation.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 8 -> 9\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 23 -> 24\nsource tsrc_00000000000010000000000002, as the operation plans it: not found"}
-{"step":83,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
-{"step":84,"type":"output","text":"result: applied: source tsrc_00000000000010000000000002\n  sequence 25: administrative_operation.approve, actor adm_00000000000010000000000001, outcome success\n  sequence 26: trust_source.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 9 -> 10\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 24 -> 26\n  trust_source: rows 0 -> 1\nthe operation is applied"}
-{"step":85,"type":"command","text":"operator remote trust-sources get --tenant ID --source ID"}
-{"step":86,"type":"output","text":"source tsrc_00000000000010000000000002 (release-ci): oidc_discovery, enabled, revision 1, as the body asked"}
-{"step":87,"type":"note","text":"Not shown: single_actor_mode, a deployment setting under which one security_admin acts alone;\nan audited operator write and an egress create or enable under the gate"}
-{"step":88,"type":"caption","text":"Gated requests left their targets unchanged until a distinct approver approved them"}
+{"step":18,"type":"command","text":"operator remote keysets create --tenant ID --name uploaded-keys --status enabled --acknowledge-widening"}
+{"step":19,"type":"output","text":"keyset: kset_00000000000010000000000001 (uploaded-keys), enabled"}
+{"step":20,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body signing-a.json --acknowledge-widening"}
+{"step":21,"type":"output","text":"version kver_00000000000010000000000001 (the signing-a upload): day 0 to day 30, enabled, revision 1"}
+{"step":22,"type":"note","text":"widening_second_approver is off: each widening write so far applied at once"}
+{"step":23,"type":"caption","text":"The toggle (A48): the first security_admin asks to turn widening_second_approver on"}
+{"step":24,"type":"command","text":"operator remote instance-security-policy update --widening-second-approver true --expected-revision 1"}
+{"step":25,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000003, expected revision 1\n  sequence 14: administrative_operation.create, actor adm_0000000000000g000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 0 -> 1\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 13 -> 14\npolicy: widening_second_approver off, revision 1"}
+{"step":26,"type":"command","text":"operator remote operations get --operation ID, the second security_admin"}
+{"step":27,"type":"output","text":"oper_00000000000010000000000003: instance_security_policy_update\n  requester adm_0000000000000g000000000001, outcome pending\n  plan: widening_second_approver true, and the requester's credential\n  its request_digest and expected_revision: what an approve echoes"}
+{"step":28,"type":"caption","text":"The requester may not approve it, and the trust_admin may not even read it"}
+{"step":29,"type":"note","text":"The first security_admin, the requester: the CLI reads the operation and sends the approve"}
+{"step":30,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
+{"step":31,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: refused by the server: forbidden\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 14)"}
+{"step":32,"type":"note","text":"The trust_admin: the CLI's read of the operation is refused, so no approve is sent"}
+{"step":33,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
+{"step":34,"type":"output","text":"no review printed: the read was refused, so nothing was sent\noperator: remote operations approve: refused by the server: forbidden\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 14)"}
+{"step":35,"type":"caption","text":"A distinct security_admin approves: the change and its events are applied"}
+{"step":36,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
+{"step":37,"type":"output","text":"result: applied: widening_second_approver on, revision 2\n  sequence 15: administrative_operation.approve, actor adm_00000000000010000000000001, outcome success\n  sequence 16: instance_security_policy.update, actor adm_0000000000000g000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 1 -> 2\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 14 -> 16\n  instance_security_policy: rows 1, updated in place\nthe operation is applied\npolicy: widening_second_approver on, revision 2"}
+{"step":38,"type":"caption","text":"An applied operation cannot be decided again"}
+{"step":39,"type":"note","text":"The CLI reads the operation as applied and sends no approve"}
+{"step":40,"type":"command","text":"operator remote operations approve --operation ID --request-digest=DIGEST --expected-revision 1"}
+{"step":41,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: the decision was not sent: the operation is not pending\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
+{"step":42,"type":"note","text":"A reject is sent whatever the operation's outcome: the service refuses it"}
+{"step":43,"type":"command","text":"operator remote operations reject --operation ID, the second security_admin"}
+{"step":44,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations reject: refused by the server: not_approvable\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 16)"}
+{"step":45,"type":"caption","text":"Turning it off is widening too: it waits, and the second security_admin rejects it"}
+{"step":46,"type":"note","text":"Turning it off is widening, so the command also takes --acknowledge-widening"}
+{"step":47,"type":"command","text":"operator remote instance-security-policy update --widening-second-approver false --expected-revision 2"}
+{"step":48,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000006, expected revision 2\n  sequence 17: administrative_operation.create, actor adm_0000000000000g000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 2 -> 3\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 16 -> 17"}
+{"step":49,"type":"command","text":"operator remote operations reject --operation ID, the second security_admin"}
+{"step":50,"type":"output","text":"oper_00000000000010000000000006: instance_security_policy_update\n  requester adm_0000000000000g000000000001, outcome rejected\n  sequence 18: administrative_operation.reject, actor adm_00000000000010000000000001, outcome success\ntables changed, and no other:\n  administrative_operation: rows 3 -> 4\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 17 -> 18\npolicy: widening_second_approver on, revision 2"}
+{"step":51,"type":"caption","text":"A gated keyset version (A04, A05): the trust_admin uploads a rotation key"}
+{"step":52,"type":"note","text":"The body holds a P-256 key \"signing-b\" with its private \"d\""}
+{"step":53,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body private.json --acknowledge-widening"}
+{"step":54,"type":"output","text":"operator: remote keyset-versions create: refused by the server: invalid_request\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
+{"step":55,"type":"note","text":"The body holds \"signing-b\" with \"use\": \"sig\", from day 20, enabled"}
+{"step":56,"type":"command","text":"operator remote keyset-versions create --tenant ID --keyset ID --body signing-b.json --acknowledge-widening"}
+{"step":57,"type":"output","text":"result: pending, not applied: operation oper_00000000000010000000000008, expected revision 0\n  sequence 19: administrative_operation.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 4 -> 5\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 18 -> 19"}
+{"step":58,"type":"command","text":"operator remote operations get --tenant ID --operation ID, the trust_admin"}
+{"step":59,"type":"output","text":"oper_00000000000010000000000008: trust_keyset_version_create\n  requester adm_00000000000010000000000002, outcome pending\n  plan: version kver_00000000000010000000000002, public_jwks: kid signing-b, members crv, kid, kty, x, y\n  (the upload's public projection, without its \"use\"; never the raw upload)"}
+{"step":60,"type":"command","text":"operator remote keyset-versions list --tenant ID --keyset ID"}
+{"step":61,"type":"output","text":"one version: kver_00000000000010000000000001 (the signing-a upload): day 0 to day 30, enabled, revision 1"}
+{"step":62,"type":"caption","text":"The trust_admin cannot approve its own upload; the first security_admin approves it"}
+{"step":63,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
+{"step":64,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: refused by the server: forbidden\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
+{"step":65,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
+{"step":66,"type":"output","text":"result: applied: version kver_00000000000010000000000002 as uploaded, enabled, from day 20\n  sequence 20: administrative_operation.approve, actor adm_0000000000000g000000000001, outcome success\n  sequence 21: trust_keyset_version.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 5 -> 6\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 19 -> 21\n  trust_keyset_version: rows 1 -> 2\nthe operation is applied"}
+{"step":67,"type":"command","text":"operator remote keyset-versions list --tenant ID --keyset ID"}
+{"step":68,"type":"output","text":"keyset kset_00000000000010000000000001, its ID unchanged, two versions:\n  kver_00000000000010000000000001 (the signing-a upload): day 0 to day 30, enabled, revision 1\n  kver_00000000000010000000000002 (the signing-b upload): from day 20, enabled, revision 1\n  the windows overlap from day 20 to day 30; signing-a is untouched"}
+{"step":69,"type":"caption","text":"A gated trust source (A05): the trust_admin asks for a partner CI source"}
+{"step":70,"type":"command","text":"operator remote trust-sources create --tenant ID --body partner-ci.json --acknowledge-widening"}
+{"step":71,"type":"output","text":"result: pending, not applied: operation oper_0000000000001000000000000a, expected revision 0\n  sequence 22: administrative_operation.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 6 -> 7\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 21 -> 22\nsource tsrc_00000000000010000000000001, as the operation plans it: not found"}
+{"step":72,"type":"caption","text":"Its egress entry is disabled before the approval: the approval writes nothing"}
+{"step":73,"type":"command","text":"operator remote egress-allowlist disable --entry ID --expected-revision 1"}
+{"step":74,"type":"output","text":"egress entry egr_00000000000010000000000001: disabled, revision 2 (not widening: applied at once)"}
+{"step":75,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
+{"step":76,"type":"output","text":"review: the operation as read, on standard error (not shown here)\noperator: remote operations approve: refused by the server: conflict\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 23)\nthe operation is still pending"}
+{"step":77,"type":"command","text":"operator remote operations cancel --tenant ID --operation ID, the trust_admin"}
+{"step":78,"type":"output","text":"oper_0000000000001000000000000a: trust_source_create\n  requester adm_00000000000010000000000002, outcome cancelled\n  sequence 24: administrative_operation.cancel, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 7 -> 8\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 23 -> 24"}
+{"step":79,"type":"caption","text":"A source on a listed destination: a distinct security_admin's approval writes it"}
+{"step":80,"type":"command","text":"operator remote trust-sources create --tenant ID --body release-ci.json --acknowledge-widening"}
+{"step":81,"type":"output","text":"result: pending, not applied: operation oper_0000000000001000000000000d, expected revision 0\n  sequence 25: administrative_operation.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 8 -> 9\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 24 -> 25\nsource tsrc_00000000000010000000000002, as the operation plans it: not found"}
+{"step":82,"type":"command","text":"operator remote operations approve --tenant ID --operation ID --request-digest=DIGEST --expected-revision 0"}
+{"step":83,"type":"output","text":"result: applied: source tsrc_00000000000010000000000002\n  sequence 26: administrative_operation.approve, actor adm_00000000000010000000000001, outcome success\n  sequence 27: trust_source.create, actor adm_00000000000010000000000002, outcome success\ntables changed, and no other:\n  administrative_operation: rows 9 -> 10\n  audit_chain_head: rows 1, updated in place\n  audit_event: rows 25 -> 27\n  trust_source: rows 0 -> 1\nthe operation is applied"}
+{"step":84,"type":"command","text":"operator remote trust-sources get --tenant ID --source ID"}
+{"step":85,"type":"output","text":"source tsrc_00000000000010000000000002 (release-ci): oidc_discovery, enabled, revision 1, as the body asked"}
+{"step":86,"type":"note","text":"Not shown: single_actor_mode, a deployment setting under which one security_admin acts alone;\nan audited operator write and an egress create or enable under the gate"}
+{"step":87,"type":"caption","text":"Gated requests left their targets unchanged until a distinct approver approved them"}
