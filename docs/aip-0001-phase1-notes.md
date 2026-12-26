@@ -340,6 +340,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 05:08: #522 (keyset A1) merged (2177057); vicaya and lead P3s routed to A2. #520 (cd9e5fd) in CI.
 
+- 12-26 05:57: #520 merged (6433f66): M1a-5 over the wire. Next: CODING A2/A3 + M1a-5 docs follow-up (incl. demo-walkthroughs :626-635); TEST A65 items then A64 harness. Later test change: PrivateDir path(name) cleanup.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
