@@ -57,7 +57,7 @@ const START_GUARD: Duration = Duration::from_secs(60);
 /// The log lines kept for a failed start.
 const LOG_TAIL: usize = 50;
 
-fn service_bin() -> PathBuf {
+pub(super) fn service_bin() -> PathBuf {
     let path = std::env::var_os(SERVICE_BIN_VAR)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| panic!("{SERVICE_BIN_VAR} must name the built skyoauth-service binary"));
@@ -67,7 +67,7 @@ fn service_bin() -> PathBuf {
 }
 
 /// The running server, killed when dropped.
-struct Server(Child);
+pub(super) struct Server(pub(super) Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -86,7 +86,7 @@ fn logged_address(line: &str) -> String {
 
 /// Starts the server with `variables` and no other environment: the server
 /// and the admin listener's address, once it is listening.
-fn serve(variables: &HashMap<&'static str, OsString>) -> (Server, String) {
+pub(super) fn serve(variables: &HashMap<&'static str, OsString>) -> (Server, String) {
     let mut command = Command::new(service_bin());
     command
         .env_clear()

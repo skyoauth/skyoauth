@@ -8,10 +8,9 @@
 //! apart from larger RSA keys by the modulus; refused algorithms are
 //! refused for new use at every enrollment and upload surface (tasks §8).
 //!
-//! **A65 partial: slices 1a, 1b and the refusal half of slice 2; A65 M1a
-//! stays `planned`, with no stamp.** These tests are registered on A65's
-//! planned M1a stage, so they are no evidence for it: the reporter lists
-//! their results as not counted, and they are no claim. They cover what
+//! **A65's M1a stage is `implemented`**: these tests, those of
+//! `security::a65_hermetic` and of the three modules named below are its
+//! evidence. It covers slices 1a, 1b and the refusal half of slice 2: what
 //! slices 1a and 1b build (the policy, its mirror, the columns) and the
 //! refusals and flagged-use events of slice 2 (every surface that enrolls,
 //! uploads, re-enables, approves or restores a key), and nothing else: the
@@ -105,11 +104,29 @@
 //!   algorithm: no test-support setter writes one), and read the columns
 //!   with read-only SQL (`AdminCredential` does not carry its algorithm).
 //!
+//! Three more modules hold tests of the stage, on Linux on x86_64,
+//! aarch64 and riscv64 only (their own module docs say what each covers):
+//! `security::a65_issue`, a recovery challenge's issue for a replacement
+//! key whose algorithm a start refused, at library level
+//! (`ChallengeError::AlgorithmRefused`) and over the deployment-local
+//! socket (`invalid_request`), on this module's stage and its socket
+//! server ([`wire`]); `security::a65_server_start`, the built server
+//! binary's start (`SKYOAUTH_SERVICE_BIN`): a malformed and a
+//! nothing-usable setting refused without listening or writing, a
+//! narrowing mirrored at restart, a widening refused without its
+//! acknowledgement and applied with exactly it; and `security::a65_served`,
+//! on that module's stage with `ed25519` refused, the built operator
+//! (`SKYOAUTH_OPERATOR_BIN`) refused over the served routes at an operator
+//! enrollment and credential add, a checker create and a keyset version
+//! upload of an Ed25519 key, and over the built server's socket at a
+//! challenge issue, each with a P-256 control.
+//!
 //! The same behaviour is tested at service level, which claims no
 //! scenario (layout §6 "Still open", item 3): the unit tests of
 //! `algorithm_policy` and `persistence::config`, `service/tests/jwk.rs`,
 //! `policy_mirror.rs`, `serve_policy_mirror.rs` (the server binary's exit
-//! and log lines, which these tests do not repeat), `registry_trust.rs`,
+//! and log lines; `security::a65_server_start` repeats the exits and the
+//! writes, not the lines), `registry_trust.rs`,
 //! `schema_foundation.rs` and `runtime_privileges.rs`; slice 1b's in
 //! `registry_recovery.rs`, `registry_operator.rs`, `registry_bootstrap.rs`,
 //! `schema_operator.rs`, `schema_resource_servers.rs`, `admin_operator.rs`
@@ -170,9 +187,9 @@ const FIRST_KEY: &str = "spki-sha256:a65-first";
 const TRUST_KEY: &str = "spki-sha256:a65-trust";
 
 /// The canonical texts the tests name.
-const ALL_ALLOWED: &str =
+pub(super) const ALL_ALLOWED: &str =
     "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
-const NO_P256: &str =
+pub(super) const NO_P256: &str =
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 const P256_FLAGGED: &str =
     "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
@@ -184,7 +201,7 @@ const T0: u64 = 1_790_000_000_000_000;
 /// acquire timeout). Only the race waits, and only for the test's holder.
 const BOUND: Duration = Duration::from_secs(30);
 
-fn at(micros: u64) -> SystemTime {
+pub(super) fn at(micros: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_micros(T0 + micros)
 }
 
@@ -1783,8 +1800,8 @@ async fn a65_pos_the_default_policy_changes_nothing() {
 
 /// The recovery key of the instances of slice 1b's tests (epoch 1), and the
 /// new recovery key a restore rotates to.
-const RECOVERY_SEED: [u8; 32] = [0x65; 32];
-const NEW_RECOVERY_SEED: [u8; 32] = [0x66; 32];
+pub(super) const RECOVERY_SEED: [u8; 32] = [0x65; 32];
+pub(super) const NEW_RECOVERY_SEED: [u8; 32] = [0x66; 32];
 
 /// The DER `SubjectPublicKeyInfo` prefix of an Ed25519 key (RFC 8410); the
 /// key's 32 bytes follow.
@@ -1794,14 +1811,14 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 
 /// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed`, a valid
 /// point.
-fn ed25519_spki(seed: u8) -> Vec<u8> {
+pub(super) fn ed25519_spki(seed: u8) -> Vec<u8> {
     let key = SigningKey::from_bytes(&[seed; 32]).verifying_key();
     [&ED25519_SPKI_PREFIX[..], &key.to_bytes()[..]].concat()
 }
 
 /// The DER `SubjectPublicKeyInfo` of the P-256 key of RFC 6979 A.2.5, in
 /// its one accepted (uncompressed) form.
-fn p256_spki() -> Vec<u8> {
+pub(super) fn p256_spki() -> Vec<u8> {
     const PREFIX: [u8; 27] = [
         0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
         0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
@@ -1820,7 +1837,7 @@ fn p256_spki() -> Vec<u8> {
 /// `adm_first` ([`FIRST_KEY`], an identity string: its credential records
 /// `ed25519`) with the recovery key of [`RECOVERY_SEED`], returned with the
 /// instance ID.
-async fn recoverable() -> (TestDb, PgPool, String) {
+pub(super) async fn recoverable() -> (TestDb, PgPool, String) {
     let (db, pool, instance_id) = started(None).await;
     let recovery_public_key = SigningKey::from_bytes(&RECOVERY_SEED)
         .verifying_key()
@@ -1923,7 +1940,7 @@ async fn credential_algorithm(pool: &PgPool, id: &str) -> String {
 
 /// The stored `credential_key_algorithm` of the operation `id`. Read-only
 /// SQL: the registry returns no operation row with it.
-async fn challenge_algorithm(pool: &PgPool, id: &str) -> Option<String> {
+pub(super) async fn challenge_algorithm(pool: &PgPool, id: &str) -> Option<String> {
     sqlx::query_scalar(
         "SELECT credential_key_algorithm FROM administrative_operation WHERE id = $1",
     )
@@ -2200,7 +2217,7 @@ async fn a65_pos_a_checker_records_its_key_algorithm_and_a_rotation_rewrites_it(
 /// The plan of a restoration of `instance_id` at epoch 1, without its
 /// `public_identity` (the issue derives it from the DER key): the
 /// replacement `adm_new`, `crd_new`, `rb_new` and the new recovery key.
-fn restoration_plan(instance_id: &str) -> JsonObject {
+pub(super) fn restoration_plan(instance_id: &str) -> JsonObject {
     let new_key = SigningKey::from_bytes(&NEW_RECOVERY_SEED)
         .verifying_key()
         .to_bytes();
@@ -2578,7 +2595,7 @@ async fn a65_pos_the_runtime_role_may_update_a_checkers_key_algorithm_with_its_i
 /// (a copy of `harness::local_transport_wire`'s server, which is private
 /// to that module).
 #[cfg(unix)]
-mod wire {
+pub(super) mod wire {
     use std::{
         io::{Read as _, Write as _},
         os::unix::{fs::PermissionsExt as _, net::UnixStream},
@@ -2605,7 +2622,7 @@ mod wire {
         }
     }
 
-    pub(super) struct Server {
+    pub(in crate::security) struct Server {
         dir: PathBuf,
         path: PathBuf,
         shutdown: oneshot::Sender<()>,
@@ -2614,7 +2631,7 @@ mod wire {
 
     impl Server {
         /// Serves a transport on `pool` with a clock fixed at `now`.
-        pub(super) async fn start(pool: &PgPool, now: SystemTime) -> Self {
+        pub(in crate::security) async fn start(pool: &PgPool, now: SystemTime) -> Self {
             static COUNTER: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "skyoauth-a65-wire-{}-{}",
@@ -2644,7 +2661,7 @@ mod wire {
         }
 
         /// Writes `bytes`, ends the stream, and returns the reply.
-        pub(super) async fn exchange(&self, bytes: Vec<u8>) -> Vec<u8> {
+        pub(in crate::security) async fn exchange(&self, bytes: Vec<u8>) -> Vec<u8> {
             let path = self.path.clone();
             tokio::task::spawn_blocking(move || {
                 let mut stream = UnixStream::connect(path).unwrap();
@@ -2661,7 +2678,7 @@ mod wire {
             .unwrap()
         }
 
-        pub(super) async fn stop(self) {
+        pub(in crate::security) async fn stop(self) {
             let _ = self.shutdown.send(());
             tokio::time::timeout(Duration::from_secs(30), self.task)
                 .await
@@ -2732,7 +2749,7 @@ const SEC_KEY: &str = "spki-sha256:a65-sec";
 const ANCHOR: &str = "deployment/operator-ca";
 
 /// The canonical text with only `ed25519` refused.
-const NO_ED25519: &str =
+pub(super) const NO_ED25519: &str =
     "ed25519=refused,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 
 /// The audit actions of a new use of a flagged key (section 4).
@@ -2777,14 +2794,14 @@ fn malformed_spki() -> Vec<u8> {
 }
 
 /// `bytes` in lowercase hexadecimal, the local socket's form.
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A start of the server with `algorithms` at `at(micros)` with the event
 /// IDs of `seed`: a narrowing, applied with no acknowledgement; the row
 /// then holds `expected`.
-async fn restart(
+pub(super) async fn restart(
     db: &mut TestDb,
     pool: &PgPool,
     algorithms: &str,
@@ -3145,7 +3162,7 @@ async fn approve(
 }
 
 /// The operation `id`'s outcome and whether it is consumed. Read-only SQL.
-async fn operation_state(pool: &PgPool, id: &str) -> (String, bool) {
+pub(super) async fn operation_state(pool: &PgPool, id: &str) -> (String, bool) {
     sqlx::query_as(
         "SELECT outcome, consumed_at IS NOT NULL FROM administrative_operation WHERE id = $1",
     )

@@ -8,8 +8,9 @@
 //! `demo::redaction` tests) run without it, and the job always sets it. The two binary tests of
 //! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
 //! absolute path of the built `skyoauth-operator`, and fail loudly without
-//! it, and `security::a48_server_start` also needs `SKYOAUTH_SERVICE_BIN`,
-//! the built `skyoauth-service`. Modules come from the layer
+//! it, and `security::a48_server_start`, `security::a65_server_start` and
+//! `security::a65_served` also need `SKYOAUTH_SERVICE_BIN`, the built
+//! `skyoauth-service` (`security::a65_served` both variables). Modules come from the layer
 //! directories, so a test's full name is module-qualified, for example
 //! `security::a29::a29_neg_binding_on_other_tenants_source`, and its
 //! registry test ID is `nextest:skyoauth-scenarios/pg/<that name>`
@@ -55,7 +56,15 @@
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
-//! connection, and the comparison of a TLS answer with the oneshot one.
+//! connection, and the comparison of a TLS answer with the oneshot one;
+//! its listener variables and private directory are also the environment
+//! of the built server's starts (`security::a48_server_start`,
+//! `security::a65_server_start`).
+//! `security::a65_server_start` (Linux on x86_64, aarch64 and riscv64
+//! only) starts the built server as `security::a48_server_start` does,
+//! whose start it shares, and is the stage of `security::a65_served`;
+//! `security::a65_issue` (the same targets) runs the deployment-local
+//! socket server of `security::a65`, whose recovery stage it shares.
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
 //! a helper module of the A32 tests over the real local socket
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
@@ -572,6 +581,38 @@ mod security {
     mod a54_wire;
     #[path = "a65.rs"]
     mod a65;
+    // The A65 issue on the local socket, and the built server's start and
+    // served routes: the same targets as `security::local_fixture`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a65_issue.rs"]
+    mod a65_issue;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a65_served.rs"]
+    mod a65_served;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a65_server_start.rs"]
+    mod a65_server_start;
     // The stage of the `a32_binary*` modules: the same targets.
     #[cfg(all(
         target_os = "linux",
