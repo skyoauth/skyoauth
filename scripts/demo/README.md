@@ -72,8 +72,9 @@ journeys"). Each drives
 the service libraries on fresh test databases (M1a-1, M1a-2, M1a-4 and M1a-6
 instead run the built `skyoauth-operator` against the service's local socket
 and admin listener, and so need `SKYOAUTH_OPERATOR_BIN`, the absolute path of
-the binary, and a role with `CREATEROLE`; M1a-6 also sends two requests from a
-test client of that listener, and M1a-5 also the service's deployment-local
+the binary, and a role with `CREATEROLE`; M1a-6 also sends, from a test client
+of that listener, two refused requests, each followed by the same request
+succeeding, and M1a-5 also the service's deployment-local
 transport on a private socket, with raw JSON lines, and
 the `skyoauth-operator` library as the workstation) and writes a transcript
 that passes the format and redaction checks (the rules of

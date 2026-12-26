@@ -73,12 +73,12 @@
 use serde_json::{Value, json};
 use skyoauth_service::admin_http::INSTANCE_OPERATIONS;
 
-use super::helpers::{base64url, unchanged_line};
+use super::helpers::unchanged_line;
 use super::installation::{
     Bootstrapped, Installation, SECURITY_ADMIN, TRUST_ADMIN, hex, security_admin_actor, text,
 };
 use super::m1a_4_gated::{RELEASE_DISCOVERY, source_body};
-use super::m1a_4_wire::{Operator, enroll, pending, refused};
+use super::m1a_4_wire::{Operator, enroll, events, pending, refused};
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::{self, Secrets};
 use super::runner::{self, Journey, Transcript, count};
@@ -119,6 +119,25 @@ const ADMIN_AUDIENCE: &str = "https://admin.example.test";
 /// the command's words.
 const UNKNOWN_CA: &str = "the instance read was sent, but the server ended the connection with \
                           the TLS alert UnknownCA (a refused client certificate ends so)";
+
+/// Unpadded base64url (RFC 4648 §5) of `bytes`: the parts of the
+/// ID-token-shaped JWT.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let group = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(char::from(
+                ALPHABET[((group >> (18 - 6 * i)) & 0x3f) as usize],
+            ));
+        }
+    }
+    out
+}
 
 /// An unsigned ID-token-shaped JWT (`alg: none`) whose claims name the
 /// admin `admin_id` as a `security_admin`: what an upstream IdP or a
@@ -260,18 +279,45 @@ async fn forbidden<const N: usize>(
     ]
 }
 
-/// The number of operations `by` lists on the instance path.
-fn listed(installation: &Installation, by: &Operator) -> String {
-    let body = installation.read(by.leaf, ["operations", "list"], &[]);
+/// The number of open operations of a page of the instance's, after
+/// asserting that it holds exactly the operation `open`, pending, or, with
+/// none, nothing.
+#[track_caller]
+fn open_operations(body: &Value, open: Option<&str>) -> String {
     let operations = body["operations"].as_array().expect("a page");
-    format!("result: ok; open operations: {}", count_of(operations))
+    let found: Vec<(&Value, &Value)> = operations
+        .iter()
+        .map(|operation| (&operation["id"], &operation["outcome"]))
+        .collect();
+    let expected = open.map(|id| (json!(id), json!("pending")));
+    let expected: Vec<(&Value, &Value)> =
+        expected.iter().map(|(id, outcome)| (id, outcome)).collect();
+    assert_eq!(found, expected, "{body}");
+    count_of(operations)
+}
+
+/// The line of `by`'s list of the instance path's operations, which holds
+/// exactly `open`.
+#[track_caller]
+fn listed(installation: &Installation, by: &Operator, open: Option<&str>) -> String {
+    let body = installation.read(by.leaf, ["operations", "list"], &[]);
+    format!(
+        "result: ok; open operations: {}",
+        open_operations(&body, open)
+    )
 }
 
 fn count_of(values: &[Value]) -> String {
     count(i64::try_from(values.len()).unwrap())
 }
 
-async fn missing_role(installation: &mut Installation, t: &mut Transcript, setup: &Setup) {
+/// The steps of a missing role: the ID of the toggle's operation, pending
+/// from here on.
+async fn missing_role(
+    installation: &mut Installation,
+    t: &mut Transcript,
+    setup: &Setup,
+) -> String {
     let Setup {
         first,
         auditor,
@@ -346,7 +392,7 @@ async fn missing_role(installation: &mut Installation, t: &mut Transcript, setup
         t.output(&lines);
     }
     t.command(format!("{LIST}, the security_admin"));
-    t.output(&[listed(installation, first)]);
+    t.output(&[listed(installation, first, None)]);
 
     const TOGGLE: &str =
         "operator remote instance-security-policy update --widening-second-approver true";
@@ -372,17 +418,16 @@ async fn missing_role(installation: &mut Installation, t: &mut Transcript, setup
         ["instance-security-policy", "update"],
         &flags,
     );
-    let appended = installation
-        .events_after(installation.asserted_events())
-        .await;
-    assert!(
-        appended.len() == 1
-            && appended[0].action == "administrative_operation.create"
-            && appended[0].actor == first.actor
-            && appended[0].object_id == toggle.id,
-        "{appended:?}"
-    );
-    installation.account(1);
+    events(
+        installation,
+        &[(
+            "administrative_operation.create",
+            first,
+            &toggle.id,
+            "success",
+        )],
+    )
+    .await;
     t.output(&[format!(
         "result: pending: operation {}, taken for a second approver",
         toggle.id
@@ -417,12 +462,18 @@ async fn missing_role(installation: &mut Installation, t: &mut Transcript, setup
     t.command(SOURCES);
     let lines = forbidden(installation, trust, ["trust-sources", "list"], &flags).await;
     t.output(&lines);
+    toggle.id
 }
 
 // ---------------------------------------------------------------------------
 // The certificate
 
-async fn unenrolled(installation: &mut Installation, t: &mut Transcript, first: &Operator) {
+async fn unenrolled(
+    installation: &mut Installation,
+    t: &mut Transcript,
+    first: &Operator,
+    toggle: &str,
+) {
     let stranger = Operator {
         leaf: UNENROLLED,
         id: String::new(),
@@ -446,7 +497,7 @@ async fn unenrolled(installation: &mut Installation, t: &mut Transcript, first: 
         unchanged_line(installation.pool(), &line, &before).await,
     ]);
     t.command(format!("{LIST}, the security_admin"));
-    t.output(&[listed(installation, first)]);
+    t.output(&[listed(installation, first, Some(toggle))]);
 
     t.note(format!("--exact-destination {DESTINATION}"));
     t.note("Refused at the instance identity read: the write's own request is not sent");
@@ -503,7 +554,12 @@ async fn handshake_refused<const N: usize>(
     ]
 }
 
-async fn untrusted(installation: &mut Installation, t: &mut Transcript, first: &Operator) {
+async fn untrusted(
+    installation: &mut Installation,
+    t: &mut Transcript,
+    first: &Operator,
+    toggle: &str,
+) {
     t.caption(
         "A chain the listener does not trust: the handshake is refused, even for an enrolled security_admin's key",
     );
@@ -525,7 +581,7 @@ async fn untrusted(installation: &mut Installation, t: &mut Transcript, first: &
     let lines = handshake_refused(installation, ["operations", "list"], &[]).await;
     t.output(&lines);
     t.command(format!("{LIST}, the security_admin"));
-    t.output(&[listed(installation, first)]);
+    t.output(&[listed(installation, first, Some(toggle))]);
 
     const DESTINATION: &str = "https://ci.partner.example/.well-known/openid-configuration";
     let flags = egress(DESTINATION);
@@ -581,16 +637,24 @@ fn answered(answer: &Answer, code: &'static str) -> String {
     )
 }
 
-/// The line of a read, after asserting 200.
+/// The line of a read, after asserting 200 and a page holding exactly the
+/// operation `open`.
 #[track_caller]
-fn read_ok(answer: &Answer) -> String {
+fn read_ok(answer: &Answer, open: &str) -> String {
     assert_eq!(answer.status.as_u16(), 200, "{:?}", answer.body);
     let body = answer.json();
-    let operations = body["operations"].as_array().expect("a page");
-    format!("-> 200, open operations: {}", count_of(operations))
+    format!(
+        "-> 200, open operations: {}",
+        open_operations(&body, Some(open))
+    )
 }
 
-async fn token_or_claim(installation: &Installation, t: &mut Transcript, admin: &str) -> String {
+async fn token_or_claim(
+    installation: &Installation,
+    t: &mut Transcript,
+    admin: &str,
+    toggle: &str,
+) -> String {
     t.caption("A token or a claim is no credential: a test client's requests, the CLI sends none");
     t.note(
         "Not the CLI: a test client of the same listener, its certificate verified by the same \
@@ -646,7 +710,10 @@ async fn token_or_claim(installation: &Installation, t: &mut Transcript, admin: 
         t.command(format!(
             "GET {INSTANCE_OPERATIONS}: the security_admin's certificate, the same headers"
         ));
-        t.output(&[read_ok(&get(installation, SECURITY_ADMIN, headers).await)]);
+        t.output(&[read_ok(
+            &get(installation, SECURITY_ADMIN, headers).await,
+            toggle,
+        )]);
     }
     token
 }
@@ -728,10 +795,10 @@ async fn journey(installation: &mut Installation) -> (Transcript, String) {
     t.caption("Fail closed: each lever refused, and nothing written");
 
     let setup = provision(installation, &mut t).await;
-    missing_role(installation, &mut t, &setup).await;
-    unenrolled(installation, &mut t, &setup.first).await;
-    untrusted(installation, &mut t, &setup.first).await;
-    let token = token_or_claim(installation, &mut t, &setup.first.id).await;
+    let toggle = missing_role(installation, &mut t, &setup).await;
+    unenrolled(installation, &mut t, &setup.first, &toggle).await;
+    untrusted(installation, &mut t, &setup.first, &toggle).await;
+    let token = token_or_claim(installation, &mut t, &setup.first.id, &toggle).await;
     closed_bootstrap(installation, &mut t).await;
 
     assert_eq!(

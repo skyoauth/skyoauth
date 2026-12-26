@@ -189,7 +189,7 @@
 //! `demo::m1a_2`, `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_6` and
 //! `demo::m1a_8`). `demo::helpers`
 //! holds what several journeys each had a copy of (a sequential ID, string lists and JSON objects, the
-//! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
+//! fixed clock of `demo::m1a_3` and `demo::m1a_9`, the
 //! "nothing written" line after a refusal, the bare-writer operator, an
 //! admin write's request, and a grant's input and the bindings' `sub`; and the
 //! committed transaction probed usable first, now `security::a43_admin`'s

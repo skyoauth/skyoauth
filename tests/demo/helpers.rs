@@ -81,25 +81,6 @@ pub(super) fn spki(seed: u8) -> Vec<u8> {
     der
 }
 
-/// Unpadded base64url (RFC 4648 §5) of `bytes`: how the router writes a
-/// request digest, and the parts of an ID-token-shaped JWT.
-pub(super) fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
-        for i in 0..=chunk.len() {
-            out.push(char::from(
-                ALPHABET[((group >> (18 - 6 * i)) & 0x3f) as usize],
-            ));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // No write left behind
 
