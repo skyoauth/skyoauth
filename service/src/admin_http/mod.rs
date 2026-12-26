@@ -565,8 +565,7 @@
 //! **The update** (`PATCH .../keysets/{keyset}`) takes
 //! `{"name":"<name>","status":"enabled"|"disabled","expected_revision":<integer>}`,
 //! all required (a full replace of the two mutable members; there is no
-//! short status-only form, which public-api API-157 gives trust sources
-//! only), and the optional `acknowledge_widening`. The library classifies
+//! short status-only form of public-api API-157 here), and the optional `acknowledge_widening`. The library classifies
 //! it on the stored row, under its lock and after the revision check: a
 //! re-enable (a disabled keyset made enabled, renamed or not) is gated as a
 //! create, 200 applied or 202 a pending `trust_keyset_enable`; any other

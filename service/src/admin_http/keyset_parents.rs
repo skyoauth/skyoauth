@@ -16,8 +16,8 @@
 //! update locks the keyset by the path's tenant and its ID, so a keyset of
 //! another tenant is the 404 of a missing one, after the authorization. The
 //! `PATCH` has no short form: a status-only body is the full replace with
-//! `name` missing (400; public-api API-157's exception is for trust sources
-//! only).
+//! `name` missing (400; public-api API-157's exception is not served for
+//! keysets).
 //!
 //! The reads (`GET .../keysets`, [`list`], and `GET .../keysets/{keyset}`,
 //! [`read`]) answer each keyset as the writes do ([`KeysetObject`]), in one
