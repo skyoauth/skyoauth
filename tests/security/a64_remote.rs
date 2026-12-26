@@ -38,8 +38,8 @@
 //! **Read back** with read-only SQL: the stored principal, the audit events
 //! after a head, the credential of a key's canonical public identity
 //! (`harness::admin_tls::credential_identity`), and every row of every
-//! table of the database as text ([`dump`]: a `bytea` as PostgreSQL's
-//! `\x` hexadecimal). "Nothing written" is `security::ledger`.
+//! table of the database as text, with each `bytea` value's bytes besides
+//! ([`dump`]). "Nothing written" is `security::ledger`.
 //!
 //! **The binaries.** `SKYOAUTH_SERVICE_BIN` and `SKYOAUTH_OPERATOR_BIN`
 //! must both be set, so these tests fail, never skip, without them.
@@ -162,7 +162,13 @@ fn serve_logged(variables: &HashMap<&'static str, OsString>) -> (Server, String,
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(pipe);
                 let mut line = Vec::new();
-                while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                // A read error is not the end of the log: the thread
+                // panics, and `finish` fails on the join.
+                while reader
+                    .read_until(b'\n', &mut line)
+                    .expect("reading the server's output")
+                    > 0
+                {
                     bytes.lock().unwrap().extend_from_slice(&line);
                     let _ = sent.send(String::from_utf8_lossy(&line).into_owned());
                     line.clear();
@@ -437,8 +443,10 @@ async fn credentials_of(pool: &PgPool, identity: &str) -> Vec<(String, String, S
 }
 
 /// Every row of every table outside PostgreSQL's own schemas, as its text
-/// (`table: row`, one a line). Fails if it does not see the tables a
-/// credential, a principal and an audit event are written to.
+/// (`table: row`, one a line), then each `bytea` value's own bytes: a row's
+/// text holds them only as hexadecimal, so what is stored there as text
+/// would be missed. Fails if it does not see the tables a credential, a
+/// principal and an audit event are written to.
 async fn dump(pool: &PgPool) -> Vec<u8> {
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname::text, c.relname::text FROM pg_catalog.pg_class c \
@@ -474,6 +482,35 @@ async fn dump(pool: &PgPool) -> Vec<u8> {
         .unwrap();
         for row in rows {
             dump.extend_from_slice(format!("{table}: {row}\n").as_bytes());
+        }
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 \
+             AND NOT a.attisdropped AND a.atttypid = 'bytea'::regtype \
+             ORDER BY a.attnum",
+        )
+        .bind(format!("\"{schema}\".\"{table}\""))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        for column in columns {
+            assert!(
+                column
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "an unexpected name {column:?}"
+            );
+            let values: Vec<Vec<u8>> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT \"{column}\" FROM \"{schema}\".\"{table}\" WHERE \"{column}\" IS NOT NULL"
+            )))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            for value in values {
+                dump.extend_from_slice(format!("{table}.{column}: ").as_bytes());
+                dump.extend_from_slice(&value);
+                dump.push(b'\n');
+            }
         }
     }
     dump
@@ -718,7 +755,7 @@ async fn a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_write
 /// base64url, padded or not, reach the service's side or the operator's
 /// output, after the stage, a scoped write and a refused write (both with
 /// `--verbose`) and a read: not in the database (every row of every table
-/// as text, [`dump`]), not in the server's whole log at `debug` (its
+/// as text and each `bytea` value's bytes, [`dump`]), not in the server's whole log at `debug` (its
 /// standard output, read to its exit) and not in what the operator runs
 /// printed.
 /// Each haystack is shown to be the one meant: the dump holds the
@@ -727,7 +764,9 @@ async fn a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_write
 /// is logged at `debug`), the output the principal's ID. The control: the
 /// key file the workstation holds is found to hold its PKCS #8 as base64,
 /// and each encoding of each secret planted in each haystack's middle is
-/// found, so a scan that reads nothing, or an encoding it misses, fails.
+/// found, so a scan that reads nothing, or an encoding it misses, fails; and
+/// a marker stored as base64 text in a `bytea` column of a table made for it
+/// is read by the same dump.
 #[tokio::test(flavor = "multi_thread")]
 async fn a64_neg_no_private_key_bytes_reach_the_served_database_log_or_output() {
     // Each encoding is pinned to fixed vectors (RFC 4648), so a wrong
@@ -790,6 +829,17 @@ async fn a64_neg_no_private_key_bytes_reach_the_served_database_log_or_output() 
     assert_eq!(run.code, 0, "{run:?}");
 
     let identity = credential_identity(&remote.installation.tls, TRUST_ADMIN);
+    // The control for the dump's read: base64 text in a `bytea` column.
+    let marker = base64(b"a64 dump control", STANDARD, true);
+    sqlx::query("CREATE TABLE a64_dump_control (held bytea)")
+        .execute(remote.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO a64_dump_control VALUES ($1)")
+        .bind(marker.as_bytes())
+        .execute(remote.pool())
+        .await
+        .unwrap();
     let database = dump(remote.pool()).await;
     let output = remote.output.borrow().clone();
     let log = remote.finish().await;
@@ -797,7 +847,7 @@ async fn a64_neg_no_private_key_bytes_reach_the_served_database_log_or_output() 
         (
             "the database",
             &database,
-            vec![identity.as_str(), id.as_str()],
+            vec![identity.as_str(), id.as_str(), marker.as_str()],
         ),
         (
             "the server log",
