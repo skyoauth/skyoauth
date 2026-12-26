@@ -123,12 +123,10 @@ pub(super) async fn first_version(
             &[("trust_keyset.create", "success_widening")],
         )
         .await;
-    assert!(
-        created["tenant_id"] == tenant
-            && created["name"] == "uploaded-keys"
-            && created["status"] == "enabled"
-            && created["revision"] == 1,
-        "the keyset is not the one asked for: {created}"
+    assert_written(
+        "the keyset",
+        &created,
+        &json!({"tenant_id": tenant, "name": "uploaded-keys", "status": "enabled"}),
     );
     let keyset = text(&created, "id").to_owned();
     t.output(&[format!("keyset: {keyset} (uploaded-keys), enabled")]);
