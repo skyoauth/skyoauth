@@ -1500,7 +1500,7 @@ Line numbers are those of `d52f44f` (`main` with #361). Found by a search for "S
 | `service/src/admin_http/serve.rs` | module docs ("Nothing serves it yet") | as served | code |
 | `service/src/identity.rs` | module docs (:74, "slice, S6") | S7b | code |
 | `tests/security/a22_wire.rs`, `tests/security/a49_wire.rs` | module docs (a22 :24, :28, :275; a49 :97, :521) | S7b | TEST (protected) |
-| `tests/demo/m1a_6.rs` | module docs (:82) | S7b | TEST (owner unverified) |
+| `tests/demo/m1a_6.rs` | module docs (:82) | S7b (done: rewritten with the wire journey, they name no S6) | TEST (owner unverified) |
 | this note | section 1, 2(g)7 | S6 as history only | docs |
 
 ### 7.5 S7b as ordered PRs (for the lead)
