@@ -4545,8 +4545,8 @@ async fn a65_neg_no_flagged_use_event_on_a_pending_a_refused_or_a_bootstrap_writ
 // `auth_unavailable` with `Retry-After`). Every refusal is checked against
 // the ledger: nothing written. The policy is set only by a start's mirror
 // (`start`, `mirror::sync_with_algorithms` as the runtime role), and the
-// HTTP answer is the admin API's own mapping (`admin_http::from_*`), as
-// `demo::m1a_6` reads it; no route is served. A version on another
+// HTTP answer is the admin API's own mapping (`admin_http::from_*`); no
+// route is served. A version on another
 // keyset's path (404) is the route's, covered by
 // `service/tests/admin_http_keysets.rs`, and not repeated here.
 

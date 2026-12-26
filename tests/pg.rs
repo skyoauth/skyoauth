@@ -49,7 +49,8 @@
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
-//! TLS), and of `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_4`: the admin
+//! TLS), and of `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_4` and
+//! `demo::m1a_6`: the admin
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
@@ -59,7 +60,8 @@
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
 //! chain with the built operator (`security::a48_chain`, whose stage,
 //! `security::a48_chain_fixture`, `security::a48_chain_policy` shares, both
-//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_4`: the
+//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`, `demo::m1a_2`,
+//! `demo::m1a_4` and `demo::m1a_6`: the
 //! service's `LocalTransport` served
 //! on a Unix socket in a private directory on a test's database, the
 //! `skyoauth-operator` library's checked `LocalClient` of it and the key and
@@ -647,7 +649,7 @@ mod harness {
 mod demo {
     #[path = "helpers.rs"]
     pub(crate) mod helpers;
-    // M1a-1, M1a-2 and M1a-4 bind the local transport too and run the built
+    // M1a-1, M1a-2, M1a-4 and M1a-6 bind the local transport too and run the built
     // operator: the same targets as M1a-5, below.
     #[cfg(all(
         target_os = "linux",

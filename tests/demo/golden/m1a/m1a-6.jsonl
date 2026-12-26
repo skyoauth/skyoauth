@@ -44,42 +44,37 @@
 {"step":43,"type":"command","text":"operator remote operations list, the security_admin"}
 {"step":44,"type":"output","text":"result: ok; open operations: 1"}
 {"step":45,"type":"note","text":"--exact-destination https://ci.other.example/.well-known/openid-configuration"}
-{"step":46,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, an unenrolled certificate"}
-{"step":47,"type":"output","text":"operator: remote egress-allowlist create: refused by the server: unauthenticated (exit 1)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 13)"}
-{"step":48,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, the security_admin"}
-{"step":49,"type":"output","text":"result: applied: egress entry egr_00000000000010000000000002"}
-{"step":50,"type":"caption","text":"A chain the listener does not trust: the handshake is refused, even for an enrolled security_admin's key"}
-{"step":51,"type":"note","text":"Enrolled the same way as adm_00000000000010000000000003, a security_admin; no trust bundle holds its CA"}
-{"step":52,"type":"command","text":"operator remote operations list, the untrusted certificate"}
-{"step":53,"type":"output","text":"operator: remote operations list: the instance read was sent, but the server ended\nthe connection with the TLS alert UnknownCA (a refused client certificate ends so) (exit 6)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 17)"}
-{"step":54,"type":"command","text":"operator remote operations list, the security_admin"}
-{"step":55,"type":"output","text":"result: ok; open operations: 1"}
-{"step":56,"type":"note","text":"--exact-destination https://ci.partner.example/.well-known/openid-configuration"}
-{"step":57,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, the untrusted certificate"}
-{"step":58,"type":"output","text":"operator: remote egress-allowlist create: the instance read was sent, but the server ended\nthe connection with the TLS alert UnknownCA (a refused client certificate ends so) (exit 6)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 17)"}
-{"step":59,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, the security_admin"}
-{"step":60,"type":"output","text":"result: applied: egress entry egr_00000000000010000000000003"}
-{"step":61,"type":"caption","text":"A token or a claim is no credential: a test client's requests, the CLI sends none"}
-{"step":62,"type":"note","text":"Not the CLI: a test client of the same listener, its certificate verified by the same handshake"}
-{"step":63,"type":"command","text":"GET /admin/v1/operations: the auditor's certificate, headers naming the first security_admin"}
-{"step":64,"type":"output","text":"ID token: audience https://admin.example.test, scope roles security_admin, value <redacted>\nauthorization: Bearer <redacted>\nx-forwarded-user: adm_0000000000000g000000000001\nx-forwarded-email: admin@example.test\nx-admin-role: security_admin\n-> 403 {\"error\":\"forbidden\"}\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
-{"step":65,"type":"command","text":"GET /admin/v1/operations: the security_admin's certificate, the same headers"}
-{"step":66,"type":"output","text":"-> 200, open operations: 1"}
-{"step":67,"type":"command","text":"GET /admin/v1/operations: an unenrolled certificate, the ID token in Authorization"}
-{"step":68,"type":"output","text":"ID token: audience https://admin.example.test, scope roles security_admin, value <redacted>\nauthorization: Bearer <redacted>\n-> 401 {\"error\":\"unauthenticated\"}\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
-{"step":69,"type":"command","text":"GET /admin/v1/operations: the security_admin's certificate, the same headers"}
-{"step":70,"type":"output","text":"-> 200, open operations: 1"}
-{"step":71,"type":"caption","text":"The bootstrap is closed: a second one is a conflict, whatever it brings"}
-{"step":72,"type":"note","text":"The control: the first bootstrap of the setup, the same command, succeeded"}
-{"step":73,"type":"command","text":"operator bootstrap, the first request, replayed"}
-{"step":74,"type":"output","text":"operator: refused (conflict): the local transport refused the request:\nconflict: the stored state refuses the request (exit 1)\nthe recovery state is the first bootstrap's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
-{"step":75,"type":"command","text":"operator bootstrap, another operator key and recovery key"}
-{"step":76,"type":"output","text":"operator: refused (conflict): the local transport refused the request:\nconflict: the stored state refuses the request (exit 1)\nthe recovery state is the first bootstrap's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
-{"step":77,"type":"command","text":"operator bootstrap, another instance ID"}
-{"step":78,"type":"output","text":"operator: refused (conflict): the local transport refused the request:\nconflict: the stored state refuses the request (exit 1)\nthe recovery state is the first bootstrap's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
-{"step":79,"type":"command","text":"operator remote operations list, the refused bootstrap's new key"}
-{"step":80,"type":"output","text":"operator: remote operations list: refused by the server: unauthenticated (exit 1)"}
-{"step":81,"type":"command","text":"operator remote operations list, the first security_admin"}
-{"step":82,"type":"output","text":"result: ok; open operations: 1"}
-{"step":83,"type":"note","text":"Not shown: a request with no verified peer and a token as the peer, which mutual TLS does not allow"}
-{"step":84,"type":"caption","text":"Every lever refused and nothing written: forbidden, unauthenticated, handshake, conflict"}
+{"step":46,"type":"note","text":"Refused at the instance identity read: the write's own request is not sent"}
+{"step":47,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, an unenrolled certificate"}
+{"step":48,"type":"output","text":"operator: remote egress-allowlist create: refused by the server: unauthenticated (exit 1)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 13)"}
+{"step":49,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, the security_admin"}
+{"step":50,"type":"output","text":"result: applied: egress entry egr_00000000000010000000000002"}
+{"step":51,"type":"caption","text":"A chain the listener does not trust: the handshake is refused, even for an enrolled security_admin's key"}
+{"step":52,"type":"note","text":"Enrolled the same way as adm_00000000000010000000000003, a security_admin; no trust bundle holds its CA"}
+{"step":53,"type":"command","text":"operator remote operations list, the untrusted certificate"}
+{"step":54,"type":"output","text":"operator: remote operations list: the instance read was sent, but the server ended\nthe connection with the TLS alert UnknownCA (a refused client certificate ends so) (exit 6)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 17)"}
+{"step":55,"type":"command","text":"operator remote operations list, the security_admin"}
+{"step":56,"type":"output","text":"result: ok; open operations: 1"}
+{"step":57,"type":"note","text":"--exact-destination https://ci.partner.example/.well-known/openid-configuration"}
+{"step":58,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, the untrusted certificate"}
+{"step":59,"type":"output","text":"operator: remote egress-allowlist create: the instance read was sent, but the server ended\nthe connection with the TLS alert UnknownCA (a refused client certificate ends so) (exit 6)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 17)"}
+{"step":60,"type":"command","text":"operator remote egress-allowlist create --purpose oidc_discovery, the security_admin"}
+{"step":61,"type":"output","text":"result: applied: egress entry egr_00000000000010000000000003"}
+{"step":62,"type":"caption","text":"A token or a claim is no credential: a test client's requests, the CLI sends none"}
+{"step":63,"type":"note","text":"Not the CLI: a test client of the same listener, its certificate verified by the same handshake"}
+{"step":64,"type":"command","text":"GET /admin/v1/operations: the auditor's certificate, headers naming the first security_admin"}
+{"step":65,"type":"output","text":"ID token: audience https://admin.example.test, scope roles security_admin, value <redacted>\nauthorization: Bearer <redacted>\nx-forwarded-user: adm_0000000000000g000000000001\nx-forwarded-email: admin@example.test\nx-admin-role: security_admin\n-> 403 {\"error\":\"forbidden\"}\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
+{"step":66,"type":"command","text":"GET /admin/v1/operations: the security_admin's certificate, the same headers"}
+{"step":67,"type":"output","text":"-> 200, open operations: 1"}
+{"step":68,"type":"command","text":"GET /admin/v1/operations: an unenrolled certificate, the ID token in Authorization"}
+{"step":69,"type":"output","text":"ID token: audience https://admin.example.test, scope roles security_admin, value <redacted>\nauthorization: Bearer <redacted>\n-> 401 {\"error\":\"unauthenticated\"}\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
+{"step":70,"type":"command","text":"GET /admin/v1/operations: the security_admin's certificate, the same headers"}
+{"step":71,"type":"output","text":"-> 200, open operations: 1"}
+{"step":72,"type":"caption","text":"The bootstrap is closed: a second one is a conflict, whatever it brings"}
+{"step":73,"type":"note","text":"The control: the first bootstrap of the setup, the same command, succeeded"}
+{"step":74,"type":"command","text":"operator bootstrap, the first request, replayed"}
+{"step":75,"type":"output","text":"operator: refused (conflict): the local transport refused the request:\nconflict: the stored state refuses the request (exit 1)\nthe recovery state is the first bootstrap's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
+{"step":76,"type":"command","text":"operator bootstrap, another operator key and recovery key"}
+{"step":77,"type":"output","text":"operator: refused (conflict): the local transport refused the request:\nconflict: the stored state refuses the request (exit 1)\nthe recovery state is the first bootstrap's\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 18)"}
+{"step":78,"type":"note","text":"Not shown: a request with no verified peer and a token as the peer, which mutual TLS does not allow"}
+{"step":79,"type":"caption","text":"Every lever refused and nothing written: forbidden, unauthenticated, handshake, conflict"}

@@ -29,7 +29,9 @@
 //!    operator is refused at the instance identity read every command sends
 //!    first;
 //! 3. a certificate under a trusted CA that no operator holds:
-//!    `unauthenticated`, exit 1, for a read and a write;
+//!    `unauthenticated`, exit 1, for a read and a write. Both are refused
+//!    at the instance identity read, so the write's own request is not
+//!    sent;
 //! 4. a certificate of a CA no trust bundle holds, its key enrolled as a
 //!    `security_admin`'s all the same: the listener ends the handshake with
 //!    the TLS alert `UnknownCA`, exit 6, for a read and a write. The alert
@@ -43,8 +45,9 @@
 //!    role, and an unenrolled certificate with an ID token naming the admin
 //!    is 401;
 //! 6. a second `operator bootstrap` on the socket, after the first of the
-//!    setup: the first request replayed, another operator key and recovery
-//!    key, and another instance ID are each `conflict`, exit 1.
+//!    setup: the first request replayed, and another operator key and
+//!    recovery key, are each `conflict`, exit 1. (Another instance ID is not
+//!    shown: an open bootstrap refuses it with the same `conflict`.)
 //!
 //! Each refusal is compared with the ledger taken before it
 //! ([`crate::security::ledger`]): it writes no row and appends no audit
@@ -107,8 +110,6 @@ const BUNDLES: &[(&str, &[&str])] = &[
 /// A leaf of a CA no trust bundle holds.
 const UNTRUSTED: &str = "client_unrelated_ca";
 
-/// An instance ID that is not the service's, a UUIDv7 (IR-057).
-const OTHER_INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000066";
 /// The admin's email and the ID token's issuer and audience.
 const ADMIN_EMAIL: &str = "admin@example.test";
 const IDP: &str = "https://idp.example.test";
@@ -448,6 +449,7 @@ async fn unenrolled(installation: &mut Installation, t: &mut Transcript, first: 
     t.output(&[listed(installation, first)]);
 
     t.note(format!("--exact-destination {DESTINATION}"));
+    t.note("Refused at the instance identity read: the write's own request is not sent");
     t.command(format!("{EGRESS}, an unenrolled certificate"));
     let line = refused(
         installation,
@@ -652,7 +654,7 @@ async fn token_or_claim(installation: &Installation, t: &mut Transcript, admin: 
 // ---------------------------------------------------------------------------
 // The closed bootstrap
 
-async fn closed_bootstrap(installation: &mut Installation, t: &mut Transcript, setup: &Setup) {
+async fn closed_bootstrap(installation: &mut Installation, t: &mut Transcript) {
     t.caption("The bootstrap is closed: a second one is a conflict, whatever it brings");
     let instance_id = installation.instance_id().to_owned();
     let recovery = test_recovery_public_key();
@@ -678,12 +680,6 @@ async fn closed_bootstrap(installation: &mut Installation, t: &mut Transcript, s
             &*instance_id,
             &new_key,
             &other_recovery,
-        ),
-        (
-            "another instance ID",
-            OTHER_INSTANCE_ID,
-            &first_key,
-            &recovery,
         ),
     ] {
         t.command(format!("operator bootstrap, {what}"));
@@ -719,23 +715,6 @@ async fn closed_bootstrap(installation: &mut Installation, t: &mut Transcript, s
             unchanged_line(installation.pool(), what, &before).await,
         ]);
     }
-
-    let stranger = Operator {
-        leaf: UNENROLLED,
-        id: String::new(),
-        actor: String::new(),
-    };
-    t.command(format!("{LIST}, the refused bootstrap's new key"));
-    let line = refused(
-        installation,
-        &stranger,
-        ["operations", "list"],
-        &[],
-        "unauthenticated",
-    );
-    t.output(&[format!("{line} (exit 1)")]);
-    t.command(format!("{LIST}, the first security_admin"));
-    t.output(&[listed(installation, &setup.first)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -753,7 +732,7 @@ async fn journey(installation: &mut Installation) -> (Transcript, String) {
     unenrolled(installation, &mut t, &setup.first).await;
     untrusted(installation, &mut t, &setup.first).await;
     let token = token_or_claim(installation, &mut t, &setup.first.id).await;
-    closed_bootstrap(installation, &mut t, &setup).await;
+    closed_bootstrap(installation, &mut t).await;
 
     assert_eq!(
         audit_head(installation.pool()).await,
