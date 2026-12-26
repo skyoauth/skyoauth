@@ -8,7 +8,8 @@
 //! and appends its audit event, or queues a pending operation for a
 //! distinct instance `security_admin` to approve. The admin API's keyset
 //! routes call them (`POST` and `PATCH` of `/admin/v1/tenants/{tenant}/keysets`
-//! and `.../keysets/{keyset}`); no command does yet.
+//! and `.../keysets/{keyset}`), which the operator's `remote keysets
+//! create` and `update` send.
 //!
 //! # The gate
 //!

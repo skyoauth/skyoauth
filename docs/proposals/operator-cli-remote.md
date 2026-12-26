@@ -494,8 +494,10 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   (`/admin/v1/tenants`, the tenant's principals, services, bindings and
   grants, the resource servers): served since S10a
   ([workload admin routes](workload-admin-routes.md)). The keysets' own
-  routes and the tenant-scope read of the egress allowlist are not on the
-  router yet. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
+  routes (`/admin/v1/tenants/{tenant}/keysets` and its `{keyset}`,
+  identity-registry IR-052) are served, and `remote keysets list`, `get`,
+  `create` and `update` send them. The tenant-scope read of the egress
+  allowlist is not on the router yet. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
   and its `{entry}`) are served.
 
 ## Design

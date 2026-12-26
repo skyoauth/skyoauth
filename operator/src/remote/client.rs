@@ -291,21 +291,23 @@ pub enum ReadFailure {
     /// `service/src/trust/write.rs`; a principal binding create, delete, or
     /// update to `enabled`, S10b-8; a service grant create but a dormant
     /// impersonation grant's, delete, addition, or update to `enabled`,
-    /// S10b-10), sent without it, whether or not the
+    /// S10b-10; a trust keyset create), sent without it, whether or not the
     /// rest of the response came whole: the service never answers one so,
     /// so the answer contradicts it and the outcome is unknown (S9b PR 2b).
     Unacknowledged,
     /// The 202 (pending) status to a write sent without
     /// `acknowledge_widening` that the service applies or refuses but
     /// never queues without it (a trust source update, a principal binding
-    /// or service grant full replace), whether or not
+    /// or service grant full replace, a trust keyset update to `enabled`),
+    /// whether or not
     /// the rest of the response came whole: the answer contradicts the
     /// service and the outcome is unknown (S9b PR 2b).
     UnacknowledgedPending,
     /// The 202 (pending) status to a write that is never gated and takes
     /// no `--acknowledge-widening` (an operator disable, a credential
     /// revocation, a trust source, keyset version, egress allowlist entry,
-    /// role binding, principal binding or service grant disable, a removal
+    /// role binding, principal binding or service grant disable, a trust
+    /// keyset update to `disabled`, a removal
     /// from a service grant's lists, or the create of a dormant
     /// impersonation grant, which takes the flag but is never gated: the
     /// service applies each at once),
@@ -343,7 +345,9 @@ pub enum ReadFailure {
     /// full replace of the same kind (`service/src/admin_http/bindings.rs`;
     /// a policy without a predicate its profile requires among the values
     /// it refuses), or a service grant create or full replace of the same
-    /// kind (`service/src/admin_http/grants.rs`): the
+    /// kind (`service/src/admin_http/grants.rs`), or a trust keyset create
+    /// or update whose name the column never stores (empty, over 2048
+    /// bytes, or holding a space or a control character): the
     /// service never applies such a body as sent, so a 2xx (success)
     /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
     /// S10b-5, S10b-6, S10b-7, S10b-8, S10b-10).

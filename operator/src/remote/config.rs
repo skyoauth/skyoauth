@@ -6,7 +6,8 @@
 //! [`PathValue`]), and an approve's `--request-digest` ([`RequestDigest`])
 //! and `--expected-revision` ([`ExpectedRevision`]), and the default waits
 //! of each command class; and a principal's `--name` ([`PrincipalName`],
-//! S10b-6). Each is parsed from the text of its flag alone:
+//! S10b-6), and a trust keyset's ([`KeysetName`]). Each is parsed from the
+//! text of its flag alone:
 //! no name is resolved, nothing is read.
 //!
 //! No type here shows its value: `Debug` prints the type's name only, and
@@ -135,6 +136,9 @@ pub enum ValueError {
     /// A principal's `--name` is not 1 to 2048 bytes with no control
     /// character ([`PrincipalName`]).
     PrincipalName,
+    /// A trust keyset's `--name` is not 1 to 2048 bytes with no space and
+    /// no control character ([`KeysetName`]).
+    KeysetName,
 }
 
 impl fmt::Display for ValueError {
@@ -153,6 +157,7 @@ impl fmt::Display for ValueError {
             }
             Self::TrustAnchorRef => "not 1 to 2048 bytes with no space and no control character",
             Self::PrincipalName => "not 1 to 2048 bytes with no control character",
+            Self::KeysetName => "not 1 to 2048 bytes with no space and no control character",
         })
     }
 }
@@ -465,6 +470,55 @@ impl PrincipalName {
             Ok(Self(text.to_owned()))
         } else {
             Err(ValueError::PrincipalName)
+        }
+    }
+
+    /// The name's text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A trust keyset's name as its column stores one
+/// (`service/migrations/0004_trust_binding_grant.sql`, the `trust_keyset`
+/// table): 1 to [`MAX_KEYSET_NAME_BYTES`] bytes (`name <> ''`,
+/// `trust_keyset_name_octet_length_check`) and no character that
+/// `[[:space:][:cntrl:]]` matches under the `"C"` collation
+/// (`trust_keyset_name_no_space_check`): no ASCII space and no character
+/// for which [`char::is_control`] holds (the other ASCII whitespace is
+/// control too), the service's own test (`has_space`,
+/// `service/src/trust/keyset_parent.rs`). Every other character is taken.
+/// A keyset read's `name`, and the `--name` of `remote keysets create` and
+/// `update`, checked before any connection. `Debug` prints the type's name
+/// only: no message echoes the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeysetName(String);
+
+/// The longest keyset name, in bytes: the column's bound
+/// (`trust_keyset_name_octet_length_check`, `0004_trust_binding_grant.sql`).
+pub const MAX_KEYSET_NAME_BYTES: usize = 2048;
+
+impl fmt::Debug for KeysetName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeysetName(..)")
+    }
+}
+
+impl KeysetName {
+    /// The keyset name of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::KeysetName`] when `text` is empty, longer than
+    /// [`MAX_KEYSET_NAME_BYTES`], or holds a space or a control character.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if (1..=MAX_KEYSET_NAME_BYTES).contains(&text.len())
+            && !text.chars().any(|c| c == ' ' || c.is_control())
+        {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::KeysetName)
         }
     }
 
@@ -1036,6 +1090,57 @@ mod tests {
         assert_eq!(
             ValueError::PrincipalName.to_string(),
             "not 1 to 2048 bytes with no control character"
+        );
+    }
+
+    // Mutants: the bound counted in characters, or off by one (an empty
+    // name or 2049 bytes taken, 2048 refused); the space or the control
+    // check dropped, the control check narrowed to ASCII (U+0085 taken), or
+    // the space check widened to Unicode whitespace (U+00A0 refused); the
+    // value shown by the error or by `Debug`.
+    #[test]
+    fn a_keyset_name_is_1_to_2048_bytes_with_no_space_or_control_character() {
+        let longest = format!("zq{}", "\u{20ac}".repeat(682));
+        assert_eq!((longest.len(), longest.chars().count()), (2048, 684));
+        for text in [
+            "a",
+            "jwks-\"A\"-\u{e9}",
+            "a\u{a0}b\\c\u{2003}d",
+            "\u{202e}\u{200b}",
+            longest.as_str(),
+        ] {
+            assert_eq!(KeysetName::parse(text).unwrap().as_str(), text);
+        }
+        let over = format!("{longest}a");
+        let ascii_over = "a".repeat(MAX_KEYSET_NAME_BYTES + 1);
+        for text in [
+            "",
+            over.as_str(),
+            ascii_over.as_str(),
+            "a b",
+            " ",
+            "a\0",
+            "a\tb",
+            "a\nb",
+            "a\u{b}b",
+            "a\u{c}b",
+            "a\rb",
+            "\u{1b}[0m",
+            "a\u{7f}",
+            "a\u{85}",
+            "a\u{9f}",
+        ] {
+            assert_eq!(
+                KeysetName::parse(text),
+                Err(ValueError::KeysetName),
+                "{text:?}"
+            );
+        }
+        let name = KeysetName::parse("sentinel_7f3a").unwrap();
+        assert_eq!(format!("{name:?}"), "KeysetName(..)");
+        assert_eq!(
+            ValueError::KeysetName.to_string(),
+            "not 1 to 2048 bytes with no space and no control character"
         );
     }
 

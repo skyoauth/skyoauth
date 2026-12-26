@@ -812,8 +812,11 @@ mod tests {
     /// table can store, and workload principal complete, the source's `proof_bounds` its
     /// `jsonb` text) and the binding its approve answers, and three service
     /// grants as a read answers them: a delegation, a direct one unrendered
-    /// and an impersonation that waits for reapproval
-    /// (`operator/tests/remote/reads.rs` parses the same text). Byte for
+    /// and an impersonation that waits for reapproval, a pending service
+    /// grant create and audience addition, and a trust keyset as a create
+    /// and as an update to disabled answer it, with a pending keyset create
+    /// and re-enable (`operator/tests/remote/reads.rs` parses the same
+    /// text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
     #[test]
@@ -1646,6 +1649,59 @@ mod tests {
                 .to_plan(),
             ),
         );
+        // A trust keyset, the parent of its versions (IR-052), as a create
+        // answers it (its name with a character the writer escapes and a
+        // non-ASCII one, no space, as the table requires) and a disabled
+        // one as an update answers it; then a pending create of the first
+        // and a pending re-enable of the second under another name, each
+        // plan as the service builds it.
+        let keyset_row = crate::persistence::registry::TrustKeyset {
+            id: "kset_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "partner-\"keys\"-\u{e9}".into(),
+            status: Status::Enabled,
+            revision: 1,
+        };
+        let keyset_created = crate::admin_http::objects::KeysetObject::from(keyset_row.clone());
+        let keyset_disabled = crate::admin_http::objects::KeysetObject::from(
+            crate::persistence::registry::TrustKeyset {
+                id: "kset_2".into(),
+                tenant_id: "ten_a".into(),
+                name: "legacy".into(),
+                status: Status::Disabled,
+                revision: 3,
+            },
+        );
+        let keyset_create = shared_operation_at(
+            "op_keyset_1",
+            Some("ten_a"),
+            OperationKind::TrustKeysetCreate,
+            0,
+            &serde_json::Value::Object(
+                crate::operation::keyset_plan::CreateKeysetPlan {
+                    requester_credential_id: "crd_1".into(),
+                    keyset_id: keyset_row.id,
+                    name: keyset_row.name,
+                    status: keyset_row.status,
+                }
+                .to_plan(),
+            ),
+        );
+        let keyset_enable = shared_operation_at(
+            "op_keyset_2",
+            Some("ten_a"),
+            OperationKind::TrustKeysetEnable,
+            3,
+            &serde_json::Value::Object(
+                crate::operation::keyset_plan::EnableKeysetPlan {
+                    requester_credential_id: "crd_1".into(),
+                    keyset_id: "kset_2".into(),
+                    name: "legacy-2".into(),
+                    prior_name: "legacy".into(),
+                }
+                .to_plan(),
+            ),
+        );
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1736,6 +1792,16 @@ mod tests {
             (
                 "operation_service_grant_audience_add",
                 serde_json::to_string(&grant_audience_add),
+            ),
+            ("keyset", serde_json::to_string(&keyset_created)),
+            ("keyset_disabled", serde_json::to_string(&keyset_disabled)),
+            (
+                "operation_keyset_create",
+                serde_json::to_string(&keyset_create),
+            ),
+            (
+                "operation_keyset_enable",
+                serde_json::to_string(&keyset_enable),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");
