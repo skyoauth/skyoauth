@@ -5281,13 +5281,32 @@ const REFUSED_KEYSET_NAME: &str = "Reconcile first: this write's name is one the
                                    queue such a body as sent, so correct --name before writing \
                                    again.";
 
+/// The reconcile of a trust keyset update that can have left no pending
+/// operation: `$why`, then the stored revision's cases.
+macro_rules! keyset_direct {
+    ($why:literal) => {
+        concat!(
+            settled!(),
+            "read the keyset with remote keysets get --json (the same --tenant and --keyset). ",
+            $why,
+            " Its revision still --expected-revision means the update was not applied and may \
+             be run again; ",
+            keyset_below!(),
+            "; ",
+            keyset_past!(),
+            ". A repeat of an applied update is refused (stale_revision), so this read is enough."
+        )
+    };
+}
+
 /// What to run, after a trust keyset write's exit 5, before it is run
 /// again ("Reconcile first"), as [`binding_reconcile`]: never run by the
 /// command itself. Without `--acknowledge-widening` the service refuses
 /// every create before it writes anything, and of the updates refuses a
-/// re-enable and applies every other at once, so only a write with the
-/// flag can have left a pending operation, and even then an equivalent one
-/// may be an earlier command's. A create's name is unique among the
+/// re-enable and applies every other at once, and it never queues an update
+/// to `disabled`, so only a create, or an update to `enabled`, sent with
+/// the flag can have left a pending operation, and even then an equivalent
+/// one may be an earlier command's. A create's name is unique among the
 /// tenant's keysets but fixed by nothing (an update changes it), and a
 /// create under the gate reads no name, so a keyset of that name shows the
 /// name held and none is inconclusive. An update is checked against the
@@ -5320,17 +5339,14 @@ const fn keyset_parent_reconcile(flags: &RemoteKeysetParentWrite) -> &'static st
              by this write.",
             unqueued!("a pending create leaves no keyset")
         ),
-        (Some(_), false) => concat!(
-            settled!(),
-            "read the keyset with remote keysets get --json (the same --tenant and --keyset). \
-             Without --acknowledge-widening the service refuses a re-enable and applies every \
+        (Some(_), false) => keyset_direct!(
+            "Without --acknowledge-widening the service refuses a re-enable and applies every \
              other update at once, leaving none pending, so no pending operation is from this \
-             command. Its revision still --expected-revision means the update was not applied \
-             and may be run again; ",
-            keyset_below!(),
-            "; ",
-            keyset_past!(),
-            ". A repeat of an applied update is refused (stale_revision), so this read is enough."
+             command."
+        ),
+        (Some(_), true) if !flags.enabled => keyset_direct!(
+            "The service applies an update with --status disabled at once and never queues it, \
+             so no pending operation is from this command."
         ),
         (Some(_), true) => concat!(
             settled!(),

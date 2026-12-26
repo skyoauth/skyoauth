@@ -842,12 +842,16 @@ Exit 5: the write was sent and its outcome is unknown: reconcile as the
 message says before running the command again. A create without
 --acknowledge-widening whose answer was lost before any 2xx status
 created nothing. Otherwise wait until the request has settled (a
-minimum, not proof), then read the keyset (update: remote keysets get
---json, to compare its name and status with those sent as JSON values)
-or, after a create, read the --tenant's keysets (remote keysets list
---json, every page) and its open operations (remote operations list
---tenant --json): a create has no idempotency key, and the service does
-not check that the name is free before it queues one; a keyset of that
+minimum, not proof). After a write that can have been queued (a create,
+or an update with --status enabled, sent with --acknowledge-widening)
+read the --tenant's open operations first (remote operations list
+--tenant --json, every page), then the keysets (remote keysets list
+--json, every page) or, for an update, the keyset (remote keysets get
+--json), and run it again only with independent confirmation that it
+neither applied nor queued. After any other update read the keyset.
+Compare names and statuses with those sent as JSON values. A create has
+no idempotency key, and the service does not check that the name is free
+before it queues one; a keyset of that
 name means the name is held (by this write or another), so do not run
 it again, but none is inconclusive (an update can have given an applied
 create's keyset another name since, and a repeat then makes a second

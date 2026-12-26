@@ -824,9 +824,10 @@ const fn queued(command: &Command) -> Option<&'static str> {
              written: do not run it again (a repeat queues another pending operation, as the \
              keyset's revision does not move until one is approved); to find the operation, read \
              every page of remote operations list --tenant --json (the same --tenant): an open \
-             trust_keyset_enable whose plan's keyset_id is --keyset and whose expected_revision \
-             is --expected-revision is only a candidate (an earlier write can have queued the \
-             same), so get independent confirmation of its id before deciding it",
+             trust_keyset_enable whose plan's keyset_id is --keyset and name is --name and \
+             whose expected_revision is --expected-revision is only a candidate (an earlier \
+             write can have queued the same), so get independent confirmation of its id before \
+             deciding it",
         ),
         _ => None,
     }

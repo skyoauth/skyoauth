@@ -456,6 +456,24 @@ mod unix {
         ],
     };
 
+    /// [`DISABLE`] with `--acknowledge-widening`.
+    const DISABLE_ACKNOWLEDGED: Write<'static> = Write {
+        command: "update",
+        flags: &[
+            "--tenant",
+            "ten_a",
+            "--keyset",
+            "kset_2",
+            "--name",
+            "legacy",
+            "--status",
+            "disabled",
+            "--expected-revision",
+            "2",
+            "--acknowledge-widening",
+        ],
+    };
+
     /// The acknowledged update of `kset_2` of `ten_a` at 3 to `legacy-2`,
     /// enabled: the shared pending re-enable's.
     const ENABLE: Write<'static> = Write {
@@ -978,6 +996,17 @@ mod unix {
                 )],
             ),
             (
+                &DISABLE_ACKNOWLEDGED,
+                vec![format!(
+                    "{SETTLE}read the keyset with remote keysets get --json (the same \
+                         --tenant and --keyset). The service applies an update with --status \
+                         disabled at once and never queues it, so no pending operation is from \
+                         this command. Its revision still --expected-revision means the update \
+                         was not applied and may be run again; {below}; {past}. A repeat of an \
+                         applied update is refused (stale_revision), so this read is enough.\n"
+                )],
+            ),
+            (
                 &ENABLE,
                 vec![
                     format!(
@@ -1015,23 +1044,27 @@ mod unix {
                     "{part}: {printed:?}"
                 );
             }
-            let acknowledged = write.flags.contains(&"--acknowledge-widening");
+            // Only an acknowledged create or enable can have been queued.
+            let can_queue = write.flags.contains(&"--acknowledge-widening")
+                && (write.command == "create" || write.flags.contains(&"enabled"));
             assert_eq!(
                 printed
                     .stderr
                     .contains("that it neither applied nor queued the write"),
-                acknowledged,
+                can_queue,
                 "{printed:?}"
             );
-            if !acknowledged {
-                assert!(!printed.stderr.contains("cancel"), "{printed:?}");
+            if !can_queue {
+                for advice in ["cancel", "rely on", "trust_keyset_enable"] {
+                    assert!(!printed.stderr.contains(advice), "{advice}: {printed:?}");
+                }
             }
             for value in ["ten_a", "kset_2", "legacy", "partner"] {
                 assert!(!printed.stderr.contains(value), "{value}: {printed:?}");
             }
         }
         // A cut-off keeps the settle wait and the read.
-        for write in [&CREATE, &DISABLE, &ENABLE] {
+        for write in [&CREATE, &DISABLE, &DISABLE_ACKNOWLEDGED, &ENABLE] {
             let (printed, seen) = run(write, Vec::new());
             assert_eq!(seen.requests.len(), 2);
             assert_eq!(printed.code, 5, "{printed:?}");
@@ -1044,6 +1077,9 @@ mod unix {
                 "{printed:?}"
             );
             assert!(!printed.stderr.contains("correct --name"), "{printed:?}");
+            if write.flags.contains(&"disabled") {
+                assert!(!printed.stderr.contains("pending trust_"), "{printed:?}");
+            }
         }
         // An answer of another keyset or state.
         let first = shared("keyset");
@@ -1155,8 +1191,8 @@ mod unix {
                                  move until one is approved); to find the operation, read every \
                                  page of remote operations list --tenant --json (the same \
                                  --tenant): an open trust_keyset_enable whose plan's keyset_id \
-                                 is --keyset and whose expected_revision is --expected-revision \
-                                 is only a candidate (an earlier write can have queued the \
+                                 is --keyset and name is --name and whose expected_revision is \
+                                 --expected-revision is only a candidate (an earlier write can have queued the \
                                  same), so get independent confirmation of its id before \
                                  deciding it\n";
 
