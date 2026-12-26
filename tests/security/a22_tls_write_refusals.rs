@@ -79,12 +79,12 @@ use skyoauth_service::{
         ADMIN_WRITE_ROUTES, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
         CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE,
         GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_APPROVE, INSTANCE_CANCEL,
-        INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
-        KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
-        OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS,
-        RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES,
-        TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL,
-        TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
+        INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET, KEYSET_VERSION,
+        KEYSET_VERSIONS, KEYSETS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
+        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION,
+        RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE,
+        SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS,
+        TENANT_CANCEL, TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
@@ -101,8 +101,8 @@ use skyoauth_service::{
 };
 
 use super::a49_wire::{
-    OPS, assert_operation, base64url, keyset_writes, operator_writes, seed_keysets, seed_op,
-    source_writes, write_body, write_uri,
+    OPS, assert_operation, base64url, keyset_parent_writes, keyset_writes, operator_writes,
+    seed_keysets, seed_op, source_writes, write_body, write_uri,
 };
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::local_fixture::spki;
@@ -663,7 +663,9 @@ impl Case {
 /// `tenant`'s path: an approve echoes the digest of `op_i1` or `op_a1`, a
 /// cancel or reject is `{}` (both `a49_wire`'s `write_uri` and
 /// `write_body`), the toggle turns the gate on at revision 1, the keyset
-/// routes create a version of `ks_a1` or disable `kv_a1`, the trust source
+/// version routes create a version of `ks_a1` or disable `kv_a1`, the
+/// keyset routes create `keyset-new` or disable `ks_a1`
+/// (`keyset_parent_writes`), the trust source
 /// routes create a source or disable `tsrc_a1` (`a49_wire`'s
 /// `keyset_writes` and `source_writes`), the operator routes enroll a key,
 /// add it to `adm_target`, revoke `crd_target`, bind or disable `rb_target`
@@ -720,6 +722,12 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{keyset}", "ks_a1")
                 .replace("{version}", "kv_a1");
             found(&keyset_writes(tenant, "ks_a1", "kv_a1"), uri)
+        }
+        KEYSETS | KEYSET => {
+            let uri = route
+                .replace("{tenant}", tenant)
+                .replace("{keyset}", "ks_a1");
+            found(&keyset_parent_writes(tenant, "ks_a1"), uri)
         }
         TRUST_SOURCES | TRUST_SOURCE => {
             let uri = route
@@ -1227,7 +1235,7 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// operation, its egress create the 201 of an entry and its tenant create
 /// the 201 of a tenant whose ID and `secret_namespace` the server
 /// generated (the same in both stages, from the same sequential IDs); the
-/// nineteen tenant routes it is refused (twenty-one writes, a principal
+/// twenty-one tenant routes it is refused (twenty-three writes, a principal
 /// binding's and a service grant's `PATCH` and `DELETE` sharing a path: the
 /// requester's cancel, the keyset, trust source, principal, service,
 /// principal binding and service grant writes) are the same control for
@@ -1242,7 +1250,7 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// the approval refuses as `PlanIntegrity` (500, `admin_http` module docs,
 /// "Errors"); an operation the service itself stored has a plan of its
 /// kind's shape. The control compares the answers, not their statuses,
-/// except where a route's answer is pinned: the twenty-one tenant writes are
+/// except where a route's answer is pinned: the twenty-three tenant writes are
 /// each the instance `security_admin`'s 403 `forbidden` wire error
 /// ([`TRUSTED_ROUTES`]).
 #[tokio::test]
@@ -1300,8 +1308,9 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         same_answer_modulo_date(plain, claimed)
             .unwrap_or_else(|diff| panic!("{what}: the headers changed the answer:\n{diff}"));
         // The answer of the handler the request reached, per route: the
-        // `trust_admin`'s cancel of its own `op_a1`, the keyset and trust
-        // source creations and the keyset version's disable applied, and
+        // `trust_admin`'s cancel of its own `op_a1`, the keyset, keyset
+        // version and trust source creations and the keyset's and keyset
+        // version's disables applied, and
         // the disable of `tsrc_a1`, a source the stage does not seed, the
         // handler's 404 (where the instance `security_admin` is the 403);
         // the principal, service, principal binding and service grant
@@ -1309,12 +1318,11 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         // additions and the deletes with the toggle off).
         let (status, member, value) = match case.route {
             TENANT_CANCEL => (StatusCode::OK, "outcome", "cancelled"),
-            KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES | BINDINGS | GRANTS => {
-                (StatusCode::CREATED, "result", "applied")
-            }
-            KEYSET_VERSION | PRINCIPAL | SERVICE | SERVICE_AUDIENCES | SERVICE_AUDIENCE
-            | BINDING | GRANT | GRANT_BINDINGS | GRANT_BINDING | GRANT_AUDIENCES
-            | GRANT_AUDIENCE => (StatusCode::OK, "result", "applied"),
+            KEYSETS | KEYSET_VERSIONS | TRUST_SOURCES | PRINCIPALS | SERVICES | BINDINGS
+            | GRANTS => (StatusCode::CREATED, "result", "applied"),
+            KEYSET | KEYSET_VERSION | PRINCIPAL | SERVICE | SERVICE_AUDIENCES
+            | SERVICE_AUDIENCE | BINDING | GRANT | GRANT_BINDINGS | GRANT_BINDING
+            | GRANT_AUDIENCES | GRANT_AUDIENCE => (StatusCode::OK, "result", "applied"),
             TRUST_SOURCE => (StatusCode::NOT_FOUND, "error", "not_found"),
             route => panic!("a trusted route without an expected answer: {route}"),
         };
@@ -1390,11 +1398,13 @@ fn created_at_masked(answer: &Answer) -> Answer {
 
 /// The write routes of the tenant's `trust_admin` that the instance
 /// `security_admin` is refused (module docs of `admin_http`): the requester's
-/// cancel, the keyset version writes, the trust source writes and the
+/// cancel, the keyset and keyset version writes, the trust source writes and the
 /// principal, service, principal binding and service grant writes (the
 /// binding path's and the grant path's `PATCH` and `DELETE` once each).
-const TRUSTED_ROUTES: [&str; 19] = [
+const TRUSTED_ROUTES: [&str; 21] = [
     TENANT_CANCEL,
+    KEYSETS,
+    KEYSET,
     KEYSET_VERSIONS,
     KEYSET_VERSION,
     TRUST_SOURCES,

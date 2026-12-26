@@ -2,8 +2,8 @@
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, an egress allowlist entry, since S3c-3a, a service
-//! grant and a trust keyset (the parent of its versions, which only an
-//! approval returns so far: its writes have no route), as an approval
+//! grant and a trust keyset (the parent of its versions, which its own
+//! routes, `keyset_parents`, answer too), as an approval
 //! returns them ([`AppliedObject`]) and as a direct write does, and, since
 //! S10a-1 to S10a-5 and S10a-7, a resource server, an audience tenant assignment, a resource action, a checker, a
 //! tenant, a workload or service principal and a service identity, which no
@@ -784,6 +784,7 @@ pub(super) enum AppliedObject {
 
 /// A trust keyset, the parent of its versions: every column of its row,
 /// as the approve of a keyset kind answers it, `status` by its stored name.
+/// The keyset routes (`keyset_parents`) answer their rows as the same type.
 #[derive(Debug, Serialize)]
 pub(super) struct KeysetObject {
     id: String,
@@ -791,6 +792,13 @@ pub(super) struct KeysetObject {
     name: String,
     status: &'static str,
     revision: i64,
+}
+
+impl KeysetObject {
+    /// The keyset's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl From<TrustKeyset> for KeysetObject {

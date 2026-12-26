@@ -1730,6 +1730,12 @@ mod tests {
             "{}"
         } else if route == crate::admin_http::INSTANCE_SECURITY_POLICY {
             r#"{"widening_second_approver":true,"expected_revision":1}"#
+        } else if route == crate::admin_http::KEYSETS {
+            r#"{"name":"k","status":"enabled"}"#
+        } else if route == crate::admin_http::KEYSET {
+            // A keyset has no short form: its update replaces the name and
+            // the status.
+            r#"{"name":"k","status":"disabled","expected_revision":1}"#
         } else if route == crate::admin_http::KEYSET_VERSIONS {
             r#"{"public_jwks":{"keys":[{"kty":"EC","kid":"k1","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]},"effective_at":0,"expires_at":null,"status":"enabled","provenance":{}}"#
         } else if route == crate::admin_http::KEYSET_VERSION
@@ -2817,7 +2823,7 @@ mod tests {
             let mut routed = crate::admin_http::tests::registered_read_paths();
             routed.sort();
             assert_eq!(covered, routed, "a GET route this test does not read");
-            assert_eq!(paths.len(), 36, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 38, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let state_with = |lock, statement| {
                 AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -4191,7 +4197,7 @@ mod tests {
             let ceiling = Duration::from_secs(2);
             let long = Duration::from_secs(30);
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 36, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 38, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")

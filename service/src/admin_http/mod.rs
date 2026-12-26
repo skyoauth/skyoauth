@@ -25,7 +25,8 @@
 //! (S10a-7), the principal bindings' create, update, delete, page and
 //! single read (S10a-8), the service grants' create, update, delete, page,
 //! single read and allowed binding and audience add and remove (S10a-9),
-//! and the mapping
+//! the trust keysets' create, update, page and single read (the keyset
+//! parent, T11.9), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -49,7 +50,7 @@
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
-//! keyset version reads ([`KEYSET_READ_ROUTES`]), the trust source reads
+//! keyset and keyset version reads ([`KEYSET_READ_ROUTES`]), the trust source reads
 //! ([`SOURCE_READ_ROUTES`]), the instance security policy's read
 //! ([`POLICY_READ_ROUTES`]), the instance-identity read
 //! ([`IDENTITY_READ_ROUTES`]), the operator reads
@@ -64,7 +65,7 @@
 //! ([`BINDING_READ_ROUTES`]), the service grant reads
 //! ([`GRANT_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3, S5d, the
 //! egress allowlist, S10a-1, S10a-2, S10a-3, S10a-4, S10a-5, S10a-6,
-//! S10a-7, S10a-8 and S10a-9 ([`ADMIN_WRITE_ROUTES`]):
+//! S10a-7, S10a-8, S10a-9 and the keyset parent ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -81,6 +82,10 @@
 //! | `GET` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
 //! | `GET` | `/admin/v1/instance-identity` | every authenticated operator: any enabled role binding, instance or on an enabled tenant | 200 |
+//! | `GET` | `/admin/v1/tenants/{tenant}/keysets` | the tenant's `trust_admin` | 200 |
+//! | `POST` | `/admin/v1/tenants/{tenant}/keysets` | the tenant's `trust_admin` | 201 applied, 202 pending |
+//! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}` | the tenant's `trust_admin` | 200 |
+//! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}` | the tenant's `trust_admin` | re-enable: 200 applied, 202 pending; any other: 200 |
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | 200 |
@@ -166,16 +171,17 @@
 //! create, update, disable and delete (S10a-8), and the service grant's
 //! create, update, disable, delete and allowed binding and audience add and
 //! remove (S10a-9; the other workload routes are the later slices of
-//! `docs/proposals/workload-admin-routes.md`), not
-//! a keyset
-//! parent's create or update (no writer and no operation kind yet), and no
-//! operator identity re-enable (no such write exists). The tenant-scope
+//! `docs/proposals/workload-admin-routes.md`); and no operator identity
+//! re-enable (no such write exists). The keyset parent's create and update
+//! ([`crate::trust::keyset_parent`]) are exposed by the keyset routes (see
+//! "Keysets"). The tenant-scope
 //! egress allowlist read (`GET /admin/v1/tenants/{tenant}/egress-allowlist`,
 //! a tenant `trust_admin`'s or `auditor`'s) is not served either: it waits
 //! for its own read class of those two roles, which will pass them to the
 //! tenant read's lookup (tasks section 13; the proposal, OQ-WR-6). The
 //! single-object
-//! `GET`s served are an operation's, a trust source's, a keyset version's,
+//! `GET`s served are an operation's, a trust source's, a keyset's, a keyset
+//! version's,
 //! an operator's, a credential's, a role binding's, an egress allowlist
 //! entry's, a resource server's, a tenant assignment's, a resource action's,
 //! a checker's, a tenant's, a workload or service principal's, a service
@@ -248,7 +254,8 @@
 //! same neutral answer as an unknown path (lead, 2026-12-12). `GET` is the
 //! only method of a read
 //! route (a path that is also a write's, such as `/admin/v1/operators`,
-//! an operator's, the keyset versions path, a version's, a trust source's,
+//! an operator's, a tenant's keysets, a keyset's, the keyset versions path,
+//! a version's, a trust source's,
 //! the egress allowlist, an entry's, the resource servers, a resource
 //! server's, a server's tenant assignments, an assignment's, a server's
 //! actions, an action's, a server's checkers, a checker's, a tenant's, a
@@ -265,12 +272,12 @@
 //! The request layer every write route is built on (S4-0; the contract's
 //! write conventions, public-api section 7.1). The routes of S4-1, S4-2,
 //! S4-3, S5d, the egress allowlist, S10a-1, S10a-2, S10a-3, S10a-4,
-//! S10a-5, S10a-6, S10a-7, S10a-8 and S10a-9 use it;
+//! S10a-5, S10a-6, S10a-7, S10a-8, S10a-9 and the keyset parent use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
-//! list or single-object read, a keyset version read, a trust sources
+//! list or single-object read, a keyset read, a keyset version read, a trust sources
 //! read, an egress allowlist read, a resource server read, a tenant
 //! assignment read, a resource action read, a checker read, a tenant read,
 //! a principal read, a service identity read, a principal binding read, a
@@ -440,7 +447,9 @@
 //! clock, and `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
 //! `{"result":"applied","operation_id":"<the approved operation>",
 //! "object":{...}}`, the object the approval applied (see "Objects"). The
-//! approve of a pending keyset version create or enable, of a pending trust
+//! approve of a pending keyset version create or enable, of a pending
+//! keyset create or re-enable (`trust_keyset_create`,
+//! `trust_keyset_enable`; its object the keyset), of a pending trust
 //! source create, or of a pending trust source update whose plan is not
 //! disable-only, whose tenant was disabled since the request is 409
 //! `tenant_disabled`, checked by the library after the approval's
@@ -449,7 +458,7 @@
 //! operation stays pending, so the approve succeeds once the tenant is
 //! enabled again (lead rulings, 2026-12-11). An approve of one of those
 //! kinds whose plan the stored state refuses in a way the approver cannot
-//! fix (a version or source that moved since the request, a name, cluster
+//! fix (a keyset, version or source that moved since the request, a name, cluster
 //! or ID already taken, a version that would now overlap an enabled one or
 //! pass the cap of enabled versions) is 409 `not_approvable`, as for the
 //! operator kinds, not the direct write's `stale_revision` or `conflict`;
@@ -531,6 +540,54 @@
 //! the toggle's own variant). Neither is reachable through the service:
 //! the start writes the row with a generated UUIDv7, and bootstrap, which
 //! enrolls the first operator, refuses any other `instance_id`.
+//!
+//! # Keysets
+//!
+//! In `keyset_parents`, for the tenant's `trust_admin` only: the keyset
+//! itself, the tenant-owned parent of its versions (T11.9), written by
+//! [`submit_create_keyset`](crate::trust::submit_create_keyset) and
+//! [`submit_update_keyset`](crate::trust::submit_update_keyset), which
+//! decide the authorization, the gate, the disabled tenant's rule, the
+//! `0004` checks and the event; the routes add only the request layer and
+//! the answer. The tenant is the path's, never the body's.
+//!
+//! **The create** (`POST /admin/v1/tenants/{tenant}/keysets`) takes
+//! `{"name":"<name>","status":"enabled"|"disabled"}`, both required, and the
+//! optional `acknowledge_widening`; the ID is generated
+//! ([`IdKind::TrustKeyset`](crate::ids::IdKind::TrustKeyset)), so an `id`,
+//! a `tenant_id` or any other member is 400. Every create widens, a
+//! disabled one included: 422 without the acknowledgement, then 201
+//! `{"result":"applied","object":<the keyset>}` or 202
+//! `{"result":"pending","operation":{...}}`, a pending
+//! `trust_keyset_create`. Three IDs: the keyset, the operation and the
+//! event.
+//!
+//! **The update** (`PATCH .../keysets/{keyset}`) takes
+//! `{"name":"<name>","status":"enabled"|"disabled","expected_revision":<integer>}`,
+//! all required (a full replace of the two mutable members; there is no
+//! short status-only form, which public-api API-157 gives trust sources
+//! only), and the optional `acknowledge_widening`. The library classifies
+//! it on the stored row, under its lock and after the revision check: a
+//! re-enable (a disabled keyset made enabled, renamed or not) is gated as a
+//! create, 200 applied or 202 a pending `trust_keyset_enable`; any other
+//! update (a rename, a disable, both, an unchanged write) is 200 at once,
+//! the acknowledgement not read. In a disabled tenant a create, a re-enable
+//! and an update that is not disable-only are 409 `tenant_disabled`; a
+//! disable-only update (the status `disabled`, the name the stored one) is
+//! allowed. A keyset the path's tenant does not hold is 404, after the
+//! authorization; another revision is 409 `stale_revision`; a name the
+//! tenant already holds is 409 `conflict`. Two IDs: the operation and the
+//! event.
+//!
+//! **The reads** (`GET .../keysets`, a page by ID byte-wise with the query
+//! of the operation lists and a 1 MiB page budget as the keyset versions
+//! read, `{"keysets":[...],"next":"<last ID>"|null}`; `GET
+//! .../keysets/{keyset}`, the bare keyset, 404 when the path's tenant does
+//! not hold it) run as the keyset versions reads: the `trust_admin` binding
+//! in one `REPEATABLE READ`, `READ ONLY` transaction, then the rows. Neither
+//! reads the tenant's status, so a disabled tenant's keysets stay readable.
+//! A keyset is the object its writes and the approve of its operations
+//! answer (see "Objects").
 //!
 //! # Keyset versions
 //!
@@ -1876,7 +1933,7 @@
 //! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
 //! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(AlgorithmRefused)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
 //! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved since the request, or a key or binding already taken, at the request or since: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
-//! | | `Keyset(Registry(StaleRevision))`, `Source(Registry(StaleRevision))`, `Keyset(Registry(AlreadyExists))`, `Source(Registry(AlreadyExists))`, `Keyset(Overlap(_))`, `Keyset(TooManyEnabledVersions)` (a version or source moved since the request; a name, cluster or ID already taken; a version that would now overlap an enabled one or pass the cap: the approver cannot fix it; lead ruling, 2026-12-12; the direct writes keep `stale_revision` and `conflict`) | 409 | `not_approvable` |
+//! | | `Keyset(Registry(StaleRevision))`, `Source(Registry(StaleRevision))`, `Keyset(Registry(AlreadyExists))`, `Source(Registry(AlreadyExists))`, `Keyset(Overlap(_))`, `Keyset(TooManyEnabledVersions)` (a keyset, version or source moved since the request; a name, cluster or ID already taken; a version that would now overlap an enabled one or pass the cap: the approver cannot fix it; lead ruling, 2026-12-12; the direct writes keep `stale_revision` and `conflict`) | 409 | `not_approvable` |
 //! | | `Egress(Registry(StaleRevision))`, `Egress(Registry(AlreadyExists))`, `Egress(Registry(NotFound))`, `Egress(InvalidDestination)`, `Egress(InvalidStoredDestination)` (an egress kind's entry moved since the request, a pair or ID already taken, at the request or since, an entry gone, a destination the rule refuses: the approver cannot fix it; `docs/proposals/egress-gated-operation-kinds.md`) | 409 | `not_approvable` |
 //! | | `Grant(Registry(StaleRevision))`, `Grant(Registry(NotFound))`, `Grant(Registry(AlreadyExists))`, `Grant(Registry(Guard))`, `Grant(Registry(Invariant ForeignKey, AssignmentActive, Check, NotNull))` (a grant kind's grant or a create plan's stored object moved since the request or gone, a name or ID already taken, a delete's grant enabled since, a reference or a value the stored state now refuses: the approver cannot fix it; `docs/proposals/workload-admin-routes.md`, "The pending path") | 409 | `not_approvable` |
 //! | | `Grant(TenantDisabled)` (a grant kind's tenant disabled since the request; the operation stays pending) | 409 | `tenant_disabled` |
@@ -1887,7 +1944,7 @@
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` (at the approve, 409 `not_approvable`) | 409 | `conflict` |
-//! | | `TenantDisabled` (a create or an enable in a disabled tenant, at the request or at the approve) | 409 | `tenant_disabled` |
+//! | | `TenantDisabled` (a version create or enable, a keyset create or re-enable, or a keyset update that is not disable-only, in a disabled tenant, at the request or at the approve) | 409 | `tenant_disabled` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `StoredVersion`, `StoredFingerprintMismatch`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `WorkerUnavailable` | 503 | `auth_unavailable` |
@@ -1987,6 +2044,7 @@ mod egress;
 mod error;
 mod grants;
 mod identity;
+mod keyset_parents;
 mod keysets;
 mod listen;
 mod objects;
@@ -2081,6 +2139,12 @@ pub const TENANT_REJECT: &str = "/admin/v1/tenants/{tenant}/operations/{operatio
 /// `PATCH`: the widening toggle of the instance security policy; `GET`:
 /// read the policy.
 pub const INSTANCE_SECURITY_POLICY: &str = "/admin/v1/instance-security-policy";
+/// `POST`: create a trust keyset of `{tenant}`, the parent of its versions;
+/// `GET`: one page of its keysets.
+pub const KEYSETS: &str = "/admin/v1/tenants/{tenant}/keysets";
+/// `PATCH`: update the keyset `{keyset}` of `{tenant}` (its name and status;
+/// no short form); `GET`: read it.
+pub const KEYSET: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}";
 /// `POST`: create a version of the keyset `{keyset}` of `{tenant}`; `GET`:
 /// one page of its versions.
 pub const KEYSET_VERSIONS: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions";
@@ -2094,11 +2158,12 @@ pub const TRUST_SOURCES: &str = "/admin/v1/tenants/{tenant}/trust-sources";
 /// it.
 pub const TRUST_SOURCE: &str = "/admin/v1/tenants/{tenant}/trust-sources/{source}";
 
-/// The keyset reads of [`admin_router`], all `GET`: the versions read and
-/// one version (see the module docs, "Keyset versions"). Not in
-/// [`ADMIN_ROUTES`], which stays the operation reads' (its wire tests read
-/// an operation on each).
-pub const KEYSET_READ_ROUTES: [&str; 2] = [KEYSET_VERSIONS, KEYSET_VERSION];
+/// The keyset reads of [`admin_router`], all `GET`: the page of a tenant's
+/// keysets and one keyset (see the module docs, "Keysets"), the versions
+/// read and one version (see "Keyset versions"). Not in [`ADMIN_ROUTES`],
+/// which stays the operation reads' (its wire tests read an operation on
+/// each).
+pub const KEYSET_READ_ROUTES: [&str; 4] = [KEYSETS, KEYSET, KEYSET_VERSIONS, KEYSET_VERSION];
 
 /// The trust source reads of [`admin_router`], all `GET`: the page of a
 /// tenant's sources and one source (see the module docs, "Trust
@@ -2309,7 +2374,7 @@ pub const GRANT_READ_ROUTES: [&str; 2] = [GRANTS, GRANT];
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 47] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 49] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -2317,6 +2382,8 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 47] = [
     (Method::POST, TENANT_CANCEL),
     (Method::POST, TENANT_REJECT),
     (Method::PATCH, INSTANCE_SECURITY_POLICY),
+    (Method::POST, KEYSETS),
+    (Method::PATCH, KEYSET),
     (Method::POST, KEYSET_VERSIONS),
     (Method::PATCH, KEYSET_VERSION),
     (Method::POST, TRUST_SOURCES),
@@ -2470,12 +2537,14 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
 /// its own.
-fn registered() -> [Route; 83] {
+fn registered() -> [Route; 87] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
         read(TENANT_OPERATIONS, operations::list_tenant),
         read(TENANT_OPERATION, operations::read_tenant),
+        read(KEYSETS, keyset_parents::list),
+        read(KEYSET, keyset_parents::read),
         read(KEYSET_VERSIONS, keysets::list),
         read(KEYSET_VERSION, keysets::read),
         read(TRUST_SOURCES, sources::list),
@@ -2505,6 +2574,8 @@ fn registered() -> [Route; 83] {
         write_post(TENANT_CANCEL, RouteClass::Write, approvals::cancel_tenant),
         write_post(TENANT_REJECT, RouteClass::Write, approvals::reject_tenant),
         write_patch(INSTANCE_SECURITY_POLICY, RouteClass::Write, policy::toggle),
+        write_post(KEYSETS, RouteClass::Write, keyset_parents::create),
+        write_patch(KEYSET, RouteClass::Write, keyset_parents::update),
         write_post(KEYSET_VERSIONS, RouteClass::KeysetCreate, keysets::create),
         write_patch(KEYSET_VERSION, RouteClass::Write, keysets::update),
         write_post(TRUST_SOURCES, RouteClass::Write, sources::create),
@@ -3059,13 +3130,20 @@ mod tests {
             (Method::POST, "/admin/v1/operations"),
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
             (Method::PATCH, "/admin/v1/tenants/ten_a/operations"),
-            // The keyset parent is not served; a version takes only its own
-            // methods, and nothing under it, or its path with a trailing
-            // slash, is read.
-            (Method::POST, "/admin/v1/tenants/ten_a/keysets"),
-            (Method::GET, "/admin/v1/tenants/ten_a/keysets"),
-            (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1"),
-            (Method::PATCH, "/admin/v1/tenants/ten_a/keysets/ks_1"),
+            // A keyset takes only its own methods (no delete, no short
+            // form), and nothing under it but its versions, or its path
+            // with a trailing slash, is read; a version takes only its own
+            // methods too.
+            (Method::PATCH, "/admin/v1/tenants/ten_a/keysets"),
+            (Method::PUT, "/admin/v1/tenants/ten_a/keysets"),
+            (Method::DELETE, "/admin/v1/tenants/ten_a/keysets"),
+            (Method::POST, "/admin/v1/tenants/ten_a/keysets/ks_1"),
+            (Method::PUT, "/admin/v1/tenants/ten_a/keysets/ks_1"),
+            (Method::DELETE, "/admin/v1/tenants/ten_a/keysets/ks_1"),
+            (Method::GET, "/admin/v1/tenants/ten_a/keysets/"),
+            (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1/"),
+            (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1/x"),
+            (Method::PATCH, "/admin/v1/tenants/ten_a/keysets/ks_1/status"),
             (Method::PUT, "/admin/v1/tenants/ten_a/keysets/ks_1/versions"),
             (
                 Method::DELETE,
@@ -3377,6 +3455,7 @@ mod tests {
             for path in [
                 "/admin/v1/operations",
                 "/admin/v1/tenants/ten_a/operations",
+                "/admin/v1/tenants/ten_a/keysets",
                 "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
                 "/admin/v1/tenants/ten_a/trust-sources",
                 OPERATORS,
@@ -3403,6 +3482,13 @@ mod tests {
         }
         for path in [
             "/admin/v1/operations/%FF",
+            "/admin/v1/tenants/%FF/keysets",
+            "/admin/v1/tenants/ten%00a/keysets",
+            "/admin/v1/tenants/ten_a/keysets?after=a%00b",
+            "/admin/v1/tenants/%FF/keysets/ks_1",
+            "/admin/v1/tenants/ten_a/keysets/%FF",
+            "/admin/v1/tenants/ten%00a/keysets/ks_1",
+            "/admin/v1/tenants/ten_a/keysets/ks%001",
             "/admin/v1/tenants/ten_a/keysets/%FF/versions",
             "/admin/v1/tenants/%FF/keysets/ks_1/versions",
             "/admin/v1/tenants/ten_a/keysets/ks%001/versions",

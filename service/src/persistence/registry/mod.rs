@@ -666,6 +666,8 @@ pub(crate) use trust::{
     read_enabled_keyset_versions, read_keyset_version, update_trust_keyset,
     update_trust_keyset_version, update_trust_source,
 };
+// Crate-private: the admin API's keyset list reads with it.
+pub(crate) use trust::{TrustKeysetPage, list_trust_keyset_page};
 // Crate-private: the admin API's keyset versions read lists with it, and
 // its single version read reads with it.
 pub(crate) use trust::{

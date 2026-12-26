@@ -571,11 +571,12 @@ use skyoauth_service::{
         ADMIN_WRITE_ROUTES, AdminState, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
         CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE,
         GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_SECURITY_POLICY,
-        KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
-        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION,
-        RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE,
-        SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL,
-        TENANTS, TRUST_SOURCE, TRUST_SOURCES, admin_router, test_support::with_admin_peer,
+        KEYSET as KEYSET_ROUTE, KEYSET_VERSION, KEYSET_VERSIONS, KEYSETS as KEYSETS_ROUTE,
+        OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES,
+        OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
+        RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT,
+        TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
+        admin_router, test_support::with_admin_peer,
     },
     jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::{
@@ -2210,6 +2211,38 @@ pub(crate) fn keyset_writes(
     ]
 }
 
+/// The two keyset parent writes on `tenant`'s path, the update naming
+/// `keyset`, each with a well-formed body: the create of a keyset
+/// (acknowledged: every create is widening) and the disable of `keyset` at
+/// revision 1 under its seeded name (a disable-only update, never gated).
+pub(crate) fn keyset_parent_writes(tenant: &str, keyset: &str) -> [(Method, String, String); 2] {
+    [
+        (
+            Method::POST,
+            KEYSETS_ROUTE.replace("{tenant}", tenant),
+            json!({"name": "keyset-new", "status": "enabled", "acknowledge_widening": true})
+                .to_string(),
+        ),
+        (
+            Method::PATCH,
+            KEYSET_ROUTE
+                .replace("{tenant}", tenant)
+                .replace("{keyset}", keyset),
+            json!({"name": format!("keyset-{keyset}"), "status": "disabled", "expected_revision": 1})
+                .to_string(),
+        ),
+    ]
+}
+
+/// [`keyset_writes`] and then [`keyset_parent_writes`]: every keyset write
+/// route on `tenant`'s path naming `keyset` and `version`.
+fn every_keyset_write(tenant: &str, keyset: &str, version: &str) -> Vec<(Method, String, String)> {
+    keyset_writes(tenant, keyset, version)
+        .into_iter()
+        .chain(keyset_parent_writes(tenant, keyset))
+        .collect()
+}
+
 /// [`assert_no_trace_of`] `tenant`, and no ID of its keysets or versions.
 #[track_caller]
 fn assert_no_keyset_trace_of(answer: &Answer, tenant: &str, what: &str) {
@@ -2253,7 +2286,8 @@ impl Fixture {
     }
 }
 
-/// The keyset version create and the enable and disable, on the other
+/// The keyset version create and the enable and disable, and the keyset
+/// create and update ([`keyset_parent_writes`]), on the other
 /// tenant's path, are the 403 `forbidden` of a tenant that does not exist,
 /// byte for byte: `ten_a`'s and `ten_b`'s `trust_admin`, naming every
 /// keyset and version of both tenants or missing ones, on the other
@@ -2284,13 +2318,13 @@ async fn a49_neg_a_keyset_write_on_the_other_tenants_path_is_the_403_of_a_tenant
     for (who, seed, _, other) in callers {
         for (keyset, version) in &targets {
             let mut references = Vec::new();
-            for (method, uri, body) in keyset_writes("ten_zzz", keyset, version) {
+            for (method, uri, body) in every_keyset_write("ten_zzz", keyset, version) {
                 let answer = fixture.send(Some(&key(seed)), &method, &uri, &body).await;
                 assert_wire_error(&answer, &forbidden, &format!("{who} {method} {uri}"));
                 references.push(answer);
             }
             for tenant in tenants(other) {
-                let writes = keyset_writes(tenant, keyset, version);
+                let writes = every_keyset_write(tenant, keyset, version);
                 for ((method, uri, body), reference) in writes.iter().zip(&references) {
                     let what = format!("{who} {method} {uri} {body}");
                     let answer = fixture.send(Some(&key(seed)), method, uri, body).await;
@@ -2305,7 +2339,7 @@ async fn a49_neg_a_keyset_write_on_the_other_tenants_path_is_the_403_of_a_tenant
             }
         }
     }
-    assert_eq!(probed, callers.len() * targets.len() * 5 * 3);
+    assert_eq!(probed, callers.len() * targets.len() * 5 * 5);
     let after = ledger(&fixture.pool).await;
     assert_unchanged("a keyset write on the other tenant's path", &before, &after);
 
@@ -2451,7 +2485,8 @@ async fn a49_neg_a_version_on_another_keysets_path_is_the_404_of_a_missing_one()
 }
 
 /// Without a usable peer, the keyset version create and the enable and
-/// disable are one 401 `unauthenticated`, byte for byte the 401 of a read
+/// disable, and the keyset create and update, are one 401
+/// `unauthenticated`, byte for byte the 401 of a read
 /// without a peer, on `ten_a`'s, `ten_b`'s and an unknown tenant's path,
 /// naming either tenant's keyset and version or missing ones: with no peer
 /// (a well-formed body, and `[]`), and with a verified key that names no
@@ -2480,7 +2515,7 @@ async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
             ("ks_b1", "kv_b1"),
             ("ks_missing", "kv_missing"),
         ] {
-            for (method, uri, body) in keyset_writes(tenant, keyset, version) {
+            for (method, uri, body) in every_keyset_write(tenant, keyset, version) {
                 for (who, peer, body) in [
                     ("no peer", None, body.as_str()),
                     ("no peer", None, "[]"),
@@ -2499,7 +2534,7 @@ async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
             }
         }
     }
-    assert_eq!(probed, 3 * 3 * 3 * 3);
+    assert_eq!(probed, 3 * 3 * 5 * 3);
     let after = ledger(&fixture.pool).await;
     assert_unchanged("a keyset write without a usable peer", &before, &after);
 
@@ -4225,7 +4260,7 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
             .iter()
             .chain(&operator_routes)
             .any(|(probed, path)| probed == method && path == route);
-        let keyset = [KEYSET_VERSIONS, KEYSET_VERSION].contains(route);
+        let keyset = [KEYSET_VERSIONS, KEYSET_VERSION, KEYSETS_ROUTE, KEYSET_ROUTE].contains(route);
         let source = [TRUST_SOURCES, TRUST_SOURCE].contains(route);
         let egress = [EGRESS_ALLOWLIST, EGRESS_ENTRY].contains(route);
         let resource = [

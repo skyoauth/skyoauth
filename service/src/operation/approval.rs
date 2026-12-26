@@ -1124,9 +1124,11 @@ async fn approve_keyset_create(
 /// being [`KeysetWriteError::TenantDisabled`], then the keyset row
 /// `FOR NO KEY UPDATE` at the operation's `expected_revision` (another
 /// revision is [`RegistryError::StaleRevision`], 409 `not_approvable`, as
-/// for every keyset kind), which must still be disabled (inferred: the
-/// request found it disabled at that revision, so an enabled row at it is a
-/// data-integrity error, [`ApprovalError::PlanIntegrity`]), then the
+/// for every keyset kind), which must still be disabled and named the
+/// plan's `prior_name` (inferred: the request found it so at that
+/// revision, so another status or name at it is a data-integrity error,
+/// [`ApprovalError::PlanIntegrity`], as a grant's or a binding's `prior`
+/// that is not the stored row's), then the
 /// compare-and-set to the plan's name and `enabled` and its event, as the
 /// request's would have been (`trust_keyset.enable`, or
 /// `trust_keyset.update` with a new name), the requester its actor (D26). A
@@ -1150,7 +1152,7 @@ async fn approve_keyset_enable(
         locked.expected_revision,
     )
     .await?;
-    if stored.status != Status::Disabled {
+    if stored.status != Status::Disabled || stored.name != plan.prior_name {
         return Err(ApprovalError::PlanIntegrity);
     }
     let changes = TrustKeysetChanges {

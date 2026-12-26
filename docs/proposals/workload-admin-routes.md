@@ -51,8 +51,8 @@ workload/service/source/binding/grant", tasks:533) for the objects that
 have no served route yet. The explicit roles, the trust sources and the
 keyset versions are served already (S4-2, S4-3, S5d) and are not
 replanned. Out of scope: the M1b part of T13.8, the keyset parent's create
-and update (no writer, no kind; `service/src/admin_http/mod.rs`:88-100),
-the tenant-scope egress read (a small follow-up: it keeps its own class,
+and update (then with no writer and no kind; since served apart from this
+plan, `/admin/v1/tenants/{tenant}/keysets`, T11.9), the tenant-scope egress read (a small follow-up: it keeps its own class,
 the tenant's `trust_admin` or `auditor`, public-api §7.1, and reuses the
 lookup helper S10a-5 adds for the tenant read, OQ-WR-6), import and
 export (T10.5), and S9c.
