@@ -77,7 +77,10 @@
 //!
 //! **Overlap.** `security::a22_tls_write_refusals` refuses every write
 //! route, these included, to a role-less, an auditor and a revoked
-//! operator, one seeded target each; `security::a48_grants_tls` refuses
+//! operator, one seeded target each, and
+//! (`a22_neg_each_write_route_is_one_403_for_a_usable_credential_without_its_role_over_tls`)
+//! a tenant's `trust_admin` on every instance route and on another tenant's
+//! path; `security::a48_grants_tls` refuses
 //! `ten_b`'s `trust_admin` the chain's steps on `ten_a`'s path;
 //! `security::a48_chain_workload` refuses the built operator's resource
 //! server and assignment creates to a tenant's `trust_admin`. These tests

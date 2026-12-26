@@ -19,21 +19,19 @@
 //! whole database is as before it (`security::ledger`); an applied write
 //! changes exactly the tables it names.
 //!
-//! **What the approve rechecks.** A pending `service_grant_audience_add`
-//! plan carries the stored assignment with its revision, and a pending
-//! `service_grant_create` plan the stored resource servers; the approve
-//! reads them again under their locks. So a disabled assignment refuses
-//! both approves (409 `not_approvable`), writing nothing and leaving the
-//! operation pending; once the assignment is enabled again, the audience
-//! add's approve stays refused (the plan's assignment revision moved: the
-//! approver approves only what it read), while the grant create's applies
-//! (its audience row is checked against the assignment as it is then).
+//! **The approve's outcomes.** A disabled assignment refuses the approve of
+//! a pending `service_grant_audience_add` and of a pending
+//! `service_grant_create` (409 `not_approvable`), writing nothing and
+//! leaving the operation pending. Once the assignment is enabled again, the
+//! audience add's approve stays refused, while the grant create's applies.
 //!
 //! **Not covered.** The race of an approve with a concurrent disable (the
 //! `0010` guard's `FOR SHARE` lock: the service tests,
 //! `service/tests/schema_assignment_write_guard.rs`); a resource server
 //! disabled behind an enabled assignment (a dormant reference the live
-//! check denies, IR-081: A31's M2 stage); single-actor mode.
+//! check denies, IR-081: A31's M2 stage); a delegation grant create's
+//! pending operation and its approve (only its refusal, gate on); single-actor
+//! mode.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -207,8 +205,9 @@ const CREATE_APPROVED: [&str; 6] = [
 /// `not_approvable` and writes nothing (every table and the audit chain
 /// head as before: no grant change, no approve event, the operation not
 /// consumed); each operation reads pending at revision 1 as the 202 gave
-/// it, and the grant reads as before. A new audience add of `rs_b` is now
-/// refused before it is queued: 409 `conflict`, the same bytes as naming
+/// it, and the grant reads as before. A new audience add, grant create and
+/// delegation grant create naming `rs_b` are now refused before they are
+/// queued: each 409 `conflict`, the same bytes as an add naming
 /// [`MISSING`], nothing written. Once `adm_first` enables the assignment
 /// again (revision 3), the audience add's approve is still 409
 /// `not_approvable`, nothing written (its plan pins revision 1), and its
@@ -235,6 +234,15 @@ async fn a43_neg_a_pending_grant_write_whose_assignment_is_disabled_is_never_app
             audience_add(&target, MISSING, 1, true),
             "a new add of a missing ID".to_owned(),
         ),
+        (
+            send(
+                "POST",
+                &uri(GRANTS, "ten_b", &[]),
+                &grant_body("a43-late", &x.principal_b, &[&x.grant_b.1], &[&x.rs_b]),
+            ),
+            "a new grant create naming rs_b".to_owned(),
+        ),
+        delegation(&x, &x.rs_b),
     ];
     assert_one_refusal(&stage, &[TRUST_B], &requests, "conflict").await;
 

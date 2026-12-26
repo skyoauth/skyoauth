@@ -169,9 +169,9 @@
 //!   insert with a concurrent disable (the `FOR SHARE` lock, and `40001`
 //!   under REPEATABLE READ or SERIALIZABLE), a disabled resource server
 //!   behind an enabled assignment (a dormant reference that the live check
-//!   denies, IR-081: A31's M2 stage), and replica mode. Neither here nor
-//!   there: a delegation grant naming an audience of a disabled assignment
-//!   (the guard is per audience row, whatever the grant's mode). An
+//!   denies, IR-081: A31's M2 stage), and replica mode. A delegation grant
+//!   naming an audience of a disabled assignment is refused over the served
+//!   routes ([`super::a43_wire_recheck`]), not at the registry here. An
 //!   assignment cannot be removed (`0006` rejects its `DELETE`), and the
 //!   registry has no superseded assignment.
 //! - **Who may assign.** The registry authorizes nobody (`registry` "Not
@@ -194,12 +194,13 @@
 //! server's ID: only an instance `security_admin` registers, assigns or
 //! changes it, and a tenant's `trust_admin` (of the owning tenant or
 //! another) cannot self-assign, shadow, re-register, change or disable an
-//! audience or an assignment, at the library writers and over the served
-//! routes, one answer for existing and missing targets (T14.1); one
+//! audience or an assignment (at the library writers: the creates and the
+//! assignment update; over the served routes: every such write), one answer for existing and missing targets (T14.1); one
 //! resource server per exact audience and one assignment per tenant and
 //! audience, also under concurrency; a tenant's service identity and its
-//! direct and delegation grants name only audiences with an enabled
-//! same-tenant assignment, at the registry and over the served routes,
+//! direct and delegation grants are refused a write that adds an audience
+//! unless it has an enabled same-tenant assignment (at the registry, and
+//! over the served routes),
 //! another tenant's audience being the answer of a missing one, with the
 //! gate on refused before an operation is stored, and an approve refused
 //! when the assignment was disabled after the request (T14.2, IR-080); and
