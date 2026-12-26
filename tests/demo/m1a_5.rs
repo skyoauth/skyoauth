@@ -80,7 +80,7 @@
 //! registry's, or if the workstation accepts another instance, an expired
 //! challenge or another key's signature.
 //!
-//! //! It does not show the consumed-challenge check: the refusal of the
+//! It does not show the consumed-challenge check: the refusal of the
 //! replayed `restore` is `not_restorable`, the one code of every reason, so
 //! a service that dropped that check alone gives the same reply at the
 //! wire (the mutant survives here by design); the A32 test
@@ -90,8 +90,9 @@
 //! seeds of the committed test keys are refused in the transcript by
 //! `Secrets::for_database`; `M` and the two signatures, read back from the
 //! files, are registered here ([`Secrets::add`]), so a slip of any of them
-//! fails the run, and no output or error output of a run holds one
-//! ([`Held::check`]). No record holds a path or a time of the machine: the
+//! into the transcript fails the run. Neither output of `issue-challenge`,
+//! or of a later socket or offline command, holds a value held by then, `M`
+//! and a run's own signature included ([`Held::check`]). No record holds a path or a time of the machine: the
 //! times are the fixed clock's ([`T0`]).
 //!
 //! Every ID comes from seeded generators, so two runs give the same
@@ -100,8 +101,9 @@
 //! ([`the_transcript_matches_its_golden`]) compares with
 //! `tests/demo/golden/m1a/m1a-5.jsonl` (`runner::finish`).
 //!
-//! Not shown: the socket's JSON lines (the `service` tests of the local
-//! transport assert them); a hardware signer; the macOS and Windows legs of
+//! Not shown: the socket's JSON lines
+//! (`harness::local_transport_wire::the_golden_exchange_is_the_services`
+//! pins their bytes); a hardware signer; the macOS and Windows legs of
 //! A64; the bootstrap half of A32 (M1a-6 shows a closed bootstrap); and a
 //! challenge issued for another instance, which the service never issues
 //! (`a32_neg_a_restore_must_be_the_one_its_challenge_names`).
@@ -355,27 +357,25 @@ async fn journey(installation: &mut Installation) -> (Transcript, Held) {
     let challenge_file = installation.file_path("challenge");
     let pool = installation.pool().clone();
     let bootstrapped_head = audit_head(&pool).await;
-    let printed = succeeded(
+    let run = installation.local_run(
         "issue-challenge",
-        held.check(installation.local_run(
-            "issue-challenge",
-            &[
-                "--credential-spki",
-                &replacement_key,
-                "--trust-anchor",
-                anchor,
-                "--new-recovery-key",
-                &rotated.public,
-                "--out",
-                &challenge_file,
-            ],
-        )),
+        &[
+            "--credential-spki",
+            &replacement_key,
+            "--trust-anchor",
+            anchor,
+            "--new-recovery-key",
+            &rotated.public,
+            "--out",
+            &challenge_file,
+        ],
     );
     let line = fs::read(&challenge_file).unwrap();
     let Ok(Reply::Issued(issued)) = parse_reply(Op::IssueChallenge, &line) else {
         panic!("--out is not an issue_challenge reply");
     };
     held.0.push(("M", hex(&issued.challenge)));
+    let printed = succeeded("issue-challenge", held.check(run));
     let challenge = parse_challenge(&issued.challenge)
         .unwrap_or_else(|err| panic!("the issued M does not parse: {err:?}"));
     let plan = challenge.plan().clone();
@@ -470,7 +470,13 @@ async fn journey(installation: &mut Installation) -> (Transcript, Held) {
         ),
     ] {
         t.command(format!("operator verify-challenge: {command}"));
-        let stderr = refused(what, held.check(verify(instance, at)), code);
+        let run = held.check(verify(instance, at));
+        assert!(
+            run.1.ends_with(&format!("result: refused ({code})\n")),
+            "{what}: {}",
+            run.1
+        );
+        let stderr = refused(what, run, code);
         t.output(&error_lines(&stderr));
     }
 
@@ -481,33 +487,31 @@ async fn journey(installation: &mut Installation) -> (Transcript, Held) {
     let mut sign = |key: &TestKey, name: &str| {
         let seed_file = installation.seed_file(&format!("{name}.seed"), &key.seed);
         let out = installation.file_path(name);
-        let printed = succeeded(
+        let run = installation.offline(&[
             "sign",
-            held.check(installation.offline(&[
-                "sign",
-                "--challenge",
-                &challenge_file,
-                "--seed-file",
-                &seed_file,
-                "--out",
-                &out,
-                "--instance-id",
-                &instance_id,
-                "--epoch",
-                "1",
-                "--replacement-identity",
-                &replacement,
-                "--trust-anchor",
-                anchor,
-                "--new-recovery-key",
-                &rotated.public,
-                "--now",
-                &now_text,
-            ])),
-        );
+            "--challenge",
+            &challenge_file,
+            "--seed-file",
+            &seed_file,
+            "--out",
+            &out,
+            "--instance-id",
+            &instance_id,
+            "--epoch",
+            "1",
+            "--replacement-identity",
+            &replacement,
+            "--trust-anchor",
+            anchor,
+            "--new-recovery-key",
+            &rotated.public,
+            "--now",
+            &now_text,
+        ]);
         let (operation_id, signature) = response(&out);
         assert_eq!(operation_id, issued.operation_id, "{name}");
         held.0.push(("a signature", signature.clone()));
+        let printed = succeeded("sign", held.check(run));
         (out, signature, printed)
     };
     t.command("operator sign --challenge challenge --seed-file SEED --out response (the same checks' flags)");
@@ -569,13 +573,14 @@ async fn journey(installation: &mut Installation) -> (Transcript, Held) {
         ],
     );
     let mut lines: Vec<String> = printed.lines().map(str::to_owned).collect();
-    lines.push(unauthenticated(
+    lines.push(unchanged_line(&pool, "the preview", &before).await);
+    t.output(&lines);
+    t.command("operator remote status, as the replacement's key");
+    t.output(&[unauthenticated(
         installation,
         "the replacement's key",
         REPLACEMENT,
-    ));
-    lines.push(unchanged_line(&pool, "the preview", &before).await);
-    t.output(&lines);
+    )]);
 
     // 6. The registry verifies.
     t.caption("The registry verifies: the same challenge signed by another key restores nothing");
@@ -686,12 +691,13 @@ async fn journey(installation: &mut Installation) -> (Transcript, Held) {
     );
     let mut lines = error_lines(&stderr);
     lines.push(unchanged_line(&pool, "the replayed restore", &before).await);
-    lines.push(authenticated(
+    t.output(&lines);
+    t.command("operator remote status, as the replacement's key");
+    t.output(&[authenticated(
         installation,
         "the replacement's key",
         REPLACEMENT,
-    ));
-    t.output(&lines);
+    )]);
     t.note("not_restorable is one code for every reason: a bad signature, a consumed, expired or unknown challenge");
 
     // 9. The status.
