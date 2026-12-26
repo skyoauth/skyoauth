@@ -350,6 +350,7 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 08:30: #526 (7b737e6) and #527 (keyset CLI, A3) merged: keyset parent work complete. Follow-up: operator help wording (args.rs not_found, approve tenant kinds). A64 harness branch 4c9a664 in review.
 - 12-26 10:15: #528 merged (4ebae24). #529 (A64 harness) open; second vicaya-fix round (0267eb1) signed, waiting for CI.
+- 12-26 11:30: #529 merged (f1dbac2): A64 harness; A64 stays planned (14 partial tests). TEST asked to list what blocks the 8 planned M1a stages, then do the unblocked ones.
 
 ## Environment facts
 
