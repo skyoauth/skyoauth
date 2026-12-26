@@ -612,6 +612,31 @@ slice 1a)
     the user (OQ-WR-10 of `docs/proposals/workload-admin-routes.md`,
     open). The routes are served (S10a-8 for bindings, S10a-9 for grants;
     public-api section 7.1 and API-163).
+  - *Keyset parent writes* (T11.9; the lead's rulings on A1 and A2): a
+    keyset create, enabled or disabled, and the re-enable of a disabled
+    keyset (renamed in the same write or not) are gated as widening
+    writes; a rename, a disable, a rename with a disable and an update
+    that changes nothing never are, and apply directly with outcome
+    `success`, without the acknowledgement and with no policy row. A gated
+    one is a tenant operation requested by the tenant's `trust_admin`: one
+    that is not single-actor is pending as `trust_keyset_create` (its plan
+    the new keyset's ID, name and status) or `trust_keyset_enable` (its
+    plan the keyset's ID, the requested name and the stored name it
+    replaces) until a distinct instance `security_admin` approves it at
+    `/admin/v1/tenants/{tenant}/operations/{operation}/approve` (IR-054),
+    which reads the tenant row `FOR SHARE` (a disabled one refuses it and
+    leaves it pending), then for a re-enable the keyset at the operation's
+    revision (one moved since refuses it). With the setting off it applies
+    with outcome `success_widening`, and single-actor with
+    `success_single_actor` (`service/src/trust/keyset_parent.rs`). In a
+    disabled tenant only a disable-only update (the status `disabled`, the
+    name the stored one) applies; a create, a re-enable and any other
+    update are refused, at the request and at the approve. Nothing reads
+    a keyset's status yet: a version or trust source write does not check
+    it, and the M2 verifier (T24.2) MUST treat a disabled parent's keys as
+    unusable (the lead's ruling). The routes are served
+    (`/admin/v1/tenants/{tenant}/keysets` and
+    `/admin/v1/tenants/{tenant}/keysets/{keyset}`; public-api section 7.1).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,

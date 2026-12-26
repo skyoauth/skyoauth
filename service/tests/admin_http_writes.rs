@@ -1161,6 +1161,10 @@ async fn every_write_route_needs_a_usable_credential() {
             .to_string()
         } else if route.ends_with("/versions/{version}") {
             r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+        } else if route.ends_with("/keysets") {
+            r#"{"name":"k","status":"enabled","acknowledge_widening":true}"#.to_owned()
+        } else if route.ends_with("/keysets/{keyset}") {
+            r#"{"name":"k","status":"disabled","expected_revision":1}"#.to_owned()
         } else if route.ends_with("/trust-sources") || route.ends_with("/trust-sources/{source}") {
             let mut source = json!({
                 "name": "keys", "exact_issuer": "https://issuer.example",
@@ -1338,7 +1342,7 @@ async fn every_write_route_needs_a_usable_credential() {
                     || BINDING_READ_ROUTES.contains(&route)
                     || GRANT_READ_ROUTES.contains(&route))
             {
-                // The keyset versions path, the trust source paths and the
+                // The keyset and keyset version paths, the trust source paths and the
                 // principal, service identity, principal binding and
                 // service grant paths are also reads, which an instance
                 // `security_admin` without the tenant's `trust_admin` may

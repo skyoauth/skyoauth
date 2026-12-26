@@ -639,12 +639,11 @@ use serde::de::DeserializeOwned;
 use sqlx::{Postgres, Row, Transaction, types::Json};
 use url::Url;
 
-use super::keyset::TENANT_ENABLED;
 use super::write::{
     GatedWriteError, Mode, WriteError, append_flagged_use, authorize_gated_requester,
     authorize_trust_admin, authorize_widening_write, in_savepoint, lock_policy_shared,
-    read_algorithm_policy, read_available_algorithm_policy, require_acknowledged,
-    require_read_committed, widening_mode,
+    lock_tenant_enabled, read_algorithm_policy, read_available_algorithm_policy,
+    require_acknowledged, require_read_committed, widening_mode,
 };
 use crate::algorithm_enforcement::{TRUST_SOURCE_FLAGGED, warn_flagged, warn_refused};
 use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
@@ -1822,27 +1821,11 @@ async fn submit_create_steps(
     }
 }
 
-/// The tenant row of `tenant_id` `FOR SHARE` (the statement of
-/// [`crate::trust::keyset`]'s tenant check), held until the transaction
-/// ends once the write succeeds: whether the tenant is enabled. A tenant
-/// that does not exist is [`RegistryError::NotFound`], which the
-/// authorization before it makes unreachable at a request (a `trust_admin`
-/// binding names an existing tenant) and the `0005` foreign key at an
-/// approval (the operation's tenant exists).
-async fn lock_tenant_enabled(
-    transaction: &mut Transaction<'_, Postgres>,
-    tenant_id: &str,
-) -> Result<bool, SourceWriteError> {
-    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
-        .bind(tenant_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-    Ok(enabled.ok_or(RegistryError::NotFound)?)
-}
-
 /// The tenant check of a widening write (lead ruling, 2026-12-11; see the
 /// module docs, "The gate"): the tenant row `FOR SHARE`
-/// ([`lock_tenant_enabled`]); a disabled tenant is
+/// ([`lock_tenant_enabled`], the statement of [`crate::trust::keyset`]'s
+/// tenant check, held until the transaction ends once the write succeeds);
+/// a disabled tenant is
 /// [`SourceWriteError::TenantDisabled`]. A gated create runs it after the
 /// authorization, the flag and the policy row, before the algorithm names
 /// and the entries; the approval of a pending create, or of a pending
@@ -1853,7 +1836,7 @@ pub(crate) async fn require_enabled_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
 ) -> Result<(), SourceWriteError> {
-    if lock_tenant_enabled(transaction, tenant_id).await? {
+    if lock_tenant_enabled::<SourceWriteError>(transaction, tenant_id).await? {
         Ok(())
     } else {
         Err(SourceWriteError::TenantDisabled)
@@ -2398,7 +2381,7 @@ async fn submit_update_steps(
             // the source row's revision under `FOR NO KEY UPDATE`; then the
             // status and the revision alone. Nothing else of the row is read
             // before the write; its returned row is read for the answer only.
-            lock_tenant_enabled(transaction, tenant_id).await?;
+            lock_tenant_enabled::<SourceWriteError>(transaction, tenant_id).await?;
             lock_source_revision(transaction, tenant_id, id, expected_revision).await?;
             let row: TrustSourceText = sqlx::query_as(DISABLE_SOURCE)
                 .bind(tenant_id)
@@ -2438,7 +2421,8 @@ async fn submit_update_steps(
             // stored row decides the class, and one lock order holds
             // whatever it is. Only a widening update is refused for a
             // disabled tenant, below; a disable-only one never is.
-            let tenant_enabled = lock_tenant_enabled(transaction, tenant_id).await?;
+            let tenant_enabled =
+                lock_tenant_enabled::<SourceWriteError>(transaction, tenant_id).await?;
             let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
             let equal = proof_bounds_equal(transaction, &stored, &changes.proof_bounds).await?;
             let mode = match classify_source_update(&stored, changes, equal) {
@@ -2505,6 +2489,7 @@ async fn submit_update_steps(
 mod tests {
     use super::*;
     use crate::persistence::registry::{AssertionProfile, ReplayMode, TrustSourceKind};
+    use crate::trust::write::TENANT_ENABLED;
 
     fn check(member: &'static str, value: &str) -> Result<(), SourceWriteError> {
         let purpose = EgressPurpose::OidcDiscovery;

@@ -6,8 +6,9 @@
 //! Each authorizes the tenant's `trust_admin`, checks the expected revision
 //! of an update, writes the row with the registry's crate-private writers
 //! and appends its audit event, or queues a pending operation for a
-//! distinct instance `security_admin` to approve. No route and no command
-//! calls them yet.
+//! distinct instance `security_admin` to approve. The admin API's keyset
+//! routes call them (`POST` and `PATCH` of `/admin/v1/tenants/{tenant}/keysets`
+//! and `.../keysets/{keyset}`); no command does yet.
 //!
 //! # The gate
 //!
@@ -24,8 +25,10 @@
 //!   and its revision checked, never from the caller's word. A re-enable
 //!   (a disabled keyset made enabled, renamed in the same write or not)
 //!   widens and is gated as a create is: a pending `trust_keyset_enable`
-//!   operation at the stored revision, whose plan holds the keyset's ID and
-//!   the name the request asks for. Every other update applies at once
+//!   operation at the stored revision, whose plan holds the keyset's ID,
+//!   the name the request asks for and the stored name it replaces (the
+//!   approve refuses a plan whose prior name is no longer the row's, as a
+//!   grant's or a binding's). Every other update applies at once
 //!   with the outcome `success`, and `acknowledge_widening` is not read: a
 //!   rename (of an enabled or a disabled keyset), a disable, a rename and a
 //!   disable together, and an update of an enabled keyset that changes
@@ -112,10 +115,10 @@
 
 use sqlx::{Postgres, Transaction};
 
-use super::keyset::{KeysetWriteError, TENANT_ENABLED, require_enabled_tenant};
+use super::keyset::{KeysetWriteError, require_enabled_tenant};
 use super::write::{
     Mode, authorize_gated_requester, authorize_widening_write, in_savepoint, lock_policy_shared,
-    require_acknowledged, require_read_committed, widening_mode,
+    lock_tenant_enabled, require_acknowledged, require_read_committed, widening_mode,
 };
 use crate::operation::{
     Gated, OUTCOME_SUCCESS, OperationKind, PendingRequest, Requester, Submission, UnstampedEvent,
@@ -256,21 +259,6 @@ async fn append_keyset_event(
     let event = event.stamp(submission.event_id, submission.now, outcome);
     append_audit_event(transaction, &event).await?;
     Ok(())
-}
-
-/// The tenant row of `tenant_id` `FOR SHARE` (the statement of the keyset
-/// version writes): whether the tenant is enabled. A tenant that does not
-/// exist is [`RegistryError::NotFound`], which the authorization before it
-/// makes unreachable.
-async fn lock_tenant_enabled(
-    transaction: &mut Transaction<'_, Postgres>,
-    tenant_id: &str,
-) -> Result<bool, KeysetWriteError> {
-    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
-        .bind(tenant_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-    Ok(enabled.ok_or(RegistryError::NotFound)?)
 }
 
 /// The keyset `id` of `tenant_id`, every column, `FOR NO KEY UPDATE`: a
@@ -469,7 +457,7 @@ async fn update_keyset_steps(
     // update: only the stored row decides the class, and one lock order
     // holds whatever it is.
     let policy = lock_policy_shared::<KeysetWriteError>(transaction).await?;
-    let tenant_enabled = lock_tenant_enabled(transaction, tenant_id).await?;
+    let tenant_enabled = lock_tenant_enabled::<KeysetWriteError>(transaction, tenant_id).await?;
     let stored = lock_keyset_row(transaction, tenant_id, id, expected_revision).await?;
     let mode = match update_class(&stored, changes) {
         UpdateClass::Reenable => {
@@ -506,6 +494,7 @@ async fn update_keyset_steps(
                 requester_credential_id: requester.credential_id.clone(),
                 keyset_id: stored.id.clone(),
                 name: changes.name.clone(),
+                prior_name: stored.name.clone(),
             };
             let request = PendingRequest {
                 kind: OperationKind::TrustKeysetEnable,
@@ -658,7 +647,8 @@ mod tests {
             refused(None, &long_name, Checks::All),
             Some("trust_keyset_name_octet_length_check")
         );
-        // The empty name sorts before its other checks.
+        // The first refusal by constraint name wins: the ID's length check
+        // sorts before the empty name's `trust_keyset_name_check`.
         assert_eq!(
             refused(Some(&long_id), "", Checks::All),
             Some("trust_keyset_id_octet_length_check")

@@ -10,7 +10,11 @@
 //! moved revision and for a name taken since the request. `single_actor_mode`,
 //! a missing acknowledgement, another tenant's keyset, the audit events and
 //! their outcomes, the admin API's approve route rendering the keyset, and
-//! the runtime role.
+//! the runtime role. Then (A2) the isolation check, a missing policy row,
+//! the order of the acknowledgement and the tenant's status, the lock order
+//! (the tenant row before the keyset row), a re-enable plan's
+//! `prior_name`, and the admin API's keyset routes
+//! (`/admin/v1/tenants/{tenant}/keysets` and `.../keysets/{keyset}`).
 //!
 //! Every helper commits the outer transaction even when the call returned
 //! an error, so each refusal also shows that the call's savepoint left
@@ -57,7 +61,7 @@ use skyoauth_service::{
     },
     trust::{KeysetWriteError, submit_create_keyset, submit_update_keyset},
 };
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Postgres, Transaction};
 use tower::ServiceExt;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
@@ -792,9 +796,9 @@ async fn only_a_re_enable_is_gated_among_the_updates() {
 
     // A re-enable, of `ks_off` as seeded and of `ks_on` disabled above,
     // renamed or not.
-    for (op_id, id, revision, name) in [
-        ("op_e1", "ks_off", 1, "keyset-off"),
-        ("op_e2", "ks_on", 7, "keyset-on-enabled"),
+    for (op_id, id, revision, name, prior_name) in [
+        ("op_e1", "ks_off", 1, "keyset-off", "keyset-off"),
+        ("op_e2", "ks_on", 7, "keyset-on-enabled", "keyset-on-again"),
     ] {
         let before = snapshot(&pool).await;
         refused(
@@ -838,6 +842,7 @@ async fn only_a_re_enable_is_gated_among_the_updates() {
                     "requester_credential_id": "crd_adm_trust",
                     "keyset_id": id,
                     "name": name,
+                    "prior_name": prior_name,
                 }),
                 "pending".into(),
             )
@@ -1562,6 +1567,624 @@ async fn the_approve_route_answers_the_keyset_of_each_new_kind() {
     assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
     assert_eq!(body, json!({"error": "not_approvable"}));
     assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A pending re-enable's plan records the stored name it replaces
+/// (`prior_name`); a row at the operation's revision whose name is not that
+/// one (written by hand with the revision trigger lifted: every writer
+/// advances the revision, which the approve's revision check refuses first)
+/// is `PlanIntegrity` at the approve, and nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_approval_refuses_a_re_enable_whose_prior_name_moved_at_its_revision() {
+    let (db, pool) = seeded().await;
+    let op = pending(
+        update(
+            &pool,
+            KEY_TRUST,
+            "op_pn",
+            true,
+            ("ten_a", "ks_off", 1),
+            "keyset-off-new",
+            Status::Enabled,
+        )
+        .await,
+    );
+    assert_eq!(
+        operation(&pool, "op_pn").await.4["prior_name"],
+        json!("keyset-off")
+    );
+    // The `0004` revision trigger makes this state unreachable to any
+    // writer; it is lifted here only to show the approve's own check.
+    sqlx::raw_sql(
+        "ALTER TABLE trust_keyset DISABLE TRIGGER trust_keyset_revision; \
+         UPDATE trust_keyset SET name = 'keyset-off-by-hand' WHERE id = 'ks_off'; \
+         ALTER TABLE trust_keyset ENABLE TRIGGER trust_keyset_revision",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    refused(approve(&pool, KEY_SEC, &op, 1).await, "PlanIntegrity");
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(
+        stored(&pool, "ks_off").await,
+        stored_as("ten_a", "keyset-off-by-hand", "disabled", 1)
+    );
+    db.drop([pool]).await;
+}
+
+/// [`submit_create_keyset`] or [`submit_update_keyset`] (`write`) in a
+/// transaction at `level`, committed either way.
+async fn at_level(pool: &PgPool, level: &str, write: &str) -> Written {
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "SET TRANSACTION ISOLATION LEVEL {level}"
+    )))
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    let event_id = format!("evt_iso_{write}");
+    let submission = submission(KEY_TRUST, "op_iso", &event_id, true);
+    let result = if write == "create" {
+        let new = new_keyset("ten_a", "ks_iso", "keyset-iso", Status::Enabled);
+        submit_create_keyset(&mut transaction, &submission, &new).await
+    } else {
+        let changes = TrustKeysetChanges {
+            name: "keyset-on".into(),
+            status: Status::Disabled,
+        };
+        submit_update_keyset(&mut transaction, &submission, "ten_a", "ks_on", 1, &changes).await
+    };
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// Both writes run only at `READ COMMITTED`: a create and an update (a
+/// disable, which nothing gates) in a `REPEATABLE READ` or `SERIALIZABLE`
+/// transaction are `UnsupportedIsolation`, with the gate off so that each
+/// would otherwise apply, and write nothing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_keyset_write_runs_only_at_read_committed() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, false, false).await;
+    let before = snapshot(&pool).await;
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        for write in ["create", "update"] {
+            refused(at_level(&pool, level, write).await, "UnsupportedIsolation");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    // At `READ COMMITTED` both apply.
+    for write in ["create", "update"] {
+        applied(at_level(&pool, "READ COMMITTED", write).await);
+    }
+    db.drop([pool]).await;
+}
+
+/// With no policy row (a state bootstrap never leaves; written by hand), a
+/// create, enabled or disabled, and a re-enable, renamed or not, are
+/// `PolicyUnavailable` and write nothing; the updates that never read the
+/// gate, a rename, a disable and a rename of a disabled keyset, still apply
+/// with the outcome `success`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn without_a_policy_row_only_the_updates_that_do_not_widen_apply() {
+    let (db, pool) = seeded().await;
+    sqlx::raw_sql(
+        "ALTER TABLE instance_security_policy \
+           DISABLE TRIGGER instance_security_policy_no_delete; \
+         DELETE FROM instance_security_policy",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    for status in [Status::Enabled, Status::Disabled] {
+        let new = new_keyset("ten_a", "ks_np", "keyset-np", status);
+        refused(
+            create(&pool, KEY_TRUST, "op_np", true, &new).await,
+            "PolicyUnavailable",
+        );
+    }
+    for name in ["keyset-off", "keyset-off-renamed"] {
+        refused(
+            update(
+                &pool,
+                KEY_TRUST,
+                "op_np",
+                true,
+                ("ten_a", "ks_off", 1),
+                name,
+                Status::Enabled,
+            )
+            .await,
+            "PolicyUnavailable",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    for (n, (id, revision, name, status, action)) in [
+        (
+            "ks_on",
+            1,
+            "keyset-on-renamed",
+            Status::Enabled,
+            "trust_keyset.update",
+        ),
+        (
+            "ks_on",
+            2,
+            "keyset-on-renamed",
+            Status::Disabled,
+            "trust_keyset.disable",
+        ),
+        (
+            "ks_off",
+            1,
+            "keyset-off-renamed",
+            Status::Disabled,
+            "trust_keyset.update",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op = format!("op_np_d{n}");
+        let keyset = applied(
+            update(
+                &pool,
+                KEY_TRUST,
+                &op,
+                false,
+                ("ten_a", id, revision),
+                name,
+                status,
+            )
+            .await,
+        );
+        assert_eq!(row(&keyset), ("ten_a", name, status, revision + 1), "{op}");
+        assert_eq!(
+            last_event(&pool).await,
+            event(
+                &format!("evt_{op}"),
+                "adm_trust",
+                action,
+                id,
+                (Some(revision), Some(revision + 1)),
+                "success"
+            ),
+            "{op}"
+        );
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// In a disabled tenant an unacknowledged re-enable, renamed or not, is
+/// `WideningNotAcknowledged`, not `TenantDisabled`: the acknowledgement is
+/// checked before the tenant's status, as a create's is, so the refusal
+/// says what the request lacks whatever the tenant. Acknowledged, it is
+/// `TenantDisabled`. Gate on or off; nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_unacknowledged_re_enable_in_a_disabled_tenant_is_not_acknowledged() {
+    let (db, pool) = seeded().await;
+    set_tenant(&pool, "ten_a", "disabled").await;
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        let before = snapshot(&pool).await;
+        for name in ["keyset-off", "keyset-off-renamed"] {
+            for (ack, expected) in [(false, "WideningNotAcknowledged"), (true, "TenantDisabled")] {
+                refused(
+                    update(
+                        &pool,
+                        KEY_TRUST,
+                        "op_ue",
+                        ack,
+                        ("ten_a", "ks_off", 1),
+                        name,
+                        Status::Enabled,
+                    )
+                    .await,
+                    expected,
+                );
+            }
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    db.drop([pool]).await;
+}
+
+async fn backend_pid(transaction: &mut Transaction<'_, Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **transaction)
+        .await
+        .unwrap()
+}
+
+/// Waits, up to ten seconds, until the backend `blocked` waits for a lock
+/// that the backend `holder` holds. A local copy of the helper of
+/// `admin_principal_binding.rs` (`common/mod.rs` does not share one).
+async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(holder)
+                .bind(blocked)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the update never waited for the holder");
+}
+
+/// The statement the backend `pid` runs.
+async fn running(pool: &PgPool, pid: i32) -> String {
+    sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// [`submit_update_keyset`] of `ks_on` at `revision` to `name`, enabled, in
+/// `transaction` (whose backend the caller knows), committed either way; a
+/// task, so the caller can watch it wait.
+fn spawn_rename(
+    mut transaction: Transaction<'static, Postgres>,
+    op: &'static str,
+    event_id: &'static str,
+    revision: i64,
+    name: &'static str,
+) -> tokio::task::JoinHandle<Written> {
+    tokio::spawn(async move {
+        let changes = TrustKeysetChanges {
+            name: name.into(),
+            status: Status::Enabled,
+        };
+        let result = submit_update_keyset(
+            &mut transaction,
+            &submission(KEY_TRUST, op, event_id, false),
+            "ten_a",
+            "ks_on",
+            revision,
+            &changes,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        result
+    })
+}
+
+/// An update takes the tenant row before the keyset row. With a tenant
+/// status write uncommitted, a rename waits in the tenant's `FOR SHARE`
+/// read (`pg_blocking_pids`), and meanwhile another connection takes the
+/// keyset `FOR UPDATE NOWAIT`: the keyset is not locked yet. With the keyset
+/// row held instead, the rename waits on it, and meanwhile the tenant row
+/// is already held: another connection's `FOR UPDATE NOWAIT` of the tenant
+/// fails (`55P03`). Once each holder rolls back, the rename applies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_keyset_update_takes_the_tenant_before_the_keyset() {
+    let (db, pool) = seeded().await;
+
+    // The tenant held: the update waits there, the keyset still free.
+    let mut tenant_tx = pool.begin().await.unwrap();
+    let tenant_pid = backend_pid(&mut tenant_tx).await;
+    sqlx::query(
+        "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
+    )
+    .execute(&mut *tenant_tx)
+    .await
+    .unwrap();
+    let mut update_tx = pool.begin().await.unwrap();
+    let update_pid = backend_pid(&mut update_tx).await;
+    let waiting = spawn_rename(update_tx, "op_l1", "evt_op_l1", 1, "keyset-on-l1");
+    wait_until_blocked(&pool, update_pid, tenant_pid).await;
+    let statement = running(&pool, update_pid).await;
+    assert!(
+        statement.contains("FROM tenant") && statement.contains("FOR SHARE"),
+        "{statement}"
+    );
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM trust_keyset WHERE id = 'ks_on' FOR UPDATE NOWAIT")
+        .execute(&mut *other)
+        .await
+        .unwrap_or_else(|err| panic!("the keyset is locked already: {err:?}"));
+    other.rollback().await.unwrap();
+    assert!(!waiting.is_finished());
+    tenant_tx.rollback().await.unwrap();
+    let keyset = applied(waiting.await.unwrap());
+    assert_eq!(row(&keyset), ("ten_a", "keyset-on-l1", Status::Enabled, 2));
+
+    // The keyset held: the update waits there, the tenant already held.
+    let mut keyset_tx = pool.begin().await.unwrap();
+    let keyset_pid = backend_pid(&mut keyset_tx).await;
+    sqlx::query("SELECT 1 FROM trust_keyset WHERE id = 'ks_on' FOR UPDATE")
+        .execute(&mut *keyset_tx)
+        .await
+        .unwrap();
+    let mut update_tx = pool.begin().await.unwrap();
+    let update_pid = backend_pid(&mut update_tx).await;
+    let waiting = spawn_rename(update_tx, "op_l2", "evt_op_l2", 2, "keyset-on-l2");
+    wait_until_blocked(&pool, update_pid, keyset_pid).await;
+    let statement = running(&pool, update_pid).await;
+    assert!(
+        statement.contains("FROM trust_keyset") && statement.contains("FOR NO KEY UPDATE"),
+        "{statement}"
+    );
+    let mut other = pool.begin().await.unwrap();
+    let err = sqlx::query("SELECT 1 FROM tenant WHERE id = 'ten_a' FOR UPDATE NOWAIT")
+        .execute(&mut *other)
+        .await
+        .expect_err("the tenant is not held yet");
+    assert_eq!(
+        err.as_database_error().and_then(|db| db.code()).as_deref(),
+        Some("55P03"),
+        "{err:?}"
+    );
+    other.rollback().await.unwrap();
+    assert!(!waiting.is_finished());
+    keyset_tx.rollback().await.unwrap();
+    let keyset = applied(waiting.await.unwrap());
+    assert_eq!(row(&keyset), ("ten_a", "keyset-on-l2", Status::Enabled, 3));
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The members of a pending answer's operation, its kind and its plan.
+#[track_caller]
+fn pending_answer(status: StatusCode, body: &Value, kind: &str) -> Value {
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    assert_eq!(body["result"], "pending", "{body:?}");
+    let operation = &body["operation"];
+    assert_eq!(operation["tenant_id"], "ten_a");
+    assert_eq!(operation["actor_id"], "adm_trust");
+    assert_eq!(operation["kind"], kind);
+    assert_eq!(operation["outcome"], "pending");
+    serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap()
+}
+
+#[track_caller]
+fn error_answer(answer: (StatusCode, Value), status: StatusCode, error: &str) {
+    assert_eq!(answer.0, status, "{:?}", answer.1);
+    assert_eq!(answer.1, json!({"error": error}));
+}
+
+/// The keyset routes on the router: a create (`POST .../keysets`, 202
+/// pending under the gate, 201 applied without it, its ID generated), an
+/// update (`PATCH .../keysets/{keyset}`, 200 applied for a rename, 202 for
+/// a gated re-enable), the page and the single read, each keyset as the
+/// writes answer it; the refusals of the request layer (an `id` member, a
+/// status-only body: 400) and of the library (422, 403, 404, 409); and a
+/// disabled tenant, whose keysets stay readable and which takes only a
+/// disable-only update.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_keyset_routes_write_and_read_a_tenants_keysets() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let keysets = "/admin/v1/tenants/ten_a/keysets";
+    let post = |key: &'static str, body: Value| {
+        let router = router.clone();
+        async move { send(&router, key, Method::POST, keysets, &body.to_string()).await }
+    };
+    let patch = |key: &'static str, id: &'static str, body: Value| {
+        let router = router.clone();
+        let uri = format!("{keysets}/{id}");
+        async move { send(&router, key, Method::PATCH, &uri, &body.to_string()).await }
+    };
+    let get = |key: &'static str, uri: String| {
+        let router = router.clone();
+        async move { send(&router, key, Method::GET, &uri, "").await }
+    };
+
+    // The request layer and the library's refusals: nothing written.
+    let before = snapshot(&pool).await;
+    let create = json!({"name": "keyset-h", "status": "enabled", "acknowledge_widening": true});
+    for body in [
+        json!({"id": "kset_mine", "name": "keyset-h", "status": "enabled"}),
+        json!({"tenant_id": "ten_a", "name": "keyset-h", "status": "enabled"}),
+        json!({"name": "keyset-h"}),
+    ] {
+        error_answer(
+            post(KEY_TRUST, body).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+    }
+    error_answer(
+        post(KEY_TRUST, json!({"name": "keyset-h", "status": "disabled"})).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "widening_not_acknowledged",
+    );
+    for key in [KEY_TRUST_B, KEY_SEC] {
+        error_answer(
+            post(key, create.clone()).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        );
+    }
+    error_answer(
+        patch(
+            KEY_TRUST,
+            "ks_on",
+            json!({"status": "disabled", "expected_revision": 1}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    );
+    for (id, revision, status, error) in [
+        ("ks_on", 2, StatusCode::CONFLICT, "stale_revision"),
+        ("ks_b", 1, StatusCode::NOT_FOUND, "not_found"),
+        ("ks_none", 1, StatusCode::NOT_FOUND, "not_found"),
+    ] {
+        error_answer(
+            patch(
+                KEY_TRUST,
+                id,
+                json!({"name": "keyset-z", "status": "enabled", "expected_revision": revision}),
+            )
+            .await,
+            status,
+            error,
+        );
+    }
+    error_answer(
+        patch(
+            KEY_TRUST,
+            "ks_on",
+            json!({"name": "keyset-x", "status": "enabled", "expected_revision": 1}),
+        )
+        .await,
+        StatusCode::CONFLICT,
+        "conflict",
+    );
+    error_answer(
+        patch(
+            KEY_TRUST,
+            "ks_off",
+            json!({"name": "keyset-off", "status": "enabled", "expected_revision": 1}),
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "widening_not_acknowledged",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Under the gate: a create and a re-enable are pending.
+    let (status, body) = post(KEY_TRUST, create.clone()).await;
+    let plan = pending_answer(status, &body, "trust_keyset_create");
+    assert_eq!(plan["name"], "keyset-h");
+    assert!(plan["keyset_id"].as_str().unwrap().starts_with("kset_"));
+    let (status, body) = patch(
+        KEY_TRUST,
+        "ks_off",
+        json!({"name": "keyset-off-h", "status": "enabled", "expected_revision": 1,
+               "acknowledge_widening": true}),
+    )
+    .await;
+    let plan = pending_answer(status, &body, "trust_keyset_enable");
+    assert_eq!(
+        (&plan["keyset_id"], &plan["name"], &plan["prior_name"]),
+        (
+            &json!("ks_off"),
+            &json!("keyset-off-h"),
+            &json!("keyset-off")
+        )
+    );
+    assert_eq!(
+        stored(&pool, "ks_off").await,
+        stored_as("ten_a", "keyset-off", "disabled", 1)
+    );
+
+    // Without the gate: a create applies, 201; a rename applies, 200.
+    set_policy(&pool, false, false).await;
+    let (status, body) = post(KEY_TRUST, create.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(body["result"], "applied");
+    let created = body["object"].clone();
+    let created_id = created["id"].as_str().unwrap().to_owned();
+    assert!(created_id.starts_with("kset_"), "{created_id}");
+    assert_eq!(
+        created,
+        json!({"id": created_id, "tenant_id": "ten_a", "name": "keyset-h",
+               "status": "enabled", "revision": 1})
+    );
+    error_answer(
+        post(KEY_TRUST, create.clone()).await,
+        StatusCode::CONFLICT,
+        "conflict",
+    );
+    let (status, body) = patch(
+        KEY_TRUST,
+        "ks_on",
+        json!({"name": "keyset-on-h", "status": "enabled", "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let renamed = json!({"id": "ks_on", "tenant_id": "ten_a", "name": "keyset-on-h",
+                         "status": "enabled", "revision": 2});
+    assert_eq!(body, json!({"result": "applied", "object": renamed}));
+
+    // The reads: by ID byte-wise (`ks_…` before `kset_…`), each keyset as a
+    // write answers it.
+    let off = json!({"id": "ks_off", "tenant_id": "ten_a", "name": "keyset-off",
+                     "status": "disabled", "revision": 1});
+    let x = json!({"id": "ks_x", "tenant_id": "ten_a", "name": "keyset-x",
+                   "status": "enabled", "revision": 1});
+    let (status, body) = get(KEY_TRUST, format!("{keysets}?limit=2")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body,
+        json!({"keysets": [off.clone(), renamed.clone()], "next": "ks_on"})
+    );
+    let (status, body) = get(KEY_OTHER, format!("{keysets}?limit=2&after=ks_on")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body,
+        json!({"keysets": [x.clone(), created.clone()], "next": null})
+    );
+    for (id, expected) in [("ks_on", &renamed), (created_id.as_str(), &created)] {
+        let (status, body) = get(KEY_TRUST, format!("{keysets}/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(&body, expected);
+    }
+    error_answer(
+        get(KEY_TRUST, format!("{keysets}/ks_b")).await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
+    for key in [KEY_TRUST_B, KEY_SEC] {
+        for uri in [keysets.to_owned(), format!("{keysets}/ks_on")] {
+            error_answer(get(key, uri).await, StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
+
+    // A disabled tenant: its keysets stay readable; only a disable-only
+    // update applies.
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let (status, body) = get(KEY_TRUST, format!("{keysets}/ks_x")).await;
+    assert_eq!((status, body), (StatusCode::OK, x.clone()));
+    let (status, body) = get(KEY_TRUST, format!("{keysets}?limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body, json!({"keysets": [off], "next": "ks_off"}));
+    let before = snapshot(&pool).await;
+    error_answer(
+        post(KEY_TRUST, create.clone()).await,
+        StatusCode::CONFLICT,
+        "tenant_disabled",
+    );
+    error_answer(
+        patch(
+            KEY_TRUST,
+            "ks_x",
+            json!({"name": "keyset-x-h", "status": "disabled", "expected_revision": 1}),
+        )
+        .await,
+        StatusCode::CONFLICT,
+        "tenant_disabled",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    let (status, body) = patch(
+        KEY_TRUST,
+        "ks_x",
+        json!({"name": "keyset-x", "status": "disabled", "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["object"]["status"], "disabled");
+    assert_eq!(body["object"]["revision"], 2);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
