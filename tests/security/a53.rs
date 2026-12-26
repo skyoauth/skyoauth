@@ -15,7 +15,9 @@
 //! - **Positive.** `a53_pos_dormant_record_stored_and_read_back`: the
 //!   disabled, `requires_reapproval` record is created, read and listed
 //!   unchanged. This is a round trip through the registry API only, **not**
-//!   the export/import round trip of the row, and nothing restarts.
+//!   the export/import round trip of the row, and nothing restarts (the
+//!   served round trip is `security::a53_wire`'s, and the restart of the
+//!   built server `security::a53_server_start`'s).
 //! - **Negative.** An impersonation grant created enabled
 //!   (`a53_neg_enabled_create_refused`), with its reapproval marker cleared
 //!   (`activation_state = not_required`;
@@ -25,7 +27,9 @@
 //!   (`a53_neg_enabling_patch_refused`) is refused, by the `0009` guard
 //!   that freezes a stored impersonation grant (`Guard`), and changes
 //!   nothing.
-//!   "PATCH" is `update_service_grant`; no HTTP API exists yet. The tests
+//!   "PATCH" here is `update_service_grant`, the library call; the served
+//!   `PATCH` and the list additions of the grant routes, over mutual TLS
+//!   and with each refusal's control, are `security::a53_wire`'s. The tests
 //!   are named after the values they write: they do not claim to settle what
 //!   the row's "approved" means for this record, which the spec does not
 //!   define.

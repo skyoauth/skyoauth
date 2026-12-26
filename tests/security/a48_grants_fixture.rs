@@ -6,9 +6,13 @@
 //! checks of a write's answer, an operation and the audit events. A helper
 //! module with no tests of its own, not a scenario. It is also the stage of
 //! the A43 tests over the served routes ([`super::a43_wire`]), which
-//! provision a second tenant's chain on it.
+//! provision a second tenant's chain on it, and of the A53 tests over the
+//! grant routes (`security::a53_wire`, `security::a53_server_start`); the
+//! second of these points its requests at the built `skyoauth-service`'s
+//! admin listener on the stage's database ([`Stage::serve_at`],
+//! [`Stage::runtime_login_url`]).
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::http::{StatusCode, header};
 use ed25519_dalek::SigningKey;
@@ -67,7 +71,7 @@ const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a48f9";
 
 /// The trust anchors: `client_ca`'s reference also holds the RSA and P-384
 /// CAs of the other leaves; [`APPROVER`] is under the second reference.
-const BUNDLES: &[(&str, &[&str])] = &[
+pub(super) const BUNDLES: &[(&str, &[&str])] = &[
     (
         CLIENT_CA_REF,
         &["client_ca", "client_ca_rsa", "client_ca_p384"],
@@ -109,6 +113,9 @@ pub(super) struct Stage {
     pub(super) pool: PgPool,
     served_pool: PgPool,
     listener: Option<ServedListener>,
+    /// Another admin listener on this database that [`Stage::once`] sends
+    /// to instead of `listener`'s, when set ([`Stage::serve_at`]).
+    remote: Option<SocketAddr>,
     tls: Fixture,
 }
 
@@ -208,6 +215,7 @@ pub(super) async fn stage() -> Stage {
         pool,
         served_pool,
         listener: Some(listener),
+        remote: None,
         tls,
     }
 }
@@ -217,9 +225,12 @@ impl Stage {
         client_config(&self.tls, Some(&Presentation::leaf(leaf)))
     }
 
-    /// The one request over its own connection presenting `leaf`.
+    /// The one request over its own connection presenting `leaf`, to the
+    /// stage's listener or to the one [`Stage::serve_at`] names.
     pub(super) async fn once(&self, leaf: &'static str, request: Request) -> Answer {
-        let address = self.listener.as_ref().expect("a listener").address();
+        let address = self
+            .remote
+            .unwrap_or_else(|| self.listener.as_ref().expect("a listener").address());
         let mut results = exchanges(address, self.config(leaf), vec![request]).await;
         assert_eq!(results.len(), 1, "as {leaf}: {results:?}");
         results
@@ -379,8 +390,29 @@ impl Stage {
         );
     }
 
-    pub(super) async fn finish(mut self) {
+    /// Sends every later request to the admin listener at `address` (one
+    /// serving this stage's database with [`BUNDLES`], such as the built
+    /// server's), or back to the stage's own with `None`.
+    pub(super) fn serve_at(&mut self, address: Option<SocketAddr>) {
+        self.remote = address;
+    }
+
+    /// The URL of this stage's database for a new login of its runtime role,
+    /// a server process's `SKYOAUTH_DATABASE_URL`.
+    pub(super) async fn runtime_login_url(&mut self) -> String {
+        self.db.runtime_login_url().await
+    }
+
+    /// Stops the stage's own listener, so that only a request sent to the
+    /// one [`Stage::serve_at`] names is answered.
+    pub(super) async fn stop_listener(&mut self) {
         self.listener.take().expect("a listener").stop().await;
+    }
+
+    pub(super) async fn finish(mut self) {
+        if let Some(listener) = self.listener.take() {
+            listener.stop().await;
+        }
         self.db.drop([self.pool, self.served_pool]).await;
     }
 }

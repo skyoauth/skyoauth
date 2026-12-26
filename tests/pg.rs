@@ -8,10 +8,11 @@
 //! `demo::redaction` tests) run without it, and the job always sets it. The two binary tests of
 //! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
 //! absolute path of the built `skyoauth-operator`, and fail loudly without
-//! it, and `security::a48_server_start`, `security::a65_server_start`,
-//! `security::a65_served` and `security::a64_remote` also need
-//! `SKYOAUTH_SERVICE_BIN`, the built `skyoauth-service`
-//! (`security::a65_served` and `security::a64_remote` need both variables). Modules come from the layer
+//! it, and `security::a48_server_start`, `security::a53_server_start`,
+//! `security::a64_remote`, `security::a65_server_start` and
+//! `security::a65_served` also need `SKYOAUTH_SERVICE_BIN`, the built
+//! `skyoauth-service` (`security::a64_remote` and `security::a65_served` need
+//! both variables). Modules come from the layer
 //! directories, so a test's full name is module-qualified, for example
 //! `security::a29::a29_neg_binding_on_other_tenants_source`, and its
 //! registry test ID is `nextest:skyoauth-scenarios/pg/<that name>`
@@ -48,11 +49,11 @@
 //! (the unpadded base64url encoder and the RSA JWK builder) is a helper
 //! module of the A65 tests, here and in the `hermetic` target.
 //! `security::tls_fixture`
-//! is a helper module of the A22, A32, A43, A48, A49 and A65 tests over real mutual TLS
+//! is a helper module of the A22, A32, A43, A48, A49, A53 and A65 tests over real mutual TLS
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
 //! `security::a43_wire`, `security::a43_wire_recheck`, `security::a48_tls`,
-//! `security::a48_grants_tls`,
+//! `security::a48_grants_tls`, `security::a53_wire`,
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
@@ -64,8 +65,12 @@
 //! connection, and the comparison of a TLS answer with the oneshot one;
 //! its listener variables and private directory are also the environment
 //! of the built server's starts (`security::a48_server_start`,
-//! `security::a65_server_start`, and through it `security::a65_served` and
-//! `security::a64_remote`).
+//! `security::a53_server_start`, `security::a65_server_start`, and through
+//! it `security::a65_served` and `security::a64_remote`).
+//! `security::a53_server_start` (the same targets as
+//! `security::a48_server_start`, whose start it shares, and
+//! `security::a65_server_start`'s stop) runs on the stage of
+//! `security::a48_grants_fixture`, as `security::a53_wire` does.
 //! `security::a65_server_start` (Linux on x86_64, aarch64 and riscv64
 //! only) starts the built server as `security::a48_server_start` does,
 //! whose start it shares, and is the stage of `security::a65_served` and
@@ -602,6 +607,21 @@ mod security {
     mod a50;
     #[path = "a53.rs"]
     mod a53;
+    // A53 over the served grant routes, over real mutual TLS on the A48
+    // grant stage; and across restarts of the built server: the same targets
+    // as `security::a48_server_start`, whose start it shares.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a53_server_start.rs"]
+    mod a53_server_start;
+    #[path = "a53_wire.rs"]
+    mod a53_wire;
     #[path = "a54.rs"]
     mod a54;
     #[path = "a54_wire.rs"]
