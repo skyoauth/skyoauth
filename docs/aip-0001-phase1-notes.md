@@ -332,6 +332,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-25 23:50: merged #513 (docs) and #514 (M1a-2 over the wire; vicaya reviewed b47a6b0, fixes followed). D7 moved to T20.2 (M2), no M1a code. Next: CODING M1a-2 docs; TEST next wire journey.
 - 12-26 01:10: merged #515 (docs) and #516 (M1a-4 over the wire; vicaya reviewed, two P3s go in the M1a-6 PR). Next: CODING M1a-4 docs; TEST M1a-6 wire.
 - 12-26 02:50: merged #517 (docs) and #518 (M1a-6 over the wire). Over-the-wire journeys done: M1a-1, -2, -4, -6. Next: CODING M1a-6 docs; then assess what M1a work remains.
+- 12-26 02:55: #519 open. Gate M1a audit (main bdadf54): 10/20 M1a stages implemented; planned: A03 A04 A05 A43 A48 A49 A53 A54 A64 A65; no gate job in ci.yml. Three scope questions in OWNER_ITEMS. Working meanwhile: keyset parent writer/route (CODING), A48 stage, A65, A64 harness (TEST), gate job.
 
 ## Environment facts
 
