@@ -247,7 +247,7 @@ fn a_setup_under_a_taken_name_leaves_the_database_alone() {
         emit(&chain, &database.name, &chain.instance_id, &out),
     ] {
         assert_eq!(refused.code, 2, "{refused:?}");
-        assert!(refused.stderr.contains("already exists"), "{refused:?}");
+        assert!(refused.stderr.contains("(SQLSTATE 42P04)"), "{refused:?}");
     }
     let name = database.name.clone();
     assert!(std::panic::catch_unwind(|| Database::cloned(name)).is_err());

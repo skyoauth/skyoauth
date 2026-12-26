@@ -84,13 +84,16 @@ new_dir() {
 }
 
 emit() {
-  local out=$1
+  local out=$1 target_url
   need SKYOAUTH_IT_DATABASE_URL
   need SKYOAUTH_RECOVERY_OFFLINE_HELPER
+  # On its own line, and first: a refused URL in a command's argument would
+  # exit the substitution's subshell only, and the client would run.
+  target_url=$(db_url "$EMIT_DATABASE") || exit 1
   new_dir "$out"
   "$SKYOAUTH_RECOVERY_OFFLINE_HELPER" emit --database "$EMIT_DATABASE" --instance-id "$INSTANCE_ID" \
     --operation-id "$OPERATION_ID" --issued-at "$ISSUED_AT" --out "$out"
-  pg pg_dump --no-owner --no-privileges --dbname="$(db_url "$EMIT_DATABASE")" > "$out/database.sql"
+  pg pg_dump --no-owner --no-privileges --dbname="$target_url" > "$out/database.sql"
   grep -q "$OPERATION_ID" "$out/database.sql" || fail "the dump holds no row of the issued challenge"
   ls -l "$out"
 }
@@ -131,13 +134,14 @@ sign() {
 }
 
 restore_dump() {
-  local emit=$1
+  local emit=$1 target_url
   need SKYOAUTH_IT_DATABASE_URL
   need SKYOAUTH_RECOVERY_OFFLINE_DATABASE
+  target_url=$(db_url "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE") || exit 1
   [ -s "$emit/database.sql" ] || fail "the emit artifact has no database.sql"
   pg psql -v ON_ERROR_STOP=1 -q --dbname="$SKYOAUTH_IT_DATABASE_URL" \
     -c "CREATE DATABASE $SKYOAUTH_RECOVERY_OFFLINE_DATABASE TEMPLATE template0 ENCODING 'UTF8'"
-  pg psql -v ON_ERROR_STOP=1 -q --dbname="$(db_url "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE")" < "$emit/database.sql" > /dev/null
+  pg psql -v ON_ERROR_STOP=1 -q --dbname="$target_url" < "$emit/database.sql" > /dev/null
   echo "restored the emit job's database into $SKYOAUTH_RECOVERY_OFFLINE_DATABASE"
 }
 

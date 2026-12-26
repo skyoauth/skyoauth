@@ -250,12 +250,31 @@ async fn execute(conn: &mut PgConnection, statement: String) -> Result<(), Failu
     Ok(())
 }
 
+/// Runs `statement`, a `CREATE DATABASE {database} …`. A name that is
+/// taken (SQLSTATE `42P04`) is reported in words of its own, as the
+/// server's are in its locale.
+async fn create(conn: &mut PgConnection, database: &str, statement: String) -> Result<(), Failure> {
+    match sqlx::raw_sql(AssertSqlSafe(statement))
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P04") => {
+            Err(Failure::Error(format!(
+                "database {database} already exists (SQLSTATE 42P04)"
+            )))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Creates `database` from `template0`: an error, with nothing changed,
 /// when it exists.
 async fn create_database(admin: &str, database: &str) -> Result<(), Failure> {
     let mut conn = PgConnection::connect(admin).await?;
-    execute(
+    create(
         &mut conn,
+        database,
         format!("CREATE DATABASE {database} TEMPLATE template0 ENCODING 'UTF8'"),
     )
     .await?;
@@ -456,8 +475,9 @@ async fn clone(admin: &str, flags: &Flags) -> Outcome {
         format!("SELECT pg_advisory_lock({TEMPLATE_LOCK_KEY})"),
     )
     .await?;
-    let created = execute(
+    let created = create(
         &mut conn,
+        database,
         format!("CREATE DATABASE {database} TEMPLATE {template}"),
     )
     .await;

@@ -2002,6 +2002,28 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.ok(scan.includes(`["response", "clock"].map(|f| ("sign", f))`));
   });
 
+  test('the chain script refuses a database URL with a query before it runs the helper or a client', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'recovery-offline-url-'));
+    try {
+      const ran = join(dir, 'ran');
+      for (const name of ['helper', 'psql', 'pg_dump', 'docker']) writeFileSync(join(dir, name), `#!/bin/sh\necho ${name} >> '${ran}'\n`, { mode: 0o755 });
+      mkdirSync(join(dir, 'emit'));
+      writeFileSync(join(dir, 'emit', 'database.sql'), 'SELECT 1;\n');
+      const script = join(dirname(fileURLToPath(import.meta.url)), 'recovery-offline.sh');
+      for (const args of [['emit', join(dir, 'out')], ['restore-dump', join(dir, 'emit')]]) {
+        for (const container of ['', 'c']) {
+          const env = { PATH: `${dir}:${process.env.PATH}`, PG_CONTAINER: container, SKYOAUTH_IT_DATABASE_URL: 'postgres://u@localhost/db?sslmode=require', SKYOAUTH_RECOVERY_OFFLINE_HELPER: join(dir, 'helper'), SKYOAUTH_RECOVERY_OFFLINE_DATABASE: 'applied' };
+          const r = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
+          assert.equal(r.status, 1, r.stderr);
+          assert.match(r.stderr, /SKYOAUTH_IT_DATABASE_URL must have no query/);
+          assert.equal(existsSync(ran), false, existsSync(ran) ? readFileSync(ran, 'utf8') : '');
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('the recovery_offline target leaves every default run: only its job runs it, the rust and msrv jobs lint and check it by name', () => {
     assert.deepEqual(TEST_JOBS.filter((x) => x[3].includes('recovery-offline')), [['nextest', 'skyoauth-operator', 'recovery_offline', ['recovery-offline']]]);
     const block = repoText(join('operator', 'Cargo.toml')).split(/^\[\[test\]\]$/m).slice(1).map((b) => b.split(/^\[/m)[0]).find((b) => /^name = "recovery_offline"$/m.test(b));
