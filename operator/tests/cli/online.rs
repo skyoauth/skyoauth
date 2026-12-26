@@ -430,7 +430,8 @@ fn the_help_names_the_online_commands() {
         "revoked_credential_ids_complete: yes or no",
         "On a\nplatform without Unix sockets, the online commands exit 2.",
         "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision, \
-         a remote trust source, keyset version, policy, egress\nallowlist, role binding, \
+         a remote trust source, trust keyset, keyset version,\npolicy, egress\nallowlist, \
+         role binding, \
          principal binding or service grant write, an\noperator disable or a credential \
          revocation, an enrollment or\na credential add, a\nresource server, tenant assignment, \
          action, checker, tenant, \

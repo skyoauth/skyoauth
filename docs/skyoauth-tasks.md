@@ -601,7 +601,7 @@ Only confirmed old-UID absence permits retired and exception removal; transport 
 ### T24 — Generic issuer and uploaded keysets
 
 - [ ] **T24.1** Discovery/uploaded-key sources share tenant/generated-selector/grant-bound policy semantics and capability-validated replay.
-- [ ] **T24.2** Rotation overlap preserves parent/source/binding/grant IDs and explicit validity windows.
+- [ ] **T24.2** Rotation overlap preserves parent/source/binding/grant IDs and explicit validity windows. The M2 verifier MUST treat a disabled parent keyset's keys as unusable (identity-registry IR-052, the lead's ruling).
 - [ ] **T24.3** Reject disallowed issuer/fake keys/alg/conflicting kid/private keys/unsafe URLs/cross-tenant keysets.
 - [ ] **T24.4** Document generated-ID enrollment/export, public-only provenance, rotation/disable and secret exclusions.
 

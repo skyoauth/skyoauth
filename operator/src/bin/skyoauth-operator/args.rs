@@ -23,7 +23,8 @@
 //! `--verbose`, each given at most once. Every remote command requires
 //! `--instance-id`; there is no default endpoint. The remote reads
 //! (`remote operations list` and `get`, `remote trust-sources list` and
-//! `get`, `remote keyset-versions list` and `get`, `remote egress-allowlist
+//! `get`, `remote keysets list` and `get`, `remote keyset-versions list`
+//! and `get`, `remote egress-allowlist
 //! list` and `get`, `remote operators`, `remote credentials`, `remote
 //! operator-roles`, `remote resource-servers list` and `get`, `remote
 //! tenant-assignments list` and `get`, `remote actions list` and `get`,
@@ -44,6 +45,13 @@
 //! (but a disable; the file is read by the command, not here),
 //! `--expected-revision` (but a create) and the switch
 //! `--acknowledge-widening` (but a disable), with the write class's waits.
+//! The trust keyset writes (`remote keysets create` and `update`; no
+//! `disable`, the service having no short disable of a keyset) take CONN,
+//! `--tenant`, `--keyset` (an update), `--name` (one the column stores,
+//! `KeysetName`: 1 to 2048 bytes of UTF-8 with no space and no control
+//! character, else a usage error, never echoed), `--status`,
+//! `--expected-revision` (an update) and the switch
+//! `--acknowledge-widening`, with the write class's waits.
 //! The keyset version writes (`remote keyset-versions create`, `enable` and
 //! `disable`) take CONN, `--tenant`, `--keyset`, `--body` (a create only),
 //! `--version` and `--expected-revision` (but a create) and the switch
@@ -130,9 +138,9 @@ use skyoauth_operator::{
     recovery::RecoveryPublicKey,
     remote::{
         APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision,
-        InstanceId, KEYSET_CREATE_IDLE_WAIT, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
-        MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName, READ_IDLE_WAIT,
-        RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
+        InstanceId, KEYSET_CREATE_IDLE_WAIT, KeysetName, MAX_WAIT, MIN_APPROVE_WAIT,
+        MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue,
+        PrincipalName, READ_IDLE_WAIT, RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
     },
 };
 
@@ -186,6 +194,16 @@ Usage:
       [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator remote trust-sources disable CONN --tenant ID
       --source ID --expected-revision N                            (Unix only)
+  skyoauth-operator remote keysets list CONN --tenant ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote keysets get CONN --tenant ID
+      --keyset ID                                                  (Unix only)
+  skyoauth-operator remote keysets create CONN --tenant ID
+      --name NAME --status enabled|disabled
+      [--acknowledge-widening]                                     (Unix only)
+  skyoauth-operator remote keysets update CONN --tenant ID
+      --keyset ID --name NAME --status enabled|disabled
+      --expected-revision N [--acknowledge-widening]               (Unix only)
   skyoauth-operator remote keyset-versions list CONN --tenant ID
       --keyset ID [--after ID]                                     (Unix only)
   skyoauth-operator remote keyset-versions get CONN --tenant ID
@@ -510,7 +528,8 @@ response that is malformed or outside the catalogue):
 nothing was changed. It never exits 5.
 
 remote operations list and get, remote trust-sources list and get,
-remote keyset-versions list and get, remote egress-allowlist list
+remote keysets list and get, remote keyset-versions list and get,
+remote egress-allowlist list
 and get, remote operators list and get, remote credentials list and get,
 remote operator-roles list and get, remote resource-servers list and
 get, remote tenant-assignments list and get, remote actions list and get,
@@ -522,7 +541,10 @@ compares the instance identity on it, then sends its one GET on the
 same connection, after the identity's response. remote operations reads
 the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
-required; remote keyset-versions reads the versions of a tenant's keyset
+required; remote keysets reads a tenant's trust keysets (--tenant
+required), the parents of their versions, each one's id, tenant_id, name,
+status and revision, and get takes its ID as --keyset (an ID as --after
+is); remote keyset-versions reads the versions of a tenant's keyset
 (--tenant and --keyset required), each version's fingerprint, window,
 status, provenance and revision, never its keys; remote egress-allowlist
 reads the instance's egress allowlist (no --tenant), each entry's id,
@@ -579,7 +601,8 @@ and get takes its ID as --grant (an ID as --after is).
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
-its own: operations: N (sources: N, versions: N, egress_allowlist: N,
+its own: operations: N (sources: N, keysets: N, versions: N,
+egress_allowlist: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
 tenant_assignments: N, actions: N, checker_identities: N, tenants: N,
 principals: N, services: N, bindings: N, grants: N),
@@ -589,6 +612,7 @@ next:,
 the ID to give as --after for the next page, or null after the last page
 (continue only while next is non-null: a short page may carry either, and
 an empty page of operations or sources too; an empty page of versions,
+keysets,
 entries, operators, credentials, role bindings, resource servers, tenant
 assignments, actions, checkers, tenants, principals, services, bindings
 or grants carries null). A get
@@ -599,14 +623,17 @@ strings quoted, an array or an object on one line, then result: ok; with
 character but printable ASCII escaped. The response must be exactly its
 route's shape, at most 1 MiB, its next null or such an ID (a versions
 page's: its last version's, its versions' IDs strictly increasing and each
-above --after, so that paging advances; an entries, operators,
+above --after, so that paging advances; a keysets, entries, operators,
 credentials, role bindings, resource servers, tenant assignments,
 actions, checkers, tenants, principals, services, bindings or grants
-page's the same; a grants page's names each different), and
+page's the same; a grants page's names each different, as a keysets
+page's are), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
 a tenant assignment, an action or a checker of the --resource-server (its
 resource_server_id);
+a keyset's name 1 to 2048 bytes with no space and no control character,
+no member null;
 a version's expires_at, when set,
 after its effective_at, both in the service's range of times; an entry's
 exact_destination at most 2048 bytes; an operator's created_at and a
@@ -675,8 +702,8 @@ integer from 0, in its shortest form), and its outcome must be pending,
 else the command exits 1 and the decision is not sent (as is any decision
 with --tenant of an operation of the instance's alone: a policy update,
 an egress allowlist create or enable, an operator write; and any
-decision without --tenant of a principal binding operation, a tenant's
-alone); a review that
+decision without --tenant of a principal binding or a trust keyset
+operation, a tenant's alone); a review that
 cannot be written is exit 3, the decision not sent. The second
 connection must show the server's same end-entity certificate, byte for
 byte, else exit 6 and nothing is sent on it; it reads the instance
@@ -696,7 +723,10 @@ create or update, the binding of the operation's plan, of the tenant, at
 the same revisions, and for its delete the binding as the plan holds it,
 at --expected-revision, each plan as the service writes it for the
 tenant (a create's with complete records of a trust source and a
-workload principal of the tenant); else exit 5),
+workload principal of the tenant); for a trust keyset create or enable,
+the keyset of the operation's plan, of the tenant, with the plan's name
+(a create's with the plan's status, an enable's enabled), at the same
+revisions; else exit 5),
 printed as a read's, then
 result: applied. The waits are whole seconds from 51 (cancel, reject;
 --idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
@@ -765,6 +795,64 @@ with --acknowledge-widening is run again only once the original request is
 confirmed settled and to have neither applied nor queued the write (a
 pending proposal is listed only after its commit); if that cannot be
 established, it is not run again.
+
+remote keysets create and update write a trust keyset of --tenant, the
+parent of its versions, over one connection, as the trust source writes
+do, each body the command's own. create sends {\"name\":NAME,\"status\":S}
+(POST to the --tenant's keysets), NAME the --name as a JSON string, S the
+--status; the keyset's id is the server's, never sent. update sends
+{\"name\":NAME,\"status\":S,\"expected_revision\":N} to --keyset of
+--tenant (PATCH, a full replace of the name and the status: the service
+has no short disable or enable of a keyset). --acknowledge-widening
+appends \"acknowledge_widening\":true to either. --name is 1 to 2048
+bytes of UTF-8 with no space and no control character, as the service
+stores a keyset's name (else exit 2, before any connection); it is
+unique among the tenant's keysets, and an update may change it. --tenant
+and --keyset are IDs as --after is; --expected-revision is from 1 (0:
+exit 2, before any connection). Every create, enabled or disabled, and
+every update of a disabled keyset to status enabled (a re-enable, its
+name changed or not) widens access: without --acknowledge-widening the
+service refuses it before it writes anything (widening_not_acknowledged);
+with it, the write is applied, or pending (202), not applied until a
+distinct security_admin approves it. Every other update (a disable, a
+new name, an enabled keyset written unchanged) is applied at once, with
+the flag or without it: the service classifies an update on the stored
+keyset, which the command does not read. The answer must be 201 (create)
+or 200 (update) applied, the keyset printed as get prints it, then
+result: applied: a created one of the --tenant with the name and status
+sent at revision 1, an updated one the --keyset of the --tenant at the
+revision after --expected-revision with the name and status sent; or
+pending (202), printed as a trust source write's: the operation of the
+--tenant of its kind (trust_keyset_create or trust_keyset_enable), its
+expected_revision 0 (create) or --expected-revision, its plan the
+service's four members of its kind holding the name sent (a create's
+also the status sent, an enable's the --keyset); else exit 5. A 2xx,
+whole or failed after its status line, to a create sent without
+--acknowledge-widening, or a 202 to an update sent with --status enabled
+without it or with --status disabled, contradicts the service: exit 5.
+The waits are those of cancel and reject. Exit 1: another instance ID,
+an error of the catalogue (widening_not_acknowledged: review the write,
+then repeat it with --acknowledge-widening; stale_revision: read it
+again with remote keysets get --json; conflict: another keyset of the
+tenant holds the name; not_found: no such tenant or keyset;
+tenant_disabled: a disabled tenant takes only an update that keeps the
+name and sets status disabled), or auth_unavailable answered with
+Retry-After: 1 (nothing was applied). Exit 6: the write was not sent.
+Exit 5: the write was sent and its outcome is unknown: reconcile as the
+message says before running the command again. A create without
+--acknowledge-widening whose answer was lost before any 2xx status
+created nothing. Otherwise wait until the request has settled (a
+minimum, not proof), then read the keyset (update: remote keysets get
+--json, to compare its name and status with those sent as JSON values)
+or, after a create, read the --tenant's keysets (remote keysets list
+--json, every page) and its open operations (remote operations list
+--tenant --json): a create has no idempotency key, and the service does
+not check that the name is free before it queues one; a keyset of that
+name means the name is held (by this write or another), so do not run
+it again, but none is inconclusive (an update can have given an applied
+create's keyset another name since, and a repeat then makes a second
+keyset), so a create is run again only with independent confirmation
+outside this command that it neither applied nor queued.
 
 remote keyset-versions create, enable and disable write a version of
 --keyset of --tenant over one connection, as the trust source writes do.
@@ -1502,7 +1590,7 @@ read: also its response of its shape; a remote decision: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist, role binding or principal
 binding write, an enrollment or a credential add: the same; a service
-grant write: the same; a resource
+grant write: the same; a trust keyset write: the same; a resource
 server, tenant assignment, action, checker, tenant, principal or service
 write: applied; an operator disable or a credential revocation: applied,
 or already so after stale_revision),
@@ -1518,7 +1606,8 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 5, and such a write whose standard error cannot be written either is 5);
 4 (verify-challenge) every given check passed, but the replacement is not
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
-a remote decision, a remote trust source, keyset version, policy, egress
+a remote decision, a remote trust source, trust keyset, keyset version,
+policy, egress
 allowlist, role binding, principal binding or service grant write, an
 operator disable or a credential revocation, an enrollment or
 a credential add, a
@@ -1528,7 +1617,8 @@ is unknown: do not repeat a bootstrap, a restore or a remote write,
 reconcile first as the message says; an issue-challenge cannot be
 reconciled: issue again;
 6 nothing was changed: the request was not sent (a remote decision: the
-decision was not sent; a remote trust source, keyset version, policy,
+decision was not sent; a remote trust source, trust keyset, keyset
+version, policy,
 egress allowlist, role binding or principal binding write, an operator
 disable or a credential revocation, an enrollment or a credential add, a
 resource server, tenant assignment, action, checker, tenant, principal
@@ -1640,6 +1730,10 @@ pub enum Command {
     /// read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteGrantWrite(RemoteGrantWrite),
+    /// `remote keysets create` or `update` (their flags are read on Unix
+    /// only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteKeysetParentWrite(RemoteKeysetParentWrite),
 }
 
 /// The flags of `verify-challenge`.
@@ -1975,6 +2069,17 @@ pub enum Read {
     },
     /// `remote grants get`: `--grant` of `--tenant`.
     Grant { tenant: PathValue, grant: PathValue },
+    /// `remote keysets list`: the trust keysets of `--tenant`, the page
+    /// after `--after`.
+    Keysets {
+        tenant: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote keysets get`: `--keyset` of `--tenant`.
+    Keyset {
+        tenant: PathValue,
+        keyset: PathValue,
+    },
 }
 
 impl Read {
@@ -2015,6 +2120,8 @@ impl Read {
             Self::Binding { .. } => "remote bindings get",
             Self::Grants { .. } => "remote grants list",
             Self::Grant { .. } => "remote grants get",
+            Self::Keysets { .. } => "remote keysets list",
+            Self::Keyset { .. } => "remote keysets get",
         }
     }
 }
@@ -2766,6 +2873,35 @@ impl GrantWriteFlags {
     }
 }
 
+/// The flags of `remote keysets create` or `update`: a write of one of the
+/// trust keysets of `--tenant`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteKeysetParentWrite {
+    pub conn: Conn,
+    pub tenant: PathValue,
+    /// The keyset's `--name`, one the column stores.
+    pub name: KeysetName,
+    /// `--status`: `enabled` (true) or `disabled`.
+    pub enabled: bool,
+    /// `--keyset` and `--expected-revision` of an update; `None` for a
+    /// create.
+    pub keyset: Option<(PathValue, ExpectedRevision)>,
+    /// `--acknowledge-widening`.
+    pub acknowledge_widening: bool,
+}
+
+impl RemoteKeysetParentWrite {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        if self.keyset.is_some() {
+            "remote keysets update"
+        } else {
+            "remote keysets create"
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -2798,7 +2934,8 @@ impl Command {
             | Self::RemotePrincipalWrite(_)
             | Self::RemoteServiceWrite(_)
             | Self::RemoteBindingWrite(_)
-            | Self::RemoteGrantWrite(_) => None,
+            | Self::RemoteGrantWrite(_)
+            | Self::RemoteKeysetParentWrite(_) => None,
         }
     }
 }
@@ -2835,6 +2972,7 @@ const SERVICES: &str = "services";
 const AUDIENCES: &str = "audiences";
 const BINDINGS: &str = "bindings";
 const GRANTS: &str = "grants";
+const KEYSETS: &str = "keysets";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -3205,6 +3343,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(SERVICES) => remote_read(SERVICES, flags),
         Some(BINDINGS) => remote_read(BINDINGS, flags),
         Some(GRANTS) => remote_read(GRANTS, flags),
+        Some(KEYSETS) => remote_read(KEYSETS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -3213,8 +3352,8 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
 /// `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-/// `tenants`, `principals`, `services`, `bindings` or `grants`), from the
-/// arguments after the family: its
+/// `tenants`, `principals`, `services`, `bindings`, `grants` or
+/// `keysets`), from the arguments after the family: its
 /// command, `list` or `get` (where the help may also be asked for), then
 /// its flags, the connection flags first and the IDs after them, each a
 /// path value.
@@ -3303,6 +3442,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (GRANTS, Some(list @ (BINDINGS | AUDIENCES))) = (family, command.to_str()) {
         return remote_grant_lists(list, flags);
     }
+    if let (KEYSETS, Some(write @ (CREATE | UPDATE))) = (family, command.to_str()) {
+        return remote_keyset_parent_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -3343,6 +3485,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (BINDINGS, Some(GET)) => ("remote bindings get", &[TENANT, BINDING]),
         (GRANTS, Some(LIST)) => ("remote grants list", &[TENANT, AFTER]),
         (GRANTS, Some(GET)) => ("remote grants get", &[TENANT, GRANT]),
+        (KEYSETS, Some(LIST)) => ("remote keysets list", &[TENANT, AFTER]),
+        (KEYSETS, Some(GET)) => ("remote keysets get", &[TENANT, KEYSET]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -3474,6 +3618,14 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (GRANTS, false) => Read::Grant {
             tenant: given.required_path_value(TENANT)?,
             grant: given.required_path_value(GRANT)?,
+        },
+        (KEYSETS, true) => Read::Keysets {
+            tenant: given.required_path_value(TENANT)?,
+            after: given.path_value(AFTER)?,
+        },
+        (KEYSETS, false) => Read::Keyset {
+            tenant: given.required_path_value(TENANT)?,
+            keyset: given.required_path_value(KEYSET)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -4067,8 +4219,8 @@ fn remote_checker_write(
     }))
 }
 
-/// A checker's, a tenant's or a principal's `--status`: `enabled` (true) or
-/// `disabled` exactly, else a usage error.
+/// A checker's, a tenant's, a principal's or a trust keyset's `--status`:
+/// `enabled` (true) or `disabled` exactly, else a usage error.
 fn checker_status(given: &mut Given) -> Result<bool, Failure> {
     match given.required_text(STATUS_FLAG)?.as_str() {
         "enabled" => Ok(true),
@@ -4290,6 +4442,64 @@ fn remote_service_write(
 fn principal_name(given: &mut Given) -> Result<PrincipalName, Failure> {
     PrincipalName::parse(&given.required_text(NAME_FLAG)?)
         .map_err(|err| usage(format!("{NAME_FLAG} is refused: {err}")))
+}
+
+/// A trust keyset write (`create` or `update`, `write`), from its flags:
+/// CONN; `--tenant`; `--keyset` for an update; `--name` (one the column
+/// stores, [`KeysetName`]: else exit 2, the value never echoed) and
+/// `--status`; `--expected-revision` for an update, from 1
+/// ([`Given::stored_revision`]); the switch `--acknowledge-widening` for
+/// both (every create widens, and so does an update that re-enables a
+/// disabled keyset, which the client cannot tell from its flags). Its
+/// waits are the write class's. Nothing here reads a file.
+fn remote_keyset_parent_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        CREATE => ("remote keysets create", &[TENANT, NAME_FLAG, STATUS_FLAG]),
+        _ => (
+            "remote keysets update",
+            &[TENANT, KEYSET, NAME_FLAG, STATUS_FLAG, EXPECTED_REVISION],
+        ),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let switches: Vec<&'static str> = CONN_SWITCHES
+        .iter()
+        .chain(&[ACKNOWLEDGE_WIDENING])
+        .copied()
+        .collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &switches,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--tenant`, `--keyset`,
+    // `--name`, `--status`, `--expected-revision`.
+    let tenant = given.required_path_value(TENANT)?;
+    let keyset = if write == CREATE {
+        None
+    } else {
+        Some(given.required_path_value(KEYSET)?)
+    };
+    let name = KeysetName::parse(&given.required_text(NAME_FLAG)?)
+        .map_err(|err| usage(format!("{NAME_FLAG} is refused: {err}")))?;
+    let enabled = checker_status(&mut given)?;
+    let keyset = match keyset {
+        Some(keyset) => Some((keyset, given.stored_revision()?)),
+        None => None,
+    };
+    Ok(Command::RemoteKeysetParentWrite(RemoteKeysetParentWrite {
+        conn,
+        tenant,
+        name,
+        enabled,
+        keyset,
+        acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+    }))
 }
 
 /// The instance security policy's toggle, from its flags: CONN,

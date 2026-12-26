@@ -122,7 +122,14 @@
 //! every one but a disable, a disable-only update, a removal and the
 //! create of a dormant impersonation grant widens access, and with
 //! `--acknowledge-widening` may be left pending for a second approver
-//! (exit 0, not applied).
+//! (exit 0, not applied). Two more read a tenant's trust keysets, the
+//! parents of the keyset versions (IR-052): `remote keysets list` and
+//! `get`; two more write one: `create` and `update` (a full replace of its
+//! name and status; the service has no short disable), each body built
+//! from the flags, `--name` one the column stores (1 to 2048 bytes, no
+//! space, no control character); a create and an update that enables a
+//! disabled keyset widen access, and with `--acknowledge-widening` may be
+//! left pending for a second approver (exit 0, not applied).
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -241,10 +248,11 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// `disable`), a service identity write (`remote services create`,
 /// `update`, `disable`, `audiences add`, `audiences remove`; also any
 /// answer left pending), a principal binding write (`remote bindings
-/// create`, `update`, `disable`, `delete`) and a service grant write
+/// create`, `update`, `disable`, `delete`), a service grant write
 /// (`remote grants create`, `update`, `disable`, `delete`, `bindings add`,
-/// `bindings remove`, `audiences add`, `audiences remove`): the next line
-/// says what to read before writing again.
+/// `bindings remove`, `audiences add`, `audiences remove`) and a trust
+/// keyset write (`remote keysets create`, `update`): the next line says
+/// what to read before writing again.
 const EXIT_UNKNOWN: u8 = output::EXIT_UNKNOWN;
 
 /// Nothing was changed by this command: the request was not sent (a remote
@@ -518,6 +526,16 @@ fn run(command: Command) -> Outcome {
             flags.write.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteKeysetParentWrite(flags) => {
+            cmd_remote_status::run_keyset_parent_write(&flags)
+        }
+        #[cfg(not(unix))]
+        Command::RemoteKeysetParentWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.name()
+        ))
+        .into(),
     }
 }
 
@@ -709,6 +727,27 @@ const fn committed(command: &Command) -> Option<&'static str> {
              read the tenant's grants (remote grants list or get, the same --tenant) before \
              writing again",
         ),
+        // Applied (a pending answer's line is `queued`'s). An applied
+        // create is never to be repeated: a name is unique among a tenant's
+        // keysets, but an update can change it, and a create under the gate
+        // reads no name, so a repeat can make a second keyset or queue
+        // another operation. A name match is only a candidate.
+        Command::RemoteKeysetParentWrite(args::RemoteKeysetParentWrite {
+            keyset: None, ..
+        }) => Some(
+            "the keyset create applied, but its output cannot be written: do not run it again \
+                 (a repeat left pending queues another operation whatever the name, and once an \
+                 update has changed this keyset's name a repeat can make a second keyset); to \
+                 find its id, read every page of remote keysets list --json (the same --tenant): \
+                 a keyset whose name equals --name as a JSON string is only a candidate (an \
+                 update can free a name for another keyset), so get independent confirmation of \
+                 the id before using it",
+        ),
+        Command::RemoteKeysetParentWrite(_) => Some(
+            "the keyset update applied, but its output cannot be written: do not run it again; \
+             read the keyset (remote keysets get --json, the same --tenant and --keyset) before \
+             writing again",
+        ),
         Command::Help
         | Command::VerifyChallenge(_)
         | Command::Sign(_)
@@ -769,6 +808,25 @@ const fn queued(command: &Command) -> Option<&'static str> {
              expected_revision is --expected-revision is only a candidate (an earlier write can \
              have queued the same), so get independent confirmation of its id before deciding \
              it",
+        ),
+        Command::RemoteKeysetParentWrite(args::RemoteKeysetParentWrite {
+            keyset: None, ..
+        }) => Some(
+            "the keyset create was queued, pending and not applied, but its output cannot be \
+                 written: do not run it again (a repeat queues another pending operation); to \
+                 find the operation, read every page of remote operations list --tenant --json \
+                 (the same --tenant): an open trust_keyset_create whose plan holds --name and \
+                 --status is only a candidate (an earlier create can have queued the same), so \
+                 get independent confirmation of its id before deciding it",
+        ),
+        Command::RemoteKeysetParentWrite(_) => Some(
+            "the keyset update was queued, pending and not applied, but its output cannot be \
+             written: do not run it again (a repeat queues another pending operation, as the \
+             keyset's revision does not move until one is approved); to find the operation, read \
+             every page of remote operations list --tenant --json (the same --tenant): an open \
+             trust_keyset_enable whose plan's keyset_id is --keyset and whose expected_revision \
+             is --expected-revision is only a candidate (an earlier write can have queued the \
+             same), so get independent confirmation of its id before deciding it",
         ),
         _ => None,
     }

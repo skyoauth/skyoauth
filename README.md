@@ -732,13 +732,16 @@ a get's `--resource-server`), `remote tenant-assignments list` and `get`
 `get` (the checker identities of a `--resource-server`, each one's key
 identity, algorithm and tenant set, never key material; a get's
 `--checker`),
-`remote trust-sources list` and `get`, `remote keyset-versions list`
+`remote trust-sources list` and `get`, `remote keysets list` and `get`,
+`remote keyset-versions list`
 and `get`, `remote egress-allowlist list` and `get`, `remote operators
 list` and `get`, `remote credentials list` and `get` and `remote
 operator-roles list` and `get`, make the same
 connection and
 instance check, then send their one `GET` on it: the instance's
 operations, or a tenant's with `--tenant`, a tenant's trust sources,
+a tenant's trust keysets (a get's `--keyset`; each keyset's name, status
+and revision),
 the versions of a tenant's keyset (`--tenant` and `--keyset`; each
 version's fingerprint, window, status, provenance and revision, never its
 keys), the entries of the instance's egress allowlist (a get's
@@ -766,7 +769,16 @@ file, a JSON object of at most 64 KiB checked for syntax only): exit 0
 when it is applied, and exit 0 too when it is pending, not applied until
 a distinct `security_admin` approves it; 1 refused, 6 not sent, 5 sent
 with its outcome unknown (reconcile as the message says before running
-it again). Three keyset version writes (Unix only), `remote
+it again). Two trust keyset writes (Unix only), `remote keysets create`
+and `update`, write a tenant's keysets, the parents of their versions,
+the same way, with no body file (create its `--name` and `--status`;
+update a `--keyset`'s name and status, a full replace, at an
+`--expected-revision`), with the same exit codes; there is no `disable`,
+since the service serves no short disable of a keyset: an update with
+`--status disabled` disables it. Every create, enabled or disabled, and
+every re-enable (a disabled keyset updated to `enabled`) without
+`--acknowledge-widening` is sent and the service's refusal reported
+(exit 1); every other update is applied at once. Three keyset version writes (Unix only), `remote
 keyset-versions create`, `enable` and `disable`, are sent the same way
 (create the `--body` file, a JSON object of at most 128 KiB checked for
 syntax only; enable and disable a `--version` at an

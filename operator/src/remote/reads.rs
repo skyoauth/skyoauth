@@ -130,6 +130,11 @@
 //!   `resource_server_ids` (as a checker's tenants) and `revision` (an
 //!   integer of at least 1); each ID 1 to [`MAX_ID_BYTES`] bytes. No two
 //!   grants of a page share a name.
+//! - A trust keyset, the parent of its versions: `id` and `tenant_id` (the
+//!   `--tenant`; each 1 to [`MAX_ID_BYTES`] bytes), `name` (as its column
+//!   stores one, [`KeysetName`]), `status` and `revision` (an integer of at
+//!   least 1). No member is ever `null`. No two keysets of a page share a
+//!   name.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
@@ -142,8 +147,9 @@
 //!   `{"tenants":[...],"next":...}`,
 //!   `{"principals":[...],"next":...}`,
 //!   `{"services":[...],"next":...}`,
-//!   `{"bindings":[...],"next":...}` or
-//!   `{"grants":[...],"next":...}`,
+//!   `{"bindings":[...],"next":...}`,
+//!   `{"grants":[...],"next":...}` or
+//!   `{"keysets":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -159,7 +165,7 @@
 
 use super::{
     client::{ReadFailure, RemoteError},
-    config::{InstanceId, OperatorRole, PathValue, PrincipalName, RequestDigest},
+    config::{InstanceId, KeysetName, OperatorRole, PathValue, PrincipalName, RequestDigest},
     json::{self, Value},
 };
 use crate::{identity::PUBLIC_IDENTITY_PREFIX, recovery::DEPLOYMENT_OPERATOR_ACTOR};
@@ -186,6 +192,8 @@ enum Kind {
     PublicIdentity,
     /// A principal's name as its column stores one ([`PrincipalName`]).
     PrincipalName,
+    /// A trust keyset's name as its column stores one ([`KeysetName`]).
+    KeysetName,
     /// A stored time ([`time`]).
     Time,
     /// A stored time, or `null`.
@@ -504,6 +512,19 @@ const PRINCIPAL: [(&str, Kind); 7] = [
     ("name", Kind::PrincipalName),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("created_at", Kind::Time),
+    ("revision", Kind::Positive),
+];
+
+/// The trust keyset object's members (`service/src/admin_http/objects.rs`,
+/// `KeysetObject`; `service/migrations/0004_trust_binding_grant.sql`, the
+/// `trust_keyset` table, its revision from 1): its `id` and `tenant_id`
+/// each non-empty and at most [`MAX_ID_BYTES`] bytes; its `name` one the
+/// column stores ([`Kind::KeysetName`]). No member is ever `null`.
+const KEYSET: [(&str, Kind); 5] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("tenant_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("name", Kind::KeysetName),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revision", Kind::Positive),
 ];
 
@@ -973,7 +994,7 @@ pub(super) fn is_stored_micros(micros: i64) -> bool {
     (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(&micros)
 }
 
-/// Whether no two grants of `page` share a name: the table's
+/// Whether no two grants (or keysets) of `page` share a name: each table's
 /// `UNIQUE (tenant_id, name)`, and a page reads one snapshot of one tenant.
 fn has_distinct_names(page: &Page) -> bool {
     let mut names = std::collections::BTreeSet::new();
@@ -1107,6 +1128,8 @@ const SERVICES: &str = "services";
 const BINDINGS: &str = "bindings";
 /// The name of a tenant's service grants page's array.
 const GRANTS: &str = "grants";
+/// The name of a tenant's trust keysets page's array.
+const KEYSETS: &str = "keysets";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -1396,6 +1419,23 @@ impl Object {
         one(body, &GRANT, &pinned, grant, is_stored_grant)
     }
 
+    /// The trust keyset `keyset` of `tenant`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}`: its `tenant_id`
+    /// the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that keyset's object.
+    pub fn keyset(
+        body: &[u8],
+        tenant: &PathValue,
+        keyset: &PathValue,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        one(body, &KEYSET, &pinned, keyset, |_| true)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -1563,6 +1603,15 @@ impl Object {
         let pinned = [(TENANT_ID, &text(tenant))];
         matches!(value, Value::Object(members)
             if fits(members, &GRANT, &pinned) && is_stored_grant(members))
+    }
+
+    /// Whether `value` is a trust keyset object of `tenant`, as a `get`
+    /// reads one (a keyset write's applied `object`,
+    /// [`super::keyset_parent_write`]; an approve's, [`super::decide`]);
+    /// checked borrowed.
+    pub(crate) fn is_keyset(value: &Value, tenant: &PathValue) -> bool {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        matches!(value, Value::Object(members) if fits(members, &KEYSET, &pinned))
     }
 
     /// The object's `id`, its first member.
@@ -1887,11 +1936,37 @@ impl Page {
         }
     }
 
+    /// A page of the trust keysets of `tenant` after the cursor `after`,
+    /// from the body of `GET /admin/v1/tenants/{tenant}/keysets`: each of
+    /// that tenant (its `tenant_id`), no two with the same name (the
+    /// table's `UNIQUE (tenant_id, name)`), with a principals page's rule
+    /// (`advances`: the service lists the tenant's keysets `id > after` by
+    /// ID, byte-wise, enabled and disabled alike, and sets `next` to the
+    /// last ID exactly when one follows it, whatever cut the page).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn keysets(
+        body: &[u8],
+        tenant: &PathValue,
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        let pinned = [(TENANT_ID, &text(tenant))];
+        let page = advancing(body, KEYSETS, &KEYSET, &pinned, after, |_| true)?;
+        if has_distinct_names(&page) {
+            Ok(page)
+        } else {
+            Err(SHAPE)
+        }
+    }
+
     /// The name of the page's array: `operations`, `sources`, `versions`,
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
     /// `resource_servers`, `tenant_assignments`, `actions`,
     /// `checker_identities`, `tenants`, `principals`, `services`,
-    /// `bindings` or `grants`.
+    /// `bindings`, `grants` or `keysets`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
@@ -2202,6 +2277,7 @@ fn is(value: &Value, kind: Kind) -> bool {
         (Kind::Destination | Kind::Reference, Value::String(text)) => is_destination(text),
         (Kind::PublicIdentity, Value::String(text)) => is_public_identity(text),
         (Kind::PrincipalName, Value::String(text)) => PrincipalName::parse(text).is_ok(),
+        (Kind::KeysetName, Value::String(text)) => KeysetName::parse(text).is_ok(),
         (Kind::Digest, Value::String(text)) => RequestDigest::parse(text).is_ok(),
         (Kind::Time | Kind::TimeOrNull, Value::Number(text)) => {
             is_integer(text) && time(value).is_some()

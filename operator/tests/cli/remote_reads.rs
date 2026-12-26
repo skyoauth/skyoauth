@@ -272,7 +272,8 @@ fn a_family_takes_list_or_get_and_the_help() {
             assert_eq!(remote(&arguments, &[]), usage(&message), "{arguments:?}");
         }
     }
-    for family in ["operation", "keyset-version", "keysets", "versions"] {
+    // `keysets` is a family of its own (`remote_keysets`).
+    for family in ["operation", "keyset-version", "keyset", "versions"] {
         assert_eq!(
             remote(&["remote", family, "list"], &[]),
             usage("unknown remote command (argument 2)"),

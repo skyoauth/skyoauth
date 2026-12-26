@@ -16,9 +16,10 @@
 //!    `expected_revision` `--expected-revision`, and its `outcome` must be
 //!    `pending`. Every decision of an operation of the instance's alone
 //!    ([`INSTANCE_KINDS`]) must be without `--tenant`
-//!    ([`Mismatch::Scope`]), and every decision of a principal binding or
-//!    a service grant operation, a tenant's alone ([`BINDING_KINDS`],
-//!    [`GRANT_KINDS`]), with `--tenant` ([`Mismatch::TenantScope`]). Any
+//!    ([`Mismatch::Scope`]), and every decision of a principal binding, a
+//!    service grant or a trust keyset operation, a tenant's alone
+//!    ([`BINDING_KINDS`], [`GRANT_KINDS`], [`TRUST_KEYSET_KINDS`]), with
+//!    `--tenant` ([`Mismatch::TenantScope`]). Any
 //!    mismatch is [`RemoteError::Mismatch`], exit 1: the decision is not
 //!    sent (the first connection's reads were). A cancel and a reject
 //!    check nothing else of it.
@@ -46,8 +47,9 @@
 //! operator and credential, or the credential, of the plan for
 //! [`ENROLL_KIND`] and [`CREDENTIAL_ADD_KIND`]; the principal binding of
 //! the plan, of the `--tenant`, for [`BINDING_KINDS`]; the service grant
-//! of the plan, of the `--tenant`, for [`GRANT_KINDS`]; any object for the
-//! kinds whose read the client lacks), a cancel's
+//! of the plan, of the `--tenant`, for [`GRANT_KINDS`]; the trust keyset
+//! of the plan, of the `--tenant`, for [`TRUST_KEYSET_KINDS`]; any object
+//! for the kinds whose read the client lacks), a cancel's
 //! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
@@ -80,6 +82,7 @@ use super::{
     },
     http::Request,
     json::{self, Value, member_in},
+    keyset_parent_write::{KEYSET_PARENT_CREATE_KIND, KEYSET_PARENT_ENABLE_KIND, KeysetParentPlan},
     keyset_write::KeysetPlan,
     policy_write::{POLICY_UPDATE_KIND, toggle_plan},
     reads::{MAX_ID_BYTES, Object, is_stored_id},
@@ -100,7 +103,7 @@ pub enum Mismatch {
     /// so no decision of it is the service's to answer.
     Scope,
     /// The operation is of a tenant-only kind ([`BINDING_KINDS`],
-    /// [`GRANT_KINDS`]) and the
+    /// [`GRANT_KINDS`], [`TRUST_KEYSET_KINDS`]) and the
     /// decision has no `--tenant`: the service finds such an operation on
     /// its tenant's path only (`service/src/operation/read.rs`, "What is
     /// found"), so none on the instance's is the service's to answer.
@@ -153,7 +156,8 @@ impl fmt::Display for Mismatch {
 /// [`CREDENTIAL_ADD_KIND`] (S9b PR 5d: the operator and credential, or the
 /// credential, of the plan) and [`BINDING_KINDS`] (S10b-8: the principal
 /// binding of the plan) and [`GRANT_KINDS`] (S10b-10: the service grant of
-/// the plan); the other kinds' `object` is checked to be an
+/// the plan) and [`TRUST_KEYSET_KINDS`] (the trust keyset of the plan); the
+/// other kinds' `object` is checked to be an
 /// object only, and shown as received: any kind the client does not know.
 pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
 
@@ -219,10 +223,25 @@ pub const GRANT_KINDS: [&str; 5] = [
     GRANT_AUDIENCE_ADD_KIND,
 ];
 
-/// Whether `kind` is a tenant's alone ([`BINDING_KINDS`], [`GRANT_KINDS`]):
-/// a decision of it needs `--tenant`.
+/// The operation kinds whose approve answers a trust keyset, the parent of
+/// its versions, as its `object` (identity-registry IR-052, "Keyset parent
+/// writes"), checked against the keyset read's shape, its `tenant_id` the
+/// `--tenant`, and against the operation's `plan` (the service's exact four
+/// members of its kind, `KeysetParentPlan::parse`): its `id` and `name` the
+/// plan's `keyset_id` and `name`; a create's `status` the plan's, at
+/// revision 1 from `--expected-revision` 0; a re-enable's `enabled`, one
+/// revision past `--expected-revision`, itself from 1. The kinds are a
+/// tenant's alone (`service/src/operation/read.rs`): a decision of one
+/// without `--tenant` is never sent ([`Mismatch::TenantScope`]), and no
+/// answer is an approve's without it.
+pub const TRUST_KEYSET_KINDS: [&str; 2] = [KEYSET_PARENT_CREATE_KIND, KEYSET_PARENT_ENABLE_KIND];
+
+/// Whether `kind` is a tenant's alone ([`BINDING_KINDS`], [`GRANT_KINDS`],
+/// [`TRUST_KEYSET_KINDS`]): a decision of it needs `--tenant`.
 fn is_tenant_kind(kind: &str) -> bool {
-    BINDING_KINDS.contains(&kind) || GRANT_KINDS.contains(&kind)
+    BINDING_KINDS.contains(&kind)
+        || GRANT_KINDS.contains(&kind)
+        || TRUST_KEYSET_KINDS.contains(&kind)
 }
 
 /// The decision a command sends on the pending operation `operation` (the
@@ -353,8 +372,8 @@ impl Decision {
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
     /// other status or shape, and for any answer to a decision of one of
-    /// [`BINDING_KINDS`] or [`GRANT_KINDS`] without `--tenant` (a tenant's
-    /// kinds alone): exit 5.
+    /// [`BINDING_KINDS`], [`GRANT_KINDS`] or [`TRUST_KEYSET_KINDS`] without
+    /// `--tenant` (a tenant's kinds alone): exit 5.
     pub fn answer(&self, kind: &str, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
         self.answer_planned(kind, "", status, body)
     }
@@ -368,7 +387,8 @@ impl Decision {
     /// [`EGRESS_CREATE_KIND`] or [`EGRESS_ENABLE_KIND`] the plan's entry,
     /// one of [`ROLE_CREATE_KIND`] or [`ROLE_ENABLE_KIND`] the plan's
     /// binding, one of [`BINDING_KINDS`] the plan's principal binding, one
-    /// of [`GRANT_KINDS`] the plan's service grant.
+    /// of [`GRANT_KINDS`] the plan's service grant, one of
+    /// [`TRUST_KEYSET_KINDS`] the plan's trust keyset.
     ///
     /// # Errors
     ///
@@ -588,7 +608,15 @@ pub fn decide(
 /// [`GrantPlan::parse`]) as its approve writes it at `expected_revision`
 /// ([`GrantPlan::is_applied`]); the plan's `requester_credential_id`, its
 /// stored rows beyond their checks, and an update's `changed` and `prior`
-/// are compared with nothing.
+/// are compared with nothing. For [`TRUST_KEYSET_KINDS`], only with
+/// `tenant`, the trust keyset of its read's shape, of `tenant`, of the
+/// operation's `plan` (the service's exact four members of its kind,
+/// [`KeysetParentPlan::parse`]): its `id` and `name` the plan's
+/// `keyset_id` and `name`, a create's `status` the plan's
+/// ([`KeysetParentPlan::is_keyset`]), at the revision its write leaves
+/// ([`is_applied`]: a re-enable's `enabled`); the plan's
+/// `requester_credential_id` and a re-enable's `prior_name` are compared
+/// with nothing.
 fn is_of_kind(
     kind: &str,
     plan: &str,
@@ -641,6 +669,13 @@ fn is_of_kind(
                 && GrantPlan::parse(kind, plan, tenant.as_str())
                     .is_some_and(|plan| plan.is_applied(object, expected_revision))
         })
+    } else if TRUST_KEYSET_KINDS.contains(&kind) {
+        // A trust keyset operation is a tenant's alone too.
+        tenant.is_some_and(|tenant| {
+            Object::is_keyset(object, tenant)
+                && KeysetParentPlan::parse(plan, kind).is_some_and(|plan| plan.is_keyset(object))
+                && is_applied(kind, object, expected_revision)
+        })
     } else {
         true
     }
@@ -682,8 +717,9 @@ fn is_planned_source(kind: &str, plan: &str, object: &Value) -> bool {
 /// Whether `object` is what the approved operation of `kind` (of
 /// [`TRUST_SOURCE_KINDS`], [`KEYSET_VERSION_KINDS`],
 /// [`POLICY_UPDATE_KIND`], whose policy row is from revision 1 too, the
-/// two egress kinds, an entry's as a keyset version's, or the two role
-/// binding kinds, a binding's the same, created enabled) at
+/// two egress kinds, an entry's as a keyset version's, the two role
+/// binding kinds, a binding's the same, created enabled, or
+/// [`TRUST_KEYSET_KINDS`], a keyset's as a keyset version's) at
 /// `expected_revision` (the approve's `--expected-revision`, already
 /// checked equal to the operation's) wrote. A create has no target
 /// revision: the service gives its operation `expected_revision` 0
@@ -693,8 +729,8 @@ fn is_planned_source(kind: &str, plan: &str, object: &Value) -> bool {
 /// revision is from 1 (migrations 0004 and 0007), so its operation's
 /// `expected_revision` is from 1 ([`ExpectedRevision::is_stored`], the
 /// direct writes' check too), and the row is at one more (none at
-/// 2^63 - 1); an enabled keyset version, entry or binding, and a created
-/// binding, is `enabled`. Any other
+/// 2^63 - 1); an enabled keyset version, entry, binding or keyset, and a
+/// created binding, is `enabled`. Any other
 /// `expected_revision` is not one of such an operation: no answer matches.
 /// The object's `id` (and a version's `keyset_id`) is compared with the
 /// operation's plan by the caller ([`is_of_kind`]), not here.
@@ -703,19 +739,25 @@ fn is_applied(kind: &str, object: &Value, expected_revision: ExpectedRevision) -
         "trust_source_create"
         | "trust_keyset_version_create"
         | EGRESS_CREATE_KIND
-        | ROLE_CREATE_KIND => (expected_revision.get() == 0).then_some(1),
+        | ROLE_CREATE_KIND
+        | KEYSET_PARENT_CREATE_KIND => (expected_revision.get() == 0).then_some(1),
         "trust_source_update"
         | "trust_keyset_version_enable"
         | POLICY_UPDATE_KIND
         | EGRESS_ENABLE_KIND
-        | ROLE_ENABLE_KIND => expected_revision
+        | ROLE_ENABLE_KIND
+        | KEYSET_PARENT_ENABLE_KIND => expected_revision
             .successor()
             .filter(|_| expected_revision.is_stored()),
         _ => None,
     };
     let enabled = !matches!(
         kind,
-        "trust_keyset_version_enable" | EGRESS_ENABLE_KIND | ROLE_CREATE_KIND | ROLE_ENABLE_KIND
+        "trust_keyset_version_enable"
+            | EGRESS_ENABLE_KIND
+            | ROLE_CREATE_KIND
+            | ROLE_ENABLE_KIND
+            | KEYSET_PARENT_ENABLE_KIND
     ) || object.member("status").and_then(Value::as_str) == Some("enabled");
     enabled
         && revision.is_some_and(|revision| {
