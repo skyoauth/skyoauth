@@ -1,7 +1,9 @@
 //! No write left behind: the state of a test database that a refusal must
 //! leave as it was, shared by the A22 wire and TLS tests
 //! (`security::a22_wire`, `security::a22_tls`), the A49 wire and TLS tests
-//! (`security::a49_wire`, `security::a49_tls`), the A48 and A65 tests
+//! (`security::a49_wire`, `security::a49_tls`, and the workload route
+//! probes `security::a49_workload_wire`, `security::a49_workload_refs` and
+//! `security::a49_workload_instance`), the A48 and A65 tests
 //! (`security::a48`, `security::a65`), the A43 tests of the admin writers
 //! (`security::a43_admin`), the demo journeys `demo::m1a_1` to
 //! `demo::m1a_6` (and `demo::m1a_9`, which reads the audit head only) with
@@ -32,7 +34,8 @@ use sqlx::AssertSqlSafe;
 pub(crate) type Fingerprint = Vec<(String, i64, String)>;
 
 /// The [`Fingerprint`] of the database `pool` reaches. Fails if it does not
-/// see a table the admin and registry writers write.
+/// see a table the admin and registry writers write, the workload tables of
+/// the S10a write routes included.
 pub(crate) async fn fingerprint(pool: &PgPool) -> Fingerprint {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_catalog.pg_class c \
@@ -48,10 +51,25 @@ pub(crate) async fn fingerprint(pool: &PgPool) -> Fingerprint {
         "admin_identity",
         "admin_role_binding",
         "administrative_operation",
+        "audience_tenant_assignment",
         "audit_event",
         "egress_allowlist_entry",
         "instance_security_policy",
+        "principal",
+        "principal_binding",
         "recovery_state",
+        "resource_action",
+        "resource_server",
+        "resource_server_checker",
+        "resource_server_checker_tenant",
+        "service_grant",
+        "service_grant_binding",
+        "service_grant_resource_server",
+        "service_identity",
+        "service_identity_resource_server",
+        "tenant",
+        "trust_keyset",
+        "trust_keyset_version",
         "trust_source",
     ] {
         assert!(
