@@ -365,7 +365,7 @@ const APPROVE_TENANT: &str = "operator remote operations approve --tenant ID --o
 
 /// The body of a source create named `name` on `issuer`, discovered at
 /// `discovery`: reusable JWTs.
-fn source_body(name: &str, issuer: &str, discovery: &str) -> Value {
+pub(super) fn source_body(name: &str, issuer: &str, discovery: &str) -> Value {
     json!({
         "name": name, "kind": "oidc_discovery", "exact_issuer": issuer,
         "discovery_url": discovery, "jwks_keyset_id": null, "token_review_endpoint": null,

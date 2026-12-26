@@ -42,7 +42,7 @@ pub(super) const TRUST_ANCHOR: &str = "deployment/operator-ca";
 pub(super) const PIPELINE_SUB: &str = "pipeline:example/release";
 
 /// The fixed clock: `micros` after an origin in microseconds from the
-/// Unix epoch. Never shown. (`demo::m1a_4` and `demo::m1a_6` use the wire
+/// Unix epoch. Never shown. (`demo::m1a_4_library` uses the wire
 /// fixture's clock in seconds instead, `security::wire_fixture::at`.)
 pub(super) fn at(micros: u64) -> SystemTime {
     const T0: u64 = 1_790_000_000_000_000;

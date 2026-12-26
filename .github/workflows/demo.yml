@@ -45,7 +45,7 @@ jobs:
     # rounded up: 67 with the golden milestone m1a; the PR that adds or
     # lengthens a golden milestone raises it (workflows.test.mjs computes
     # the value from the committed goldens and fails until it matches).
-    timeout-minutes: 67
+    timeout-minutes: 68
     permissions:
       contents: read
     steps:

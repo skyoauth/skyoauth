@@ -1,12 +1,13 @@
-//! What M1a-4's steps share ([`super::m1a_4`]): the two decisions' output,
+//! What M1a-4's steps share ([`super::m1a_4`], [`enroll`] with
+//! [`super::m1a_6`] too): the two decisions' output,
 //! a pending request and its operation as the CLI reads it, and the checks
 //! of what a command changed and recorded. A helper module with no tests of
 //! its own.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use skyoauth_service::persistence::PgPool;
 
-use super::installation::{Installation, text};
+use super::installation::{Installation, assert_written, security_admin_actor, text};
 use super::runner::count;
 use crate::security::ledger::{Ledger, ledger};
 
@@ -283,4 +284,65 @@ pub(super) async fn events(
             )
         })
         .collect()
+}
+
+/// An operator enrolled with `leaf`'s key, holding `role` (in `tenant`, if
+/// any), by the `security_admin` `by`, the gate off: it and its binding's
+/// ID.
+pub(super) async fn enroll(
+    installation: &mut Installation,
+    by: &Operator,
+    (leaf, anchor): (&'static str, &str),
+    role: &str,
+    tenant: Option<&str>,
+) -> (Operator, String) {
+    let key_file = installation.key_file(leaf);
+    let enrolled = installation
+        .created(
+            by.leaf,
+            ["operators", "enroll"],
+            &[
+                "--public-key",
+                &key_file,
+                "--trust-anchor-ref",
+                anchor,
+                "--acknowledge-widening",
+            ],
+            &by.actor,
+            &[
+                ("admin_identity.create", "success_widening"),
+                ("admin_credential.create", "success_widening"),
+            ],
+        )
+        .await;
+    let id = text(&enrolled["operator"], "id").to_owned();
+    assert_eq!(
+        text(&enrolled["credential"], "public_identity"),
+        installation.identity(leaf)
+    );
+    let mut flags = vec!["--operator", id.as_str(), "--role", role];
+    if let Some(tenant) = tenant {
+        flags.extend(["--tenant", tenant]);
+    }
+    flags.push("--acknowledge-widening");
+    let binding = installation
+        .created(
+            by.leaf,
+            ["operator-roles", "create"],
+            &flags,
+            &by.actor,
+            &[("admin_role_binding.create", "success_widening")],
+        )
+        .await;
+    assert_written(
+        "the role binding",
+        &binding,
+        &json!({"admin_id": id, "role": role, "tenant_id": tenant, "status": "enabled"}),
+    );
+    let operator = Operator {
+        leaf,
+        actor: security_admin_actor(&id),
+        id,
+    };
+    (operator, text(&binding, "id").to_owned())
 }

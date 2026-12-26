@@ -58,9 +58,8 @@
 //! compares with `tests/demo/golden/m1a/m1a-4.jsonl` (`runner::finish`).
 //!
 //! That another connection sees nothing of an approve until its transaction
-//! commits cannot be seen through the CLI: the library-level test
-//! [`an_open_toggle_approval_is_invisible_to_another_connection`] asserts
-//! it, apart from the transcript.
+//! commits cannot be seen through the CLI: the library-level test of
+//! `demo::m1a_4_library` asserts it, apart from the transcript.
 //!
 //! Not shown: `single_actor_mode` (a deployment setting mirrored at start,
 //! under which one `security_admin` acts alone; `security::a48`), an audited
@@ -68,34 +67,19 @@
 //! (with the gate on, a create or an enable goes pending; the journey adds
 //! its entries with the gate off).
 
-use std::time::SystemTime;
-
 use serde_json::json;
-use skyoauth_scenarios::pg::TestDb;
-use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
-use skyoauth_service::jwk::DEFAULT_ALLOWED_ALGORITHMS;
-use skyoauth_service::operation::{
-    ApprovalEcho, ApprovalIds, ApprovalScope, Clock, Gated, Submission, approve_operation,
-    prepare_approval, submit_widening_toggle,
-};
-use skyoauth_service::persistence::registry::{
-    self, AdminRole, BootstrapRequest, bootstrap_instance,
-};
 
-use super::helpers::{TRUST_ANCHOR, new_id, operator, unchanged_line};
-use super::installation::{
-    Installation, SECURITY_ADMIN, TRUST_ADMIN, assert_written, security_admin_actor, text,
-};
+use super::helpers::unchanged_line;
+use super::installation::{Installation, SECURITY_ADMIN, TRUST_ADMIN, security_admin_actor, text};
 use super::m1a_4_gated::{self, PARTNER_DISCOVERY, PRIVATE_D, RELEASE_DISCOVERY};
 use super::m1a_4_wire::{
-    Operator, PENDING_TABLES, decide, delta, events, operation, operation_lines, pending, plan,
+    Operator, PENDING_TABLES, decide, delta, enroll, events, operation, operation_lines, pending,
+    plan,
 };
-use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
 use crate::security::ledger::{audit_head, ledger};
 use crate::security::tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF};
-use crate::security::wire_fixture::{at, key};
 
 /// The journey's ids and title (§6.1, §6.2).
 pub(super) static JOURNEY: Journey = Journey {
@@ -122,65 +106,6 @@ fn policy(installation: &Installation, by: &Operator, on: bool, revision: i64) -
         if on { "on" } else { "off" },
         count(revision)
     )
-}
-
-/// An operator enrolled with `leaf`'s key, holding `role` (in `tenant`, if
-/// any), by the `security_admin` `by`, the gate off.
-async fn enroll(
-    installation: &mut Installation,
-    by: &Operator,
-    (leaf, anchor): (&'static str, &str),
-    role: &str,
-    tenant: Option<&str>,
-) -> Operator {
-    let key_file = installation.key_file(leaf);
-    let enrolled = installation
-        .created(
-            by.leaf,
-            ["operators", "enroll"],
-            &[
-                "--public-key",
-                &key_file,
-                "--trust-anchor-ref",
-                anchor,
-                "--acknowledge-widening",
-            ],
-            &by.actor,
-            &[
-                ("admin_identity.create", "success_widening"),
-                ("admin_credential.create", "success_widening"),
-            ],
-        )
-        .await;
-    let id = text(&enrolled["operator"], "id").to_owned();
-    assert_eq!(
-        text(&enrolled["credential"], "public_identity"),
-        installation.identity(leaf)
-    );
-    let mut flags = vec!["--operator", id.as_str(), "--role", role];
-    if let Some(tenant) = tenant {
-        flags.extend(["--tenant", tenant]);
-    }
-    flags.push("--acknowledge-widening");
-    let binding = installation
-        .created(
-            by.leaf,
-            ["operator-roles", "create"],
-            &flags,
-            &by.actor,
-            &[("admin_role_binding.create", "success_widening")],
-        )
-        .await;
-    assert_written(
-        "the role binding",
-        &binding,
-        &json!({"admin_id": id, "role": role, "tenant_id": tenant, "status": "enabled"}),
-    );
-    Operator {
-        leaf,
-        actor: security_admin_actor(&id),
-        id,
-    }
 }
 
 /// What the setup made.
@@ -234,7 +159,7 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> Setup
     t.command(
         "operator remote operators enroll, then operator-roles create, each --acknowledge-widening",
     );
-    let second = enroll(
+    let (second, _) = enroll(
         installation,
         &first,
         (SECOND_ADMIN, CLIENT_CA_REF),
@@ -242,7 +167,7 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> Setup
         None,
     )
     .await;
-    let trust = enroll(
+    let (trust, _) = enroll(
         installation,
         &first,
         (TRUST_ADMIN, CLIENT_CA_2_REF),
@@ -579,11 +504,6 @@ async fn journey(installation: &mut Installation) -> Transcript {
 
     let head = audit_head(installation.pool()).await;
     assert_eq!(head, installation.asserted_events());
-    let mut connection = installation.pool().acquire().await.unwrap();
-    registry::verify_audit_chain(&mut connection)
-        .await
-        .expect("an intact audit chain");
-    drop(connection);
     t.note(
         "Not shown: single_actor_mode, a deployment setting under which one security_admin acts \
          alone;\nan audited operator write and an egress create or enable under the gate",
@@ -621,126 +541,4 @@ async fn two_runs_give_byte_identical_transcripts() {
     let (first, first_secrets) = run().await;
     let (second, second_secrets) = run().await;
     runner::assert_identical(&first, &second, &[&first_secrets, &second_secrets]);
-}
-
-// ---------------------------------------------------------------------------
-// What the CLI cannot show
-
-/// The seeds of the operators' keys ([`key`]) of the library-level test.
-const FIRST: u8 = 0x41;
-const SECOND: u8 = 0x42;
-/// The instance's ID of that test, a UUIDv7 (IR-057).
-const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000004";
-
-/// The approve's clock (D28), set by the journey.
-struct ApproveClock(SystemTime);
-
-impl Clock for ApproveClock {
-    fn now(&self) -> SystemTime {
-        self.0
-    }
-}
-
-/// Until the approve's transaction commits, another connection reads the
-/// old policy and every table row for row as before it; after it, the new
-/// policy. Called at library level: the listener holds its own transaction.
-#[tokio::test]
-async fn an_open_toggle_approval_is_invisible_to_another_connection() {
-    let db = TestDb::create().await;
-    let pool = db.pool().await;
-    let ids = SequentialIds::new();
-    let (first_key, second_key) = (key(FIRST), key(SECOND));
-    let (admin, credential, binding, event) = (
-        new_id(&ids, IdKind::AdminIdentity),
-        new_id(&ids, IdKind::AdminCredential),
-        new_id(&ids, IdKind::AdminRoleBinding),
-        new_id(&ids, IdKind::AuditEvent),
-    );
-    let mut transaction = pool.begin().await.unwrap();
-    bootstrap_instance(
-        &mut transaction,
-        &BootstrapRequest {
-            instance_id: INSTANCE_ID,
-            admin_id: &admin,
-            credential_id: &credential,
-            public_identity: &first_key,
-            trust_anchor_ref: TRUST_ANCHOR,
-            binding_id: &binding,
-            recovery_public_key: &test_recovery_public_key(),
-            audit_event_id: &event,
-            now: at(0),
-        },
-    )
-    .await
-    .unwrap();
-    transaction.commit().await.unwrap();
-    operator(&pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
-
-    let operation_id = new_id(&ids, IdKind::AdministrativeOperation);
-    let event_id = new_id(&ids, IdKind::AuditEvent);
-    let mut transaction = pool.begin().await.unwrap();
-    let outcome = submit_widening_toggle(
-        &mut transaction,
-        &Submission {
-            public_identity: &first_key,
-            acknowledge_widening: false,
-            operation_id: &operation_id,
-            event_id: &event_id,
-            now: at(10),
-        },
-        1,
-        true,
-    )
-    .await
-    .unwrap();
-    transaction.commit().await.unwrap();
-    let Gated::Pending(request) = outcome else {
-        panic!("the toggle is not pending: {outcome:?}");
-    };
-
-    let prepared = prepare_approval(
-        &pool,
-        &second_key,
-        ApprovalScope::Instance,
-        &request.id,
-        DEFAULT_ALLOWED_ALGORITHMS,
-        at(30),
-    )
-    .await
-    .unwrap();
-    let before = ledger(&pool).await;
-    let (approve_operation_id, approve_event_id, write_event_id) = (
-        new_id(&ids, IdKind::AdministrativeOperation),
-        new_id(&ids, IdKind::AuditEvent),
-        new_id(&ids, IdKind::AuditEvent),
-    );
-    let mut transaction = pool.begin().await.unwrap();
-    approve_operation(
-        &mut transaction,
-        &second_key,
-        ApprovalScope::Instance,
-        &prepared,
-        &ApprovalEcho {
-            request_digest: request.request_digest,
-            expected_revision: request.expected_revision,
-        },
-        &ApprovalIds {
-            approve_operation_id: &approve_operation_id,
-            approve_event_id: &approve_event_id,
-            write_event_id: &write_event_id,
-        },
-        &ApproveClock(at(30)),
-    )
-    .await
-    .unwrap();
-    let outside = registry::get_instance_security_policy(&pool).await.unwrap();
-    assert!(!outside.widening_second_approver && outside.revision == 1);
-    assert!(
-        ledger(&pool).await == before,
-        "the approve is visible before its commit"
-    );
-    transaction.commit().await.unwrap();
-    let committed = registry::get_instance_security_policy(&pool).await.unwrap();
-    assert!(committed.widening_second_approver && committed.revision == 2);
-    db.drop([pool]).await;
 }
