@@ -290,9 +290,7 @@ impl Installation {
     /// The path `name` in the workstation's private directory, for a file
     /// the binary writes (`--out`) and reads back.
     pub(super) fn file_path(&self, name: &str) -> String {
-        let path = self.files.file(name, "");
-        fs::remove_file(&path).unwrap();
-        path.to_str().unwrap().to_owned()
+        self.files.path(name).to_str().unwrap().to_owned()
     }
 
     /// The path of the `--seed-file` `name` holding the hexadecimal

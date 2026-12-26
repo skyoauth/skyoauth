@@ -91,3 +91,16 @@ path = "hermetic.rs"
 [[test]]
 name = "pg"
 path = "pg.rs"
+
+# The database half of A64's `recovery-offline` chain (layout §5 Q6): a
+# helper run as a process by the chain's jobs and by the `recovery_offline`
+# target of `skyoauth-operator`, which keeps no dependency on the service.
+# It issues and applies a recovery challenge with the registry's own
+# functions at an injected clock, which the served binary never takes. An
+# example, so that no `cargo build` of the workspace or release builds it,
+# with `test = false`, so that no test run builds it as a test; outside
+# `examples/` (the target discovery of scripts/ci/root-transport-run.test.mjs).
+[[example]]
+name = "recovery_offline_db"
+path = "helpers/recovery_offline_db.rs"
+test = false

@@ -42,8 +42,14 @@
 //! control character must not reach the terminal), or print a signature or
 //! a seed.
 //!
+//! A64's tests of this job's leg are in [`a64`] (Unix only): the seed
+//! file, a challenge for another instance, and the key material of the
+//! requests the operator sends.
+//!
 //! Portable: the Unix-only cases are gated.
 
+#[cfg(unix)]
+mod a64;
 mod online;
 mod remote;
 mod remote_action_writes;

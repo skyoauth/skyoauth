@@ -119,7 +119,7 @@ impl Watch {
 /// directory, that answers its connections in order with its answers and
 /// keeps every request it read. A connection after the last answer is
 /// read and closed unanswered.
-struct Fake {
+pub(in crate::cli) struct Fake {
     dir: Private,
     socket: PathBuf,
     done: Arc<AtomicBool>,
@@ -159,7 +159,7 @@ impl Fake {
     }
 
     /// A fake service that answers each of `lines` in order.
-    fn lines(lines: &[Vec<u8>]) -> Self {
+    pub(in crate::cli) fn lines(lines: &[Vec<u8>]) -> Self {
         Self::new(lines.iter().cloned().map(Answer::Line).collect())
     }
 
@@ -182,7 +182,7 @@ impl Fake {
     }
 
     /// Runs `command` with this service's socket flags and `rest`.
-    fn run(&self, command: &str, rest: &[OsString]) -> Run {
+    pub(in crate::cli) fn run(&self, command: &str, rest: &[OsString]) -> Run {
         let mut arguments: Vec<OsString> = vec![command.into()];
         arguments.extend(self.flags());
         arguments.extend(rest.iter().cloned());
@@ -191,7 +191,7 @@ impl Fake {
 
     /// Ends the service once the run is over: the request of every
     /// connection it accepted, in order.
-    fn finish(mut self) -> Vec<Vec<u8>> {
+    pub(in crate::cli) fn finish(mut self) -> Vec<Vec<u8>> {
         self.done.store(true, Ordering::SeqCst);
         self.server
             .take()

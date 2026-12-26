@@ -905,10 +905,12 @@ const functionAt = (file, line) => functions(file).filter((f) => f.start <= line
 // kind, root, dir }, `dir` its member's directory. From the manifests: the workspace's members and of each its
 // library (`src/lib.rs`: its unit tests), its binary (`src/main.rs`) and
 // `src/bin/*` binaries, `tests/*.rs` and `tests/*/main.rs` unless
-// `autotests = false`, and each `[[test]]`. A manifest table or a
-// directory of targets this does not read (`[lib]`, `[[bin]]`, examples,
-// benches; a dependency's own table, `[target.*]` too) throws, to be added
-// here.
+// `autotests = false`, and each `[[test]]` (one with `test = false` too:
+// it is built and run as a test when named, `--test NAME`). A `[[bin]]` or
+// an `[[example]]` with `test = false` is no test target. A manifest table
+// or a directory of targets this does not read (`[lib]`, any other
+// `[[bin]]` or `[[example]]`, `examples/`, benches; a dependency's own
+// table, `[target.*]` too) throws, to be added here.
 // A manifest's text with each table header alone on its line (a trailing
 // `# comment` dropped), so that the line-anchored reads below see every
 // table. A line that starts with `[` and is no table header throws.
@@ -930,7 +932,7 @@ function workspaceTargets() {
     const toml = manifest(join(dir, 'Cargo.toml'));
     const pkg = /^\[package\]\nname = "([^"]+)"$/m.exec(toml)[1];
     for (const table of toml.match(/^\[\[?[^\]]+\]\]?$/gm)) {
-      if (!['[package]', '[dependencies]', '[dev-dependencies]', '[build-dependencies]', '[features]', '[lints]', '[[test]]', '[[bin]]'].includes(table) && !/^\[(?:target\.(?:'[^']*'|"[^"]*"|[^.'"]+)\.(?:dev-|build-)?dependencies\]$|lints\.|package\.metadata)/.test(table)) throw new Error(`${dir}/Cargo.toml: ${table}: a table the target discovery does not read`);
+      if (!['[package]', '[dependencies]', '[dev-dependencies]', '[build-dependencies]', '[features]', '[lints]', '[[test]]', '[[bin]]', '[[example]]'].includes(table) && !/^\[(?:target\.(?:'[^']*'|"[^"]*"|[^.'"]+)\.(?:dev-|build-)?dependencies\]$|lints\.|package\.metadata)/.test(table)) throw new Error(`${dir}/Cargo.toml: ${table}: a table the target discovery does not read`);
     }
     for (const d of ['examples', 'benches']) if (exists(join(dir, d))) throw new Error(`${dir}/${d}: targets the discovery does not read`);
     const at = (f) => exists(join(dir, f));
@@ -951,6 +953,16 @@ function workspaceTargets() {
       const at = out.findIndex((t) => t.id === `${pkg}::bin/${name}`);
       if (at < 0) throw new Error(`${dir}/Cargo.toml: [[bin]] ${name}: not a discovered binary`);
       out.splice(at, 1);
+    }
+    // An `[[example]]` is read only as `test = false` at a path outside
+    // `examples/` (which throws above): built by `cargo build --examples`
+    // and by test runs that build examples, never as a test. Its file is
+    // in no test target (NOT_IN_A_TARGET).
+    for (const block of toml.split(/^\[\[example\]\]$/m).slice(1)) {
+      const body = block.split(/^\[/m)[0];
+      const name = /^name = "([^"]+)"$/m.exec(body)?.[1];
+      const path = /^path = "([^"]+)"$/m.exec(body)?.[1];
+      if (!name || !path || !/^test = false$/m.test(body) || !/^[\w/]+\.rs$/.test(path) || path.startsWith('examples/')) throw new Error(`${dir}/Cargo.toml: [[example]] ${name}: only \`test = false\` with a path outside examples/ is read`);
     }
     if (!/^autotests = false$/m.test(toml)) {
       for (const e of entries('tests')) {
@@ -1982,6 +1994,7 @@ describe('summarize', () => {
         'skyoauth-operator::operator operator/tests/cli/sign.rs cli::sign:: only cli::sign::seed_file_protection_on_unix',
         'skyoauth-operator::operator operator/tests/local_path/mod.rs local_path::',
         'skyoauth-operator::operator operator/tests/support/mod.rs support::',
+        'skyoauth-operator::operator operator/tests/support/secret_scan.rs support::secret_scan::',
         'skyoauth-scenarios::pg tests/pg.rs ',
         'skyoauth-scenarios::pg tests/harness/admin_tls.rs harness::admin_tls::',
         'skyoauth-scenarios::pg tests/harness/local_client_round_trip.rs harness::local_client_round_trip::',
@@ -2350,6 +2363,7 @@ const rustFiles = () => {
 const OPERATOR_BIN = 'the operator binary (`test = false`): it holds no tests; the operator target runs the built binary';
 const NOT_IN_A_TARGET = {
   'service/build.rs': 'the build script: it is no test target and prints no test output',
+  'tests/helpers/recovery_offline_db.rs': 'the `recovery_offline_db` example (`test = false`): a helper the recovery-offline chain runs as a process; it holds no tests',
   'operator/src/bin/skyoauth-operator/artifact.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_bootstrap.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_issue_challenge.rs': OPERATOR_BIN,
@@ -2485,7 +2499,7 @@ describe('the workspace\'s Rust sources', () => {
     assert.ok(targets.some((x) => x.id === 'skyoauth-service::bin/skyoauth-service'));
     assert.ok(targets.filter((x) => x.kind === 'test' && x.id.startsWith('skyoauth-service::')).length > 30);
     // Only operator and scenarios declare their test targets.
-    assert.deepEqual(targets.filter((x) => x.kind === 'test' && !x.id.startsWith('skyoauth-service::')).map((x) => x.id), ['skyoauth-scenarios::hermetic', 'skyoauth-scenarios::pg', 'skyoauth-operator::operator']);
+    assert.deepEqual(targets.filter((x) => x.kind === 'test' && !x.id.startsWith('skyoauth-service::')).map((x) => x.id), ['skyoauth-scenarios::hermetic', 'skyoauth-scenarios::pg', 'skyoauth-operator::operator', 'skyoauth-operator::recovery_offline']);
     const files = workspaceFiles();
     assert.deepEqual(rustFiles().filter((f) => !files.has(f)), Object.keys(NOT_IN_A_TARGET).sort());
     t.diagnostic(`${targets.length} test targets (${targets.map((x) => x.id).join(', ')}), ${files.size} files`);
@@ -3437,7 +3451,9 @@ describe('the workspace\'s Rust sources', () => {
       assert.deepEqual(workspaceTargets().map((x) => `${x.id} ${x.kind} ${x.root}`), ids),
     );
     withSources({ [op]: `${read(op)}\n[lib] # a library target\npath = "src/other.rs"\n` }, () => assert.throws(() => workspaceTargets(), /\[lib\]: a table the target discovery does not read/));
-    withSources({ [op]: `${read(op)}\n[[example]] # x\nname = "x"\n` }, () => assert.throws(() => workspaceTargets(), /\[\[example\]\]: a table the target discovery does not read/));
+    withSources({ [op]: `${read(op)}\n[[example]] # x\nname = "x"\npath = "helpers/x.rs"\n` }, () => assert.throws(() => workspaceTargets(), /\[\[example\]\] x: only `test = false` with a path outside examples\/ is read/));
+    withSources({ [op]: `${read(op)}\n[[example]] # x\nname = "x"\npath = "examples/x.rs"\ntest = false\n` }, () => assert.throws(() => workspaceTargets(), /\[\[example\]\] x: only `test = false` with a path outside examples\/ is read/));
+    withSources({ [op]: `${read(op)}\n[[example]] # x\nname = "x"\npath = "helpers/x.rs"\ntest = false\n` }, () => assert.deepEqual(workspaceTargets().map((x) => `${x.id} ${x.kind} ${x.root}`), ids));
     withSources({ [op]: `${read(op)}\n[oops\n` }, () => assert.throws(() => workspaceTargets(), /operator\/Cargo\.toml:\d+: \[oops: a line that starts with \[ and is no table header/));
   });
 

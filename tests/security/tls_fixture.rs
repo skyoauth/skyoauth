@@ -156,9 +156,15 @@ impl PrivateDir {
         Self(path)
     }
 
+    /// The path of the entry `name` of the directory, which this creates
+    /// nothing at: for a file another process writes.
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
     /// Writes `text` into the file `name` of the directory: its path.
     pub(crate) fn file(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.0.join(name);
+        let path = self.path(name);
         std::fs::write(&path, text)
             .unwrap_or_else(|err| panic!("the file {}: {err}", path.display()));
         path

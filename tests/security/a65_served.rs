@@ -19,9 +19,9 @@
 //! Every write is a `remote` command of the built operator as that operator
 //! (`security::a22_binary::Workstation`), over real mutual TLS; the gate is
 //! off as the first start leaves it, so an allowed write applies at once.
-//! The keyset's tenant, the keyset parent (no route writes one) and the
-//! operator's `trust_admin` binding in that tenant are seeded with the
-//! registry's bare writers before the ledger is first read.
+//! The keyset's tenant, the keyset parent (its admin route is not under
+//! test here) and the operator's `trust_admin` binding in that tenant are
+//! seeded with the registry's bare writers before the ledger is first read.
 //!
 //! **The contract** (`docs/contracts/public-api.md`): an operator
 //! enrollment's or credential add's key "whose algorithm the signature
@@ -67,7 +67,7 @@ use skyoauth_service::{
 use super::{
     a22_binary::{Run, Workstation, refused, without_steps},
     a48_server_start::Server,
-    a65::{NEW_RECOVERY_SEED, NO_ED25519, RECOVERY_SEED, hex, p256_spki},
+    a65::{NEW_RECOVERY_SEED, NO_ED25519, RECOVERY_SEED, challenge_algorithm, hex, p256_spki},
     a65_server_start::{Installation, stop},
     ledger::{assert_unchanged, ledger},
     tls_fixture::CLIENT_CA_REF,
@@ -571,13 +571,9 @@ async fn a65_neg_the_served_socket_issue_of_a_refused_replacement_key_is_refused
     let run = issue("replacement-p256.der", &p256_spki());
     assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
     let id = line_value(&run.stdout, "operation_id");
-    let algorithm: Option<String> = sqlx::query_scalar(
-        "SELECT credential_key_algorithm FROM administrative_operation WHERE id = $1",
-    )
-    .bind(&id)
-    .fetch_one(served.pool())
-    .await
-    .unwrap();
-    assert_eq!(algorithm.as_deref(), Some("p256"));
+    assert_eq!(
+        challenge_algorithm(served.pool(), &id).await.as_deref(),
+        Some("p256")
+    );
     served.finish().await;
 }

@@ -595,4 +595,4 @@ fn online_commands_exit_2_without_unix_sockets() {
 
 mod parse;
 #[cfg(unix)]
-mod unix;
+pub(super) mod unix;

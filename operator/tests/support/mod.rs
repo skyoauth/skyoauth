@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+pub mod secret_scan;
+
 use serde_json::Value;
 
 /// The shared fixture directory, `tests/conformance/fixtures` at the

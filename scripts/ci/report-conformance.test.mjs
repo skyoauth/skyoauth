@@ -1642,7 +1642,7 @@ describe('input errors', () => {
     ]);
     assert.equal(r.code, 2);
     assert.deepEqual(r.json.input_errors, [
-      '100/junit-scenarios-pg-x86_64-attempt-1: no leg file, and not a known artifact of a non-conformance job (^service-nextest-junit-[1-9]\\d*$, ^service-nextest-root-junit-[1-9]\\d*$, ^rust-coverage$, ^typescript-coverage$, ^conformance-report-[1-9]\\d*$, ^demo-videos-[1-9]\\d*$, ^demo-raw-recordings-[1-9]\\d*$); its results cannot be placed',
+      '100/junit-scenarios-pg-x86_64-attempt-1: no leg file, and not a known artifact of a non-conformance job (^service-nextest-junit-[1-9]\\d*$, ^service-nextest-root-junit-[1-9]\\d*$, ^rust-coverage$, ^typescript-coverage$, ^conformance-report-[1-9]\\d*$, ^demo-videos-[1-9]\\d*$, ^demo-raw-recordings-[1-9]\\d*$, ^recovery-offline-emit-[1-9]\\d*$, ^recovery-offline-sign-[1-9]\\d*$); its results cannot be placed',
     ]);
     assert.deepEqual(r.json.ignored_artifacts, []);
     assert.match(r.out, /\*\*Input errors: this report cannot be trusted \(1\)\.\*\*/);
@@ -1850,7 +1850,7 @@ describe('the resolution check in scenarios-pg', () => {
     const [step] = stepsOf(body()).filter((x) => CHECK.test(x));
     const run = blockOf(step, 'run', 8);
     assert.equal(run.length, 2, step);
-    const m = /^cargo nextest list --locked((?: -p [a-z0-9_-]+)+) --profile ci --message-format json > "(\$RUNNER_TEMP\/[a-z.-]+)"$/.exec(run[0]);
+    const m = /^cargo nextest list --locked((?: -p [a-z0-9_-]+)+) --lib --bins --test '\*' --profile ci --message-format json > "(\$RUNNER_TEMP\/[a-z.-]+)"$/.exec(run[0]);
     assert.ok(m, run[0]);
     assert.equal(run[1], `node scripts/ci/check-conformance-registry.mjs --nextest-list "${m[2]}"`);
     const listed = m[1].trim().split(/\s*-p\s+/).filter(Boolean).sort();
@@ -1908,6 +1908,164 @@ describe('the resolution check in scenarios-hermetic', () => {
     assert.deepEqual(legUploads(wf(two, 'scenarios-pg/${{ matrix.arch }}')).map((u) => u.leg), [null]);
     assert.deepEqual(legUploads(wf(two, 'scenarios-hermetic/${{ matrix.os }}')).map((u) => u.leg), [null, null]);
     assert.throws(() => legUploads(wf('        arch: [x86_64, aarch64]\n')), /a leg job's matrix is an include list/);
+  });
+});
+
+// The operator job runs the per-job mode on its list of the `operator`
+// target alone; A64's recovery-offline chain hands files from job to job,
+// and only its last job runs registered tests (layout §5 Q6). Its target
+// has `test = false`, so it leaves every default run; the all-jobs list of
+// scenarios-pg names it with `--test '*'`.
+describe('the resolution check in operator and the recovery-offline chain', () => {
+  const jobs = () => workflowJobs(ciText());
+  const checkOf = (job) => new RegExp(`node scripts/ci/check-conformance-registry\\.mjs --job ${job} --nextest-list `);
+  // setup-node, npm ci and the check run whatever the tests did, and neither
+  // they nor the job may hide a failure.
+  const assertCheckGates = (body, check) => {
+    const steps = stepsOf(body).filter((x) => ['node', 'npm', 'check'].includes(afterUpload(check)(x)));
+    assert.deepEqual(steps.map(afterUpload(check)), ['node', 'npm', 'check']);
+    for (const x of steps) {
+      assert.match(x, /^ {8}if: success\(\) \|\| failure\(\)$/m, x);
+      assert.doesNotMatch(x, /continue-on-error/, x);
+    }
+    assert.doesNotMatch(body, /^ {4}continue-on-error:/m);
+  };
+  // The steps from the test run on, by kind (afterUpload), the test run and
+  // the upload as 'tests' and 'upload'.
+  const tail = (body, check) => {
+    const steps = stepsOf(body);
+    const tests = steps.findIndex((x) => /cargo nextest run /.test(x));
+    assert.ok(tests >= 0, 'no test run');
+    return steps.slice(tests).map((x, i) => (i === 0 ? 'tests' : /uses: actions\/upload-artifact@/.test(x) ? 'upload' : /- name: Record the leg$/m.test(x) ? 'leg' : afterUpload(check)(x)));
+  };
+
+  test('operator: its tests, the upload, then the check on the list of the operator target alone', () => {
+    const body = jobs().get('operator');
+    const check = checkOf('operator');
+    assert.deepEqual(tail(body, check), ['tests', 'leg', 'upload', 'node', 'npm', 'check', 'count']);
+    const steps = stepsOf(body);
+    assert.match(steps.find((x) => /cargo nextest run /.test(x)), /^ {8}run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci$/m);
+    assertCheckGates(body, check);
+    assert.deepEqual(blockOf(steps.find((x) => check.test(x)), 'run', 8), [
+      'cargo nextest list --locked -p skyoauth-operator --test operator --all-features --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"',
+      'node scripts/ci/check-conformance-registry.mjs --job operator --nextest-list "$RUNNER_TEMP/nextest-list.json"',
+    ]);
+    assert.match(body, /^ {4}permissions:\n {6}contents: read\n(?! {6})/m);
+    assert.ok(needsOf(jobs().get('ci-passed')).includes('operator'));
+  });
+
+  test('recovery-offline: runs after both earlier jobs, fails unless both passed, and checks its own list', () => {
+    const body = jobs().get('recovery-offline');
+    const check = checkOf('recovery-offline');
+    assert.deepEqual(needsOf(body), ['changes', 'recovery-offline-emit', 'recovery-offline-sign']);
+    // Not skipped when an earlier job fails: its first step fails it.
+    assert.equal(jobIf(body), "!cancelled() && needs.changes.outputs.code == 'true'");
+    const steps = stepsOf(body);
+    assert.match(steps[0], /^ {10}EMIT: \$\{\{ needs\.recovery-offline-emit\.result \}\}$/m);
+    assert.match(steps[0], /^ {10}SIGN: \$\{\{ needs\.recovery-offline-sign\.result \}\}$/m);
+    assert.match(steps[0], /if \[ "\$EMIT" != success \] \|\| \[ "\$SIGN" != success \]; then\n[^\n]*\n {12}exit 1$/m);
+    assert.deepEqual(tail(body, check), ['tests', 'leg', 'upload', 'node', 'npm', 'check', 'count']);
+    assert.match(steps.find((x) => /cargo nextest run /.test(x)), /^ {8}run: cargo nextest run --locked -p skyoauth-operator --test recovery_offline --profile ci$/m);
+    assertCheckGates(body, check);
+    assert.deepEqual(blockOf(steps.find((x) => check.test(x)), 'run', 8), [
+      'cargo nextest list --locked -p skyoauth-operator --test recovery_offline --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"',
+      'node scripts/ci/check-conformance-registry.mjs --job recovery-offline --nextest-list "$RUNNER_TEMP/nextest-list.json"',
+    ]);
+    // Each earlier job feeds the next by the name it gives, from this run.
+    assert.deepEqual(needsOf(jobs().get('recovery-offline-sign')), ['changes', 'recovery-offline-emit']);
+    for (const [job, from] of [['recovery-offline-sign', ['recovery-offline-emit']], ['recovery-offline', ['recovery-offline-emit', 'recovery-offline-sign']]]) {
+      const names = stepNamed(jobs().get(job), /uses: actions\/download-artifact@/).map((d) => value(d, 'name'));
+      assert.deepEqual(names, from.map((f) => `\${{ needs.${f}.outputs.artifact }}`), job);
+    }
+    for (const job of ['recovery-offline-emit', 'recovery-offline-sign', 'recovery-offline']) {
+      assert.match(jobs().get(job), /^ {4}permissions:\n {6}contents: read\n(?! {6})/m, job);
+      assert.ok(needsOf(jobs().get('ci-passed')).includes(job), `ci-passed needs ${job}`);
+    }
+  });
+
+  test('the sign job is offline: no service, no database and no database variable', () => {
+    const body = jobs().get('recovery-offline-sign');
+    assert.doesNotMatch(body, /^ {4}services:/m);
+    assert.doesNotMatch(body, /DATABASE|PG_CONTAINER|PG[A-Z]+:|postgres/);
+  });
+
+  test('the emit and sign jobs upload exactly the files that the chain\'s seed scan reads', () => {
+    const scanned = { 'recovery-offline-emit': ['challenge', 'instance', 'clock', 'database.sql'], 'recovery-offline-sign': ['response', 'clock'] };
+    for (const [job, files] of Object.entries(scanned)) {
+      const [upload, ...more] = stepNamed(jobs().get(job), /uses: actions\/upload-artifact@/);
+      assert.deepEqual(more, [], job);
+      assert.deepEqual(blockOf(upload, 'path'), files.map((f) => `\${{ runner.temp }}/${job}/${f}`), job);
+    }
+    const scan = repoText(join('operator', 'tests', 'recovery_offline', 'secrets.rs'));
+    assert.ok(scan.includes(`("emit", "database.sql")`));
+    assert.ok(scan.includes(`["challenge", "instance", "clock"].map(|f| ("emit", f))`));
+    assert.ok(scan.includes(`["response", "clock"].map(|f| ("sign", f))`));
+  });
+
+  // Runs the chain script's `emit` or `restore-dump` with stubs for the
+  // helper and every client, each recording its name and arguments.
+  const chainScript = (args, variables) => {
+    const dir = mkdtempSync(join(tmpdir(), 'recovery-offline-url-'));
+    try {
+      const ran = join(dir, 'ran');
+      for (const name of ['helper', 'psql', 'pg_dump', 'docker']) writeFileSync(join(dir, name), `#!/bin/sh\necho "${name} $*" >> '${ran}'\n`, { mode: 0o755 });
+      mkdirSync(join(dir, 'emit'));
+      writeFileSync(join(dir, 'emit', 'database.sql'), 'SELECT 1;\n');
+      const script = join(dirname(fileURLToPath(import.meta.url)), 'recovery-offline.sh');
+      const env = { PATH: `${dir}:${process.env.PATH}`, SKYOAUTH_RECOVERY_OFFLINE_HELPER: join(dir, 'helper'), SKYOAUTH_RECOVERY_OFFLINE_DATABASE: 'applied', ...variables };
+      const r = spawnSync('bash', [script, args, join(dir, args === 'emit' ? 'out' : 'emit')], { env, encoding: 'utf8' });
+      return { status: r.status, stderr: r.stderr, ran: existsSync(ran) ? readFileSync(ran, 'utf8').split('\n').filter(Boolean) : [] };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test('the chain script refuses a URL or database name it would misread, before it runs the helper or a client', () => {
+    const url = 'postgres://u@localhost:5432/db';
+    const refused = [
+      ['emit', `${url}?sslmode=require`, 'applied', /must have no query/],
+      ['restore-dump', `${url}?sslmode=require`, 'applied', /must have no query/],
+      ['emit', 'postgres://localhost:5432', 'applied', /must be postgres:/],
+      ['restore-dump', 'postgres://localhost:5432', 'applied', /must be postgres:/],
+      ['restore-dump', url, 'MixedCase', /a database name is/],
+      ['restore-dump', url, 'a;drop', /a database name is/],
+      ['restore-dump', url, '1st', /a database name is/],
+      ['restore-dump', url, 'a'.repeat(51), /a database name is/],
+    ];
+    for (const [step, SKYOAUTH_IT_DATABASE_URL, SKYOAUTH_RECOVERY_OFFLINE_DATABASE, message] of refused) {
+      for (const PG_CONTAINER of ['', 'c']) {
+        const r = chainScript(step, { PG_CONTAINER, SKYOAUTH_IT_DATABASE_URL, SKYOAUTH_RECOVERY_OFFLINE_DATABASE });
+        assert.equal(r.status, 1, r.stderr);
+        assert.match(r.stderr, message);
+        assert.deepEqual(r.ran, []);
+      }
+    }
+  });
+
+  test('the chain script keeps the host and port of the URL and names the database it made', () => {
+    for (const [given, at] of [['postgres://u:p@localhost:5432/db', 'postgres://u:p@localhost:5432'], ['postgresql://localhost:5432/', 'postgresql://localhost:5432']]) {
+      const restored = chainScript('restore-dump', { SKYOAUTH_IT_DATABASE_URL: given });
+      assert.equal(restored.status, 0, restored.stderr);
+      assert.deepEqual(restored.ran, [
+        `psql -v ON_ERROR_STOP=1 -q --dbname=${given} -c CREATE DATABASE applied TEMPLATE template0 ENCODING 'UTF8'`,
+        `psql -v ON_ERROR_STOP=1 -q --dbname=${at}/applied`,
+      ]);
+      // The stub dumps nothing, so `emit` stops after its pg_dump.
+      const emitted = chainScript('emit', { SKYOAUTH_IT_DATABASE_URL: given });
+      assert.equal(emitted.ran.at(-1), `pg_dump --no-owner --no-privileges --dbname=${at}/a64_recovery_offline_emit`);
+    }
+  });
+
+  test('the recovery_offline target leaves every default run: only its job runs it, the rust and msrv jobs lint and check it by name', () => {
+    assert.deepEqual(TEST_JOBS.filter((x) => x[3].includes('recovery-offline')), [['nextest', 'skyoauth-operator', 'recovery_offline', ['recovery-offline']]]);
+    const block = repoText(join('operator', 'Cargo.toml')).split(/^\[\[test\]\]$/m).slice(1).map((b) => b.split(/^\[/m)[0]).find((b) => /^name = "recovery_offline"$/m.test(b));
+    assert.match(block ?? '', /^test = false$/m);
+    for (const [job, body] of jobs()) {
+      if (job === 'recovery-offline') continue;
+      for (const line of body.split('\n').filter((l) => l.includes('--test recovery_offline'))) {
+        assert.match(line, /^ {8}run: cargo (clippy|check) --locked -p skyoauth-operator --test recovery_offline --all-features/, `${job}: ${line}`);
+      }
+    }
   });
 });
 
@@ -1970,7 +2128,7 @@ describe('the conformance-report CI job', () => {
       'echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"',
     ]);
     assert.doesNotMatch(pg, /^ {8}(if|continue-on-error|shell):/m, 'runs after a passing test run, and fails the job');
-    assert.equal(step('scenarios-hermetic'), pg);
+    for (const job of ['scenarios-hermetic', 'operator', 'recovery-offline']) assert.equal(step(job), pg, job);
   });
 
   // junit-count.mjs, which that step runs: the count of the scenario tests
@@ -2084,7 +2242,7 @@ describe('the conformance-report CI job', () => {
     }
     assert.deepEqual(blockOf(report, 'DOWNLOADS'), lines, 'DOWNLOADS names each leg job (each leg of a matrix leg job) and its output, nothing else');
     // The matrix form is in use, so it stays tested.
-    assert.deepEqual(legs.filter((u) => u.matrix !== null).map((u) => u.leg), ['scenarios-hermetic/x86_64', 'scenarios-hermetic/aarch64']);
+    assert.deepEqual(legs.filter((u) => u.matrix !== null).map((u) => u.leg), ['operator/ubuntu', 'scenarios-hermetic/x86_64', 'scenarios-hermetic/aarch64']);
   });
 
   test('it is informational: after its legs unless the run is cancelled or classified docs-only, not required, read-only, no secrets, no gate flags', () => {

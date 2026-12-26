@@ -290,6 +290,12 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+      # `--all-targets` leaves out a target with `test = false`: the
+      # `recovery_offline` target of skyoauth-operator, which only the
+      # `recovery-offline` job runs, is linted on its own.
+      - name: Clippy (recovery_offline target)
+        run: cargo clippy --locked -p skyoauth-operator --test recovery_offline --all-features -- -D warnings
+
       # `ring` stays out of the build graph: every TLS surface uses
       # aws-lc-rs (docs/proposals/aws-lc-rs-migration-plan.md, PR 1 and
       # PR 4). Cargo.lock still lists `ring` (rustls-webpki's weak
@@ -362,7 +368,7 @@ jobs:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
         # same pin is in the `rust-coverage`, `service-nextest` and
-        # `scenarios-pg` jobs; bump all three together. Dependabot is not
+        # `scenarios-pg` jobs; bump all PostgreSQL 17 pins together. Dependabot is not
         # configured for this pin; bump it by hand
         # (docs/testing/conformance-layout.md section 4): take the
         # multi-arch index digest of the new 17.x tag from Docker Hub and
@@ -548,7 +554,7 @@ jobs:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
         # same pin is in the `rust-coverage`, `service-nextest` and
-        # `scenarios-pg` jobs; bump all three together. Dependabot is not
+        # `scenarios-pg` jobs; bump all PostgreSQL 17 pins together. Dependabot is not
         # configured for this pin; bump it by hand
         # (docs/testing/conformance-layout.md section 4): take the
         # multi-arch index digest of the new 17.x tag from Docker Hub and
@@ -791,6 +797,11 @@ jobs:
       - name: Check
         run: cargo check --locked --workspace --all-targets --all-features
 
+      # `--all-targets` leaves out a target with `test = false`: the
+      # `recovery_offline` target of skyoauth-operator is checked on its own.
+      - name: Check the recovery_offline target
+        run: cargo check --locked -p skyoauth-operator --test recovery_offline --all-features
+
   # The Verus proof gate of skyoauth-core (docs/aip-0001-verus.md,
   # "Migration and acceptance", item 4): scripts/ci/verus-gate.sh builds the
   # pinned Rust, Z3 and Verus (scripts/ci/verus-pins.env) with no cache,
@@ -825,9 +836,13 @@ jobs:
   # the `cfg(not(unix))` code is kept but no longer compiled in CI. Only the
   # tests run here: format
   # and lint are OS-independent and the `rust` job already runs them over
-  # the whole workspace, this crate included. The conformance wiring (JUnit
-  # leg artifacts, `conformance-report`) comes with the PR that makes these
-  # tests registry evidence.
+  # the whole workspace, this crate included. A64's tests of the `operator`
+  # target (`cli::a64`) make it a leg job (layout §3 "Leg artifacts"): it
+  # uploads the leg's JUnit report as a matrix job does, names it in an
+  # output of its own, and checks its own list of that target in the
+  # per-job mode (`--job operator`, §6 "Still open", item 8). The package's
+  # other target, `recovery_offline` (`test = false`), is not run here: it
+  # is the `recovery-offline` job's.
   operator:
     name: Operator (${{ matrix.os }})
     needs: changes
@@ -839,6 +854,12 @@ jobs:
           - os: ubuntu
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    outputs:
+      junit-artifact-ubuntu: ${{ matrix.os == 'ubuntu' && steps.junit.outputs.artifact-id && format('junit-operator-ubuntu-attempt-{0}', github.run_attempt) || '' }}
+    env:
+      SKYOAUTH_CONFORMANCE_LEG: operator/${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -893,6 +914,429 @@ jobs:
 
       - name: Test
         run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci
+
+      - name: Record the leg
+        if: always()
+        run: |
+          mkdir -p target/nextest/ci
+          printf '%s\n' "$SKYOAUTH_CONFORMANCE_LEG" > target/nextest/ci/leg
+
+      - name: Upload JUnit report
+        id: junit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-operator-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/leg
+          if-no-files-found: warn
+
+      - uses: actions/setup-node@v7
+        if: success() || failure()
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/ci/package-lock.json
+
+      - name: Install check dependencies
+        if: success() || failure()
+        working-directory: scripts/ci
+        run: npm ci --ignore-scripts
+
+      # Its own list of the `operator` target alone: the package's lib and
+      # bin tests are produced by no job (TEST_JOBS), so a list of them
+      # would fail the per-job mode, and `recovery_offline` is not built.
+      - name: Check that the registered tests exist
+        if: success() || failure()
+        run: |
+          cargo nextest list --locked -p skyoauth-operator --test operator --all-features --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
+          node scripts/ci/check-conformance-registry.mjs --job operator --nextest-list "$RUNNER_TEMP/nextest-list.json"
+
+      # As in `scenarios-pg`: runs only after a passing test run and check.
+      - name: Report scenario count
+        run: |
+          count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"
+          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
+
+  # A64's offline recovery as three jobs (conformance layout §5 Q6, leg
+  # `recovery-offline/ubuntu`; macOS and Windows deferred), each running a
+  # step of scripts/ci/recovery-offline.sh and handing the next its files
+  # as an artifact: `recovery-offline-emit` issues the challenge on a fresh
+  # database with the clock at a fixed `issued_at` (the helper example
+  # `recovery_offline_db` of skyoauth-scenarios calls the registry with that
+  # `now`; the served binary takes no injected clock and gets none) and
+  # dumps the database; `recovery-offline-sign` checks, signs and verifies
+  # it offline with the operator binary alone, `--now` carried from the
+  # emit job's clock; `recovery-offline` restores the dump and runs the
+  # `recovery_offline` target of skyoauth-operator, the chain's only tests:
+  # the response applied at the carried clock, the replay and another
+  # instance refused, one same-job run in real time on the served binary's
+  # local socket, and no private seed in the dump, the artifacts or the
+  # served binary's log. The real time never enters the chain, so runner
+  # latency between the jobs cannot expire the challenge. Only the last job
+  # is a leg job, with the leg's one JUnit report; the first two upload
+  # their files under names of NOT_CONFORMANCE (scripts/ci/report-conformance.mjs)
+  # and name them in an output, by which the next job downloads them. Each
+  # needs the one before it, and ci-passed needs all three. The artifacts
+  # hold the TEST-ONLY keys' public halves and a test database only.
+  recovery-offline-emit:
+    name: Recovery offline (1/3, emit)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id && format('recovery-offline-emit-{0}', github.run_attempt) || '' }}
+    env:
+      SKYOAUTH_IT_DATABASE_URL: postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_pg_db_1
+    services:
+      postgres:
+        # Pinned as in `scenarios-pg` (its comment says how to bump it).
+        image: postgres:17.12@sha256:b60e90042aa6b8dbecd58e224b3e36114dbf8ad754465264c2476ad58a86e45c
+        env:
+          POSTGRES_USER: ci_pg_user
+          POSTGRES_PASSWORD: ci_pg_secret_1
+          POSTGRES_DB: ci_pg_db_1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci_pg_user -d ci_pg_db_1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # The step `scenarios-pg` runs, identical in each job of the pin.
+      - name: Check PostgreSQL is reachable
+        run: |
+          pg_isready -d "$SKYOAUTH_IT_DATABASE_URL" -t 30
+          version="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version_num')"
+          echo "server_version_num: $version"
+          expected_major=17
+          if [ "${version%????}" != "$expected_major" ]; then
+            echo "::error::Expected PostgreSQL $expected_major, got server_version_num '$version'"
+            exit 1
+          fi
+          workflow=.github/workflows/ci.yml
+          services="$(grep -c '^ *postgres: *$' "$workflow" || true)"
+          images="$(grep '^ *image: .*postgres' "$workflow" | sed 's/^ *image: *//; s/ *$//')"
+          count="$(printf '%s' "$images" | grep -c '' || true)"
+          pinned="$(printf '%s' "$images" | grep -cx 'postgres:[0-9][0-9.]*@sha256:[0-9a-f]\{64\}' || true)"
+          echo "postgres services in $workflow: $services"
+          printf '%s\n' "$images" | sed 's/^/  image: /'
+          if [ "$services" -eq 0 ] || [ "$count" != "$services" ] || [ "$pinned" != "$services" ]; then
+            echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
+            exit 1
+          fi
+          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
+          for major in $majors; do
+            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
+              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
+              exit 1
+            fi
+            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
+            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
+              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+              exit 1
+            fi
+          done
+          pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
+          if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
+            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
+            exit 1
+          fi
+          tag="${pin#postgres:}"
+          tag="${tag%%@*}"
+          server="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version')"
+          server="${server%% *}"
+          echo "image tag: $tag, server_version: $server"
+          if [ "$tag" != "$server" ]; then
+            echo "::error::Image tag '$tag' does not match server_version '$server'; update tag and digest together"
+            exit 1
+          fi
+          db="skyoauth_smoke_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          trap 'psql "$SKYOAUTH_IT_DATABASE_URL" -qc "DROP DATABASE IF EXISTS $db" || echo "::warning::Could not drop $db"' EXIT
+          psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $db"
+          current="$(psql "${SKYOAUTH_IT_DATABASE_URL%/*}/$db" -v ON_ERROR_STOP=1 -tAc 'SELECT current_database()')"
+          if [ "$current" != "$db" ]; then
+            echo "::error::Connected to '$current' instead of the new database '$db'"
+            exit 1
+          fi
+          psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "DROP DATABASE $db"
+          trap - EXIT
+          echo "The role can create, connect to and drop a database ($db)"
+
+      - name: Build the helper
+        run: cargo build --locked -p skyoauth-scenarios --example recovery_offline_db
+
+      # pg_dump runs in the service container, so its version is the
+      # server's (the runner's client is older).
+      - name: Issue the challenge at the injected clock and dump the database
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          SKYOAUTH_RECOVERY_OFFLINE_HELPER: ${{ github.workspace }}/target/debug/examples/recovery_offline_db
+        run: bash scripts/ci/recovery-offline.sh emit "$RUNNER_TEMP/recovery-offline-emit"
+
+      - name: Upload the emitted files
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: recovery-offline-emit-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/recovery-offline-emit/challenge
+            ${{ runner.temp }}/recovery-offline-emit/instance
+            ${{ runner.temp }}/recovery-offline-emit/clock
+            ${{ runner.temp }}/recovery-offline-emit/database.sql
+          if-no-files-found: error
+
+  recovery-offline-sign:
+    name: Recovery offline (2/3, sign)
+    needs: [changes, recovery-offline-emit]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id && format('recovery-offline-sign-{0}', github.run_attempt) || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build the operator binary
+        run: cargo build --locked -p skyoauth-operator
+
+      - name: Download the emitted files
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.recovery-offline-emit.outputs.artifact }}
+          path: ${{ runner.temp }}/recovery-offline/emit
+
+      - name: Check, sign and verify the challenge offline at the carried clock
+        env:
+          SKYOAUTH_OPERATOR_BIN: ${{ github.workspace }}/target/debug/skyoauth-operator
+        run: bash scripts/ci/recovery-offline.sh sign "$RUNNER_TEMP/recovery-offline/emit" "$RUNNER_TEMP/recovery-offline-sign"
+
+      - name: Upload the signed response
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: recovery-offline-sign-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/recovery-offline-sign/response
+            ${{ runner.temp }}/recovery-offline-sign/clock
+          if-no-files-found: error
+
+  # Runs unless the run is cancelled, so that a failed emit or sign job
+  # fails this one too (its first step), not only skips it.
+  recovery-offline:
+    name: Recovery offline (3/3, apply)
+    needs: [changes, recovery-offline-emit, recovery-offline-sign]
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      junit-artifact: ${{ steps.junit.outputs.artifact-id && format('junit-recovery-offline-ubuntu-attempt-{0}', github.run_attempt) || '' }}
+    env:
+      SKYOAUTH_CONFORMANCE_LEG: recovery-offline/ubuntu
+      SKYOAUTH_IT_DATABASE_URL: postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_pg_db_1
+      SKYOAUTH_RECOVERY_OFFLINE_DATABASE: a64_recovery_offline_applied
+    services:
+      postgres:
+        # Pinned as in `scenarios-pg` (its comment says how to bump it).
+        image: postgres:17.12@sha256:b60e90042aa6b8dbecd58e224b3e36114dbf8ad754465264c2476ad58a86e45c
+        env:
+          POSTGRES_USER: ci_pg_user
+          POSTGRES_PASSWORD: ci_pg_secret_1
+          POSTGRES_DB: ci_pg_db_1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci_pg_user -d ci_pg_db_1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Require the emit and sign jobs
+        env:
+          EMIT: ${{ needs.recovery-offline-emit.result }}
+          SIGN: ${{ needs.recovery-offline-sign.result }}
+        run: |
+          if [ "$EMIT" != success ] || [ "$SIGN" != success ]; then
+            echo "::error::The chain's earlier jobs did not pass (emit: $EMIT, sign: $SIGN): nothing to apply"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.151
+
+      # The step `scenarios-pg` runs, identical in each job of the pin.
+      - name: Check PostgreSQL is reachable
+        run: |
+          pg_isready -d "$SKYOAUTH_IT_DATABASE_URL" -t 30
+          version="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version_num')"
+          echo "server_version_num: $version"
+          expected_major=17
+          if [ "${version%????}" != "$expected_major" ]; then
+            echo "::error::Expected PostgreSQL $expected_major, got server_version_num '$version'"
+            exit 1
+          fi
+          workflow=.github/workflows/ci.yml
+          services="$(grep -c '^ *postgres: *$' "$workflow" || true)"
+          images="$(grep '^ *image: .*postgres' "$workflow" | sed 's/^ *image: *//; s/ *$//')"
+          count="$(printf '%s' "$images" | grep -c '' || true)"
+          pinned="$(printf '%s' "$images" | grep -cx 'postgres:[0-9][0-9.]*@sha256:[0-9a-f]\{64\}' || true)"
+          echo "postgres services in $workflow: $services"
+          printf '%s\n' "$images" | sed 's/^/  image: /'
+          if [ "$services" -eq 0 ] || [ "$count" != "$services" ] || [ "$pinned" != "$services" ]; then
+            echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
+            exit 1
+          fi
+          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
+          for major in $majors; do
+            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
+              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
+              exit 1
+            fi
+            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
+            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
+              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+              exit 1
+            fi
+          done
+          pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
+          if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
+            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
+            exit 1
+          fi
+          tag="${pin#postgres:}"
+          tag="${tag%%@*}"
+          server="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version')"
+          server="${server%% *}"
+          echo "image tag: $tag, server_version: $server"
+          if [ "$tag" != "$server" ]; then
+            echo "::error::Image tag '$tag' does not match server_version '$server'; update tag and digest together"
+            exit 1
+          fi
+          db="skyoauth_smoke_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          trap 'psql "$SKYOAUTH_IT_DATABASE_URL" -qc "DROP DATABASE IF EXISTS $db" || echo "::warning::Could not drop $db"' EXIT
+          psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $db"
+          current="$(psql "${SKYOAUTH_IT_DATABASE_URL%/*}/$db" -v ON_ERROR_STOP=1 -tAc 'SELECT current_database()')"
+          if [ "$current" != "$db" ]; then
+            echo "::error::Connected to '$current' instead of the new database '$db'"
+            exit 1
+          fi
+          psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "DROP DATABASE $db"
+          trap - EXIT
+          echo "The role can create, connect to and drop a database ($db)"
+
+      - name: Download the emitted files
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.recovery-offline-emit.outputs.artifact }}
+          path: ${{ runner.temp }}/recovery-offline/emit
+
+      - name: Download the signed response
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.recovery-offline-sign.outputs.artifact }}
+          path: ${{ runner.temp }}/recovery-offline/sign
+
+      # The tests run the helper and the served binary as processes; the
+      # operator binary is their own package's (CARGO_BIN_EXE).
+      - name: Build the helper and the server binary
+        run: |
+          cargo build --locked -p skyoauth-scenarios --example recovery_offline_db
+          cargo build --locked -p skyoauth-service
+          for name in RECOVERY_OFFLINE_HELPER:examples/recovery_offline_db SERVICE_BIN:skyoauth-service; do
+            bin="$GITHUB_WORKSPACE/target/debug/${name#*:}"
+            if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+              echo "::error::cargo build did not produce the executable $bin"
+              exit 1
+            fi
+            echo "SKYOAUTH_${name%:*}=$bin" >> "$GITHUB_ENV"
+          done
+
+      - name: Restore the emitted database
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash scripts/ci/recovery-offline.sh restore-dump "$RUNNER_TEMP/recovery-offline/emit"
+
+      # Each missing input fails a test here: never a skip.
+      - name: Run the chain's tests
+        env:
+          SKYOAUTH_RECOVERY_OFFLINE_DIR: ${{ runner.temp }}/recovery-offline
+        run: cargo nextest run --locked -p skyoauth-operator --test recovery_offline --profile ci
+
+      - name: Record the leg
+        if: always()
+        run: |
+          mkdir -p target/nextest/ci
+          printf '%s\n' "$SKYOAUTH_CONFORMANCE_LEG" > target/nextest/ci/leg
+
+      - name: Upload JUnit report
+        id: junit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-recovery-offline-ubuntu-attempt-${{ github.run_attempt }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/leg
+          if-no-files-found: warn
+
+      - uses: actions/setup-node@v7
+        if: success() || failure()
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/ci/package-lock.json
+
+      - name: Install check dependencies
+        if: success() || failure()
+        working-directory: scripts/ci
+        run: npm ci --ignore-scripts
+
+      # Its own list of the target, on the runner that runs it (layout §6
+      # "Still open", item 8); scenarios-pg's all-jobs list holds it too.
+      - name: Check that the registered tests exist
+        if: success() || failure()
+        run: |
+          cargo nextest list --locked -p skyoauth-operator --test recovery_offline --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
+          node scripts/ci/check-conformance-registry.mjs --job recovery-offline --nextest-list "$RUNNER_TEMP/nextest-list.json"
+
+      # As in `scenarios-pg`: runs only after a passing test run and check.
+      - name: Report scenario count
+        run: |
+          count="$(node scripts/ci/junit-count.mjs target/nextest/ci/junit.xml)"
+          echo "$count scenario tests ran on $SKYOAUTH_CONFORMANCE_LEG." >> "$GITHUB_STEP_SUMMARY"
 
   # The release build's guard for `test-support`, the feature that exposes
   # the ungated registry and trust writers to tests
@@ -1064,7 +1508,7 @@ jobs:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
         # same pin is in the `rust-coverage`, `service-nextest` and
-        # `scenarios-pg` jobs; bump all three together. Dependabot is not
+        # `scenarios-pg` jobs; bump all PostgreSQL 17 pins together. Dependabot is not
         # configured for this pin; bump it by hand
         # (docs/testing/conformance-layout.md section 4): take the
         # multi-arch index digest of the new 17.x tag from Docker Hub and
@@ -1226,8 +1670,11 @@ jobs:
       # but no database. A test of a package missing from the list fails the
       # check, so the list names, with -p, every package that TEST_JOBS in
       # scripts/ci/report-conformance.mjs names, from the PR that adds that
-      # package to the workspace (the reporter self-test checks this). One
-      # list covers them all; the per-job mode (`--job`, layout §6 "Still
+      # package to the workspace (the reporter self-test checks this).
+      # `--test '*'` names every test target, one with `test = false` too
+      # (`recovery_offline` of skyoauth-operator, which the test run above
+      # leaves out and this step so builds; listing needs none of its
+      # inputs). One list covers them all; the per-job mode (`--job`, layout §6 "Still
       # open", item 8) of scenarios-hermetic does not replace it. The check
       # runs the static part too, so a static failure also fails this job;
       # it runs whatever the tests did, after the leg artifact is uploaded
@@ -1248,7 +1695,7 @@ jobs:
       - name: Check that the registered tests exist
         if: success() || failure()
         run: |
-          cargo nextest list --locked -p skyoauth-operator -p skyoauth-scenarios --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
+          cargo nextest list --locked -p skyoauth-operator -p skyoauth-scenarios --lib --bins --test '*' --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
           node scripts/ci/check-conformance-registry.mjs --nextest-list "$RUNNER_TEMP/nextest-list.json"
 
       # Runs only after a passing test run and check (no `if:`). It counts
@@ -1467,6 +1914,8 @@ jobs:
     name: Conformance report (informational)
     needs:
       - changes
+      - operator
+      - recovery-offline
       - scenarios-hermetic
       - scenarios-pg
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
@@ -1504,6 +1953,20 @@ jobs:
       # download fails the job before the report step, which has no `if:`.
       # Whether an artifact of an earlier attempt can be downloaded in a
       # re-run is not verified (layout §6 "Still open", item 6).
+      - name: Download the operator/ubuntu leg artifact
+        if: needs.operator.outputs.junit-artifact-ubuntu != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.operator.outputs.junit-artifact-ubuntu }}
+          path: ${{ runner.temp }}/conformance-download/operator-ubuntu
+
+      - name: Download the recovery-offline leg artifact
+        if: needs.recovery-offline.outputs.junit-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.recovery-offline.outputs.junit-artifact }}
+          path: ${{ runner.temp }}/conformance-download/recovery-offline
+
       - name: Download the scenarios-pg leg artifact
         if: needs.scenarios-pg.outputs.junit-artifact != ''
         uses: actions/download-artifact@v8
@@ -1529,6 +1992,8 @@ jobs:
         env:
           DOWNLOAD_DIR: ${{ runner.temp }}/conformance-download
           DOWNLOADS: |
+            operator/ubuntu=${{ needs.operator.outputs.junit-artifact-ubuntu }}
+            recovery-offline=${{ needs.recovery-offline.outputs.junit-artifact }}
             scenarios-hermetic/x86_64=${{ needs.scenarios-hermetic.outputs.junit-artifact-x86_64 }}
             scenarios-hermetic/aarch64=${{ needs.scenarios-hermetic.outputs.junit-artifact-aarch64 }}
             scenarios-pg=${{ needs.scenarios-pg.outputs.junit-artifact }}
@@ -1798,6 +2263,9 @@ jobs:
       - service-nextest
       - msrv
       - operator
+      - recovery-offline-emit
+      - recovery-offline-sign
+      - recovery-offline
       - release-features
       - scenarios-hermetic
       - scenarios-pg

@@ -33,7 +33,8 @@
 //                     jobs (NOT_CONFORMANCE: service-nextest-junit-N,
 //                     service-nextest-root-junit-N, rust-coverage,
 //                     typescript-coverage, demo-videos-N,
-//                     demo-raw-recordings-N and this reporter's own
+//                     demo-raw-recordings-N, recovery-offline-emit-N,
+//                     recovery-offline-sign-N and this reporter's own
 //                     conformance-report-N) may lack a `leg` file; they
 //                     are ignored. Any other artifact without one, and a
 //                     leg or junit.xml in a subdirectory, is an input error.
@@ -443,6 +444,10 @@ export const MAX_BYTES = { leg: 1024, 'junit.xml': 64 * 1024 * 1024 };
 // none of them a scenario test). demo-videos-N holds the demo walk-through
 // videos of demo.yml (scripts/demo), and demo-raw-recordings-N the raw
 // browser recordings of its failed renders; neither is evidence.
+// recovery-offline-emit-N and recovery-offline-sign-N are the files the
+// first two jobs of A64's recovery-offline chain hand to the next (a
+// challenge, a database dump, a signed response; layout §5 Q6): the
+// chain's evidence is the JUnit of its last job, `recovery-offline`.
 export const NOT_CONFORMANCE = [
   /^service-nextest-junit-[1-9]\d*$/,
   /^service-nextest-root-junit-[1-9]\d*$/,
@@ -451,6 +456,8 @@ export const NOT_CONFORMANCE = [
   /^conformance-report-[1-9]\d*$/,
   /^demo-videos-[1-9]\d*$/,
   /^demo-raw-recordings-[1-9]\d*$/,
+  /^recovery-offline-emit-[1-9]\d*$/,
+  /^recovery-offline-sign-[1-9]\d*$/,
 ];
 
 // What a path is, without following a symbolic link: dir, file, symlink,

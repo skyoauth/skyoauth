@@ -60,8 +60,9 @@
 //! 2126) but in
 //! `cli::without_now_the_system_clock_is_used_and_printed`, which checks
 //! the binary's default clock; it runs on Linux (macOS and Windows deferred). These are not scenario
-//! tests: no name here may match the scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, and the
-//! registry (`tests/conformance/scenarios.toml`) does not list them.
+//! tests, but for `cli::a64`: A64's partial tests of the `operator/ubuntu` leg, which the registry
+//! (`tests/conformance/scenarios.toml`) lists on A64's M1a stage. No other name here may match the
+//! scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`.
 
 mod challenge;
 mod cli;
