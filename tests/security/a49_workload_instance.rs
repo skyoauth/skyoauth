@@ -64,6 +64,10 @@
 //!
 //! # Not covered here
 //!
+//! - The full-replace bodies of the egress entry, resource server,
+//!   assignment and tenant `PATCH` routes: each is probed with its short
+//!   disable only.
+//!
 //! - The instance routes' own semantics (the classes, the gate of an
 //!   egress entry, stale revisions, the tenant set's bounds, the 400s): the
 //!   service tests (`service/tests/admin_http_egress.rs`,
@@ -102,8 +106,8 @@ use super::wire_fixture::{assert_wire_error, get_with, key, spki_der, wire_error
 pub(super) fn instance_routes() -> Vec<(Method, &'static str)> {
     ADMIN_WRITE_ROUTES
         .iter()
-        .filter(|(_, route)| {
-            !route.starts_with("/admin/v1/tenants/{tenant}/") && !probed_by_a49_wire(route)
+        .filter(|(method, route)| {
+            !route.starts_with("/admin/v1/tenants/{tenant}/") && !probed_by_a49_wire(method, route)
         })
         .cloned()
         .collect()
@@ -157,8 +161,8 @@ pub(super) fn instance_write(
     let rs = |route: &str| route.replace("{rs}", &id("rsrv_inst"));
     let name = format!("a49-{tag}");
     let short: Value = serde_json::from_str(&short_disable(1)).unwrap();
-    let (uri, body) = match route {
-        EGRESS_ALLOWLIST => (
+    let (uri, body) = match (method.as_str(), route) {
+        ("POST", EGRESS_ALLOWLIST) => (
             route.to_owned(),
             json!({
                 "purpose": "oidc_discovery",
@@ -166,8 +170,8 @@ pub(super) fn instance_write(
                 "status": "enabled", "acknowledge_widening": true,
             }),
         ),
-        EGRESS_ENTRY => (route.replace("{entry}", &id("egr_inst")), short),
-        RESOURCE_SERVERS => (
+        ("PATCH", EGRESS_ENTRY) => (route.replace("{entry}", &id("egr_inst")), short),
+        ("POST", RESOURCE_SERVERS) => (
             route.to_owned(),
             json!({
                 "audience": format!("https://api-{tag}.a49.example"), "name": name,
@@ -175,16 +179,18 @@ pub(super) fn instance_write(
                 "status": "enabled",
             }),
         ),
-        RESOURCE_SERVER => (route.replace("{rs}", &id("rsrv_inst_p")), short),
-        TENANT_ASSIGNMENTS => (
+        ("PATCH", RESOURCE_SERVER) => (route.replace("{rs}", &id("rsrv_inst_p")), short),
+        ("POST", TENANT_ASSIGNMENTS) => (
             rs(route),
             json!({
                 "tenant_id": named.unwrap_or("ten_c"), "allowed_profiles": ["wif"],
                 "allowed_scopes": ["read"], "constraint_versions": [], "status": "enabled",
             }),
         ),
-        TENANT_ASSIGNMENT => (rs(route).replace("{assignment}", &id("asgn_inst_b")), short),
-        RESOURCE_ACTIONS => (
+        ("PATCH", TENANT_ASSIGNMENT) => {
+            (rs(route).replace("{assignment}", &id("asgn_inst_b")), short)
+        }
+        ("POST", RESOURCE_ACTIONS) => (
             rs(route),
             json!({
                 "action_name": name, "required_scopes": ["read"], "accepted_profiles": ["wif"],
@@ -192,7 +198,7 @@ pub(super) fn instance_write(
                 "status": "enabled",
             }),
         ),
-        RESOURCE_ACTION => (
+        ("PATCH", RESOURCE_ACTION) => (
             rs(route).replace("{action}", &id("act_inst")),
             json!({
                 "required_scopes": ["read"], "accepted_profiles": ["wif"],
@@ -200,30 +206,30 @@ pub(super) fn instance_write(
                 "status": "disabled", "expected_revision": 1,
             }),
         ),
-        CHECKER_IDENTITIES => (
+        ("POST", CHECKER_IDENTITIES) => (
             rs(route),
             json!({"public_key_der": base64url(&spki_der(NEW_CHECKER)), "status": "enabled"}),
         ),
-        CHECKER_IDENTITY => (
+        ("PATCH", CHECKER_IDENTITY) => (
             rs(route).replace("{checker}", &id("chk_inst_x")),
             json!({"public_key_der": null, "status": "disabled", "expected_revision": 1}),
         ),
-        CHECKER_TENANTS => (
+        ("POST", CHECKER_TENANTS) => (
             rs(route).replace("{checker}", &id("chk_inst_y")),
             json!({"tenant_id": named.unwrap_or("ten_a"), "expected_revision": 1}),
         ),
-        CHECKER_TENANT => (
+        ("DELETE", CHECKER_TENANT) => (
             rs(route)
                 .replace("{checker}", &id("chk_inst_z"))
                 .replace("{tenant}", named.unwrap_or("ten_a")),
             json!({"expected_revision": 2}),
         ),
-        TENANTS => (route.to_owned(), json!({"name": name, "status": "enabled"})),
-        TENANT => {
+        ("POST", TENANTS) => (route.to_owned(), json!({"name": name, "status": "enabled"})),
+        ("PATCH", TENANT) => {
             let default = if exists { "ten_c" } else { "ten_zzz" };
             (route.replace("{tenant}", named.unwrap_or(default)), short)
         }
-        other => panic!("no request for the instance write route {method} {other}: probe it here"),
+        _ => panic!("no request for the instance write route {method} {route}: probe it here"),
     };
     assert!(!uri.contains('{'), "{method} {uri}: a parameter left");
     (method.clone(), uri, body.to_string())
@@ -474,7 +480,7 @@ async fn a49_neg_the_workload_write_routes_without_a_usable_peer_are_one_401() {
             .chain(&instance_routes)
             .any(|(probed, path)| probed == method && path == route);
         assert!(
-            here != probed_by_a49_wire(route),
+            here != probed_by_a49_wire(method, route),
             "{method} {route}: probed by no 401 test, or by two"
         );
     }

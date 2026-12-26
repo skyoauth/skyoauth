@@ -1655,6 +1655,62 @@ fn foreign_write_ids(path: Option<&str>, own: &str) -> Vec<String> {
     ids
 }
 
+/// The keyset and keyset version writes this module probes.
+const KEYSET_WRITE_ROUTES: [(Method, &str); 4] = [
+    (Method::POST, KEYSETS_ROUTE),
+    (Method::PATCH, KEYSET_ROUTE),
+    (Method::POST, KEYSET_VERSIONS),
+    (Method::PATCH, KEYSET_VERSION),
+];
+
+/// The trust source writes this module probes.
+const SOURCE_WRITE_ROUTES: [(Method, &str); 2] =
+    [(Method::POST, TRUST_SOURCES), (Method::PATCH, TRUST_SOURCE)];
+
+/// The write routes this module probes, as (method, path pattern) pairs: a
+/// route served with another method on one of these paths is not among
+/// them.
+pub(super) fn probed_write_routes() -> Vec<(Method, &'static str)> {
+    let mut routes = operation_write_routes();
+    routes.extend(operator_write_routes());
+    routes.extend(KEYSET_WRITE_ROUTES);
+    routes.extend(SOURCE_WRITE_ROUTES);
+    routes
+}
+
+/// Whether `uri` is a URI of the path pattern `route`.
+fn is_of(route: &str, uri: &str) -> bool {
+    route.split('/').count() == uri.split('/').count()
+        && route
+            .split('/')
+            .zip(uri.split('/'))
+            .all(|(pattern, segment)| pattern.starts_with('{') || pattern == segment)
+}
+
+/// The requests `writes` are of exactly the routes `declared`: each of one,
+/// and each route has one.
+fn assert_sends(declared: &[(Method, &str)], writes: &[(Method, String, String)]) {
+    let of = |method: &Method, route: &str, write: &(Method, String, String)| {
+        write.0 == *method && is_of(route, &write.1)
+    };
+    for write in writes {
+        assert!(
+            declared
+                .iter()
+                .any(|(method, route)| of(method, route, write)),
+            "{} {}: of no declared route",
+            write.0,
+            write.1
+        );
+    }
+    for (method, route) in declared {
+        assert!(
+            writes.iter().any(|write| of(method, route, write)),
+            "{method} {route}: declared probed, never sent"
+        );
+    }
+}
+
 /// The write version of
 /// `a49_neg_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist`:
 /// a `trust_admin` that writes on the other tenant's path (cancel, approve
@@ -2566,6 +2622,10 @@ async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
         &format!("GET {reference_uri} without a peer"),
     );
     let unenrolled = key(UNENROLLED);
+    assert_sends(
+        &KEYSET_WRITE_ROUTES,
+        &every_keyset_write("ten_a", "ks_a1", "kv_a1"),
+    );
     let mut probed = 0;
     for tenant in ["ten_a", "ten_b", "ten_zzz"] {
         for (keyset, version) in [
@@ -3173,6 +3233,10 @@ async fn a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401() {
         &format!("GET {reference_uri} without a peer"),
     );
     let unenrolled = key(UNENROLLED);
+    assert_sends(
+        &SOURCE_WRITE_ROUTES,
+        &source_writes("ten_a", "tsrc_missing"),
+    );
     let mut probed = 0;
     for tenant in ["ten_a", "ten_b", "ten_zzz"] {
         for (method, uri, body) in source_writes(tenant, "tsrc_missing") {
@@ -4300,35 +4364,36 @@ async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
 async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
     let fixture = fixture().await;
     seed_operator_ops(&fixture.pool).await;
-    // Every write route is probed by this test or by the keyset one.
+    // Every write route, by method and path, is probed by this module or by
+    // the workload modules, and every declared route is served.
     let operation_routes = operation_write_routes();
     let operator_routes = operator_write_routes();
-    for (method, route) in &ADMIN_WRITE_ROUTES {
-        let here = operation_routes
-            .iter()
-            .chain(&operator_routes)
-            .any(|(probed, path)| probed == method && path == route);
-        let keyset = [KEYSET_VERSIONS, KEYSET_VERSION, KEYSETS_ROUTE, KEYSET_ROUTE].contains(route);
-        let source = [TRUST_SOURCES, TRUST_SOURCE].contains(route);
-        // The workload and instance routes: `a49_workload_instance`'s 401
-        // test.
-        let workload = super::a49_workload_wire::tenant_routes()
-            .into_iter()
-            .chain(super::a49_workload_instance::instance_routes())
-            .any(|(probed, path)| probed == method && path == *route);
+    let declared = probed_write_routes();
+    let workload = [
+        super::a49_workload_wire::tenant_routes(),
+        super::a49_workload_instance::instance_routes(),
+    ]
+    .concat();
+    for route in &ADMIN_WRITE_ROUTES {
         assert!(
-            here || keyset || source || workload,
-            "{method} {route}: no 401 test probes it"
+            declared.contains(route) || workload.contains(route),
+            "{} {}: no 401 test probes it",
+            route.0,
+            route.1
         );
     }
-    for (method, route) in &operator_routes {
+    for route in &declared {
         assert!(
-            ADMIN_WRITE_ROUTES
-                .iter()
-                .any(|(listed, path)| listed == method && path == route),
-            "{method} {route} is no route of the router"
+            ADMIN_WRITE_ROUTES.contains(route),
+            "{} {} is no route of the router",
+            route.0,
+            route.1
         );
     }
+    assert_sends(
+        &operator_routes,
+        &operator_writes("adm_first", "crd_first", "rb_first"),
+    );
 
     let unauthenticated = wire_error("unauthenticated");
     let mut digests = fixture.digests(&readable_ops()).await;

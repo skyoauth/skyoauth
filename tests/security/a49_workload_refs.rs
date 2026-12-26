@@ -44,7 +44,10 @@
 //! - The rest: as [`super::a49_workload_wire`] says.
 
 use axum::http::Method;
-use skyoauth_service::admin_http::{GRANT_AUDIENCE, GRANT_BINDING, SERVICE_AUDIENCE};
+use skyoauth_service::admin_http::{
+    BINDINGS, GRANT_AUDIENCE, GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS,
+    SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES,
+};
 
 use super::a49_workload_wire::{
     Field, Of, RIGHTFUL, references, stage, tenant, tenant_routes, tenant_write,
@@ -77,19 +80,27 @@ async fn a49_neg_a_body_reference_to_another_tenants_object_is_the_answer_to_a_m
                 .map(move |field| (method.clone(), route, *field))
         })
         .collect();
-    // Every reference kind is probed.
-    for field in [
-        Field::Source,
-        Field::Principal,
-        Field::Target,
-        Field::Binding,
-        Field::Audience,
-    ] {
-        assert!(
-            probes.iter().any(|(_, _, probed)| *probed == field),
-            "{field:?}"
-        );
+    // Exactly these references are probed, so a pair dropped from
+    // `references` fails here.
+    let expected = [
+        (Method::POST, SERVICES, Field::Audience),
+        (Method::POST, SERVICE_AUDIENCES, Field::Audience),
+        (Method::DELETE, SERVICE_AUDIENCE, Field::Audience),
+        (Method::POST, BINDINGS, Field::Source),
+        (Method::POST, BINDINGS, Field::Principal),
+        (Method::POST, GRANTS, Field::Principal),
+        (Method::POST, GRANTS, Field::Target),
+        (Method::POST, GRANTS, Field::Binding),
+        (Method::POST, GRANTS, Field::Audience),
+        (Method::POST, GRANT_BINDINGS, Field::Binding),
+        (Method::DELETE, GRANT_BINDING, Field::Binding),
+        (Method::POST, GRANT_AUDIENCES, Field::Audience),
+        (Method::DELETE, GRANT_AUDIENCE, Field::Audience),
+    ];
+    for probe in &expected {
+        assert!(probes.contains(probe), "{probe:?}: not probed");
     }
+    assert_eq!(probes.len(), expected.len(), "{probes:?}");
     let before = ledger(&fixture.pool).await;
     let mut probed = 0;
     for (who, seed, own) in RIGHTFUL {

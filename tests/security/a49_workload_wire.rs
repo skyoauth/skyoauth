@@ -28,7 +28,7 @@
 //! reference checks; not the mTLS leg (`a49_tls.rs` and `a22_tls.rs`).
 //!
 //! **The routes are taken from `ADMIN_WRITE_ROUTES`** ([`tenant_routes`]):
-//! every write route on a tenant's path but the ones [`super::a49_wire`]
+//! every (method, path) on a tenant's path but the ones [`super::a49_wire`]
 //! probes ([`probed_by_a49_wire`]: the operation, keyset and trust source
 //! routes). [`tenant_write`] panics for a route it has no request of, so a
 //! new tenant route fails these tests until it is probed here.
@@ -106,6 +106,8 @@
 //!   source and keyset writes.
 //! - The reads of these objects across tenants: only the read back of the
 //!   positive test, on the writer's own path.
+//! - The full-replace bodies of the principal, service, binding and grant
+//!   `PATCH` routes: each is probed with its short disable only.
 //! - The mTLS leg, export and reapply, the M2 exchange and timing: as
 //!   [`super::a49_wire`] says.
 
@@ -114,10 +116,8 @@ use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, BINDING, BINDINGS, GRANT, GRANT_AUDIENCE, GRANT_AUDIENCES,
-        GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_SECURITY_POLICY, KEYSET, KEYSET_VERSION,
-        KEYSET_VERSIONS, KEYSETS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
-        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, SERVICE, SERVICE_AUDIENCE,
-        SERVICE_AUDIENCES, SERVICES, TRUST_SOURCE, TRUST_SOURCES,
+        GRANT_BINDING, GRANT_BINDINGS, GRANTS, PRINCIPAL, PRINCIPALS, SERVICE, SERVICE_AUDIENCE,
+        SERVICE_AUDIENCES, SERVICES,
     },
     persistence::{
         PgPool,
@@ -129,7 +129,9 @@ use skyoauth_service::{
     },
 };
 
-use super::a49_wire::{Fixture, TRUST_A, TRUST_B, fixture, seed_sources, short_disable};
+use super::a49_wire::{
+    Fixture, TRUST_A, TRUST_B, fixture, probed_write_routes, seed_sources, short_disable,
+};
 use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{Answer, assert_wire_error, key, wire_error};
 
@@ -139,27 +141,14 @@ use super::wire_fixture::{Answer, assert_wire_error, key, wire_error};
 /// One write request: its method, URI and body.
 pub(super) type Write = (Method, String, String);
 
-/// The write routes [`super::a49_wire`] probes, the one 401 included: the
-/// approve, cancel and reject routes and the toggle, the keyset and keyset
-/// version routes, the trust source routes and the operator routes.
-pub(super) fn probed_by_a49_wire(route: &str) -> bool {
-    route.contains("{operation}")
-        || [
-            INSTANCE_SECURITY_POLICY,
-            KEYSETS,
-            KEYSET,
-            KEYSET_VERSIONS,
-            KEYSET_VERSION,
-            TRUST_SOURCES,
-            TRUST_SOURCE,
-            OPERATORS,
-            OPERATOR,
-            OPERATOR_CREDENTIALS,
-            OPERATOR_CREDENTIAL,
-            OPERATOR_ROLES,
-            OPERATOR_ROLE,
-        ]
-        .contains(&route)
+/// Whether [`super::a49_wire`] probes `method` on `route`, the one 401
+/// included (its [`probed_write_routes`]): the approve, cancel and reject
+/// routes and the toggle, the keyset and keyset version routes, the trust
+/// source routes and the operator routes.
+pub(super) fn probed_by_a49_wire(method: &Method, route: &str) -> bool {
+    probed_write_routes()
+        .iter()
+        .any(|(probed, path)| probed == method && *path == route)
 }
 
 /// The write routes of `ADMIN_WRITE_ROUTES` on a tenant's path that
@@ -167,8 +156,8 @@ pub(super) fn probed_by_a49_wire(route: &str) -> bool {
 pub(super) fn tenant_routes() -> Vec<(Method, &'static str)> {
     ADMIN_WRITE_ROUTES
         .iter()
-        .filter(|(_, route)| {
-            route.starts_with("/admin/v1/tenants/{tenant}/") && !probed_by_a49_wire(route)
+        .filter(|(method, route)| {
+            route.starts_with("/admin/v1/tenants/{tenant}/") && !probed_by_a49_wire(method, route)
         })
         .cloned()
         .collect()
@@ -316,26 +305,26 @@ pub(super) fn tenant_write(
         )
     };
     let acknowledged = json!({"expected_revision": 1, "acknowledge_widening": true});
-    let (uri, body) = match route {
-        PRINCIPALS => (fill(&[]), json!({"name": name, "status": "enabled"})),
-        PRINCIPAL => (fill(&[("{principal}", format!("wld_{p}_p"))]), short()),
-        SERVICES => (
+    let (uri, body) = match (method.as_str(), route) {
+        ("POST", PRINCIPALS) => (fill(&[]), json!({"name": name, "status": "enabled"})),
+        ("PATCH", PRINCIPAL) => (fill(&[("{principal}", format!("wld_{p}_p"))]), short()),
+        ("POST", SERVICES) => (
             fill(&[]),
             json!({
                 "name": name, "max_scopes": ["read"], "max_resource_constraints": {},
                 "resource_server_ids": [audience], "status": "enabled",
             }),
         ),
-        SERVICE => (fill(&[("{service}", format!("svc_{p}_x"))]), short()),
-        SERVICE_AUDIENCES => (
+        ("PATCH", SERVICE) => (fill(&[("{service}", format!("svc_{p}_x"))]), short()),
+        ("POST", SERVICE_AUDIENCES) => (
             fill(&[("{service}", format!("svc_{p}_y"))]),
             json!({"resource_server_id": audience, "expected_revision": 1}),
         ),
-        SERVICE_AUDIENCE => (
+        ("DELETE", SERVICE_AUDIENCE) => (
             fill(&[("{service}", format!("svc_{p}_z")), ("{rs}", audience)]),
             json!({"expected_revision": 1}),
         ),
-        BINDINGS => (
+        ("POST", BINDINGS) => (
             fill(&[]),
             json!({
                 "name": name, "trust_source_id": format!("tsrc_{}1", of.source),
@@ -344,13 +333,9 @@ pub(super) fn tenant_write(
                 "status": "enabled", "acknowledge_widening": true,
             }),
         ),
-        BINDING if *method == Method::PATCH => {
-            (fill(&[("{binding}", format!("bnd_{p}_x"))]), short())
-        }
-        BINDING if *method == Method::DELETE => {
-            (fill(&[("{binding}", format!("bnd_{p}_y"))]), acknowledged)
-        }
-        GRANTS => (
+        ("PATCH", BINDING) => (fill(&[("{binding}", format!("bnd_{p}_x"))]), short()),
+        ("DELETE", BINDING) => (fill(&[("{binding}", format!("bnd_{p}_y"))]), acknowledged),
+        ("POST", GRANTS) => (
             fill(&[]),
             json!({
                 "name": name, "actor_principal_id": format!("wld_{}_g", of.principal),
@@ -362,36 +347,34 @@ pub(super) fn tenant_write(
                 "resource_server_ids": [audience], "acknowledge_widening": true,
             }),
         ),
-        GRANT if *method == Method::PATCH => (fill(&[("{grant}", format!("grt_{p}_x"))]), short()),
-        GRANT if *method == Method::DELETE => {
-            (fill(&[("{grant}", format!("grt_{p}_y"))]), acknowledged)
-        }
-        GRANT_BINDINGS => (
+        ("PATCH", GRANT) => (fill(&[("{grant}", format!("grt_{p}_x"))]), short()),
+        ("DELETE", GRANT) => (fill(&[("{grant}", format!("grt_{p}_y"))]), acknowledged),
+        ("POST", GRANT_BINDINGS) => (
             fill(&[("{grant}", format!("grt_{p}_ba"))]),
             json!({
                 "binding_id": format!("bnd_{}_h", of.binding), "expected_revision": 1,
                 "acknowledge_widening": true,
             }),
         ),
-        GRANT_BINDING => (
+        ("DELETE", GRANT_BINDING) => (
             fill(&[
                 ("{grant}", format!("grt_{p}_br")),
                 ("{binding}", format!("bnd_{}_h", of.binding)),
             ]),
             json!({"expected_revision": 1}),
         ),
-        GRANT_AUDIENCES => (
+        ("POST", GRANT_AUDIENCES) => (
             fill(&[("{grant}", format!("grt_{p}_aa"))]),
             json!({
                 "resource_server_id": audience, "expected_revision": 1,
                 "acknowledge_widening": true,
             }),
         ),
-        GRANT_AUDIENCE => (
+        ("DELETE", GRANT_AUDIENCE) => (
             fill(&[("{grant}", format!("grt_{p}_ar")), ("{rs}", audience)]),
             json!({"expected_revision": 1}),
         ),
-        other => panic!("no request for the tenant write route {method} {other}: probe it here"),
+        _ => panic!("no request for the tenant write route {method} {route}: probe it here"),
     };
     assert!(!uri.contains('{'), "{method} {uri}: a parameter left");
     (method.clone(), uri, body.to_string())
