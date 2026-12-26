@@ -348,7 +348,7 @@ types; files read at the cited lines, the tests not read in full.
 | Status listing | `GET /admin/v1/signature-algorithms`, per key (slice 3, not built) | policy proposal section 4 |
 | Contracts and docs | IR-053's column list; the README variable table and start rules; the migrations README | identity-registry :520-521, :560-566; `README.md`:306-307, :334-340; `service/migrations/README.md`:172 |
 | Tests | the unit tests of the parse; the mirror, served-start and schema tests with the literal six-key text; the JWK size test; A65 | `algorithm_policy.rs`:438-772; `service/tests/policy_mirror.rs`; `service/tests/serve_policy_mirror.rs`; `service/tests/schema_foundation.rs`:779-803, :1006-1009; `service/tests/jwk.rs`:574; `tests/security/a65.rs` |
-| Conformance | A65's scenario text ("each of the six keys") and its layout row | `tests/conformance/scenarios.toml`:1788; `docs/testing/conformance-layout.md`:200 |
+| Conformance | A65's scenario text ("each of the six keys") and its layout row | `tests/conformance/scenarios.toml`:1988; `docs/testing/conformance-layout.md`:216 |
 
 `tests/security/`, `service/tests/` and `docs/testing/` are the test
 session's; this spike edits none of them.
