@@ -12,11 +12,9 @@
 //! proposal section 5 and every other key is still accepted (tasks §8 row
 //! A65).
 //!
-//! **A65 partial; A65 M1a stays `planned`, with no stamp.** These tests are
-//! registered on A65's planned M1a stage beside the `pg` tests of
-//! `security::a65` (the `pg` target), so they are no evidence for it: the
-//! reporter lists their results as not counted. They are the stage's first
-//! tests of its `scenarios-hermetic` legs. What they cannot show, the `pg`
+//! **Tests of A65's `implemented` M1a stage**, beside the `pg` tests of
+//! `security::a65` (the `pg` target): they are the stage's tests of its
+//! `scenarios-hermetic` legs. What they cannot show, the `pg`
 //! tests do: the mirror's write, its event and revision, W1's comparison
 //! under the row lock and the race, the column's `CHECK` and grant, and the
 //! refusal at each writer with nothing written.
