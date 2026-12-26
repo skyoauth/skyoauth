@@ -156,9 +156,9 @@
 //! IDs, and each write by one tenant naming the other tenant's object is
 //! refused with the bytes the same write naming an ID never written gives;
 //! tenant B can neither write on nor grant tenant A's audience; its reads
-//! and refusals are `demo::m1a_2_denials`, and the installation of both
-//! journeys `demo::installation`; both on Linux on x86_64, aarch64 and
-//! riscv64 only), `demo::m1a_3` (M1a-3,
+//! and refusals are `demo::m1a_2_denials`, and the installation of this
+//! journey, M1a-1 and M1a-4 `demo::installation`; M1a-1 and M1a-2 on Linux
+//! on x86_64, aarch64 and riscv64 only), `demo::m1a_3` (M1a-3,
 //! several grants for one audience:
 //! each grant ID the S3b grant write generated selects its own actor,
 //! target and binding; another mode, the grant's name or the wrong tenant
@@ -168,7 +168,8 @@
 //! a distinct instance `security_admin` approves it; the requester and an
 //! operator without that role refused as approvers; a reject and a cancel;
 //! the built operator against the served listener, so Linux on x86_64,
-//! aarch64 and riscv64 only),
+//! aarch64 and riscv64 only; its gated keyset version and trust source are
+//! `demo::m1a_4_gated`, what its steps share `demo::m1a_4_wire`),
 //! `demo::m1a_5` (M1a-5, recovery: the service's local
 //! transport on a private socket as raw JSON lines, the `skyoauth-operator`
 //! library as the workstation that checks and signs the challenge, the
