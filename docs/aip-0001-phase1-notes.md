@@ -353,6 +353,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-26 11:30: #529 merged (f1dbac2): A64 harness; A64 stays planned (14 partial tests). TEST asked to list what blocks the 8 planned M1a stages, then do the unblocked ones.
 - 12-26 11:35: rulings on TEST's gap table: A43 tenant-admin negative is A43's own (served routes); OQ-IR-9 does not block A43 M1a, raised in OWNER_ITEMS; unwired live_keys is not A04 evidence. TEST order: A49 cross-tenant probes, A43, A64 pg leg, M1a-4 keysets create, A53 partials. CODING idle.
 - 12-26 14:20: merged #530 (A64 remote write), #531 (M1a-4 remote keysets), #532 (A49 route probes), #533 (walkthrough docs). Open: #534 (A43 implemented; coverage-claim fix pending), #535 (A53 partials). Follow-ups: checker public_mtls_identity compare, A49 request generator, shared secret scanner (operator/tests), demo-walkthroughs A43 line after #534.
+- 12-26 14:47: #534 merged (556535f): A43 M1a implemented, M1a 13 of 20. #535 (A53 partials) awaiting main merge + CI. CODING doing the demo-walkthroughs A43 line. Remaining M1a planned: A03 A04 A05 A49 A53 A54 A64, mostly waiting on OWNER_ITEMS decisions.
 
 ## Environment facts
 
