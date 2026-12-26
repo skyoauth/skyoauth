@@ -19,19 +19,21 @@
 //! principal over the chain's service identity, `disabled` and
 //! `requires_reapproval` ([`dormant_body`]).
 //!
-//! **Controls.** Every refusal is paired with the same request on a
-//! delegation grant of the same actor, target, bindings and audiences (its
-//! "twin", [`twin_body`]), which differs only in `mode` and in the
-//! `activation_state` its mode needs (`not_required`; the `0004` check
-//! refuses `requires_reapproval` for any other mode): the twin's request is
-//! applied with the gate off and pending with it on (or applied at once, for
-//! a disable-only replace), so a refusal cannot come from the body's shape,
-//! the path, the role, the revision or the acknowledgement. After every
-//! refusal the whole ledger (every table, the audit chain's head;
-//! `security::ledger`) is as before: no grant, list row, operation or event
-//! is written, with the gate on as off. So no operation of the record is
-//! ever stored, and there is none for an approver to approve: the
-//! approve's refusal is not reachable through these routes.
+//! **Controls.** Every refusal is paired with the same request on a delegation
+//! grant of the same actor, target, bindings and audiences (its "twin",
+//! [`twin_body`]), created with a body that differs only in `mode` and in the
+//! `activation_state` its mode needs (`not_required`; the `0004` check refuses
+//! `requires_reapproval` for any other mode): the same kind of request on the
+//! twin, at the twin's revision and state (with the gate off the twin's
+//! earlier writes change both, so the two bodies are not identical), is
+//! applied with the gate off and pending with it on (or applied at once, for a
+//! disable-only replace), so a refusal cannot come from the body's shape, the
+//! path, the role, the revision or the acknowledgement. After every refusal
+//! the whole ledger (every table, the audit chain's head; `security::ledger`)
+//! is as before: no grant, list row, operation or event is written, with the
+//! gate on as off. So no operation that would activate the record is ever
+//! stored, and there is none for an approver to approve: the approve's refusal
+//! is not reachable through these routes.
 //!
 //! **What "approved" is read as.** The row has no approval member; the
 //! tests read an "approved" record as one whose reapproval marker is

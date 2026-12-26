@@ -21,7 +21,8 @@
 //! The stage's own requests are then sent to the server's admin listener
 //! ([`Stage::serve_at`]). The instance, tenants, operators and the chain's
 //! objects up to the bindings are the stage's, written before the first
-//! start (the bindings through the stage's in-process listener).
+//! start (the bindings through the stage's in-process listener, which is
+//! then stopped, so that only the server can answer).
 //!
 //! **Not covered here.** A start that refuses a stored active
 //! impersonation record (no such check exists, and the `0004` checks
@@ -38,7 +39,7 @@ use super::{
     a48_server_start::{Server, serve},
     a53_wire::{bindings, created, created_dormant, dormant_body, page, replace, twin_body},
     a65_server_start::stop,
-    ledger::{assert_unchanged, ledger},
+    ledger::{Ledger, assert_unchanged, ledger},
     tls_fixture::{PrivateDir, listener_variables},
 };
 use crate::harness::admin_tls::Fixture;
@@ -61,20 +62,20 @@ fn variables(url: &str, files: &PrivateDir) -> HashMap<&'static str, OsString> {
 
 /// A start of the built server that serves, every later request of `stage`
 /// sent to its admin listener; the start writes nothing (the whole ledger as
-/// before it). The server.
+/// `before`, taken before the previous server was stopped). The server.
 async fn start(
     stage: &mut Stage,
     variables: &HashMap<&'static str, OsString>,
+    before: &Ledger,
     what: &str,
 ) -> Server {
-    let before = ledger(&stage.pool).await;
     let variables = variables.clone();
     let (server, address) = tokio::task::spawn_blocking(move || serve(&variables))
         .await
         .unwrap();
     let address: SocketAddr = address.parse().unwrap();
     stage.serve_at(Some(address));
-    assert_unchanged(what, &before, &ledger(&stage.pool).await);
+    assert_unchanged(what, before, &ledger(&stage.pool).await);
     server
 }
 
@@ -84,8 +85,8 @@ async fn start(
 /// resource server) is 201 at once with outcome `success`, and its twin's
 /// create (`delegation`, `not_required`, disabled) 201 with
 /// `success_widening`. The server is stopped (exit 0) and started again:
-/// the start writes nothing, so every table and the audit chain's head are
-/// as at the stop, and the record's single `GET` and the list serve both
+/// neither the stop nor the start writes anything, so every table and the
+/// audit chain's head are as before the stop, and the record's single `GET` and the list serve both
 /// grants exactly as their creates answered them. On the restarted server
 /// the enabling replace of the record (`enabled`, `requires_reapproval`,
 /// acknowledged) is 409 `conflict` and writes nothing, and its control, the
@@ -101,15 +102,19 @@ async fn a53_pos_a_dormant_impersonation_grant_is_unchanged_across_restarts_of_t
     let files = PrivateDir::new();
     let variables = variables(&url, &files);
 
-    let server = start(&mut stage, &variables, "the first start").await;
+    stage.stop_listener().await;
+
+    let before = ledger(&stage.pool).await;
+    let server = start(&mut stage, &variables, &before, "the first start").await;
     let body = dormant_body("a53-dormant", &chain, &[&first, &second], &[&chain.server]);
     let dormant = created_dormant(&stage, &body, "the dormant create, built server").await;
     let mut twin = twin_body(&body);
     twin["name"] = json!("a53-twin");
     let twin = created(&stage, &twin, "success_widening", "the twin, built server").await;
+    let before = ledger(&stage.pool).await;
     stop(server);
 
-    let server = start(&mut stage, &variables, "the restart").await;
+    let server = start(&mut stage, &variables, &before, "the restart").await;
     assert_eq!(
         stage.read(TRUST_A, &grant_uri(&id(&dormant))).await,
         dormant,
@@ -139,15 +144,15 @@ async fn a53_pos_a_dormant_impersonation_grant_is_unchanged_across_restarts_of_t
         )
         .await;
     assert_eq!(applied, enabled, "the control");
+    let before = ledger(&stage.pool).await;
     stop(server);
 
-    let server = start(&mut stage, &variables, "the third start").await;
+    let server = start(&mut stage, &variables, &before, "the third start").await;
     assert_eq!(
         stage.read(TRUST_A, &grants_uri()).await,
         page(&[&dormant, &enabled]),
         "after the third start"
     );
     stop(server);
-    stage.serve_at(None);
     stage.finish().await;
 }

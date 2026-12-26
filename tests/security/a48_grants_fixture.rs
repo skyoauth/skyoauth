@@ -401,8 +401,16 @@ impl Stage {
         self.db.runtime_login_url().await
     }
 
-    pub(super) async fn finish(mut self) {
+    /// Stops the stage's own listener, so that only a request sent to the
+    /// one [`Stage::serve_at`] names is answered.
+    pub(super) async fn stop_listener(&mut self) {
         self.listener.take().expect("a listener").stop().await;
+    }
+
+    pub(super) async fn finish(mut self) {
+        if let Some(listener) = self.listener.take() {
+            listener.stop().await;
+        }
         self.db.drop([self.pool, self.served_pool]).await;
     }
 }
