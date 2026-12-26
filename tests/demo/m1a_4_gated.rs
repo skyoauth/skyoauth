@@ -5,10 +5,9 @@
 use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
-use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
-use skyoauth_service::persistence::registry::{self, NewTrustKeyset, Status};
+use skyoauth_service::persistence::registry;
 
-use super::helpers::{new_id, unchanged_line};
+use super::helpers::unchanged_line;
 use super::installation::{Installation, assert_written, text};
 use super::m1a_4_wire::{
     Operator, PENDING_TABLES, decide, delta, events, operation, operation_lines, pending, plan,
@@ -97,29 +96,42 @@ fn version_line(kid: &str, version: &Value) -> String {
 }
 
 /// The tenant's keyset and its first version, written while the gate is
-/// off: the last of the setup. This journey does not yet use `remote
-/// keysets create` for the keyset parent, so the bare writer makes it.
+/// off: the last of the setup.
 pub(super) async fn first_version(
     installation: &mut Installation,
     t: &mut Transcript,
     trust: &Operator,
     tenant: &str,
 ) -> (String, Value) {
-    let keyset = new_id(&SequentialIds::with_seed(KEYSET_SEED), IdKind::TrustKeyset);
-    t.note("This journey does not yet use `operator remote keysets create`: the keyset parent is a library call");
-    t.command("registry::test_support::create_trust_keyset(\"uploaded-keys\")");
-    registry::test_support::create_trust_keyset(
-        installation.pool(),
-        &NewTrustKeyset {
-            id: keyset.clone(),
-            tenant_id: tenant.into(),
-            name: "uploaded-keys".into(),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-    t.output(&[format!("keyset: {keyset}")]);
+    t.command(
+        "operator remote keysets create --tenant ID --name uploaded-keys --status enabled --acknowledge-widening",
+    );
+    let created = installation
+        .created(
+            trust.leaf,
+            ["keysets", "create"],
+            &[
+                "--tenant",
+                tenant,
+                "--name",
+                "uploaded-keys",
+                "--status",
+                "enabled",
+                "--acknowledge-widening",
+            ],
+            &trust.actor,
+            &[("trust_keyset.create", "success_widening")],
+        )
+        .await;
+    assert!(
+        created["tenant_id"] == tenant
+            && created["name"] == "uploaded-keys"
+            && created["status"] == "enabled"
+            && created["revision"] == 1,
+        "the keyset is not the one asked for: {created}"
+    );
+    let keyset = text(&created, "id").to_owned();
+    t.output(&[format!("keyset: {keyset} (uploaded-keys), enabled")]);
 
     t.command(
         "operator remote keyset-versions create --tenant ID --keyset ID --body signing-a.json --acknowledge-widening",
@@ -146,9 +158,6 @@ pub(super) async fn first_version(
     t.output(&[format!("version {}", version_line("signing-a", &written))]);
     (keyset, written)
 }
-
-/// The seed of the keyset parent's ID, apart from the servers'.
-const KEYSET_SEED: u64 = 7;
 
 /// Step 4: a gated keyset version (A04, A05).
 #[allow(clippy::too_many_arguments)]
