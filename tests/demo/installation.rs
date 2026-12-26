@@ -1,6 +1,6 @@
 //! The served installation of the demo journeys that run over the wire
-//! ([`super::m1a_1`], [`super::m1a_2`], [`super::m1a_4`] and
-//! [`super::m1a_6`]): a fresh test database, the startup
+//! ([`super::m1a_1`], [`super::m1a_2`], [`super::m1a_4`],
+//! [`super::m1a_5`] and [`super::m1a_6`]): a fresh test database, the startup
 //! mirror, the
 //! deployment-local socket and the admin listener, and the built
 //! `skyoauth-operator` run against both, with what a journey reads from
@@ -287,6 +287,22 @@ impl Installation {
         credential_identity(&self.tls, leaf)
     }
 
+    /// The path `name` in the workstation's private directory, for a file
+    /// the binary writes (`--out`) and reads back.
+    pub(super) fn file_path(&self, name: &str) -> String {
+        let path = self.files.file(name, "");
+        fs::remove_file(&path).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// The path of the `--seed-file` `name` holding the hexadecimal
+    /// `seed`, mode 0600, as `sign` requires it.
+    pub(super) fn seed_file(&self, name: &str, seed: &str) -> String {
+        let path = self.files.file(name, &format!("{seed}\n"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
     /// The path of the `--body` file `name` holding `body`.
     pub(super) fn body_file(&self, name: &str, body: &Value) -> String {
         let path = self.files.file(name, &body.to_string());
@@ -308,6 +324,14 @@ impl Installation {
             }
         }
         (code, stdout, stderr)
+    }
+
+    /// The offline command `arguments` (no socket, no listener): its exit
+    /// code and both outputs.
+    pub(super) fn offline(&self, arguments: &[&str]) -> (i32, String, String) {
+        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+        let command = arguments[0].to_string_lossy().into_owned();
+        self.binary(&arguments, &command)
     }
 
     /// The socket's `command` with `rest`: its exit code and both outputs.
