@@ -9,20 +9,24 @@
 //! the deployment-local socket and the admin listener on a database holding
 //! only the migrations. The chain: the bootstrap; the enrollment of two
 //! more operators and their role bindings; a tenant; the tenant's
-//! `trust_admin`; an egress entry, a resource server (the audience) and its
-//! assignment to the tenant by the instance `security_admin`; a trust
-//! source, a workload principal, a service and its audience (removed and
+//! `trust_admin`; an egress entry, a resource server (the audience), its
+//! assignment to the tenant, an action and a checker of it by the instance
+//! `security_admin`; a trust source, a workload principal, a service and its audience (removed and
 //! added again) by the `trust_admin`; then the second-approver gate turned
 //! on, and the binding and the grant, each pending until a distinct
 //! instance `security_admin` approves it.
 //!
-//! **Missing roles deny.** Before each step succeeds, the same command, by
-//! an authenticated operator who holds a role but not the step's, is
-//! refused `forbidden` after the instance identity read (so the step's own
+//! **Missing roles deny.** Before each step succeeds (but the second
+//! operator's enrollment and `auditor` binding, made while the bootstrapped
+//! operator is the only one holding a role; `security::a48_chain` refuses
+//! an enrollment and a binding to an operator without the role), the same
+//! command, by an authenticated operator who holds a role but not the
+//! step's, is refused `forbidden` after the instance identity read (so the step's own
 //! request is sent) and writes nothing (`security::ledger`); the success
 //! right after it is the control. The roles: the instance writes need an
 //! instance `security_admin` (refused to an instance `auditor` for the
-//! tenant, to the tenant's `trust_admin` for the rest), the tenant writes
+//! third operator, the tenant and the tenant's `trust_admin` binding, to
+//! that `trust_admin` for the rest), the tenant writes
 //! the tenant's `trust_admin` (refused to the instance `security_admin`),
 //! and an approve an instance `security_admin` other than the requester
 //! (refused to the requester).
@@ -48,8 +52,11 @@ use super::{
     },
     ledger::assert_unchanged,
     tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
+    wire_fixture::{key, spki_der},
 };
 
+/// The seed of the checker's Ed25519 key, no operator's.
+const CHECKER_SEED: u8 = 0x49;
 const TENANT: &str = "payments";
 const AUDIENCE: &str = "https://deploy.example";
 const ISSUER: &str = "https://ci.example";
@@ -101,7 +108,33 @@ fn assert_members(object: &Value, requested: &Value) {
     }
 }
 
+/// The flags of `remote operators enroll` of the key in `key`.
+fn enroll_flags<'a>(key: &'a str, reference: &'a str) -> [&'a str; 5] {
+    [
+        "--public-key",
+        key,
+        "--trust-anchor-ref",
+        reference,
+        "--acknowledge-widening",
+    ]
+}
+
 impl Steps {
+    /// The enrollment of the key in `key` by `right`, applied: the new
+    /// operator's ID.
+    async fn enroll(&self, right: &Workstation, key: &str, reference: &str, actor: &str) -> String {
+        let answered = self
+            .applied(
+                right,
+                &["operators", "enroll"],
+                &enroll_flags(key, reference),
+                actor,
+                &["admin_identity.create", "admin_credential.create"],
+            )
+            .await;
+        text(&answered["operator"], "id").to_owned()
+    }
+
     /// `words` with `flags` by `wrong`, which lacks the step's role: exit 1
     /// `forbidden` at the step's own request, nothing written.
     async fn denied(&self, wrong: &Workstation, words: &[&str], flags: &[&str]) {
@@ -228,35 +261,13 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
     };
     let first = &steps.chain.workstation(FIRST);
 
-    // The two other operators: enrolled and, for `SECOND`, bound `auditor`
-    // first, so that it holds a role but not `security_admin`.
-    let mut enrolled = Vec::new();
-    for (leaf, reference) in [(SECOND, CLIENT_CA_2_REF), (TRUST, CLIENT_CA_REF)] {
-        let key = steps.chain.key_file(leaf);
-        let flags = [
-            "--public-key",
-            &key,
-            "--trust-anchor-ref",
-            reference,
-            "--acknowledge-widening",
-        ];
-        let answered = steps
-            .applied(
-                first,
-                &["operators", "enroll"],
-                &flags,
-                &admin,
-                &["admin_identity.create", "admin_credential.create"],
-            )
-            .await;
-        enrolled.push(text(&answered["operator"], "id").to_owned());
-    }
-    let [second_admin, trust_admin] = [enrolled[0].clone(), enrolled[1].clone()];
-    assert!(
-        get_admin_identity(&steps.chain.pool, &trust_admin)
-            .await
-            .is_ok()
-    );
+    // The two other operators. `SECOND` is enrolled and bound `auditor` by
+    // the only operator there is; holding a role but not `security_admin`,
+    // it is then refused `TRUST`'s enrollment.
+    let second_key = steps.chain.key_file(SECOND);
+    let second_admin = steps
+        .enroll(first, &second_key, CLIENT_CA_2_REF, &admin)
+        .await;
     let bind_auditor = [
         "--operator",
         second_admin.as_str(),
@@ -273,6 +284,17 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
             &["admin_role_binding.create"],
         )
         .await;
+    let trust_key = steps.chain.key_file(TRUST);
+    let enroll_trust = enroll_flags(&trust_key, CLIENT_CA_REF);
+    steps
+        .denied(&steps.second, &["operators", "enroll"], &enroll_trust)
+        .await;
+    let trust_admin = steps.enroll(first, &trust_key, CLIENT_CA_REF, &admin).await;
+    assert!(
+        get_admin_identity(&steps.chain.pool, &trust_admin)
+            .await
+            .is_ok()
+    );
 
     // A tenant: refused to the auditor.
     let tenant_flags = ["--name", TENANT, "--status", "enabled"];
@@ -305,6 +327,9 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
         &tenant_id,
         "--acknowledge-widening",
     ];
+    steps
+        .denied(&steps.second, &["operator-roles", "create"], &bind_trust)
+        .await;
     let bound = steps
         .applied(
             first,
@@ -428,6 +453,85 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
             text(&assignment, "id"),
         ]),
         assignment,
+    ));
+
+    // The audience's action and checker, the `security_admin`'s too.
+    let action_body = json!({
+        "action_name": "deploy.run", "required_scopes": ["read"], "accepted_profiles": ["wif"],
+        "required_resource_dimensions": [], "live_check_required": false, "status": "enabled",
+    });
+    let action_file = steps.chain.body_file("action.json", &action_body);
+    let action_flags = [
+        "--resource-server",
+        audience.as_str(),
+        "--body",
+        action_file.as_str(),
+    ];
+    steps
+        .denied(&steps.trust, &["actions", "create"], &action_flags)
+        .await;
+    let action = steps
+        .applied(
+            first,
+            &["actions", "create"],
+            &action_flags,
+            &admin,
+            &["resource_action.create"],
+        )
+        .await;
+    assert_members(&action, &action_body);
+    steps.written.push((
+        FIRST,
+        &["actions", "get"],
+        strings(&[
+            "--resource-server",
+            &audience,
+            "--action",
+            text(&action, "id"),
+        ]),
+        action,
+    ));
+
+    let checker_key = steps
+        .chain
+        .bytes_file("checker.der", &spki_der(CHECKER_SEED));
+    let checker_flags = [
+        "--resource-server",
+        audience.as_str(),
+        "--public-key",
+        checker_key.as_str(),
+        "--status",
+        "enabled",
+    ];
+    steps
+        .denied(&steps.trust, &["checkers", "create"], &checker_flags)
+        .await;
+    let checker = steps
+        .applied(
+            first,
+            &["checkers", "create"],
+            &checker_flags,
+            &admin,
+            &["resource_server_checker.create"],
+        )
+        .await;
+    assert_members(
+        &checker,
+        &json!({
+            "resource_server_id": audience, "public_mtls_identity": key(CHECKER_SEED),
+            "key_algorithm": "ed25519", "status": "enabled",
+        }),
+    );
+    steps.written.push((
+        FIRST,
+        &["checkers", "get"],
+        strings(&[
+            "--resource-server",
+            &audience,
+            "--checker",
+            text(&checker, "id"),
+        ]),
+        checker,
     ));
 
     // The `trust_admin`'s writes: each refused to the instance

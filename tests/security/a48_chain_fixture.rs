@@ -285,6 +285,13 @@ impl Chain {
         path.to_str().unwrap().to_owned()
     }
 
+    /// A file `name` holding `bytes`: its path.
+    pub(super) fn bytes_file(&self, name: &str, bytes: &[u8]) -> String {
+        let path = self.files.file(name, "");
+        fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
     /// The path of the `--body` file `name` holding `body`.
     pub(super) fn body_file(&self, name: &str, body: &Value) -> String {
         let path = self.files.file(name, &body.to_string());
