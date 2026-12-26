@@ -49,7 +49,8 @@
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
-//! TLS), and of `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_4`: the admin
+//! TLS), and of `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_4` and
+//! `demo::m1a_6`: the admin
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
@@ -59,7 +60,8 @@
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
 //! chain with the built operator (`security::a48_chain`, whose stage,
 //! `security::a48_chain_fixture`, `security::a48_chain_policy` shares, both
-//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_4`: the
+//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`, `demo::m1a_2`,
+//! `demo::m1a_4` and `demo::m1a_6`: the
 //! service's `LocalTransport` served
 //! on a Unix socket in a private directory on a test's database, the
 //! `skyoauth-operator` library's checked `LocalClient` of it and the key and
@@ -157,7 +159,7 @@
 //! refused with the bytes the same write naming an ID never written gives;
 //! tenant B can neither write on nor grant tenant A's audience; its reads
 //! and refusals are `demo::m1a_2_denials`, and the installation of this
-//! journey, M1a-1 and M1a-4 `demo::installation`; M1a-1 and M1a-2 on Linux
+//! journey, M1a-1, M1a-4 and M1a-6 `demo::installation`; M1a-1 and M1a-2 on Linux
 //! on x86_64, aarch64 and riscv64 only), `demo::m1a_3` (M1a-3,
 //! several grants for one audience:
 //! each grant ID the S3b grant write generated selects its own actor,
@@ -169,20 +171,25 @@
 //! operator without that role refused as approvers; a reject and a cancel;
 //! the built operator against the served listener, so Linux on x86_64,
 //! aarch64 and riscv64 only; its gated keyset version and trust source are
-//! `demo::m1a_4_gated`, what its steps share `demo::m1a_4_wire`),
+//! `demo::m1a_4_gated`, what its steps share `demo::m1a_4_wire`, and what
+//! the CLI cannot show, at library level on every platform,
+//! `demo::m1a_4_library`),
 //! `demo::m1a_5` (M1a-5, recovery: the service's local
 //! transport on a private socket as raw JSON lines, the `skyoauth-operator`
 //! library as the workstation that checks and signs the challenge, the
 //! restore and its replay refused; Linux on x86_64, aarch64 and riscv64
-//! only), `demo::m1a_6` (M1a-6, fail closed: a missing role, a
-//! token or claim in place of a registered credential, a closed bootstrap),
+//! only), `demo::m1a_6` (M1a-6, fail closed, over the wire: a missing role,
+//! a certificate no operator holds, a chain the listener does not trust, a
+//! token or claim in place of a registered credential and a second
+//! bootstrap, each refused with nothing written; Linux on x86_64, aarch64
+//! and riscv64 only),
 //! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
 //! refused; its test recovery key is shared with `demo::m1a_1`,
 //! `demo::m1a_2`, `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_6` and
-//! `demo::m1a_8`, its control source with `demo::m1a_6`). `demo::helpers`
+//! `demo::m1a_8`). `demo::helpers`
 //! holds what several journeys each had a copy of (a sequential ID, string lists and JSON objects, the
-//! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
+//! fixed clock of `demo::m1a_3` and `demo::m1a_9`, the
 //! "nothing written" line after a refusal, the bare-writer operator, an
 //! admin write's request, and a grant's input and the bindings' `sub`; and the
 //! committed transaction probed usable first, now `security::a43_admin`'s
@@ -642,7 +649,7 @@ mod harness {
 mod demo {
     #[path = "helpers.rs"]
     pub(crate) mod helpers;
-    // M1a-1, M1a-2 and M1a-4 bind the local transport too and run the built
+    // M1a-1, M1a-2, M1a-4 and M1a-6 bind the local transport too and run the built
     // operator: the same targets as M1a-5, below.
     #[cfg(all(
         target_os = "linux",
@@ -706,6 +713,8 @@ mod demo {
     ))]
     #[path = "m1a_4_gated.rs"]
     mod m1a_4_gated;
+    #[path = "m1a_4_library.rs"]
+    mod m1a_4_library;
     #[cfg(all(
         target_os = "linux",
         any(
@@ -728,6 +737,14 @@ mod demo {
     ))]
     #[path = "m1a_5.rs"]
     mod m1a_5;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
     #[path = "m1a_6.rs"]
     mod m1a_6;
     #[path = "m1a_8.rs"]

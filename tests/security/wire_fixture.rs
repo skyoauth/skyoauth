@@ -1,9 +1,9 @@
 //! The wire side shared by the A22 and A49 wire tests
-//! (`security::a22_wire`, `security::a49_wire`) and the demo journey
-//! `demo::m1a_6`; a helper module of the `pg` target, not a scenario (no
+//! (`security::a22_wire`, `security::a49_wire`), whose error catalogue the
+//! demo journey `demo::m1a_6` reads too; a helper module of the `pg` target, not a scenario (no
 //! test, no name matching `a\d\d_`).
 //!
-//! Both drive the admin read router of slice S4
+//! The A22 and A49 wire tests drive the admin read router of slice S4
 //! (`skyoauth_service::admin_http::admin_router`) with
 //! `tower::ServiceExt::oneshot` through
 //! `admin_http::test_support::with_admin_peer`, the tests' fake acceptor,
