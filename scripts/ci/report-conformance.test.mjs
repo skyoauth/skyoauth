@@ -2002,25 +2002,57 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.ok(scan.includes(`["response", "clock"].map(|f| ("sign", f))`));
   });
 
-  test('the chain script refuses a database URL with a query before it runs the helper or a client', () => {
+  // Runs the chain script's `emit` or `restore-dump` with stubs for the
+  // helper and every client, each recording its name and arguments.
+  const chainScript = (args, variables) => {
     const dir = mkdtempSync(join(tmpdir(), 'recovery-offline-url-'));
     try {
       const ran = join(dir, 'ran');
-      for (const name of ['helper', 'psql', 'pg_dump', 'docker']) writeFileSync(join(dir, name), `#!/bin/sh\necho ${name} >> '${ran}'\n`, { mode: 0o755 });
+      for (const name of ['helper', 'psql', 'pg_dump', 'docker']) writeFileSync(join(dir, name), `#!/bin/sh\necho "${name} $*" >> '${ran}'\n`, { mode: 0o755 });
       mkdirSync(join(dir, 'emit'));
       writeFileSync(join(dir, 'emit', 'database.sql'), 'SELECT 1;\n');
       const script = join(dirname(fileURLToPath(import.meta.url)), 'recovery-offline.sh');
-      for (const args of [['emit', join(dir, 'out')], ['restore-dump', join(dir, 'emit')]]) {
-        for (const container of ['', 'c']) {
-          const env = { PATH: `${dir}:${process.env.PATH}`, PG_CONTAINER: container, SKYOAUTH_IT_DATABASE_URL: 'postgres://u@localhost/db?sslmode=require', SKYOAUTH_RECOVERY_OFFLINE_HELPER: join(dir, 'helper'), SKYOAUTH_RECOVERY_OFFLINE_DATABASE: 'applied' };
-          const r = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
-          assert.equal(r.status, 1, r.stderr);
-          assert.match(r.stderr, /SKYOAUTH_IT_DATABASE_URL must have no query/);
-          assert.equal(existsSync(ran), false, existsSync(ran) ? readFileSync(ran, 'utf8') : '');
-        }
-      }
+      const env = { PATH: `${dir}:${process.env.PATH}`, SKYOAUTH_RECOVERY_OFFLINE_HELPER: join(dir, 'helper'), SKYOAUTH_RECOVERY_OFFLINE_DATABASE: 'applied', ...variables };
+      const r = spawnSync('bash', [script, args, join(dir, args === 'emit' ? 'out' : 'emit')], { env, encoding: 'utf8' });
+      return { status: r.status, stderr: r.stderr, ran: existsSync(ran) ? readFileSync(ran, 'utf8').split('\n').filter(Boolean) : [] };
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test('the chain script refuses a URL or database name it would misread, before it runs the helper or a client', () => {
+    const url = 'postgres://u@localhost:5432/db';
+    const refused = [
+      ['emit', `${url}?sslmode=require`, 'applied', /must have no query/],
+      ['restore-dump', `${url}?sslmode=require`, 'applied', /must have no query/],
+      ['emit', 'postgres://localhost:5432', 'applied', /must be postgres:/],
+      ['restore-dump', 'postgres://localhost:5432', 'applied', /must be postgres:/],
+      ['restore-dump', url, 'MixedCase', /a database name is/],
+      ['restore-dump', url, 'a;drop', /a database name is/],
+      ['restore-dump', url, '1st', /a database name is/],
+      ['restore-dump', url, 'a'.repeat(51), /a database name is/],
+    ];
+    for (const [step, SKYOAUTH_IT_DATABASE_URL, SKYOAUTH_RECOVERY_OFFLINE_DATABASE, message] of refused) {
+      for (const PG_CONTAINER of ['', 'c']) {
+        const r = chainScript(step, { PG_CONTAINER, SKYOAUTH_IT_DATABASE_URL, SKYOAUTH_RECOVERY_OFFLINE_DATABASE });
+        assert.equal(r.status, 1, r.stderr);
+        assert.match(r.stderr, message);
+        assert.deepEqual(r.ran, []);
+      }
+    }
+  });
+
+  test('the chain script keeps the host and port of the URL and names the database it made', () => {
+    for (const [given, at] of [['postgres://u:p@localhost:5432/db', 'postgres://u:p@localhost:5432'], ['postgresql://localhost:5432/', 'postgresql://localhost:5432']]) {
+      const restored = chainScript('restore-dump', { SKYOAUTH_IT_DATABASE_URL: given });
+      assert.equal(restored.status, 0, restored.stderr);
+      assert.deepEqual(restored.ran, [
+        `psql -v ON_ERROR_STOP=1 -q --dbname=${given} -c CREATE DATABASE applied TEMPLATE template0 ENCODING 'UTF8'`,
+        `psql -v ON_ERROR_STOP=1 -q --dbname=${at}/applied`,
+      ]);
+      // The stub dumps nothing, so `emit` stops after its pg_dump.
+      const emitted = chainScript('emit', { SKYOAUTH_IT_DATABASE_URL: given });
+      assert.equal(emitted.ran.at(-1), `pg_dump --no-owner --no-privileges --dbname=${at}/a64_recovery_offline_emit`);
     }
   });
 

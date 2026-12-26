@@ -64,17 +64,28 @@ pg() {
   fi
 }
 
-# $SKYOAUTH_IT_DATABASE_URL naming the database $1 (a URL without a query).
+# $SKYOAUTH_IT_DATABASE_URL naming the database $1: a URL without a query,
+# and with a path, which is what gets replaced (without one, the host would).
 db_url() {
   case "$SKYOAUTH_IT_DATABASE_URL" in
     *\?*) fail "SKYOAUTH_IT_DATABASE_URL must have no query" ;;
   esac
+  [[ "$SKYOAUTH_IT_DATABASE_URL" =~ ^postgres(ql)?://[^/]+/[^/]*$ ]] \
+    || fail "SKYOAUTH_IT_DATABASE_URL must be postgres://[user@]host[:port]/database"
   printf '%s/%s' "${SKYOAUTH_IT_DATABASE_URL%/*}" "$1"
 }
 
 # The member $2 of the test key $1 in the committed key file.
 key() {
   jq -er --arg name "$1" --arg member "$2" '.keys[] | select(.name == $name) | .[$member]' "$KEYS"
+}
+
+# The database name $1, which SQL takes unquoted: PostgreSQL would fold an
+# uppercase letter there but not in the URL. The helper's rule.
+database_name() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z_][a-z0-9_]{0,49}$ ]] \
+    || fail "a database name is 1 to 50 lowercase ASCII letters, digits and underscores, no digit first"
 }
 
 # A new, empty directory $1.
@@ -139,6 +150,7 @@ restore_dump() {
   local emit=$1 target_url
   need SKYOAUTH_IT_DATABASE_URL
   need SKYOAUTH_RECOVERY_OFFLINE_DATABASE
+  database_name "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE"
   target_url=$(db_url "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE") || exit 1
   [ -s "$emit/database.sql" ] || fail "the emit artifact has no database.sql"
   pg psql -v ON_ERROR_STOP=1 -q --dbname="$SKYOAUTH_IT_DATABASE_URL" \
