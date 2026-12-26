@@ -581,8 +581,8 @@ Since then (2026-12-19): the admin listener serves the admin router
 mutual TLS to it (S9a and S9b; S9c, the signer seam, is not built); the
 table's "S7b" entries and its "S9" (the remote client) are met, and the
 journeys that can be driven through those commands are in §1, "Over
-the wire". Four journeys, M1a-1, M1a-2, M1a-4 and M1a-6, run the binary. The
-other built M1a journeys run today in the scenarios at library level, as follows (a stage marked
+the wire". The table below says which built journeys run the binary; what
+each maps to runs today in the scenarios at library level, as follows (a stage marked
 `planned` lists partial tests that count for nothing in the report).
 
 | Journey | Library level today | Served or on the wire | Unblocked by |
