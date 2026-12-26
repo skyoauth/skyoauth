@@ -15,7 +15,7 @@
 //! refusals and flagged-use events of slice 2 (every surface that enrolls,
 //! uploads, re-enables, approves or restores a key), and nothing else: the
 //! handshake and `blocked` (slice 4) and the remote client's key forms
-//! (A64) are not covered.
+//! (not built; a later stage's) are not covered.
 //!
 //! The configuration is read as the server's start reads it
 //! ([`start`]): `SKYOAUTH_SIGNATURE_ALGORITHMS` with
@@ -2709,9 +2709,9 @@ pub(super) mod wire {
 // refused, flagged to refused), which needs no acknowledgement. Every
 // refusal is checked against the checks the code orders before it (they
 // keep their own errors), against the wire form where one exists
-// (`admin_http::from_admin_write` and `from_approval`: no HTTP route
-// exposes a checker or an operator write yet; the local socket's bytes for
-// the restore, its preview and bootstrap), against `security::ledger` (no
+// (`admin_http::from_admin_write` and `from_approval`; the served routes are
+// `security::a65_served`'s; the local socket's bytes for the restore, its
+// preview and bootstrap), against `security::ledger` (no
 // row and no audit event anywhere) and, for a write that draws IDs, against
 // its generator (no ID taken). The flagged-use events are read with
 // read-only SQL ([`logged_since`]).

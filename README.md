@@ -367,10 +367,18 @@ The policy row mirrors them, and a change takes effect at the next start:
   change is an audit event: `create`, `change_sink`, `mirror` or
   `change_algorithms` (`instance_security_policy.*`, actor `system`, in
   that order). The server never writes `widening_second_approver`.
-- The signature algorithm policy only records and warns so far: no write
-  or request is refused by it yet. A key that is `flagged` gets one WARN
-  `signature_algorithm.flagged` at each start, with the number of
-  enabled keyset versions that hold a key of it. `ed25519` not `allowed`
+- A `refused` key is refused for new use: an operator enrollment or
+  credential add, a checker create, rotation or re-enable, a keyset
+  version upload or re-enable, a trust source write that names it, the
+  approval of a pending one of these, bootstrap, and a recovery
+  challenge's issue and restore. What is already in use keeps working:
+  nothing blocks it (`blocked` is not built).
+- A `flagged` key is accepted. An applied write that takes one into use,
+  other than bootstrap, also appends a `<entity>.use_flagged_algorithm`
+  audit event, and each start logs one WARN `signature_algorithm.flagged`
+  per flagged key, with the number of enabled keyset versions that hold a
+  key of it.
+- `ed25519` not `allowed`
   logs a WARN that the recovery key is exempt; it stays Ed25519. The
   recovery key stays outside the policy: no key names it.
 - `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a key

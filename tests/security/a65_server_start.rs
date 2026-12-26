@@ -373,7 +373,7 @@ async fn a65_pos_the_server_binary_mirrors_a_narrowing_at_restart() {
 
 /// After that narrowing, a restart of the built server with the variable
 /// unset (every key `allowed`: `p256` widened from `refused`) and no
-/// acknowledgement exits 1 without listening and without writing, printing
+/// acknowledgement exits 1 without serving and without writing, printing
 /// the acknowledgement that would pass: exactly
 /// `<the latest change_algorithms event ID>;<the row's text>;<the
 /// configured text>`. A stale acknowledgement (`initial;...`, as before the
