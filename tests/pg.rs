@@ -174,11 +174,10 @@
 //! `demo::m1a_4_gated`, what its steps share `demo::m1a_4_wire`, and what
 //! the CLI cannot show, at library level on every platform,
 //! `demo::m1a_4_library`),
-//! `demo::m1a_5` (M1a-5, recovery: the service's local
-//! transport on a private socket as raw JSON lines, the `skyoauth-operator`
-//! library as the workstation that checks and signs the challenge, the
-//! restore and its replay refused; Linux on x86_64, aarch64 and riscv64
-//! only), `demo::m1a_6` (M1a-6, fail closed, over the wire: a missing role,
+//! `demo::m1a_5` (M1a-5, recovery: the built `skyoauth-operator` on the
+//! service's local socket and, offline, as the workstation that checks and
+//! signs the challenge, the restore and its replay refused; Linux on
+//! x86_64, aarch64 and riscv64 only), `demo::m1a_6` (M1a-6, fail closed, over the wire: a missing role,
 //! a certificate no operator holds, a chain the listener does not trust, a
 //! token or claim in place of a registered credential and a second
 //! bootstrap, each refused with nothing written; Linux on x86_64, aarch64

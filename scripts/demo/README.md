@@ -69,14 +69,12 @@ The journeys are Rust tests of the `pg` target of `skyoauth-scenarios`, in
 journey, today `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_5`,
 `demo::m1a_6`, `demo::m1a_8` and `demo::m1a_9`; layout §1.2, "Demo
 journeys"). Each drives
-the service libraries on fresh test databases (M1a-1, M1a-2, M1a-4 and M1a-6
-instead run the built `skyoauth-operator` against the service's local socket
+the service libraries on fresh test databases (M1a-1, M1a-2, M1a-4, M1a-5 and
+M1a-6 instead run the built `skyoauth-operator` against the service's local socket
 and admin listener, and so need `SKYOAUTH_OPERATOR_BIN`, the absolute path of
 the binary, and a role with `CREATEROLE`; M1a-6 also sends, from a test client
 of that listener, two refused requests, each followed by the same request
-succeeding, and M1a-5 also the service's deployment-local
-transport on a private socket, with raw JSON lines, and
-the `skyoauth-operator` library as the workstation) and writes a transcript
+succeeding, and M1a-5 also runs the binary's offline commands) and writes a transcript
 that passes the format and redaction checks (the rules of
 `transcript.mjs`, mirrored in Rust and pinned to this file) before
 anything is written. It always runs in the `scenarios-pg` job; it needs

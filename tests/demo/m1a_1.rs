@@ -69,8 +69,8 @@
 //! ([`the_transcript_matches_its_golden`]) compares with
 //! `tests/demo/golden/m1a/m1a-1.jsonl` (`runner::finish`).
 //!
-//! Not shown: the bootstrap's raw JSON lines (`demo::m1a_5` drives that
-//! socket for recovery), a keyset (the trust source alone is shown), the
+//! Not shown: the bootstrap's raw JSON lines (the `service` tests of the
+//! local transport assert them), a keyset (the trust source alone is shown), the
 //! second-approver flow (`demo::m1a_4`) and an audit event list (no audit
 //! read exists).
 
