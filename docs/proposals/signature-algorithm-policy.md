@@ -958,8 +958,11 @@ identity a hash string and no DER, so slice 1's new bootstrap parameter
 (the algorithm) changes its setup code, though not what it shows. M1a-2,
 M1a-4 and M1a-6 also enrol an operator with a P-256 certificate key
 (`client_p256`: `tests/demo/m1a_2.rs`:82, `m1a_4.rs`:93, `m1a_6.rs`:100),
-so their runs would likewise gain the WARN line and the flagged event at
-that enrolment (inferred). M1a-1 and M1a-5 use Ed25519 keys
+so under that setting their runs would likewise gain the WARN line and
+`admin_credential.use_flagged_algorithm` at that enrolment (inferred). The
+demos start with the default algorithms and assert only the two creation
+events there, so a journey run under `p256 = flagged` would have to expect
+the third. M1a-1 and M1a-5 use Ed25519 keys
 (`tests/demo/installation.rs`:51-53, `tests/security/a32.rs`:49,
 `tests/security/a22_wire.rs`:30,
 `tests/harness/wire_fixture_keys.rs`:20-22), so `p256` does not touch

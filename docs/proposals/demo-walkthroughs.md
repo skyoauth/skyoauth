@@ -303,11 +303,11 @@ its tenant's trust sources it read just before. A certificate under a
 trusted CA that no operator holds is `unauthenticated` for a read and a
 write. A certificate of a CA no trust bundle holds, its key enrolled as a
 `security_admin`'s all the same, ends in the TLS alert `UnknownCA` (exit
-6) for both. The token or claim lever is two requests of a test client on
-the same listener, as the transcript says: the `auditor`'s certificate
-with an ID token and headers naming the admin is `403`, an unenrolled
-certificate with an ID token naming the admin `401`, and the
-`security_admin`'s certificate with the same headers reads. A second
+6) for both. The token or claim lever is a test client's requests to the
+same listener, as the transcript says, in two pairs: the `auditor`'s
+certificate with an ID token and headers naming the admin is `403`, an
+unenrolled certificate with an ID token naming the admin `401`, and after
+each the `security_admin`'s certificate with the same headers reads. A second
 `operator bootstrap`, the first request replayed or one with another
 operator key and recovery key, is `conflict`. Each refusal is compared
 with every table and the chain as they were before it, by the test harness
@@ -315,7 +315,7 @@ reading the database directly, not by a command. Against the row: a
 refusal over the wire is a code of the closed set or a failed connection
 and names no rule, so the journey does not show which rule refused (the
 library's typed errors are asserted by the scenarios' and the service's
-tests). Every command reads the instance identity first, so an
+tests). Every `remote` command reads the instance identity first, so an
 unregistered certificate or an operator with no enabled binding is refused
 at that read, and the command's own request is not sent. Not shown: a request with no
 verified peer, a token or a claim given as the verified peer
