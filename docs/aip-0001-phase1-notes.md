@@ -342,6 +342,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 05:57: #520 merged (6433f66): M1a-5 over the wire. Next: CODING A2/A3 + M1a-5 docs follow-up (incl. demo-walkthroughs :626-635); TEST A65 items then A64 harness. Later test change: PrivateDir path(name) cleanup.
 
+- 12-26 06:10: #523 merged (9220d35). CODING A2 needs a22_tls_write_refusals sign-off. TEST on claude/a65-m1a-stage.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
