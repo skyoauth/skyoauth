@@ -4,11 +4,13 @@
 //! of the chain and the admin listener over real mutual TLS, the
 //! provisioning of the chain's objects through the served routes, and the
 //! checks of a write's answer, an operation and the audit events. A helper
-//! module with no tests of its own, not a scenario. The A53 tests over the
-//! grant routes (`security::a53_wire`, `security::a53_server_start`) take
-//! the same stage; the second points its requests at the built
-//! `skyoauth-service`'s admin listener on the stage's database
-//! ([`Stage::serve_at`], [`Stage::runtime_login_url`]).
+//! module with no tests of its own, not a scenario. It is also the stage of
+//! the A43 tests over the served routes ([`super::a43_wire`]), which
+//! provision a second tenant's chain on it, and of the A53 tests over the
+//! grant routes (`security::a53_wire`, `security::a53_server_start`); the
+//! second of these points its requests at the built `skyoauth-service`'s
+//! admin listener on the stage's database ([`Stage::serve_at`],
+//! [`Stage::runtime_login_url`]).
 
 use std::{net::SocketAddr, sync::Arc};
 

@@ -37,8 +37,10 @@
 //! `demo::m1a_4`, `demo::m1a_1` and `demo::m1a_2`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
-//! of the A48 and A65 tests, of `security::a64_remote`, of the A43 tests of the admin writers
-//! (`security::a43_admin`), of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
+//! of the A48 and A65 tests, of `security::a64_remote`, of the A43 tests of
+//! the admin writers (`security::a43_admin`) and of the served routes
+//! (`security::a43_wire`, `security::a43_wire_recheck`), of `demo::m1a_1` to
+//! `demo::m1a_6` (and `demo::m1a_9`,
 //! which reads the audit head only) with their helpers, of the A32 tests over
 //! the local socket (`security::a32_local`, `security::binary_local_fixture`
 //! and the `security::a32_binary*` modules) and of
@@ -47,10 +49,11 @@
 //! (the unpadded base64url encoder and the RSA JWK builder) is a helper
 //! module of the A65 tests, here and in the `hermetic` target.
 //! `security::tls_fixture`
-//! is a helper module of the A22, A32, A48, A49, A53 and A65 tests over real mutual TLS
+//! is a helper module of the A22, A32, A43, A48, A49, A53 and A65 tests over real mutual TLS
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
 //! `security::a22_tls_write_refusals`, `security::a22_tls_claims`,
-//! `security::a48_tls`, `security::a48_grants_tls`, `security::a53_wire`,
+//! `security::a43_wire`, `security::a43_wire_recheck`, `security::a48_tls`,
+//! `security::a48_grants_tls`, `security::a53_wire`,
 //! `security::a48_chain`, `security::a49_tls`) and of the A05 and A54
 //! tests of the write routes (`security::a05_wire` and `security::a54_wire`,
 //! on the stage of `security::a22_tls_write_refusals`, in process and over
@@ -515,6 +518,13 @@ mod security {
     mod a43;
     #[path = "a43_admin.rs"]
     mod a43_admin;
+    // A43 over the served resource server, assignment, service and grant
+    // routes, over real mutual TLS, on `a48_grants_fixture`'s stage; the
+    // recheck module reuses `a43_wire`'s provisioning.
+    #[path = "a43_wire.rs"]
+    mod a43_wire;
+    #[path = "a43_wire_recheck.rs"]
+    mod a43_wire_recheck;
     #[path = "a48.rs"]
     mod a48;
     // The A48 chain with the built operator over the socket and the admin
