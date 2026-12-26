@@ -10,7 +10,7 @@
 //! for it: the reporter lists their results as not counted. The stage's
 //! export and reapply half (T10.5, T14.8) is not built and stays open. The
 //! four operation reads are probed here in full; the S4-1 write routes
-//! (`admin_http`, served nowhere yet) only for what an answer tells of
+//! (`admin_http`) only for what an answer tells of
 //! another tenant: all seven (approve, cancel and reject on the instance
 //! path and a tenant's, and the toggle's `PATCH`) for the one 401 of a
 //! request without a usable peer, and the six approve, cancel and reject
@@ -188,7 +188,8 @@
 //! members and no other. "The same answer" below means the same status, the same
 //! header map and the same body bytes ([`Answer`]'s equality).
 //!
-//! **The fixture** ([`fixture`]), one fresh database per test: an instance
+//! **The fixture** ([`fixture`]; also the base of
+//! [`super::a49_workload_wire`]'s stage), one fresh database per test: an instance
 //! bootstrapped through `registry::bootstrap_instance`, whose first
 //! operator `adm_first` is the instance `security_admin`; tenants `ten_a`
 //! and `ten_b`; operators written with `registry::test_support`: two
@@ -348,8 +349,10 @@
 //!   routes naming the operator-kind operations, with no peer (a well-formed
 //!   body, and `[]`) or a key that names no credential, get the 401 of a
 //!   read without a peer, byte for byte, and write nothing; every write
-//!   route of `ADMIN_WRITE_ROUTES` is probed by it, by the keyset 401 test
-//!   or by the trust source 401 test. The controls: `ten_a`'s `trust_admin`
+//!   route of `ADMIN_WRITE_ROUTES` is probed by it, by the keyset 401 test,
+//!   by the trust source 401 test or by
+//!   [`super::a49_workload_instance`]'s 401 test (the workload and instance
+//!   routes). The controls: `ten_a`'s `trust_admin`
 //!   gets its 403 and the instance `security_admin` the 404 of a missing
 //!   target, not the 401.
 //! - **A trust source write without a usable peer is one 401**
@@ -523,13 +526,17 @@
 //!   canonicalization by the server): `a22_tls.rs` for the handshake, the
 //!   chain and the canonicalization; `a49_tls.rs` for two of this file's
 //!   reads over a real handshake.
-//! - The other writes: the router exposes no write of a tenant's object but
-//!   the keyset version and trust source writes (none of `admin`'s audited
-//!   workload writes, no keyset write; the operator writes are an instance
-//!   `security_admin`'s and name no tenant, so they have no cross-tenant
-//!   probe but the operations of their kinds), so no cross-tenant probe of
-//!   another goes over the wire; the typed write probe is [`super::a49`]'s
-//!   (`a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one`).
+//! - The other writes: the workload writes on a tenant's path (the
+//!   principals, the service identities and their audiences, the principal
+//!   bindings and the service grants with their sets, S10a-7 to S10a-9) and
+//!   the instance routes that hold or name a tenant's objects (the egress
+//!   allowlist, the resource servers with their assignments, actions and
+//!   checkers, and the tenants) are probed over the wire, on this module's
+//!   fixture, in [`super::a49_workload_wire`], [`super::a49_workload_refs`]
+//!   and [`super::a49_workload_instance`]; the typed write probes are
+//!   [`super::a49`]'s and [`super::a49_services_probe`]'s. The operator
+//!   writes are an instance `security_admin`'s and name no tenant, so they
+//!   have no cross-tenant probe here but the operations of their kinds.
 //! - Of the S4-1, S4-2 and S4-3 routes, everything but what an answer
 //!   tells of another tenant (see above): an approve that applies (the
 //!   fixture's plans are no real plans), the toggle's own behaviour, the
@@ -570,15 +577,10 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, AdminState, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
-        CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE,
-        GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_SECURITY_POLICY,
-        KEYSET as KEYSET_ROUTE, KEYSET_VERSION, KEYSET_VERSIONS, KEYSETS as KEYSETS_ROUTE,
-        OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES,
-        OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
-        RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT,
-        TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
-        admin_router, test_support::with_admin_peer,
+        ADMIN_WRITE_ROUTES, AdminState, INSTANCE_SECURITY_POLICY, KEYSET as KEYSET_ROUTE,
+        KEYSET_VERSION, KEYSET_VERSIONS, KEYSETS as KEYSETS_ROUTE, OPERATOR, OPERATOR_CREDENTIAL,
+        OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, TENANT_CANCEL,
+        TRUST_SOURCE, TRUST_SOURCES, admin_router, test_support::with_admin_peer,
     },
     jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::{
@@ -604,7 +606,7 @@ use super::wire_fixture::{
 // Requests
 
 /// The URI of a tenant's list, with `query` (empty for none).
-fn list_uri(tenant: &str, query: &str) -> String {
+pub(super) fn list_uri(tenant: &str, query: &str) -> String {
     let query = if query.is_empty() {
         String::new()
     } else {
@@ -627,17 +629,17 @@ fn instance_op_uri(operation: &str) -> String {
 // The fixture
 
 /// `adm_first`, the bootstrapped instance `security_admin`.
-const SEC: u8 = 0x41;
+pub(super) const SEC: u8 = 0x41;
 /// `adm_trust_a`: `ten_a`'s `trust_admin`, requester of `op_a1`, `op_c1`.
-const TRUST_A: u8 = 0x42;
+pub(super) const TRUST_A: u8 = 0x42;
 /// `adm_second_a`: `ten_a`'s other `trust_admin`, requester of `op_a2`.
-const SECOND_A: u8 = 0x43;
+pub(super) const SECOND_A: u8 = 0x43;
 /// `adm_aud_a`: `ten_a`'s `auditor`.
-const AUD_A: u8 = 0x44;
+pub(super) const AUD_A: u8 = 0x44;
 /// `adm_trust_b`: `ten_b`'s `trust_admin`, requester of `op_b1`, `op_b2`.
-const TRUST_B: u8 = 0x45;
+pub(super) const TRUST_B: u8 = 0x45;
 /// `adm_aud_b`: `ten_b`'s `auditor`.
-const AUD_B: u8 = 0x46;
+pub(super) const AUD_B: u8 = 0x46;
 
 /// One seeded operation.
 pub(crate) struct Op {
@@ -796,23 +798,29 @@ fn assert_no_trace_of(answer: &Answer, tenant: &str, what: &str) {
 }
 
 /// One test's database and router.
-struct Fixture {
+pub(super) struct Fixture {
     db: TestDb,
-    pool: PgPool,
-    router: Router,
+    pub(super) pool: PgPool,
+    pub(super) router: Router,
     /// The catalogue's `Cache-Control`, for the 200s.
     cache_control: String,
 }
 
 impl Fixture {
     /// `GET uri` with the verified peer of `seed`.
-    async fn get(&self, seed: u8, uri: &str) -> Answer {
+    pub(super) async fn get(&self, seed: u8, uri: &str) -> Answer {
         get_with(&self.router, Some(&key(seed)), uri, &[]).await
     }
 
     /// `method uri` with `body` and `Content-Type: application/json`, with
     /// the verified peer `peer` when given (the fake acceptor's).
-    async fn send(&self, peer: Option<&str>, method: &Method, uri: &str, body: &str) -> Answer {
+    pub(super) async fn send(
+        &self,
+        peer: Option<&str>,
+        method: &Method,
+        uri: &str,
+        body: &str,
+    ) -> Answer {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -859,7 +867,7 @@ impl Fixture {
 
     /// `answer` is a 200 JSON body with the catalogue's `Cache-Control`.
     #[track_caller]
-    fn assert_ok(&self, answer: &Answer, what: &str) -> Value {
+    pub(super) fn assert_ok(&self, answer: &Answer, what: &str) -> Value {
         assert_eq!(answer.status, StatusCode::OK, "{what}: {:?}", answer.body);
         assert_eq!(
             answer.header(header::CONTENT_TYPE).as_deref(),
@@ -909,7 +917,7 @@ impl Fixture {
         answer
     }
 
-    async fn drop(self) {
+    pub(super) async fn drop(self) {
         self.db.drop([self.pool]).await;
     }
 }
@@ -997,7 +1005,7 @@ const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a49e1";
 
 /// The instance bootstrapped with `adm_first` ([`SEC`]); tenants `ten_a`
 /// and `ten_b`; the tenant operators of the seed constants; and [`OPS`].
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let mut transaction = pool.begin().await.unwrap();
@@ -1546,7 +1554,7 @@ async fn a49_neg_own_list_shows_nothing_of_the_other_tenant() {
 // The write routes
 
 /// A key no credential has: a verified peer that authenticates no one.
-const UNENROLLED: u8 = 0x4f;
+pub(super) const UNENROLLED: u8 = 0x4f;
 
 /// 32 zero bytes in unpadded base64url: the approve echo of an ID that no
 /// readable row has.
@@ -2258,11 +2266,11 @@ fn assert_no_keyset_trace_of(answer: &Answer, tenant: &str, what: &str) {
 }
 
 impl Fixture {
-    /// `answer` is an applied keyset write with `status` (201 for a create,
-    /// 200 for an enable or a disable): the version's object, which is
-    /// returned.
+    /// `answer` is an applied write with `status` (for a keyset version,
+    /// 201 for a create, 200 for an enable or a disable): its object, which
+    /// is returned. Also `a49_workload_wire`'s.
     #[track_caller]
-    fn assert_applied(&self, answer: &Answer, status: StatusCode, what: &str) -> Value {
+    pub(super) fn assert_applied(&self, answer: &Answer, status: StatusCode, what: &str) -> Value {
         assert_eq!(answer.status, status, "{what}: {:?}", answer.body);
         assert_eq!(
             answer.header(header::CONTENT_TYPE).as_deref(),
@@ -3239,7 +3247,7 @@ fn source_name(tenant: &str) -> String {
 /// database's backstop refuses a source without one), then each an enabled
 /// `oidc_discovery` source at revision 1 with the members of
 /// [`source_writes`]' update but its name ([`source_name`]) and status.
-async fn seed_sources(pool: &PgPool) {
+pub(super) async fn seed_sources(pool: &PgPool) {
     registry::test_support::create_egress_allowlist_entry(
         pool,
         &NewEgressAllowlistEntry {
@@ -3295,7 +3303,7 @@ async fn insert_source(pool: &PgPool, source: NewTrustSource) {
 
 /// The short disable (public-api API-157's exception) at `revision`:
 /// exactly `{"status":"disabled","expected_revision":n}`.
-fn short_disable(revision: i64) -> String {
+pub(super) fn short_disable(revision: i64) -> String {
     json!({"status": "disabled", "expected_revision": revision}).to_string()
 }
 
@@ -4277,23 +4285,13 @@ async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
 /// tenant's path. So with no peer (a well-formed body, and `[]`: the peer
 /// is checked before the path or the body is read) and with a verified key
 /// that names no credential (a well-formed body). Every write route of
-/// `ADMIN_WRITE_ROUTES` is probed here or by the keyset 401 test, except the
-/// egress allowlist, resource server, tenant assignment, resource action,
-/// checker and tenant routes (the tenant create's too) and the principal,
-/// service, principal binding and service grant routes (the service
-/// audiences' and the grant list sets' too), which
-/// `service/tests/admin_http_writes.rs`
-/// (`every_write_route_needs_a_usable_credential`),
-/// `service/tests/admin_http_egress.rs`,
-/// `service/tests/admin_http_resource_servers.rs`,
-/// `service/tests/admin_http_audience_tenant_assignments.rs`,
-/// `service/tests/admin_http_resource_actions.rs`,
-/// `service/tests/admin_http_checkers.rs`,
-/// `service/tests/admin_http_tenants.rs`,
-/// `service/tests/admin_http_principals.rs`,
-/// `service/tests/admin_http_services.rs`,
-/// `service/tests/admin_http_bindings.rs` and
-/// `service/tests/admin_http_grants.rs` probe. None of
+/// `ADMIN_WRITE_ROUTES` is probed here, by the keyset or the trust source
+/// 401 test, or, for the workload routes on a tenant's path and the
+/// instance routes (egress allowlist, resource server, tenant assignment,
+/// resource action, checker and tenant), by
+/// [`super::a49_workload_instance`]'s
+/// (`a49_neg_the_workload_write_routes_without_a_usable_peer_are_one_401`),
+/// whose route lists this test checks against. None of
 /// them writes anything. The controls: a usable credential is not 401 on
 /// the operator routes: `ten_a`'s `trust_admin` gets the 403 of its role,
 /// and the instance `security_admin` the 404 of a missing target, writing
@@ -4312,38 +4310,14 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
             .any(|(probed, path)| probed == method && path == route);
         let keyset = [KEYSET_VERSIONS, KEYSET_VERSION, KEYSETS_ROUTE, KEYSET_ROUTE].contains(route);
         let source = [TRUST_SOURCES, TRUST_SOURCE].contains(route);
-        let egress = [EGRESS_ALLOWLIST, EGRESS_ENTRY].contains(route);
-        let resource = [
-            RESOURCE_SERVERS,
-            RESOURCE_SERVER,
-            TENANT_ASSIGNMENTS,
-            TENANT_ASSIGNMENT,
-            RESOURCE_ACTIONS,
-            RESOURCE_ACTION,
-            CHECKER_IDENTITIES,
-            CHECKER_IDENTITY,
-            CHECKER_TENANTS,
-            CHECKER_TENANT,
-            TENANTS,
-            TENANT,
-            PRINCIPALS,
-            PRINCIPAL,
-            SERVICES,
-            SERVICE,
-            SERVICE_AUDIENCES,
-            SERVICE_AUDIENCE,
-            BINDINGS,
-            BINDING,
-            GRANTS,
-            GRANT,
-            GRANT_BINDINGS,
-            GRANT_BINDING,
-            GRANT_AUDIENCES,
-            GRANT_AUDIENCE,
-        ]
-        .contains(route);
+        // The workload and instance routes: `a49_workload_instance`'s 401
+        // test.
+        let workload = super::a49_workload_wire::tenant_routes()
+            .into_iter()
+            .chain(super::a49_workload_instance::instance_routes())
+            .any(|(probed, path)| probed == method && path == *route);
         assert!(
-            here || keyset || source || egress || resource,
+            here || keyset || source || workload,
             "{method} {route}: no 401 test probes it"
         );
     }

@@ -98,7 +98,11 @@
 //! turned on through the binaries. None of them is a scenario.
 //! `security::a49_services` takes its fixture, generator and assertions
 //! from the scenario module `security::a49`, and
-//! `security::a49_services_probe` its stage from `security::a49_services`.
+//! `security::a49_services_probe` its stage from `security::a49_services`;
+//! `security::a49_workload_wire` builds its stage on the fixture of
+//! `security::a49_wire`, and `security::a49_workload_refs` and
+//! `security::a49_workload_instance` take that stage and its requests from
+//! it.
 //! A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
@@ -573,6 +577,12 @@ mod security {
     mod a49_tls;
     #[path = "a49_wire.rs"]
     mod a49_wire;
+    #[path = "a49_workload_instance.rs"]
+    mod a49_workload_instance;
+    #[path = "a49_workload_refs.rs"]
+    mod a49_workload_refs;
+    #[path = "a49_workload_wire.rs"]
+    mod a49_workload_wire;
     #[path = "a50.rs"]
     mod a50;
     #[path = "a53.rs"]

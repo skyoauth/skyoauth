@@ -94,11 +94,13 @@
 //!   the ID module's own unit tests' to check.
 //! - A refused duplicate uses up the ID it generated (`skyoauth_service::admin`,
 //!   "Errors and rollback"); no test asserts either way about that.
-//! - The request layer (slice S4): no endpoint calls these writes yet, so
-//!   the refusals here are typed errors, not wire responses. Only reads
-//!   have a route: A49's cross-tenant probe of the four operation reads
-//!   through the admin read router, with an already-verified peer (no mTLS
-//!   leg), is in [`super::a49_wire`].
+//! - The request layer (slice S4): the refusals here are the library's
+//!   typed errors, not wire responses. The admin router now serves these
+//!   writes (S10a); their cross-tenant probe over the wire, with an
+//!   already-verified peer (no mTLS leg), is in [`super::a49_workload_wire`],
+//!   [`super::a49_workload_refs`] and [`super::a49_workload_instance`], and
+//!   that of the operation, keyset and trust source routes and reads in
+//!   [`super::a49_wire`].
 
 use std::{
     collections::HashSet,
