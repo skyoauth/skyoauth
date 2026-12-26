@@ -12,8 +12,9 @@
 //! signed by another key), and to A64's Linux leg in part: the
 //! instance-bound challenge response, and the wrong-instance and expired
 //! challenge refused by the workstation's check, which the
-//! `skyoauth-operator` tests (`operator/tests/challenge`) cover; A64 has
-//! no test registered yet.
+//! `skyoauth-operator` tests (`operator/tests/challenge`) cover; A64's
+//! partial tests are `security::a64_hermetic`, the operator target's
+//! `cli::a64` and the `recovery_offline` target of the offline chain.
 //! It is a walk-through, not evidence: these tests are not scenario tests,
 //! no name in them matches `a\d\d_` and no stage lists them; those tests
 //! stay the proof.

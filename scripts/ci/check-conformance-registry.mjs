@@ -99,9 +99,20 @@
 // list lacks is an error, never skipped. A list may hold only binaries that
 // JOB produces (rule list). The stage tests of other jobs are not resolved in
 // this mode, and a note says how many: the run without --job (scenarios-pg,
-// whose list holds every scenario target) resolves them.
+// whose list holds every scenario target but those of OWN_LIST_JOBS, below)
+// resolves them.
 // Every other rule (same-job, pos-neg, orphans, and the static part) is the
 // same as without --job.
+//
+// OWN_LIST_JOBS are the jobs whose test targets leave the all-jobs list:
+// `test = false` keeps such a target out of every default build and list
+// (`recovery_offline` of skyoauth-operator, whose tests need the
+// recovery-offline chain's artifacts and fail without them), so the run
+// without --job cannot resolve their tests. That run skips the stage tests
+// produced only by such jobs, with a note that counts them, and each such
+// job resolves them in its own --job run, which fails the job; the
+// workflow self-test (report-conformance.test.mjs) checks that each runs
+// it and is required through ci-passed.
 //
 // The test-ID, resolution and list messages quote each test ID, binary and
 // package name as a JSON string, and formatError escapes any control
@@ -189,6 +200,8 @@ export const WAIVERS = 'tests/conformance/waivers.toml';
 export const FIXTURES = 'tests/conformance/fixtures';
 export const SCHEMAS = 'tests/conformance/schema';
 const MAIN = 'refs/remotes/origin/main';
+// The jobs whose targets the run without --job does not list (header).
+export const OWN_LIST_JOBS = ['recovery-offline'];
 
 // ---------------------------------------------------------------------------
 // Diagnostics
@@ -661,9 +674,11 @@ function readLists(specs, report, apart = false) {
 // columns, where err(rule, msg) reports against the stage; `registered` holds
 // every test ID of every stage. With `forJob` (the per-job mode) only the
 // stage tests that job produces are resolved, against every listing, and each
-// listing may hold only binaries of that job. Returns { listed, mine,
-// others }: the number of listed tests, and of stage tests resolved and left
-// to other jobs (per-job mode only).
+// listing may hold only binaries of that job. Without `forJob`, the stage
+// tests that only OWN_LIST_JOBS produce are left to those jobs. Returns {
+// listed, mine, others, own }: the number of listed tests, of stage tests
+// resolved, of those left to other jobs (per-job mode only) and of those
+// left to OWN_LIST_JOBS (without `forJob` only).
 function checkResolution(listings, stages, registered, report, forJob = null) {
   const lookup = (binaries, info) => {
     const packages = [...new Set([...binaries.values()].map((b) => b.pkg))].sort();
@@ -684,6 +699,7 @@ function checkResolution(listings, stages, registered, report, forJob = null) {
   };
   const mine = new Set();
   const others = new Set();
+  const own = new Set();
   for (const { e, s, planned, err } of stages) {
     const jobs = [...new Set(s.legs.filter(isText).map(jobOf))];
     // A planned stage's partial tests need not cover its legs, so only the
@@ -716,6 +732,10 @@ function checkResolution(listings, stages, registered, report, forJob = null) {
         others.add(t);
         continue;
       }
+      if (forJob === null && info.jobs.length && info.jobs.every((j) => OWN_LIST_JOBS.includes(j))) {
+        own.add(t);
+        continue;
+      }
       mine.add(t);
       for (const { file, binaries } of listings) {
         const why = lookup(binaries, info);
@@ -743,7 +763,7 @@ function checkResolution(listings, stages, registered, report, forJob = null) {
       }
     }
   }
-  return { listed, mine: mine.size, others: others.size };
+  return { listed, mine: mine.size, others: others.size, own: own.size };
 }
 
 // ---------------------------------------------------------------------------
@@ -961,11 +981,12 @@ export function checkRegistry(root, { requireHistory = false, hist: given = null
   if (!lists) return done(summary);
   const listings = readLists(lists, report, job !== null);
   if (!listings) return done(summary);
-  const { listed, mine, others } = checkResolution(listings, resolved, new Set(stagesByTest.keys()), report, job);
+  const { listed, mine, others, own } = checkResolution(listings, resolved, new Set(stagesByTest.keys()), report, job);
   if (job !== null) {
-    if (others) report.note(`resolution: ${others} stage tests of other jobs than ${job} are not resolved by its lists (the all-jobs run of scenarios-pg resolves them)`);
+    if (others) report.note(`resolution: ${others} stage tests of other jobs than ${job} are not resolved by its lists (the all-jobs run of scenarios-pg resolves them, and the own run of each of OWN_LIST_JOBS its own)`);
     return done(`${summary}; resolution for job ${job}: ${mine} stage tests against each of ${listings.length} lists (${listed} listed tests)`);
   }
+  if (own) report.note(`resolution: ${own} stage tests of ${OWN_LIST_JOBS.join(', ')} are not resolved here: their targets (test = false) leave this list, and each such job's own --job run resolves them`);
   const tests = (xs) => xs.reduce((n, x) => n + x.s.tests.length, 0);
   const impl = resolved.filter((x) => !x.planned);
   const part = resolved.filter((x) => x.planned);

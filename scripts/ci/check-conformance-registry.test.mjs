@@ -19,10 +19,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { parse as parseStrict, TomlDate } from 'smol-toml';
 
-import { checkGatePr, checkRegistry, FIXTURES, formatError, GIT_LOCATION, history, locate, NO_GRAFTS, plain, q, run, SCHEMAS, USAGE, WAIVERS } from './check-conformance-registry.mjs';
+import { checkGatePr, checkRegistry, FIXTURES, formatError, GIT_LOCATION, history, locate, NO_GRAFTS, OWN_LIST_JOBS, plain, q, run, SCHEMAS, USAGE, WAIVERS } from './check-conformance-registry.mjs';
 import { GIT_LOCATION as DOCS_GIT_LOCATION, NO_GRAFTS as DOCS_NO_GRAFTS } from './docs-check.mjs';
 import { DESIGN, FEATURES, JOB_FROM, LAYOUT, LocalDate, parseConditional, parseToml, run as generateRun, SCENARIOS, sha256, stageStamp, SUBCASES, TASKS } from './gen-conformance-registry.mjs';
 import { assertGitImmune, GIT_ENV, normaliseRegistry, reLiteral, scenarioValue, valueSwaps } from './registry-fixtures.mjs';
+import { TEST_JOBS } from './report-conformance.mjs';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'check-conformance-registry.mjs');
 const REPO = join(dirname(SCRIPT), '..', '..');
@@ -1967,7 +1968,7 @@ describe('resolution part', () => {
     test('the same binary from two runners: each list resolves the job\'s tests; other jobs\' tests are counted in a note', () => {
       const res = perJob('scenarios-hermetic', hermetic(), hermetic());
       expectOk(res);
-      assert.deepEqual(res.notes, ['resolution: 26 stage tests of other jobs than scenarios-hermetic are not resolved by its lists (the all-jobs run of scenarios-pg resolves them)']);
+      assert.deepEqual(res.notes, ['resolution: 26 stage tests of other jobs than scenarios-hermetic are not resolved by its lists (the all-jobs run of scenarios-pg resolves them, and the own run of each of OWN_LIST_JOBS its own)']);
       assert.equal(res.summary, '65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution for job scenarios-hermetic: 2 stage tests against each of 2 lists (4 listed tests)');
     });
 
@@ -2014,7 +2015,66 @@ describe('resolution part', () => {
       expectErrors(res, ['list'], ['list', /^x86_64\.json: error \[list\] binary "skyoauth-scenarios" is produced by no job \(TEST_JOBS\), not by job scenarios-pg/]);
       assert.equal(res.errors.length, 1, dump(res));
       assert.match(res.summary ?? '', /resolution for job scenarios-pg: 26 stage tests against each of 1 lists/);
-      assert.deepEqual(res.notes, ['resolution: 2 stage tests of other jobs than scenarios-pg are not resolved by its lists (the all-jobs run of scenarios-pg resolves them)']);
+      assert.deepEqual(res.notes, ['resolution: 2 stage tests of other jobs than scenarios-pg are not resolved by its lists (the all-jobs run of scenarios-pg resolves them, and the own run of each of OWN_LIST_JOBS its own)']);
+    });
+  });
+
+  // A64 M1a has a leg of the recovery-offline job, whose `recovery_offline`
+  // target (`test = false`) is not in the all-jobs list of scenarios-pg.
+  describe('jobs with their own list (OWN_LIST_JOBS)', () => {
+    const RO = 'skyoauth-operator::recovery_offline';
+    const OP = 'skyoauth-operator::operator';
+    const R = (name) => ID(`applied::${name}`, 'skyoauth-operator/recovery_offline');
+    const O = (name) => ID(`cli::a64::${name}`, 'skyoauth-operator/operator');
+    const R_POS = R('a64_pos_r');
+    const R_NEG = R('a64_neg_r');
+    const O_POS = O('a64_pos_o');
+    const a64 = (tests) => st('A64', 'M1a', 'tests = []', `tests = ${JSON.stringify(tests)}`);
+    const names = (bin, ids) => ids.map((t) => t.slice(ID('', bin.replace('::', '/')).length));
+    // The golden pg list with more suites, as the all-jobs run lists them.
+    const allJobs = (more = {}) => list((d) => Object.assign(d['rust-suites'], more));
+    const own = (ids = [R_POS, R_NEG], more = {}) => list((d) => (d['rust-suites'] = { [RO]: suite(RO, names(RO, ids)), ...more }));
+    const NOTE = (n) => `resolution: ${n} stage tests of recovery-offline are not resolved here: their targets (test = false) leave this list, and each such job's own --job run resolves them`;
+
+    test('recovery-offline is the one such job, and it produces only the recovery_offline target\'s tests', () => {
+      assert.deepEqual(OWN_LIST_JOBS, ['recovery-offline']);
+      assert.deepEqual(TEST_JOBS.filter((x) => x[3].includes('recovery-offline')), [['nextest', 'skyoauth-operator', 'recovery_offline', ['recovery-offline']]]);
+    });
+
+    test('without --job its tests are not resolved and a note counts them; the operator job\'s are', () => {
+      const res = resolve(edits(a29(), a64([O_POS, R_POS, R_NEG])), allJobs({ [OP]: suite(OP, names(OP, [O_POS])) }));
+      expectOk(res);
+      assert.deepEqual(res.notes, [NOTE(2)]);
+      assert.match(res.summary, /resolution: 25 tests of 1 implemented stages and 3 partial tests of 1 planned stages against 26 listed tests$/);
+    });
+
+    test('the positive control: a missing operator test of the same stage fails without --job', () => {
+      const res = resolve(edits(a29(), a64([O_POS, R_POS])), allJobs({ [OP]: suite(OP, ['support::an_unrelated_test']) }));
+      expectOnly(res, 'resolve', /error \[resolve\] A64 M1a \(planned stage, partial test\): "nextest:skyoauth-operator\/operator\/cli::a64::a64_pos_o": it is not in the test list of "skyoauth-operator::operator"/);
+      assert.deepEqual(res.notes, [NOTE(1)]);
+    });
+
+    test('the other rules still apply to its tests without --job: own entry and same job', () => {
+      const other = R('a65_pos_elsewhere');
+      expectOnly(resolve(edits(a29(), a64([R_POS, other])), allJobs()), 'pos-neg', /"nextest:skyoauth-operator\/recovery_offline\/applied::a65_pos_elsewhere" is not a pos\/neg scenario test of A64$/);
+      const a65 = st('A65', 'M1a', 'tests = []', `tests = ${JSON.stringify([R('a65_pos_r')])}`);
+      expectOnly(resolve(edits(a29(), a65), allJobs()), 'same-job', /a65_pos_r" is produced by job recovery-offline \(TEST_JOBS\), not by the job of a leg of this stage/);
+    });
+
+    test('its own --job run resolves them against its own list, and a missing one fails', () => {
+      const run = (text) => check(fixture({ [SCENARIOS]: edits(a29(), a64([O_POS, R_POS, R_NEG])) }), { job: 'recovery-offline', lists: [{ kind: 'nextest', file: 'ro.json', text }] });
+      const ok = run(own());
+      expectOk(ok);
+      assert.match(ok.summary, /resolution for job recovery-offline: 2 stage tests against each of 1 lists \(2 listed tests\)$/);
+      expectOnly(run(own([R_POS])), 'resolve', /a64_neg_r": in ro\.json: it is not in the test list of "skyoauth-operator::recovery_offline" \(ro\.json\)$/);
+      // The operator target's list in its place: its tests are errors, never skipped.
+      expectErrors(run(list((d) => (d['rust-suites'] = { [OP]: suite(OP, names(OP, [O_POS])) }))), ['resolve', 'list'], ['resolve', /a64_pos_r": in ro\.json: its target "recovery_offline" of "skyoauth-operator" is not in the test list \(listed targets of "skyoauth-operator": "operator"\)$/], ['resolve', /a64_neg_r": in ro\.json: its target "recovery_offline"/]);
+      expectErrors(run(own([R_POS, R_NEG], { [OP]: suite(OP, names(OP, [O_POS])) })), ['list'], ['list', /binary "skyoauth-operator::operator" is produced by job operator \(TEST_JOBS\), not by job recovery-offline/]);
+    });
+
+    test('an orphan of its target in its own list is an error', () => {
+      const res = check(fixture({ [SCENARIOS]: edits(a29(), a64([R_POS])) }), { job: 'recovery-offline', lists: [{ kind: 'nextest', file: 'ro.json', text: own([R_POS, R_NEG]) }] });
+      expectOnly(res, 'orphans', /"nextest:skyoauth-operator\/recovery_offline\/applied::a64_neg_r" is a listed scenario-named test/);
     });
   });
 

@@ -65,3 +65,16 @@ test = false
 [[test]]
 name = "operator"
 path = "tests/operator.rs"
+
+# Target `recovery_offline`: the tests of the `recovery-offline` job, the
+# last of A64's three-job chain (conformance layout §5 Q6), which read the
+# chain's artifacts, a database and the served binary, and fail without
+# them. `test = false` keeps it out of every run that selects test targets
+# by default (`cargo test`, `cargo nextest run` and `list`, `cargo llvm-cov`,
+# `--all-targets` included): of the `rust`, `msrv`, `service-nextest`,
+# coverage and `operator` jobs. Only `--test recovery_offline` builds and
+# runs it, in the chain's last job; the `rust` job lints it on its own.
+[[test]]
+name = "recovery_offline"
+path = "tests/recovery_offline/main.rs"
+test = false

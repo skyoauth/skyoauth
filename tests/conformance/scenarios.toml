@@ -1976,7 +1976,22 @@ legs = [
   "recovery-offline/ubuntu",
 ]
 status = "planned"
-tests = []
+tests = [
+  "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_pos_a_challenge_signed_within_its_ttl_is_accepted",
+  "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_neg_a_challenge_is_refused_from_its_expiry",
+  "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_neg_a_challenge_expiring_past_the_longest_ttl_is_refused",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_pos_a_software_key_file_signs_a_challenge_offline",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_seed_file_others_can_read_or_a_link_is_refused_before_signing",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_challenge_for_another_instance_is_refused_offline",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_local_requests_carry_no_private_key_material",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_remote_enrollment_carries_only_the_public_key",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_pos_the_offline_response_restores_at_the_carried_clock",
+  "nextest:skyoauth-operator/recovery_offline/real_time::a64_pos_one_recovery_in_real_time_on_the_served_binary",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_a_replayed_offline_response_is_refused",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_the_offline_response_is_refused_for_another_instance",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_the_offline_response_is_refused_from_its_expiry",
+  "nextest:skyoauth-operator/recovery_offline/secrets::a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed",
+]
 
 [[scenario]]
 id = "A65"
