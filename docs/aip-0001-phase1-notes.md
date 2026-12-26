@@ -346,6 +346,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-26 06:28: #524 (keyset A2 routes, b721de1) open, in review. A65 branch a1c6edd in review (sign-off pending). A64 harness plan accepted (starts after A65 PR). TEST follow-up: m1a_4 demo text says no keyset parent route; CODING A3 (CLI) after #524.
 
+- 12-26 07:50: #524 (fa868f1) and #525 (5881809, A65 implemented) merged. Next: CODING A3 (CLI + runtime-role test + T24.2) and A65 proposal docs follow-up; TEST A64 harness (+ challenge_algorithm reuse, PrivateDir path, m1a_4 keyset text + layout:41). OWNER_ITEMS scope questions still open.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
