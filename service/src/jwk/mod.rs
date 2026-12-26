@@ -5,9 +5,11 @@
 //!
 //! This module is pure: no I/O, no clock (time is a parameter) and no
 //! dependency on the registry. `persistence::registry` may depend on it,
-//! never the reverse (as for `policy`, lead ruling, 2026-11-21). Its one
-//! caller is the keyset version write path [`crate::trust::keyset`],
-//! itself wired to no endpoint yet (see "Follow-ups").
+//! never the reverse (as for `policy`, lead ruling, 2026-11-21). Uploaded
+//! sets are validated on the keyset version write path,
+//! [`crate::trust::keyset`], which the admin API's keyset version routes
+//! call (see [`crate::admin_http`], "Keyset versions"). Verification with
+//! the keys (T11.7) is not built yet (see "Follow-ups").
 //!
 //! # Sources
 //!
@@ -55,11 +57,15 @@
 //!   the parsed value only, as an early cut-off: a set within the other
 //!   rules is at most 34,290 bytes (20 RSA keys of 8192 bits with a 32-octet
 //!   `e`, a 128-byte `kid` and every allowlisted member; a test builds it),
-//!   so a raw request-body limit of 64 KiB in the wiring is consistent.
-//!   Bounding the raw body before parsing is the caller's (see
-//!   "Follow-ups"). Duplicate member names are
-//!   resolved by the JSON parser (`serde_json` and `jsonb` both keep the
-//!   last), not seen here;
+//!   so a raw limit of 64 KiB on the set alone is consistent. Bounding
+//!   the raw body before parsing is the caller's: the admin API's create
+//!   bounds the whole request body at
+//!   [`crate::admin_http::KEYSET_UPLOAD_BODY_LIMIT`] (128 KiB), room for
+//!   the set and the request's other members. Duplicate member names are
+//!   not seen here: the JSON parser resolves them (`serde_json` and
+//!   `jsonb` both keep the last). The admin API refuses an upload with a
+//!   name twice in any object (400 `invalid_request`) before this module
+//!   runs;
 //! - has no two keys with the same `kid`, and (inferred) no two keys with
 //!   the same thumbprint under different `kid`s, the in-set form of the
 //!   cross-version key conflict below.
@@ -267,30 +273,25 @@
 //!   verification (a key with a torsion component passes this module), and
 //!   T24.3's "fake keys" negative stays the acceptance test. Validation is
 //!   CPU-bound (about 8.8 ms per Ed25519 key in release, about 0.18 s per
-//!   20-key set): the wiring PR must run it on bounded blocking workers
-//!   (`spawn_blocking` with a limit), and T11.7 must build its key cache
-//!   once per version (see below), not re-parse per request. An
-//!   optimisation of the `x^2` computation (as `u * v`) is deferred.
-//! - The wiring PR must bound the raw request body before parsing it: this
-//!   module bounds only the parsed value.
-//! - The allowed algorithm set (OQ-TP-3, open) and its intersection with a
+//!   20-key set): the write path runs the upload's validation on bounded
+//!   blocking workers ([`crate::trust::validate_upload`]), and T11.7 must
+//!   build its key cache once per version (see below), not re-parse per
+//!   request. An optimisation of the `x^2` computation (as `u * v`) is
+//!   deferred.
+//! - The allowed algorithm set (OQ-TP-3, open; the admin API passes
+//!   [`DEFAULT_ALLOWED_ALGORITHMS`] meanwhile) and its intersection with a
 //!   source's `algorithms` allowlist.
-//! - Wiring into the trust keyset write path (T11.9, T24.2): calling
-//!   [`validate_keyset`] at write and storing its
-//!   [`ValidatedKeyset::public_json`], never the raw upload. The registry
-//!   write API must take a `&ValidatedKeyset`, never a `&StoredKeyset` or
-//!   a bare `&str`: [`StoredKeyset::public_json`] returns the same `&str`,
-//!   so a copy or restore path could otherwise store keys whose points were
-//!   never checked. Also calling
-//!   [`check_version_overlap`] wherever a version becomes enabled
-//!   (creation as enabled, re-enable, import, restore), serializing the
-//!   writes of one keyset (lock the parent keyset row or advance its
-//!   revision), and deciding what the version's `fingerprint` column holds:
-//!   this module offers [`KeysetFingerprint`] (inferred), whose use is open
-//!   (OQ-IR-6). [`crate::trust::keyset`] now does this: it takes a
-//!   `&ValidatedKeyset`, stores the projection and the [`KeysetFingerprint`]
-//!   (provisional lead pick, 2026-11-22), runs [`check_version_overlap`] at
-//!   an enabled create and an enable, and locks the parent keyset row.
+//! - The trust keyset write path (T11.9, T24.2), [`crate::trust::keyset`],
+//!   calls [`validate_keyset`] on an upload and stores its
+//!   [`ValidatedKeyset::public_json`], never the raw upload. Its writes take
+//!   a `&ValidatedKeyset`, never a `&StoredKeyset` or a bare `&str`:
+//!   [`StoredKeyset::public_json`] returns the same `&str`, so a copy path
+//!   could otherwise store keys whose points were never checked. It stores
+//!   the [`KeysetFingerprint`] (inferred; provisional lead pick, 2026-11-22;
+//!   OQ-IR-6 is open) as the version's `fingerprint`, runs
+//!   [`check_version_overlap`] at an enabled create and an enable, and locks
+//!   the parent keyset row. A later path that enables a version (an import
+//!   or a restore) must check the overlap and serialize the same way.
 //! - One write path (provisional lead pick, 2026-11-22). The raw registry
 //!   writer `persistence::registry::create_trust_keyset_version` stores
 //!   whatever `public_jwks` and `fingerprint` it is given, unchecked.

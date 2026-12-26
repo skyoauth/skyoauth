@@ -566,7 +566,7 @@
 //!
 //! - HTTP: the admin router's trust source routes (S4-2;
 //!   `POST /admin/v1/tenants/{tenant}/trust-sources` and
-//!   `PATCH .../trust-sources/{source}`, served nowhere until S7) call
+//!   `PATCH .../trust-sources/{source}`) call
 //!   [`submit_create_source_with_flagged_event`] and
 //!   [`submit_update_source_with_flagged_event`] (the gated writes with the
 //!   route's own flagged-use event ID), never the ungated writes, with the
