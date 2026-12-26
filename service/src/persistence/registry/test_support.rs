@@ -84,10 +84,11 @@
 //! The remaining writers of the trust keyset table
 //! ([`create_trust_keyset`] and [`update_trust_keyset`] below) write those
 //! rows, a re-enable included, with no authorization and no audit event.
-//! Nothing in the crate calls them, so they are `pub(super)` with the
-//! `expect(dead_code)` that `update_admin_role_binding` had before S5b, and the
-//! scenario tests under `tests/security` reach them here too (the
-//! follow-up of the same survey).
+//! They are `pub(crate)`: the audited, authorized and gated keyset writes of
+//! [`crate::trust::keyset_parent`] and the approval of their pending
+//! operations in [`crate::operation`] call them, and nothing else in the
+//! crate does; the scenario tests under `tests/security` reach them here
+//! too (the follow-up of the same survey).
 //! [`consume_assertion`](super::consume_assertion) and
 //! [`consume_assertion_set`](super::consume_assertion_set) stay public: they
 //! only insert replay records.
@@ -685,8 +686,9 @@ pub async fn create_principal<'e>(
     tenant::create_principal(executor, new).await
 }
 
-/// The registry's `create_trust_keyset` (`pub(super)`, no caller in the
-/// crate): a trust keyset, unauthorized and unaudited. Tests only.
+/// The registry's `create_trust_keyset` (`pub(crate)`, called by
+/// `crate::trust::keyset_parent` and the approval of its pending creates):
+/// a trust keyset, unauthorized and unaudited. Tests only.
 pub async fn create_trust_keyset<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewTrustKeyset,
@@ -694,9 +696,10 @@ pub async fn create_trust_keyset<'e>(
     trust::create_trust_keyset(executor, new).await
 }
 
-/// The registry's `update_trust_keyset` (`pub(super)`, no caller in the
-/// crate): a keyset's name or status, a re-enable included, unauthorized
-/// and unaudited. Tests only.
+/// The registry's `update_trust_keyset` (`pub(crate)`, called by
+/// `crate::trust::keyset_parent` and the approval of its pending
+/// re-enables): a keyset's name or status, a re-enable included,
+/// unauthorized and unaudited. Tests only.
 pub async fn update_trust_keyset<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,

@@ -917,8 +917,9 @@ impl FromRow<'_, PgRow> for TrustKeyset {
     }
 }
 
-/// The input of the registry-private `create_trust_keyset` (tests reach it
-/// through the `test-support` feature).
+/// The input of the crate-private `create_trust_keyset`, and of the gated
+/// keyset create [`crate::trust::submit_create_keyset`] (tests reach the
+/// writer through the `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTrustKeyset {
     pub id: String,
@@ -927,8 +928,10 @@ pub struct NewTrustKeyset {
     pub status: Status,
 }
 
-/// The mutable columns of a keyset, all replaced by the registry-private
-/// `update_trust_keyset` (tests only, through the `test-support` feature).
+/// The mutable columns of a keyset, all replaced by the crate-private
+/// `update_trust_keyset` and the keyset update
+/// [`crate::trust::submit_update_keyset`] (tests reach the writer through
+/// the `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustKeysetChanges {
     pub name: String,

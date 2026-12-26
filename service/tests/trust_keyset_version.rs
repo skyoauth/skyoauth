@@ -361,7 +361,7 @@ fn assert_unauthorized<T: std::fmt::Debug>(result: Result<T, KeysetWriteError>, 
         Err(err @ KeysetWriteError::Unauthorized) => {
             assert_eq!(
                 err.to_string(),
-                "the operator may not write this tenant's trust keyset versions",
+                "the operator may not write this tenant's trust keysets",
                 "{case}"
             );
             assert_eq!(format!("{err:?}"), "Unauthorized", "{case}");
@@ -1532,7 +1532,7 @@ async fn isolation_other_than_read_committed_is_refused_before_any_lock() {
                 Err(err @ KeysetWriteError::UnsupportedIsolation) => {
                     assert_eq!(
                         err.to_string(),
-                        "trust keyset version writes run only at READ COMMITTED"
+                        "trust keyset writes run only at READ COMMITTED"
                     );
                     assert!(err.source().is_none());
                 }

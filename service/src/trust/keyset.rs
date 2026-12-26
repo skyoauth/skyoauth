@@ -618,6 +618,14 @@ pub struct NewKeysetVersion<'a> {
 /// succeed. On every variant from a write
 /// function, its savepoint is rolled back; the caller rolls back too.
 ///
+/// A keyset write ([`crate::trust::submit_create_keyset`],
+/// [`crate::trust::submit_update_keyset`]) and its approval return it too,
+/// with [`Self::Unauthorized`], [`Self::UnsupportedIsolation`],
+/// [`Self::WideningNotAcknowledged`], [`Self::PolicyUnavailable`],
+/// [`Self::TenantDisabled`] and [`Self::Registry`] only (see
+/// [`super::keyset_parent`]); the `Display` texts, which name keyset
+/// versions, are the same (inferred: one error per table family).
+///
 /// `Display` is fixed text per variant and `Debug` names the variant (and
 /// the conflict kind of [`Self::Overlap`]) only: neither contains a `kid`,
 /// key material, an ID or another value of the request. The inner
@@ -692,7 +700,9 @@ pub enum KeysetWriteError {
     /// ([`disable_version`]) is allowed. The approval of a pending create
     /// or enable in a tenant disabled since its request is refused with it
     /// too, after the approval's authorization, and the operation stays
-    /// pending (lead ruling, 2026-12-11; see "The gate").
+    /// pending (lead ruling, 2026-12-11; see "The gate"). A keyset create
+    /// or re-enable, and its approval, are refused alike; for the other
+    /// keyset updates see [`super::keyset_parent`], "A disabled tenant".
     TenantDisabled,
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or the write's own outcome, such as
@@ -714,7 +724,7 @@ impl fmt::Display for KeysetWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized => {
-                f.write_str("the operator may not write this tenant's trust keyset versions")
+                f.write_str("the operator may not write this tenant's trust keysets")
             }
             Self::Upload(_) => f.write_str("the uploaded JWK set breaks the JWK set rules"),
             Self::Overlap(err) => {
@@ -742,20 +752,20 @@ impl fmt::Display for KeysetWriteError {
                 f.write_str("the keyset version's provenance names a JWK private member")
             }
             Self::UnsupportedIsolation => {
-                f.write_str("trust keyset version writes run only at READ COMMITTED")
+                f.write_str("trust keyset writes run only at READ COMMITTED")
             }
             Self::WorkerUnavailable => f.write_str("no JWK set validation worker returned"),
             Self::ValidationBusy => {
                 f.write_str("the in-transaction validation workers are busy; retry")
             }
             Self::WideningNotAcknowledged => {
-                f.write_str("the trust keyset version write is widening and was not acknowledged")
+                f.write_str("the trust keyset write is widening and was not acknowledged")
             }
             Self::PolicyUnavailable => f.write_str("the instance security policy is unavailable"),
             Self::TenantDisabled => {
-                f.write_str("the keyset version's tenant is disabled and takes no widening write")
+                f.write_str("the keyset's tenant is disabled and refuses this write")
             }
-            Self::Registry(err) => write!(f, "trust keyset version write failed: {err}"),
+            Self::Registry(err) => write!(f, "trust keyset write failed: {err}"),
         }
     }
 }
@@ -1962,7 +1972,7 @@ mod tests {
         for (err, text, debug) in [
             (
                 KeysetWriteError::Unauthorized,
-                "the operator may not write this tenant's trust keyset versions",
+                "the operator may not write this tenant's trust keysets",
                 "Unauthorized",
             ),
             (
@@ -2036,7 +2046,7 @@ mod tests {
             ),
             (
                 KeysetWriteError::UnsupportedIsolation,
-                "trust keyset version writes run only at READ COMMITTED",
+                "trust keyset writes run only at READ COMMITTED",
                 "UnsupportedIsolation",
             ),
             (
@@ -2051,7 +2061,7 @@ mod tests {
             ),
             (
                 KeysetWriteError::WideningNotAcknowledged,
-                "the trust keyset version write is widening and was not acknowledged",
+                "the trust keyset write is widening and was not acknowledged",
                 "WideningNotAcknowledged",
             ),
             (
@@ -2061,7 +2071,7 @@ mod tests {
             ),
             (
                 KeysetWriteError::Registry(RegistryError::StaleRevision),
-                "trust keyset version write failed: registry row is not at the expected \
+                "trust keyset write failed: registry row is not at the expected \
                  revision; read it again",
                 "Registry(StaleRevision)",
             ),

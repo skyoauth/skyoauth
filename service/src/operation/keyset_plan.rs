@@ -1,8 +1,10 @@
-//! The plans of the two keyset kinds (proposal section 2, "The plan"):
-//! what a pending `trust_keyset_version_create` or
+//! The plans of the two keyset version kinds (proposal section 2, "The
+//! plan"): what a pending `trust_keyset_version_create` or
 //! `trust_keyset_version_enable` stores, written by
 //! [`crate::trust::keyset`]'s `submit_*` from typed input and read back by
-//! the approve. Each plan holds exactly its members, with their JSON types;
+//! the approve; and those of the two keyset kinds, `trust_keyset_create`
+//! and `trust_keyset_enable`, written by [`crate::trust::keyset_parent`].
+//! Each plan holds exactly its members, with their JSON types;
 //! a stored plan of any other shape is [`super::ApprovalError::PlanIntegrity`]
 //! at the approve.
 //!
@@ -26,6 +28,7 @@ const EFFECTIVE_AT_US: &str = "effective_at_us";
 const EXPIRES_AT_US: &str = "expires_at_us";
 const STATUS: &str = "status";
 const PROVENANCE: &str = "provenance";
+const NAME: &str = "name";
 
 /// The plan of a `trust_keyset_version_create` (section 2): ten members.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +210,82 @@ impl EnablePlan {
     }
 }
 
+/// The plan of a `trust_keyset_create`: the new keyset's ID, name and
+/// status; its tenant is the operation's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreateKeysetPlan {
+    pub(crate) requester_credential_id: String,
+    pub(crate) keyset_id: String,
+    pub(crate) name: String,
+    pub(crate) status: Status,
+}
+
+impl CreateKeysetPlan {
+    pub(crate) fn to_plan(&self) -> JsonObject {
+        JsonObject::from_iter([
+            (
+                PLAN_REQUESTER_CREDENTIAL_ID.into(),
+                Value::String(self.requester_credential_id.clone()),
+            ),
+            (KEYSET_ID.into(), Value::String(self.keyset_id.clone())),
+            (NAME.into(), Value::String(self.name.clone())),
+            (STATUS.into(), Value::String(self.status.as_str().into())),
+        ])
+    }
+
+    /// The plan of a stored keyset create, or `None` when it is not exactly
+    /// the four string members, the status a status.
+    pub(crate) fn from_plan(plan: &JsonObject) -> Option<Self> {
+        if plan.len() != 4 {
+            return None;
+        }
+        let text = |name: &str| plan.get(name)?.as_str().map(str::to_owned);
+        Some(Self {
+            requester_credential_id: text(PLAN_REQUESTER_CREDENTIAL_ID)?,
+            keyset_id: text(KEYSET_ID)?,
+            name: text(NAME)?,
+            status: text(STATUS)?.parse().ok()?,
+        })
+    }
+}
+
+/// The plan of a `trust_keyset_enable`: the keyset and the name it takes
+/// when it is enabled again (its stored name, or a new one when the request
+/// renames it too). The status is `enabled` by the kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnableKeysetPlan {
+    pub(crate) requester_credential_id: String,
+    pub(crate) keyset_id: String,
+    pub(crate) name: String,
+}
+
+impl EnableKeysetPlan {
+    pub(crate) fn to_plan(&self) -> JsonObject {
+        JsonObject::from_iter([
+            (
+                PLAN_REQUESTER_CREDENTIAL_ID.into(),
+                Value::String(self.requester_credential_id.clone()),
+            ),
+            (KEYSET_ID.into(), Value::String(self.keyset_id.clone())),
+            (NAME.into(), Value::String(self.name.clone())),
+        ])
+    }
+
+    /// The plan of a stored keyset enable, or `None` when it is not exactly
+    /// the three string members.
+    pub(crate) fn from_plan(plan: &JsonObject) -> Option<Self> {
+        if plan.len() != 3 {
+            return None;
+        }
+        let text = |name: &str| plan.get(name)?.as_str().map(str::to_owned);
+        Some(Self {
+            requester_credential_id: text(PLAN_REQUESTER_CREDENTIAL_ID)?,
+            keyset_id: text(KEYSET_ID)?,
+            name: text(NAME)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -351,6 +430,73 @@ mod tests {
                    "keyset_id": "ks_1", "fingerprint": "fp", "x": null}),
         ] {
             assert_eq!(EnablePlan::from_plan(&object(bad.clone())), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_keyset_create_plan_is_exactly_its_four_members() {
+        for status in [Status::Enabled, Status::Disabled] {
+            let plan = CreateKeysetPlan {
+                requester_credential_id: "crd_1".into(),
+                keyset_id: "ks_1".into(),
+                name: "partner keys".into(),
+                status,
+            };
+            let stored = plan.to_plan();
+            assert_eq!(
+                Value::Object(stored.clone()),
+                json!({
+                    "requester_credential_id": "crd_1",
+                    "keyset_id": "ks_1",
+                    "name": "partner keys",
+                    "status": status.as_str(),
+                })
+            );
+            assert_eq!(CreateKeysetPlan::from_plan(&stored), Some(plan));
+        }
+        for bad in [
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n",
+                   "status": "Enabled"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": 1,
+                   "status": "enabled"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "nam": "n",
+                   "status": "enabled"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n",
+                   "status": "enabled", "x": null}),
+        ] {
+            assert_eq!(
+                CreateKeysetPlan::from_plan(&object(bad.clone())),
+                None,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_keyset_enable_plan_is_exactly_its_three_members() {
+        let plan = EnableKeysetPlan {
+            requester_credential_id: "crd_1".into(),
+            keyset_id: "ks_1".into(),
+            name: "renamed".into(),
+        };
+        let stored = plan.to_plan();
+        assert_eq!(
+            Value::Object(stored.clone()),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "renamed"})
+        );
+        assert_eq!(EnableKeysetPlan::from_plan(&stored), Some(plan));
+        for bad in [
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1"}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": null}),
+            json!({"requester_credential_id": "crd_1", "keyset_id": "ks_1", "name": "n",
+                   "status": "enabled"}),
+        ] {
+            assert_eq!(
+                EnableKeysetPlan::from_plan(&object(bad.clone())),
+                None,
+                "{bad}"
+            );
         }
     }
 }
