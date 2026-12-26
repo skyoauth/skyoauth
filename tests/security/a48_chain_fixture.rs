@@ -285,6 +285,12 @@ impl Chain {
         path.to_str().unwrap().to_owned()
     }
 
+    /// The path of the `--body` file `name` holding `body`.
+    pub(super) fn body_file(&self, name: &str, body: &Value) -> String {
+        let path = self.files.file(name, &body.to_string());
+        path.to_str().unwrap().to_owned()
+    }
+
     /// The stored policy row.
     pub(super) async fn stored_policy(&self) -> InstanceSecurityPolicy {
         get_instance_security_policy(&self.pool).await.unwrap()

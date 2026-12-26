@@ -8,7 +8,8 @@
 //! `demo::redaction` tests) run without it, and the job always sets it. The two binary tests of
 //! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
 //! absolute path of the built `skyoauth-operator`, and fail loudly without
-//! it. Modules come from the layer
+//! it, and `security::a48_server_start` also needs `SKYOAUTH_SERVICE_BIN`,
+//! the built `skyoauth-service`. Modules come from the layer
 //! directories, so a test's full name is module-qualified, for example
 //! `security::a29::a29_neg_binding_on_other_tenants_source`, and its
 //! registry test ID is `nextest:skyoauth-scenarios/pg/<that name>`
@@ -60,7 +61,9 @@
 //! (`security::a32_local`, `security::binary_local_fixture`) and of the A48
 //! chain with the built operator (`security::a48_chain`, whose stage,
 //! `security::a48_chain_fixture`, `security::a48_chain_policy` shares, both
-//! needing `SKYOAUTH_OPERATOR_BIN`) and of `demo::m1a_1`, `demo::m1a_2`,
+//! needing `SKYOAUTH_OPERATOR_BIN`, as `security::a48_chain_workload`, on
+//! the same stage, and `security::a48_server_start` do) and of
+//! `demo::m1a_1`, `demo::m1a_2`,
 //! `demo::m1a_4` and `demo::m1a_6`: the
 //! service's `LocalTransport` served
 //! on a Unix socket in a private directory on a test's database, the
@@ -521,6 +524,26 @@ mod security {
     ))]
     #[path = "a48_chain_policy.rs"]
     mod a48_chain_policy;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a48_chain_workload.rs"]
+    mod a48_chain_workload;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a48_server_start.rs"]
+    mod a48_server_start;
     // The A48 grant chain over the served workload routes, over real mutual
     // TLS; its stage is `a48_grants_fixture`, a helper module with no tests.
     #[path = "a48_grants_fixture.rs"]

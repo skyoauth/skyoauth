@@ -111,6 +111,26 @@ pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// test processes (an arbitrary constant; "skyoauth" in ASCII, truncated).
 const TEMPLATE_LOCK_KEY: i64 = 0x736b_796f_6175_7468;
 
+/// `admin_url` with `login` and `password` as its user information and
+/// `database` as its path, its query as written.
+fn login_url(admin_url: &str, database: &str, login: &str, password: &str) -> String {
+    let (scheme, rest) = admin_url
+        .split_once("://")
+        .unwrap_or_else(|| panic!("{IT_DATABASE_URL_VAR} is not a URL"));
+    let (rest, query) = match rest.split_once('?') {
+        Some((rest, query)) => (rest, format!("?{query}")),
+        None => (rest, String::new()),
+    };
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    assert!(!host.is_empty(), "{IT_DATABASE_URL_VAR} names no host");
+    format!("{scheme}://{login}:{password}@{host}/{database}{query}")
+}
+
 /// A fresh database, copied from the migrated template, for one test.
 pub struct TestDb {
     admin_url: String,
@@ -247,6 +267,29 @@ impl TestDb {
         // follows the login's INHERIT attribute, which it has by default.
         self.create_login_role(&[group.as_str()], max_connections)
             .await
+    }
+
+    /// The `postgres://` URL of this database for a new login of the
+    /// runtime role ([`TestDb::runtime_pool`]), for a test that gives the
+    /// server binary its `SKYOAUTH_DATABASE_URL`. The login is dropped
+    /// after the database.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDb::runtime_pool`], and when
+    /// `SKYOAUTH_IT_DATABASE_URL` is not a URL with a host.
+    pub async fn runtime_login_url(&mut self) -> String {
+        let (login, pool) = self.runtime_pool(1).await;
+        // Hex digits only; the pool's own password is not readable.
+        let password = format!("{:016x}", RandomState::new().hash_one(&login));
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER ROLE {login} PASSWORD '{password}'"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        login_url(&self.admin_url, &self.name, &login, &password)
     }
 
     /// A new pool for this test's database.

@@ -46,8 +46,7 @@
 //! on a tenant's path) are not driven here: `op_a1`'s plan is no real one,
 //! so only refusals that come before the plan is read are probed on it.
 //!
-//! **A48 partial: no claim.** Registered (by the test session) on A48's
-//! planned M1a stage, these count for nothing until it says otherwise.
+//! **One part of A48 M1a** (scope "workload", `implemented`).
 
 use std::{
     sync::Arc,

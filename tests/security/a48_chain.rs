@@ -58,13 +58,9 @@
 //! mirror's IDs are `SequentialIds`, not the server's `RandomIds` (the variables' reading is the service's own tests'). The
 //! socket's clock is fixed at the wire tests' bootstrap time and the
 //! listener's an hour later (`wire_fixture::FixedClock`); the operator
-//! binary reads the system clock for the certificates only. The human
-//! chain (M1b) and the tenant, audience, origin, client, principal, source
-//! and grant writes of the row's chain are not driven here.
-//!
-//! **A48 partial: no claim.** Registered on A48's planned M1a stage, these
-//! count for nothing until it says otherwise; layout §2 "Second-approver
-//! flow coverage" says what of the row stays open.
+//! binary reads the system clock for the certificates only. The tenant,
+//! audience, source, service, binding and grant steps of the chain are
+//! `security::a48_chain_workload`'s; the human chain is M1b's.
 
 use serde_json::{Value, json};
 use skyoauth_service::{
@@ -135,19 +131,20 @@ const BIND: [&str; 2] = ["operator-roles", "create"];
 /// exactly the steps `expected` following the connection's setup
 /// ([`without_steps`], so a request before the instance read is refused),
 /// and the rest of the run is the refusal alone.
-fn assert_forbidden_at(run: Run, command: &str, expected: &[&str]) {
+pub(super) fn assert_forbidden_at(run: Run, command: &str, expected: &[&str]) {
     let (steps, rest) = without_steps(run);
     assert_eq!(steps, expected, "{command}: {rest:?}");
     assert_eq!(rest, refused(command, "forbidden"), "{command}");
 }
 
 /// The steps of a refusal at the instance identity read.
-const AT_THE_IDENTITY_READ: [&str; 2] = ["instance read", "response 403"];
+pub(super) const AT_THE_IDENTITY_READ: [&str; 2] = ["instance read", "response 403"];
 /// The steps of a request sent past the identity read and refused: the
 /// first request after it answered 403. `--verbose` prints `request`
 /// without its method or path, so these steps do not tell which request
 /// that was.
-const AT_THE_REQUEST: [&str; 4] = ["instance read", "response 200", "request", "response 403"];
+pub(super) const AT_THE_REQUEST: [&str; 4] =
+    ["instance read", "response 200", "request", "response 403"];
 /// The steps of an approve refused at its first request after the identity
 /// read: the steps of [`AT_THE_REQUEST`], named for the request the
 /// workstation sends first. That this request is the operation read (a
