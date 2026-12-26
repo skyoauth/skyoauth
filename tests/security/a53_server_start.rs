@@ -30,7 +30,7 @@
 //! as stored rows: docs/testing/conformance-layout.md, "Restore-state
 //! cases"); export and import; the M1b forward migration.
 
-use std::{collections::HashMap, ffi::OsString, fs, net::SocketAddr};
+use std::{collections::HashMap, ffi::OsString, net::SocketAddr};
 
 use serde_json::json;
 
@@ -47,8 +47,7 @@ use crate::harness::admin_tls::Fixture;
 /// The server's whole environment on the database of `url`, with its files
 /// in `files` and its socket at `files`' `local.sock`.
 fn variables(url: &str, files: &PrivateDir) -> HashMap<&'static str, OsString> {
-    let socket = files.file("local.sock", "");
-    fs::remove_file(&socket).unwrap();
+    let socket = files.path("local.sock");
     let mut variables = listener_variables(&Fixture::load(), files, BUNDLES);
     variables.extend([
         ("SKYOAUTH_DATABASE_URL", OsString::from(url)),
