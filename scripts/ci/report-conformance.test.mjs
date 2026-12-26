@@ -1989,6 +1989,19 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.doesNotMatch(body, /DATABASE|PG_CONTAINER|PG[A-Z]+:|postgres/);
   });
 
+  test('the emit and sign jobs upload exactly the files that the chain\'s seed scan reads', () => {
+    const scanned = { 'recovery-offline-emit': ['challenge', 'instance', 'clock', 'database.sql'], 'recovery-offline-sign': ['response', 'clock'] };
+    for (const [job, files] of Object.entries(scanned)) {
+      const [upload, ...more] = stepNamed(jobs().get(job), /uses: actions\/upload-artifact@/);
+      assert.deepEqual(more, [], job);
+      assert.deepEqual(blockOf(upload, 'path'), files.map((f) => `\${{ runner.temp }}/${job}/${f}`), job);
+    }
+    const scan = repoText(join('operator', 'tests', 'recovery_offline', 'secrets.rs'));
+    assert.ok(scan.includes(`("emit", "database.sql")`));
+    assert.ok(scan.includes(`["challenge", "instance", "clock"].map(|f| ("emit", f))`));
+    assert.ok(scan.includes(`["response", "clock"].map(|f| ("sign", f))`));
+  });
+
   test('the recovery_offline target leaves every default run: only its job runs it, the rust and msrv jobs lint and check it by name', () => {
     assert.deepEqual(TEST_JOBS.filter((x) => x[3].includes('recovery-offline')), [['nextest', 'skyoauth-operator', 'recovery_offline', ['recovery-offline']]]);
     const block = repoText(join('operator', 'Cargo.toml')).split(/^\[\[test\]\]$/m).slice(1).map((b) => b.split(/^\[/m)[0]).find((b) => /^name = "recovery_offline"$/m.test(b));

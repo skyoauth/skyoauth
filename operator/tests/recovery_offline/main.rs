@@ -243,28 +243,45 @@ fn helper<S: AsRef<OsStr>>(arguments: &[S]) -> Run {
     run(&var("SKYOAUTH_RECOVERY_OFFLINE_HELPER"), &arguments)
 }
 
-/// A database of this test, dropped (with the roles of the helper's
-/// `fresh`) when this is dropped.
-struct Database(String);
+/// A database of this test, dropped when this is dropped. It exists only
+/// once the helper reported that it created the database, so a setup that
+/// failed because the name was taken drops nothing.
+struct Database {
+    name: String,
+    /// Made by the helper's `fresh`, with its two roles.
+    fresh: bool,
+}
 
 impl Database {
     /// A new database name of this process: letters, digits and
     /// underscores.
-    fn new(tag: &str) -> Self {
+    fn name_for(tag: &str) -> String {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        Self(format!(
+        format!(
             "a64_ro_{tag}_{}_{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
+        )
     }
 
     /// A copy of the database the chain's job restored from the dump.
     fn restored(tag: &str) -> Self {
-        let database = Self::new(tag);
+        Self::cloned(Self::name_for(tag))
+    }
+
+    /// Such a copy under the name `name`.
+    fn cloned(name: String) -> Self {
         let template = var("SKYOAUTH_RECOVERY_OFFLINE_DATABASE");
-        helper(&["clone", "--template", &template, "--database", &database.0]).ok("clone");
-        database
+        helper(&["clone", "--template", &template, "--database", &name]).ok("clone");
+        Self { name, fresh: false }
+    }
+
+    /// A database of the helper's `fresh`, and its login's URL.
+    fn fresh(tag: &str) -> (Self, String) {
+        let name = Self::name_for(tag);
+        let made = helper(&["fresh", "--database", &name]).ok("fresh");
+        let url = made.stdout.trim_end().to_owned();
+        (Self { name, fresh: true }, url)
     }
 
     /// Restores `response` at `at` with the helper.
@@ -272,7 +289,7 @@ impl Database {
         helper(&[
             OsStr::new("restore"),
             OsStr::new("--database"),
-            OsStr::new(&self.0),
+            OsStr::new(&self.name),
             OsStr::new("--response"),
             response.as_os_str(),
             OsStr::new("--at"),
@@ -283,7 +300,8 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        let dropped = helper(&["drop", "--database", &self.0]);
+        let command = if self.fresh { "drop-fresh" } else { "drop" };
+        let dropped = helper(&[command, "--database", &self.name]);
         if !std::thread::panicking() {
             dropped.ok("drop");
         }

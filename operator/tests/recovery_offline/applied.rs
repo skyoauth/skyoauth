@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::{
     Chain, Database, TRUST_ANCHOR, TempDir, artifact, helper, identity, operator, read_json,
-    test_key,
+    test_key, var,
 };
 
 /// The flags of the workstation's checks of the chain's challenge: every
@@ -179,22 +179,10 @@ fn a64_neg_the_offline_response_is_refused_for_another_instance() {
 /// A new database in which the instance `instance_id` issued a challenge of
 /// the chain's operation ID and clock, and that challenge.
 fn issued_again(chain: &Chain, tag: &str, instance_id: &str) -> (Database, Value) {
-    let database = Database::new(tag);
+    let name = Database::name_for(tag);
     let emitted = TempDir::new();
-    let issued = helper(&[
-        OsString::from("emit"),
-        "--database".into(),
-        database.0.clone().into(),
-        "--instance-id".into(),
-        instance_id.into(),
-        "--operation-id".into(),
-        chain.operation_id.clone().into(),
-        "--issued-at".into(),
-        chain.issued_at.to_string().into(),
-        "--out".into(),
-        emitted.0.clone().into_os_string(),
-    ])
-    .ok("emit again");
+    let issued = emit(chain, &name, instance_id, &emitted).ok("emit again");
+    let database = Database { name, fresh: false };
     assert_eq!(issued.line("expires_at"), chain.expires_at.to_string());
     let challenge = read_json(&emitted.path("challenge"));
     (database, challenge)
@@ -215,4 +203,54 @@ fn a64_neg_the_offline_response_is_refused_from_its_expiry() {
     // A refusal writes nothing, so the same copy restores a microsecond
     // before the expiry.
     assert_restored(&chain, &database.restore(&response, chain.expires_at - 1));
+}
+
+/// The helper's `emit` into the database `name` for the instance
+/// `instance_id`, with the chain's operation ID and clock.
+fn emit(chain: &Chain, name: &str, instance_id: &str, out: &TempDir) -> super::Run {
+    helper(&[
+        OsString::from("emit"),
+        "--database".into(),
+        name.into(),
+        "--instance-id".into(),
+        instance_id.into(),
+        "--operation-id".into(),
+        chain.operation_id.clone().into(),
+        "--issued-at".into(),
+        chain.issued_at.to_string().into(),
+        "--out".into(),
+        out.0.clone().into_os_string(),
+    ])
+}
+
+// The fixture's own guard, not a scenario test: a setup under a name that
+// is taken fails and drops nothing. The sentinel is the consumed challenge,
+// which only that database holds.
+#[test]
+fn a_setup_under_a_taken_name_leaves_the_database_alone() {
+    let chain = Chain::read();
+    let response = artifact("sign", "response");
+    let database = Database::restored("taken");
+    assert_restored(&chain, &database.restore(&response, chain.applied_at()));
+
+    let out = TempDir::new();
+    let template = var("SKYOAUTH_RECOVERY_OFFLINE_DATABASE");
+    for refused in [
+        helper(&[
+            "clone",
+            "--template",
+            &template,
+            "--database",
+            &database.name,
+        ]),
+        helper(&["fresh", "--database", &database.name]),
+        emit(&chain, &database.name, &chain.instance_id, &out),
+    ] {
+        assert_eq!(refused.code, 2, "{refused:?}");
+        assert!(refused.stderr.contains("already exists"), "{refused:?}");
+    }
+    let name = database.name.clone();
+    assert!(std::panic::catch_unwind(|| Database::cloned(name)).is_err());
+
+    assert_refused(&database.restore(&response, chain.applied_at()), "Consumed");
 }

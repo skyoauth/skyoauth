@@ -34,14 +34,8 @@
 use std::{
     ffi::OsString,
     fs,
-    io::{Read as _, Write as _},
-    os::unix::{
-        fs::{MetadataExt as _, PermissionsExt as _, symlink},
-        net::UnixListener,
-    },
+    os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
-    thread::JoinHandle,
-    time::Duration,
 };
 
 use skyoauth_operator::{
@@ -51,6 +45,7 @@ use skyoauth_operator::{
 
 use super::{
     Run, TempDir,
+    online::unix::Fake,
     remote::{
         INSTANCE as REMOTE_INSTANCE, remote, remote_command,
         unix::{Files, shared, tls_fixture},
@@ -267,63 +262,6 @@ fn a64_neg_a_challenge_for_another_instance_is_refused_offline() {
     assert!(fs::symlink_metadata(&out).is_err(), "nothing is written");
 }
 
-/// A fake service: a Unix socket of mode 0600 in a private directory,
-/// answering each connection in turn with the next of its answers after
-/// reading the request to its end (the client closes its write half). What
-/// it received, one request per connection, comes from [`Fake::requests`].
-struct Fake {
-    dir: TempDir,
-    socket: PathBuf,
-    served: JoinHandle<Vec<Vec<u8>>>,
-}
-
-impl Fake {
-    fn new(answers: Vec<&'static [u8]>) -> Self {
-        let dir = TempDir::new();
-        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
-        let socket = dir.0.join("local.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
-        let served = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for answer in answers {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
-                let mut request = Vec::new();
-                stream.read_to_end(&mut request).unwrap();
-                stream.write_all(answer).unwrap();
-                requests.push(request);
-            }
-            requests
-        });
-        Self {
-            dir,
-            socket,
-            served,
-        }
-    }
-
-    /// Runs the online `command` against this service.
-    fn run(&self, command: &str, rest: Vec<OsString>) -> Run {
-        let uid = fs::metadata(&self.dir.0).unwrap().uid();
-        let mut arguments: Vec<OsString> = vec![
-            command.into(),
-            "--socket".into(),
-            self.socket.clone().into(),
-            "--service-uid".into(),
-            uid.to_string().into(),
-        ];
-        arguments.extend(rest);
-        run_up_to(None, &arguments, 6)
-    }
-
-    fn requests(self) -> Vec<Vec<u8>> {
-        self.served.join().unwrap()
-    }
-}
-
 #[test]
 fn a64_neg_the_local_requests_carry_no_private_key_material() {
     let offline = Offline::new();
@@ -332,17 +270,17 @@ fn a64_neg_the_local_requests_carry_no_private_key_material() {
     let first = offline.dir.file("first.der", &spki("other"));
     let replacement = offline.dir.file("replacement.der", &spki("rfc8032_test1"));
     let out = offline.dir.0.join("issued");
-    let fake = Fake::new(vec![
-        b"{\"error\":\"conflict\"}\n",
-        b"{\"error\":\"conflict\"}\n",
-        b"{\"error\":\"not_restorable\"}\n",
+    let fake = Fake::lines(&[
+        b"{\"error\":\"conflict\"}\n".to_vec(),
+        b"{\"error\":\"conflict\"}\n".to_vec(),
+        b"{\"error\":\"not_restorable\"}\n".to_vec(),
     ]);
     let (_, recovery_key) = test_key("recovery");
     let (_, new_key) = test_key("other");
     let runs = [
         fake.run(
             "bootstrap",
-            vec![
+            &[
                 "--instance-id".into(),
                 INSTANCE.into(),
                 "--credential-spki".into(),
@@ -355,7 +293,7 @@ fn a64_neg_the_local_requests_carry_no_private_key_material() {
         ),
         fake.run(
             "issue-challenge",
-            vec![
+            &[
                 "--credential-spki".into(),
                 replacement.into(),
                 "--trust-anchor".into(),
@@ -366,15 +304,13 @@ fn a64_neg_the_local_requests_carry_no_private_key_material() {
                 out.into(),
             ],
         ),
-        fake.run(
-            "restore",
-            vec!["--response".into(), response.clone().into()],
-        ),
+        fake.run("restore", &["--response".into(), response.clone().into()]),
     ];
     for run in &runs {
         assert_eq!(run.code, 1, "each refused by the fake service: {run:?}");
     }
-    let requests = fake.requests();
+    // Bounded: a command that never connected fails the count here.
+    let requests = fake.finish();
     assert_eq!(requests.len(), 3);
     let signature = text(
         &serde_json::from_slice(&fs::read(&response).unwrap()).unwrap(),

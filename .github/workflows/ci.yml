@@ -368,7 +368,7 @@ jobs:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
         # same pin is in the `rust-coverage`, `service-nextest` and
-        # `scenarios-pg` jobs; bump all three together. Dependabot is not
+        # `scenarios-pg` jobs; bump all PostgreSQL 17 pins together. Dependabot is not
         # configured for this pin; bump it by hand
         # (docs/testing/conformance-layout.md section 4): take the
         # multi-arch index digest of the new 17.x tag from Docker Hub and
@@ -554,7 +554,7 @@ jobs:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
         # same pin is in the `rust-coverage`, `service-nextest` and
-        # `scenarios-pg` jobs; bump all three together. Dependabot is not
+        # `scenarios-pg` jobs; bump all PostgreSQL 17 pins together. Dependabot is not
         # configured for this pin; bump it by hand
         # (docs/testing/conformance-layout.md section 4): take the
         # multi-arch index digest of the new 17.x tag from Docker Hub and
@@ -1092,7 +1092,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: recovery-offline-emit-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/recovery-offline-emit
+          path: |
+            ${{ runner.temp }}/recovery-offline-emit/challenge
+            ${{ runner.temp }}/recovery-offline-emit/instance
+            ${{ runner.temp }}/recovery-offline-emit/clock
+            ${{ runner.temp }}/recovery-offline-emit/database.sql
           if-no-files-found: error
 
   recovery-offline-sign:
@@ -1133,7 +1137,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: recovery-offline-sign-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/recovery-offline-sign
+          path: |
+            ${{ runner.temp }}/recovery-offline-sign/response
+            ${{ runner.temp }}/recovery-offline-sign/clock
           if-no-files-found: error
 
   # Runs unless the run is cancelled, so that a failed emit or sign job
@@ -1502,7 +1508,7 @@ jobs:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
         # same pin is in the `rust-coverage`, `service-nextest` and
-        # `scenarios-pg` jobs; bump all three together. Dependabot is not
+        # `scenarios-pg` jobs; bump all PostgreSQL 17 pins together. Dependabot is not
         # configured for this pin; bump it by hand
         # (docs/testing/conformance-layout.md section 4): take the
         # multi-arch index digest of the new 17.x tag from Docker Hub and

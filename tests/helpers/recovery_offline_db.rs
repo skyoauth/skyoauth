@@ -35,8 +35,12 @@
 //!   `DB_runtime` and a login `DB_login` that inherits it (as the `pg`
 //!   harness's `TestDb::runtime_login_url` makes them); prints the login's
 //!   URL, for the served binary's `SKYOAUTH_DATABASE_URL`.
-//! - `drop --database DB`: drops `DB` and the two roles of `fresh`, if
-//!   they exist.
+//! - `drop --database DB`: drops `DB`, if it exists.
+//! - `drop-fresh --database DB`: drops `DB` and the two roles of `fresh`,
+//!   if they exist.
+//!
+//! `emit`, `clone` and `fresh` fail and change nothing when `DB` exists,
+//! and one that fails later removes only what it created.
 //!
 //! A database name is lowercase ASCII letters, digits and underscores, so
 //! it needs no quoting. Exit 0 on success, 1 for a refused restore, 2 for
@@ -138,7 +142,8 @@ async fn run(arguments: &[String]) -> Outcome {
         "restore" => restore(&admin, &flags).await,
         "clone" => clone(&admin, &flags).await,
         "fresh" => fresh(&admin, &flags).await,
-        "drop" => drop_all(&admin, &flags).await,
+        "drop" => drop_all(&admin, &flags, false).await,
+        "drop-fresh" => drop_all(&admin, &flags, true).await,
         other => Err(Failure::Error(format!("unknown command {other}"))),
     }
 }
@@ -245,8 +250,9 @@ async fn execute(conn: &mut PgConnection, statement: String) -> Result<(), Failu
     Ok(())
 }
 
-/// Creates `database` from `template0` and migrates it.
-async fn create_migrated(admin: &str, database: &str) -> Result<PgPool, Failure> {
+/// Creates `database` from `template0`: an error, with nothing changed,
+/// when it exists.
+async fn create_database(admin: &str, database: &str) -> Result<(), Failure> {
     let mut conn = PgConnection::connect(admin).await?;
     execute(
         &mut conn,
@@ -254,9 +260,25 @@ async fn create_migrated(admin: &str, database: &str) -> Result<PgPool, Failure>
     )
     .await?;
     conn.close().await?;
+    Ok(())
+}
+
+async fn migrated(admin: &str, database: &str) -> Result<PgPool, Failure> {
     let pool = persistence::connect(&config(admin, database)?).await?;
     persistence::migrate(&pool).await?;
     Ok(pool)
+}
+
+/// Drops `database` and then `roles`, those a command created before it
+/// failed.
+async fn remove(admin: &str, database: &str, roles: &[String]) -> Result<(), Failure> {
+    let mut conn = PgConnection::connect(admin).await?;
+    drop_database(&mut conn, database).await?;
+    for role in roles {
+        execute(&mut conn, format!("DROP ROLE IF EXISTS {role}")).await?;
+    }
+    conn.close().await?;
+    Ok(())
 }
 
 /// Writes `text` to the new file `name` in `dir`.
@@ -279,7 +301,24 @@ async fn emit(admin: &str, flags: &Flags) -> Outcome {
     if !out.is_dir() {
         return Err(Failure::Error("--out is not a directory".into()));
     }
-    let pool = create_migrated(admin, database).await?;
+    create_database(admin, database).await?;
+    let issued = issue(admin, database, instance_id, operation_id, issued_at, &out).await;
+    if issued.is_err() {
+        remove(admin, database, &[]).await?;
+    }
+    issued
+}
+
+/// The steps of `emit` in the database it just created.
+async fn issue(
+    admin: &str,
+    database: &str,
+    instance_id: &str,
+    operation_id: &str,
+    issued_at: SystemTime,
+    out: &Path,
+) -> Outcome {
+    let pool = migrated(admin, database).await?;
 
     let recovery = public_key("recovery");
     let first = spki("other");
@@ -342,11 +381,11 @@ async fn emit(admin: &str, flags: &Flags) -> Outcome {
         issued.expected_revision,
         to_hex(&issued.challenge),
     );
-    write_new(&out, "challenge", &line)?;
+    write_new(out, "challenge", &line)?;
     let instance = json!({ "instance_id": instance_id, "recovery_key_epoch": 1 });
-    write_new(&out, "instance", &format!("{instance}\n"))?;
+    write_new(out, "instance", &format!("{instance}\n"))?;
     let clock = json!({ "issued_at": micros(issued_at) });
-    write_new(&out, "clock", &format!("{clock}\n"))?;
+    write_new(out, "clock", &format!("{clock}\n"))?;
     Ok(format!(
         "issued: {}\nissued_at: {}\nexpires_at: {}\n",
         issued.operation_id,
@@ -434,7 +473,19 @@ async fn clone(admin: &str, flags: &Flags) -> Outcome {
 
 async fn fresh(admin: &str, flags: &Flags) -> Outcome {
     let database = flags.database("database")?;
-    let pool = create_migrated(admin, database).await?;
+    create_database(admin, database).await?;
+    let mut roles = Vec::new();
+    let made = runtime_login(admin, database, &mut roles).await;
+    if made.is_err() {
+        remove(admin, database, &roles).await?;
+    }
+    made
+}
+
+/// The steps of `fresh` in the database it just created; each role it
+/// creates is added to `roles`.
+async fn runtime_login(admin: &str, database: &str, roles: &mut Vec<String>) -> Outcome {
+    let pool = migrated(admin, database).await?;
     let runtime = format!("{database}_runtime");
     let login = format!("{database}_login");
     // Hex digits only, so the URL needs no escaping; random per run.
@@ -442,6 +493,7 @@ async fn fresh(admin: &str, flags: &Flags) -> Outcome {
     let mut conn =
         PgConnection::connect_with(&PgConnectOptions::from_str(admin)?.database(database)).await?;
     execute(&mut conn, format!("CREATE ROLE {runtime} NOLOGIN")).await?;
+    roles.push(runtime.clone());
     persistence::check_runtime_role(&pool, &runtime).await?;
     persistence::apply_runtime_privileges(&pool, &runtime).await?;
     execute(
@@ -449,6 +501,7 @@ async fn fresh(admin: &str, flags: &Flags) -> Outcome {
         format!("CREATE ROLE {login} LOGIN PASSWORD '{password}'"),
     )
     .await?;
+    roles.push(login.clone());
     execute(&mut conn, format!("GRANT {runtime} TO {login}")).await?;
     conn.close().await?;
     pool.close().await;
@@ -458,13 +511,15 @@ async fn fresh(admin: &str, flags: &Flags) -> Outcome {
     ))
 }
 
-async fn drop_all(admin: &str, flags: &Flags) -> Outcome {
+/// `drop` (`fresh` false): the database alone; `drop-fresh`: it and the
+/// two roles that `fresh` made with it.
+async fn drop_all(admin: &str, flags: &Flags, fresh: bool) -> Outcome {
     let database = flags.database("database")?;
-    let mut conn = PgConnection::connect(admin).await?;
-    drop_database(&mut conn, database).await?;
-    for role in [format!("{database}_login"), format!("{database}_runtime")] {
-        execute(&mut conn, format!("DROP ROLE IF EXISTS {role}")).await?;
-    }
-    conn.close().await?;
+    let roles = if fresh {
+        vec![format!("{database}_login"), format!("{database}_runtime")]
+    } else {
+        Vec::new()
+    };
+    remove(admin, database, &roles).await?;
     Ok(format!("dropped: {database}\n"))
 }

@@ -14,7 +14,8 @@
 #   sign EMIT DIR     (job recovery-offline-sign; the operator binary only)
 #       The workstation, offline: `verify-challenge`, `sign` and
 #       `verify-response` of $SKYOAUTH_OPERATOR_BIN on EMIT's challenge,
-#       each with `--now` one minute after EMIT's `clock`; the seed file is
+#       the first two with `--now` one minute after EMIT's `clock`
+#       (`verify-response` takes no time); the seed file is
 #       the TEST-ONLY recovery key `recovery`, written to a private
 #       temporary directory and removed. The expectations come from the
 #       committed key file, not from the challenge: the replacement's

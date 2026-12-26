@@ -26,8 +26,8 @@ use std::{
 };
 
 use super::{
-    Database, Run, TRUST_ANCHOR, TempDir, helper, identity, operator, secrets::seeds_in, spki,
-    test_key, var,
+    Database, Run, TRUST_ANCHOR, TempDir, identity, operator, secrets::seeds_in, spki, test_key,
+    var,
 };
 
 /// The longest wait for the server's start: a guard against a hang, never
@@ -121,9 +121,8 @@ fn unquoted(value: &str) -> &str {
 
 #[test]
 fn a64_pos_one_recovery_in_real_time_on_the_served_binary() {
-    let database = Database::new("live");
-    let url = helper(&["fresh", "--database", &database.0]).ok("fresh");
-    let url = url.stdout.trim_end().to_owned();
+    // Kept to the end of the test, when it drops the database.
+    let (_database, url) = Database::fresh("live");
     let dir = TempDir::new();
     let socket = dir.path("local.sock");
     let server = Server::start(&[
