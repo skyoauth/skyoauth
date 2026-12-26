@@ -14,8 +14,9 @@
 //! slices 1a and 1b build (the policy, its mirror, the columns) and the
 //! refusals and flagged-use events of slice 2 (every surface that enrolls,
 //! uploads, re-enables, approves or restores a key), and nothing else: the
-//! handshake and `blocked` (slice 4) and the remote client's key forms
-//! (not built; a later stage's) are not covered.
+//! handshake and `blocked` (slice 4) are not covered, and neither is the
+//! policy's enforcement on a client's key at the TLS handshake (deferred; the
+//! remote client loads Ed25519 and P-256 keys).
 //!
 //! The configuration is read as the server's start reads it
 //! ([`start`]): `SKYOAUTH_SIGNATURE_ALGORITHMS` with

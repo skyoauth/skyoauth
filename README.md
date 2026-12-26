@@ -369,7 +369,9 @@ The policy row mirrors them, and a change takes effect at the next start:
   that order). The server never writes `widening_second_approver`.
 - A `refused` key is refused for new use: an operator enrollment or
   credential add, a checker create, rotation or re-enable, a keyset
-  version upload or re-enable, a trust source write that names it, the
+  version upload or re-enable, a trust source create that names it or an update that adds it (a name
+  already stored stays; `RS256` and `PS256` only when both `rsa` and
+  `rsa2048` are refused), the
   approval of a pending one of these, bootstrap, and a recovery
   challenge's issue and restore. What is already in use keeps working:
   nothing blocks it (`blocked` is not built).

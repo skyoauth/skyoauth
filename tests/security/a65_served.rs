@@ -52,9 +52,16 @@ use std::{
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_operator::local::{CallError, ErrorCode};
-use skyoauth_service::persistence::{
-    PgPool,
-    registry::{self, AdminRole, NewAdminRoleBinding, NewTenant, NewTrustKeyset, Status},
+use skyoauth_service::{
+    algorithm_policy::PolicyKey,
+    jwk::parse_stored,
+    persistence::{
+        PgPool,
+        registry::{
+            self, AdminRole, MAX_PAGE_SIZE, NewAdminRoleBinding, NewTenant, NewTrustKeyset, Page,
+            Status,
+        },
+    },
 };
 
 use super::{
@@ -494,6 +501,16 @@ async fn a65_neg_the_served_keyset_upload_of_a_refused_key_is_refused() {
         .await
         .unwrap();
     assert_eq!(stored, 1);
+    let versions =
+        registry::list_trust_keyset_versions(pool, TENANT, KEYSET, Page::first(MAX_PAGE_SIZE))
+            .await
+            .unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(json!(versions[0].id), version["id"]);
+    let text = serde_json::to_vec(&versions[0].public_jwks).unwrap();
+    let keys = parse_stored(&text).unwrap();
+    let stored_keys: Vec<PolicyKey> = keys.keys().iter().map(|k| k.key().policy_key()).collect();
+    assert_eq!(stored_keys, [PolicyKey::P256]);
     served.finish().await;
 }
 
