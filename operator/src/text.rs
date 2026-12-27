@@ -40,6 +40,23 @@ pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Decodes `digits`, exactly two lowercase hexadecimal digits for each
+/// byte of `out`, into `out`, in place: each byte is stored once, where it
+/// belongs, and no other copy is made, so a secret decoded into a wiped
+/// array leaves no copy behind. `None` for digits of another length or
+/// with a character that is not a lowercase hexadecimal digit; `out` may
+/// then hold some decoded bytes, for its owner to wipe.
+pub(crate) fn decode_hex_into(digits: &[u8], out: &mut [u8]) -> Option<()> {
+    let (pairs, rest) = digits.as_chunks::<2>();
+    if pairs.len() != out.len() || !rest.is_empty() {
+        return None;
+    }
+    for (byte, [high, low]) in out.iter_mut().zip(pairs) {
+        *byte = (digit(*high)? << 4) | digit(*low)?;
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +82,25 @@ mod tests {
             assert_eq!(decode_hex(text), None, "{text:?}");
         }
         assert_eq!(decode_hex("09af"), Some(vec![0x09, 0xaf]));
+    }
+
+    #[test]
+    fn decode_into_takes_exactly_its_length_in_lowercase_digits() {
+        let mut out = [0_u8; 2];
+        assert_eq!(decode_hex_into(b"09af", &mut out), Some(()));
+        assert_eq!(out, [0x09, 0xaf]);
+        for digits in [
+            &b""[..],
+            b"09a",
+            b"09afe",
+            b"09af00",
+            b"09AF",
+            b"09ag",
+            b"09a\n",
+            b" 9af",
+        ] {
+            assert_eq!(decode_hex_into(digits, &mut [0_u8; 2]), None, "{digits:?}");
+        }
+        assert_eq!(decode_hex_into(b"", &mut []), Some(()));
     }
 }

@@ -89,8 +89,10 @@ fn code_lines(manifest: &str) -> impl Iterator<Item = String> + '_ {
 /// without `tls12` (the client offers TLS 1.3 alone), `logging` or
 /// `prefer-post-quantum`, and names no async runtime, no other TLS or HTTP
 /// crate, no `ring`, no PEM reader and no root store; the lock file has
-/// one `rustls` package, and the operator's entry lists exactly its five
-/// edges, `rustls` among them, and no `tokio-rustls`. (The service's own
+/// one `rustls` package, and the operator's entry lists exactly its six
+/// edges, `rustls` among them (and `aws-lc-rs`, the recovery pair's direct
+/// edge, docs/proposals/recovery-hybrid-key.md, PR 1a), and no
+/// `tokio-rustls`. (The service's own
 /// pin test, `the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only`,
 /// checks that the operator still has no `tokio-rustls` line.)
 // Mutants: a feature added to the line (`tls12`, `logging`,
@@ -145,6 +147,7 @@ fn the_tls_dependency_is_pinned_in_the_operator_manifest() {
     assert_eq!(
         edges,
         [
+            "\"aws-lc-rs\",",
             "\"ed25519-dalek\",",
             "\"rustls\",",
             "\"serde_json\",",
