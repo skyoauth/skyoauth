@@ -502,7 +502,7 @@ async fn a32_neg_forged_idp_admin_input_restores_nothing() {
     let claims = idp_claims();
     let signed = ResponseRequest {
         operation_id: operation_id.clone(),
-        signature: forged_signature(),
+        signature: forged_signature().to_vec(),
     };
     let mut invalid: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, request) in [
@@ -574,7 +574,7 @@ async fn a32_neg_forged_idp_admin_input_restores_nothing() {
             state.recovery_key_epoch,
             state.recovery_public_key.as_deref()
         ),
-        (Some(1), Some(&recovery_key(SEED).as_bytes()[..]))
+        (Some(1), Some(recovery_key(SEED).as_bytes()))
     );
     assert!(
         authorize(

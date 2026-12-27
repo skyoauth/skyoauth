@@ -105,7 +105,8 @@ use skyoauth_operator::{
         Timeouts, parse_reply,
     },
     recovery::{
-        Challenge, Expectations, RecoveryPublicKey, SoftwareSigner, check_challenge, sign_challenge,
+        ChallengeV2, ExpectationsV2, RecoveryKey, RecoveryPublicKey, SoftwareSigner,
+        check_challenge_v2, sign_challenge_v2,
     },
 };
 use skyoauth_scenarios::pg::TestDb;
@@ -238,11 +239,13 @@ impl Operator {
 /// `instance_id`, and the database holds its rows and no others: the
 /// operator as enrolled (an enabled instance `security_admin`, authorized
 /// with exactly those IDs), the policy row and the recovery state of that
-/// instance (closed, epoch 1, that key), one row in each table bootstrap
-/// writes, no administrative operation, and the audit chain intact at 1.
-/// `empty` is the ledger of the database before the bootstrap: of every
-/// table of the schema, exactly those six and the audit chain's head table
-/// differ from it, so a write to any other table is found too.
+/// instance (closed, epoch 1, that key of the algorithm `ed25519`, with its
+/// recovery identity) and the key's history row at epoch 1, one row in
+/// each table bootstrap writes, no administrative operation, and the audit
+/// chain intact at 1. `empty` is the ledger of the database before the
+/// bootstrap: of every table of the schema, exactly those seven and the
+/// audit chain's head table differ from it, so a write to any other table
+/// is found too.
 async fn assert_only_bootstrap(
     pool: &PgPool,
     empty: &Ledger,
@@ -298,7 +301,32 @@ async fn assert_only_bootstrap(
             state.bootstrap_closed,
             state.recovery_key_epoch
         ),
-        (instance_id, &key.as_bytes()[..], true, 1)
+        (instance_id, key.as_bytes(), true, 1)
+    );
+    let key_identity =
+        registry::recovery_key_identity(registry::RecoveryKeyAlgorithm::Ed25519, key.as_bytes());
+    assert_eq!(
+        (
+            &state.recovery_key_algorithm[..],
+            &state.recovery_key_identity
+        ),
+        ("ed25519", &key_identity)
+    );
+    let history: Vec<(i64, String, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT epoch, recovery_key_algorithm::text, recovery_public_key, \
+         recovery_key_identity::text FROM recovery_key_history ORDER BY epoch",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        history,
+        [(
+            1,
+            "ed25519".to_owned(),
+            key.as_bytes().to_vec(),
+            key_identity
+        )]
     );
     assert_eq!(
         registry::get_instance_security_policy(pool)
@@ -311,6 +339,7 @@ async fn assert_only_bootstrap(
     for table in [
         "instance_security_policy",
         "recovery_state",
+        "recovery_key_history",
         "admin_identity",
         "admin_credential",
         "admin_role_binding",
@@ -331,6 +360,7 @@ async fn assert_only_bootstrap(
             "audit_chain_head",
             "audit_event",
             "instance_security_policy",
+            "recovery_key_history",
             "recovery_state",
         ]
     );
@@ -444,7 +474,7 @@ async fn assert_stays_closed(
     assert_eq!(status.recovery_key_epoch, Some(1), "step {step}");
     assert_eq!(
         status.recovery_public_key.as_deref(),
-        Some(&recovery_key(SEED).as_bytes()[..]),
+        Some(recovery_key(SEED).as_bytes()),
         "step {step}"
     );
     assert_eq!(
@@ -670,16 +700,16 @@ fn issue_request(credential: u8) -> IssueChallengeRequest {
 /// new key of [`NEW_SEED`], at the transport's time), then signed by the
 /// [`SoftwareSigner`] of `seed`.
 fn signed(
-    challenge: &Challenge,
+    challenge: &ChallengeV2,
     instance_id: &str,
     credential: u8,
     seed: [u8; 32],
 ) -> ResponseRequest {
     let identity = identity(credential);
-    let new_key = recovery_key(NEW_SEED);
-    let verified = check_challenge(
+    let new_key = RecoveryKey::Ed25519(recovery_key(NEW_SEED));
+    let verified = check_challenge_v2(
         challenge,
-        &Expectations {
+        &ExpectationsV2 {
             instance_id,
             now_micros: i64::try_from(T0.as_micros()).unwrap(),
             recovery_key_epoch: Some(1),
@@ -692,10 +722,10 @@ fn signed(
     assert!(verified.replacement_confirmed());
     let mut seed = seed;
     let signer = SoftwareSigner::from_seed(&mut seed).unwrap();
-    let response = sign_challenge(&verified, &signer).unwrap();
+    let response = sign_challenge_v2(&verified, &signer).unwrap();
     ResponseRequest {
         operation_id: response.operation_id().to_owned(),
-        signature: *response.signature(),
+        signature: response.signature().to_vec(),
     }
 }
 
@@ -705,12 +735,13 @@ fn signed(
 /// the rotated key, the key the plan names, is one only a holder of that
 /// key outside the workstation could make. For [`SEED`] it is the
 /// workstation's signature ([`signed`]), which the replay test checks.
-fn raw_signed(challenge: &Challenge, seed: [u8; 32]) -> ResponseRequest {
+fn raw_signed(challenge: &ChallengeV2, seed: [u8; 32]) -> ResponseRequest {
     ResponseRequest {
         operation_id: challenge.operation_id().to_owned(),
         signature: SigningKey::from_bytes(&seed)
             .sign(challenge.message())
-            .to_bytes(),
+            .to_bytes()
+            .to_vec(),
     }
 }
 
@@ -873,7 +904,7 @@ async fn a32_neg_a_replayed_restore_over_the_socket_is_not_restorable_and_writes
     let state = registry::get_recovery_state(&pool).await.unwrap().unwrap();
     assert_eq!(
         (&state.recovery_public_key[..], state.recovery_key_epoch),
-        (&recovery_key(NEW_SEED).as_bytes()[..], 2)
+        (recovery_key(NEW_SEED).as_bytes(), 2)
     );
 
     other_server.stop().await;
@@ -928,6 +959,7 @@ async fn a32_neg_the_socket_takes_no_bootstrap_of_a_wrong_shape_and_writes_nothi
     for table in [
         "instance_security_policy",
         "recovery_state",
+        "recovery_key_history",
         "admin_identity",
         "admin_credential",
         "admin_role_binding",

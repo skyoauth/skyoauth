@@ -144,14 +144,18 @@
 //! those of `_recovery/public_identity.v1.json` to its
 //! `canonical_public_identity` (no database needed),
 //! `harness::recovery_challenge_fixture` checks the vectors of
-//! `_recovery/challenge.v1.json` against its `DigestEnvelope` (no database
-//! needed) and its `issue_recovery_challenge` (on a database), and
-//! `harness::local_transport_wire` checks `_wire/local_transport.v1.json`
+//! `_recovery/challenge.v2.json` against its `DigestEnvelope` (no database
+//! needed) and its `issue_recovery_challenge` (on a database), and that
+//! `_recovery/challenge.v1.json` is no longer issued or read,
+//! `harness::local_transport_wire` checks `_wire/local_transport.v2.json`
 //! against its `local_transport` (constants and golden request lines with
-//! no database, the golden exchange on one), and
+//! no database, the golden exchanges of Ed25519 and `mldsa87+p384` recovery
+//! keys on one) and that the golden writes of
+//! `_wire/local_transport.v1.json` are refused, and
 //! `harness::recovery_signature_fixture` checks the cases of
-//! `_recovery/signature.v1.json`, signed with the test keys of
-//! `_recovery/recovery.test-key.json`, against its
+//! `_recovery/signature.v2.json` (and refuses those of `signature.v1.json`),
+//! signed with the test keys of `_recovery/recovery.test-key.json` and
+//! `_recovery/recovery_pair.test-key.json`, against its
 //! `preview_recovery_response` and `restore_operator` (on a database): the
 //! cases the `skyoauth-operator` tests check against the workstation's
 //! copies; `harness::remote_bounds_drift` holds the remote client's copies

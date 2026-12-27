@@ -103,7 +103,7 @@ async fn a32_neg_a_replayed_recovery_through_the_binary_is_not_restorable() {
             state.recovery_key_epoch,
             state.recovery_public_key.as_deref()
         ),
-        (Some(2), Some(&recovery_key(NEW_SEED).as_bytes()[..]))
+        (Some(2), Some(recovery_key(NEW_SEED).as_bytes()))
     );
     stage.finish().await;
 }

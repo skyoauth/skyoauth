@@ -401,8 +401,8 @@ use skyoauth_service::persistence::{
         DEPLOYMENT_OPERATOR_ACTOR, IssueChallenge, JsonObject, MAX_CHALLENGE_TTL,
         MIN_CHALLENGE_TTL, NewAdminCredential, NewAdminIdentity, NewAuditEvent,
         NotRestorableReason, OPERATOR_RESTORATION, OperatorRequest, OperatorScope,
-        RecoveryChallenge, RecoveryPreview, RecoveryState, RegistryError, RestoreError,
-        RestoreRequest, Restored, SignedRecoveryResponse, Status, bootstrap_instance,
+        RecoveryChallenge, RecoveryKeyAlgorithm, RecoveryPreview, RecoveryState, RegistryError,
+        RestoreError, RestoreRequest, Restored, SignedRecoveryResponse, Status, bootstrap_instance,
         restore_operator,
     },
 };
@@ -1530,7 +1530,7 @@ async fn a32_neg_a_bootstrap_failing_at_its_audit_append_writes_nothing() {
 /// The prefix of `M`, the bytes the recovery key signs: `M` is this prefix
 /// followed by `C`, the canonical JSON of the challenge (`registry::recovery`
 /// "What is signed").
-const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v1\n";
+const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v2\n";
 
 /// The prefix of the request digest, `SHA-256(prefix || C)`: a signature
 /// over `C` under it is not one over `M`.
@@ -1638,10 +1638,14 @@ fn sign(key: &SigningKey, message: &[u8]) -> Vec<u8> {
 
 impl Recovery {
     /// The plan the signer approves, with the member names of
-    /// identity-registry section 5.2 written out, not taken from the
-    /// registry's constants.
+    /// identity-registry section 5.2 and the three of the v2 challenge
+    /// (the signing key, as the state holds it, and both algorithms)
+    /// written out, not taken from the registry's constants.
     fn plan(&self) -> JsonObject {
         match json!({
+            "recovery_key_algorithm": "ed25519",
+            "recovery_public_key": lower_hex(&public_key(&self.signer)),
+            "new_recovery_key_algorithm": "ed25519",
             "instance_id": self.instance_id,
             "recovery_key_epoch": self.recovery_key_epoch,
             "admin_id": self.admin_id,
@@ -1822,7 +1826,12 @@ fn bootstrap_state(first: &Ids) -> RecoveryState {
     RecoveryState {
         instance_id: first.instance_id.clone(),
         bootstrap_closed: true,
+        recovery_key_algorithm: "ed25519".to_owned(),
         recovery_public_key: first.recovery_public_key.clone(),
+        recovery_key_identity: registry::recovery_key_identity(
+            RecoveryKeyAlgorithm::Ed25519,
+            &first.recovery_public_key,
+        ),
         recovery_key_epoch: 1,
         revision: 1,
     }
@@ -2035,7 +2044,12 @@ async fn assert_restored(pool: &PgPool, recovery: &Recovery, restored: &Restored
         Some(RecoveryState {
             instance_id: recovery.instance_id.clone(),
             bootstrap_closed: true,
+            recovery_key_algorithm: "ed25519".to_owned(),
             recovery_public_key: recovery.new_recovery_public_key.clone(),
+            recovery_key_identity: registry::recovery_key_identity(
+                RecoveryKeyAlgorithm::Ed25519,
+                &recovery.new_recovery_public_key,
+            ),
             recovery_key_epoch: epoch + 1,
             revision: revision + 1,
         })
