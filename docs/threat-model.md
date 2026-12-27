@@ -1464,7 +1464,7 @@ that ignores a denial keeps sending; the backend is trusted to stop.
   works. Sink delivery failures are alerting events. (tasks Gate M1a
   and §3; ADR-002 item 4). It is implemented under T50.6. The sink TLS
   trust is settled by D6a (tasks §13): the operator's CA file only, no
-  system roots. Still open: alert routing.
+  system roots. Alert routing is T50.6 (lead, 2026-12-27).
   Spec amendments: §6.1. Original question: must audit events and
   alerts also be sent to a store outside PostgreSQL so a database-write
   compromise cannot erase them?
