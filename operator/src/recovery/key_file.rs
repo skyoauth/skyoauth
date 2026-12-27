@@ -47,12 +47,14 @@ const _: () = {
 /// message for every error within a class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTextError {
-    /// The text starts with `skyoauth-recovery-key-v`, but its first line
-    /// (up to its first newline, or all of it without one) is not this
-    /// version's header, [`KEY_FILE_HEADER`](super::KEY_FILE_HEADER): a
-    /// version this build does not read.
+    /// The text starts with `skyoauth-recovery-key-v` but does not start
+    /// with this version's header,
+    /// [`KEY_FILE_HEADER`](super::KEY_FILE_HEADER): a version this build
+    /// does not read (`v2`, `v10`, another algorithm, a cut header).
     UnknownVersion,
-    /// Any other layout error, text without that prefix included.
+    /// Any other layout error: text without that prefix, or text that
+    /// starts with the header but is not laid out as section 1 says (a
+    /// `\r` or a space after the header included).
     NotRecoveryKey,
     /// The layout is right, but the provider refuses the seed or the
     /// scalar.
@@ -92,13 +94,13 @@ impl std::error::Error for KeyTextError {}
 ///
 /// # Errors
 ///
-/// [`KeyTextError::UnknownVersion`] when the first line starts with the
-/// version prefix but is not the header, [`KeyTextError::NotRecoveryKey`]
-/// for any other layout error, then [`KeyTextError::KeyNotValid`] for a
+/// [`KeyTextError::UnknownVersion`] when the text starts with the version
+/// prefix but not with the header, [`KeyTextError::NotRecoveryKey`] for any
+/// other layout error (so a `\r\n` file or a space after the header is not
+/// a recovery key file, not an unknown version), then [`KeyTextError::KeyNotValid`] for a
 /// seed or scalar the provider refuses.
 pub fn parse_key_file(bytes: &[u8]) -> Result<PairSigner, KeyTextError> {
-    let first_line = bytes.split(|byte| *byte == b'\n').next().unwrap_or(bytes);
-    if first_line != KEY_FILE_HEADER.as_bytes() {
+    if !bytes.starts_with(KEY_FILE_HEADER.as_bytes()) {
         return Err(if bytes.starts_with(KEY_FILE_VERSION_PREFIX.as_bytes()) {
             KeyTextError::UnknownVersion
         } else {

@@ -1032,9 +1032,11 @@ Writing these tests is the test session's job; this is the list.
   set, and none is added. A key at exactly 1024 coefficients
   outside {0, 1, 1022, 1023} accepted and one at 1023 refused; generated
   keys never refused. A compressed, hybrid (`0x06`, `0x07`), infinity,
-  off-curve and `x >= p` P-384 half, refused by the service's
-  `check_ec` and by the provider; the SPKI forms of either half; each
-  refused at bootstrap, at the issue and at verify.
+  off-curve and `x >= p` P-384 half, and the SPKI forms of either half;
+  each refused at bootstrap, at the issue and at verify. The provider
+  alone accepts some of these forms (compressed, hybrid, SPKI; section
+  2), so the first byte and the length checks refuse them, not its
+  parse.
 - **Replay.** A consumed pair response replayed is `Consumed`; so is its
   `(r, n - s)` variant (malleability gives no second use).
 - **The history table** (database tests): a re-enrolled retired key, and

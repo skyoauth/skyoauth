@@ -84,6 +84,27 @@ fn every_other_layout_is_not_a_recovery_key() {
         ),
         ("a seed file", format!("{seed}\n").into_bytes()),
         ("the header in upper case", text.to_ascii_uppercase()),
+        // Text that starts with the header is this version, so a `\r` or a
+        // space after it is a layout error, not another version.
+        (
+            "crlf after the header",
+            [&text[..37], b"\r", &text[37..]].concat(),
+        ),
+        (
+            "crlf throughout",
+            format!("{KEY_FILE_HEADER}\r\n{seed}\r\n{scalar}\r\n").into_bytes(),
+        ),
+        (
+            "a space after the header",
+            [&text[..37], b" ", &text[37..]].concat(),
+        ),
+        ("the header's newline replaced", {
+            let mut joined = text.clone();
+            joined[37] = b' ';
+            joined
+        }),
+        ("the header alone", text[..37].to_vec()),
+        ("the header and its newline", text[..38].to_vec()),
         ("256 bytes", [&text[..], &[b'0'; 56][..]].concat()),
         ("257 bytes", [&text[..], &[b'0'; 57][..]].concat()),
     ];
@@ -110,38 +131,36 @@ fn every_other_layout_is_not_a_recovery_key() {
 }
 
 #[test]
-fn a_first_line_with_the_version_prefix_but_not_the_header_is_another_version() {
+fn the_version_prefix_without_the_header_is_another_version() {
     let text = valid();
     for header in [
         "skyoauth-recovery-key-v2 mldsa87+p384",
         "skyoauth-recovery-key-v1 ed25519",
-        "skyoauth-recovery-key-v1 mldsa87+p384 ",
         "skyoauth-recovery-key-v1 mldsa87+p38",
+        "skyoauth-recovery-key-v1 mldsa87+p385",
         "skyoauth-recovery-key-v10 mldsa87+p384",
         "skyoauth-recovery-key-v",
     ] {
         let bytes = [header.as_bytes(), &text[37..]].concat();
         assert_eq!(refusal(&bytes), KeyTextError::UnknownVersion, "{header}");
+        // And alone, with no newline: a cut header too.
+        assert_eq!(
+            refusal(header.as_bytes()),
+            KeyTextError::UnknownVersion,
+            "{header}"
+        );
     }
-    // Without a newline, the first line is all of it.
-    assert_eq!(
-        refusal(b"skyoauth-recovery-key-v2"),
-        KeyTextError::UnknownVersion
-    );
-    // A carriage return ends no line: the first line is then not the
-    // header (the literal reading of section 1).
-    let crlf = [&text[..37], b"\r", &text[37..]].concat();
-    assert_eq!(refusal(&crlf), KeyTextError::UnknownVersion);
-    let seed = encode_hex(&SEED);
-    let scalar = encode_hex(&SCALAR);
-    let all_crlf = format!("{KEY_FILE_HEADER}\r\n{seed}\r\n{scalar}\r\n").into_bytes();
-    assert_eq!(refusal(&all_crlf), KeyTextError::UnknownVersion);
-    // So is a header whose newline is replaced.
-    let mut joined = text.clone();
-    joined[37] = b' ';
-    assert_eq!(refusal(&joined), KeyTextError::UnknownVersion);
-    // The header line itself, cut, is not another version.
-    assert_eq!(refusal(&text[..38]), KeyTextError::NotRecoveryKey);
+    // Every cut of the header that keeps the prefix is another version;
+    // a cut of the prefix is not a recovery key file.
+    for cut in 0..KEY_FILE_HEADER.len() {
+        let expected = if cut >= KEY_FILE_VERSION_PREFIX.len() {
+            KeyTextError::UnknownVersion
+        } else {
+            KeyTextError::NotRecoveryKey
+        };
+        assert_eq!(refusal(&text[..cut]), expected, "{cut}");
+    }
+    // The header itself, whatever follows it, is this version.
     assert_eq!(refusal(&text[..37]), KeyTextError::NotRecoveryKey);
 }
 

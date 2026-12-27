@@ -247,8 +247,8 @@ pub const RECOVERY_IDENTITY_LENGTH: usize = 112;
 pub const KEY_FILE_HEADER: &str = "skyoauth-recovery-key-v1 mldsa87+p384";
 
 /// The start of the first line of every version of the key file: a file
-/// that starts with it but whose first line is not [`KEY_FILE_HEADER`] is
-/// of a version this build does not read.
+/// that starts with it but does not start with [`KEY_FILE_HEADER`] is of a
+/// version this build does not read.
 pub const KEY_FILE_VERSION_PREFIX: &str = "skyoauth-recovery-key-v";
 
 /// The length of the key file, in bytes: the header, the 64 digits of the
