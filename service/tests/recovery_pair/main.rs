@@ -16,12 +16,17 @@
 //! is read by neither this target nor, for the Ed25519 files, the `pg`
 //! target of `skyoauth-scenarios`.
 //!
+//! `challenge_v2` reads `challenge.v2.json` and `signature.v2.json`, the
+//! challenge format v2's, against the service's encoder, reader and
+//! verifier.
+//!
 //! Also pinned here: the format constants the service duplicates from the
 //! workstation, and the manifest line of the `aws-lc-rs` dependency.
 //!
 //! Pure: no database, no network. No test name here may match the scenario
 //! pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`.
 
+mod challenge_v2;
 mod vendor;
 
 use std::{
@@ -869,10 +874,13 @@ fn every_pair_fixture_file_and_case_is_covered() {
             PAIR_TEST_KEY_FIXTURE,
             KEY_FILE_FIXTURE,
             vendor::VENDOR_DIR,
+            challenge_v2::CHALLENGE_V2_FIXTURE,
+            challenge_v2::SIGNATURE_V2_FIXTURE,
         ]
         .map(String::from),
     );
     assert_eq!(files, known);
+    challenge_v2::every_v2_case_is_covered();
 
     let test_key = recovery_fixture(PAIR_TEST_KEY_FIXTURE);
     assert_eq!(

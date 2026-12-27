@@ -21,6 +21,11 @@
 //! under `vendor/`, which the service's `recovery_pair` target also reads;
 //! `every_fixture_file_and_case_is_covered` runs them all.
 //!
+//! `challenge_v2` checks the challenge format v2's writer, reader, Ed25519
+//! signing and verifying (the same proposal, PR 1b) against
+//! `challenge.v2.json` and `signature.v2.json`, which the service's
+//! `recovery_pair` target also reads.
+//!
 //! `local_wire` (portable, like the codec) checks the
 //! deployment-local transport's wire codec against
 //! `tests/conformance/fixtures/_wire/local_transport.v1.json`, which the
@@ -73,6 +78,7 @@
 //! scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`.
 
 mod challenge;
+mod challenge_v2;
 mod cli;
 #[cfg(unix)]
 mod local_exchange;
@@ -433,6 +439,8 @@ fn every_fixture_file_and_case_is_covered() {
         files,
         [
             CHALLENGE_FIXTURE,
+            challenge_v2::CHALLENGE_V2_FIXTURE,
+            challenge_v2::SIGNATURE_V2_FIXTURE,
             KEY_FIXTURE,
             IDENTITY_FIXTURE,
             TEST_KEY_FIXTURE,
@@ -452,6 +460,8 @@ fn every_fixture_file_and_case_is_covered() {
     );
     // The pair's files (docs/proposals/recovery-hybrid-key.md, PR 1a).
     pair::every_pair_case_is_covered();
+    // The format v2's files (the same, PR 1b).
+    challenge_v2::every_v2_case_is_covered();
 
     let challenge = recovery_fixture(CHALLENGE_FIXTURE);
     assert_eq!(
