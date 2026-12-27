@@ -372,6 +372,9 @@ Usage:
   A flag's value may also be given in the flag's argument, --flag=VALUE,
   split at the first =. That is the one way to give a value that begins
   with --, such as a request digest that does: --request-digest=--...
+  CONN also takes [--key-source file|pkcs11], what holds the client's key:
+  file (the default, --key) is the only one this release has, and pkcs11 is
+  refused (exit 2) before any file is read, never replaced by the file.
 
 verify-challenge reads the challenge artifact (the issue_challenge reply
 line, verbatim), checks it against the given values and the clock, and
@@ -3001,6 +3004,7 @@ const NEW_RECOVERY_KEY: &str = "--new-recovery-key";
 const NOW: &str = "--now";
 const RESPONSE: &str = "--response";
 const KEY: &str = "--key";
+const KEY_SOURCE: &str = "--key-source";
 const SEED_FILE: &str = "--seed-file";
 const OUT: &str = "--out";
 const SOCKET: &str = "--socket";
@@ -3140,7 +3144,7 @@ const STATUS_FLAGS: [&str; 12] = [
     RECOVERY_KEY,
 ];
 /// The connection flags of every remote command that take a value (CONN).
-const CONN_FLAGS: [&str; 8] = [
+const CONN_FLAGS: [&str; 9] = [
     ENDPOINT,
     CA,
     CERT,
@@ -3149,6 +3153,7 @@ const CONN_FLAGS: [&str; 8] = [
     SERVER_NAME,
     TOTAL_WAIT,
     IDLE_WAIT,
+    KEY_SOURCE,
 ];
 /// The connection switches of every remote command, which take no value.
 const CONN_SWITCHES: [&str; 2] = [JSON, VERBOSE];
@@ -5085,6 +5090,14 @@ impl Given {
     /// missing or refused in that order is the one named. Nothing here
     /// reads a file.
     fn conn(&mut self, idle_default: Duration, min_wait: Duration) -> Result<Conn, Failure> {
+        // Where `--key` comes from (S9c, the signer seam): the file is the
+        // only source M1a has. Another is refused first, and never replaced
+        // by the file.
+        match self.text(KEY_SOURCE)?.as_deref() {
+            None | Some("file") => {}
+            Some("pkcs11") => return Err(usage("pkcs11 is not supported in M1a on Linux")),
+            Some(_) => return Err(usage(format!("{KEY_SOURCE} is not file or pkcs11"))),
+        }
         let endpoint = Endpoint::parse(&self.required_text(ENDPOINT)?)
             .map_err(|err| usage(format!("{ENDPOINT} is refused: {err}")))?;
         let ca = self.required_text(CA)?.into();
