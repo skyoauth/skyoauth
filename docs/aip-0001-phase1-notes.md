@@ -380,6 +380,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 19:13: #565 merged: T13.11 done except the release-time change (switch default off, before first tag). Coding/test sessions idle pending owner answers U1-U10 (M2). Unblocked candidates: T13.3 diff/dry-run (before first release).
 - 12-27 20:11: T13.3 dry-run: PR1 #566 (reviewed; fixes in 91ea31b, CI), PR2 (row diff + routes; P3-4/P3-5 carried; TEST owns route security tests), PR3 CLI. #567 TEST shared helpers (signed at 54a9cbb). Then policy 'blocked' enforcement. Dependabot PRs stay held and #354 parked (earlier ruling).
 - 12-27 21:55: T13.3 PR2 = claude/dry-run-routes (ff8350c); lead signed ungated_writes_private.rs MENTIONS; lead review running; TEST drafting security coverage. S9c needs cryptoki 0.12 + softhsm2: asked owner as U11.
+- 12-27 22:20: #568 (PR2) review: no P1; 2 P2 + P3s sent to CODING. Follow-ups after T13.3: dry run at deadline = 503 without Retry-After; dry runs hold write locks, share the write in-flight cap, have no rate limit, log nothing on success. TEST tests signed at e037cfe.
 
 ## Environment facts
 
