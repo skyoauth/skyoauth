@@ -368,8 +368,9 @@ fn a_handshake_signs_with_the_callers_signer() {
     }
 }
 
-// Mutants: a signer with no public key taken; a signer not compared with
-// the certificate.
+// Mutants: a signer with no public key taken, or one in neither canonical
+// form (its own certificate's, so only the form refuses it); a signer not
+// compared with the certificate.
 #[test]
 fn a_signer_that_is_not_the_certificates_is_refused() {
     let fixture = fixture();
@@ -384,6 +385,14 @@ fn a_signer_that_is_not_the_certificates_is_refused() {
         signer_tls(&fixture, "client_ed25519", mute).map(drop),
         refused(ContentProblem::PublicKeyForm)
     );
+    for client in ["client_p384", "client_rsa2048"] {
+        let (signer, _) = outside_key(&fixture, client, true);
+        assert_eq!(
+            signer_tls(&fixture, client, signer).map(drop),
+            refused(ContentProblem::PublicKeyForm),
+            "{client}"
+        );
+    }
     let (other, signed) = outside_key(&fixture, "client_p256", true);
     assert_eq!(
         signer_tls(&fixture, "client_ed25519", other).map(drop),

@@ -602,7 +602,11 @@ fn the_local_client_never_names_the_signer() {
 ///   whole (a swap between the checks cannot be tested without a race);
 /// - no source writes, creates, removes or renames a file, changes a
 ///   permission, prints, reads the environment, touches the process, uses
-///   `unsafe` or names the signer, its request, its key or a seed in code;
+///   `unsafe` or names the signer, its request, its key or a seed in code,
+///   nor `ed25519-dalek`;
+/// - one exemption: `remote/tls.rs` names `rustls`'s trait `SigningKey`
+///   (the signer seam, S9c), in the forms of `SIGNER_SEAM_FORMS` alone,
+///   and implements it nowhere;
 /// - its unit tests ([`REMOTE_TEST_DIRS`]), which write the files they
 ///   read, read the shared fixture or stand in for a socket, are held to
 ///   none of this.
@@ -615,6 +619,11 @@ fn the_local_client_never_names_the_signer() {
 /// socket).
 #[test]
 fn the_remote_module_reads_its_credential_files_only() {
+    const SIGNER_SEAM_FORMS: [&str; 3] = [
+        "dyn SigningKey",
+        "sign::{CertifiedKey, SigningKey}",
+        "[`SigningKey`]",
+    ];
     let src = source_dir();
     let sources: Vec<(PathBuf, String)> = sources(&src)
         .into_iter()
@@ -649,6 +658,13 @@ fn the_remote_module_reads_its_credential_files_only() {
     }
     for (path, text) in &sources {
         let reads = *path == src.join(REMOTE_READING_FILE);
+        let mut named = text.clone();
+        if *path == src.join("remote/tls.rs") {
+            assert!(!text.contains("impl SigningKey"), "{}", path.display());
+            for form in SIGNER_SEAM_FORMS {
+                named = named.replace(form, "");
+            }
+        }
         for name in [
             "SigningKey",
             "SoftwareSigner",
@@ -656,17 +672,10 @@ fn the_remote_module_reads_its_credential_files_only() {
             "SigningRequest",
             "signing_key",
             "sign_challenge",
+            // The recovery key's library, under any alias of its path.
+            "dalek",
         ] {
-            // The TLS client's signer seam (S9c) names `rustls`'s trait of
-            // that name: there alone, and never beside the recovery key's
-            // library.
-            if name == "SigningKey"
-                && *path == src.join("remote/tls.rs")
-                && !text.contains("ed25519_dalek")
-            {
-                continue;
-            }
-            assert!(!text.contains(name), "{name} in {}", path.display());
+            assert!(!named.contains(name), "{name} in {}", path.display());
         }
         for (number, line) in code_lines(text) {
             let place = format!("{}:{number}: {line}", path.display());

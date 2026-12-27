@@ -291,6 +291,7 @@ skyoauth-operator remote operator-roles disable CONN --binding ID
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
     [--total-wait SECONDS] [--idle-wait SECONDS] [--json] [--verbose]
+    [--key-source file|pkcs11]
 ```
 
 The first two families are fixed as above (lead ruling, 2026-12-17); a
