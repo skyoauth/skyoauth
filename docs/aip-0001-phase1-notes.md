@@ -363,6 +363,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 05:10: #546 merged (c99fc18): A04 A05 A49 A53 A54 M1a implemented; M1a 18 of 19 (A64 branch with TEST, key-export negative added). #547 (T13.11 PR 1b) open, reviewed; PR 2 must fix restore check order vs proposal §4 and check the pair key equals the plan's before signing.
 - 12-27 06:15: #549 merged (2676505): all 19 M1a stages implemented. Gate M1a itself still open (list above). Next: #547 (reviewed, green; re-merge main), #548 (walkthrough docs + A64 rows).
 - 12-27 06:20 Lead ruling (forwarder OQ2): A19's local append-only record = database audit chain + head sequence/hash log line; no file. CODING: docs PR + D6d heartbeat timing test through run().
+- 12-27 06:40: #547 merged (6624dc1, T13.11 PR 1b). Queued: #548; CODING PRs sink-local-record (5f948c0) and heartbeat-run-test (bfd1dad). PR 2 plan to lead before code.
 
 ## Environment facts
 
