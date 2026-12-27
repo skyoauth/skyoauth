@@ -666,7 +666,7 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   and `admin_role_binding.role`, among other tables).
   `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
   in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
-  columns for all 30 tables, written out in the test, and compares each
+  columns for all 31 tables, written out in the test, and compares each
   entry with them; widening an entry now takes a second edit. The two
   gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the

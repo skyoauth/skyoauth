@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 30] = [
+    const CLASSIFIED: [&str; 31] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -413,7 +413,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 30] = [
+        let pinned: [(&str, &[&str]); 31] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
