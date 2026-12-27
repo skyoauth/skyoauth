@@ -6,11 +6,10 @@
 //! T23.6; ADR-016 "Alternatives considered", "Single-use for projected or
 //! TokenReview tokens. Rejected"; OQ-ADR005-2).
 //!
-//! **A54 partial: the enrollment half of the M1a stage ("single_use
-//! rejection (at import: M2)") only; the stage stays `planned`, with no stamp.** These
-//! tests are registered on A54's planned M1a stage, so they are no
-//! evidence for it: the reporter lists their results as not counted, and
-//! they are no claim. They run against a real PostgreSQL, one fresh
+//! **Evidence for A54's M1a stage ("single_use rejection (at import:
+//! M2)"), which is `implemented`**: the enrollment half; import is A54's M2
+//! stage.
+//! They run against a real PostgreSQL, one fresh
 //! database per test, through two library paths with no SQL of their own;
 //! the egress allowlist entries of the sources' destinations are written
 //! by the shared egress fixture (`security::egress_fixture`) through the

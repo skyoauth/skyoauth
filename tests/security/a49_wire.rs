@@ -4,11 +4,9 @@
 //! something that does not exist (tasks §8; T10.2; identity-registry
 //! IR-020 to IR-024; D4 of tasks §13).
 //!
-//! **A49 partial: these tests are no claim, and A49's M1a stage stays
-//! `planned`, with no stamp.** They are registered on that planned stage,
-//! beside the generated-ID tests of [`super::a49`], so they are no evidence
-//! for it: the reporter lists their results as not counted. The stage's
-//! export and reapply half (T10.5, T14.8) is not built and stays open. The
+//! **Evidence for A49's M1a stage ("IDs"), which is `implemented`**, beside
+//! the generated-ID tests of [`super::a49`]. Export and reapply (T10.5,
+//! T14.8) are A49's M2 stage. The
 //! four operation reads are probed here in full; the S4-1 write routes
 //! (`admin_http`) only for what an answer tells of
 //! another tenant: all seven (approve, cancel and reject on the instance

@@ -150,7 +150,8 @@ matrix_sha256 = "38d5da59b73f237d10ec57d4518aa8ab0522c6bbf67c5abb4affab307d9e1dc
 milestone = "M1a"
 scope = "upload and egress-allowlist rejection"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "e11d785108a36a574d6766f556e63ad8766ab2c98d04aad6413d0351e134cc17"
 tests = [
   "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_pos_a_public_only_set_is_accepted_as_its_public_projection",
   "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_a_private_member_refuses_the_whole_upload_whatever_its_value",
@@ -1522,10 +1523,15 @@ matrix_sha256 = "0fb40dd305c037f499345153c5c0c07e2f84c0fed98645bd38ef22379e80842
 milestone = "M1a"
 scope = "IDs"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "6955d9749b496ef4800b63bf37500420299ba6f7074524b773b40f56f1f6ca55"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a49::a49_pos_every_created_object_takes_its_id_from_the_generator",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_pos_identical_labels_in_two_tenants_get_distinct_generated_ids",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_pos_each_trust_admin_reads_its_own_objects",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_a_read_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_another_tenants_object_read_on_own_path_is_the_404_of_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_trust_ids::a49_pos_identical_trust_object_labels_in_two_tenants_get_distinct_generated_ids",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_a_name_in_another_tenant_neither_collides_nor_shows",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_a_refused_create_consumes_no_id",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one",
@@ -1719,7 +1725,8 @@ matrix_sha256 = "ccb6b97d5650f0cf6392ecccfc8ba44cc76c77f21283f86115b6335d30f478e
 milestone = "M1a"
 scope = "single_use rejection (at import: M2)"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "7287763443574ff96ef78a5623419b81d73b8be377e301df300d3bcf9d6e84e7"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a54::a54_pos_reusable_token_review_or_projected_source_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_gated_single_use_write_is_refused_and_writes_nothing",

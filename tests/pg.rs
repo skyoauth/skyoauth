@@ -589,12 +589,16 @@ mod security {
     mod a48_tls;
     #[path = "a49.rs"]
     mod a49;
+    #[path = "a49_reads.rs"]
+    mod a49_reads;
     #[path = "a49_services.rs"]
     mod a49_services;
     #[path = "a49_services_probe.rs"]
     mod a49_services_probe;
     #[path = "a49_tls.rs"]
     mod a49_tls;
+    #[path = "a49_trust_ids.rs"]
+    mod a49_trust_ids;
     #[path = "a49_wire.rs"]
     mod a49_wire;
     #[path = "a49_workload_instance.rs"]

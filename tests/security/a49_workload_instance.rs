@@ -10,8 +10,7 @@
 //! whatever they name; and no usable peer is one 401 everywhere, writing
 //! nothing.
 //!
-//! **A49 partial, as [`super::a49_wire`] is: registered on A49's planned
-//! M1a stage, no evidence for it and no claim.**
+//! **Evidence for A49's `implemented` M1a stage, as [`super::a49_wire`] is.**
 //!
 //! **The routes are taken from `ADMIN_WRITE_ROUTES`** ([`instance_routes`]):
 //! every write route that is neither on a tenant's path
