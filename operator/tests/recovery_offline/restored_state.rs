@@ -1,7 +1,7 @@
 //! What the emit job's dump and its import keep besides the challenge, on
 //! copies of the imported database (Gate M1a's replay and restore
 //! isolation): the consumed `single_use` proof is still consumed, and
-//! bootstrap is still closed. No scenario names these tests.
+//! bootstrap is still closed. Both are on A64's M1a stage.
 
 use super::{Chain, Database, artifact, helper};
 
@@ -37,7 +37,7 @@ fn bootstrap(database: &Database, chain: &Chain) -> super::Run {
 }
 
 #[test]
-fn the_imported_dump_keeps_a_consumed_proof_consumed() {
+fn a64_neg_the_imported_dump_keeps_a_consumed_proof_consumed() {
     let chain = Chain::read();
     let database = Database::restored("consumed");
     let at = chain.applied_at();
@@ -48,7 +48,7 @@ fn the_imported_dump_keeps_a_consumed_proof_consumed() {
 }
 
 #[test]
-fn the_imported_dump_keeps_bootstrap_closed() {
+fn a64_neg_the_imported_dump_keeps_bootstrap_closed() {
     let chain = Chain::read();
     let database = Database::restored("closed");
     let refused = bootstrap(&database, &chain);

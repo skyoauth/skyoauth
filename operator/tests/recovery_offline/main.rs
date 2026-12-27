@@ -37,7 +37,7 @@
 //!   microsecond before it;
 //! - `restored_state`: what the dump and its import keep besides the
 //!   challenge: a consumed `single_use` proof stays consumed, and bootstrap
-//!   stays closed (no scenario names);
+//!   stays closed;
 //! - `real_time`: the one same-job run in real time: the built service on
 //!   its deployment-local socket and the operator binary's online and
 //!   offline commands with the system clock, no `--now`;
