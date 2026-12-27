@@ -367,6 +367,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 06:45: T13.11 PR 2 plan approved: small neutral-refactor PR first, then one cutover PR (amend 0005/0006 in place; feature ed25519-recovery; §4 check-order text fixed; pair signing path checks plan key and verifies). CODING lists failing protected files for TEST; no push until signed off. #550, #551 open.
 - 12-27 07:15: #551 merged (0a45df1). #550, #548, #552 to merge one at a time (CODING merges main). review-agent doing the M1a gate readiness pass (tasks §3-§7, gate run).
 - 12-27 07:35 Gate M1a readiness (review-agent): 19/19 stages passed on trusted main runs; gate NOT met. Lead dispositions: CODING G1 IssuerKeyVersion table, G2 tenant egress-allowlist read, G3 missing-sink and restore/bootstrap warnings, G4 bounded migration lock wait, G5 docs readings (T11.4 M2; PolicyRevision M2; T10.8 met by exhaustive tests+Verus; alert routing T50.6; "restore" = local recovery + dump/restore keeps replay state). Diff/dry-run (T13.3) not in gate paragraph: after gate, before first release. TEST: dump/restore test, egress listener test, gate-run scripting. Gate merge-base must be a code commit whose push run ran all legs; once M1a is in gates_passed, PRs amending A32/A64 rows must re-stamp.
+- 12-27 08:10: merged #548, #550, #551, #552. Open gate work: #553 docs readings, #554 gate-collect, #555 dump/restore negatives (A64), #556 warnings (G3); CODING G2/G4/G1 + cutover; TEST gate-verdict workflow. Owner item: badges ruleset (OWNER_ITEMS.md).
 
 ## Environment facts
 
