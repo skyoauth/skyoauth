@@ -432,8 +432,9 @@ The configuration, its digest, its startup validation and the forwarder
 are implemented (`skyoauth_service::audit_sink`), and the server reads
 these variables after its start checks:
 
-- No variable set: one INFO line (`no audit sink is configured`), and the
-  server serves as before; no event is forwarded.
+- No variable set: one warning-level alert, `audit_sink.not_configured`
+  (`no audit sink is configured`), and the server serves as before; no event
+  is forwarded.
 - A partial or invalid configuration (below) never stops the server: it
   starts and serves as usual, forwards nothing, and raises
   `audit_sink.config_invalid` (error), naming the variable, never its

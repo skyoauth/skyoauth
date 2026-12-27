@@ -704,9 +704,10 @@ marked as the lead's):
 
 - **Where in `serve()`.** After the start checks pass and the runtime
   pool is kept (`RuntimePool::into_pool`), `serve()` reads
-  `SinkConfig::from_env()`. `None`: one INFO line (`no audit sink is
-  configured (SKYOAUTH_AUDIT_SINK_ENDPOINT is not set); audit events are
-  not forwarded`) and nothing else changes. An error never stops the
+  `SinkConfig::from_env()`. `None`: one warning-level alert,
+  `audit_sink.not_configured` (`no audit sink is configured
+  (SKYOAUTH_AUDIT_SINK_ENDPOINT is not set); audit events are not
+  forwarded`; an INFO line until 2026-12-27) and nothing else changes. An error never stops the
   service ("Parsing never stops the service"; IR-053; A19; the lead's
   ruling, open question 5): `serve()` spawns `SinkTask::config_error`
   instead of a forwarder and serves as usual. That task forwards nothing
