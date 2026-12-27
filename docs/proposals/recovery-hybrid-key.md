@@ -39,9 +39,11 @@ from one of its picks it says so (section 10).
     failure and the variable-length signer seam stay (question 7);
   - the `t1`-all-zero rule is replaced by a coefficient count, an
     accident guard (question 8; section 2);
-  - questions 1 and 9 wait on a **user decision about alpha tagging**.
-    This document is written to the plan the lead recommends: no alpha is
-    tagged before a hybrid-aware build, the first tag has the hybrid key,
+  - questions 1 and 9 waited on a user decision about alpha tagging,
+    **decided** by the owner on 2026-12-27 (relayed by the lead): no
+    alpha is tagged before a hybrid-aware build.
+    This document is written to that plan, the lead's recommendation:
+    no alpha is tagged before a hybrid-aware build, the first tag has the hybrid key,
     no tagged release has an Ed25519 verify path, and untagged alpha
     databases are recreated (section 6). The other two options are kept
     short in [Appendix B](#appendix-b-alternatives-for-the-alpha-tagging-decision).
@@ -800,8 +802,8 @@ schema **proposed (pick)** (revised 2026-12-19):
 
 ## 6. The migration and the transition
 
-Revised 2026-12-19. **The recommended plan** (the lead's, pending the
-user's decision on alpha tagging; Appendix B holds the other two): no
+Revised 2026-12-19. **The recommended plan** (the lead's; the owner
+decided for it on 2026-12-27; Appendix B holds the other two): no
 alpha is tagged before a hybrid-aware build; the first tag has the
 hybrid key; no tagged release has an Ed25519 verify path; untagged
 alpha databases are recreated. Under it the owner's 2026-12-12 rulings
@@ -1298,8 +1300,8 @@ enforced), 4 (SHA-384), 5 (`keygen`), 6 (no ML-DSA context; suite
 `0x01` permanently empty-context), 7 (no PKCS#11 or SoftHSM2 in the
 release), 8 (the coefficient-count accident guard).
 
-Waiting on the **user's** decision about alpha tagging (relayed by the
-lead):
+These waited on the user's decision about alpha tagging. **Decided** (the
+owner, 2026-12-27, relayed by the lead): the recommended plan of each.
 
 - **Question 1, the transition** (section 6, Appendix B): the
   recommended plan (no alpha tagged before a hybrid-aware build; the

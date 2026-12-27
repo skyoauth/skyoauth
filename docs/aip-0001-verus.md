@@ -636,6 +636,17 @@ until the proof gate in step 4 and the acceptance criteria in step 5 both pass.
    executable functions only after both gates pass. Remove the superseded
    implementations. Keep further extraction independent of exchange delivery.
 
+### Step 5 decision, 2026-12-27
+
+The owner (relayed by the lead) expects more gains in M2, where proofs give
+stronger guarantees than a few tests, and judges them worth it as long as
+they do not slow development dramatically, to about three times the total
+time. The lead reads this as: expand the verified core for the M2
+workload-exchange policy, with production calling it (step 6 for that
+policy), then make `verus-proof` a required check. Work stops and goes back
+to the owner if the total time approaches three times the estimate without
+verification; the pilot measured about 2.3 times.
+
 ## Questions for external review
 
 1. Is checking unique IDs and grant membership enough for the pilot, or should
