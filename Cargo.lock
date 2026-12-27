@@ -1300,6 +1300,7 @@ dependencies = [
 name = "skyoauth-operator"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "ed25519-dalek",
  "rustls",
  "serde_json",
@@ -1327,6 +1328,7 @@ dependencies = [
 name = "skyoauth-service"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "ed25519-dalek",
  "getrandom 0.4.3",

@@ -4,7 +4,7 @@ use std::fmt;
 
 use ed25519_dalek::VerifyingKey;
 
-use super::RECOVERY_PUBLIC_KEY_LENGTH;
+use super::{RECOVERY_PUBLIC_KEY_LENGTH, RecoveryKeyAlgorithm, recovery_key_identity};
 use crate::text::{decode_hex, encode_hex};
 
 /// Why bytes or text are not a usable recovery public key. Carries no input
@@ -108,5 +108,12 @@ impl RecoveryPublicKey {
     /// The key as 64 lowercase hexadecimal digits.
     pub fn to_hex(&self) -> String {
         encode_hex(&self.0)
+    }
+
+    /// The key's recovery identity, of [`ED25519_ALGORITHM`](super::ED25519_ALGORITHM)
+    /// over its 32 bytes (docs/proposals/recovery-hybrid-key.md, section
+    /// 3; see [`recovery_key_identity`]).
+    pub fn identity(&self) -> String {
+        recovery_key_identity(RecoveryKeyAlgorithm::Ed25519, &self.0)
     }
 }

@@ -10,9 +10,16 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
-use rustls::time_provider::DefaultTimeProvider;
+use rustls::{
+    ClientConnection, ConnectionCommon, ServerConfig, ServerConnection, SignatureAlgorithm,
+    pki_types::{ServerName, SubjectPublicKeyInfoDer, UnixTime, pem::PemObject as _},
+    server::WebPkiClientVerifier,
+    sign::Signer,
+    time_provider::DefaultTimeProvider,
+};
 use serde_json::Value;
 
 use super::*;
@@ -218,6 +225,180 @@ fn the_chain_is_kept_verbatim_after_the_first_certificate() {
         .unwrap();
     assert_eq!(certified.cert.len(), 3);
     assert_eq!(certified.cert[1].as_ref(), [0x30, 0x03, 0x02, 0x01, 0x00]);
+}
+
+/// The fixture's clock, at which its certificates are valid.
+#[derive(Debug)]
+struct FixtureTime(u64);
+
+impl TimeProvider for FixtureTime {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
+    }
+}
+
+/// A key held outside the client, as an adapter's: the client gets no more
+/// of it than [`SigningKey`] gives, and `signed` counts what it signed.
+#[derive(Debug)]
+struct OutsideKey {
+    held: Arc<dyn SigningKey>,
+    signed: Arc<AtomicU32>,
+    public: bool,
+}
+
+#[derive(Debug)]
+struct CountingSigner {
+    held: Box<dyn Signer>,
+    signed: Arc<AtomicU32>,
+}
+
+impl SigningKey for OutsideKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let held = self.held.choose_scheme(offered)?;
+        let signed = Arc::clone(&self.signed);
+        Some(Box::new(CountingSigner { held, signed }))
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        self.public.then(|| self.held.public_key()).flatten()
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.held.algorithm()
+    }
+}
+
+impl Signer for CountingSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        self.signed.fetch_add(1, Ordering::SeqCst);
+        self.held.sign(message)
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.held.scheme()
+    }
+}
+
+/// The fixture's `client_p256` or `client_ed25519` key as [`OutsideKey`].
+fn outside_key(fixture: &Value, client: &str, public: bool) -> (Arc<OutsideKey>, Arc<AtomicU32>) {
+    let der = PrivateKeyDer::from_pem_slice(entry(fixture, client, "private_key").as_bytes());
+    let held = aws_lc_rs::sign::any_supported_type(&der.unwrap()).unwrap();
+    let signed = Arc::new(AtomicU32::new(0));
+    let key = OutsideKey {
+        held,
+        signed: Arc::clone(&signed),
+        public,
+    };
+    (Arc::new(key), signed)
+}
+
+/// [`ClientTls::with_signer`] of `signer` with the certificate of the
+/// fixture's `client`.
+fn signer_tls(
+    fixture: &Value,
+    client: &str,
+    signer: Arc<OutsideKey>,
+) -> Result<ClientTls, CredentialError> {
+    let dir = TempDir::new();
+    let ca = entry(fixture, "server_ca", "certificate");
+    let ca = CertificateChain::load(&dir.file("ca.pem", ca), CredentialFlag::Ca)?;
+    let cert = entry(fixture, client, "certificate");
+    let cert = CertificateChain::load(&dir.file("cert.pem", cert), CredentialFlag::Cert)?;
+    let clock = fixture["clock_unix"].as_u64().unwrap();
+    ClientTls::with_signer(&ca, &cert, signer, Arc::new(FixtureTime(clock)))
+}
+
+fn certificate(fixture: &Value, name: &str) -> CertificateDer<'static> {
+    CertificateDer::from_pem_slice(entry(fixture, name, "certificate").as_bytes()).unwrap()
+}
+
+/// Moves every TLS byte `from` has waiting into `to`.
+fn pass<A, B>(from: &mut ConnectionCommon<A>, to: &mut ConnectionCommon<B>) -> bool {
+    let mut bytes = Vec::new();
+    while from.wants_write() {
+        from.write_tls(&mut bytes).unwrap();
+    }
+    let mut rest = &bytes[..];
+    while !rest.is_empty() {
+        to.read_tls(&mut rest).unwrap();
+        to.process_new_packets().unwrap();
+    }
+    !bytes.is_empty()
+}
+
+// Mutants: the signer not used by the handshake (another key loaded, or no
+// certificate sent).
+#[test]
+fn a_handshake_signs_with_the_callers_signer() {
+    let fixture = fixture();
+    let clock = fixture["clock_unix"].as_u64().unwrap();
+    for client in ["client_ed25519", "client_p256"] {
+        let (key, signed) = outside_key(&fixture, client, true);
+        let tls = signer_tls(&fixture, client, key).unwrap();
+        let (config, requested) = tls.connection_config();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate(&fixture, "client_ca")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .unwrap();
+        let server_key = entry(&fixture, "server_localhost", "private_key");
+        let server = ServerConfig::builder_with_details(provider(), Arc::new(FixtureTime(clock)))
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![certificate(&fixture, "server_localhost")],
+                PrivateKeyDer::from_pem_slice(server_key.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client_side = ClientConnection::new(config, name).unwrap();
+        let mut server_side = ServerConnection::new(Arc::new(server)).unwrap();
+        while pass(&mut client_side, &mut server_side) | pass(&mut server_side, &mut client_side) {}
+
+        assert!(!server_side.is_handshaking(), "{client}");
+        assert!(requested.asked() && requested.usable(), "{client}");
+        assert_eq!(signed.load(Ordering::SeqCst), 1, "{client}");
+        assert_eq!(
+            server_side.peer_certificates(),
+            Some(&[certificate(&fixture, client)][..]),
+            "{client}"
+        );
+    }
+}
+
+// Mutants: a signer with no public key taken, or one in neither canonical
+// form (its own certificate's, so only the form refuses it); a signer not
+// compared with the certificate.
+#[test]
+fn a_signer_that_is_not_the_certificates_is_refused() {
+    let fixture = fixture();
+    let refused = |problem| {
+        Err(CredentialError::Refused {
+            flag: CredentialFlag::Key,
+            problem,
+        })
+    };
+    let (mute, _) = outside_key(&fixture, "client_ed25519", false);
+    assert_eq!(
+        signer_tls(&fixture, "client_ed25519", mute).map(drop),
+        refused(ContentProblem::PublicKeyForm)
+    );
+    for client in ["client_p384", "client_rsa2048"] {
+        let (signer, _) = outside_key(&fixture, client, true);
+        assert_eq!(
+            signer_tls(&fixture, client, signer).map(drop),
+            refused(ContentProblem::PublicKeyForm),
+            "{client}"
+        );
+    }
+    let (other, signed) = outside_key(&fixture, "client_p256", true);
+    assert_eq!(
+        signer_tls(&fixture, "client_ed25519", other).map(drop),
+        refused(ContentProblem::KeyMismatch)
+    );
+    assert_eq!(signed.load(Ordering::SeqCst), 0);
 }
 
 // Mutants: resumption or early data left on; another ALPN list; the
