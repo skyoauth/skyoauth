@@ -897,6 +897,7 @@ async fn every_refusal_writes_nothing() {
         // What the database checks refuse.
         field("audience", json!("")),
         field("audience", json!("https://a.example/a b")),
+        field("audience", json!("https://a.example/caf\u{e9}")),
         field("audience", json!(format!("https://{}", "a".repeat(2048)))),
         field("name", json!("")),
         field("scopes", json!(["a b"])),

@@ -122,7 +122,9 @@ Existing contract questions that touch this ADR:
   one.
 - **OQ-IR-8** — no field classifies actions as critical, mutating or noncritical
   read-only, and `stream_class` values are undefined (open).
-- **OQ-IR-9** — audience string syntax and comparison rules (open).
+- **OQ-IR-9** — audience string syntax and comparison rules. Decided (owner
+  decision, 2026-12-27): printable ASCII without the space, compared byte for
+  byte (IR-070).
 - **OQ-IR-10** — whether required resource dimensions apply to human profiles
   (open).
 - **OQ-API-5** — private endpoint wire schemas (open).

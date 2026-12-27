@@ -247,6 +247,7 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "resource_server_audience_key",
     "resource_server_audience_no_space_check",
     "resource_server_audience_octet_length_check",
+    "resource_server_audience_printable_check",
     "resource_server_checker_id_check",
     "resource_server_checker_id_octet_length_check",
     "resource_server_checker_id_resource_server_id_key",
@@ -385,6 +386,8 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "trust_source_algorithms_kind_check",
     "trust_source_assertion_profile_check",
     "trust_source_audiences_check",
+    "trust_source_audiences_octet_length_check",
+    "trust_source_audiences_printable_check",
     "trust_source_ca_bundle_ref_check",
     "trust_source_ca_bundle_ref_no_space_check",
     "trust_source_ca_bundle_ref_octet_length_check",
@@ -1000,6 +1003,7 @@ mod tests {
         for name in [
             "resource_server_audience_octet_length_check",
             "resource_server_audience_no_space_check",
+            "resource_server_audience_printable_check",
             "skyoauth_scope_list_check",
         ] {
             let error = map(Some("23514"), Some(name));
