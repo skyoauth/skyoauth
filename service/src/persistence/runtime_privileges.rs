@@ -294,6 +294,7 @@ mod tests {
         "consumed_assertion",
         "egress_allowlist_entry",
         "instance_security_policy",
+        "issuer_key_version",
         "principal",
         "principal_binding",
         "recovery_key_history",
@@ -380,14 +381,16 @@ mod tests {
         // lease and replicas").
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
-        // Every table gets INSERT but these four, and SELECT but the two
-        // of the second list.
+        // Every table gets INSERT but these five (no route writes the
+        // issuer keys of 0013 yet), and SELECT but the two of the second
+        // list.
         for (name, entry) in &entries {
             if ![
                 "schema_info",
                 "_sqlx_migrations",
                 "audit_chain_head",
                 "audit_sink_cursor",
+                "issuer_key_version",
             ]
             .contains(&name.as_str())
             {
@@ -461,6 +464,7 @@ mod tests {
                     "revision",
                 ],
             ),
+            ("issuer_key_version", &[]),
             ("principal", &["name", "status", "revision"]),
             (
                 "principal_binding",
