@@ -200,6 +200,10 @@ node scripts/ci/report-conformance.mjs --root "$RUNNER_TEMP/merge-base" --commit
 
 A post-merge or live leg of the merge-base without a result is not run, so that run exits 1 until the leg has completed and passed. The gate job is not in `ci.yml` yet; its checkout, live runs on a commit that is not the tip, and re-triggering are open questions 7a–7d of layout §6 "Still open", item 7. The default until the lead decides them: a gate PR is based on a pushed tip of `main` (only such a commit gets a `live-wif-push` run), and the job checks out `pull_request.head.sha` with `fetch-depth: 0`, since the default merge ref's commit has two parents and `--gate-pr` would refuse it.
 
+### Collecting by hand
+
+[`scripts/ci/gate-collect.sh`](../../scripts/ci/gate-collect.sh) `COMMIT OUT [MILESTONE]` does the collection of [The reporter](#the-reporter) below for a judged commit and, with a milestone, gives its gate verdict on a temporary worktree of that commit. It downloads each artifact by name, requires every name the Actions API lists, and stops on an unfinished run, an expired artifact or a failed call; its header has the details and the dry-run switch. It needs `gh` with access to GitHub's artifact downloads, and a full (not shallow) checkout for a verdict. Self-test: `node --test scripts/ci/gate-collect.test.mjs`.
+
 ## Legs
 
 Every leg is a leg string from the **Leg strings** column of layout §1.1: `job/leg`, or the bare job name for a single-leg job (`bundle-check`, `scenarios-envoy-k3s-nightly`, `migration-rehearsal`, `deployed-topology-audit`, `live-wif-push`, `live-wif-negative`). The generator reads that column and rejects:
