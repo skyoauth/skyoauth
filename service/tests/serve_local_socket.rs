@@ -396,6 +396,7 @@ async fn a_bootstrap_and_a_restore_each_raise_one_alert() {
             "op": "issue_challenge",
             "credential_spki": spki(2),
             "trust_anchor_ref": ANCHOR,
+            "new_recovery_key_algorithm": "ed25519",
             "new_recovery_public_key": new_key,
         }),
     );
