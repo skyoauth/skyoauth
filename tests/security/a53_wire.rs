@@ -43,7 +43,7 @@
 //! **Not covered here.** The restart of the built server
 //! (`security::a53_server_start`, Linux only); export and import, and
 //! startup with an active unsupported record seeded by the restore fixture
-//! (no code: no export, import or startup check of the record exists); the
+//! (A53's M2 stage; no code exists); the
 //! M1b forward migration; the short disable, the delete and the list
 //! removals of the record (refused by the same guard, `admin_http`,
 //! "Service grants", but none of them activates it); single-actor mode.

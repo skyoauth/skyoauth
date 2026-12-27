@@ -74,20 +74,14 @@ layers = ["security"]
 envs = ["hermetic", "pg"]
 harness = ["FX", "GH with per-source JWKS fetch counter", "UC"]
 owners = ["T11.5", "T11.7", "T21.3", "T52.1"]
+note = "The whole row is M2's (2026-12-27): both halves need the token verifiers."
 positive = "selected source verifies"
 negative = "wrong iss/kid/aud, asserting no verifier call and no discovery/JWKS fetch for any non-selected source"
 matrix_sha256 = "cb9bb3166eab74fbeade9ceb2653d9182bce367510199b2a12fe5d60cb2184d1"
 
 [[scenario.stage]]
-milestone = "M1a"
-scope = "verifier selection"
-legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
-status = "planned"
-tests = []
-
-[[scenario.stage]]
 milestone = "M2"
-scope = "exchange"
+scope = "full row"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -106,7 +100,7 @@ matrix_sha256 = "6696cc6b4667526db2eac6068e43c2d5a887700924c91acf93c425950af442a
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "keyset lifecycle"
+scope = "keyset lifecycle (keys outside their window are M2's)"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = [
@@ -135,7 +129,7 @@ tests = [
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "exchange through the overlap"
+scope = "exchange through the overlap, and keys outside their window"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -154,7 +148,7 @@ matrix_sha256 = "38d5da59b73f237d10ec57d4518aa8ab0522c6bbf67c5abb4affab307d9e1dc
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "upload, token-header and egress-allowlist rejection"
+scope = "upload and egress-allowlist rejection"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = [
@@ -191,7 +185,7 @@ tests = [
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "generic issuer keysets"
+scope = "generic issuer keysets, token-header and fetch rejection"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -1526,7 +1520,7 @@ matrix_sha256 = "0fb40dd305c037f499345153c5c0c07e2f84c0fed98645bd38ef22379e80842
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "IDs, export, reapply"
+scope = "IDs"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = [
@@ -1587,7 +1581,7 @@ tests = [
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "exchange"
+scope = "exchange, export and reapply"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -1674,14 +1668,14 @@ layers = ["security"]
 envs = ["pg"]
 harness = ["PG", "UC", "OP", "restore fixture"]
 owners = ["T10.5", "T10.11", "T12.10"]
-note = "M1b forward migration: over the repository's own migration chain, from a database seeded at an earlier version to head; from the first tagged release on, the start point is the previous tagged release."
+note = "M1b forward migration: over the repository's own migration chain, from a database seeded at an earlier version to head; from the first tagged release on, the start point is the previous tagged release. Since 2026-12-27 the export/import round-trip and the rejection of an active record at startup or import are the M2 stage's; M1a evidences that the database refuses to store one."
 positive = "disabled/requires_reapproval record round-trips through export/import and stays unchanged across restart and forward migration (M1b)"
 negative = "enabled/approved create or import rejected, enabling PATCH rejected, startup/import with an active unsupported record (seeded by restore fixture) rejected without rewriting it; the same restore-fixture startup/import case after forward migration (M1b)"
 matrix_sha256 = "e21a9edc840e10b9906382c02f18bcf6a2297ecbf922a85b8600021e94a7a8c3"
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "disabled-record lifecycle"
+scope = "disabled record: create and PATCH refusal, restart, database refusal of an active record"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = [
@@ -1698,7 +1692,14 @@ tests = [
 
 [[scenario.stage]]
 milestone = "M1b"
-scope = "forward migration"
+scope = "forward migration (startup and import rejection are M2's)"
+legs = ["scenarios-pg/x86_64"]
+status = "planned"
+tests = []
+
+[[scenario.stage]]
+milestone = "M2"
+scope = "export/import round-trip, startup and import rejection"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -1716,7 +1717,7 @@ matrix_sha256 = "ccb6b97d5650f0cf6392ecccfc8ba44cc76c77f21283f86115b6335d30f478e
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "single_use rejection"
+scope = "single_use rejection (at import: M2)"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = [
@@ -1733,7 +1734,7 @@ tests = [
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "renewal"
+scope = "renewal, and single_use rejection at import"
 legs = ["scenarios-pg/x86_64", "scenarios-envoy-k3s/x86_64", "scenarios-envoy-k3s-nightly"]
 status = "planned"
 tests = []
@@ -1984,7 +1985,7 @@ layers = ["integration"]
 envs = ["hermetic", "pg", "native-3os"]
 harness = ["OP on Linux", "Linux service", "SoftHSM2"]
 owners = ["T13.3", "T13.5", "T13.7", "T13.10"]
-note = "The remote client loads Ed25519 and P-256 keys; enforcing the signature algorithm policy on them at the TLS handshake is deferred to a later stage, and neither this entry nor A65's M1a stage claims it (the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`)."
+note = "The remote client loads Ed25519 and P-256 keys; enforcing the signature algorithm policy on them at the TLS handshake is deferred to a later stage, and neither this entry nor A65's M1a stage claims it (the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`). M1a has the hardware-signer interface only: a signer that fails is refused with no fallback. Adapter selection and PKCS#11 with SoftHSM2 are a gate before the first release, not a milestone gate."
 positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic)"
 negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly"
 matrix_sha256 = "147b7741442d35b778535e29e4db4e3160d2560d85cfdc41500f295b02c27c35"

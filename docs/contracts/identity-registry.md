@@ -608,9 +608,9 @@ slice 1a)
     identity writes, an assignment create, enable or raise, the checker
     and action writes, and a principal, tenant or resource server enable
     are D3's open group: not gated, so
-    they apply at once while the setting is on; that residual is put to
-    the user (OQ-WR-10 of `docs/proposals/workload-admin-routes.md`,
-    open). The routes are served (S10a-8 for bindings, S10a-9 for grants;
+    they apply at once while the setting is on; they need no second
+    approver (the owner, 2026-12-27; OQ-WR-10 of
+    `docs/proposals/workload-admin-routes.md`). The routes are served (S10a-8 for bindings, S10a-9 for grants;
     public-api section 7.1 and API-163).
   - *Keyset parent writes* (T11.9; the lead's rulings on A1 and A2): a
     keyset create, enabled or disabled, and the re-enable of a disabled
