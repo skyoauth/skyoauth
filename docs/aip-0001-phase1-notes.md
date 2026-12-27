@@ -377,6 +377,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 14:30: M2 plan in docs/aip-0001-phase2-notes.md; owner items U1-U10 in OWNER_ITEMS.md. Start T2 (Verus gate fixes) when TEST is free; no M2 code before T13.11 PR 2 merges and owner answers.
 - 12-27 16:15: #563 merged (77f3eaf): T13.11 PR 2 (hybrid recovery key cutover). Remaining of T13.11: PR 3 (keygen/A64 rows) per the proposal; follow-up: demo second rotation (needs clock advance in installation.rs). Next: TEST Verus gate fixes; CODING idle until owner answers U1-U10 (M2), except T13.11 PR 3 / T13.3 diff-dry-run.
 - 12-27 18:30: #564 merged (b55cf4d, Verus gate fixes). #565 (keygen, T13.11 PR 3) reviewed: merge after CODING fixes four P3s; then T13.11 done except the release-time change (switch default off). After that nothing unblocked for M2 until owner answers U1-U10.
+- 12-27 19:13: #565 merged: T13.11 done except the release-time change (switch default off, before first tag). Coding/test sessions idle pending owner answers U1-U10 (M2). Unblocked candidates: T13.3 diff/dry-run (before first release).
 
 ## Environment facts
 
