@@ -76,7 +76,7 @@ use std::{
 };
 
 use serde_json::Value;
-use source_scan::{identifier_count, library_sources, read_stripped, squeezed};
+use source_scan::{identifier_count, library_sources, read_stripped, service_src, squeezed};
 
 #[test]
 fn the_admin_router_is_wired_nowhere() {
@@ -301,6 +301,26 @@ fn every_admin_transaction_begins_with_the_anchored_check() {
     }
     let dry = read_stripped("admin_http/dry_run.rs");
     assert_eq!(identifier_count(&dry, "commit"), 0, "{dry}");
+    // Nor does a statement it sends: its lines but the comment lines, string
+    // literals included, hold neither word that commits in SQL.
+    let sent: String = std::fs::read_to_string(service_src().join("admin_http/dry_run.rs"))
+        .expect("the dry run's source")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| format!("{}\n", line.to_ascii_uppercase()))
+        .collect();
+    for word in ["COMMIT", "END"] {
+        assert_eq!(identifier_count(&sent, word), 0, "{word}: {sent}");
+    }
+    // No library code reaches the driver's transaction control, which could
+    // commit a transaction it only borrows.
+    for (name, code) in library_sources() {
+        assert_eq!(
+            identifier_count(&code, "TransactionManager"),
+            0,
+            "{name} names `TransactionManager`"
+        );
+    }
 }
 
 /// The squeezed body of the function `name` in the stripped service source

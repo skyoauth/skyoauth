@@ -82,10 +82,10 @@ pub(super) struct DryRun<T> {
 /// that has a SQLSTATE.
 ///
 /// The write's row locks and the audit chain head's are held until the
-/// rollback, as a write holds them until its `COMMIT`. What the write logs
-/// is logged all the same, inside a `dry_run` span: a rollback takes back no
-/// log line (`signature_algorithm.flagged` names an object that the dry run
-/// did not keep).
+/// rollback, as a write holds them until its `COMMIT`. What the run logs is
+/// logged all the same: a rollback takes back no log line
+/// (`signature_algorithm.flagged` names an object that the dry run did not
+/// keep). The whole run is inside a `dry_run` span, which marks them.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "called by the T13.3 dry-run routes")
@@ -103,30 +103,30 @@ where
     E: fmt::Debug,
     for<'e> AdminHttpError: From<&'e E>,
 {
-    let recorded = Recorded {
-        generator: state.ids.as_ref(),
-        ids: Mutex::new(Vec::new()),
+    let run = async move {
+        let recorded = Recorded {
+            generator: state.ids.as_ref(),
+            ids: Mutex::new(Vec::new()),
+        };
+        let (transaction, input) = open_write(state, peer, kinds, &recorded).await?;
+        let mut held = Uncommitted::new(transaction);
+        let result = match call(held.transaction(), input).await {
+            Ok(value) => sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE")
+                .execute(&mut **held.transaction())
+                .await
+                .map(|_| value)
+                .map_err(|err| failed::<RegistryError>(&RegistryError::from(err))),
+            Err(err) => Err(failed(&err)),
+        };
+        held.discard().await;
+        let value = result?;
+        Ok(DryRun {
+            value,
+            generated: recorded
+                .ids
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        })
     };
-    let (transaction, input) = open_write(state, peer, kinds, &recorded).await?;
-    let mut held = Uncommitted::new(transaction);
-    let result = match call(held.transaction(), input)
-        .instrument(tracing::warn_span!("dry_run"))
-        .await
-    {
-        Ok(value) => sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE")
-            .execute(&mut **held.transaction())
-            .await
-            .map(|_| value)
-            .map_err(|err| failed::<RegistryError>(&RegistryError::from(err))),
-        Err(err) => Err(failed(&err)),
-    };
-    held.discard().await;
-    let value = result?;
-    Ok(DryRun {
-        value,
-        generated: recorded
-            .ids
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    })
+    run.instrument(tracing::warn_span!("dry_run")).await
 }
