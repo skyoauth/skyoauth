@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use common::TestDb;
 use skyoauth_service::persistence::{self, MIGRATOR, MigrateError, PgPool};
+use sqlx::migrate::Migrate;
 
 async fn applied(pool: &PgPool) -> Vec<(i64, bool, String)> {
     sqlx::query_as(
@@ -164,6 +165,75 @@ async fn concurrent_runners_apply_each_migration_once() {
         .collect();
     assert_eq!(versions, embedded_versions());
     db.drop(pools).await;
+}
+
+fn sqlstate(err: Option<&sqlx::Error>) -> Option<String> {
+    let code = err?.as_database_error()?.code()?;
+    Some(code.into_owned())
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_held_migration_lock_fails_the_run_after_the_bounded_wait() {
+    let db = TestDb::create().await;
+    let holder_pool = db.pool().await;
+    let pool = db.pool().await;
+    let wait = Duration::from_millis(200);
+
+    // sqlx's own lock call, so this holds the lock a runner takes.
+    let mut holder = holder_pool.acquire().await.unwrap();
+    holder.lock().await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        persistence::migrate_within(&pool, wait),
+    )
+    .await
+    .expect("the wait for the migration lock is not bounded");
+    let Err(MigrateError::Execute(err)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(sqlstate(Some(&err)).as_deref(), Some("55P03"), "{err}");
+
+    holder.unlock().await.unwrap();
+    drop(holder);
+    persistence::migrate_within(&pool, wait).await.unwrap();
+    db.drop([holder_pool, pool]).await;
+}
+
+/// The grants step takes its own advisory lock before it looks at anything
+/// else, so the role named here does not need to exist.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_held_grants_lock_fails_the_grants_step_after_the_bounded_wait() {
+    let db = TestDb::create().await;
+    let holder_pool = db.pool().await;
+    let pool = db.pool().await;
+    persistence::migrate(&pool).await.unwrap();
+
+    let mut holder = holder_pool.begin().await.unwrap();
+    // The key at the head of `runtime_privileges.sql`.
+    sqlx::query("SELECT pg_advisory_xact_lock(8316874656153171048)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        persistence::apply_runtime_privileges_within(
+            &pool,
+            "no_such_runtime_role",
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("the wait for the grants lock is not bounded");
+    let err = result.unwrap_err();
+    assert_eq!(
+        sqlstate(err.database_error()).as_deref(),
+        Some("55P03"),
+        "{err}"
+    );
+    holder.rollback().await.unwrap();
+    db.drop([holder_pool, pool]).await;
 }
 
 /// Runs each write on one connection, after `setup`, and checks that the
