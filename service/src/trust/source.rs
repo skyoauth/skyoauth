@@ -213,7 +213,8 @@
 //! `[[:space:][:cntrl:]]` under the `"C"` collation, the C1 controls
 //! included, in `name`, `exact_issuer`, `ca_bundle_ref`, `ca_fingerprint`
 //! and `reviewer_credential_ref`, each at most 2048 bytes; `id`,
-//! `jwks_keyset_id` and `cluster_id` at most 255 bytes) and the kind,
+//! `jwks_keyset_id` and `cluster_id` at most 255 bytes; each of
+//! `audiences` at most 2048 bytes of 0x21 to 0x7E, OQ-IR-9) and the kind,
 //! profile and replay checks (`trust_source_algorithms_kind_check`,
 //! `trust_source_discovery_url_kind_check`,
 //! `trust_source_jwks_keyset_id_kind_check`,
@@ -1347,7 +1348,9 @@ enum Checks {
 /// space or control character ([`has_space`], `_no_space_check`) and at
 /// most 2048 bytes (`_octet_length_check`); the ID, the keyset's and the
 /// cluster's at most 255 bytes (`_octet_length_check`) and the ID and the
-/// cluster not empty (`_check`); the lists not empty, a positive
+/// cluster not empty (`_check`); each audience at most 2048 bytes
+/// (`_octet_length_check`) and of 0x21 to 0x7E only (`_printable_check`);
+/// the lists not empty, a positive
 /// `review_timeout_ms`, `stale_revocation_acknowledged` true when set.
 /// With [`Checks::Typed`], only the plainly typed ones: the non-empty
 /// checks, the lists, the timeout and the acknowledgement.
@@ -1416,6 +1419,20 @@ fn value_refusals(values: &SourceValues<'_>, scope: Checks) -> Vec<&'static str>
             values.audiences.is_empty(),
             true,
             "trust_source_audiences_check",
+        ),
+        (
+            values.audiences.iter().any(|a| a.len() > MAX_TEXT_BYTES),
+            false,
+            "trust_source_audiences_octet_length_check",
+        ),
+        (
+            // An empty string is the list domain's to refuse, first.
+            values
+                .audiences
+                .iter()
+                .any(|a| !a.bytes().all(|b| b.is_ascii_graphic())),
+            false,
+            "trust_source_audiences_printable_check",
         ),
         (
             empty(values.cluster_id),
@@ -3170,6 +3187,35 @@ mod tests {
             stale_revocation_acknowledged: None,
             replay_mode: ReplayMode::Reusable,
             status: Status::Enabled,
+        }
+    }
+
+    /// OQ-IR-9: an audience is 1 to 2048 bytes of 0x21 to 0x7E. Both
+    /// checks run before a request is queued, not before its statements.
+    #[test]
+    fn an_audience_is_printable_ascii_without_space() {
+        let with = |audience: String| {
+            let mut new = k8s_new();
+            new.audiences.push(audience);
+            assert_eq!(constraint(check_create_request(&new)), None);
+            constraint(check_create_values(&new))
+        };
+        let every: String = ('!'..='~').collect();
+        for fine in [every, "a".repeat(2048)] {
+            assert_eq!(with(fine), None);
+        }
+        for bad in [" ", "a b", "a\t", "a\n", "a\u{7f}", "a\u{85}", "caf\u{e9}"] {
+            assert_eq!(
+                with(bad.into()),
+                Some("trust_source_audiences_printable_check"),
+                "{bad:?}"
+            );
+        }
+        for long in ["a".repeat(2049), "\u{e9}".repeat(1025)] {
+            assert_eq!(
+                with(long),
+                Some("trust_source_audiences_octet_length_check")
+            );
         }
     }
 

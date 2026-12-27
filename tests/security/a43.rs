@@ -3,7 +3,7 @@
 //! audience are refused (tasks §8; T14.1, T14.2, T52.6; identity-registry
 //! IR-070, IR-071, IR-080, IR-082; ADR-018 items 1, 3 and 4; design §7.1).
 //!
-//! **A43 M1a (`implemented`, scope `write (exact registered audience; syntax open, OQ-IR-9)`): the
+//! **A43 M1a (`implemented`, scope `write (exact registered audience)`): the
 //! registry-level part.** These tests are part of the stage's evidence,
 //! with [`super::a43_admin`] (the audited library writers),
 //! [`super::a43_wire`] and [`super::a43_wire_recheck`] (the served admin
@@ -59,17 +59,16 @@
 //! - **Negative, exactness.** Variants of a registered audience are each
 //!   either refused or a resource server of their own: leading, trailing or
 //!   ASCII whitespace and control characters are refused
-//!   (`resource_server_audience_no_space_check`); case, a trailing slash or
-//!   dot, a Cyrillic lookalike letter, a no-break space, a zero-width space
-//!   and the NFD spelling of an NFC audience are each registered as a
-//!   distinct audience, stored and read back byte for byte, and each is then
-//!   unique in its own right; the original stays the only resource server
-//!   with its exact bytes (`a43_neg_audience_variants_are_distinct_or_refused`).
-//!   All of it is registry behaviour, not the spec's. Known gap: accepting
-//!   the no-break space, the zero-width space and the NFD spelling. Its
-//!   owner is audience syntax and Unicode normalization (OQ-IR-9, open; a
-//!   service rule per migrations README "What 0003 adds"; T14.1), and a
-//!   service-layer fix will not turn this test red (see "Known gaps").
+//!   (`resource_server_audience_no_space_check`); a Cyrillic lookalike
+//!   letter, the NFC and NFD spellings of a non-ASCII name, a no-break space
+//!   and a zero-width space are refused, as every byte outside printable
+//!   ASCII is (`resource_server_audience_printable_check`; OQ-IR-9, the
+//!   owner, 2026-12-27; IR-070); case and a trailing slash or dot are each
+//!   registered as a distinct audience, stored and read back byte for byte,
+//!   and each is then unique in its own right; the original stays the only
+//!   resource server with its exact bytes
+//!   (`a43_neg_audience_variants_are_distinct_or_refused`). The whitespace
+//!   refusal is registry behaviour, not the spec's.
 //! - **Negative, concurrency.** Of 8 replicas (REP, `skyoauth_scenarios::rep`)
 //!   that register one audience at once under 8 resource server IDs,
 //!   exactly one succeeds and 7 get `AlreadyExists` with
@@ -132,25 +131,11 @@
 //! not define them: that every refusal of a reference outside the tenant's
 //! assignments is the one composite foreign key error, whatever the reason
 //! (the spec's non-disclosure rules, API-012 and ERR-020 and ERR-024, are
-//! for the exchange, not for writes); the byte-wise comparison of audiences
-//! (case, slash, dot and lookalikes distinct; their syntax and comparison
-//! rules are open, OQ-IR-9); the refusal of ASCII whitespace and control
-//! characters (a lead decision of 2026-11-20 for free-text keys,
+//! for the exchange, not for writes); the refusal of ASCII whitespace and
+//! control characters (a lead decision of 2026-11-20 for free-text keys,
 //! `service/migrations/README.md`); uniqueness that includes disabled
 //! resource servers and assignments; and one assignment per tenant and
 //! resource server (inferred in `0003`).
-//!
-//! Known gaps, asserted with that label: the NFD spelling of an NFC
-//! audience, a no-break space and a zero-width space are accepted as new
-//! audiences. Audience syntax and Unicode normalization are open (OQ-IR-9)
-//! and a service rule per `service/migrations/README.md`, "What 0003 adds"
-//! (T14.1), and the registry's character rule refuses ASCII whitespace and
-//! C0/C1 controls only. A service-layer fix will not turn this test red:
-//! the test calls the registry directly, below any service check, and keeps
-//! passing when the service validates or normalizes audiences. Only a
-//! change in the registry itself (its schema or its functions normalizing
-//! or refusing these values) fails it, and then the assertions and these
-//! docs need the update.
 //!
 //! # Not tested here
 //!
@@ -204,12 +189,11 @@
 //! another tenant's audience being the answer of a missing one, with the
 //! gate on refused before an operation is stored, and an approve refused
 //! when the assignment was disabled after the request (T14.2, IR-080); and
-//! each tenant uses its own audience. It claims nothing about another
-//! spelling of an audience: audience syntax and Unicode normalization are
-//! open (OQ-IR-9; a service rule per migrations README "What 0003 adds";
-//! T14.1) and do not block the stage; the known gap above (the NFD
-//! spelling, the no-break space and the zero-width space accepted as new
-//! audiences) stays stated. Issuance and the backend are its M2 stage.
+//! each tenant uses its own audience. An audience is printable ASCII,
+//! compared byte for byte (OQ-IR-9, the owner, 2026-12-27; IR-070), so a
+//! case, slash or dot variant is another audience, which these tests do
+//! not claim for the tenant that registered the original. Issuance and the
+//! backend are its M2 stage.
 //!
 //! Not A43 M1a's, with their owners:
 //!
@@ -690,6 +674,7 @@ const ASSIGNMENT_PAIR_KEY: &str = "audience_tenant_assignment_tenant_id_resource
 const SERVICE_ASSIGNMENT_KEY: &str = "service_identity_resource_server_assignment_fkey";
 const GRANT_ASSIGNMENT_KEY: &str = "service_grant_resource_server_assignment_fkey";
 const NO_SPACE_CHECK: &str = "resource_server_audience_no_space_check";
+const PRINTABLE_CHECK: &str = "resource_server_audience_printable_check";
 
 #[tokio::test]
 async fn a43_pos_tenant_references_its_own_assigned_audiences() {
@@ -1148,24 +1133,40 @@ async fn a43_neg_audience_variants_are_distinct_or_refused() {
         );
     }
     assert_not_found(registry::get_resource_server(&pool, "rs_variant").await);
-    // Registered as audiences of their own, compared byte for byte:
-    // registry behaviour (OQ-IR-9 leaves the comparison rules open), the
-    // last three a known gap (no normalization, and only ASCII whitespace
-    // refused).
-    let nfc = "https://caf\u{e9}.example";
+    // Refused as bytes outside printable ASCII (OQ-IR-9; IR-070).
+    for variant in [
+        // U+0430 CYRILLIC SMALL LETTER A for the first `a`.
+        "https://\u{430}pi-a.example".to_string(),
+        // The NFC and NFD spellings of one name.
+        "https://caf\u{e9}.example".to_string(),
+        "https://cafe\u{301}.example".to_string(),
+        // U+00A0 NO-BREAK SPACE and U+200B ZERO WIDTH SPACE.
+        format!("{original}\u{a0}"),
+        "https://api\u{200b}-a.example".to_string(),
+    ] {
+        assert_eq!(
+            refusal(
+                registry::test_support::create_resource_server(
+                    &pool,
+                    &server("rs_variant", &variant)
+                )
+                .await
+            ),
+            Refusal {
+                kind: InvariantKind::Check,
+                constraint: PRINTABLE_CHECK,
+            },
+            "{variant:?}"
+        );
+    }
+    assert_not_found(registry::get_resource_server(&pool, "rs_variant").await);
+    // Registered as audiences of their own: compared byte for byte, with no
+    // case folding or other normalization.
     let variants = [
         ("rs_v_upper", "HTTPS://API-A.EXAMPLE".to_string()),
         ("rs_v_host_case", "https://API-A.example".to_string()),
         ("rs_v_slash", format!("{original}/")),
         ("rs_v_dot", format!("{original}.")),
-        // U+0430 CYRILLIC SMALL LETTER A for the first `a`.
-        ("rs_v_cyrillic", "https://\u{430}pi-a.example".to_string()),
-        ("rs_v_nfc", nfc.to_string()),
-        // Known gap: the NFD spelling of the NFC audience above.
-        ("rs_v_nfd", "https://cafe\u{301}.example".to_string()),
-        // Known gap: U+00A0 NO-BREAK SPACE and U+200B ZERO WIDTH SPACE.
-        ("rs_v_nbsp", format!("{original}\u{a0}")),
-        ("rs_v_zwsp", "https://api\u{200b}-a.example".to_string()),
     ];
     for (id, variant) in &variants {
         let new = server(id, variant);
