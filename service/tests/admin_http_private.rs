@@ -76,7 +76,7 @@ use std::{
 };
 
 use serde_json::Value;
-use source_scan::{identifier_count, library_sources, read_stripped, squeezed};
+use source_scan::{identifier_count, library_sources, read_stripped, service_src, squeezed};
 
 #[test]
 fn the_admin_router_is_wired_nowhere() {
@@ -267,8 +267,8 @@ fn every_admin_transaction_begins_with_the_anchored_check() {
         ("operations.rs", "bounded_read", "check_anchor"),
         ("serve.rs", "of_state", "pool.options"),
         ("write.rs", "begin_bounded", "pool.begin_with"),
-        ("write.rs", "run_write", "begin_bounded"),
-        ("write.rs", "run_write", "check_anchor"),
+        ("write.rs", "open_write", "begin_bounded"),
+        ("write.rs", "open_write", "check_anchor"),
     ]
     .map(|(file, function, site)| (file.to_owned(), function.to_owned(), site.to_owned()));
     assert_eq!(sites, expected);
@@ -280,16 +280,47 @@ fn every_admin_transaction_begins_with_the_anchored_check() {
     assert!(begin < check, "{body}");
     let statement = &body[check..check + body[check..].find(';').expect("a statement")];
     assert!(statement.ends_with(".await?"), "{body}");
-    // In `run_write`, the anchor is checked after the begin and before the
+    // In `open_write`, the anchor is checked after the begin and before the
     // credential (`a_mismatched_anchor_is_401_before_the_write_reads_the_credential`
     // in `write.rs` is the same order seen from the store).
-    let body = function_body("admin_http/write.rs", "run_write");
-    let begin = body.find("begin_bounded(").expect("`run_write` begins");
-    let check = body.find(".check_anchor(").expect("`run_write` checks");
+    let body = function_body("admin_http/write.rs", "open_write");
+    let begin = body.find("begin_bounded(").expect("`open_write` begins");
+    let check = body.find(".check_anchor(").expect("`open_write` checks");
     let credential = body
         .find("authenticate_operator(")
-        .expect("`run_write` authenticates");
+        .expect("`open_write` authenticates");
     assert!(begin < check && check < credential, "{body}");
+    // A write and its dry run open the transaction the same way, and the dry
+    // run's file names no commit.
+    for (file, function) in [
+        ("admin_http/write.rs", "run_write"),
+        ("admin_http/dry_run.rs", "run_dry_run"),
+    ] {
+        let body = function_body(file, function);
+        assert!(body.contains("open_write("), "{function}: {body}");
+    }
+    let dry = read_stripped("admin_http/dry_run.rs");
+    assert_eq!(identifier_count(&dry, "commit"), 0, "{dry}");
+    // Nor does a statement it sends: its lines but the comment lines, string
+    // literals included, hold neither word that commits in SQL.
+    let sent: String = std::fs::read_to_string(service_src().join("admin_http/dry_run.rs"))
+        .expect("the dry run's source")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| format!("{}\n", line.to_ascii_uppercase()))
+        .collect();
+    for word in ["COMMIT", "END"] {
+        assert_eq!(identifier_count(&sent, word), 0, "{word}: {sent}");
+    }
+    // No library code reaches the driver's transaction control, which could
+    // commit a transaction it only borrows.
+    for (name, code) in library_sources() {
+        assert_eq!(
+            identifier_count(&code, "TransactionManager"),
+            0,
+            "{name} names `TransactionManager`"
+        );
+    }
 }
 
 /// The squeezed body of the function `name` in the stripped service source

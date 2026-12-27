@@ -1005,6 +1005,33 @@ codes and their statuses are the admin wire error catalogue's,
     addition whose answered grant would pass the operation size bound is
     400 `invalid_request`, applied or pending, nothing written; a removal
     is never refused for the grant's size (S10a-9).
+- **API-164** A dry run answers what a write would do and keeps nothing
+  (T13.3; `docs/proposals/dry-run-and-diff.md`; lead rulings,
+  2026-12-27). Not yet served. Every write route the service serves (a
+  row of section 7.1 that it does not serve has none), but the approve,
+  cancel and reject of an operation, has its dry run at the same method
+  on its path with `/admin/v1/` replaced by `/admin/v1/dry-run/`. A dry
+  run is not a write for API-003 and API-158. It runs the write, so it
+  authorizes, checks and refuses as the write does, with the write's
+  status codes, and then MUST roll it back: no row, no revision, no operation and no audit event
+  remains, and no event reaches the audit sink. An ID it generated names
+  nothing afterwards, and the answer MUST show `null` in its place.
+  Where the write's body takes `acknowledge_widening`, it MAY be sent and
+  is ignored: the dry run runs the write as acknowledged and reports
+  `acknowledgement_required`. Elsewhere the body is the write's, and a
+  member the write refuses is its 400. The answer is 200
+  and holds `dry_run: true`, so that it cannot be taken for an applied
+  write; `mode`, one of `success`, `success_widening`,
+  `success_single_actor` and `pending`; and `acknowledgement_required`,
+  whether the write would be refused without `acknowledge_widening`. For
+  `pending` it also holds `operation`, with exactly `tenant_id`, `kind`,
+  `expected_revision`, `expires_at` and `plan` as the operation reads
+  render them (no `id` and no `request_digest`, which a real request
+  generates anew), and `generated`, the plan's members shown as `null`,
+  each a dotted path. A clean dry run is no promise: the write, and the
+  approve of a pending one, check again, and some database constraints are
+  checked only at the approve. The members of the other modes' answers are
+  defined with their implementation.
 
 ### 7.2 Approval boundaries
 

@@ -1,10 +1,10 @@
 # Proposal: dry-run and diff of admin writes (T13.3)
 
-Status: Draft, plan only. Nothing here is implemented, and it changes no
-code. Drafted for the lead's review with the S4 slice (the admin router's
-operation reads). Choices marked "(inferred)" are this draft's picks for the
-lead to confirm or change; the open items are listed at the end. It ratifies
-no ADR, ticks no task and changes no contract under `docs/contracts/`.
+Status: approved by the lead with conditions and partly built (section 6,
+2026-12-27). Drafted with the S4 slice (the admin router's operation reads),
+so sections 1 to 5 describe the code of that time. Choices marked
+"(inferred)" are the draft's picks; where section 6 differs, it stands. It
+ratifies no ADR and ticks no task.
 
 T13.3 asks for an operator API "with revisions/diff/dry-run/audit", and the
 M1a lead decisions assign dry-run and diff to it
@@ -211,27 +211,53 @@ Two outputs fit, and the plan proposes both, one per kind of write
 
 ## 5. Routes
 
-Not part of this plan's first step, and no route is served before the
-rustls acceptor (D5): the admin router has the reads only. When the writes
-get routes, a dry-run is either `POST .../{object}:dry-run` style sibling
-routes or a `dry_run=true` query parameter on each write route (open item
-2). Either way the handler calls the wrapper of section 1 and never the
-write with a flag.
+Ruled (the lead, 2026-12-27): each write route but the approve, cancel and
+reject of an operation gets a twin with `/admin/v1/dry-run/` in place of
+`/admin/v1/`, at the same method, listed in a route table of its own. Not a
+query parameter: a write refuses any query.
+
+## 6. Rulings and state
+
+The lead's rulings of 2026-12-27, which replace what sections 1, 2 and 5
+say where they differ; the contract is public-api API-164.
+
+- **The runner** is `run_dry_run` (`service/src/admin_http/dry_run.rs`),
+  beside `run_write` in the admin HTTP layer, not a wrapper in
+  `crate::admin` that takes the pool. Both open the transaction through one
+  function, `open_write` (begin, timeouts, anchor and credential checks,
+  IDs). The runner holds the transaction in a type that has no commit, runs
+  `SET CONSTRAINTS ALL IMMEDIATE` after the write and always rolls back.
+- **A pending write** is previewed from what the write returns: every
+  string of the plan that is an ID generated during the run becomes `null`,
+  so no plan needs its own rule.
+- **A row diff** (not built) is to be read with the `GET` renderers: in a
+  savepoint, run the write, take the kind and ID from its audit event, read
+  the object, roll back to the savepoint and read it again. It shows nothing
+  the caller could not read with a `GET`, it names or shows every row the
+  write changes (cascades and revocations included), and its `before` and
+  `after` come from a consistent basis: rolling back to the savepoint
+  releases the locks taken after it.
+- **Effects a rollback does not undo.** No write changes state in the
+  process or wakes another task (the sink forwarder reads committed rows).
+  Two effects remain: IDs are drawn from the generator, and a write that
+  accepts a flagged algorithm, or refuses one, logs it
+  (`signature_algorithm.flagged` or `.refused`), here inside a `dry_run`
+  span. A keyset version create runs its Stage A validation in process, as
+  the write does.
+- **Cost.** A dry run holds the write's row locks, the audit chain head's
+  among them, until its rollback, so it delays other audited writes as a
+  write does, and it leaves no audit event. It takes a credential with the
+  write's authority; nothing limits its rate today.
+- **Built:** the runner and the preview of a pending operation. **Not
+  built:** the routes, the row diff, the `mode` of an applied write and the
+  operator client's `--dry-run`.
 
 ## Open items
 
-1. **External sink.** D6 is ruled by the user (2026-11-27, relayed by the
-   lead): one syslog-over-TLS forwarder that reads committed events by
-   `sequence`, so a rolled-back dry-run event never reaches the sink;
-   whether a dry-run commits a separate sink event, and of which kind,
-   stays open for the lead.
-2. **Route shape.** Sibling routes or a query parameter, decided with the
-   write routes; the contract (`docs/contracts/public-api.md`) has neither
-   yet.
-3. **Writes with effects outside the database.** Whether a dry-run of a
-   trust keyset version create runs the validation worker (cost, and a
-   worker call that is not rolled back) or previews the database part
-   only and says so.
+1. **External sink.** Ruled: a dry run sends no sink event.
+2. **Route shape.** Ruled (section 5).
+3. **Writes with effects outside the database.** Ruled: a keyset version
+   create's dry run validates as the write does (section 6).
 4. **Generated values in a create's diff.** The picks above (`null` with
    `"generated": true`, `changed: true` for a secret namespace) are
    inferred; a contract may want a different rendering.
@@ -245,5 +271,5 @@ write with a flag.
    (`REPEATABLE READ`, `READ ONLY`, then the same minimum-timeouts
    statement; S7a-3, [the S7 note](s7-admin-listener.md), 2(c)). Their
    refusal maps to a retryable 503 (section 4).
-6. **Contract text.** None of this is in `docs/contracts/`; the response
-   shapes need contract wording before a client relies on them.
+6. **Contract text.** public-api API-164; the members of an applied write's
+   answer are still to be written there.
