@@ -188,6 +188,13 @@ fn plan_refused(plan: &JsonObject) -> ChallengeV2Error {
 }
 
 #[test]
+fn a_recovery_key_debug_prints_no_byte_of_the_key() {
+    let key = signer_key();
+    assert_eq!(format!("{key:?}"), "Ed25519(..)");
+    assert_eq!(format!("{key:#?}"), "Ed25519(..)");
+}
+
+#[test]
 fn the_message_is_pinned() {
     let challenge = encoded(&pinned_plan());
     assert_eq!(challenge.message(), v2(PINNED_C));

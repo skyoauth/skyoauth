@@ -138,12 +138,24 @@ const PLAN_MEMBERS_V2: [&str; 11] = [
 /// A recovery public key of either algorithm, checked: the 32 bytes of an
 /// Ed25519 key that passed the Ed25519 checks of `super::recovery` (a
 /// canonically encoded point, not of small order), or a pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` names the algorithm and prints no byte of the key, like
+/// [`PairPublicKey`].
+#[derive(Clone, PartialEq, Eq)]
 pub enum RecoveryKey {
     /// An Ed25519 key, [`ED25519_ALGORITHM`](super::ED25519_ALGORITHM).
     Ed25519([u8; RECOVERY_PUBLIC_KEY_LENGTH]),
     /// A pair, [`PAIR_ALGORITHM`](super::PAIR_ALGORITHM).
     Pair(PairPublicKey),
+}
+
+impl fmt::Debug for RecoveryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ed25519(_) => "Ed25519(..)",
+            Self::Pair(_) => "Pair(..)",
+        })
+    }
 }
 
 impl RecoveryKey {
