@@ -7,11 +7,13 @@
 
 use axum::{Json, extract::State};
 use serde::Deserialize;
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::objects::PolicyObject;
 use super::operations::{OperationBody, end_read, store};
 use super::operators::security_admin_read;
-use super::write::{AdminWrite, Written, failed, run_write};
+use super::write::{AdminWrite, Runner, WRITE_BODY_LIMIT, Written, acknowledgement, failed};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{ApprovalError, Gated, Submission, submit_widening_toggle};
@@ -31,14 +33,21 @@ pub(super) async fn read(
     State(state): State<AdminState>,
 ) -> Result<Json<PolicyObject>, AdminHttpError> {
     let mut transaction = security_admin_read(&state, &peer).await?;
-    let policy = get_instance_security_policy(&mut *transaction)
+    let policy = object(&mut transaction).await?;
+    end_read(transaction).await?;
+    Ok(Json(policy))
+}
+
+/// The policy as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run of the toggle).
+pub(super) async fn object(connection: &mut PgConnection) -> Result<PolicyObject, AdminHttpError> {
+    let policy = get_instance_security_policy(&mut *connection)
         .await
         .map_err(|err| match err {
             RegistryError::NotFound => failed(&ApprovalError::PolicyUnavailable),
             other => store(other),
         })?;
-    end_read(transaction).await?;
-    PolicyObject::try_from(policy).map(Json).map_err(store)
+    PolicyObject::try_from(policy).map_err(store)
 }
 
 /// The body of the toggle: the new `widening_second_approver` and the
@@ -55,16 +64,21 @@ pub(super) struct ToggleBody {
     acknowledge_widening: bool,
 }
 
+acknowledgement!(ToggleBody);
+
 /// `PATCH /admin/v1/instance-security-policy`: 200 with the policy when the
 /// toggle applied, 202 with the pending operation when it needs a second
 /// approver.
-pub(super) async fn toggle(
+pub(super) async fn toggle<R: Runner>(
     State(state): State<AdminState>,
-    write: AdminWrite<ToggleBody>,
-) -> Result<Written<PolicyObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<ToggleBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<PolicyObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let kinds = [IdKind::AdministrativeOperation, IdKind::AuditEvent];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    // Only setting `false` needs the acknowledgement, applied or pending.
+    let preview = Preview::update(Target::Policy, body.expected_revision)
+        .acknowledgement_required(!body.widening_second_approver);
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [operation_id, event_id] = &call.ids;
             let submission = Submission {

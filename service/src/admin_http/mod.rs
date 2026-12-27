@@ -66,7 +66,9 @@
 //! ([`BINDING_READ_ROUTES`]), the service grant reads
 //! ([`GRANT_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3, S5d, the
 //! egress allowlist, S10a-1, S10a-2, S10a-3, S10a-4, S10a-5, S10a-6,
-//! S10a-7, S10a-8, S10a-9 and the keyset parent ([`ADMIN_WRITE_ROUTES`]):
+//! S10a-7, S10a-8, S10a-9 and the keyset parent ([`ADMIN_WRITE_ROUTES`]),
+//! and the dry runs of the writes ([`ADMIN_DRY_RUN_ROUTES`], see "Dry
+//! runs"):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -158,6 +160,7 @@
 //! | `DELETE` | `/admin/v1/tenants/{tenant}/grants/{grant}/bindings/{binding}` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/grants/{grant}/audiences` | the tenant's `trust_admin` | 200 applied, 202 pending |
 //! | `DELETE` | `/admin/v1/tenants/{tenant}/grants/{grant}/audiences/{rs}` | the tenant's `trust_admin` | 200 |
+//! | the write's | `/admin/v1/dry-run/` and the rest of a write's path, every write above but an operation's approve, cancel and reject | the write's | 200 |
 //!
 //! No other write is exposed: none of the audited workload writes of
 //! [`crate::admin`] (S3a) but the resource server's create, update and
@@ -1766,6 +1769,69 @@
 //! rule as the resource server list; the single read answers the bare
 //! object.
 //!
+//! # Dry runs
+//!
+//! Every write route but an operation's approve, cancel and reject has a
+//! dry run at the same method, its path with `/admin/v1/dry-run/` in place
+//! of `/admin/v1/` ([`ADMIN_DRY_RUN_ROUTES`], the `DRY_RUN_*` paths; public
+//! API-164, T13.3). Its handler is the write's, built for the dry runner
+//! (`dry_run::Dry`) instead of the committing one: the choice is the
+//! handler's type, made when the router is built, so a dry run route has
+//! the write's route class, request layer, roles, refusals, status codes
+//! and timeouts, and its transaction (opened as a write's, `open_write`)
+//! is held in a type that cannot commit: after the write it runs
+//! `SET CONSTRAINTS ALL IMMEDIATE`, reads what it shows and rolls back.
+//! The body is the write's, run as acknowledged: where it takes
+//! `acknowledge_widening` the member may be left out; where it does not, it
+//! is refused (400) as the write refuses it.
+//!
+//! The answer is 200. A write that would go pending answers the operation
+//! it would store: `dry_run` (`true`), `mode` (`pending`),
+//! `acknowledgement_required`, `operation` (`tenant_id`, `kind`,
+//! `expected_revision`, `expires_at`, `plan`) and `generated`. A write that
+//! would apply answers:
+//!
+//! ```json
+//! {"dry_run": true, "mode": "success" | "success_widening" | "success_single_actor",
+//!  "acknowledgement_required": false,
+//!  "events": ["<audit action>", ...],
+//!  "changes": [{"kind": "<table>", "id": "..." | null,
+//!               "before": {...} | null, "after": {...} | null}, ...],
+//!  "not_shown": ["<request member>", ...], "generated": ["changes.0.after.id", ...]}
+//! ```
+//!
+//! `events` are the actions of the audit events the write appended, in
+//! order, and `mode` comes from their outcomes. `acknowledgement_required`
+//! is whether the write would be refused without `acknowledge_widening`:
+//! for the policy toggle the handler sets it from the request (turning
+//! `widening_second_approver` off, applied or pending); for every other
+//! write it is whether `mode` is not `success` (`pending` included). Each
+//! change is an object as its
+//! `GET` renders it, read on the write's transaction with that `GET`'s
+//! authorization: `before` first, then the write, then `after`. A create
+//! has `before` `null` and every member in `after`, a delete the reverse;
+//! an update shows only the members that differ (a set whole). The members
+//! an object takes from rows its revision does not cover are carried from
+//! `before` into `after`, so never shown: a tenant's two policy mirrors,
+//! and the policy's `single_actor_mode`, `audit_sink_config_digest` and
+//! `audit_sink_validated_at` (written without a revision by `start`'s
+//! mirror and the sink forwarder's validation record). An operator
+//! enroll changes the operator and its credential, a service create the
+//! service principal and the service identity; a set addition or removal
+//! changes the set's owner. An ID the run generated is `null`, its place in
+//! `generated` as a dotted path. `not_shown` names the request members the
+//! write takes and no object renders: a keyset version create's
+//! `public_jwks`, and `public_key_der` of an operator enroll, a credential
+//! add, a checker create and a checker update that rotates the key. When
+//! the write applies, the `before` read must be of the row the write
+//! changed: of the revision the request expected (an operator's disable:
+//! of an enabled one; a credential's revocation: of one whose `revoked_at`
+//! is unset, the revocation's own check), or the answer is 503
+//! `auth_unavailable` with `Retry-After`, as it is when that read found no
+//! object and the write then did; a refusal of the write is never
+//! replaced by one of the `before` read. The whole run is in a `dry_run`
+//! tracing span.
+//!
 //! # Objects
 //!
 //! An object body (in `objects`) is built member by member from the
@@ -2115,7 +2181,9 @@ pub use write::{
     WRITE_BODY_LIMIT, effective_bound,
 };
 
+use dry_run::Dry;
 use serve::RouteClass;
+use write::{Commit, Runner};
 
 use crate::ids::{IdGenerator, RandomIds};
 use crate::jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS};
@@ -2452,6 +2520,156 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 49] = [
     (Method::DELETE, GRANT_AUDIENCE),
 ];
 
+/// The dry run of [`INSTANCE_SECURITY_POLICY`]'s write.
+pub const DRY_RUN_INSTANCE_SECURITY_POLICY: &str = "/admin/v1/dry-run/instance-security-policy";
+/// The dry run of [`KEYSETS`]'s write.
+pub const DRY_RUN_KEYSETS: &str = "/admin/v1/dry-run/tenants/{tenant}/keysets";
+/// The dry run of [`KEYSET`]'s write.
+pub const DRY_RUN_KEYSET: &str = "/admin/v1/dry-run/tenants/{tenant}/keysets/{keyset}";
+/// The dry run of [`KEYSET_VERSIONS`]'s write.
+pub const DRY_RUN_KEYSET_VERSIONS: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/keysets/{keyset}/versions";
+/// The dry run of [`KEYSET_VERSION`]'s write.
+pub const DRY_RUN_KEYSET_VERSION: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/keysets/{keyset}/versions/{version}";
+/// The dry run of [`TRUST_SOURCES`]'s write.
+pub const DRY_RUN_TRUST_SOURCES: &str = "/admin/v1/dry-run/tenants/{tenant}/trust-sources";
+/// The dry run of [`TRUST_SOURCE`]'s write.
+pub const DRY_RUN_TRUST_SOURCE: &str = "/admin/v1/dry-run/tenants/{tenant}/trust-sources/{source}";
+/// The dry run of [`OPERATORS`]'s write.
+pub const DRY_RUN_OPERATORS: &str = "/admin/v1/dry-run/operators";
+/// The dry run of [`OPERATOR`]'s write.
+pub const DRY_RUN_OPERATOR: &str = "/admin/v1/dry-run/operators/{admin}";
+/// The dry run of [`OPERATOR_CREDENTIALS`]'s write.
+pub const DRY_RUN_OPERATOR_CREDENTIALS: &str = "/admin/v1/dry-run/operators/{admin}/credentials";
+/// The dry run of [`OPERATOR_CREDENTIAL`]'s write.
+pub const DRY_RUN_OPERATOR_CREDENTIAL: &str =
+    "/admin/v1/dry-run/operators/{admin}/credentials/{credential}";
+/// The dry run of [`OPERATOR_ROLES`]'s write.
+pub const DRY_RUN_OPERATOR_ROLES: &str = "/admin/v1/dry-run/operator-roles";
+/// The dry run of [`OPERATOR_ROLE`]'s write.
+pub const DRY_RUN_OPERATOR_ROLE: &str = "/admin/v1/dry-run/operator-roles/{binding}";
+/// The dry run of [`EGRESS_ALLOWLIST`]'s write.
+pub const DRY_RUN_EGRESS_ALLOWLIST: &str = "/admin/v1/dry-run/egress-allowlist";
+/// The dry run of [`EGRESS_ENTRY`]'s write.
+pub const DRY_RUN_EGRESS_ENTRY: &str = "/admin/v1/dry-run/egress-allowlist/{entry}";
+/// The dry run of [`RESOURCE_SERVERS`]'s write.
+pub const DRY_RUN_RESOURCE_SERVERS: &str = "/admin/v1/dry-run/resource-servers";
+/// The dry run of [`RESOURCE_SERVER`]'s write.
+pub const DRY_RUN_RESOURCE_SERVER: &str = "/admin/v1/dry-run/resource-servers/{rs}";
+/// The dry run of [`TENANT_ASSIGNMENTS`]'s write.
+pub const DRY_RUN_TENANT_ASSIGNMENTS: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/tenant-assignments";
+/// The dry run of [`TENANT_ASSIGNMENT`]'s write.
+pub const DRY_RUN_TENANT_ASSIGNMENT: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/tenant-assignments/{assignment}";
+/// The dry run of [`RESOURCE_ACTIONS`]'s write.
+pub const DRY_RUN_RESOURCE_ACTIONS: &str = "/admin/v1/dry-run/resource-servers/{rs}/actions";
+/// The dry run of [`RESOURCE_ACTION`]'s write.
+pub const DRY_RUN_RESOURCE_ACTION: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/actions/{action}";
+/// The dry run of [`CHECKER_IDENTITIES`]'s write.
+pub const DRY_RUN_CHECKER_IDENTITIES: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/checker-identities";
+/// The dry run of [`CHECKER_IDENTITY`]'s write.
+pub const DRY_RUN_CHECKER_IDENTITY: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/checker-identities/{checker}";
+/// The dry run of [`CHECKER_TENANTS`]'s write.
+pub const DRY_RUN_CHECKER_TENANTS: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/checker-identities/{checker}/tenants";
+/// The dry run of [`CHECKER_TENANT`]'s write.
+pub const DRY_RUN_CHECKER_TENANT: &str =
+    "/admin/v1/dry-run/resource-servers/{rs}/checker-identities/{checker}/tenants/{tenant}";
+/// The dry run of [`TENANTS`]'s write.
+pub const DRY_RUN_TENANTS: &str = "/admin/v1/dry-run/tenants";
+/// The dry run of [`TENANT`]'s write.
+pub const DRY_RUN_TENANT: &str = "/admin/v1/dry-run/tenants/{tenant}";
+/// The dry run of [`PRINCIPALS`]'s write.
+pub const DRY_RUN_PRINCIPALS: &str = "/admin/v1/dry-run/tenants/{tenant}/principals";
+/// The dry run of [`PRINCIPAL`]'s write.
+pub const DRY_RUN_PRINCIPAL: &str = "/admin/v1/dry-run/tenants/{tenant}/principals/{principal}";
+/// The dry run of [`SERVICES`]'s write.
+pub const DRY_RUN_SERVICES: &str = "/admin/v1/dry-run/tenants/{tenant}/services";
+/// The dry run of [`SERVICE`]'s write.
+pub const DRY_RUN_SERVICE: &str = "/admin/v1/dry-run/tenants/{tenant}/services/{service}";
+/// The dry run of [`SERVICE_AUDIENCES`]'s write.
+pub const DRY_RUN_SERVICE_AUDIENCES: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/services/{service}/audiences";
+/// The dry run of [`SERVICE_AUDIENCE`]'s write.
+pub const DRY_RUN_SERVICE_AUDIENCE: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/services/{service}/audiences/{rs}";
+/// The dry run of [`BINDINGS`]'s write.
+pub const DRY_RUN_BINDINGS: &str = "/admin/v1/dry-run/tenants/{tenant}/bindings";
+/// The dry run of [`BINDING`]'s two writes.
+pub const DRY_RUN_BINDING: &str = "/admin/v1/dry-run/tenants/{tenant}/bindings/{binding}";
+/// The dry run of [`GRANTS`]'s write.
+pub const DRY_RUN_GRANTS: &str = "/admin/v1/dry-run/tenants/{tenant}/grants";
+/// The dry run of [`GRANT`]'s two writes.
+pub const DRY_RUN_GRANT: &str = "/admin/v1/dry-run/tenants/{tenant}/grants/{grant}";
+/// The dry run of [`GRANT_BINDINGS`]'s write.
+pub const DRY_RUN_GRANT_BINDINGS: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/grants/{grant}/bindings";
+/// The dry run of [`GRANT_BINDING`]'s write.
+pub const DRY_RUN_GRANT_BINDING: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/grants/{grant}/bindings/{binding}";
+/// The dry run of [`GRANT_AUDIENCES`]'s write.
+pub const DRY_RUN_GRANT_AUDIENCES: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/grants/{grant}/audiences";
+/// The dry run of [`GRANT_AUDIENCE`]'s write.
+pub const DRY_RUN_GRANT_AUDIENCE: &str =
+    "/admin/v1/dry-run/tenants/{tenant}/grants/{grant}/audiences/{rs}";
+
+/// Every dry run route of [`admin_router`] (see the module docs, "Dry
+/// runs"): each write of [`ADMIN_WRITE_ROUTES`] but the approve, cancel and
+/// reject of an operation, at the same method, its path's `/admin/v1/`
+/// prefix `/admin/v1/dry-run/`. A table of its own: [`ADMIN_WRITE_ROUTES`]
+/// stays the writes'.
+pub const ADMIN_DRY_RUN_ROUTES: [(Method, &str); 43] = [
+    (Method::PATCH, DRY_RUN_INSTANCE_SECURITY_POLICY),
+    (Method::POST, DRY_RUN_KEYSETS),
+    (Method::PATCH, DRY_RUN_KEYSET),
+    (Method::POST, DRY_RUN_KEYSET_VERSIONS),
+    (Method::PATCH, DRY_RUN_KEYSET_VERSION),
+    (Method::POST, DRY_RUN_TRUST_SOURCES),
+    (Method::PATCH, DRY_RUN_TRUST_SOURCE),
+    (Method::POST, DRY_RUN_OPERATORS),
+    (Method::PATCH, DRY_RUN_OPERATOR),
+    (Method::POST, DRY_RUN_OPERATOR_CREDENTIALS),
+    (Method::PATCH, DRY_RUN_OPERATOR_CREDENTIAL),
+    (Method::POST, DRY_RUN_OPERATOR_ROLES),
+    (Method::PATCH, DRY_RUN_OPERATOR_ROLE),
+    (Method::POST, DRY_RUN_EGRESS_ALLOWLIST),
+    (Method::PATCH, DRY_RUN_EGRESS_ENTRY),
+    (Method::POST, DRY_RUN_RESOURCE_SERVERS),
+    (Method::PATCH, DRY_RUN_RESOURCE_SERVER),
+    (Method::POST, DRY_RUN_TENANT_ASSIGNMENTS),
+    (Method::PATCH, DRY_RUN_TENANT_ASSIGNMENT),
+    (Method::POST, DRY_RUN_RESOURCE_ACTIONS),
+    (Method::PATCH, DRY_RUN_RESOURCE_ACTION),
+    (Method::POST, DRY_RUN_CHECKER_IDENTITIES),
+    (Method::PATCH, DRY_RUN_CHECKER_IDENTITY),
+    (Method::POST, DRY_RUN_CHECKER_TENANTS),
+    (Method::DELETE, DRY_RUN_CHECKER_TENANT),
+    (Method::POST, DRY_RUN_TENANTS),
+    (Method::PATCH, DRY_RUN_TENANT),
+    (Method::POST, DRY_RUN_PRINCIPALS),
+    (Method::PATCH, DRY_RUN_PRINCIPAL),
+    (Method::POST, DRY_RUN_SERVICES),
+    (Method::PATCH, DRY_RUN_SERVICE),
+    (Method::POST, DRY_RUN_SERVICE_AUDIENCES),
+    (Method::DELETE, DRY_RUN_SERVICE_AUDIENCE),
+    (Method::POST, DRY_RUN_BINDINGS),
+    (Method::PATCH, DRY_RUN_BINDING),
+    (Method::DELETE, DRY_RUN_BINDING),
+    (Method::POST, DRY_RUN_GRANTS),
+    (Method::PATCH, DRY_RUN_GRANT),
+    (Method::DELETE, DRY_RUN_GRANT),
+    (Method::POST, DRY_RUN_GRANT_BINDINGS),
+    (Method::DELETE, DRY_RUN_GRANT_BINDING),
+    (Method::POST, DRY_RUN_GRANT_AUDIENCES),
+    (Method::DELETE, DRY_RUN_GRANT_AUDIENCE),
+];
+
 /// What the admin handlers share: the pool, the clock (a list's "open at
 /// now", a write's time), the ID generator of the writes, the allowed
 /// algorithm set of the keyset writes and approvals, and the
@@ -2561,12 +2779,12 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
 /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
 /// [`BINDING_READ_ROUTES`], [`GRANT_READ_ROUTES`] and
-/// [`ADMIN_WRITE_ROUTES`], so a route missing
+/// [`ADMIN_WRITE_ROUTES`] and [`ADMIN_DRY_RUN_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
-/// its own.
-fn registered() -> [Route; 88] {
-    [
+/// its own, and its dry run has the same.
+fn registered() -> Vec<Route> {
+    let mut routes = vec![
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
         read(TENANT_OPERATIONS, operations::list_tenant),
@@ -2601,88 +2819,164 @@ fn registered() -> [Route; 88] {
         ),
         write_post(TENANT_CANCEL, RouteClass::Write, approvals::cancel_tenant),
         write_post(TENANT_REJECT, RouteClass::Write, approvals::reject_tenant),
-        write_patch(INSTANCE_SECURITY_POLICY, RouteClass::Write, policy::toggle),
-        write_post(KEYSETS, RouteClass::Write, keyset_parents::create),
-        write_patch(KEYSET, RouteClass::Write, keyset_parents::update),
-        write_post(KEYSET_VERSIONS, RouteClass::KeysetCreate, keysets::create),
-        write_patch(KEYSET_VERSION, RouteClass::Write, keysets::update),
-        write_post(TRUST_SOURCES, RouteClass::Write, sources::create),
-        write_patch(TRUST_SOURCE, RouteClass::Write, sources::update),
         read(OPERATORS, operators::list_operators),
         read(OPERATOR, operators::read_operator),
         read(OPERATOR_CREDENTIALS, operators::list_credentials),
         read(OPERATOR_CREDENTIAL, operators::read_credential),
         read(OPERATOR_ROLES, operators::list_roles),
         read(OPERATOR_ROLE, operators::read_binding),
-        write_post(OPERATORS, RouteClass::Write, operators::enroll),
-        write_patch(OPERATOR, RouteClass::Write, operators::disable),
-        write_post(
-            OPERATOR_CREDENTIALS,
-            RouteClass::Write,
-            operators::add_credential,
-        ),
-        write_patch(OPERATOR_CREDENTIAL, RouteClass::Write, operators::revoke),
-        write_post(OPERATOR_ROLES, RouteClass::Write, operators::create_binding),
-        write_patch(OPERATOR_ROLE, RouteClass::Write, operators::update_binding),
         read(EGRESS_ALLOWLIST, egress::list),
         read(EGRESS_ENTRY, egress::read),
-        write_post(EGRESS_ALLOWLIST, RouteClass::Write, egress::create),
-        write_patch(EGRESS_ENTRY, RouteClass::Write, egress::update),
         read(TENANT_EGRESS_ALLOWLIST, egress::list_tenant),
         read(RESOURCE_SERVERS, resource_servers::list),
         read(RESOURCE_SERVER, resource_servers::read),
+        read(TENANT_ASSIGNMENTS, assignments::list),
+        read(TENANT_ASSIGNMENT, assignments::read),
+        read(RESOURCE_ACTIONS, actions::list),
+        read(RESOURCE_ACTION, actions::read),
+        read(CHECKER_IDENTITIES, checkers::list),
+        read(CHECKER_IDENTITY, checkers::read),
+        read(TENANTS, tenants::list),
+        read(TENANT, tenants::read),
+        read(PRINCIPALS, principals::list),
+        read(PRINCIPAL, principals::read),
+        read(SERVICES, services::list),
+        read(SERVICE, services::read),
+        read(BINDINGS, bindings::list),
+        read(BINDING, bindings::read),
+        read(GRANTS, grants::list),
+        read(GRANT, grants::read),
+    ];
+    routes.extend(runnable::<Commit>());
+    // The dry runs: the same writes run by `Dry`, each at its path of
+    // ADMIN_DRY_RUN_ROUTES, which lists them in the order of `runnable` (a
+    // unit test pins each to its write's method and path).
+    routes.extend(
+        runnable::<Dry>()
+            .into_iter()
+            .zip(ADMIN_DRY_RUN_ROUTES)
+            .map(|((_, _, class, methods), (method, path))| (method, path, class, methods)),
+    );
+    routes
+}
+
+/// Every write that has a dry run (each of [`ADMIN_WRITE_ROUTES`] but the
+/// approve, cancel and reject of an operation), in the order of
+/// [`ADMIN_DRY_RUN_ROUTES`], its handler run by `R`: [`Commit`] on its own
+/// path, [`Dry`] on its dry run's.
+fn runnable<R: Runner>() -> [Route; 43] {
+    [
+        write_patch(
+            INSTANCE_SECURITY_POLICY,
+            RouteClass::Write,
+            policy::toggle::<R>,
+        ),
+        write_post(KEYSETS, RouteClass::Write, keyset_parents::create::<R>),
+        write_patch(KEYSET, RouteClass::Write, keyset_parents::update::<R>),
+        write_post(
+            KEYSET_VERSIONS,
+            RouteClass::KeysetCreate,
+            keysets::create::<R>,
+        ),
+        write_patch(KEYSET_VERSION, RouteClass::Write, keysets::update::<R>),
+        write_post(TRUST_SOURCES, RouteClass::Write, sources::create::<R>),
+        write_patch(TRUST_SOURCE, RouteClass::Write, sources::update::<R>),
+        write_post(OPERATORS, RouteClass::Write, operators::enroll::<R>),
+        write_patch(OPERATOR, RouteClass::Write, operators::disable::<R>),
+        write_post(
+            OPERATOR_CREDENTIALS,
+            RouteClass::Write,
+            operators::add_credential::<R>,
+        ),
+        write_patch(
+            OPERATOR_CREDENTIAL,
+            RouteClass::Write,
+            operators::revoke::<R>,
+        ),
+        write_post(
+            OPERATOR_ROLES,
+            RouteClass::Write,
+            operators::create_binding::<R>,
+        ),
+        write_patch(
+            OPERATOR_ROLE,
+            RouteClass::Write,
+            operators::update_binding::<R>,
+        ),
+        write_post(EGRESS_ALLOWLIST, RouteClass::Write, egress::create::<R>),
+        write_patch(EGRESS_ENTRY, RouteClass::Write, egress::update::<R>),
         write_post(
             RESOURCE_SERVERS,
             RouteClass::Write,
-            resource_servers::create,
+            resource_servers::create::<R>,
         ),
-        write_patch(RESOURCE_SERVER, RouteClass::Write, resource_servers::update),
-        read(TENANT_ASSIGNMENTS, assignments::list),
-        read(TENANT_ASSIGNMENT, assignments::read),
-        write_post(TENANT_ASSIGNMENTS, RouteClass::Write, assignments::create),
-        write_patch(TENANT_ASSIGNMENT, RouteClass::Write, assignments::update),
-        read(RESOURCE_ACTIONS, actions::list),
-        read(RESOURCE_ACTION, actions::read),
-        write_post(RESOURCE_ACTIONS, RouteClass::Write, actions::create),
-        write_patch(RESOURCE_ACTION, RouteClass::Write, actions::update),
-        read(CHECKER_IDENTITIES, checkers::list),
-        read(CHECKER_IDENTITY, checkers::read),
-        write_post(CHECKER_IDENTITIES, RouteClass::Write, checkers::create),
-        write_patch(CHECKER_IDENTITY, RouteClass::Write, checkers::update),
-        write_post(CHECKER_TENANTS, RouteClass::Write, checkers::add_tenant),
-        write_delete(CHECKER_TENANT, RouteClass::Write, checkers::remove_tenant),
-        read(TENANTS, tenants::list),
-        read(TENANT, tenants::read),
-        write_post(TENANTS, RouteClass::Write, tenants::create),
-        write_patch(TENANT, RouteClass::Write, tenants::update),
-        read(PRINCIPALS, principals::list),
-        read(PRINCIPAL, principals::read),
-        write_post(PRINCIPALS, RouteClass::Write, principals::create),
-        write_patch(PRINCIPAL, RouteClass::Write, principals::update),
-        read(SERVICES, services::list),
-        read(SERVICE, services::read),
-        write_post(SERVICES, RouteClass::Write, services::create),
-        write_patch(SERVICE, RouteClass::Write, services::update),
-        write_post(SERVICE_AUDIENCES, RouteClass::Write, services::add_audience),
+        write_patch(
+            RESOURCE_SERVER,
+            RouteClass::Write,
+            resource_servers::update::<R>,
+        ),
+        write_post(
+            TENANT_ASSIGNMENTS,
+            RouteClass::Write,
+            assignments::create::<R>,
+        ),
+        write_patch(
+            TENANT_ASSIGNMENT,
+            RouteClass::Write,
+            assignments::update::<R>,
+        ),
+        write_post(RESOURCE_ACTIONS, RouteClass::Write, actions::create::<R>),
+        write_patch(RESOURCE_ACTION, RouteClass::Write, actions::update::<R>),
+        write_post(CHECKER_IDENTITIES, RouteClass::Write, checkers::create::<R>),
+        write_patch(CHECKER_IDENTITY, RouteClass::Write, checkers::update::<R>),
+        write_post(
+            CHECKER_TENANTS,
+            RouteClass::Write,
+            checkers::add_tenant::<R>,
+        ),
+        write_delete(
+            CHECKER_TENANT,
+            RouteClass::Write,
+            checkers::remove_tenant::<R>,
+        ),
+        write_post(TENANTS, RouteClass::Write, tenants::create::<R>),
+        write_patch(TENANT, RouteClass::Write, tenants::update::<R>),
+        write_post(PRINCIPALS, RouteClass::Write, principals::create::<R>),
+        write_patch(PRINCIPAL, RouteClass::Write, principals::update::<R>),
+        write_post(SERVICES, RouteClass::Write, services::create::<R>),
+        write_patch(SERVICE, RouteClass::Write, services::update::<R>),
+        write_post(
+            SERVICE_AUDIENCES,
+            RouteClass::Write,
+            services::add_audience::<R>,
+        ),
         write_delete(
             SERVICE_AUDIENCE,
             RouteClass::Write,
-            services::remove_audience,
+            services::remove_audience::<R>,
         ),
-        read(BINDINGS, bindings::list),
-        read(BINDING, bindings::read),
-        write_post(BINDINGS, RouteClass::Write, bindings::create),
-        write_patch(BINDING, RouteClass::Write, bindings::update),
-        write_delete(BINDING, RouteClass::Write, bindings::delete),
-        read(GRANTS, grants::list),
-        read(GRANT, grants::read),
-        write_post(GRANTS, RouteClass::Write, grants::create),
-        write_patch(GRANT, RouteClass::Write, grants::update),
-        write_delete(GRANT, RouteClass::Write, grants::delete),
-        write_post(GRANT_BINDINGS, RouteClass::Write, grants::add_binding),
-        write_delete(GRANT_BINDING, RouteClass::Write, grants::remove_binding),
-        write_post(GRANT_AUDIENCES, RouteClass::Write, grants::add_audience),
-        write_delete(GRANT_AUDIENCE, RouteClass::Write, grants::remove_audience),
+        write_post(BINDINGS, RouteClass::Write, bindings::create::<R>),
+        write_patch(BINDING, RouteClass::Write, bindings::update::<R>),
+        write_delete(BINDING, RouteClass::Write, bindings::delete::<R>),
+        write_post(GRANTS, RouteClass::Write, grants::create::<R>),
+        write_patch(GRANT, RouteClass::Write, grants::update::<R>),
+        write_delete(GRANT, RouteClass::Write, grants::delete::<R>),
+        write_post(GRANT_BINDINGS, RouteClass::Write, grants::add_binding::<R>),
+        write_delete(
+            GRANT_BINDING,
+            RouteClass::Write,
+            grants::remove_binding::<R>,
+        ),
+        write_post(
+            GRANT_AUDIENCES,
+            RouteClass::Write,
+            grants::add_audience::<R>,
+        ),
+        write_delete(
+            GRANT_AUDIENCE,
+            RouteClass::Write,
+            grants::remove_audience::<R>,
+        ),
     ]
 }
 
@@ -2865,7 +3159,7 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the eighteen tables,
+    /// The router registers exactly the routes of the nineteen tables,
     /// each once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
     /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
     /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
@@ -2875,11 +3169,12 @@ mod tests {
     /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
     /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
     /// [`BINDING_READ_ROUTES`] and [`GRANT_READ_ROUTES`] on `GET` and every
-    /// write of [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else.
-    /// The table-driven tests (`write::tests`) prove every listed route 401
-    /// without a peer; this one leaves no route outside them.
+    /// write of [`ADMIN_WRITE_ROUTES`] and [`ADMIN_DRY_RUN_ROUTES`] on its
+    /// one method, and nothing else. The table-driven tests
+    /// (`write::tests`) prove every listed route 401 without a peer; this
+    /// one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_eighteen_tables() {
+    fn the_router_registers_exactly_the_nineteen_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
@@ -2901,6 +3196,7 @@ mod tests {
                 .chain(GRANT_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
+                .chain(ADMIN_DRY_RUN_ROUTES)
                 .collect(),
         );
         let registered = sorted(
@@ -2918,11 +3214,52 @@ mod tests {
         drop(routes());
     }
 
+    /// Each dry run route is its write's: the same method, and the write's
+    /// path with `/admin/v1/dry-run/` for `/admin/v1/`; the writes that
+    /// have none are the approve, cancel and reject of an operation. The
+    /// order is [`runnable`]'s, which registers each dry run with its
+    /// write's handler and class.
+    #[test]
+    fn each_dry_run_is_its_writes() {
+        let operations = [
+            INSTANCE_APPROVE,
+            INSTANCE_CANCEL,
+            INSTANCE_REJECT,
+            TENANT_APPROVE,
+            TENANT_CANCEL,
+            TENANT_REJECT,
+        ];
+        let writes: Vec<(Method, String)> = ADMIN_WRITE_ROUTES
+            .into_iter()
+            .filter(|(_, path)| !operations.contains(path))
+            .map(|(method, path)| {
+                let rest = path.strip_prefix("/admin/v1/").unwrap();
+                (method, format!("/admin/v1/dry-run/{rest}"))
+            })
+            .collect();
+        let dry: Vec<(Method, String)> = ADMIN_DRY_RUN_ROUTES
+            .into_iter()
+            .map(|(method, path)| (method, path.to_owned()))
+            .collect();
+        assert_eq!(dry, writes);
+        let committed: Vec<(Method, String)> = runnable::<Commit>()
+            .into_iter()
+            .map(|(method, path, _, _)| {
+                let rest = path.strip_prefix("/admin/v1/").unwrap();
+                (method, format!("/admin/v1/dry-run/{rest}"))
+            })
+            .collect();
+        assert_eq!(committed, dry);
+        let classes = |routes: [Route; 43]| routes.map(|(_, _, class, _)| class);
+        assert_eq!(classes(runnable::<Commit>()), classes(runnable::<Dry>()));
+    }
+
     /// Each route, read or write, with its parameters filled in, and other
     /// `/admin` paths.
     fn admin_paths() -> Vec<String> {
         let mut paths = read_paths();
         paths.extend(ADMIN_WRITE_ROUTES.map(|(_, route)| filled(route)));
+        paths.extend(ADMIN_DRY_RUN_ROUTES.map(|(_, route)| filled(route)));
         paths.extend(
             [
                 "/admin",
@@ -3683,7 +4020,7 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the eighteen route tables
+        // The paths probed are exactly those of the nineteen route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
@@ -3705,6 +4042,7 @@ mod tests {
             .chain(&GRANT_READ_ROUTES)
             .copied()
             .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
+            .chain(ADMIN_DRY_RUN_ROUTES.iter().map(|(_, route)| *route))
             .map(filled)
             .collect();
         let probed_paths: std::collections::BTreeSet<String> =

@@ -37,7 +37,9 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status};
 use super::objects::ActionObject;
 use super::operations::{ListParams, end_read, list_query, store};
@@ -45,7 +47,9 @@ use super::operators::{admin_request, security_admin_read};
 use super::page_body::{trim, unwritable};
 use super::resource_servers::parent;
 use super::sources::stored_list;
-use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, Written, no_acknowledgement, no_nul, parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action};
 use crate::ids::IdKind;
@@ -106,6 +110,8 @@ pub(super) struct UpdateBody {
     expected_revision: i64,
 }
 
+no_acknowledgement!(CreateBody, UpdateBody);
+
 impl UpdateBody {
     /// The changes and the expected revision.
     fn into_changes(self) -> (ResourceActionChanges, i64) {
@@ -149,16 +155,23 @@ const NO_IDS: [IdKind; 0] = [];
 
 /// `POST /admin/v1/resource-servers/{rs}/actions`: the create of an action
 /// of `{rs}`, 201 with the action. Never gated.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<ActionObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ActionObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(server_id) = parameter(path)?;
     no_nul([server_id.as_str()])?;
+    let server = server_id.clone();
+    let preview = Preview::create(move |action: &ActionObject| {
+        vec![Target::Action {
+            server,
+            action: action.id().to_owned(),
+        }]
+    });
     let new = body.into_create(server_id);
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -179,16 +192,21 @@ pub(super) async fn create(
 /// replace ([`update_resource_action`]; `resource_action.update`, or
 /// `.enable` or `.disable` when only the status changes), 200 with the
 /// action at its new revision. Never gated.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<UpdateBody>,
-) -> Result<Written<ActionObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<UpdateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ActionObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((server_id, action_id)) = parameter(path)?;
     no_nul([server_id.as_str(), action_id.as_str()])?;
     let (changes, expected_revision) = body.into_changes();
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let target = Target::Action {
+        server: server_id.clone(),
+        action: action_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -272,19 +290,25 @@ pub(super) async fn read(
     let Path((server_id, action_id)) = parameter(path)?;
     no_nul([server_id.as_str(), action_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
-    check_server_child(
-        &mut *transaction,
-        ServerChild::Action,
-        &server_id,
-        &action_id,
-    )
-    .await
-    .map_err(store)?;
-    let row = get_resource_action(&mut *transaction, &action_id)
+    let action = object(&mut transaction, &server_id, &action_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(action))
+}
+
+/// The action as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    server_id: &str,
+    action_id: &str,
+) -> Result<ActionObject, AdminHttpError> {
+    check_server_child(&mut *connection, ServerChild::Action, server_id, action_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(ActionObject::from(row)))
+    let row = get_resource_action(&mut *connection, action_id)
+        .await
+        .map_err(store)?;
+    Ok(ActionObject::from(row))
 }
 
 #[cfg(test)]
@@ -298,11 +322,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::{ResourceAction, Status};
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")

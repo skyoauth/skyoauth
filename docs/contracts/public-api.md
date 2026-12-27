@@ -1007,7 +1007,7 @@ codes and their statuses are the admin wire error catalogue's,
     is never refused for the grant's size (S10a-9).
 - **API-164** A dry run answers what a write would do and keeps nothing
   (T13.3; `docs/proposals/dry-run-and-diff.md`; lead rulings,
-  2026-12-27). Not yet served. Every write route the service serves (a
+  2026-12-27). Every write route the service serves (a
   row of section 7.1 that it does not serve has none), but the approve,
   cancel and reject of an operation, has its dry run at the same method
   on its path with `/admin/v1/` replaced by `/admin/v1/dry-run/`. A dry
@@ -1023,15 +1023,43 @@ codes and their statuses are the admin wire error catalogue's,
   and holds `dry_run: true`, so that it cannot be taken for an applied
   write; `mode`, one of `success`, `success_widening`,
   `success_single_actor` and `pending`; and `acknowledgement_required`,
-  whether the write would be refused without `acknowledge_widening`. For
+  whether the write would be refused without `acknowledge_widening`: for
+  the policy toggle, exactly when it sets `widening_second_approver` to
+  `false` (API-156), whether applied or pending; for every other write,
+  exactly when `mode` is not `success`. For
   `pending` it also holds `operation`, with exactly `tenant_id`, `kind`,
   `expected_revision`, `expires_at` and `plan` as the operation reads
   render them (no `id` and no `request_digest`, which a real request
   generates anew), and `generated`, the plan's members shown as `null`,
   each a dotted path. A clean dry run is no promise: the write, and the
   approve of a pending one, check again, and some database constraints are
-  checked only at the approve. The members of the other modes' answers are
-  defined with their implementation.
+  checked only at the approve. For the other modes it holds exactly
+  `dry_run`, `mode`, `acknowledgement_required`, `events`, `changes`,
+  `not_shown` and `generated`. `events`
+  are the actions of the audit events the write would append, in order.
+  `changes` lists each object the write would change as its `GET`
+  renders it, read with that `GET`'s authorization in the write's
+  transaction: `kind`, `id`, `before` and `after`. A create has `before`
+  `null` and all its members in `after`, a delete the reverse, and an
+  update shows in both only the members that change, a set whole; the
+  members an object shows from rows its revision does not cover (a
+  tenant's two policy mirrors, and the policy's `single_actor_mode`,
+  `audit_sink_config_digest` and `audit_sink_validated_at`) are never
+  shown as changed. An
+  operator enroll changes the operator and its credential, a service
+  create the service principal and the service identity, and a set
+  addition or removal the set's owner. `not_shown` names the members of
+  the request that the write takes and no object renders: `public_jwks`
+  of a keyset version create, and `public_key_der` of an operator
+  enroll, a credential add, a checker create and a checker update that
+  rotates the key. `generated` lists, as dotted paths, the
+  members shown as `null` for an ID the dry run generated, the `id` of a
+  created object's change included. If the object read before the write
+  is not the row the write changed (not of the revision the request
+  expected; for an operator disable, not enabled; for a credential
+  revocation, already revoked), the answer is 503 `auth_unavailable`
+  with `Retry-After`; so is an object that read did not find and the
+  write did. The write's own refusal is answered first.
 
 ### 7.2 Approval boundaries
 

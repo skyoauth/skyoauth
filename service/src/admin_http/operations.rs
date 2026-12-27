@@ -150,13 +150,15 @@ struct PreviewedOperation {
 impl OperationBody {
     /// The preview of this operation, which a dry run read before it was
     /// rolled back: each string of the plan that is one of `ids`, the IDs the
-    /// run generated, becomes `null`. A plan that cannot be read back or
-    /// written again is a server error.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the T13.3 dry-run routes")
-    )]
-    pub(super) fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError> {
+    /// run generated, becomes `null`. `acknowledgement_required` is the
+    /// handler's: whether the write is refused without
+    /// `acknowledge_widening`. A plan that cannot be read back or written
+    /// again is a server error.
+    pub(super) fn preview(
+        self,
+        ids: &[String],
+        acknowledgement_required: bool,
+    ) -> Result<PendingPreview, RegistryError> {
         let unreadable = || {
             RegistryError::Other(sqlx::Error::Decode(
                 "the previewed operation's plan has no canonical text".into(),
@@ -171,7 +173,7 @@ impl OperationBody {
         Ok(PendingPreview {
             dry_run: true,
             mode: "pending",
-            acknowledgement_required: true,
+            acknowledgement_required,
             operation: PreviewedOperation {
                 tenant_id: self.tenant_id,
                 kind: self.kind,
@@ -185,8 +187,14 @@ impl OperationBody {
 }
 
 /// Replaces every string of `value` (at `path`) that is one of `ids` with
-/// `null`, and records its path in `replaced`.
-fn without_ids(value: &mut Value, path: &str, ids: &[String], replaced: &mut Vec<String>) {
+/// `null`, and records its path in `replaced` (a pending operation's plan
+/// here, an applied write's changes in `dry_run`).
+pub(super) fn without_ids(
+    value: &mut Value,
+    path: &str,
+    ids: &[String],
+    replaced: &mut Vec<String>,
+) {
     match value {
         Value::String(text) if ids.contains(text) => {
             *value = Value::Null;
@@ -432,21 +440,35 @@ pub(super) async fn read_as_one_of(
     // The anchor (in `bounded_read`) before the binding, which could answer
     // 200 or 403.
     let mut transaction = bounded_read(state, peer).await?;
+    authorized(&mut transaction, peer.public_identity(), roles).await?;
+    Ok(transaction)
+}
+
+/// [`read_as_one_of`]'s authorization, on `connection`: the bindings of
+/// `public_identity` in the order given, the first hit ending the lookup,
+/// then 401 for a credential that authenticates no one and 403 for a usable
+/// one with none of them. A dry run (`dry_run`) authorizes the reads of the
+/// rows it shows with it, in the write's transaction.
+pub(super) async fn authorized(
+    connection: &mut PgConnection,
+    public_identity: &str,
+    roles: &[(OperatorScope<'_>, AdminRole)],
+) -> Result<(), AdminHttpError> {
     for (scope, role) in roles {
         let request = OperatorRequest {
-            public_identity: peer.public_identity(),
+            public_identity,
             scope: *scope,
             role: *role,
         };
-        if authorize_operator(&mut *transaction, &request)
+        if authorize_operator(&mut *connection, &request)
             .await
             .map_err(store)?
             .is_some()
         {
-            return Ok(transaction);
+            return Ok(());
         }
     }
-    Err(refusal(&mut transaction, peer).await)
+    Err(refusal(connection, public_identity).await)
 }
 
 /// The transaction of the instance-identity read (`identity`), as
@@ -469,18 +491,15 @@ pub(super) async fn read_as_any_binding(
     {
         return Ok(transaction);
     }
-    Err(refusal(&mut transaction, peer).await)
+    Err(refusal(&mut transaction, peer.public_identity()).await)
 }
 
 /// The answer to a caller the read's authorization refused, in the read's
 /// transaction: 403 for a usable credential, 401 for one that
 /// authenticates no one ([`authenticate_operator`]); a store failure maps
 /// as [`store`] maps it.
-async fn refusal(
-    transaction: &mut Transaction<'static, Postgres>,
-    peer: &AdminPeer,
-) -> AdminHttpError {
-    match authenticate_operator(&mut **transaction, peer.public_identity()).await {
+async fn refusal(connection: &mut PgConnection, public_identity: &str) -> AdminHttpError {
+    match authenticate_operator(&mut *connection, public_identity).await {
         Ok(true) => AdminHttpError::FORBIDDEN,
         Ok(false) => AdminHttpError::UNAUTHENTICATED,
         Err(err) => store(err),
@@ -688,7 +707,7 @@ mod tests {
         )
         .into();
         let ids = ["bnd_new".to_owned(), "evt_1".to_owned()];
-        let preview = serde_json::to_value(operation.preview(&ids).unwrap()).unwrap();
+        let preview = serde_json::to_value(operation.preview(&ids, true).unwrap()).unwrap();
         assert_eq!(
             preview,
             serde_json::json!({
@@ -708,6 +727,12 @@ mod tests {
                 "generated": ["binding_id", "list.1", "object.id"],
             })
         );
+        // The handler says whether the write needs the acknowledgement (a
+        // policy toggle to `true` does not).
+        let mut operation = page_operation(0, 0);
+        operation.plan = r#"{"widening_second_approver":true}"#.into();
+        let preview = operation.preview(&ids, false).unwrap();
+        assert!(!preview.acknowledgement_required);
     }
 
     /// The size bound of a pending operation measures the operation as this

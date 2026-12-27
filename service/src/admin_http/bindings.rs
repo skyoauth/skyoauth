@@ -49,8 +49,9 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::PrincipalBindingObject;
 use super::operations::{ListParams, OperationBody, end_read, list_query, store};
@@ -58,7 +59,9 @@ use super::operators::{admin_request, gated_in};
 use super::page_body::{trim, unwritable};
 use super::principals::parent;
 use super::sources::{DisableBody, PatchBody, stored};
-use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, Written, acknowledgement, no_nul, parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, Audited, BindingCreate, create_principal_binding, delete_principal_binding,
@@ -156,6 +159,16 @@ pub(super) struct DeleteBody {
     acknowledge_widening: bool,
 }
 
+acknowledgement!(CreateBody, UpdateBody, DeleteBody);
+
+/// The binding of a path, the object its update and delete change.
+fn binding(tenant_id: &str, binding_id: &str) -> Target {
+    Target::Binding {
+        tenant: tenant_id.to_owned(),
+        binding: binding_id.to_owned(),
+    }
+}
+
 /// One page of a tenant's bindings: each the object a write answers, and
 /// the cursor of the next page (the last ID) when one follows the last one
 /// listed, else `null`. As for the tenant list, a full page with nothing
@@ -205,16 +218,20 @@ async fn written(
 /// 201 with the binding at revision 1 when it applied, 202 with the pending
 /// `principal_binding_create` operation otherwise. Every create is
 /// widening, a disabled one included.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<PrincipalBindingObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<PrincipalBindingObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     let (new, acknowledge_widening) = body.into_create();
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let tenant = tenant_id.clone();
+    let preview = Preview::create(move |created: &PrincipalBindingObject| {
+        vec![binding(&tenant, created.id())]
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(transaction, call.public_identity, &tenant_id, None).await?;
             let request = admin_request(&call);
@@ -243,15 +260,20 @@ pub(super) async fn create(
 /// other replace, an enable and a write that leaves an enabled binding as it
 /// is included, is widening: 200 applied or 202 with the pending
 /// `principal_binding_update` operation.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<PatchBody<UpdateBody>>,
-) -> Result<Written<PrincipalBindingObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody<UpdateBody>, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<PrincipalBindingObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, binding_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), binding_id.as_str()])?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let expected_revision = match &body {
+        PatchBody::Disable(body) => body.expected_revision,
+        PatchBody::Replace(body) => body.expected_revision,
+    };
+    let preview = Preview::update(binding(&tenant_id, &binding_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Binding, binding_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -295,19 +317,20 @@ pub(super) async fn update(
 /// `principal_binding.delete`), widening: 200 with the binding as it was at
 /// the expected revision when it applied (a delete makes no revision), 202
 /// with the pending `principal_binding_delete` operation otherwise.
-pub(super) async fn delete(
+pub(super) async fn delete<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<DeleteBody>,
-) -> Result<Written<PrincipalBindingObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<DeleteBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<PrincipalBindingObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, binding_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), binding_id.as_str()])?;
     let DeleteBody {
         expected_revision,
         acknowledge_widening,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::delete(binding(&tenant_id, &binding_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Binding, binding_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -392,19 +415,30 @@ pub(super) async fn read(
     let Path((tenant_id, binding_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), binding_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    let binding = object(&mut transaction, &tenant_id, &binding_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(binding))
+}
+
+/// The binding `binding_id` of `tenant_id` as its read answers it, 404 when
+/// the tenant has no such binding.
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    binding_id: &str,
+) -> Result<PrincipalBindingObject, AdminHttpError> {
     check_tenant_child(
-        &mut *transaction,
+        &mut *connection,
         TenantChild::Binding,
-        &tenant_id,
-        &binding_id,
+        tenant_id,
+        binding_id,
     )
     .await
     .map_err(store)?;
-    let row = get_principal_binding(&mut *transaction, &tenant_id, &binding_id)
+    let row = get_principal_binding(&mut *connection, tenant_id, binding_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(PrincipalBindingObject::from(row)))
+    Ok(PrincipalBindingObject::from(row))
 }
 
 #[cfg(test)]

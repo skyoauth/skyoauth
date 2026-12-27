@@ -44,14 +44,15 @@ use axum::{
 use serde::de::{self, Deserializer, Unexpected};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::objects::KeysetVersionObject;
 use super::operations::{ListParams, OperationBody, end_read, list_query, read_as, store};
 use super::page_body::{trim, unwritable};
 use super::write::{
-    AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
-    required, run_write,
+    AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Runner, WRITE_BODY_LIMIT, Written, acknowledgement,
+    authenticate, failed, no_nul, parameter, required,
 };
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
@@ -139,6 +140,8 @@ pub(super) struct StatusBody {
     #[serde(default)]
     acknowledge_widening: bool,
 }
+
+acknowledgement!(CreateBody, StatusBody);
 
 /// A submitted time: whole microseconds since the Unix epoch, within the
 /// range the registry stores ([`EARLIEST_MICROSECONDS`] to
@@ -278,12 +281,12 @@ async fn on_the_path<T>(
 /// `POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: 201 with
 /// the version when the create applied, 202 with the pending operation when
 /// it needs a second approver.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<CreateBody, KEYSET_UPLOAD_BODY_LIMIT>,
-) -> Result<Written<KeysetVersionObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, KEYSET_UPLOAD_BODY_LIMIT, R>,
+) -> Result<R::Answer<KeysetVersionObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, keyset_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), keyset_id.as_str()])?;
     let CreateBody {
@@ -307,7 +310,18 @@ pub(super) async fn create(
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    // The upload's keys are what the version's fingerprint names; no read
+    // answers them.
+    let (tenant, keyset) = (tenant_id.clone(), keyset_id.clone());
+    let preview = Preview::create(move |version: &KeysetVersionObject| {
+        vec![Target::KeysetVersion {
+            tenant,
+            keyset,
+            version: version.id().to_owned(),
+        }]
+    })
+    .not_shown(&["public_jwks"]);
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [version_id, operation_id, event_id, flagged_event_id] = &call.ids;
             let submission = Submission {
@@ -344,12 +358,12 @@ pub(super) async fn create(
 /// `PATCH /admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}`:
 /// `"enabled"` is the gated enable (200 applied, 202 pending), `"disabled"`
 /// the disable, never gated (200).
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String, String)>, PathRejection>,
-    write: AdminWrite<StatusBody>,
-) -> Result<Written<KeysetVersionObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<StatusBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<KeysetVersionObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, keyset_id, version_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), keyset_id.as_str(), version_id.as_str()])?;
     let StatusBody {
@@ -357,6 +371,12 @@ pub(super) async fn update(
         expected_revision,
         acknowledge_widening,
     } = body;
+    let target = Target::KeysetVersion {
+        tenant: tenant_id.clone(),
+        keyset: keyset_id.clone(),
+        version: version_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
     match status {
         WireStatus::Enabled => {
             // The last ID is the flagged-use event's, as for a create.
@@ -365,7 +385,7 @@ pub(super) async fn update(
                 IdKind::AuditEvent,
                 IdKind::AuditEvent,
             ];
-            run_write(&state, &peer, kinds, |transaction, call| {
+            R::run(&state, &peer, kinds, preview, |transaction, call| {
                 Box::pin(async move {
                     let [operation_id, event_id, flagged_event_id] = &call.ids;
                     let submission = Submission {
@@ -391,7 +411,8 @@ pub(super) async fn update(
             .await
         }
         WireStatus::Disabled => {
-            run_write(&state, &peer, [IdKind::AuditEvent], |transaction, call| {
+            let kinds = [IdKind::AuditEvent];
+            R::run(&state, &peer, kinds, preview, |transaction, call| {
                 Box::pin(async move {
                     let [event_id] = &call.ids;
                     let audit = KeysetAudit {
@@ -473,22 +494,24 @@ fn trimmed(
 /// The transaction of the versions read (see the module docs), and of the
 /// trust sources reads (`sources`), once the caller holds an enabled
 /// `trust_admin` binding on `tenant_id` in it: 401 or 403 before any row of
-/// the tenant is read, as [`read_as`] says (403 on a tenant that does not
-/// exist too: no binding names one). The tenant's status is not read: a
-/// disabled tenant's versions and sources stay readable, as its versions'
-/// and sources' disable stays allowed (inferred: a read narrows nothing).
+/// the tenant is read, as [`read_as`](super::operations::read_as) says
+/// (403 on a tenant that does not exist too: no binding names one). The
+/// tenant's status is not read: a disabled tenant's versions and sources
+/// stay readable, as its versions' and sources' disable stays allowed
+/// (inferred: a read narrows nothing).
 pub(super) async fn trust_admin_read(
     state: &AdminState,
     peer: &AdminPeer,
     tenant_id: &str,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    read_as(
-        state,
-        peer,
-        OperatorScope::Tenant(tenant_id),
-        AdminRole::TrustAdmin,
-    )
-    .await
+    let [(scope, role)] = trust_admin(tenant_id);
+    read_as(state, peer, scope, role).await
+}
+
+/// The read class of [`trust_admin_read`]: the `trust_admin` of
+/// `tenant_id`.
+pub(super) fn trust_admin(tenant_id: &str) -> [(OperatorScope<'_>, AdminRole); 1] {
+    [(OperatorScope::Tenant(tenant_id), AdminRole::TrustAdmin)]
 }
 
 /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: one page of
@@ -551,15 +574,27 @@ pub(super) async fn read(
     let Path((tenant_id, keyset_id, version_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), keyset_id.as_str(), version_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
-    get_trust_keyset(&mut *transaction, &tenant_id, &keyset_id)
-        .await
-        .map_err(store)?;
-    let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());
-    let summary = get_trust_keyset_version_summary(&mut *transaction, ids)
-        .await
-        .map_err(store)?;
+    let version = object(&mut transaction, &tenant_id, &keyset_id, &version_id).await?;
     end_read(transaction).await?;
-    Ok(Json(KeysetVersionObject::try_from(summary).map_err(store)?))
+    Ok(Json(version))
+}
+
+/// The version as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    keyset_id: &str,
+    version_id: &str,
+) -> Result<KeysetVersionObject, AdminHttpError> {
+    get_trust_keyset(&mut *connection, tenant_id, keyset_id)
+        .await
+        .map_err(store)?;
+    let ids = (tenant_id, keyset_id, version_id);
+    let summary = get_trust_keyset_version_summary(&mut *connection, ids)
+        .await
+        .map_err(store)?;
+    KeysetVersionObject::try_from(summary).map_err(store)
 }
 
 #[cfg(test)]
@@ -573,12 +608,12 @@ mod tests {
 
     use super::*;
     use crate::admin_http::AdminPeer;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::TrustKeysetVersionSummary;
 
     /// `body` as the request layer reads a write body with the bound
     /// `LIMIT` (with a peer).
-    async fn parse<T: DeserializeOwned + Send, const LIMIT: usize>(
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send, const LIMIT: usize>(
         body: &str,
     ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()

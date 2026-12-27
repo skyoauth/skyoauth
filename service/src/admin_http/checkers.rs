@@ -43,14 +43,19 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status};
 use super::objects::CheckerObject;
 use super::operations::{ListParams, end_read, list_query, store};
 use super::operators::{admin_request, der, security_admin_read};
 use super::page_body::{trim, unwritable};
 use super::resource_servers::parent;
-use super::write::{AdminWrite, RemoveBody, Written, no_nul, parameter, required, run_write};
+use super::write::{
+    AdminWrite, RemoveBody, Runner, WRITE_BODY_LIMIT, Written, no_acknowledgement, no_nul,
+    parameter, required,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, CheckerChanges, CheckerCreate, add_resource_server_checker_tenant,
@@ -143,6 +148,8 @@ pub(super) struct TenantBody {
     expected_revision: i64,
 }
 
+no_acknowledgement!(CreateBody, UpdateBody, TenantBody);
+
 /// One page of a resource server's checkers: each the object a write
 /// answers, and the cursor of the next page (the last ID) when a checker of
 /// that resource server follows the last one listed, else `null`. As for
@@ -171,19 +178,38 @@ const PAGE_ENVELOPE: usize = 33;
 /// No ID of the route's own (see the module docs).
 const NO_IDS: [IdKind; 0] = [];
 
+/// The checker of a path, the object every update of it changes (its tenant
+/// set's included).
+fn checker(server_id: &str, checker_id: &str) -> Target {
+    Target::Checker {
+        server: server_id.to_owned(),
+        checker: checker_id.to_owned(),
+    }
+}
+
 /// `POST /admin/v1/resource-servers/{rs}/checker-identities`: the create of
 /// a checker of `{rs}`, with an empty tenant set, 201 with the checker.
 /// Never gated.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<CheckerObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<CheckerObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(server_id) = parameter(path)?;
     no_nul([server_id.as_str()])?;
+    let server = server_id.clone();
+    let preview = Preview::create(move |checker: &CheckerObject| {
+        vec![Target::Checker {
+            server,
+            checker: checker.id().to_owned(),
+        }]
+    })
+    // The key itself is in no read: the checker shows its identity and
+    // algorithm.
+    .not_shown(&["public_key_der"]);
     let new = body.into_create(server_id);
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -205,16 +231,24 @@ pub(super) async fn create(
 /// `resource_server_checker.update`, or `.enable` or `.disable` when only
 /// the status changes), 200 with the checker at its new revision, its
 /// tenant set unchanged. Never gated.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<UpdateBody>,
-) -> Result<Written<CheckerObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<UpdateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<CheckerObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((server_id, checker_id)) = parameter(path)?;
     no_nul([server_id.as_str(), checker_id.as_str()])?;
+    // A rotation's key itself is in no read, as at the create.
+    let not_shown: &'static [&'static str] = if body.public_key_der.is_some() {
+        &["public_key_der"]
+    } else {
+        &[]
+    };
     let (changes, expected_revision) = body.into_changes();
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview =
+        Preview::update(checker(&server_id, &checker_id), expected_revision).not_shown(not_shown);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -242,19 +276,20 @@ pub(super) async fn update(
 /// the addition of `tenant_id` to the checker's tenant set
 /// ([`add_resource_server_checker_tenant`], `resource_server_checker.update`),
 /// 200 with the checker at its new revision. Never gated.
-pub(super) async fn add_tenant(
+pub(super) async fn add_tenant<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<TenantBody>,
-) -> Result<Written<CheckerObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<TenantBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<CheckerObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((server_id, checker_id)) = parameter(path)?;
     no_nul([server_id.as_str(), checker_id.as_str()])?;
     let TenantBody {
         tenant_id,
         expected_revision,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(checker(&server_id, &checker_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -283,16 +318,17 @@ pub(super) async fn add_tenant(
 /// ([`remove_resource_server_checker_tenant`],
 /// `resource_server_checker.update`), 200 with the checker at its new
 /// revision; it narrows, so it applies in a disabled tenant. Never gated.
-pub(super) async fn remove_tenant(
+pub(super) async fn remove_tenant<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String, String)>, PathRejection>,
-    write: AdminWrite<RemoveBody>,
-) -> Result<Written<CheckerObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<RemoveBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<CheckerObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((server_id, checker_id, tenant_id)) = parameter(path)?;
     no_nul([server_id.as_str(), checker_id.as_str(), tenant_id.as_str()])?;
     let RemoveBody { expected_revision } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(checker(&server_id, &checker_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -382,19 +418,30 @@ pub(super) async fn read(
     let Path((server_id, checker_id)) = parameter(path)?;
     no_nul([server_id.as_str(), checker_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
+    let checker = object(&mut transaction, &server_id, &checker_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(checker))
+}
+
+/// The checker as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    server_id: &str,
+    checker_id: &str,
+) -> Result<CheckerObject, AdminHttpError> {
     check_server_child(
-        &mut *transaction,
+        &mut *connection,
         ServerChild::Checker,
-        &server_id,
-        &checker_id,
+        server_id,
+        checker_id,
     )
     .await
     .map_err(store)?;
-    let row = get_resource_server_checker(&mut *transaction, &checker_id)
+    let row = get_resource_server_checker(&mut *connection, checker_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(CheckerObject::from(row)))
+    Ok(CheckerObject::from(row))
 }
 
 #[cfg(test)]
@@ -408,7 +455,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::{KeyAlgorithm, ResourceServerChecker, Status};
 
     /// The DER `SubjectPublicKeyInfo` of an Ed25519 key: its 12-byte prefix
@@ -423,7 +470,9 @@ mod tests {
     const KEY_TEXT: &str = "MCowBQYDK2VwAyEAUfRYmkzHj6GwuLYsI-tTkGiXTCnuDGoilEBRjZFj8OQ";
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")

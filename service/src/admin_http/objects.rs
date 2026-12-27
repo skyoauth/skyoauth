@@ -350,7 +350,40 @@ pub(super) struct EnrolledObject {
     credential: CredentialObject,
 }
 
+impl OperatorObject {
+    /// The operator's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl CredentialObject {
+    /// The credential's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl RoleBindingObject {
+    /// The binding's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl EgressEntryObject {
+    /// The entry's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl EnrolledObject {
+    /// The new operator's ID and its credential's.
+    pub(super) fn ids(&self) -> (&str, &str) {
+        (self.operator.id(), self.credential.id())
+    }
+
     pub(super) fn new(
         identity: AdminIdentity,
         credential: AdminCredential,
