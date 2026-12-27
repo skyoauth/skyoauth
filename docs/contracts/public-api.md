@@ -983,9 +983,8 @@ codes and their statuses are the admin wire error catalogue's,
     on a disable-only write. The writes the rows call never gated include
     D3's open group (a service write, an assignment write, a checker or
     action write, and a principal, tenant or resource server enable),
-    applied at once while the toggle is on: that residual is recorded and
-    put to the user (OQ-WR-10, open; the lead's position is to serve them as
-    D3 ruled).
+    applied at once while the toggle is on: they need no second approver
+    (the owner, 2026-12-27; OQ-WR-10).
   - *List sets.* A grant's bindings and audiences, a service's audiences
     and a checker's tenants are written one member at a time (OQ-WR-7): a
     `POST` to the set's path with the member and `expected_revision` adds
