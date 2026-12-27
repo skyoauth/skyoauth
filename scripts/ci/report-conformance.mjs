@@ -34,8 +34,8 @@
 //                     service-nextest-root-junit-N, rust-coverage,
 //                     typescript-coverage, demo-videos-N,
 //                     demo-raw-recordings-N, recovery-offline-emit-N,
-//                     recovery-offline-sign-N and this reporter's own
-//                     conformance-report-N) may lack a `leg` file; they
+//                     recovery-offline-sign-N, gate-verdict-N and this
+//                     reporter's own conformance-report-N) may lack a `leg` file; they
 //                     are ignored. Any other artifact without one, and a
 //                     leg or junit.xml in a subdirectory, is an input error.
 //                     Omitted: no results at all.
@@ -448,6 +448,8 @@ export const MAX_BYTES = { leg: 1024, 'junit.xml': 64 * 1024 * 1024 };
 // first two jobs of A64's recovery-offline chain hand to the next (a
 // challenge, a database dump, a signed response; layout §5 Q6): the
 // chain's evidence is the JUnit of its last job, `recovery-offline`.
+// gate-verdict-N is the report gate-verdict.yml uploads, a verdict on a run
+// set, not part of one.
 export const NOT_CONFORMANCE = [
   /^service-nextest-junit-[1-9]\d*$/,
   /^service-nextest-root-junit-[1-9]\d*$/,
@@ -458,6 +460,7 @@ export const NOT_CONFORMANCE = [
   /^demo-raw-recordings-[1-9]\d*$/,
   /^recovery-offline-emit-[1-9]\d*$/,
   /^recovery-offline-sign-[1-9]\d*$/,
+  /^gate-verdict-[1-9]\d*$/,
 ];
 
 // What a path is, without following a symbolic link: dir, file, symlink,
