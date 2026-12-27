@@ -1,0 +1,16 @@
+Positive test of the Verus proof gate: a grouped negation in a spec clause.
+`ensures !(x)` is the clause and a negation, not a call of a macro `ensures`;
+the gate must pass as on the unmodified tree.
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 58958297..db862773 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -28,7 +28,7 @@ pub open spec fn strictly_sorted(list: Seq<Seq<u8>>) -> bool {
+ /// No string is before itself.
+ pub proof fn lex_lt_irreflexive(a: Seq<u8>)
+     ensures
+-        !lex_lt(a, a),
++        !(lex_lt(a, a)),
+     decreases a.len(),
+ {
+     if a.len() > 0 {
