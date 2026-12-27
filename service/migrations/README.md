@@ -3168,7 +3168,9 @@ bytes.
 - **Left to the writing service:** which algorithm names are accepted, the
   encoding of `public_key`, the minimum delay between `published_at` and
   `activate_after`, how many keys may be `active`, the allowed transitions
-  of `signing_state` and `status`, and the audit events.
+  of `signing_state` and `status`, and the audit events. The table does not
+  constrain those transitions yet (a `retired` row can be set `active`
+  again): decide them with the writer (M2).
 
 ## Limits
 
