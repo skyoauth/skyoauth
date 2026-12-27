@@ -378,9 +378,9 @@ endpoint, no event content) and updates a `SinkStatus` (`configured`,
 append-only record" of OQ-TM-12 and A19 is the database audit chain, which
 stays authoritative (IR-055), plus a log line carrying the **head sequence and
 head hash** at the first failure and periodically during an outage (every
-60 s, pick), so an operator can compare it with the receiver. A19 says "a
-local append-only record": its wording is to be reconciled with this (the
-lead's note), or the lead says if a file is wanted.
+60 s, pick), so an operator can compare it with the receiver. That is A19's
+"local append-only record" (the lead's ruling, 2026-12-27): there is no
+separate file.
 
 **Redaction.** Errors are step kinds, never the underlying text: `resolve`,
 `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
@@ -1095,6 +1095,9 @@ slice that makes them stale:
    2026-12-04, relayed by the lead): option (ii), with IR-053, OQ-TM-12
    and tasks section 3 amended.
 2. **A19's wording** of the local record, or a file if one is wanted.
+   **Decided** (the lead, 2026-12-27): the local record is the database audit
+   chain plus the head sequence and head hash log line; there is no separate
+   file.
 3. **Mutual TLS** is included as optional (both or neither); drop it if the
    user wants the smallest surface.
 4. **An unvalidated sink at start.** **Decided** (the user, 2026-12-04,
