@@ -7,12 +7,19 @@
 //! canonical writer escapes them. It is the reference [`parse_challenge`]
 //! compares its input with, byte for byte.
 //!
+//! The format v2 ([`canonical_json_v2`], [`challenge_message_v2`]) writes
+//! the same seven members of `C` around a plan of eleven, under its own
+//! prefix; it is the reference of [`parse_challenge_v2`].
+//!
 //! [`parse_challenge`]: super::parse_challenge
+//! [`parse_challenge_v2`]: super::parse_challenge_v2
 
 use super::{
-    CHALLENGE_PREFIX, DEPLOYMENT_OPERATOR_ACTOR, OPERATOR_RESTORATION, PLAN_ADMIN_ID,
-    PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_PUBLIC_KEY,
-    PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH, PLAN_TRUST_ANCHOR_REF, RestorationPlan,
+    CHALLENGE_PREFIX, CHALLENGE_PREFIX_V2, DEPLOYMENT_OPERATOR_ACTOR, OPERATOR_RESTORATION,
+    PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
+    PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY,
+    PLAN_RECOVERY_KEY_ALGORITHM, PLAN_RECOVERY_KEY_EPOCH, PLAN_RECOVERY_PUBLIC_KEY,
+    PLAN_TRUST_ANCHOR_REF, RestorationPlan, RestorationPlanV2,
 };
 
 /// `C`, the canonical JSON of the challenge with this operation ID,
@@ -27,6 +34,53 @@ pub fn canonical_json(
     expected_revision: i64,
     expires_at_micros: i64,
     plan: &RestorationPlan,
+) -> String {
+    envelope(operation_id, expected_revision, expires_at_micros, |out| {
+        push_plan(out, plan);
+    })
+}
+
+/// `C` of the challenge format v2: the canonical JSON of the challenge
+/// with this operation ID, expected revision, expiry (whole microseconds
+/// since the Unix epoch) and eleven-member plan (see the [module
+/// documentation](super), "The challenge format v2").
+///
+/// Every value is written as given, as by [`canonical_json`]; the plan's
+/// two algorithm members are those of its two keys, so a plan whose
+/// algorithm and key disagree cannot be written.
+pub fn canonical_json_v2(
+    operation_id: &str,
+    expected_revision: i64,
+    expires_at_micros: i64,
+    plan: &RestorationPlanV2,
+) -> String {
+    envelope(operation_id, expected_revision, expires_at_micros, |out| {
+        push_plan_v2(out, plan);
+    })
+}
+
+/// `M` of the challenge format v2: [`CHALLENGE_PREFIX_V2`] followed by
+/// [`canonical_json_v2`] of the same values.
+pub fn challenge_message_v2(
+    operation_id: &str,
+    expected_revision: i64,
+    expires_at_micros: i64,
+    plan: &RestorationPlanV2,
+) -> Vec<u8> {
+    let canonical = canonical_json_v2(operation_id, expected_revision, expires_at_micros, plan);
+    let mut message = Vec::with_capacity(CHALLENGE_PREFIX_V2.len() + canonical.len());
+    message.extend_from_slice(CHALLENGE_PREFIX_V2);
+    message.extend_from_slice(canonical.as_bytes());
+    message
+}
+
+/// The seven members of `C`, in byte-wise order, the plan appended by
+/// `plan`.
+fn envelope(
+    operation_id: &str,
+    expected_revision: i64,
+    expires_at_micros: i64,
+    plan: impl FnOnce(&mut String),
 ) -> String {
     let mut out = String::with_capacity(512);
     out.push('{');
@@ -46,7 +100,7 @@ pub fn canonical_json(
     push_string(&mut out, OPERATOR_RESTORATION);
     out.push(',');
     push_name(&mut out, "plan");
-    push_plan(&mut out, plan);
+    plan(&mut out);
     out.push(',');
     push_name(&mut out, "tenant_id");
     out.push_str("null");
@@ -92,6 +146,45 @@ fn push_plan(out: &mut String, plan: &RestorationPlan) {
     out.push(',');
     push_name(out, PLAN_RECOVERY_KEY_EPOCH);
     out.push_str(&plan.recovery_key_epoch.to_string());
+    out.push(',');
+    push_name(out, PLAN_TRUST_ANCHOR_REF);
+    push_string(out, &plan.trust_anchor_ref);
+    out.push('}');
+}
+
+/// Appends the plan of the format v2, its eleven members in byte-wise
+/// order.
+fn push_plan_v2(out: &mut String, plan: &RestorationPlanV2) {
+    out.push('{');
+    push_name(out, PLAN_ADMIN_ID);
+    push_string(out, &plan.admin_id);
+    out.push(',');
+    push_name(out, PLAN_BINDING_ID);
+    push_string(out, &plan.binding_id);
+    out.push(',');
+    push_name(out, PLAN_CREDENTIAL_ID);
+    push_string(out, &plan.credential_id);
+    out.push(',');
+    push_name(out, PLAN_INSTANCE_ID);
+    push_string(out, &plan.instance_id);
+    out.push(',');
+    push_name(out, PLAN_NEW_RECOVERY_KEY_ALGORITHM);
+    push_string(out, plan.new_recovery_public_key.algorithm().name());
+    out.push(',');
+    push_name(out, PLAN_NEW_RECOVERY_PUBLIC_KEY);
+    push_string(out, &plan.new_recovery_public_key.to_hex());
+    out.push(',');
+    push_name(out, PLAN_PUBLIC_IDENTITY);
+    push_string(out, &plan.public_identity);
+    out.push(',');
+    push_name(out, PLAN_RECOVERY_KEY_ALGORITHM);
+    push_string(out, plan.recovery_public_key.algorithm().name());
+    out.push(',');
+    push_name(out, PLAN_RECOVERY_KEY_EPOCH);
+    out.push_str(&plan.recovery_key_epoch.to_string());
+    out.push(',');
+    push_name(out, PLAN_RECOVERY_PUBLIC_KEY);
+    push_string(out, &plan.recovery_public_key.to_hex());
     out.push(',');
     push_name(out, PLAN_TRUST_ANCHOR_REF);
     push_string(out, &plan.trust_anchor_ref);

@@ -12,13 +12,23 @@
 //! sign other bytes, and the gates of [`sign_challenge`] (a confirmed
 //! replacement, a new key that is not the signer's) hold for every
 //! signature a [`SoftwareSigner`] makes.
+//!
+//! The challenge format v2 has its own request, [`SigningRequestV2`],
+//! which [`sign_challenge_v2`] alone makes, and its own signer trait,
+//! [`RecoverySignerV2`]: a request of one format is never a request of the
+//! other, so a signer that signs only the format v2 (the
+//! [`PairSigner`](super::PairSigner)) cannot be asked to sign a challenge
+//! of the format v1.
 
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
-use super::{Challenge, KeyError, RecoveryPublicKey, SIGNATURE_LENGTH, VerifiedChallenge};
+use super::{
+    Challenge, ChallengeV2, KeyError, RecoveryKey, RecoveryPublicKey, SIGNATURE_LENGTH,
+    VerifiedChallenge, VerifiedChallengeV2, verify_pair_signature,
+};
 
 /// What [`sign_challenge`] asks a [`RecoverySigner`] to sign: `M` of a
 /// challenge that passed every check of [`sign_challenge`].
@@ -42,6 +52,35 @@ impl fmt::Debug for SigningRequest<'_> {
 impl<'a> SigningRequest<'a> {
     /// The bytes to sign: `M`, the challenge exactly as the service issued
     /// it.
+    pub const fn message(&self) -> &'a [u8] {
+        self.message
+    }
+}
+
+/// What [`sign_challenge_v2`] asks a signer to sign: `M` of a challenge of
+/// the format v2 that passed every check of [`sign_challenge_v2`].
+///
+/// Only [`sign_challenge_v2`] makes one, as only [`sign_challenge`] makes
+/// a [`SigningRequest`]: it has no public constructor and no `Clone`,
+/// `Copy` or `Default`, and no conversion from or to a [`SigningRequest`].
+/// So a signer that takes only this type, the
+/// [`PairSigner`](super::PairSigner), never signs a challenge of the format
+/// v1. A signer may pass the request it was given on, to a signer it wraps.
+///
+/// `Debug` prints `SigningRequestV2(..)`.
+pub struct SigningRequestV2<'a> {
+    message: &'a [u8],
+}
+
+impl fmt::Debug for SigningRequestV2<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SigningRequestV2(..)")
+    }
+}
+
+impl<'a> SigningRequestV2<'a> {
+    /// The bytes to sign: `M`, the challenge of the format v2 exactly as
+    /// the service issued it.
     pub const fn message(&self) -> &'a [u8] {
         self.message
     }
@@ -83,6 +122,28 @@ pub trait RecoverySigner {
     fn sign(&self, request: &SigningRequest<'_>) -> Result<[u8; SIGNATURE_LENGTH], SignerError>;
 }
 
+/// A [`RecoverySigner`] that also signs challenges of the format v2 with
+/// its Ed25519 key.
+///
+/// [`sign_challenge_v2`] calls [`RecoverySigner::public_key`] once, then
+/// [`RecoverySignerV2::sign_v2`] once with a [`SigningRequestV2`] for `M`,
+/// and checks the signature with that public key before it returns it, as
+/// [`sign_challenge`] does. A signer of another crate can implement it; it
+/// is asked to sign only through [`sign_challenge_v2`], since nothing else
+/// can make a [`SigningRequestV2`].
+pub trait RecoverySignerV2: RecoverySigner {
+    /// The pure Ed25519 signature (RFC 8032) of
+    /// [`SigningRequestV2::message`], 64 bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError`] when the signer does not sign.
+    fn sign_v2(
+        &self,
+        request: &SigningRequestV2<'_>,
+    ) -> Result<[u8; SIGNATURE_LENGTH], SignerError>;
+}
+
 /// Why a [`RecoverySigner`] did not sign. Carries nothing from the signer:
 /// `Debug` names the variant only, `Display` is fixed text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +173,8 @@ impl std::error::Error for SignerError {}
 /// has no `Clone`, `Copy`, `Display`, `Default`, `Deref` or `AsRef`, no
 /// serialization and no method that returns the seed or the signing key,
 /// and its `Debug` prints `SoftwareSigner(..)`. It signs only a
-/// [`SigningRequest`], so only through [`sign_challenge`] and its checks.
+/// [`SigningRequest`] or a [`SigningRequestV2`], so only through
+/// [`sign_challenge`] or [`sign_challenge_v2`] and their checks.
 ///
 /// It is wiped from memory, with `zeroize`'s writes (volatile, and kept
 /// in order by a compiler fence, so the compiler does not drop them as
@@ -211,6 +273,18 @@ impl RecoverySigner for SoftwareSigner {
     }
 }
 
+impl RecoverySignerV2 for SoftwareSigner {
+    fn sign_v2(
+        &self,
+        request: &SigningRequestV2<'_>,
+    ) -> Result<[u8; SIGNATURE_LENGTH], SignerError> {
+        self.signing_key
+            .try_sign(request.message())
+            .map(|signature| signature.to_bytes())
+            .map_err(|_| SignerError::Failed)
+    }
+}
+
 /// Why [`sign_challenge`] did not sign. Carries no value of the challenge,
 /// the key or the signature: `Debug` names the reason only, `Display` is
 /// fixed text.
@@ -231,6 +305,10 @@ pub enum SignError {
     /// public key over `M`: a wrong key, a wrong message or a malformed
     /// signature. It is not returned.
     NotVerified,
+    /// Format v2 only ([`sign_challenge_v2`]): the signer's key is not the
+    /// plan's `recovery_public_key`, of its algorithm: the challenge is for
+    /// another recovery key, or for a key of the pair. Nothing is signed.
+    OtherSigningKey,
 }
 
 impl fmt::Display for SignError {
@@ -247,6 +325,7 @@ impl fmt::Display for SignError {
             Self::NotVerified => {
                 "the signer's signature does not verify with its public key over the challenge"
             }
+            Self::OtherSigningKey => "the challenge is for another recovery key than the signer's",
         })
     }
 }
@@ -268,8 +347,14 @@ pub enum VerifyError {
     /// The signature is not [`SIGNATURE_LENGTH`] bytes.
     Length,
     /// The signature does not verify with the key over `M`, as
-    /// `ed25519-dalek`'s `verify_strict` checks it.
+    /// `ed25519-dalek`'s `verify_strict` checks it (for a pair, in the
+    /// format v2: as [`verify_pair_signature`] checks it, its length
+    /// included).
     NotVerified,
+    /// Format v2 only ([`verify_response_v2`]): the key is not the plan's
+    /// `recovery_public_key`, of its algorithm. The service verifies only
+    /// with the key the plan names, which must be its state's.
+    OtherKey,
 }
 
 impl fmt::Display for VerifyError {
@@ -279,6 +364,7 @@ impl fmt::Display for VerifyError {
             Self::NotVerified => {
                 "the signature does not verify with the recovery public key over the challenge"
             }
+            Self::OtherKey => "the challenge is for another recovery key",
         })
     }
 }
@@ -386,6 +472,95 @@ pub fn verify_response(
     let signature: &[u8; SIGNATURE_LENGTH] =
         signature.try_into().map_err(|_| VerifyError::Length)?;
     verify_message(key, challenge.message(), signature)
+}
+
+/// Signs a checked challenge of the format v2 with Ed25519, in this order:
+///
+/// 1. the challenge's replacement was confirmed
+///    ([`VerifiedChallengeV2::replacement_confirmed`]);
+/// 2. the plan's `recovery_public_key` is the signer's key
+///    ([`RecoverySigner::public_key`], called once), an Ed25519 key with
+///    the same 32 bytes: a challenge for another key, or for a pair, is
+///    refused before anything is signed;
+/// 3. the plan's new recovery key is not the signer's: the service would
+///    refuse it;
+/// 4. the signer signs `M`, the challenge's bytes exactly as received, as
+///    a [`SigningRequestV2`]: the one way any signer is asked to sign a
+///    challenge of the format v2, so steps 1 to 3 hold for every such
+///    signature;
+/// 5. the signature verifies with the signer's public key over `M` as the
+///    service verifies it (`verify_strict`), or nothing is returned.
+///
+/// The result is the challenge's operation ID and the 64-byte signature,
+/// as for [`sign_challenge`].
+///
+/// # Errors
+///
+/// The [`SignError`] of the first step that fails:
+/// [`SignError::ReplacementNotConfirmed`], [`SignError::OtherSigningKey`],
+/// [`SignError::RecoveryKeyUnchanged`], [`SignError::Signer`],
+/// [`SignError::NotVerified`].
+pub fn sign_challenge_v2(
+    challenge: &VerifiedChallengeV2<'_>,
+    signer: &dyn RecoverySignerV2,
+) -> Result<SignedResponse, SignError> {
+    if !challenge.replacement_confirmed() {
+        return Err(SignError::ReplacementNotConfirmed);
+    }
+    let checked = challenge.challenge();
+    let public_key = signer.public_key();
+    let signing = RecoveryKey::Ed25519(public_key);
+    if checked.plan().recovery_public_key != signing {
+        return Err(SignError::OtherSigningKey);
+    }
+    if checked.plan().new_recovery_public_key == signing {
+        return Err(SignError::RecoveryKeyUnchanged);
+    }
+    let request = SigningRequestV2 {
+        message: checked.message(),
+    };
+    let signature = signer.sign_v2(&request).map_err(SignError::Signer)?;
+    verify_message(&public_key, checked.message(), &signature)
+        .map_err(|_| SignError::NotVerified)?;
+    Ok(SignedResponse {
+        operation_id: checked.operation_id().to_owned(),
+        signature,
+    })
+}
+
+/// Checks `signature` over the challenge's `M`, of the format v2, with the
+/// recovery key `key`, in this order:
+///
+/// 1. `key` is the plan's `recovery_public_key`: of its algorithm, with
+///    its encoding;
+/// 2. by the key's algorithm: for Ed25519, as [`verify_response`] checks
+///    a signature (64 bytes, then `verify_strict`); for a pair, as
+///    [`verify_pair_signature`] checks it (its encoding and both halves,
+///    one refusal for every failure).
+///
+/// # Errors
+///
+/// [`VerifyError::OtherKey`]; then, for Ed25519,
+/// [`VerifyError::Length`] and [`VerifyError::NotVerified`]; for a pair,
+/// [`VerifyError::NotVerified`] for every failure, a signature of another
+/// length included.
+pub fn verify_response_v2(
+    key: &RecoveryKey,
+    challenge: &ChallengeV2,
+    signature: &[u8],
+) -> Result<(), VerifyError> {
+    if *key != challenge.plan().recovery_public_key {
+        return Err(VerifyError::OtherKey);
+    }
+    match key {
+        RecoveryKey::Ed25519(key) => {
+            let signature: &[u8; SIGNATURE_LENGTH] =
+                signature.try_into().map_err(|_| VerifyError::Length)?;
+            verify_message(key, challenge.message(), signature)
+        }
+        RecoveryKey::Pair(key) => verify_pair_signature(key, challenge.message(), signature)
+            .map_err(|_| VerifyError::NotVerified),
+    }
 }
 
 /// `verify_strict` of `signature` over `message` with `key`.
