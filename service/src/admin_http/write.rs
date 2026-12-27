@@ -451,7 +451,7 @@ pub(super) struct WriteCall<'a, const N: usize> {
     pub(super) clock: &'a dyn Clock,
 }
 
-/// The future of a [`run_write`] call, boxed: an `async` closure that
+/// The future of a [`run_write`] (or dry run's) call, boxed: an `async` closure that
 /// borrows the transaction would make the handler's future `Send` for one
 /// lifetime only, which `axum` refuses. A call is
 /// `|transaction, call| Box::pin(async move { ... })`.
@@ -527,6 +527,30 @@ where
     E: fmt::Debug,
     for<'e> AdminHttpError: From<&'e E>,
 {
+    let (mut transaction, input) = open_write(state, peer, kinds, state.ids.as_ref()).await?;
+    match call(&mut transaction, input).await {
+        Ok(value) => match transaction.commit().await {
+            Ok(()) => Ok(value),
+            Err(err) => Err(commit_failed(err)),
+        },
+        Err(err) => {
+            rollback(transaction).await;
+            Err(failed(&err))
+        }
+    }
+}
+
+/// [`run_write`]'s steps 1 to 4, which a dry run
+/// ([`run_dry_run`](super::dry_run::run_dry_run)) takes too, so that the two
+/// cannot differ before the write: the write's transaction and the
+/// [`WriteCall`], with IDs from `generator`. A refusal rolls the transaction
+/// back.
+pub(super) async fn open_write<'a, const N: usize>(
+    state: &'a AdminState,
+    peer: &'a AdminPeer,
+    kinds: [IdKind; N],
+    generator: &'a dyn IdGenerator,
+) -> Result<(Transaction<'static, Postgres>, WriteCall<'a, N>), AdminHttpError> {
     // Steps 1 and 2: never a write with no bound set.
     let mut transaction = match begin_bounded(state, BEGIN).await {
         Ok(transaction) => transaction,
@@ -551,7 +575,6 @@ where
             return Err(failed::<RegistryError>(&err));
         }
     }
-    let generator = state.ids.as_ref();
     let ids = match new_ids(generator, kinds) {
         Ok(ids) => ids,
         Err(err) => {
@@ -567,16 +590,7 @@ where
         now: state.clock.now(),
         clock: state.clock.as_ref(),
     };
-    match call(&mut transaction, input).await {
-        Ok(value) => match transaction.commit().await {
-            Ok(()) => Ok(value),
-            Err(err) => Err(commit_failed(err)),
-        },
-        Err(err) => {
-            rollback(transaction).await;
-            Err(failed(&err))
-        }
-    }
+    Ok((transaction, input))
 }
 
 /// [`run_write`]'s credential check (its step 3) before the write's
@@ -788,6 +802,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::admin_http::dry_run::run_dry_run;
     use crate::admin_http::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
         BINDING_READ_ROUTES, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, ErrorCode, GRANT_READ_ROUTES,
@@ -816,6 +831,7 @@ mod tests {
     const PROBES: &str = "/admin/v1/test-probes";
     const PROBE: &str = "/admin/v1/test-probes/{probe}";
     const UPLOADS: &str = "/admin/v1/test-uploads";
+    const DRY_PROBES: &str = "/admin/v1/test-dry-probes";
     const TEST_WRITE_ROUTES: [(Method, &str); 5] = [
         (Method::POST, PROBES),
         (Method::PATCH, PROBE),
@@ -1000,6 +1016,23 @@ mod tests {
         Ok(Written::Created(object))
     }
 
+    /// [`create_probe`]'s write as a dry run: what the call returned, and the
+    /// IDs the run generated.
+    async fn dry_probe(
+        State(state): State<AdminState>,
+        write: AdminWrite<ProbeBody>,
+    ) -> Result<axum::Json<serde_json::Value>, AdminHttpError> {
+        let AdminWrite { peer, body } = write;
+        let run = run_dry_run(&state, &peer, [IdKind::TrustSource], |transaction, call| {
+            Box::pin(probe(transaction, call, body))
+        })
+        .await?;
+        Ok(axum::Json(serde_json::json!({
+            "value": run.value,
+            "generated": run.generated,
+        })))
+    }
+
     /// Applied with `acknowledge_widening`, else pending.
     async fn update_probe(
         State(state): State<AdminState>,
@@ -1055,6 +1088,7 @@ mod tests {
             .route(PROBES, post(create_probe))
             .route(PROBE, patch(update_probe).delete(update_probe))
             .route(UPLOADS, post(upload))
+            .route(DRY_PROBES, post(dry_probe))
             .route(INSTANCE_OPERATIONS, post(create_probe));
         finish(routes().merge(writes), state)
     }
@@ -2551,6 +2585,74 @@ mod tests {
             assert_eq!((status, retry), (StatusCode::INTERNAL_SERVER_ERROR, None));
             assert_eq!(body, error("server_error"));
             assert_eq!(rows(db.pool(), "unchecked").await, 0);
+            db.drop().await;
+        }
+
+        /// A dry run returns what its call returned and every ID it
+        /// generated, and keeps nothing; its errors, the deferred triggers'
+        /// included, are the write's; and the pool serves a write after it.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_dry_run_rolls_back_and_runs_the_deferred_triggers() {
+            let db = Db::create().await;
+            let state = state_of(&db);
+            let dry = async |identity: &str, name: &str| {
+                let body = format!(r#"{{"name":"{name}","expected_revision":0}}"#);
+                send(&state, identity, Method::POST, DRY_PROBES, &body).await
+            };
+
+            let (status, _, body) = dry(KEY, "dry").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["value"]["id"], "tsrc_00000000000000000000000001");
+            assert_eq!(
+                body["generated"],
+                serde_json::json!([
+                    "tsrc_00000000000000000000000001",
+                    "evt_00000000000000000000000001",
+                ])
+            );
+            assert_eq!(rows(db.pool(), "dry").await, 0);
+
+            let (status, _, body) = dry(KEY, "isolation").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["value"]["isolation"], "read committed");
+
+            for (name, status, code) in [
+                ("fail", StatusCode::CONFLICT, "conflict"),
+                // Deferred: raised only because the run forces them.
+                ("commit-SK001", StatusCode::CONFLICT, "conflict"),
+                (
+                    "commit-40001",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_unavailable",
+                ),
+                (
+                    "commit-23505",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                ),
+            ] {
+                let (actual, _, body) = dry(KEY, name).await;
+                assert_eq!((actual, body), (status, error(code)), "{name}");
+                assert_eq!(rows(db.pool(), name).await, 0, "{name}");
+            }
+
+            let (status, _, body) = dry("key_unknown", "dry").await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::UNAUTHORIZED, error("unauthenticated"))
+            );
+
+            let count: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM write_probe) \
+                   + (SELECT count(*) FROM write_probe_commit)",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(count, 0);
+            let (status, _, _) = create(&state, KEY, "after").await;
+            assert_eq!(status, StatusCode::CREATED);
             db.drop().await;
         }
 

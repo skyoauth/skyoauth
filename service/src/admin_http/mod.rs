@@ -2054,6 +2054,7 @@ mod assignments;
 mod bindings;
 mod checkers;
 mod config;
+mod dry_run;
 mod egress;
 mod error;
 mod grants;
