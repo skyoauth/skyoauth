@@ -371,6 +371,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 09:05: merged #553 (d8de579), #555 (9027e5b), #554 (510335b). Pending: #556 (G3), G2/G4/G1 PRs (G1 needs sign-off: demo golden counts 29 tables), TEST gate-verdict workflow, cutover (T13.11 PR 2), then gate PR on a code merge-base.
 - 12-27 09:50: merged #556 (a484f8b, G3), #557 (257bef4, G4). Pending: #558 gate-verdict, G2 PR (a22 signed off at 75876eb), G1, egress listener test (TEST), then gate-verdict dispatch and gate PR.
 - 12-27 10:20: #558 merged (fcfe581). #559 (G2) in CI; G1 signed off at 3fd8ebf, PR pending; TEST trying first gate-verdict dispatch. Then: egress listener test (TEST), T13.11 cutover, gate PR.
+- 12-27 11:05: first Gate verdict dispatch (run 52098902694, commit fcfe581) exit 0: M1a 19/19 passed. Not yet the gate: #559, #560, egress listener test first, then name the merge-base and gate PR (changes gates_passed). Cutover PR after that must re-stamp A32/A64 if rows change.
 
 ## Environment facts
 
