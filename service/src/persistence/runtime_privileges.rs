@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 30] = [
+    const CLASSIFIED: [&str; 31] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -294,6 +294,7 @@ mod tests {
         "consumed_assertion",
         "egress_allowlist_entry",
         "instance_security_policy",
+        "issuer_key_version",
         "principal",
         "principal_binding",
         "recovery_key_history",
@@ -380,14 +381,16 @@ mod tests {
         // lease and replicas").
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
-        // Every table gets INSERT but these four, and SELECT but the two
-        // of the second list.
+        // Every table gets INSERT but these five (no route writes the
+        // issuer keys of 0013 yet), and SELECT but the two of the second
+        // list.
         for (name, entry) in &entries {
             if ![
                 "schema_info",
                 "_sqlx_migrations",
                 "audit_chain_head",
                 "audit_sink_cursor",
+                "issuer_key_version",
             ]
             .contains(&name.as_str())
             {
@@ -410,7 +413,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 30] = [
+        let pinned: [(&str, &[&str]); 31] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -461,6 +464,7 @@ mod tests {
                     "revision",
                 ],
             ),
+            ("issuer_key_version", &[]),
             ("principal", &["name", "status", "revision"]),
             (
                 "principal_binding",
