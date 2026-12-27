@@ -443,9 +443,12 @@ fn sign_challenge_refuses_a_signature_that_does_not_verify() {
     );
 }
 
-/// A signer that does not sign is `Signer`, with its error as the source.
+/// A signer that does not sign is `Signer`, with its error as the source,
+/// after the one call: nothing else is asked to sign in its place (A64's
+/// "unsupported adapter fails explicitly", for the hardware-signer
+/// interface).
 #[test]
-fn sign_challenge_passes_on_a_signer_failure() {
+fn a64_neg_a_signer_that_fails_is_refused_with_no_fallback() {
     let challenge = challenge("op_1");
     let new_key = op_1_new_key();
     let verified = check_challenge(&challenge, &confirmed(&new_key)).unwrap();
