@@ -940,6 +940,11 @@ What each build accepts:
      refusal of an amended `0005` would also leave `_sqlx_migrations`
      unchanged, so an unchanged table alone proves nothing), with its
      applied migrations unchanged.
+  Also part of it (the lead, 2026-12-27): `cargo test -p skyoauth-operator
+  --no-default-features` fails today in the older tests that pass the
+  Ed25519 flags, which that build does not have (CI only builds the
+  operator that way). The change that turns the default off must make
+  them pass.
 - **Upgrade eligibility, before any migration** (revised 2026-12-19).
   Each migration runs in its own transaction, so a refusal inside a
   migration would leave the earlier ones of the run applied. `migrate`
