@@ -122,25 +122,12 @@ use skyoauth_service::jwk::{
 };
 use skyoauth_service::trust::{KeysetWriteError, validate_upload};
 
-// Key vectors, the same as `security::a05` and `service/tests/jwk.rs`:
-// RFC 7517 appendix A.1 / RFC 7638 section 3.1 (the RSA key); RFC 7517
-// appendices A.1 and A.2 (the P-256 key and its private `d`); RFC 8037
-// appendices A.1 and A.2 (the Ed25519 key and its private `d`); the P-256
-// points 1G and 2G.
-const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
-const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
-const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
-const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
-const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
-const P256_1G: (&str, &str) = (
-    "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
-    "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
-);
-const P256_2G: (&str, &str) = (
-    "fPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXg",
-    "B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E",
-);
+// The key vectors (the same as `security::a05` and `service/tests/jwk.rs`)
+// and the builders of keys and sets.
+use super::a05_keys::{
+    ED25519_D, ED25519_X, P256_1G, P256_2G, P256_D, P256_X, P256_Y, RSA_N, ed25519, good_key, p256,
+    rsa, set, with,
+};
 
 /// The private and symmetric key members (RFC 7518 section 6, RFC 8037
 /// section 2), written out here so that a member dropped from the
@@ -170,36 +157,6 @@ const CERT_Y: &str = "w2PkBaeXf0A9rbGvSK5VnfmPN3RDggI8RK_j4SQTZng";
 
 /// The one-key set's projection and fingerprint (`security::a05`).
 const GOOD_FINGERPRINT: &str = "QaEpbe93pWl7PXKJD4lsM55i9Xh0IzQquiGvQYGrsRo";
-
-fn p256(kid: &str, (x, y): (&str, &str)) -> Value {
-    json!({"kty": "EC", "crv": "P-256", "kid": kid, "x": x, "y": y})
-}
-
-fn rsa(kid: &str) -> Value {
-    json!({"kty": "RSA", "alg": "RS256", "kid": kid, "n": RSA_N, "e": "AQAB"})
-}
-
-fn ed25519(kid: &str) -> Value {
-    json!({"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": ED25519_X})
-}
-
-/// `key` with `member` set to `value`.
-fn with(mut key: Value, member: &str, value: Value) -> Value {
-    key.as_object_mut()
-        .expect("a key is an object")
-        .insert(member.to_owned(), value);
-    key
-}
-
-fn set(keys: Vec<Value>) -> Value {
-    json!({ "keys": keys })
-}
-
-/// The good key every negative set is built around: the RFC 7517 appendix
-/// A.1 P-256 public key.
-fn good_key() -> Value {
-    p256("good", (P256_X, P256_Y))
-}
 
 /// The one-key set's projection, written out from [`good_key`].
 fn good_projection() -> String {

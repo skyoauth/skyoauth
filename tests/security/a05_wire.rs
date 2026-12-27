@@ -75,6 +75,7 @@ use skyoauth_service::{
     persistence::registry::{self, EgressPurpose, NewEgressAllowlistEntry, Status},
 };
 
+use super::a05_keys::{ED25519_D, ED25519_X, P256_D, P256_X, P256_Y, RSA_N};
 use super::a22_tls_write_refusals::{
     Case, EGRESS_DESTINATION, EGRESS_ID, SEC, Stage, TRUST_A, stage,
 };
@@ -506,20 +507,15 @@ async fn a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_ref
 // ---------------------------------------------------------------------------
 // The keyset version create
 
-// RFC 8037 appendix A (the Ed25519 key and its private `d`), RFC 7517
-// appendix A (the P-256 key and its `d`), RFC 7638 section 3.1 (the RSA
-// modulus): `security::a05`'s vectors.
-const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-pub(super) const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
-// The P-256 key is RFC 7517 A.1's matching pair, under the stage's seeded
-// `kv_a1` kid and with its seeded public key: the overlap rule permits the
-// same key and algorithm under the same ID (public-api.md, the keyset
-// version create), so its public upload is accepted (the control) and its
-// private upload is refused on the `d` alone, an otherwise valid key.
-pub(super) const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
-pub(super) const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
-pub(super) const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
-pub(super) const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
+// The keys of the uploads are `security::a05`'s vectors
+// (`security::a05_keys`: RFC 8037 appendix A, the Ed25519 key and its
+// private `d`; RFC 7517 appendix A, the P-256 key and its `d`; RFC 7638
+// section 3.1, the RSA modulus), under kids of their own. The P-256 key is
+// RFC 7517 A.1's matching pair, under the stage's seeded `kv_a1` kid and
+// with its seeded public key: the overlap rule permits the same key and
+// algorithm under the same ID (public-api.md, the keyset version create),
+// so its public upload is accepted (the control) and its private upload is
+// refused on the `d` alone, an otherwise valid key.
 
 const DAY: u64 = 86_400;
 
