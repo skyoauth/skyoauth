@@ -62,7 +62,8 @@
 //! stopped and its task joined at the end of each test (no sleep).
 //!
 //! [`stage`], its [`Stage`] and [`Case`] are also the A05 write route
-//! tests' (`security::a05_wire`).
+//! tests' (`security::a05_wire`), and with [`cases`] and the leaves the A22
+//! dry-run tests' (`security::a22_dry_run`).
 //!
 //! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
 //! `implemented`: these tests are part of its evidence.
