@@ -103,8 +103,9 @@
 //! `security::binary_tenant_fixture` (the same targets) is the stage of the
 //! A22 tests of a tenant's writes with the built `skyoauth-operator`
 //! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
-//! `_policy`, `_conflicts`, `_tenant_modes`, `security::a22_binary_egress`
-//! and `security::a22_binary_keyset_reads`), of the A04 tests with it
+//! `_policy`, `_conflicts`, `_tenant_modes`, `security::a22_binary_egress`,
+//! `security::a22_binary_egress_tenant` and
+//! `security::a22_binary_keyset_reads`), of the A04 tests with it
 //! (`security::a04_binary` and `security::a04_binary_refusals`, which add
 //! the records of a rotation) and of the A05 tests with the same binary
 //! (`security::a05_binary` and `security::a05_binary_sources`, which also
@@ -312,6 +313,16 @@ mod security {
     ))]
     #[path = "a22_binary_egress.rs"]
     mod a22_binary_egress;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary_egress_tenant.rs"]
+    mod a22_binary_egress_tenant;
     #[cfg(all(
         target_os = "linux",
         any(
