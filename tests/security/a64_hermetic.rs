@@ -11,10 +11,9 @@
 //! operator's time is refused (`ExpiresTooLate`), one that expires exactly
 //! 15 minutes after it accepted.
 //!
-//! **A64 partial; A64 M1a stays `planned`, with no stamp.** These tests are
-//! registered on A64's planned M1a stage beside the `operator` target's
-//! (`cli::a64`) and the `recovery_offline` target's tests of
-//! `skyoauth-operator`, so they count for nothing in the report.
+//! **Evidence for A64's M1a stage**, which is `implemented`, beside the
+//! `operator` target's (`cli::a64`) and the `recovery_offline` target's
+//! tests of `skyoauth-operator`.
 //!
 //! Pure: the operator library alone (`skyoauth_operator::recovery`), on a
 //! challenge built here with its canonical writer (`challenge_message`) and

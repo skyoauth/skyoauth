@@ -6,9 +6,9 @@
 //! server process, as a tenant's `trust_admin` holding only its own
 //! software key file.
 //!
-//! **Partial tests of A64's `planned` M1a stage**, on its
-//! `scenarios-pg/x86_64` leg. They count for nothing until the stage is
-//! implemented. The hermetic TTL boundary is `security::a64_hermetic`; the
+//! **Evidence for A64's M1a stage**, which is `implemented`, on its
+//! `scenarios-pg/x86_64` leg. The hermetic TTL boundary is
+//! `security::a64_hermetic`; the
 //! offline signing, the seed file's checks and the captured request bytes
 //! of the enrollment and the local requests are `cli::a64` of the
 //! operator's `operator` target; the offline recovery chain and its
@@ -44,9 +44,11 @@
 //! **The binaries.** `SKYOAUTH_SERVICE_BIN` and `SKYOAUTH_OPERATOR_BIN`
 //! must both be set, so these tests fail, never skip, without them.
 //!
-//! Not here: "unsupported adapter fails explicitly" (no adapter but the
-//! software key file exists to refuse) and the SoftHSM2/PKCS#11 adapter
-//! (on hold).
+//! Not here: an approve against the served binary
+//! (`security::a64_remote_approve`, on this stage), "unsupported adapter
+//! fails explicitly" (the operator's `cli::a64` and `signature` tests), the
+//! refusal of a private key as `--public-key` (`cli::a64`) and the
+//! SoftHSM2/PKCS#11 adapter (due before the first release).
 
 use std::{
     cell::RefCell,
@@ -79,7 +81,7 @@ use crate::harness::{
 };
 
 /// The bootstrapped instance `security_admin`, under `client_ca`.
-const SECURITY_ADMIN: &str = "client_ed25519";
+pub(super) const SECURITY_ADMIN: &str = "client_ed25519";
 /// The tenant's `trust_admin`, enrolled under `client_ca_2`: the operator
 /// of the scoped writes.
 const TRUST_ADMIN: &str = "client_ca2_ed25519";
@@ -205,23 +207,26 @@ fn serve_logged(variables: &HashMap<&'static str, OsString>) -> (Server, String,
 
 /// The served installation, bootstrapped, with its two tenants and the
 /// tenant's `trust_admin`.
-struct Remote {
-    installation: Installation,
-    server: Server,
+pub(super) struct Remote {
+    pub(super) installation: Installation,
+    pub(super) server: Server,
     log: ServerLog,
-    security_admin: Workstation,
-    trust_admin: Workstation,
+    pub(super) security_admin: Workstation,
+    pub(super) trust_admin: Workstation,
     /// The `trust_admin`'s operator ID.
-    trust_admin_id: String,
+    pub(super) trust_admin_id: String,
+    /// The admin listener's address and the instance's ID.
+    pub(super) address: String,
+    pub(super) instance_id: String,
     /// The tenant it administers, and the other tenant.
-    tenant: String,
-    other_tenant: String,
+    pub(super) tenant: String,
+    pub(super) other_tenant: String,
     /// Every operator run's standard output and standard error, in order.
-    output: RefCell<Vec<u8>>,
+    pub(super) output: RefCell<Vec<u8>>,
 }
 
 /// See the module docs: the stage.
-async fn remote() -> Remote {
+pub(super) async fn remote() -> Remote {
     let installation = Installation::new().await;
     let mut variables = installation.variables(None, None);
     variables.insert("RUST_LOG", OsString::from(LOG_LEVEL));
@@ -263,6 +268,8 @@ async fn remote() -> Remote {
         log,
         security_admin,
         trust_admin,
+        address,
+        instance_id,
         trust_admin_id: String::new(),
         tenant: String::new(),
         other_tenant: String::new(),
@@ -316,12 +323,12 @@ async fn remote() -> Remote {
 }
 
 impl Remote {
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         &self.installation.pool
     }
 
     /// `remote WORDS` with `flags` by `who`: the run, kept.
-    fn run(&self, who: &Workstation, words: &[&str], flags: &[&str]) -> Run {
+    pub(super) fn run(&self, who: &Workstation, words: &[&str], flags: &[&str]) -> Run {
         let run = who.run(words, flags);
         keep(&self.output, &run);
         run
@@ -330,7 +337,7 @@ impl Remote {
     /// `remote WORDS` with `flags` and `--json` by `who`, which must apply
     /// (exit 0, nothing on standard error, `"result":"applied"`): the
     /// object it answered, without `result`.
-    fn applied(&self, who: &Workstation, words: &[&str], flags: &[&str]) -> Value {
+    pub(super) fn applied(&self, who: &Workstation, words: &[&str], flags: &[&str]) -> Value {
         let flags = [flags, &["--json"]].concat();
         let run = self.run(who, words, &flags);
         assert_eq!(
@@ -346,13 +353,13 @@ impl Remote {
 
     /// The `trust_admin`'s create of the enabled workload `name` in
     /// `tenant`: its flags.
-    fn workload<'a>(tenant: &'a str, name: &'a str) -> [&'a str; 6] {
+    pub(super) fn workload<'a>(tenant: &'a str, name: &'a str) -> [&'a str; 6] {
         ["--tenant", tenant, "--name", name, "--status", "enabled"]
     }
 
     /// Stops the server (`SIGTERM`, exit 0) and drops the database: the
     /// server's whole log.
-    async fn finish(self) -> Vec<u8> {
+    pub(super) async fn finish(self) -> Vec<u8> {
         stop(self.server);
         let log = self.log.finish();
         self.installation.finish().await;
@@ -369,7 +376,7 @@ fn keep(output: &RefCell<Vec<u8>>, run: &Run) {
 
 /// The file `name` of the installation's private directory holding
 /// `bytes`: its path.
-fn file(installation: &Installation, name: &str, bytes: &[u8]) -> String {
+pub(super) fn file(installation: &Installation, name: &str, bytes: &[u8]) -> String {
     let path = installation.files.file(name, "");
     fs::write(&path, bytes).unwrap();
     path.to_str().unwrap().to_owned()
@@ -396,7 +403,7 @@ fn local(installation: &Installation, command: &str, rest: &[&str]) -> Run {
     }
 }
 
-fn text<'a>(object: &'a Value, name: &str) -> &'a str {
+pub(super) fn text<'a>(object: &'a Value, name: &str) -> &'a str {
     object[name]
         .as_str()
         .unwrap_or_else(|| panic!("no {name}: {object}"))
@@ -406,10 +413,10 @@ fn text<'a>(object: &'a Value, name: &str) -> &'a str {
 // Read-only SQL
 
 /// An audit event as read here: tenant, actor, action, object, outcome.
-type Event = (Option<String>, String, String, String, String);
+pub(super) type Event = (Option<String>, String, String, String, String);
 
 /// Every audit event after the sequence `head`, in chain order.
-async fn events_after(pool: &PgPool, head: i64) -> Vec<Event> {
+pub(super) async fn events_after(pool: &PgPool, head: i64) -> Vec<Event> {
     sqlx::query_as(
         "SELECT tenant_id, actor, action, object_id, outcome FROM audit_event \
          WHERE sequence > $1 ORDER BY sequence",
@@ -431,7 +438,7 @@ async fn principals(pool: &PgPool, name: &str) -> Vec<(String, String, String, S
 
 /// The credentials whose canonical public identity is `identity`:
 /// (operator, trust anchor reference, status).
-async fn credentials_of(pool: &PgPool, identity: &str) -> Vec<(String, String, String)> {
+pub(super) async fn credentials_of(pool: &PgPool, identity: &str) -> Vec<(String, String, String)> {
     sqlx::query_as(
         "SELECT admin_id, trust_anchor_ref, status FROM admin_credential \
          WHERE public_identity = $1 ORDER BY id",

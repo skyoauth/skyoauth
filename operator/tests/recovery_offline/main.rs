@@ -1,9 +1,7 @@
 //! Target `recovery_offline`: the tests of the `recovery-offline` job, the
 //! third job of A64's three-job chain (docs/testing/conformance-layout.md
 //! §5 Q6; leg `recovery-offline/ubuntu`, macOS and Windows deferred).
-//! **A64 partial; A64 M1a stays `planned`, with no stamp**: these tests are
-//! registered on its planned M1a stage, so they count for nothing in the
-//! report.
+//! **Evidence for A64's M1a stage**, which is `implemented`.
 //!
 //! The chain (`scripts/ci/recovery-offline.sh`, which the three ci.yml jobs
 //! run):
