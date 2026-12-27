@@ -1813,9 +1813,9 @@ mod tests {
     use super::*;
     use crate::admin_http::test_support::with_admin_peer;
     use crate::admin_http::{
-        AdminTimeouts, DEADLINE_MARGIN, INSTANCE_APPROVE, INSTANCE_SECURITY_POLICY,
-        KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIALS, OPERATORS, TENANT_APPROVE, TRUST_SOURCES,
-        registered,
+        AdminTimeouts, DEADLINE_MARGIN, DRY_RUN_KEYSET_VERSIONS, INSTANCE_APPROVE,
+        INSTANCE_SECURITY_POLICY, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIALS, OPERATORS,
+        TENANT_APPROVE, TRUST_SOURCES, registered,
     };
     use crate::operation::SystemClock;
     use crate::persistence::{ACQUIRE_TIMEOUT_VAR, DATABASE_URL_VAR, DatabaseConfig, Purpose};
@@ -1999,9 +1999,10 @@ mod tests {
 
     /// The route registration the router is built from (`registered`, the
     /// one place a route and its class are given, so a route without a
-    /// class does not compile) holds 88 routes, each method and path once,
-    /// and every class has routes: 39 reads, 46 other writes, the keyset
-    /// version create and the two approves. Each route's filled path
+    /// class does not compile) holds 131 routes, each method and path once,
+    /// and every class has routes: 39 reads, 88 other writes (43 of them
+    /// dry runs), the keyset version create and its dry run, and the two
+    /// approves. Each route's filled path
     /// classifies as registered ([`route_class`], which reads the same
     /// registration); a path no route matches, a route's `HEAD` included,
     /// has no class; an empty middle segment is the route's (`matchit`
@@ -2016,7 +2017,7 @@ mod tests {
         let mut once = routes.clone();
         once.dedup();
         assert_eq!(once, routes, "a route registered twice");
-        assert_eq!(routes.len(), 88);
+        assert_eq!(routes.len(), 131);
         let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
         for (method, route, class, _) in registered() {
             *by_class.entry(class.name()).or_default() += 1;
@@ -2030,9 +2031,9 @@ mod tests {
             by_class,
             BTreeMap::from([
                 ("approve", 2),
-                ("keyset_create", 1),
+                ("keyset_create", 2),
                 ("read", 39),
-                ("write", 46)
+                ("write", 88)
             ])
         );
         for (method, target) in [
@@ -2062,6 +2063,21 @@ mod tests {
             route_class(&Method::PATCH, "/admin/v1/tenants/t/keysets/k/versions/v"),
             Some(RouteClass::Write)
         );
+        assert_eq!(
+            route_class(
+                &Method::POST,
+                "/admin/v1/dry-run/tenants/t/keysets/k/versions"
+            ),
+            Some(RouteClass::KeysetCreate)
+        );
+        assert_eq!(
+            route_class(&Method::DELETE, "/admin/v1/dry-run/tenants/t/grants/g"),
+            Some(RouteClass::Write)
+        );
+        assert_eq!(
+            route_class(&Method::GET, "/admin/v1/dry-run/tenants/t/grants/g"),
+            None
+        );
         // An empty middle segment is the route's (`matchit` routes it).
         for (method, target, class) in [
             (
@@ -2090,8 +2106,8 @@ mod tests {
     }
 
     /// Every `GET` route of the router is registered as a read, every other
-    /// route as a write, but the keyset version create and the two
-    /// approves, the only routes with phases before their write's
+    /// route as a write, but the keyset version create, its dry run and the
+    /// two approves, the only routes with phases before their write's
     /// transaction (the source check
     /// `the_pre_transaction_phases_are_the_tabled_ones` of
     /// `admin_http_private.rs` pins where those phases are called).
@@ -2108,7 +2124,9 @@ mod tests {
         for (method, route, _, _) in registered() {
             let class = match (method.clone(), route) {
                 (Method::GET, _) => RouteClass::Read,
-                (Method::POST, KEYSET_VERSIONS) => RouteClass::KeysetCreate,
+                (Method::POST, KEYSET_VERSIONS | DRY_RUN_KEYSET_VERSIONS) => {
+                    RouteClass::KeysetCreate
+                }
                 (Method::POST, INSTANCE_APPROVE | TENANT_APPROVE) => RouteClass::Approve,
                 _ => RouteClass::Write,
             };
@@ -2123,7 +2141,10 @@ mod tests {
         assert_eq!(by_class, expected);
         assert_eq!(
             expected["keyset_create"],
-            [("POST".to_owned(), KEYSET_VERSIONS.to_owned())]
+            [
+                ("POST".to_owned(), DRY_RUN_KEYSET_VERSIONS.to_owned()),
+                ("POST".to_owned(), KEYSET_VERSIONS.to_owned()),
+            ]
         );
         assert_eq!(expected["approve"].len(), 2);
         for (method, route, _, _) in registered() {

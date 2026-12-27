@@ -1,16 +1,41 @@
-//! The runner of a dry run (T13.3; docs/proposals/dry-run-and-diff.md):
-//! [`run_dry_run`], [`run_write`](super::write::run_write)'s twin, which
-//! runs the same write and always rolls it back. No route calls it yet.
+//! The dry run of an admin write (T13.3; docs/proposals/dry-run-and-diff.md,
+//! section 6; public-api API-164): [`run_dry_run`],
+//! [`run_write`](super::write::run_write)'s twin, which runs the same write
+//! and always rolls it back, and [`Dry`], the [`Runner`] of the routes under
+//! `/admin/v1/dry-run/`, which calls it.
+//!
+//! The answer of a write that would apply names the rows it changes, each
+//! read with the renderer and under the read authorization of the `GET`
+//! route of its object ([`Target`]): `before` is read first, in the write's
+//! transaction, then the write runs, then `after` is read. Only the members
+//! that differ are shown. A write that would go pending answers its
+//! operation ([`PendingPreview`]).
 
 use std::{fmt, sync::Mutex};
 
-use sqlx::Postgres;
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sqlx::{PgConnection, Postgres, Transaction};
 use tracing::Instrument;
 
-use super::write::{CallFuture, WriteCall, failed, open_write};
-use super::{AdminHttpError, AdminPeer, AdminState};
+use super::operations::{OperationBody, PendingPreview, authorized, without_ids};
+use super::page_body::unwritable;
+use super::write::{
+    AcknowledgeWidening, CallFuture, Runner, WriteCall, Written, failed, open_write,
+};
+use super::{
+    AdminHttpError, AdminPeer, AdminState, ErrorCode, actions, assignments, bindings, checkers,
+    egress, grants, keyset_parents, keysets, operators, policy, principals, resource_servers,
+    services, sources, tenants,
+};
 use crate::ids::{IdError, IdGenerator, IdKind};
-use crate::persistence::registry::RegistryError;
+use crate::operation::{OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING};
+use crate::persistence::registry::{AdminRole, OperatorScope, RegistryError};
 
 use uncommitted::Uncommitted;
 
@@ -47,11 +72,21 @@ struct Recorded<'a> {
     ids: Mutex<Vec<String>>,
 }
 
+impl Recorded<'_> {
+    /// The IDs given so far.
+    fn ids(&self) -> Vec<String> {
+        // A poisoned lock still holds the IDs: a push does not leave them
+        // half-written.
+        self.ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 impl IdGenerator for Recorded<'_> {
     fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
         let id = self.generator.new_id(kind)?;
-        // A poisoned lock still holds the IDs: a push does not leave them
-        // half-written.
         self.ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -60,46 +95,423 @@ impl IdGenerator for Recorded<'_> {
     }
 }
 
-/// What a dry run returns: the value the write returned before it was rolled
-/// back, and the IDs generated for it.
+/// The [`Runner`] of the dry-run routes: [`run_dry_run`], answering
+/// [`DryAnswer`]. The body it is given is marked acknowledged
+/// ([`AcknowledgeWidening`]), so a widening write runs as acknowledged and
+/// the answer says whether it needed it.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the T13.3 dry-run routes")
-)]
-pub(super) struct DryRun<T> {
-    pub(super) value: T,
-    /// Every ID the run took from the state's generator: none names a row.
-    pub(super) generated: Vec<String>,
+pub(super) enum Dry {}
+
+impl Runner for Dry {
+    type Answer<O, P>
+        = DryAnswer
+    where
+        O: Serialize + Send,
+        P: Serialize + Send;
+
+    fn prepare<T: AcknowledgeWidening>(body: &mut T) {
+        body.acknowledge_widening();
+    }
+
+    fn run<'a, const N: usize, O, P, E, F>(
+        state: &'a AdminState,
+        peer: &'a AdminPeer,
+        kinds: [IdKind; N],
+        preview: Preview<O>,
+        call: F,
+    ) -> impl Future<Output = Result<DryAnswer, AdminHttpError>> + Send + 'a
+    where
+        O: Serialize + Send + 'a,
+        P: Previewed + Serialize + Send + 'a,
+        E: fmt::Debug + Send + 'a,
+        for<'e> AdminHttpError: From<&'e E>,
+        F: for<'t> FnOnce(
+                &'t mut Transaction<'static, Postgres>,
+                WriteCall<'t, N>,
+            ) -> CallFuture<'t, Result<Written<O, P>, E>>
+            + Send
+            + 'a,
+    {
+        run_dry_run(state, peer, kinds, preview, call)
+    }
 }
 
+/// What a write would go pending with: the operation it returned
+/// ([`OperationBody`]), previewed. A write that never goes pending returns
+/// `()`, which is never previewed.
+pub(super) trait Previewed {
+    /// The preview of the pending operation, without the IDs in `ids`.
+    fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError>;
+}
+
+impl Previewed for OperationBody {
+    fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError> {
+        OperationBody::preview(self, ids)
+    }
+}
+
+impl Previewed for () {
+    fn preview(self, _: &[String]) -> Result<PendingPreview, RegistryError> {
+        Err(RegistryError::Other(sqlx::Error::Decode(
+            "a write that never goes pending went pending".into(),
+        )))
+    }
+}
+
+/// The rows a write changes, as its handler names them for a dry run: the
+/// object of its path, or the objects it creates, found in what it returns.
+/// A write's own route ignores it.
+pub(super) struct Preview<O> {
+    rows: Rows<O>,
+    /// The members of the request that no answer shows (a keyset version's
+    /// `public_jwks`), so the dry run cannot show them either.
+    not_shown: &'static [&'static str],
+}
+
+enum Rows<O> {
+    /// The path's object, which the write changes, or deletes, when the
+    /// basis holds.
+    Changed {
+        target: Target,
+        basis: Basis,
+        deleted: bool,
+    },
+    /// The objects the write creates, named by what it returns.
+    Created(Creates<O>),
+}
+
+/// The objects a create's answer names.
+type Creates<O> = Box<dyn FnOnce(&O) -> Vec<Target> + Send>;
+
+/// What `before` must show for the write to have changed the very row it
+/// was read from: the write checked the same under its row lock, so a
+/// `before` read before another write committed does not hold it.
+enum Basis {
+    /// The body's `expected_revision`.
+    Revision(i64),
+    /// `status` `enabled`, for an object with no revision (an operator, a
+    /// credential) whose one change is its disable.
+    Enabled,
+}
+
+impl Basis {
+    fn holds(&self, before: &Value) -> bool {
+        match self {
+            Self::Revision(revision) => {
+                before.get("revision").and_then(Value::as_i64) == Some(*revision)
+            }
+            Self::Enabled => before.get("status").and_then(Value::as_str) == Some("enabled"),
+        }
+    }
+}
+
+impl<O> Preview<O> {
+    /// An update of `target` at `expected_revision`.
+    pub(super) fn update(target: Target, expected_revision: i64) -> Self {
+        Self::changed(target, Basis::Revision(expected_revision), false)
+    }
+
+    /// A disable of `target`, which has no revision and must be enabled.
+    pub(super) fn disable(target: Target) -> Self {
+        Self::changed(target, Basis::Enabled, false)
+    }
+
+    /// The delete of `target` at `expected_revision`.
+    pub(super) fn delete(target: Target, expected_revision: i64) -> Self {
+        Self::changed(target, Basis::Revision(expected_revision), true)
+    }
+
+    /// A create, whose objects `created` names from the write's answer.
+    pub(super) fn create(created: impl FnOnce(&O) -> Vec<Target> + Send + 'static) -> Self {
+        Self {
+            rows: Rows::Created(Box::new(created)),
+            not_shown: &[],
+        }
+    }
+
+    /// With the request members `names`, which no answer shows.
+    pub(super) fn not_shown(self, names: &'static [&'static str]) -> Self {
+        Self {
+            not_shown: names,
+            ..self
+        }
+    }
+
+    fn changed(target: Target, basis: Basis, deleted: bool) -> Self {
+        Self {
+            rows: Rows::Changed {
+                target,
+                basis,
+                deleted,
+            },
+            not_shown: &[],
+        }
+    }
+}
+
+/// An object a write changes, by its path: each is read as the `GET` route
+/// of its path reads it, with the same authorization ([`Target::roles`])
+/// and renderer ([`Target::read`]).
+#[derive(Debug)]
+pub(super) enum Target {
+    Policy,
+    Keyset {
+        tenant: String,
+        keyset: String,
+    },
+    KeysetVersion {
+        tenant: String,
+        keyset: String,
+        version: String,
+    },
+    Source {
+        tenant: String,
+        source: String,
+    },
+    Operator {
+        admin: String,
+    },
+    Credential {
+        admin: String,
+        credential: String,
+    },
+    RoleBinding {
+        binding: String,
+    },
+    Egress {
+        entry: String,
+    },
+    ResourceServer {
+        server: String,
+    },
+    Assignment {
+        server: String,
+        assignment: String,
+    },
+    Action {
+        server: String,
+        action: String,
+    },
+    Checker {
+        server: String,
+        checker: String,
+    },
+    Tenant {
+        tenant: String,
+    },
+    Principal {
+        tenant: String,
+        principal: String,
+    },
+    Service {
+        tenant: String,
+        service: String,
+    },
+    Binding {
+        tenant: String,
+        binding: String,
+    },
+    Grant {
+        tenant: String,
+        grant: String,
+    },
+}
+
+impl Target {
+    /// The object's kind in a change: its table's name.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Policy => "instance_security_policy",
+            Self::Keyset { .. } => "trust_keyset",
+            Self::KeysetVersion { .. } => "trust_keyset_version",
+            Self::Source { .. } => "trust_source",
+            Self::Operator { .. } => "admin_identity",
+            Self::Credential { .. } => "admin_credential",
+            Self::RoleBinding { .. } => "admin_role_binding",
+            Self::Egress { .. } => "egress_allowlist_entry",
+            Self::ResourceServer { .. } => "resource_server",
+            Self::Assignment { .. } => "audience_tenant_assignment",
+            Self::Action { .. } => "resource_action",
+            Self::Checker { .. } => "resource_server_checker",
+            Self::Tenant { .. } => "tenant",
+            Self::Principal { .. } => "principal",
+            Self::Service { .. } => "service_identity",
+            Self::Binding { .. } => "principal_binding",
+            Self::Grant { .. } => "service_grant",
+        }
+    }
+
+    /// The read class of the object's `GET` route: the caller holds an
+    /// enabled binding of one of these.
+    fn roles(&self) -> Vec<(OperatorScope<'_>, AdminRole)> {
+        match self {
+            Self::Policy
+            | Self::Operator { .. }
+            | Self::Credential { .. }
+            | Self::RoleBinding { .. }
+            | Self::Egress { .. }
+            | Self::ResourceServer { .. }
+            | Self::Assignment { .. }
+            | Self::Action { .. }
+            | Self::Checker { .. } => operators::security_admin().to_vec(),
+            Self::Keyset { tenant, .. }
+            | Self::KeysetVersion { tenant, .. }
+            | Self::Source { tenant, .. }
+            | Self::Principal { tenant, .. }
+            | Self::Service { tenant, .. }
+            | Self::Binding { tenant, .. }
+            | Self::Grant { tenant, .. } => keysets::trust_admin(tenant).to_vec(),
+            Self::Tenant { tenant } => tenants::readers(tenant).to_vec(),
+        }
+    }
+
+    /// The members the object shows from another row, which no write of the
+    /// object changes. Its revision does not cover them, so another write
+    /// committed between the two reads must not show as this one's change.
+    fn mirrored(&self) -> &'static [&'static str] {
+        match self {
+            Self::Tenant { .. } => &["single_actor_mode", "widening_second_approver"],
+            _ => &[],
+        }
+    }
+
+    /// The object as its `GET` route answers it, read on `connection`.
+    async fn read(&self, connection: &mut PgConnection) -> Result<Value, AdminHttpError> {
+        use serde_json::to_value;
+        let value = match self {
+            Self::Policy => to_value(policy::object(connection).await?),
+            Self::Keyset { tenant, keyset } => {
+                to_value(keyset_parents::object(connection, tenant, keyset).await?)
+            }
+            Self::KeysetVersion {
+                tenant,
+                keyset,
+                version,
+            } => to_value(keysets::object(connection, tenant, keyset, version).await?),
+            Self::Source { tenant, source } => {
+                to_value(sources::object(connection, tenant, source).await?)
+            }
+            Self::Operator { admin } => to_value(operators::operator(connection, admin).await?),
+            Self::Credential { admin, credential } => {
+                to_value(operators::credential(connection, admin, credential).await?)
+            }
+            Self::RoleBinding { binding } => {
+                to_value(operators::role_binding(connection, binding).await?)
+            }
+            Self::Egress { entry } => to_value(egress::object(connection, entry).await?),
+            Self::ResourceServer { server } => {
+                to_value(resource_servers::object(connection, server).await?)
+            }
+            Self::Assignment { server, assignment } => {
+                to_value(assignments::object(connection, server, assignment).await?)
+            }
+            Self::Action { server, action } => {
+                to_value(actions::object(connection, server, action).await?)
+            }
+            Self::Checker { server, checker } => {
+                to_value(checkers::object(connection, server, checker).await?)
+            }
+            Self::Tenant { tenant } => to_value(tenants::object(connection, tenant).await?),
+            Self::Principal { tenant, principal } => {
+                to_value(principals::object(connection, tenant, principal).await?)
+            }
+            Self::Service { tenant, service } => {
+                to_value(services::object(connection, tenant, service).await?)
+            }
+            Self::Binding { tenant, binding } => {
+                to_value(bindings::object(connection, tenant, binding).await?)
+            }
+            Self::Grant { tenant, grant } => {
+                to_value(grants::object(connection, tenant, grant).await?)
+            }
+        };
+        value.map_err(unwritable)
+    }
+}
+
+/// A dry run's answer, 200 either way: what an applied write would change,
+/// or the operation a pending one would store.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum DryAnswer {
+    Applied(AppliedPreview),
+    Pending(PendingPreview),
+}
+
+impl IntoResponse for DryAnswer {
+    fn into_response(self) -> Response {
+        (StatusCode::OK, Json(self)).into_response()
+    }
+}
+
+/// The answer of a dry run of a write that would apply (public-api
+/// API-164).
+#[derive(Debug, Serialize)]
+pub(super) struct AppliedPreview {
+    dry_run: bool,
+    /// `success`, `success_widening` or `success_single_actor`: the outcome
+    /// of the write's audit events.
+    mode: &'static str,
+    /// Whether the write would be refused without `acknowledge_widening`.
+    acknowledgement_required: bool,
+    /// The actions of the audit events the write appended, in order.
+    events: Vec<String>,
+    /// Each row the write changes: `kind`, `id`, and `before` and `after`
+    /// with the members that differ (`null` for a row created or deleted,
+    /// and the whole object on its other side).
+    changes: Value,
+    /// The request members that no answer shows.
+    not_shown: &'static [&'static str],
+    /// The members of `changes` that held an ID generated by the run, each
+    /// a dotted path, sorted; they are `null`.
+    generated: Vec<String>,
+}
+
+/// The audit events a dry run's write appended, by action and outcome, in
+/// order: every event from the first whose ID the run generated, since the
+/// write holds the audit chain head until it rolls back. An event of the
+/// signature algorithm policy may take an ID the run did not generate.
+const EVENTS: &str = "SELECT action, outcome FROM audit_event \
+     WHERE sequence >= (SELECT min(sequence) FROM audit_event WHERE id = ANY($1)) \
+     ORDER BY sequence";
+
 /// Runs one write as a dry run: [`run_write`](super::write::run_write)'s
-/// steps 1 to 4 (the same function, [`open_write`]), then `call`, then
-/// `SET CONSTRAINTS ALL IMMEDIATE`, so that the deferred constraint
-/// triggers run now rather than at a `COMMIT` that never comes, and
-/// `ROLLBACK`, on every path. An error of `call` maps as `run_write` maps
-/// it, and one of a deferred trigger as `run_write` maps a failed `COMMIT`
-/// that has a SQLSTATE.
+/// steps 1 to 4 (the same function, [`open_write`]), then, in the write's
+/// transaction:
+///
+/// 1. For a write that changes the object of its path, that object as its
+///    `GET` route reads it, authorization included. A refusal of this read
+///    waits for the write's answer, which wins; a statement that failed (the
+///    transaction can run no other) is answered at once.
+/// 2. `call`, then `SET CONSTRAINTS ALL IMMEDIATE`, so that the deferred
+///    constraint triggers run now rather than at a `COMMIT` that never
+///    comes. An error of `call` maps as `run_write` maps it, and one of a
+///    deferred trigger as `run_write` maps a failed `COMMIT` that has a
+///    SQLSTATE.
+/// 3. A pending write answers its operation ([`PendingPreview`]). An
+///    applied one: the basis check (the object read in step 1 is the one the
+///    write changed, else the retryable 503 `auth_unavailable`), then each
+///    object it changed or created read again (a created one under its
+///    `GET` route's authorization), then its audit events ([`EVENTS`]).
+/// 4. `ROLLBACK`, on every path.
 ///
 /// The write's row locks and the audit chain head's are held until the
 /// rollback, as a write holds them until its `COMMIT`. What the run logs is
 /// logged all the same: a rollback takes back no log line
 /// (`signature_algorithm.flagged` names an object that the dry run did not
 /// keep). The whole run is inside a `dry_run` span, which marks them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the T13.3 dry-run routes")
-)]
-pub(super) async fn run_dry_run<const N: usize, T, E>(
+pub(super) async fn run_dry_run<const N: usize, O, P, E>(
     state: &AdminState,
     peer: &AdminPeer,
     kinds: [IdKind; N],
+    preview: Preview<O>,
     call: impl for<'t> FnOnce(
-        &'t mut sqlx::Transaction<'static, Postgres>,
+        &'t mut Transaction<'static, Postgres>,
         WriteCall<'t, N>,
-    ) -> CallFuture<'t, Result<T, E>>,
-) -> Result<DryRun<T>, AdminHttpError>
+    ) -> CallFuture<'t, Result<Written<O, P>, E>>,
+) -> Result<DryAnswer, AdminHttpError>
 where
+    P: Previewed,
     E: fmt::Debug,
     for<'e> AdminHttpError: From<&'e E>,
 {
@@ -110,23 +522,257 @@ where
         };
         let (transaction, input) = open_write(state, peer, kinds, &recorded).await?;
         let mut held = Uncommitted::new(transaction);
-        let result = match call(held.transaction(), input).await {
-            Ok(value) => sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE")
-                .execute(&mut **held.transaction())
-                .await
-                .map(|_| value)
-                .map_err(|err| failed::<RegistryError>(&RegistryError::from(err))),
-            Err(err) => Err(failed(&err)),
-        };
+        let answer = observed(held.transaction(), input, preview, call, &recorded).await;
         held.discard().await;
-        let value = result?;
-        Ok(DryRun {
-            value,
-            generated: recorded
-                .ids
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        })
+        answer
     };
     run.instrument(tracing::warn_span!("dry_run")).await
+}
+
+/// [`run_dry_run`]'s steps 1 to 3, in `transaction`.
+async fn observed<const N: usize, O, P, E>(
+    transaction: &mut Transaction<'static, Postgres>,
+    input: WriteCall<'_, N>,
+    preview: Preview<O>,
+    call: impl for<'t> FnOnce(
+        &'t mut Transaction<'static, Postgres>,
+        WriteCall<'t, N>,
+    ) -> CallFuture<'t, Result<Written<O, P>, E>>,
+    recorded: &Recorded<'_>,
+) -> Result<DryAnswer, AdminHttpError>
+where
+    P: Previewed,
+    E: fmt::Debug,
+    for<'e> AdminHttpError: From<&'e E>,
+{
+    let identity = input.public_identity;
+    let Preview { rows, not_shown } = preview;
+    let changes = match rows {
+        Rows::Changed {
+            target,
+            basis,
+            deleted,
+        } => {
+            let before = seen(transaction, identity, &target).await;
+            if let Err(err) = before
+                && !usable(transaction).await
+            {
+                return Err(err);
+            }
+            if let Err(operation) = written(transaction, input, call).await? {
+                before?;
+                return pending(operation, recorded);
+            }
+            let before = before?;
+            if !basis.holds(&before) {
+                // Another write committed between the read and the write's
+                // lock: `before` is not what the write changed.
+                return Err(AdminHttpError::retry(ErrorCode::AuthUnavailable));
+            }
+            let after = if deleted {
+                None
+            } else {
+                let after = target.read(transaction).await?;
+                Some(carried(target.mirrored(), &before, after))
+            };
+            vec![change(target.kind(), Some(before), after)]
+        }
+        Rows::Created(created) => {
+            let object = match written(transaction, input, call).await? {
+                Ok(object) => object,
+                Err(operation) => return pending(operation, recorded),
+            };
+            let mut changes = Vec::new();
+            for target in created(&object) {
+                let after = seen(transaction, identity, &target).await?;
+                changes.push(change(target.kind(), None, Some(after)));
+            }
+            changes
+        }
+    };
+    let ids = recorded.ids();
+    let events: Vec<(String, String)> = sqlx::query_as(EVENTS)
+        .bind(ids.as_slice())
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|err| failed::<RegistryError>(&RegistryError::from(err)))?;
+    let mode = events
+        .iter()
+        .find_map(|(_, outcome)| {
+            [OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING]
+                .into_iter()
+                .find(|mode| mode == outcome)
+        })
+        .unwrap_or("success");
+    let mut changes = Value::Array(changes);
+    let mut generated = Vec::new();
+    without_ids(&mut changes, "changes", &ids, &mut generated);
+    generated.sort();
+    Ok(DryAnswer::Applied(AppliedPreview {
+        dry_run: true,
+        mode,
+        acknowledgement_required: mode != "success",
+        events: events.into_iter().map(|(action, _)| action).collect(),
+        changes,
+        not_shown,
+        generated,
+    }))
+}
+
+/// The write and its deferred constraints: what it returned when it
+/// applied, or the operation it would go pending with.
+async fn written<const N: usize, O, P, E>(
+    transaction: &mut Transaction<'static, Postgres>,
+    input: WriteCall<'_, N>,
+    call: impl for<'t> FnOnce(
+        &'t mut Transaction<'static, Postgres>,
+        WriteCall<'t, N>,
+    ) -> CallFuture<'t, Result<Written<O, P>, E>>,
+) -> Result<Result<O, P>, AdminHttpError>
+where
+    E: fmt::Debug,
+    for<'e> AdminHttpError: From<&'e E>,
+{
+    let written = call(transaction, input).await.map_err(|err| failed(&err))?;
+    sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut **transaction)
+        .await
+        .map_err(|err| failed::<RegistryError>(&RegistryError::from(err)))?;
+    Ok(match written {
+        Written::Created(object) | Written::Updated(object) => Ok(object),
+        Written::Pending(operation) => Err(operation),
+    })
+}
+
+/// The answer of a write that would go pending.
+fn pending<P: Previewed>(
+    operation: P,
+    recorded: &Recorded<'_>,
+) -> Result<DryAnswer, AdminHttpError> {
+    operation
+        .preview(&recorded.ids())
+        .map(DryAnswer::Pending)
+        .map_err(|err| failed(&err))
+}
+
+/// `target` as its `GET` route answers `identity`: its authorization, then
+/// its renderer, in `transaction`.
+async fn seen(
+    transaction: &mut Transaction<'static, Postgres>,
+    identity: &str,
+    target: &Target,
+) -> Result<Value, AdminHttpError> {
+    authorized(transaction, identity, &target.roles()).await?;
+    target.read(transaction).await
+}
+
+/// Whether `transaction` can still run a statement: a refused read (a
+/// missing row, a role not held) leaves it so, a failed statement does not.
+async fn usable(transaction: &mut Transaction<'static, Postgres>) -> bool {
+    sqlx::raw_sql("SELECT 1")
+        .execute(&mut **transaction)
+        .await
+        .is_ok()
+}
+
+/// `after` with `before`'s value of each member in `mirrored`.
+fn carried(mirrored: &[&str], before: &Value, mut after: Value) -> Value {
+    if let Value::Object(members) = &mut after {
+        for &name in mirrored {
+            if let Some(value) = before.get(name) {
+                members.insert(name.to_owned(), value.clone());
+            }
+        }
+    }
+    after
+}
+
+/// One change: `kind`, the object's `id` (its `instance_id` for the
+/// policy), and `before` and `after` with only the members that differ when
+/// both exist; a missing side is `null` and the other is whole.
+fn change(kind: &str, before: Option<Value>, after: Option<Value>) -> Value {
+    let id = after
+        .as_ref()
+        .or(before.as_ref())
+        .and_then(|object| object.get("id").or_else(|| object.get("instance_id")))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let (before, after) = match (before, after) {
+        (Some(Value::Object(before)), Some(Value::Object(after))) => {
+            let mut old = Map::new();
+            let mut new = Map::new();
+            for name in before.keys().chain(after.keys()) {
+                let was = before.get(name).cloned().unwrap_or(Value::Null);
+                let is = after.get(name).cloned().unwrap_or(Value::Null);
+                if was != is && !old.contains_key(name) {
+                    old.insert(name.clone(), was);
+                    new.insert(name.clone(), is);
+                }
+            }
+            (Value::Object(old), Value::Object(new))
+        }
+        (before, after) => (before.unwrap_or(Value::Null), after.unwrap_or(Value::Null)),
+    };
+    serde_json::json!({ "kind": kind, "id": id, "before": before, "after": after })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Target, carried, change};
+
+    #[test]
+    fn a_tenant_change_leaves_out_the_policys_members() {
+        let tenant = Target::Tenant {
+            tenant: "ten_a".to_owned(),
+        };
+        let before = json!({"id": "ten_a", "single_actor_mode": false,
+            "widening_second_approver": true, "revision": 1});
+        // The policy changed between the two reads.
+        let after = json!({"id": "ten_a", "single_actor_mode": true,
+            "widening_second_approver": false, "revision": 2});
+        let after = carried(tenant.mirrored(), &before, after);
+        assert_eq!(
+            change("tenant", Some(before), Some(after)),
+            json!({
+                "kind": "tenant",
+                "id": "ten_a",
+                "before": {"revision": 1},
+                "after": {"revision": 2},
+            })
+        );
+    }
+
+    #[test]
+    fn a_change_shows_the_members_that_differ() {
+        let before = json!({"id": "a", "name": "x", "list": [1, 2], "revision": 1});
+        let after = json!({"id": "a", "name": "x", "list": [1, 2, 3], "revision": 2});
+        assert_eq!(
+            change("tenant", Some(before.clone()), Some(after.clone())),
+            json!({
+                "kind": "tenant",
+                "id": "a",
+                "before": {"list": [1, 2], "revision": 1},
+                "after": {"list": [1, 2, 3], "revision": 2},
+            })
+        );
+        assert_eq!(
+            change("tenant", None, Some(after.clone())),
+            json!({"kind": "tenant", "id": "a", "before": null, "after": after})
+        );
+        assert_eq!(
+            change("tenant", Some(before.clone()), None),
+            json!({"kind": "tenant", "id": "a", "before": before, "after": null})
+        );
+        let policy = json!({"instance_id": "inst_1", "revision": 1});
+        assert_eq!(
+            change(
+                "instance_security_policy",
+                Some(policy.clone()),
+                Some(policy)
+            )["id"],
+            json!("inst_1")
+        );
+    }
 }

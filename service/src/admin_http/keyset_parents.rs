@@ -36,13 +36,16 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::KeysetObject;
 use super::operations::{ListParams, OperationBody, end_read, list_query, store};
 use super::page_body::{trim, unwritable};
-use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, Written, acknowledgement, no_nul, parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
@@ -98,6 +101,8 @@ pub(super) struct UpdateBody {
     acknowledge_widening: bool,
 }
 
+acknowledgement!(CreateBody, UpdateBody);
+
 impl UpdateBody {
     /// The changes, the expected revision and the acknowledgement.
     fn into_changes(self) -> (TrustKeysetChanges, i64, bool) {
@@ -132,12 +137,12 @@ async fn written(
 /// create applied, 202 with the pending `trust_keyset_create` operation when
 /// it needs a second approver. Every create is widening, enabled or
 /// disabled.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<KeysetObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<KeysetObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     let kinds = [
@@ -145,7 +150,14 @@ pub(super) async fn create(
         IdKind::AdministrativeOperation,
         IdKind::AuditEvent,
     ];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    let tenant = tenant_id.clone();
+    let preview = Preview::create(move |keyset: &KeysetObject| {
+        vec![Target::Keyset {
+            tenant,
+            keyset: keyset.id().to_owned(),
+        }]
+    });
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [keyset_id, operation_id, event_id] = &call.ids;
             let (new, acknowledge_widening) = body.into_new(keyset_id, &tenant_id);
@@ -171,17 +183,22 @@ pub(super) async fn create(
 /// only a disable-only update (the status `disabled`, the name the stored
 /// one) applies; any other is 409 `tenant_disabled`, after the revision
 /// check.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<UpdateBody>,
-) -> Result<Written<KeysetObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<UpdateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<KeysetObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, keyset_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), keyset_id.as_str()])?;
     let (changes, expected_revision, acknowledge_widening) = body.into_changes();
     let kinds = [IdKind::AdministrativeOperation, IdKind::AuditEvent];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    let target = Target::Keyset {
+        tenant: tenant_id.clone(),
+        keyset: keyset_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [operation_id, event_id] = &call.ids;
             let submission = Submission {
@@ -288,11 +305,22 @@ pub(super) async fn read(
     let Path((tenant_id, keyset_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), keyset_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
-    let keyset = get_trust_keyset(&mut *transaction, &tenant_id, &keyset_id)
+    let keyset = object(&mut transaction, &tenant_id, &keyset_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(keyset))
+}
+
+/// The keyset as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    keyset_id: &str,
+) -> Result<KeysetObject, AdminHttpError> {
+    let keyset = get_trust_keyset(&mut *connection, tenant_id, keyset_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(KeysetObject::from(keyset)))
+    Ok(KeysetObject::from(keyset))
 }
 
 #[cfg(test)]

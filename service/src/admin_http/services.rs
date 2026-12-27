@@ -41,7 +41,9 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::ServiceObject;
 use super::operations::{ListParams, end_read, list_query, store};
@@ -49,7 +51,10 @@ use super::operators::admin_request;
 use super::page_body::{trim, unwritable};
 use super::principals::parent;
 use super::sources::{DisableBody, PatchBody};
-use super::write::{AdminWrite, RemoveBody, Written, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, RemoveBody, Runner, WRITE_BODY_LIMIT, Written, no_acknowledgement, no_nul,
+    parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, ServiceCreate, add_service_identity_resource_server, create_service_principal,
@@ -133,6 +138,17 @@ pub(super) struct AudienceBody {
     expected_revision: i64,
 }
 
+no_acknowledgement!(CreateBody, UpdateBody, AudienceBody);
+
+/// The service identity of a path, the object every update of it changes
+/// (its audiences' included).
+fn service(tenant_id: &str, service_id: &str) -> Target {
+    Target::Service {
+        tenant: tenant_id.to_owned(),
+        service: service_id.to_owned(),
+    }
+}
+
 /// One page of a tenant's service identities: each the object a write
 /// answers, and the cursor of the next page (the last ID) when one follows
 /// the last one listed, else `null`. As for the principal list, a full page
@@ -168,16 +184,30 @@ const NO_IDS: [IdKind; 0] = [];
 /// ([`create_service_principal`]; `principal.create`, then
 /// `service_identity.create`), 201 with the service identity at revision 1.
 /// Never gated.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<ServiceObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     let new = ServiceCreate::from(body);
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    // The principal and its identity, which share their ID.
+    let tenant = tenant_id.clone();
+    let preview = Preview::create(move |service: &ServiceObject| {
+        vec![
+            Target::Principal {
+                tenant: tenant.clone(),
+                principal: service.id().to_owned(),
+            },
+            Target::Service {
+                tenant,
+                service: service.id().to_owned(),
+            },
+        ]
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(transaction, call.public_identity, &tenant_id, None).await?;
             let request = admin_request(&call);
@@ -197,15 +227,20 @@ pub(super) async fn create(
 /// revision, its audiences and its principal unchanged. Never gated. In a
 /// disabled tenant only a disable-only write applies; any other is 409
 /// `tenant_disabled`, after the revision check.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<PatchBody<UpdateBody>>,
-) -> Result<Written<ServiceObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody<UpdateBody>, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, service_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), service_id.as_str()])?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let expected_revision = match &body {
+        PatchBody::Disable(body) => body.expected_revision,
+        PatchBody::Replace(body) => body.expected_revision,
+    };
+    let preview = Preview::update(service(&tenant_id, &service_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::ServiceIdentity, service_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -248,19 +283,20 @@ pub(super) async fn update(
 /// addition of `resource_server_id` to the identity's audiences
 /// ([`add_service_identity_resource_server`], `service_identity.update`),
 /// 200 with the identity at its new revision. Never gated.
-pub(super) async fn add_audience(
+pub(super) async fn add_audience<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<AudienceBody>,
-) -> Result<Written<ServiceObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<AudienceBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, service_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), service_id.as_str()])?;
     let AudienceBody {
         resource_server_id,
         expected_revision,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(service(&tenant_id, &service_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::ServiceIdentity, service_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -286,16 +322,17 @@ pub(super) async fn add_audience(
 /// `service_identity.update`), 200 with the identity at its new revision,
 /// its `max_resource_constraints` `null` when the stored value cannot be
 /// rendered; it narrows, so it applies in a disabled tenant. Never gated.
-pub(super) async fn remove_audience(
+pub(super) async fn remove_audience<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String, String)>, PathRejection>,
-    write: AdminWrite<RemoveBody>,
-) -> Result<Written<ServiceObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<RemoveBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, service_id, server_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), service_id.as_str(), server_id.as_str()])?;
     let RemoveBody { expected_revision } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(service(&tenant_id, &service_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::ServiceIdentity, service_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -377,20 +414,30 @@ pub(super) async fn read(
     let Path((tenant_id, service_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), service_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    let service = object(&mut transaction, &tenant_id, &service_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(service))
+}
+
+/// The service identity `service_id` of `tenant_id` as its read answers it,
+/// 404 when the tenant has no such identity.
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    service_id: &str,
+) -> Result<ServiceObject, AdminHttpError> {
     check_tenant_child(
-        &mut *transaction,
+        &mut *connection,
         TenantChild::ServiceIdentity,
-        &tenant_id,
-        &service_id,
+        tenant_id,
+        service_id,
     )
     .await
     .map_err(store)?;
-    let row: Rendered<_> =
-        get_service_identity_rendered(&mut *transaction, &tenant_id, &service_id)
-            .await
-            .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(ServiceObject::from(row)))
+    let row: Rendered<_> = get_service_identity_rendered(&mut *connection, tenant_id, service_id)
+        .await
+        .map_err(store)?;
+    Ok(ServiceObject::from(row))
 }
 
 #[cfg(test)]
@@ -404,11 +451,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::{ServiceIdentity, Status};
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")

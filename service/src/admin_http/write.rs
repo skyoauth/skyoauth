@@ -11,6 +11,7 @@
 use std::{
     collections::BTreeSet,
     fmt,
+    marker::PhantomData,
     pin::Pin,
     time::{Duration, SystemTime},
 };
@@ -31,6 +32,7 @@ use serde::{
 };
 use sqlx::{Postgres, Transaction};
 
+use super::dry_run::{Preview, Previewed};
 use super::operations::{bounded_read, end_read};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::{IdError, IdGenerator, IdKind};
@@ -233,16 +235,23 @@ pub(super) async fn begin_bounded(
 /// its own 400 `text/plain` before the peer is checked. The handler maps
 /// the `Result` with [`parameter`], in its body, after this extractor has
 /// checked the peer: 401 without one, then 400 `invalid_request`.
+///
+/// `R` is the handler's [`Runner`]: [`Commit`] for a write's route, the dry
+/// run's ([`Dry`](super::dry_run::Dry)) for its twin under
+/// `/admin/v1/dry-run/`, which this extractor hands the body marked
+/// acknowledged ([`AcknowledgeWidening`]) once it parsed.
 #[derive(Debug)]
-pub(super) struct AdminWrite<T, const LIMIT: usize = WRITE_BODY_LIMIT> {
+pub(super) struct AdminWrite<T, const LIMIT: usize = WRITE_BODY_LIMIT, R = Commit> {
     pub(super) peer: AdminPeer,
     pub(super) body: T,
+    pub(super) runner: PhantomData<fn() -> R>,
 }
 
-impl<S, T, const LIMIT: usize> FromRequest<S> for AdminWrite<T, LIMIT>
+impl<S, T, const LIMIT: usize, R> FromRequest<S> for AdminWrite<T, LIMIT, R>
 where
     S: Send + Sync,
-    T: DeserializeOwned + Send,
+    T: DeserializeOwned + AcknowledgeWidening + Send,
+    R: Runner,
 {
     type Rejection = AdminHttpError;
 
@@ -257,13 +266,132 @@ where
         let Ok(bytes) = to_bytes(body, LIMIT).await else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
-        let Ok(body) = serde_json::from_slice::<T>(&bytes) else {
+        let Ok(mut body) = serde_json::from_slice::<T>(&bytes) else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
         if !is_strict_json(&bytes) || !is_object(&bytes) {
             return Err(AdminHttpError::INVALID_REQUEST);
         }
-        Ok(Self { peer, body })
+        R::prepare(&mut body);
+        Ok(Self {
+            peer,
+            body,
+            runner: PhantomData,
+        })
+    }
+}
+
+/// A write body's `acknowledge_widening`, which a dry run sets before the
+/// write runs (public-api API-164: the dry run runs the write as
+/// acknowledged). Every body type an [`AdminWrite`] parses implements it,
+/// so a new body does not compile without saying what it does; one without
+/// the member does nothing, and still refuses the member as unknown (400),
+/// since the parse comes first.
+pub(super) trait AcknowledgeWidening {
+    /// Marks the body acknowledged: its `acknowledge_widening`, if it has
+    /// one, is `true`.
+    fn acknowledge_widening(&mut self);
+}
+
+/// A body that takes no `acknowledge_widening` ([`AcknowledgeWidening`]
+/// does nothing).
+macro_rules! no_acknowledgement {
+    ($($body:ty),+ $(,)?) => {
+        $(impl $crate::admin_http::write::AcknowledgeWidening for $body {
+            fn acknowledge_widening(&mut self) {}
+        })+
+    };
+}
+
+/// A body whose `acknowledge_widening` member ([`AcknowledgeWidening`]) is
+/// set.
+macro_rules! acknowledgement {
+    ($($body:ty),+ $(,)?) => {
+        $(impl $crate::admin_http::write::AcknowledgeWidening for $body {
+            fn acknowledge_widening(&mut self) {
+                self.acknowledge_widening = true;
+            }
+        })+
+    };
+}
+
+pub(super) use {acknowledgement, no_acknowledgement};
+
+no_acknowledgement!(RemoveBody);
+
+/// How a write handler runs its write, chosen when the route is registered
+/// (no flag at run time): [`Commit`] runs it ([`run_write`]) and answers
+/// [`Written`]; the dry run's ([`Dry`](super::dry_run::Dry)) runs it and
+/// rolls it back ([`run_dry_run`](super::dry_run::run_dry_run)), answering
+/// what it would do. A handler generic over it is the same code on both
+/// routes.
+pub(super) trait Runner: Send + Sync + 'static {
+    /// The answer of a write that `call` returned `Written<O, P>` for.
+    type Answer<O, P>: IntoResponse + Send
+    where
+        O: Serialize + Send,
+        P: Serialize + Send;
+
+    /// What the body extractor does to a parsed body before the handler
+    /// sees it.
+    fn prepare<T: AcknowledgeWidening>(body: &mut T);
+
+    /// Runs `call` as [`run_write`] does, the dry run reading the rows that
+    /// `preview` names around it; a write ignores `preview`.
+    fn run<'a, const N: usize, O, P, E, F>(
+        state: &'a AdminState,
+        peer: &'a AdminPeer,
+        kinds: [IdKind; N],
+        preview: Preview<O>,
+        call: F,
+    ) -> impl Future<Output = Result<Self::Answer<O, P>, AdminHttpError>> + Send + 'a
+    where
+        O: Serialize + Send + 'a,
+        P: Previewed + Serialize + Send + 'a,
+        E: fmt::Debug + Send + 'a,
+        for<'e> AdminHttpError: From<&'e E>,
+        F: for<'t> FnOnce(
+                &'t mut Transaction<'static, Postgres>,
+                WriteCall<'t, N>,
+            ) -> CallFuture<'t, Result<Written<O, P>, E>>
+            + Send
+            + 'a;
+}
+
+/// The [`Runner`] of a write's own route: [`run_write`].
+#[derive(Debug)]
+pub(super) enum Commit {}
+
+impl Runner for Commit {
+    type Answer<O, P>
+        = Written<O, P>
+    where
+        O: Serialize + Send,
+        P: Serialize + Send;
+
+    fn prepare<T: AcknowledgeWidening>(_: &mut T) {}
+
+    fn run<'a, const N: usize, O, P, E, F>(
+        state: &'a AdminState,
+        peer: &'a AdminPeer,
+        kinds: [IdKind; N],
+        preview: Preview<O>,
+        call: F,
+    ) -> impl Future<Output = Result<Written<O, P>, AdminHttpError>> + Send + 'a
+    where
+        O: Serialize + Send + 'a,
+        P: Previewed + Serialize + Send + 'a,
+        E: fmt::Debug + Send + 'a,
+        for<'e> AdminHttpError: From<&'e E>,
+        F: for<'t> FnOnce(
+                &'t mut Transaction<'static, Postgres>,
+                WriteCall<'t, N>,
+            ) -> CallFuture<'t, Result<Written<O, P>, E>>
+            + Send
+            + 'a,
+    {
+        drop(preview);
+        run_write(state, peer, kinds, call)
     }
 }
 
@@ -750,12 +878,14 @@ mod tests {
 
         use crate::admin_http::{
             AdminHttpError, AdminPeer,
-            write::{AdminWrite, WRITE_BODY_LIMIT},
+            write::{AcknowledgeWidening, AdminWrite, WRITE_BODY_LIMIT},
         };
 
         /// `body` as the request layer reads a write body: a `PATCH` with a
         /// JSON content type and a peer (an Ed25519 key, as in `peer.rs`).
-        pub(in crate::admin_http) async fn parse<T: DeserializeOwned + Send>(
+        pub(in crate::admin_http) async fn parse<
+            T: DeserializeOwned + AcknowledgeWidening + Send,
+        >(
             body: &str,
         ) -> Result<T, AdminHttpError> {
             let mut request = Request::builder()
@@ -802,7 +932,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::admin_http::dry_run::run_dry_run;
+    use crate::admin_http::dry_run::{Dry, DryAnswer, run_dry_run};
     use crate::admin_http::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
         BINDING_READ_ROUTES, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, ErrorCode, GRANT_READ_ROUTES,
@@ -885,6 +1015,10 @@ mod tests {
     struct UploadBody {
         public_jwks: serde_json::Value,
     }
+
+    acknowledgement!(ProbeBody);
+    // Any JSON object: the body of the serve loop's unit test handlers too.
+    no_acknowledgement!(NullableBody, UploadBody, serde_json::Value);
 
     /// What a probe's call returns.
     #[derive(Debug, Serialize)]
@@ -1008,7 +1142,7 @@ mod tests {
         State(state): State<AdminState>,
         write: AdminWrite<ProbeBody>,
     ) -> Result<Written<ProbeObject, PendingProbe>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
+        let AdminWrite { peer, body, .. } = write;
         let object = run_write(&state, &peer, [IdKind::TrustSource], |transaction, call| {
             Box::pin(probe(transaction, call, body))
         })
@@ -1016,21 +1150,31 @@ mod tests {
         Ok(Written::Created(object))
     }
 
-    /// [`create_probe`]'s write as a dry run: what the call returned, and the
-    /// IDs the run generated.
+    /// [`create_probe`]'s write as a dry run, with no object to read: the
+    /// answer has no change, and the IDs the run generated. A transaction
+    /// that is not `READ COMMITTED` fails the `isolation` probe (409).
     async fn dry_probe(
         State(state): State<AdminState>,
-        write: AdminWrite<ProbeBody>,
-    ) -> Result<axum::Json<serde_json::Value>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
-        let run = run_dry_run(&state, &peer, [IdKind::TrustSource], |transaction, call| {
-            Box::pin(probe(transaction, call, body))
-        })
-        .await?;
-        Ok(axum::Json(serde_json::json!({
-            "value": run.value,
-            "generated": run.generated,
-        })))
+        write: AdminWrite<ProbeBody, WRITE_BODY_LIMIT, Dry>,
+    ) -> Result<DryAnswer, AdminHttpError> {
+        let AdminWrite { peer, body, .. } = write;
+        let preview = Preview::create(|_: &ProbeObject| Vec::new());
+        run_dry_run(
+            &state,
+            &peer,
+            [IdKind::TrustSource],
+            preview,
+            |transaction, call| {
+                Box::pin(async move {
+                    let object = probe(transaction, call, body).await?;
+                    match object.isolation.as_deref() {
+                        None | Some("read committed") => Ok(Written::<_, ()>::Created(object)),
+                        Some(_) => Err(RegistryError::Guard),
+                    }
+                })
+            },
+        )
+        .await
     }
 
     /// Applied with `acknowledge_widening`, else pending.
@@ -1039,7 +1183,7 @@ mod tests {
         path: Result<Path<String>, PathRejection>,
         write: AdminWrite<ProbeBody>,
     ) -> Result<Written<ProbeObject, PendingProbe>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
+        let AdminWrite { peer, body, .. } = write;
         let Path(id) = parameter(path)?;
         run_write(&state, &peer, [], |transaction, call| {
             Box::pin(async move {
@@ -1072,7 +1216,7 @@ mod tests {
         State(state): State<AdminState>,
         write: AdminWrite<UploadBody, KEYSET_UPLOAD_BODY_LIMIT>,
     ) -> Result<Written<usize, ()>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
+        let AdminWrite { peer, body, .. } = write;
         let size = body.public_jwks.to_string().len();
         run_write(&state, &peer, [], |_, _| {
             Box::pin(async move { Ok::<_, RegistryError>(size) })
@@ -1131,7 +1275,7 @@ mod tests {
         )
     }
 
-    async fn extract<T: DeserializeOwned + Send, const LIMIT: usize>(
+    async fn extract<T: DeserializeOwned + AcknowledgeWidening + Send, const LIMIT: usize>(
         request: Request,
     ) -> Result<AdminWrite<T, LIMIT>, AdminHttpError> {
         AdminWrite::<T, LIMIT>::from_request(request, &()).await
@@ -2603,19 +2747,23 @@ mod tests {
 
             let (status, _, body) = dry(KEY, "dry").await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(body["value"]["id"], "tsrc_00000000000000000000000001");
             assert_eq!(
-                body["generated"],
-                serde_json::json!([
-                    "tsrc_00000000000000000000000001",
-                    "evt_00000000000000000000000001",
-                ])
+                body,
+                serde_json::json!({
+                    "dry_run": true,
+                    "mode": "success",
+                    "acknowledgement_required": false,
+                    "events": [],
+                    "changes": [],
+                    "not_shown": [],
+                    "generated": [],
+                })
             );
             assert_eq!(rows(db.pool(), "dry").await, 0);
 
-            let (status, _, body) = dry(KEY, "isolation").await;
+            // 409 unless the transaction is READ COMMITTED.
+            let (status, _, _) = dry(KEY, "isolation").await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(body["value"]["isolation"], "read committed");
 
             for (name, status, code) in [
                 ("fail", StatusCode::CONFLICT, "conflict"),

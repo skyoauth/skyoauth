@@ -152,10 +152,6 @@ impl OperationBody {
     /// rolled back: each string of the plan that is one of `ids`, the IDs the
     /// run generated, becomes `null`. A plan that cannot be read back or
     /// written again is a server error.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the T13.3 dry-run routes")
-    )]
     pub(super) fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError> {
         let unreadable = || {
             RegistryError::Other(sqlx::Error::Decode(
@@ -185,8 +181,14 @@ impl OperationBody {
 }
 
 /// Replaces every string of `value` (at `path`) that is one of `ids` with
-/// `null`, and records its path in `replaced`.
-fn without_ids(value: &mut Value, path: &str, ids: &[String], replaced: &mut Vec<String>) {
+/// `null`, and records its path in `replaced` (a pending operation's plan
+/// here, an applied write's changes in `dry_run`).
+pub(super) fn without_ids(
+    value: &mut Value,
+    path: &str,
+    ids: &[String],
+    replaced: &mut Vec<String>,
+) {
     match value {
         Value::String(text) if ids.contains(text) => {
             *value = Value::Null;
@@ -432,21 +434,35 @@ pub(super) async fn read_as_one_of(
     // The anchor (in `bounded_read`) before the binding, which could answer
     // 200 or 403.
     let mut transaction = bounded_read(state, peer).await?;
+    authorized(&mut transaction, peer.public_identity(), roles).await?;
+    Ok(transaction)
+}
+
+/// [`read_as_one_of`]'s authorization, on `connection`: the bindings of
+/// `public_identity` in the order given, the first hit ending the lookup,
+/// then 401 for a credential that authenticates no one and 403 for a usable
+/// one with none of them. A dry run (`dry_run`) authorizes the reads of the
+/// rows it shows with it, in the write's transaction.
+pub(super) async fn authorized(
+    connection: &mut PgConnection,
+    public_identity: &str,
+    roles: &[(OperatorScope<'_>, AdminRole)],
+) -> Result<(), AdminHttpError> {
     for (scope, role) in roles {
         let request = OperatorRequest {
-            public_identity: peer.public_identity(),
+            public_identity,
             scope: *scope,
             role: *role,
         };
-        if authorize_operator(&mut *transaction, &request)
+        if authorize_operator(&mut *connection, &request)
             .await
             .map_err(store)?
             .is_some()
         {
-            return Ok(transaction);
+            return Ok(());
         }
     }
-    Err(refusal(&mut transaction, peer).await)
+    Err(refusal(connection, public_identity).await)
 }
 
 /// The transaction of the instance-identity read (`identity`), as
@@ -469,18 +485,15 @@ pub(super) async fn read_as_any_binding(
     {
         return Ok(transaction);
     }
-    Err(refusal(&mut transaction, peer).await)
+    Err(refusal(&mut transaction, peer.public_identity()).await)
 }
 
 /// The answer to a caller the read's authorization refused, in the read's
 /// transaction: 403 for a usable credential, 401 for one that
 /// authenticates no one ([`authenticate_operator`]); a store failure maps
 /// as [`store`] maps it.
-async fn refusal(
-    transaction: &mut Transaction<'static, Postgres>,
-    peer: &AdminPeer,
-) -> AdminHttpError {
-    match authenticate_operator(&mut **transaction, peer.public_identity()).await {
+async fn refusal(connection: &mut PgConnection, public_identity: &str) -> AdminHttpError {
+    match authenticate_operator(&mut *connection, public_identity).await {
         Ok(true) => AdminHttpError::FORBIDDEN,
         Ok(false) => AdminHttpError::UNAUTHENTICATED,
         Err(err) => store(err),

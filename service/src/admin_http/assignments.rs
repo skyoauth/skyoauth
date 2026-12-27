@@ -36,7 +36,9 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status};
 use super::objects::AssignmentObject;
 use super::operations::{ListParams, end_read, list_query, store};
@@ -44,7 +46,9 @@ use super::operators::{admin_request, security_admin_read};
 use super::page_body::{trim, unwritable};
 use super::resource_servers::parent;
 use super::sources::{DisableBody, PatchBody, stored_list};
-use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, Written, no_acknowledgement, no_nul, parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, AssignmentCreate, create_audience_tenant_assignment,
@@ -105,6 +109,8 @@ pub(super) struct UpdateBody {
     expected_revision: i64,
 }
 
+no_acknowledgement!(CreateBody, UpdateBody);
+
 impl UpdateBody {
     /// The changes and the expected revision.
     fn into_changes(self) -> (AudienceTenantAssignmentChanges, i64) {
@@ -148,16 +154,23 @@ const NO_IDS: [IdKind; 0] = [];
 
 /// `POST /admin/v1/resource-servers/{rs}/tenant-assignments`: the create of
 /// an assignment of `{rs}`, 201 with the assignment. Never gated.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<AssignmentObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<AssignmentObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(server_id) = parameter(path)?;
     no_nul([server_id.as_str()])?;
+    let server = server_id.clone();
+    let preview = Preview::create(move |assignment: &AssignmentObject| {
+        vec![Target::Assignment {
+            server,
+            assignment: assignment.id().to_owned(),
+        }]
+    });
     let new = body.into_create(server_id);
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -180,15 +193,24 @@ pub(super) async fn create(
 /// `status` and the revision alone, and answers a stored
 /// `constraint_versions` it cannot render as `null`), each 200 with the
 /// assignment at its new revision. Never gated.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<PatchBody<UpdateBody>>,
-) -> Result<Written<AssignmentObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody<UpdateBody>, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<AssignmentObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((server_id, assignment_id)) = parameter(path)?;
     no_nul([server_id.as_str(), assignment_id.as_str()])?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let expected_revision = match &body {
+        PatchBody::Disable(body) => body.expected_revision,
+        PatchBody::Replace(body) => body.expected_revision,
+    };
+    let target = Target::Assignment {
+        server: server_id.clone(),
+        assignment: assignment_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(
                 transaction,
@@ -303,20 +325,30 @@ pub(super) async fn read(
     let Path((server_id, assignment_id)) = parameter(path)?;
     no_nul([server_id.as_str(), assignment_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
+    let assignment = object(&mut transaction, &server_id, &assignment_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(assignment))
+}
+
+/// The assignment as [`read`] answers it, read on `connection` (by `read`,
+/// and by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    server_id: &str,
+    assignment_id: &str,
+) -> Result<AssignmentObject, AdminHttpError> {
     check_server_child(
-        &mut *transaction,
+        &mut *connection,
         ServerChild::Assignment,
-        &server_id,
-        &assignment_id,
+        server_id,
+        assignment_id,
     )
     .await
     .map_err(store)?;
-    let row: Rendered<_> =
-        get_audience_tenant_assignment_rendered(&mut *transaction, &assignment_id)
-            .await
-            .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(AssignmentObject::from(row)))
+    let row: Rendered<_> = get_audience_tenant_assignment_rendered(&mut *connection, assignment_id)
+        .await
+        .map_err(store)?;
+    Ok(AssignmentObject::from(row))
 }
 
 #[cfg(test)]
@@ -330,11 +362,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::{AudienceTenantAssignment, Status};
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")

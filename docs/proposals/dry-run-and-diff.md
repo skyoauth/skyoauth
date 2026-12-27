@@ -230,13 +230,27 @@ say where they differ; the contract is public-api API-164.
 - **A pending write** is previewed from what the write returns: every
   string of the plan that is an ID generated during the run becomes `null`,
   so no plan needs its own rule.
-- **A row diff** (not built) is to be read with the `GET` renderers: in a
-  savepoint, run the write, take the kind and ID from its audit event, read
-  the object, roll back to the savepoint and read it again. It shows nothing
-  the caller could not read with a `GET`, it names or shows every row the
-  write changes (cascades and revocations included), and its `before` and
-  `after` come from a consistent basis: rolling back to the savepoint
-  releases the locks taken after it.
+- **The row diff** is read with the `GET` renderers and each `GET`'s
+  authorization. As built there is no savepoint: the object is read
+  before the write, first in the write's transaction and with no extra
+  lock, then the write runs, then the object is read again. The basis is
+  checked instead: when the write applies, the `before` read must be of
+  the revision the request expected (an operator's or credential's
+  disable, which take none: of an enabled one), or the answer is 503
+  `auth_unavailable` with `Retry-After`. A refusal of the `before` read
+  never replaces the write's own. The events and `mode` come from the
+  audit events the run appended. It shows nothing the caller could not
+  read with a `GET`; a registry test runs each dry run route and its write
+  and checks that every row the write changes is shown, named in
+  `not_shown` or an audit row.
+- **A renderer beyond its revision.** A tenant's object shows the
+  policy's `single_actor_mode` and `widening_second_approver`, read from
+  the policy row, which the tenant's revision does not cover. No tenant
+  write changes them, so a tenant update's diff leaves them out, whatever
+  a policy write committed between its two reads. The other `GET`
+  renderers take members only from their object's row and its sets (their
+  other joins are existence checks); the operator and credential objects
+  have no revision.
 - **Effects a rollback does not undo.** No write changes state in the
   process or wakes another task (the sink forwarder reads committed rows).
   Two effects remain: IDs are drawn from the generator, and a write that
@@ -248,9 +262,10 @@ say where they differ; the contract is public-api API-164.
   among them, until its rollback, so it delays other audited writes as a
   write does, and it leaves no audit event. It takes a credential with the
   write's authority; nothing limits its rate today.
-- **Built:** the runner and the preview of a pending operation. **Not
-  built:** the routes, the row diff, the `mode` of an applied write and the
-  operator client's `--dry-run`.
+- **Built:** the runner, the routes (`ADMIN_DRY_RUN_ROUTES`, 43, the
+  handler chosen by type, so no runtime flag), the preview of a pending
+  operation and the applied answer (public-api API-164). **Not built:**
+  the operator client's `--dry-run`.
 
 ## Open items
 
@@ -271,5 +286,5 @@ say where they differ; the contract is public-api API-164.
    (`REPEATABLE READ`, `READ ONLY`, then the same minimum-timeouts
    statement; S7a-3, [the S7 note](s7-admin-listener.md), 2(c)). Their
    refusal maps to a retryable 503 (section 4).
-6. **Contract text.** public-api API-164; the members of an applied write's
-   answer are still to be written there.
+6. **Contract text.** public-api API-164, the applied write's answer
+   included.

@@ -49,13 +49,17 @@ use axum::{
 };
 use serde::de::{self, Deserializer, Unexpected};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
 use super::operations::{ListParams, OperationBody, end_read, list_query, store};
 use super::page_body::{trim, unwritable};
-use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
+use super::write::{
+    AcknowledgeWidening, AdminWrite, Runner, WRITE_BODY_LIMIT, Written, acknowledgement,
+    no_acknowledgement, no_nul, parameter, required,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
@@ -285,6 +289,19 @@ pub(super) enum PatchBody<R = UpdateBody> {
     Replace(Box<R>),
 }
 
+acknowledgement!(CreateBody, UpdateBody);
+no_acknowledgement!(DisableBody);
+
+/// The full replace's acknowledgement; the short disable takes none.
+impl<R: AcknowledgeWidening> AcknowledgeWidening for PatchBody<R> {
+    fn acknowledge_widening(&mut self) {
+        match self {
+            Self::Disable(_) => {}
+            Self::Replace(body) => body.acknowledge_widening(),
+        }
+    }
+}
+
 /// The answer of a gated write: the applied source, as `applied` wraps it
 /// (201 for a create, 200 for an update), or the pending operation (202),
 /// read back in the write's transaction. The source is the object an
@@ -307,12 +324,12 @@ async fn written(
 /// `POST /admin/v1/tenants/{tenant}/trust-sources`: 201 with the source
 /// when the create applied, 202 with the pending operation when it needs a
 /// second approver. Every create is widening.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<SourceObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<SourceObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     // The second ID is the source's `cluster_id`, used only by a
@@ -327,7 +344,14 @@ pub(super) async fn create(
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    let tenant = tenant_id.clone();
+    let preview = Preview::create(move |source: &SourceObject| {
+        vec![Target::Source {
+            tenant,
+            source: source.id().to_owned(),
+        }]
+    });
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [
                 source_id,
@@ -365,12 +389,12 @@ pub(super) async fn create(
 /// once (200) once authorized at the expected revision, never pending,
 /// its answer's `proof_bounds` `null` when the stored value cannot be
 /// rendered.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<PatchBody>,
-) -> Result<Written<SourceObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<SourceObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, source_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), source_id.as_str()])?;
     // The last ID is the flagged-use event's, as for a create.
@@ -379,7 +403,16 @@ pub(super) async fn update(
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    let expected_revision = match &body {
+        PatchBody::Disable(body) => body.expected_revision,
+        PatchBody::Replace(body) => body.expected_revision,
+    };
+    let target = Target::Source {
+        tenant: tenant_id.clone(),
+        source: source_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [operation_id, event_id, flagged_event_id] = &call.ids;
             let mut submission = Submission {
@@ -506,11 +539,22 @@ pub(super) async fn read(
     let Path((tenant_id, source_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), source_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
-    let source = read_trust_source_text(&mut *transaction, &tenant_id, &source_id)
+    let source = object(&mut transaction, &tenant_id, &source_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(source))
+}
+
+/// The source as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    source_id: &str,
+) -> Result<SourceObject, AdminHttpError> {
+    let source = read_trust_source_text(&mut *connection, tenant_id, source_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(rendered(source)))
+    Ok(rendered(source))
 }
 
 #[cfg(test)]
@@ -529,7 +573,9 @@ mod tests {
     use crate::persistence::registry::Status;
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")

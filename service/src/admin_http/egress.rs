@@ -32,7 +32,9 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status};
 use super::objects::{EgressEntryObject, EgressViewObject};
 use super::operations::{
@@ -40,7 +42,9 @@ use super::operations::{
 };
 use super::operators::{admin_request, gated, security_admin_read};
 use super::sources::stored;
-use super::write::{AdminWrite, Written, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, Written, acknowledgement, no_nul, parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, EgressEntryCreate, create_egress_entry, disable_egress_entry,
@@ -84,6 +88,8 @@ pub(super) struct StatusBody {
     acknowledge_widening: bool,
 }
 
+acknowledgement!(CreateBody, StatusBody);
+
 /// One page of egress allowlist entries.
 #[derive(Debug, Serialize)]
 pub(super) struct EntriesPage {
@@ -119,11 +125,11 @@ fn viewers(tenant_id: &str) -> [(OperatorScope<'_>, AdminRole); 2] {
 /// `POST /admin/v1/egress-allowlist`: an entry's create, 201 with the entry
 /// when it applied, 202 with the pending `egress_allowlist_entry_create`
 /// operation otherwise.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<EgressEntryObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<EgressEntryObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let CreateBody {
         purpose,
         exact_destination,
@@ -135,7 +141,12 @@ pub(super) async fn create(
         exact_destination,
         status: status.into(),
     };
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::create(|entry: &EgressEntryObject| {
+        vec![Target::Egress {
+            entry: entry.id().to_owned(),
+        }]
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let written =
@@ -153,12 +164,12 @@ pub(super) async fn create(
 /// enable (200 applied, 202 pending `egress_allowlist_entry_enable`),
 /// `"disabled"` the disable, never gated (200), which reads no
 /// `acknowledge_widening`.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<StatusBody>,
-) -> Result<Written<EgressEntryObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<StatusBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<EgressEntryObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(entry_id) = parameter(path)?;
     no_nul([entry_id.as_str()])?;
     let StatusBody {
@@ -166,7 +177,11 @@ pub(super) async fn update(
         expected_revision,
         acknowledge_widening,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let target = Target::Egress {
+        entry: entry_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             match status {
@@ -262,11 +277,21 @@ pub(super) async fn read(
     let Path(entry_id) = parameter(path)?;
     no_nul([entry_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
-    let row = get_egress_allowlist_entry(&mut *transaction, &entry_id)
+    let entry = object(&mut transaction, &entry_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(entry))
+}
+
+/// The entry as [`read`] answers it, read on `connection` (by `read`, and by
+/// a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    entry_id: &str,
+) -> Result<EgressEntryObject, AdminHttpError> {
+    let row = get_egress_allowlist_entry(&mut *connection, entry_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(EgressEntryObject::from(row)))
+    Ok(EgressEntryObject::from(row))
 }
 
 #[cfg(test)]

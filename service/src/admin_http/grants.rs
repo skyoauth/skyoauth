@@ -53,8 +53,9 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status, time, trust_admin_read};
 use super::objects::ServiceGrantObject;
 use super::operations::{ListParams, OperationBody, end_read, list_query, store};
@@ -62,7 +63,10 @@ use super::operators::{admin_request, gated_in};
 use super::page_body::{trim, unwritable};
 use super::principals::parent;
 use super::sources::{DisableBody, PatchBody, stored};
-use super::write::{AdminWrite, RemoveBody, Written, no_nul, parameter, required, run_write};
+use super::write::{
+    AdminWrite, RemoveBody, Runner, WRITE_BODY_LIMIT, Written, acknowledgement, no_nul, parameter,
+    required,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, Audited, GrantCreate, add_service_grant_binding,
@@ -220,6 +224,23 @@ pub(super) struct AudienceBody {
     acknowledge_widening: bool,
 }
 
+acknowledgement!(
+    CreateBody,
+    UpdateBody,
+    DeleteBody,
+    BindingBody,
+    AudienceBody
+);
+
+/// The grant of a path, the object each of its writes changes (its bindings
+/// and audiences' included).
+fn grant(tenant_id: &str, grant_id: &str) -> Target {
+    Target::Grant {
+        tenant: tenant_id.to_owned(),
+        grant: grant_id.to_owned(),
+    }
+}
+
 /// One page of a tenant's grants: each the object a write answers, and the
 /// cursor of the next page (the last ID) when one follows the last one
 /// listed, else `null`. As for the tenant list, a full page with nothing
@@ -277,16 +298,19 @@ fn rendered(
 /// revision 1 when it applied, 202 with the pending `service_grant_create`
 /// operation otherwise. Every create is widening, a disabled one included,
 /// but a dormant impersonation create, which applies at once.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     let (new, acknowledge_widening) = body.into_create()?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let tenant = tenant_id.clone();
+    let preview =
+        Preview::create(move |created: &ServiceGrantObject| vec![grant(&tenant, created.id())]);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(transaction, call.public_identity, &tenant_id, None).await?;
             let request = admin_request(&call);
@@ -315,12 +339,12 @@ pub(super) async fn create(
 /// Any other replace, an enable and a write that leaves an enabled grant as
 /// it is included, is widening: 200 applied or 202 with the pending
 /// `service_grant_update` operation.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<PatchBody<UpdateBody>>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody<UpdateBody>, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, grant_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str()])?;
     let body = match body {
@@ -329,7 +353,11 @@ pub(super) async fn update(
         }) => Err(expected_revision),
         PatchBody::Replace(body) => Ok(body.into_changes()?),
     };
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let expected_revision = match &body {
+        Err(expected_revision) | Ok((_, expected_revision, _)) => *expected_revision,
+    };
+    let preview = Preview::update(grant(&tenant_id, &grant_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Grant, grant_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -370,19 +398,20 @@ pub(super) async fn update(
 /// the grant as it was at the expected revision when it applied (a delete
 /// makes no revision), 202 with the pending `service_grant_delete`
 /// operation otherwise.
-pub(super) async fn delete(
+pub(super) async fn delete<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<DeleteBody>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<DeleteBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, grant_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str()])?;
     let DeleteBody {
         expected_revision,
         acknowledge_widening,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::delete(grant(&tenant_id, &grant_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Grant, grant_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -401,12 +430,12 @@ pub(super) async fn delete(
 /// ([`add_service_grant_binding`]; `service_grant.update`), widening: 200
 /// with the grant at its new revision when it applied, 202 with the pending
 /// `service_grant_binding_add` operation otherwise.
-pub(super) async fn add_binding(
+pub(super) async fn add_binding<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<BindingBody>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<BindingBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, grant_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str()])?;
     let BindingBody {
@@ -414,7 +443,8 @@ pub(super) async fn add_binding(
         expected_revision,
         acknowledge_widening,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(grant(&tenant_id, &grant_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Grant, grant_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -441,16 +471,17 @@ pub(super) async fn add_binding(
 /// stored value cannot be rendered; it narrows, so it applies at once, in a
 /// disabled tenant too. The grant's last binding is refused at the commit
 /// (409 `conflict`).
-pub(super) async fn remove_binding(
+pub(super) async fn remove_binding<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String, String)>, PathRejection>,
-    write: AdminWrite<RemoveBody>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<RemoveBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, grant_id, binding_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str(), binding_id.as_str()])?;
     let RemoveBody { expected_revision } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(grant(&tenant_id, &grant_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Grant, grant_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -469,12 +500,12 @@ pub(super) async fn remove_binding(
 /// ([`add_service_grant_resource_server`]; `service_grant.update`),
 /// widening: 200 with the grant at its new revision when it applied, 202
 /// with the pending `service_grant_audience_add` operation otherwise.
-pub(super) async fn add_audience(
+pub(super) async fn add_audience<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<AudienceBody>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<AudienceBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, grant_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str()])?;
     let AudienceBody {
@@ -482,7 +513,8 @@ pub(super) async fn add_audience(
         expected_revision,
         acknowledge_widening,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(grant(&tenant_id, &grant_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Grant, grant_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -508,16 +540,17 @@ pub(super) async fn add_audience(
 /// with the grant at its new revision, its `resource_constraints` `null`
 /// when the stored value cannot be rendered; it narrows, so it applies at
 /// once, in a disabled tenant too. A grant may have no audience left.
-pub(super) async fn remove_audience(
+pub(super) async fn remove_audience<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String, String)>, PathRejection>,
-    write: AdminWrite<RemoveBody>,
-) -> Result<Written<ServiceGrantObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<RemoveBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<ServiceGrantObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, grant_id, server_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str(), server_id.as_str()])?;
     let RemoveBody { expected_revision } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::update(grant(&tenant_id, &grant_id), expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let child = (TenantChild::Grant, grant_id.as_str());
             parent(transaction, call.public_identity, &tenant_id, Some(child)).await?;
@@ -606,14 +639,25 @@ pub(super) async fn read(
     let Path((tenant_id, grant_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), grant_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
-    check_tenant_child(&mut *transaction, TenantChild::Grant, &tenant_id, &grant_id)
-        .await
-        .map_err(store)?;
-    let row = get_service_grant_rendered(&mut *transaction, &tenant_id, &grant_id)
-        .await
-        .map_err(store)?;
+    let grant = object(&mut transaction, &tenant_id, &grant_id).await?;
     end_read(transaction).await?;
-    Ok(Json(ServiceGrantObject::try_from(row).map_err(store)?))
+    Ok(Json(grant))
+}
+
+/// The grant `grant_id` of `tenant_id` as its read answers it, 404 when the
+/// tenant has no such grant.
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    grant_id: &str,
+) -> Result<ServiceGrantObject, AdminHttpError> {
+    check_tenant_child(&mut *connection, TenantChild::Grant, tenant_id, grant_id)
+        .await
+        .map_err(store)?;
+    let row = get_service_grant_rendered(&mut *connection, tenant_id, grant_id)
+        .await
+        .map_err(store)?;
+    ServiceGrantObject::try_from(row).map_err(store)
 }
 
 #[cfg(test)]

@@ -34,7 +34,9 @@ use serde::{
 
 use super::objects::AppliedObject;
 use super::operations::{bounded_read, end_read};
-use super::write::{AdminWrite, authenticate, failed, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, authenticate, failed, no_acknowledgement, no_nul, parameter, run_write,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::jwk::base64url;
@@ -72,6 +74,8 @@ fn digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RequestDigest, D
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EmptyBody {}
+
+no_acknowledgement!(ApproveBody, EmptyBody);
 
 /// An approve's 200: `{"result":"applied","operation_id":"<the approved
 /// operation>","object":{...}}`, the object the approval applied.
@@ -286,7 +290,7 @@ pub(super) async fn approve_instance(
     path: Result<Path<String>, PathRejection>,
     write: AdminWrite<ApproveBody>,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    let AdminWrite { peer, body, .. } = write;
     approve(&state, &peer, instance_path(path)?, body).await
 }
 
@@ -296,7 +300,7 @@ pub(super) async fn approve_tenant(
     path: Result<Path<(String, String)>, PathRejection>,
     write: AdminWrite<ApproveBody>,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    let AdminWrite { peer, body, .. } = write;
     approve(&state, &peer, tenant_path(path)?, body).await
 }
 
@@ -309,6 +313,7 @@ pub(super) async fn cancel_instance(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, instance_path(path)?, Revocation::Cancel).await
 }
@@ -322,6 +327,7 @@ pub(super) async fn cancel_tenant(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, tenant_path(path)?, Revocation::Cancel).await
 }
@@ -335,6 +341,7 @@ pub(super) async fn reject_instance(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, instance_path(path)?, Revocation::Reject).await
 }
@@ -348,6 +355,7 @@ pub(super) async fn reject_tenant(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, tenant_path(path)?, Revocation::Reject).await
 }
@@ -364,13 +372,16 @@ mod tests {
 
     use super::*;
     use crate::admin_http::objects::PolicyObject;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::InstanceSecurityPolicy;
 
     /// 32 zero bytes in unpadded base64url.
     const ZERO_DIGEST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")

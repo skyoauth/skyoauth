@@ -38,14 +38,18 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status};
 use super::objects::TenantObject;
 use super::operations::{ListParams, end_read, list_query, read_as_one_of, store};
 use super::operators::{admin_request, security_admin_read};
 use super::page_body::{trim, unwritable};
 use super::sources::{DisableBody, PatchBody};
-use super::write::{AdminWrite, Written, failed, no_nul, parameter, run_write};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, Written, failed, no_acknowledgement, no_nul, parameter,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminWriteError, GeneratedNamespace, TenantCreate, create_tenant, disable_tenant, update_tenant,
@@ -94,6 +98,8 @@ pub(super) struct UpdateBody {
     expected_revision: i64,
 }
 
+no_acknowledgement!(CreateBody, UpdateBody);
+
 impl UpdateBody {
     /// The patch, both columns set, and the expected revision.
     fn into_patch(self) -> (TenantPatch, i64) {
@@ -134,7 +140,7 @@ const NO_IDS: [IdKind; 0] = [];
 
 /// The tenant read class of `tenant_id`, in the order it is looked up:
 /// instance `security_admin`, then each tenant role of `tenant_id`.
-fn readers(tenant_id: &str) -> [(OperatorScope<'_>, AdminRole); 5] {
+pub(super) fn readers(tenant_id: &str) -> [(OperatorScope<'_>, AdminRole); 5] {
     let tenant = OperatorScope::Tenant(tenant_id);
     [
         (OperatorScope::Instance, AdminRole::SecurityAdmin),
@@ -164,13 +170,18 @@ fn mirrors_read(err: RegistryError) -> AdminHttpError {
 /// `POST /admin/v1/tenants`: the create ([`create_tenant`] with
 /// [`GeneratedNamespace`]; `tenant.create`), 201 with the tenant at
 /// revision 1, its ID and `secret_namespace` generated. Never gated.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<TenantObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<TenantObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let new = TenantCreate::from(body);
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::create(|tenant: &TenantObject| {
+        vec![Target::Tenant {
+            tenant: tenant.id().to_owned(),
+        }]
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let audited = create_tenant(transaction, &request, GeneratedNamespace, &new).await?;
@@ -192,15 +203,23 @@ pub(super) async fn create(
 /// revision. Never gated. In a disabled tenant only a write that keeps the
 /// name applies (the short disable, or a full replace naming the stored
 /// name); any other is 409 `tenant_disabled`, after the revision check.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<PatchBody<UpdateBody>>,
-) -> Result<Written<TenantObject, ()>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody<UpdateBody>, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<TenantObject, ()>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let expected_revision = match &body {
+        PatchBody::Disable(body) => body.expected_revision,
+        PatchBody::Replace(body) => body.expected_revision,
+    };
+    let target = Target::Tenant {
+        tenant: tenant_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let audited = match body {
@@ -282,14 +301,24 @@ pub(super) async fn read(
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     let mut transaction = read_as_one_of(&state, &peer, &readers(&tenant_id)).await?;
-    let tenant = get_tenant(&mut *transaction, &tenant_id)
+    let tenant = object(&mut transaction, &tenant_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(tenant))
+}
+
+/// The tenant as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run): its row and the policy's mirrors.
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+) -> Result<TenantObject, AdminHttpError> {
+    let tenant = get_tenant(&mut *connection, tenant_id)
         .await
         .map_err(store)?;
-    let mirrors = get_tenant_policy_mirrors(&mut *transaction)
+    let mirrors = get_tenant_policy_mirrors(&mut *connection)
         .await
         .map_err(mirrors_read)?;
-    end_read(transaction).await?;
-    TenantObject::new(tenant, mirrors).map(Json).map_err(store)
+    TenantObject::new(tenant, mirrors).map_err(store)
 }
 
 #[cfg(test)]
@@ -305,11 +334,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::{Status, Tenant};
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("PATCH")
             .uri("/")
