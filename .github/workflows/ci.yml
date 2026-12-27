@@ -785,6 +785,28 @@ jobs:
           path: target/nextest/ci-root/junit.xml
           if-no-files-found: warn
 
+      # The builds with the `ed25519-recovery` switch off (docs/proposals/
+      # recovery-hybrid-key.md, section 6): every build above uses
+      # --all-features, so nothing else runs them. The test target is
+      # compiled empty when the switch is on, so a run of no tests fails.
+      # They stand after the runs above, whose JUnit reports they do not
+      # touch.
+      - name: Test the service with the Ed25519 recovery switch off
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/ed25519-recovery-off.log"
+          cargo test --locked -p skyoauth-service --no-default-features --features test-support \
+            --test ed25519_recovery_off -- --include-ignored | tee "$log"
+          if grep -qx 'running 0 tests' "$log"; then
+            echo "::error::no test ran: the switch was not off in this build"
+            exit 1
+          fi
+
+      - name: Build the operator with the Ed25519 recovery switch off
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: cargo build --locked -p skyoauth-operator --no-default-features
+
   msrv:
     name: Minimum supported Rust version
     needs: changes
