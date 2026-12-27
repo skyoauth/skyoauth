@@ -102,8 +102,8 @@
 //! key of an accepted form is then checked as below, and refused as
 //! [`IdentityError::UnsupportedKey`]:
 //!
-//! - Ed25519: the recovery key check (`recovery_key` of
-//!   `crate::persistence::registry`, through `ed25519-dalek`): decoding,
+//! - Ed25519 (`ed25519_point`, through `ed25519-dalek`, the check an
+//!   Ed25519 recovery key passes too): decoding,
 //!   the canonical re-encoding and `is_weak`. So a `y` at or above
 //!   `p = 2^255 - 19`, a `y` that does not decode to a point and `x = 0`
 //!   with the sign bit set are refused, and so are the eight points of
@@ -188,11 +188,12 @@
 
 use std::fmt;
 
+use ed25519_dalek::VerifyingKey;
 use sha2::{Digest as _, Sha256};
 
 use crate::jwk::EcCurve;
 use crate::jwk::point::check_ec;
-use crate::persistence::registry::{KeyAlgorithm, recovery_key};
+use crate::persistence::registry::KeyAlgorithm;
 
 /// The largest accepted DER `SubjectPublicKeyInfo`: 4 KiB covers RSA keys
 /// up to 16384 bits (about 2.1 KB) and ML-DSA-87 keys (about 2.6 KB)
@@ -579,20 +580,51 @@ fn check_spki(der: &[u8]) -> Result<Spki<'_>, IdentityError> {
     }
 }
 
+/// Why 32 bytes are not an acceptable Ed25519 public key, in the order
+/// [`ed25519_point`] checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ed25519PointError {
+    /// They decode to no curve point.
+    Undecodable,
+    /// A point encoded non-canonically.
+    NotCanonical,
+    /// A point of small order (a weak key).
+    SmallOrder,
+}
+
+/// The Ed25519 public key in `bytes`, if it is a point, canonically
+/// encoded and not of small order (see "Key validity"). The check of an
+/// Ed25519 mTLS key and, through `recovery_key` of
+/// `crate::persistence::registry`, of an Ed25519 recovery key.
+pub(crate) fn ed25519_point(
+    bytes: &[u8; ED25519_KEY_OCTETS],
+) -> Result<VerifyingKey, Ed25519PointError> {
+    // ZIP-215 decoding: accepts a `y` at or above the field prime and a
+    // negative zero `x`, so the re-encoding below is the canonical check.
+    let key = VerifyingKey::from_bytes(bytes).map_err(|_| Ed25519PointError::Undecodable)?;
+    if key.to_edwards().compress().as_bytes() != bytes {
+        return Err(Ed25519PointError::NotCanonical);
+    }
+    if key.is_weak() {
+        return Err(Ed25519PointError::SmallOrder);
+    }
+    Ok(key)
+}
+
 /// Accepts exactly the one form of each accepted algorithm (see "One form
 /// per accepted algorithm" in the module documentation): Ed25519 with no
 /// parameters and a 32-octet key, or `id-ecPublicKey` with the P-256 named
 /// curve and a 65-octet uncompressed point. The DER framing that
 /// [`check_spki`] has checked fixes every other byte, so each is one byte
 /// layout (44 and 91 bytes). Then the key itself (see "Key validity"):
-/// [`recovery_key`] for Ed25519 and [`check_ec`] for P-256, whose refusals
+/// [`ed25519_point`] for Ed25519 and [`check_ec`] for P-256, whose refusals
 /// are all [`IdentityError::UnsupportedKey`]. Returns the algorithm of the
 /// form the key passed.
 fn check_accepted_key(spki: &Spki<'_>) -> Result<KeyAlgorithm, IdentityError> {
     let accepted = match spki.algorithm {
         ID_ED25519 => (spki.parameters.is_none()
-            && spki.key.len() == ED25519_KEY_OCTETS
-            && recovery_key(spki.key).is_ok())
+            && <&[u8; ED25519_KEY_OCTETS]>::try_from(spki.key)
+                .is_ok_and(|key| ed25519_point(key).is_ok()))
         .then_some(KeyAlgorithm::Ed25519),
         ID_EC_PUBLIC_KEY => (matches!(
             spki.parameters,
