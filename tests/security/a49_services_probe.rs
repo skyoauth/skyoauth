@@ -6,8 +6,7 @@
 //! `Unauthorized`, and nothing is written (tasks §8; T10.2;
 //! identity-registry IR-020 to IR-024).
 //!
-//! **A49 partial, as [`super::a49`] is: registered on A49's planned M1a
-//! stage, no evidence for it and no claim.**
+//! **Evidence for A49's `implemented` M1a stage, as [`super::a49`] is.**
 //!
 //! - **Negative, cross-tenant probe.** The ten update, disable and delete
 //!   writes of B's service principal, service identity, binding and grant

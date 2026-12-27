@@ -4,8 +4,7 @@
 //! exactly as the same write naming an object that does not exist, writing
 //! nothing (tasks §8; T10.2; identity-registry IR-020 to IR-024).
 //!
-//! **A49 partial, as [`super::a49_wire`] is: registered on A49's planned
-//! M1a stage, no evidence for it and no claim.**
+//! **Evidence for A49's `implemented` M1a stage, as [`super::a49_wire`] is.**
 //!
 //! The references are the library's checks, after the route's parent rule
 //! (module docs of `admin_http`, "Principals and service identities",

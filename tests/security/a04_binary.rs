@@ -11,10 +11,8 @@
 //! `.../versions/{version}`, and the audit table of
 //! `docs/proposals/second-approver-gated-writes.md` section 7).
 //!
-//! **A04 partial: no claim.** These tests are registered on A04's planned
-//! M1a stage ("keyset lifecycle (keys
-//! outside their window are M2's)"), so they are no evidence for it: the
-//! reporter lists their results as not counted. The verifier's window
+//! **Evidence for A04's M1a stage** ("keyset lifecycle (keys outside their
+//! window are M2's)"), which is `implemented`. The verifier's window
 //! decision at token time (each key valid in its window, both in the
 //! overlap, each refused outside its window and a disabled version's key
 //! refused: the row's negative) is not here, because no verifier exists
@@ -825,4 +823,31 @@ async fn a04_pos_an_audited_rotation_over_the_served_routes_overlaps_and_keeps_e
 #[tokio::test(flavor = "multi_thread")]
 async fn a04_pos_a_gated_rotation_over_the_served_routes_waits_for_each_approval() {
     rotates(Gate::On).await;
+}
+
+/// With `widening_second_approver` on, the re-enable of a disabled version
+/// is a pending operation (202) that leaves it disabled, applied once the
+/// instance `security_admin` approves it: the same version, at revision 3,
+/// with the lineage unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a04_pos_a_gated_re_enable_over_the_served_routes_waits_for_a_second_approver() {
+    let rotation = rotation(Gate::On).await;
+    let lineage = rotation.lineage().await;
+    let old = Upload::new(
+        &[(1, "a04-old")],
+        (T0, Some(T2)),
+        "enabled",
+        "old.jwks.json",
+    );
+    let version = rotation.created(&old).await;
+    let id = version["id"].as_str().unwrap().to_owned();
+    let retired = rotation.disabled(&id, 1).await;
+    assert_eq!(retired, served(&id, &old, "disabled", 2));
+    // Pending, then approved, each asserted by `enabled`.
+    let again = rotation.enabled(&id, 2).await;
+    assert_eq!(again, served(&id, &old, "enabled", 3));
+    rotation.assert_stored(&id, &old, Status::Enabled, 3).await;
+    assert_eq!(rotation.listed().await, page(&[&again]));
+    assert_eq!(rotation.lineage().await, lineage, "after the re-enable");
+    rotation.finish().await;
 }
