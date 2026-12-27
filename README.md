@@ -758,7 +758,9 @@ and revision),
 the versions of a tenant's keyset (`--tenant` and `--keyset`; each
 version's fingerprint, window, status, provenance and revision, never its
 keys), the entries of the instance's egress allowlist (a get's
-`--entry`; each entry's purpose, exact destination, status and revision),
+`--entry`; each entry's purpose, exact destination, status and revision;
+a list with `--tenant` reads the tenant's view of them instead, a tenant
+`trust_admin`'s or `auditor`'s, without the revision),
 the instance's operators (a get's `--operator`), an operator's
 credentials (`--operator`, a get's `--credential`; each one's status and
 revocation time, a get's also its public identity and trust anchor

@@ -40,7 +40,8 @@
 //!   whitespace and no control character; the URL rule is the
 //!   service's), `status` (`enabled` or `disabled`) and `revision` (an
 //!   integer of at least 1). It names no tenant: an entry is the
-//!   instance's.
+//!   instance's. The tenant view lists an entry with the same members but
+//!   `revision` (T11.2).
 //! - A stored ID (every [`Kind::NonEmptyUpTo`]) holds no NUL, which a
 //!   column of `text` cannot hold, though JSON can escape one (`\u0000`).
 //! - An operator (S9b PR 5a): `id` (1 to [`MAX_ID_BYTES`] bytes, not a
@@ -137,7 +138,8 @@
 //!   name.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
-//!   `{"egress_allowlist":[...],"next":...}`, `{"operators":[...],
+//!   `{"egress_allowlist":[...],"next":...}` (the instance's, or the
+//!   tenant view's), `{"operators":[...],
 //!   "next":...}`, `{"credentials":[...],"next":...}`,
 //!   `{"operator_roles":[...],"next":...}`,
 //!   `{"resource_servers":[...],"next":...}`,
@@ -354,6 +356,19 @@ const EGRESS_ENTRY: [(&str, Kind); 5] = [
     ("exact_destination", Kind::Destination),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revision", Kind::Positive),
+];
+
+/// An egress allowlist entry as the tenant view lists it
+/// (`service/src/admin_http/objects.rs`, `EgressViewObject`): the entry's
+/// members without `revision`, in the same order.
+const EGRESS_VIEW: [(&str, Kind); 4] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    (
+        "purpose",
+        Kind::OneOf(&["oidc_discovery", "jwks", "token_review"]),
+    ),
+    ("exact_destination", Kind::Destination),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
 ];
 
 /// The operator object's members (`service/src/admin_http/objects.rs`,
@@ -1706,6 +1721,25 @@ impl Page {
     /// is not such a page.
     pub fn egress_allowlist(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
         advancing(body, EGRESS_ALLOWLIST, &EGRESS_ENTRY, &[], after, |_| true)
+    }
+
+    /// A page of the tenant view of the instance's egress allowlist after
+    /// the cursor `after`, from the body of
+    /// `GET /admin/v1/tenants/{tenant}/egress-allowlist`: each element of
+    /// the view's shape (an entry without its `revision`; it names no
+    /// tenant, so nothing in it is pinned to `--tenant`), with the instance
+    /// page's rule (`advances`; the service sets `next` when the page is
+    /// full).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn tenant_egress_allowlist(
+        body: &[u8],
+        after: Option<&PathValue>,
+    ) -> Result<Self, RemoteError> {
+        advancing(body, EGRESS_ALLOWLIST, &EGRESS_VIEW, &[], after, |_| true)
     }
 
     /// A page of the instance's operators after the cursor `after`, from

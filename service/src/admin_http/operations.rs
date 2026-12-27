@@ -798,7 +798,8 @@ mod tests {
     /// characters the writer escapes, a non-ASCII one and an integer past
     /// 2^53), each with the real digest of its envelope, a trust source,
     /// two keyset versions, the instance security policy and a pending
-    /// toggle of it, an egress allowlist entry and a page of two, a
+    /// toggle of it, an egress allowlist entry and a page of two, the same
+    /// two as the tenant view pages them, a
     /// pending egress allowlist create and enable, an operator, a
     /// credential, two role bindings and a page of each, a pending role
     /// binding create and enable, a resource server and a tenant
@@ -824,8 +825,8 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         use crate::admin_http::objects::{
-            CredentialObject, CredentialSummaryObject, EgressEntryObject, KeysetVersionObject,
-            OperatorObject, PolicyObject, RoleBindingObject, SourceObject,
+            CredentialObject, CredentialSummaryObject, EgressEntryObject, EgressViewObject,
+            KeysetVersionObject, OperatorObject, PolicyObject, RoleBindingObject, SourceObject,
         };
         use crate::operation::OperationKind;
         use crate::persistence::registry::{
@@ -969,6 +970,34 @@ mod tests {
                     "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
                     Status::Enabled,
                     2,
+                ),
+            ],
+            Some("egr_2".into()),
+        );
+        // The same two entries as the tenant view pages them, without their
+        // revisions.
+        let view = |id: &str, purpose, destination: &str, status| {
+            EgressViewObject::from(EgressAllowlistEntry {
+                id: id.into(),
+                purpose,
+                exact_destination: destination.into(),
+                status,
+                revision: 1,
+            })
+        };
+        let tenant_egress_page = crate::admin_http::egress::tests::view_page(
+            vec![
+                view(
+                    "egr_1",
+                    EgressPurpose::OidcDiscovery,
+                    "https://issuer.example/.well-known/openid-configuration",
+                    Status::Disabled,
+                ),
+                view(
+                    "egr_2",
+                    EgressPurpose::TokenReview,
+                    "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
+                    Status::Enabled,
                 ),
             ],
             Some("egr_2".into()),
@@ -1733,6 +1762,10 @@ mod tests {
             ("policy_open", serde_json::to_string(&policy_open)),
             ("egress_entry", serde_json::to_string(&egress_entry)),
             ("egress_page", serde_json::to_string(&egress_page)),
+            (
+                "tenant_egress_page",
+                serde_json::to_string(&tenant_egress_page),
+            ),
             (
                 "operation_egress_create",
                 serde_json::to_string(&egress_create),
