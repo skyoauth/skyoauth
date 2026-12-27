@@ -1,5 +1,5 @@
 //! The deployment-local transport's wire fixture
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json` against the
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json` against the
 //! service (`skyoauth_service::local_transport`), so that the operator's
 //! codec (`skyoauth_operator::local`, which `operator/tests/local_wire`
 //! checks against the same file) and the service cannot drift apart. They
@@ -21,7 +21,14 @@
 //!   store (no database needed);
 //! - the golden exchange on a database: the transport with the fixture's
 //!   ID seed and clock answers each golden request line with exactly its
-//!   golden reply line, byte for byte.
+//!   golden reply line, byte for byte;
+//! - the kept version 1, `local_transport.v1.json`: its constants and codes
+//!   are still the service's, and its golden `bootstrap` and
+//!   `issue_challenge` request lines, which lack the recovery key
+//!   algorithm members of version 2, are the golden `invalid_request`
+//!   line, while its other golden requests still reach the store
+//!   (docs/proposals/recovery-hybrid-key.md, section 5, "Contracts and
+//!   wire"; no database needed).
 //!
 //! The reply encoder of the service is private, so the success shapes and
 //! the `conflict` and `not_restorable` lines are pinned through the
@@ -54,11 +61,23 @@ use tokio::{sync::oneshot, task::JoinHandle};
 /// How long the client waits for a reply.
 const CLIENT_WAIT: Duration = Duration::from_secs(20);
 
+/// The fixture's version 2, the wire the service speaks.
 fn fixture() -> Value {
-    let path = concat!(
+    read_fixture(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/conformance/fixtures/_wire/local_transport.v1.json"
-    );
+        "/conformance/fixtures/_wire/local_transport.v2.json"
+    ))
+}
+
+/// The kept version 1, whose golden writes the service refuses.
+fn fixture_v1() -> Value {
+    read_fixture(&format!(
+        "{}/conformance/fixtures/_wire/local_transport.v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+}
+
+fn read_fixture(path: &str) -> Value {
     let text = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{path}: {err}"));
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("{path}: {err}"))
 }
@@ -97,10 +116,16 @@ fn refusal_line(fixture: &Value, code: ErrorCode) -> String {
     .to_owned()
 }
 
+/// Both versions: the constants and codes did not change with version 2.
 #[test]
 fn local_wire_fixture_constants_are_the_services() {
-    let fixture = fixture();
-    assert_eq!(fixture["fixture_version"], 1);
+    for (version, fixture) in [(2, fixture()), (1, fixture_v1())] {
+        assert_constants(version, &fixture);
+    }
+}
+
+fn assert_constants(version: u64, fixture: &Value) {
+    assert_eq!(fixture["fixture_version"], version);
     assert_eq!(fixture["kind"], "local_transport_wire");
     assert_eq!(fixture["status"], "proposed");
     assert_eq!(fixture["op_member"], "op");
@@ -115,11 +140,11 @@ fn local_wire_fixture_constants_are_the_services() {
     );
     // The client's own cap holds every golden line.
     let max_reply = fixture["framing"]["max_reply_bytes"].as_u64().unwrap();
-    for reply in list(&fixture, "golden_replies") {
+    for reply in list(fixture, "golden_replies") {
         assert!(text(reply, "line").len() as u64 <= max_reply);
     }
     // The closed set, in the service's order.
-    let listed: Vec<&str> = list(&fixture, "error_codes")
+    let listed: Vec<&str> = list(fixture, "error_codes")
         .iter()
         .map(|entry| text(entry, "code"))
         .collect();
@@ -128,7 +153,7 @@ fn local_wire_fixture_constants_are_the_services() {
     // Each code's refusal is `{"error":"<code>"}` and its newline.
     for code in ErrorCode::ALL {
         assert_eq!(
-            refusal_line(&fixture, code),
+            refusal_line(fixture, code),
             format!("{{\"error\":\"{}\"}}\n", code.as_str())
         );
     }
@@ -356,6 +381,40 @@ async fn golden_requests_pass_the_transports_checks_and_variants_do_not() {
         }
     }
     assert!(refused > 30, "{refused}");
+    server.stop().await;
+}
+
+/// The kept version 1 after the cutover: its golden `bootstrap` and
+/// `issue_challenge` lines lack the recovery key algorithm members that
+/// version 2 requires, so the transport refuses them as `invalid_request`
+/// before the store; its other golden requests (`preview`, `restore`,
+/// `status`), which version 2 did not change, still pass its checks and
+/// reach the (unreachable) store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_v1_golden_writes_are_refused() {
+    let v1 = fixture_v1();
+    let unavailable = refusal_line(&v1, ErrorCode::AuthUnavailable);
+    let invalid = refusal_line(&v1, ErrorCode::InvalidRequest);
+    let server = Server::start(&unreachable_pool(), 1, 1_790_000_000_000_000).await;
+    let mut refused = Vec::new();
+    for case in list(&v1, "golden_requests") {
+        let name = text(case, "case");
+        let line = text(case, "line").as_bytes().to_vec();
+        let write = matches!(text(case, "op"), "bootstrap" | "issue_challenge");
+        if write {
+            refused.push(name);
+        }
+        let expected = if write { &invalid } else { &unavailable };
+        assert_eq!(
+            String::from_utf8(server.exchange(line).await).unwrap(),
+            *expected,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        refused,
+        ["bootstrap", "issue_challenge", "issue_challenge_escapes"]
+    );
     server.stop().await;
 }
 

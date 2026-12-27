@@ -2231,6 +2231,7 @@ pub(super) fn restoration_plan(instance_id: &str) -> JsonObject {
         "binding_id": "rb_new",
         "trust_anchor_ref": "deployment/operator-ca",
         "new_recovery_public_key": hex,
+        "new_recovery_key_algorithm": "ed25519",
     }))
 }
 
@@ -2736,7 +2737,7 @@ use skyoauth_service::{
     },
     persistence::registry::{
         AdminCredential, AuditActor, BootstrapError, BootstrapOutcome, InstanceBootstrap,
-        ResourceServerChecker, restore_operator_with_flagged_event,
+        RecoveryKeyAlgorithm, ResourceServerChecker, restore_operator_with_flagged_event,
     },
 };
 
@@ -4046,6 +4047,7 @@ fn instance_bootstrap<'a>(
         credential_public_key_der: der,
         trust_anchor_ref: ANCHOR,
         binding_id: "rb_first",
+        recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
         recovery_public_key: recovery,
         audit_event_id: "aud_bootstrap",
         now: at(1),
@@ -4120,7 +4122,8 @@ async fn a65_neg_a_bootstrap_with_a_refused_key_is_an_invalid_request() {
         let server = wire::Server::start(&runtime, at(20)).await;
         let line = format!(
             "{{\"op\":\"bootstrap\",\"instance_id\":\"{instance_id}\",\"credential_spki\":\"{}\",\
-             \"trust_anchor_ref\":\"{ANCHOR}\",\"recovery_public_key\":\"{}\"}}\n",
+             \"trust_anchor_ref\":\"{ANCHOR}\",\"recovery_key_algorithm\":\"ed25519\",\
+             \"recovery_public_key\":\"{}\"}}\n",
             hex(&p256),
             hex(&recovery)
         );

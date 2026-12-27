@@ -57,6 +57,7 @@ pub(crate) async fn fingerprint(pool: &PgPool) -> Fingerprint {
         "instance_security_policy",
         "principal",
         "principal_binding",
+        "recovery_key_history",
         "recovery_state",
         "resource_action",
         "resource_server",
