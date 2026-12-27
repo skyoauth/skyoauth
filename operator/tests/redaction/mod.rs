@@ -26,9 +26,11 @@ use ed25519_dalek::SigningKey;
 use skyoauth_operator::{
     identity::IdentityError,
     recovery::{
-        ChallengeError, Expectations, KeyError, RecoveryPublicKey, RecoverySigner, Refusal,
-        RestorationPlan, SignError, SignerError, SigningRequest, SoftwareSigner, VerifyError,
-        challenge_message, check_challenge, parse_challenge, sign_challenge,
+        ChallengeError, Expectations, ExpectationsV2, KeyError, PairKeyError, RecoveryKey,
+        RecoveryPublicKey, RecoverySigner, Refusal, RestorationPlan, RestorationPlanV2, SignError,
+        SignerError, SigningRequest, SigningRequestV2, SoftwareSigner, VerifyError,
+        challenge_message, challenge_message_v2, check_challenge, check_challenge_v2,
+        parse_challenge, parse_challenge_v2, sign_challenge, sign_challenge_v2,
     },
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -158,6 +160,45 @@ fn no_sentinel_value_is_shown() {
     add("RestorationPlan of the challenge", debugs(challenge.plan()));
     add("VerifiedChallenge", debugs(&verified));
     add("Expectations", debugs(&expectations));
+
+    // The same plan in the format v2, from the signer's key to the new one.
+    let current_v2 = RecoveryKey::Ed25519(signer.public_key());
+    let new_v2 = RecoveryKey::Ed25519(new_key);
+    let plan_v2 = RestorationPlanV2 {
+        instance_id: INSTANCE.into(),
+        recovery_key_epoch: 7_310_411,
+        admin_id: "adm_SENTINEL_admin".into(),
+        credential_id: "crd_SENTINEL_credential".into(),
+        binding_id: "rb_SENTINEL_binding".into(),
+        public_identity: IDENTITY.into(),
+        trust_anchor_ref: ANCHOR.into(),
+        recovery_public_key: current_v2.clone(),
+        new_recovery_public_key: new_v2.clone(),
+    };
+    let message_v2 = challenge_message_v2(OPERATION, 7_310_412, EXPIRES_AT, &plan_v2);
+    let challenge_v2 = parse_challenge_v2(&message_v2).unwrap();
+    let expectations_v2 = ExpectationsV2 {
+        instance_id: INSTANCE,
+        now_micros: EXPIRES_AT - 1,
+        recovery_key_epoch: Some(7_310_411),
+        replacement_public_identity: Some(IDENTITY),
+        trust_anchor_ref: Some(ANCHOR),
+        new_recovery_public_key: Some(&new_v2),
+    };
+    let verified_v2 = check_challenge_v2(&challenge_v2, &expectations_v2).unwrap();
+    let response_v2 = sign_challenge_v2(&verified_v2, &signer).unwrap();
+    needles.extend(needles_of(response_v2.signature()));
+    add("RecoveryKey", debugs(&current_v2));
+    add("new RecoveryKey", debugs(&new_v2));
+    add("RestorationPlanV2", debugs(&plan_v2));
+    add("ChallengeV2", debugs(&challenge_v2));
+    add(
+        "RestorationPlanV2 of the challenge",
+        debugs(challenge_v2.plan()),
+    );
+    add("ExpectationsV2", debugs(&expectations_v2));
+    add("VerifiedChallengeV2", debugs(&verified_v2));
+    add("SignedResponse v2", debugs(&response_v2));
     add(
         "Result<SignedResponse>",
         debugs(&sign_challenge(&verified, &signer)),
@@ -167,11 +208,16 @@ fn no_sentinel_value_is_shown() {
         SignError::RecoveryKeyUnchanged,
         SignError::Signer(SignerError::Failed),
         SignError::NotVerified,
+        SignError::OtherSigningKey,
     ] {
         add("SignError", shown_error(&error));
     }
     add("SignerError", shown_error(&SignerError::Failed));
-    for error in [VerifyError::Length, VerifyError::NotVerified] {
+    for error in [
+        VerifyError::Length,
+        VerifyError::NotVerified,
+        VerifyError::OtherKey,
+    ] {
         add("VerifyError", shown_error(&error));
     }
     for error in [
@@ -197,6 +243,10 @@ fn no_sentinel_value_is_shown() {
         ChallengeError::FixedValue,
         ChallengeError::TextBounds,
         ChallengeError::NewRecoveryKey(KeyError::SmallOrder),
+        ChallengeError::Algorithm,
+        ChallengeError::RecoveryKey(KeyError::SmallOrder),
+        ChallengeError::RecoveryKeyPair(PairKeyError::WeakKey),
+        ChallengeError::NewRecoveryKeyPair(PairKeyError::WeakKey),
         ChallengeError::NotCanonical,
     ] {
         add("ChallengeError", shown_error(&error));
@@ -954,12 +1004,13 @@ fn impls_of<'a>(lines: &[&'a str], name: &str) -> Vec<&'a str> {
 }
 
 /// `SoftwareSigner` derives nothing, implements only `Debug` (by hand) and
-/// `RecoverySigner`, and its fields have no visibility; its signing key is
-/// named only where it is declared, made, stored, signs and gives its
-/// public key; no function in `sign.rs` returns a seed or a signing key.
-/// A `SigningRequest` is made in one place, `sign_challenge`, has a
-/// private field, derives nothing and has only `Debug` and its `message`
-/// accessor.
+/// `RecoverySigner` and `RecoverySignerV2`, and its fields have no
+/// visibility; its signing key is named only where it is declared, made,
+/// stored, signs (once per request format) and gives its public key; no
+/// function in `sign.rs` returns a seed or a signing key. A
+/// `SigningRequest` is made in one place, `sign_challenge`, and a
+/// `SigningRequestV2` in one, `sign_challenge_v2`; each has a private
+/// field, derives nothing and has only `Debug` and its `message` accessor.
 #[test]
 fn software_signer_source_has_no_way_out_for_the_seed() {
     let path = source_dir().join("recovery").join("sign.rs");
@@ -975,6 +1026,7 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         impls_of(&lines, "SoftwareSigner"),
         [
             "impl RecoverySigner for SoftwareSigner",
+            "impl RecoverySignerV2 for SoftwareSigner",
             "impl SoftwareSigner",
             "impl fmt::Debug for SoftwareSigner",
         ]
@@ -986,22 +1038,34 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         ),
         "SoftwareSigner's fields changed or gained a visibility"
     );
-    // Every use of the signing key, each exactly once.
+    // Every use of the signing key, each exactly as often as listed: it
+    // signs twice, a request of each format.
     let uses = [
-        "pubstructSoftwareSigner{signing_key:SigningKey,",
-        "letsigning_key=SigningKey::from_bytes(seed);",
-        "RecoveryPublicKey::from_bytes(signing_key.verifying_key().as_bytes())?;",
-        "Ok(Self{signing_key,public_key,})",
-        "self.signing_key.try_sign(request.message())",
+        ("pubstructSoftwareSigner{signing_key:SigningKey,", 1),
+        ("letsigning_key=SigningKey::from_bytes(seed);", 1),
+        (
+            "RecoveryPublicKey::from_bytes(signing_key.verifying_key().as_bytes())?;",
+            1,
+        ),
+        ("Ok(Self{signing_key,public_key,})", 1),
+        ("self.signing_key.try_sign(request.message())", 2),
     ];
-    for allowed in uses {
-        assert_eq!(code.matches(allowed).count(), 1, "{allowed}");
+    for (allowed, times) in uses {
+        assert_eq!(code.matches(allowed).count(), times, "{allowed}");
     }
     assert_eq!(
         code.matches("signing_key").count(),
-        uses.len(),
+        uses.iter().map(|(_, times)| times).sum::<usize>(),
         "the signing key is used other than to be made, stored, sign and give its public key"
     );
+    // It signs a request of the format v2 only in `sign_v2`, a v1 request
+    // only in `sign`.
+    assert!(code.contains(
+        "fnsign(&self,request:&SigningRequest<'_>)->Result<[u8;SIGNATURE_LENGTH],SignerError>{self.signing_key.try_sign(request.message())"
+    ));
+    assert!(code.contains(
+        "fnsign_v2(&self,request:&SigningRequestV2<'_>,)->Result<[u8;SIGNATURE_LENGTH],SignerError>{self.signing_key.try_sign(request.message())"
+    ));
 
     assert_eq!(
         attributes_above(&lines, "pub struct SigningRequest"),
@@ -1011,7 +1075,9 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         impls_of(&lines, "SigningRequest"),
         [
             "impl fmt::Debug for SigningRequest<'_>",
+            "impl fmt::Debug for SigningRequestV2<'_>",
             "impl<'a> SigningRequest<'a>",
+            "impl<'a> SigningRequestV2<'a>",
         ]
     );
     assert!(
@@ -1032,6 +1098,29 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         "letrequest=SigningRequest{message:checked.message(),};letsignature=signer.sign(&request)"
     ));
     assert!(!code.contains("->SigningRequest"));
+
+    // The same for `SigningRequestV2`, made only in `sign_challenge_v2`.
+    assert_eq!(
+        attributes_above(&lines, "pub struct SigningRequestV2"),
+        Vec::<&str>::new()
+    );
+    assert!(
+        code.contains("pubstructSigningRequestV2<'a>{message:&'a[u8],}"),
+        "SigningRequestV2's field changed or gained a visibility"
+    );
+    assert!(
+        code.contains(
+            "impl<'a>SigningRequestV2<'a>{pubconstfnmessage(&self)->&'a[u8]{self.message}}"
+        )
+    );
+    assert_eq!(
+        code.matches("SigningRequestV2{").count(),
+        1,
+        "a SigningRequestV2 is made elsewhere than in sign_challenge_v2"
+    );
+    assert!(code.contains(
+        "letrequest=SigningRequestV2{message:checked.message(),};letsignature=signer.sign_v2(&request)"
+    ));
 
     for (number, line) in code_lines(&text) {
         for token in [
@@ -1074,6 +1163,9 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
 fn signing_request_has_no_trait_to_copy_or_make_it() {
     for (name, has) in traits_of!(SigningRequest<'static>) {
         assert!(!has, "SigningRequest implements {name}");
+    }
+    for (name, has) in traits_of!(SigningRequestV2<'static>) {
+        assert!(!has, "SigningRequestV2 implements {name}");
     }
 }
 
