@@ -3,9 +3,10 @@
 //! round-trips normally; enabled unsupported input rejects;
 //! upgrade/PATCH/import cannot activate (tasks §8; T10.11, T12.10).
 //!
-//! **A53 partial: the create and PATCH refusal half only; A53 M1a stays
-//! planned, export/import, startup and restore-fixture parts have no
-//! code.** These tests are registered on A53's planned M1a stage, so they
+//! **A53 partial: A53 M1a stays planned; its restore-state case (the
+//! database refusing to store an active record) is not written.** The
+//! export/import round-trip and the startup and import rejection are A53's
+//! M2 stage. These tests are registered on A53's planned M1a stage, so they
 //! are no evidence for it: the reporter lists their results as not counted.
 //! They run through the typed registry API
 //! (`skyoauth_service::persistence::registry`) against a real PostgreSQL,
@@ -39,7 +40,7 @@
 //! each refusal is stated once.
 //!
 //! Not covered here: export and import (rejecting an enabled or
-//! reapproval-cleared record on import), startup with an active
+//! reapproval-cleared record on import; A53's M2 stage), startup with an active
 //! unsupported record seeded by the restore fixture, rewriting nothing on
 //! that refusal, and the M1b forward-migration stage (a forward migration
 //! over the repository's own migration chain: the dormant record and the

@@ -456,9 +456,13 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   (`[[:space:][:cntrl:]]`, as for egress destinations). The
   database does not reject whitespace in `public_mtls_identity`: when `0003`
   was written its form was not specified and could have been a subject DN.
-  The form the service stores (next bullet) has neither. The audience syntax stays open (OQ-IR-9), and Unicode normalization
-  (NFC or NFD) of these values is a service rule: the database compares
-  bytes, so two spellings of one name are two keys.
+  The form the service stores (next bullet) has neither. An audience holds
+  printable ASCII without the space, 0x21 to 0x7E (OQ-IR-9, owner decision
+  2026-12-27); `trust_source.audiences` holds the same, each 1 to 2048 bytes
+  (`0004`). Unicode normalization (NFC or NFD) of action names is a service
+  rule: the database compares bytes, so two spellings of one name are two
+  keys. The `0003` and `0004` audience checks were added in place (pre-beta):
+  a database that applied the earlier files is recreated.
 - **`public_mtls_identity` form.** The service stores `spki-sha256:` and 64
   lowercase hexadecimal digits, which it computes from the checker key's DER
   SubjectPublicKeyInfo with `crate::identity::canonical_public_identity`
@@ -557,6 +561,7 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   | `resource_server_id_octet_length_check`                           | `id` at most 255 bytes                      |
   | `resource_server_audience_no_space_check`                         | `audience` has no whitespace or controls    |
   | `resource_server_audience_octet_length_check`                     | `audience` at most 2048 bytes               |
+  | `resource_server_audience_printable_check`                        | `audience` holds 0x21 to 0x7E only          |
   | `audience_tenant_assignment_id_octet_length_check`                | `id` at most 255 bytes                      |
   | `audience_tenant_assignment_server_id_octet_length_check`         | `resource_server_id` at most 255 bytes      |
   | `audience_tenant_assignment_tenant_id_octet_length_check`         | `tenant_id` at most 255 bytes               |
@@ -615,9 +620,9 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
 
 The database does not enforce these rules; the service must:
 
-- validate the audience syntax (OQ-IR-9), normalize the Unicode form of
-  audiences and action names, canonicalize `public_mtls_identity` before it
-  is stored, and parse, pin and match the checker's mTLS certificate;
+- normalize the Unicode form of action names, canonicalize
+  `public_mtls_identity` before it is stored, and parse, pin and match the
+  checker's mTLS certificate;
 - check scope vocabulary: that assignment and action scopes lie within the
   resource server's scopes, and that profiles and constraint versions do
   too, where a source requires it (IR-062, IR-110, IR-141);
@@ -687,7 +692,11 @@ not part of it.
   `ca_bundle_ref`, `ca_fingerprint`, `reviewer_credential_ref` and the
   version `fingerprint` are compared or resolved exactly. They get the
   egress destination rules of `0002`: non-empty, no whitespace or control
-  character, at most 2048 bytes (inferred; none of them is indexed).
+  character, at most 2048 bytes (inferred; none of them is indexed). Each
+  member of `trust_source.audiences` is non-empty, at most 2048 bytes
+  (`trust_source_audiences_octet_length_check`) and of 0x21 to 0x7E only
+  (`trust_source_audiences_printable_check`), as
+  `resource_server.audience` is (OQ-IR-9).
   `cluster_id` is an opaque server-generated ID owned by its source
   (OQ-ADR011-1), so it is bounded as an ID and unique across sources
   (inferred).

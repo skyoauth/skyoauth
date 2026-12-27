@@ -608,6 +608,10 @@ async fn resource_server_errors_name_their_constraint() {
         ),
         (new_server("rs_2", ""), "resource_server_audience_check"),
         (
+            new_server("rs_2", "caf\u{e9}-api"),
+            "resource_server_audience_printable_check",
+        ),
+        (
             new_server(&"r".repeat(256), "x-api"),
             "resource_server_id_octet_length_check",
         ),

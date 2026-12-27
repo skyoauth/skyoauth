@@ -57,11 +57,10 @@
 //! **Exact audiences only.** These tests name resource servers by ID and the
 //! shadow by the exact bytes of a registered audience; they claim the
 //! isolation of that exact registered audience and nothing about a variant
-//! spelling. Audience syntax and comparison are open (OQ-IR-9): the
-//! registry accepts the NFD spelling of an NFC audience, a no-break space
-//! and a zero-width space as new audiences, the known gap that
-//! `security::a43` asserts under that label, and a tenant admin could not
-//! register one over these routes anyway (403 for every audience).
+//! spelling. An audience is printable ASCII, compared byte for byte
+//! (OQ-IR-9; `security::a43` asserts the refusals and the distinct
+//! variants), and a tenant admin could not register a variant over these
+//! routes anyway (403 for every audience).
 //!
 //! **Not covered here.** The approve's recheck, a disabled assignment and
 //! delegation grants are [`super::a43_wire_recheck`]'s. Not covered: the

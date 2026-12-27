@@ -814,6 +814,10 @@ async fn every_refused_create_writes_nothing() {
         with(k8s("cluster"), "ca_fingerprint", json!("f".repeat(2049))),
         with(k8s("cluster"), "reviewer_credential_ref", json!("r\u{9f}")),
         uploaded("keys", &"k".repeat(256)),
+        // An audience is 1 to 2048 bytes of 0x21 to 0x7E (OQ-IR-9).
+        with(oidc("issuer"), "audiences", json!(["aud a"])),
+        with(oidc("issuer"), "audiences", json!(["aud_a", "caf\u{e9}"])),
+        with(oidc("issuer"), "audiences", json!(["a".repeat(2049)])),
         with(oidc("issuer"), "token_review_endpoint", json!(TOKEN_REVIEW)),
         with(oidc("issuer"), "ca_bundle_ref", json!("ca_k3s")),
         with(k8s("cluster-9"), "jwks_keyset_id", json!("ks_1")),
@@ -1140,6 +1144,14 @@ async fn every_refused_update_writes_nothing() {
     );
     let stale = StatusCode::CONFLICT;
     let cases: Vec<(&str, String, Value, StatusCode, &str)> = vec![
+        // An audience outside 0x21 to 0x7E (OQ-IR-9) queues nothing.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "audiences", json!(["aud a"])),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
         (
             KEY_TRUST,
             uri.clone(),

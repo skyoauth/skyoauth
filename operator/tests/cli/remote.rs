@@ -159,6 +159,7 @@ fn remote_status_takes_each_conn_flag_once() {
         ("--server-name", SERVER_NAME),
         ("--total-wait", "5"),
         ("--idle-wait", "5"),
+        ("--key-source", "file"),
     ] {
         let mut arguments = full.clone();
         arguments.extend([flag, value, flag, value]);
@@ -219,6 +220,35 @@ fn remote_status_takes_each_conn_flag_once() {
     assert_eq!(
         remote(&["remote", "status", "--key", ""], &[]),
         usage("--key has an empty value")
+    );
+}
+
+// Mutants: a key source other than the file taken, or replaced by it; the
+// refusal after a required flag or a file is read; the default changed.
+#[test]
+fn a_key_source_other_than_the_file_is_refused_before_any_file_is_read() {
+    let unsupported = usage("pkcs11 is not supported in M1a on Linux");
+    let source =
+        |family, command, value| remote(&unread(family, command, &["--key-source", value]), &[]);
+    for (family, command) in [("tenants", "list"), ("tenants", "create")] {
+        assert_eq!(source(family, command, "pkcs11"), unsupported);
+    }
+    assert_eq!(source("tenants", "list", "file"), parsed("tenants", "list"));
+    for value in ["PKCS11", "macos-keychain", "windows-cng", "softhsm"] {
+        assert_eq!(
+            source("tenants", "list", value),
+            usage("--key-source is not file or pkcs11"),
+            "{value}"
+        );
+    }
+    // With no other flag at all, so before any of them is asked for.
+    assert_eq!(
+        remote(&["remote", "status", "--key-source", "pkcs11"], &[]),
+        unsupported
+    );
+    assert_eq!(
+        remote(&["remote", "status", "--key-source=pkcs11"], &[]),
+        unsupported
     );
 }
 

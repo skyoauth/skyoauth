@@ -9,8 +9,8 @@
 //! private or symmetric member, a key URL or certificate reference, or an
 //! embedded `jwk` refuses the whole upload, its good keys included.
 //!
-//! **A05 partial: the upload rejection of the M1a stage ("upload,
-//! token-header and egress-allowlist rejection") only, on its
+//! **A05 partial: the upload rejection of the M1a stage ("upload and
+//! egress-allowlist rejection") only, on its
 //! `scenarios-hermetic` legs; the stage stays `planned`, with no stamp.**
 //! These tests are registered on A05's planned M1a stage beside the `pg`
 //! target's (`security::a05`, `security::a05_wire`, `security::a05_binary`,
@@ -107,7 +107,8 @@
 //! - **Unsafe key URL at fetch, discovered `jwks_uri`, disabled entry at
 //!   fetch** (T11.2, T11.8, IR-152): no fetcher exists. The write-time
 //!   egress refusals of a trust source need a database (`security::a05`).
-//! - **A05's M2 stage** ("generic issuer keysets").
+//! - **A05's M2 stage** ("generic issuer keysets, token-header and fetch
+//!   rejection"), with the three items above.
 //!
 //! # Overlap
 //!
