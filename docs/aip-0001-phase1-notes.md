@@ -365,6 +365,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 06:20 Lead ruling (forwarder OQ2): A19's local append-only record = database audit chain + head sequence/hash log line; no file. CODING: docs PR + D6d heartbeat timing test through run().
 - 12-27 06:40: #547 merged (6624dc1, T13.11 PR 1b). Queued: #548; CODING PRs sink-local-record (5f948c0) and heartbeat-run-test (bfd1dad). PR 2 plan to lead before code.
 - 12-27 06:45: T13.11 PR 2 plan approved: small neutral-refactor PR first, then one cutover PR (amend 0005/0006 in place; feature ed25519-recovery; §4 check-order text fixed; pair signing path checks plan key and verifies). CODING lists failing protected files for TEST; no push until signed off. #550, #551 open.
+- 12-27 07:15: #551 merged (0a45df1). #550, #548, #552 to merge one at a time (CODING merges main). review-agent doing the M1a gate readiness pass (tasks §3-§7, gate run).
 
 ## Environment facts
 
