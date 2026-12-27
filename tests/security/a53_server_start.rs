@@ -6,9 +6,7 @@
 //! [`super::a53_wire`] drives the same routes on the in-process listener and
 //! says what the record and its twin are.
 //!
-//! **A53 partial: A53's M1a stage stays planned.** This test is registered
-//! on that stage, so it is no evidence for it: the reporter lists its result
-//! as not counted.
+//! **Evidence for A53's M1a stage**, which is `implemented`: the restart.
 //!
 //! **The binary.** `SKYOAUTH_SERVICE_BIN` names the built
 //! `skyoauth-service`; it must be set, so the test fails, never skips,

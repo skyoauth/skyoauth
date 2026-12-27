@@ -7,9 +7,7 @@
 //! rules on the registry API; here the request, the route, the D3 gate and
 //! the answer are the served ones.
 //!
-//! **A53 partial: A53's M1a stage stays planned.** These tests are
-//! registered on that stage, so they are no evidence for it: the reporter
-//! lists their results as not counted. They run on the A48 grant stage
+//! **Evidence for A53's M1a stage**, which is `implemented`. These tests run on the A48 grant stage
 //! ([`super::a48_grants_fixture`]: a bootstrapped instance, `ten_a`'s
 //! `trust_admin` `adm_trust_a`, a distinct instance `security_admin`
 //! `adm_approver`, the chain's objects provisioned through the served
