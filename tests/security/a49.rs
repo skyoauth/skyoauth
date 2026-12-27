@@ -4,8 +4,8 @@
 //! objects instead of their generated IDs is rejected (tasks §8; T10.2,
 //! T10.5, T14.8, T21.1; identity-registry IR-020 to IR-024).
 //!
-//! **A49 partial: the generated-ID half of the M1a scope ("IDs, export,
-//! reapply") only; A49's M1a stage stays `planned`, with no stamp.** These
+//! **A49 partial: the M1a stage ("IDs"), which stays `planned`, with no
+//! stamp; export and reapply are A49's M2 stage.** These
 //! tests are registered on A49's planned M1a stage, so they are no
 //! evidence for it: the reporter lists their results as not counted, and
 //! they are no claim. They run through the audited workload writes of
@@ -76,18 +76,17 @@
 //! - Export and reapply: determinism of the export, the authorized mapping
 //!   of an import manifest's references to generated IDs and same-instance
 //!   reconciliation (T10.5; T14.8, its import manifest). Neither is built,
-//!   so nothing here tests or assumes either; they stay on A49's planned M1a
-//!   stage.
+//!   so nothing here tests or assumes either; they are A49's M2 stage's.
 //! - The exchange rejecting names instead of generated IDs (T21.1's
-//!   generated selectors; A49's M2 stage, "exchange"). Not built.
+//!   generated selectors; A49's M2 stage, "exchange, export and reapply"). Not built.
 //! - Tenant-name uniqueness: whether two tenants may share a name is an open
 //!   owner question; the tenants here have different names, and no test
 //!   depends on the answer.
 //! - Service principals (with their service identities), bindings and
 //!   grants: in [`super::a49_services`] and [`super::a49_services_probe`].
-//! - The production generator: `RandomIds` exists
-//!   (`skyoauth_service::ids`, "Generators") but has no production caller
-//!   yet, and these tests do not use it. They use `SequentialIds`, so
+//! - The production generator: `RandomIds`
+//!   (`skyoauth_service::ids`, "Generators"), which the served admin router
+//!   uses, is not used by these tests. They use `SequentialIds`, so
 //!   distinct IDs here show that the write path takes every ID from the
 //!   generator and derives none from a label, not that the generator's
 //!   output is random or unguessable. The ID format and `RandomIds` are

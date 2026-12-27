@@ -185,7 +185,7 @@ function implementAll(t, table, m, except = null) {
     .join('\n\n');
 }
 
-const A03_LEGS = '"scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"';
+const A05_LEGS = '"scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"';
 const HISTORY_ERROR = (reason) => `error [waivers] --require-history: cannot check waiver commits against origin/main: ${reason} (CI checks out with fetch-depth: 0)`;
 
 // ---------------------------------------------------------------------------
@@ -684,27 +684,27 @@ describe('rule legs', () => {
   });
 
   test('a leg whose job does not exist yet at the stage milestone', () => {
-    // clients-rust (env hermetic) exists from M2: not in A03's M1a stage, but in its M2 stage.
-    const t = st('A03', 'M1a', `legs = [${A03_LEGS}]`, `legs = [${A03_LEGS}, "clients-rust/x86_64"]`)(repoText(SCENARIOS));
-    expectOnly(failing(SCENARIOS, () => t), 'legs', new RegExp(`scenarios\\.toml:${stageLine(t, 'scenario', 'A03', 'M1a')}: error \\[legs\\] A03 M1a: leg "clients-rust/x86_64" runs in job clients-rust, which exists only from M2$`));
-    expectOk(check(fixture({ [SCENARIOS]: st('A03', 'M2', `legs = [${A03_LEGS}]`, `legs = [${A03_LEGS}, "clients-rust/x86_64"]`) })));
+    // clients-rust (env hermetic) exists from M2: not in A05's M1a stage, but in its M2 stage.
+    const t = st('A05', 'M1a', `legs = [${A05_LEGS}]`, `legs = [${A05_LEGS}, "clients-rust/x86_64"]`)(repoText(SCENARIOS));
+    expectOnly(failing(SCENARIOS, () => t), 'legs', new RegExp(`scenarios\\.toml:${stageLine(t, 'scenario', 'A05', 'M1a')}: error \\[legs\\] A05 M1a: leg "clients-rust/x86_64" runs in job clients-rust, which exists only from M2$`));
+    expectOk(check(fixture({ [SCENARIOS]: st('A05', 'M2', `legs = [${A05_LEGS}]`, `legs = [${A05_LEGS}, "clients-rust/x86_64"]`) })));
     // A job that exists from M0 is fine in a stage of any milestone.
-    expectOk(check(fixture({ [SCENARIOS]: st('A03', 'M1a', `legs = [${A03_LEGS}]`, `legs = [${A03_LEGS}, "typescript/node22"]`) })));
+    expectOk(check(fixture({ [SCENARIOS]: st('A05', 'M1a', `legs = [${A05_LEGS}]`, `legs = [${A05_LEGS}, "typescript/node22"]`) })));
   });
 
   test('an M0 stage, the first milestone, is checked too', () => {
-    const t = st('A03', 'M1a', 'milestone = "M1a"', 'milestone = "M0"')(repoText(SCENARIOS));
+    const t = st('A05', 'M1a', 'milestone = "M1a"', 'milestone = "M0"')(repoText(SCENARIOS));
     const res = failing(SCENARIOS, () => t);
     const legs = res.errors.filter((e) => e.rule === 'legs').map(formatError);
-    const at = stageLine(t, 'scenario', 'A03', 'M0');
-    assert.deepEqual(legs, ['scenarios-hermetic/x86_64', 'scenarios-hermetic/aarch64', 'scenarios-pg/x86_64'].map((leg) => `tests/conformance/scenarios.toml:${at}: error [legs] A03 M0: leg "${leg}" runs in job ${leg.split('/')[0]}, which exists only from M1a`));
+    const at = stageLine(t, 'scenario', 'A05', 'M0');
+    assert.deepEqual(legs, ['scenarios-hermetic/x86_64', 'scenarios-hermetic/aarch64', 'scenarios-pg/x86_64'].map((leg) => `tests/conformance/scenarios.toml:${at}: error [legs] A05 M0: leg "${leg}" runs in job ${leg.split('/')[0]}, which exists only from M1a`));
   });
 
   test('a leg of a stage with an unknown milestone is not checked against JOB_FROM', () => {
-    const res = failing(SCENARIOS, st('A03', 'M1a', 'milestone = "M1a"', 'milestone = "M9"'));
+    const res = failing(SCENARIOS, st('A05', 'M1a', 'milestone = "M1a"', 'milestone = "M9"'));
     // The table rule fires too (the rendered row shows M9); no legs error does.
     assert.ok(!res.errors.some((e) => e.rule === 'legs'), dump(res));
-    expectError(res, 'stages', /A03 M9: unknown milestone/);
+    expectError(res, 'stages', /A05 M9: unknown milestone/);
   });
 
   test('an env without a leg', () => {
@@ -862,20 +862,20 @@ describe('rule table', () => {
 
   test('stale counts', () => {
     const counts = /^Counts by first stage: .*$/m.exec(repoText(LAYOUT))[0];
-    const res = failing(LAYOUT, (t) => replaceOnce(t, 'Counts by first stage: M1a 20', 'Counts by first stage: M1a 21'));
+    const res = failing(LAYOUT, (t) => replaceOnce(t, 'Counts by first stage: M1a 19', 'Counts by first stage: M1a 21'));
     const want = /^Counts by first stage: [^.]*\. Counts by final stage: [^.]*\. \d+ rows have more than one stage\./.exec(counts)[0];
     expectOnly(res, 'table', new RegExp(`conformance-layout\\.md:${lineOf(repoText(LAYOUT), 'Counts by first stage')}: error \\[table\\] the counts sentences differ from the registry; expected: ${want.replace(/[|.*+?()[\]\\]/g, '\\$&')}$`));
   });
 
   test('missing counts', () => {
     const res = failing(LAYOUT, (t) => replaceOnce(t, 'Counts by first stage: ', 'Counts by first stage (sic): '));
-    expectOnly(res, 'table', /^docs\/testing\/conformance-layout\.md: error \[table\] the counts sentences after the §2 table are missing; expected: Counts by first stage: M1a 20 /);
+    expectOnly(res, 'table', /^docs\/testing\/conformance-layout\.md: error \[table\] the counts sentences after the §2 table are missing; expected: Counts by first stage: M1a 19 /);
   });
 
   test('moving a stage changes the expected counts', () => {
     const res = failing(SCENARIOS, st('A24', 'M2', 'milestone = "M2"', 'milestone = "M3"'));
     expectError(res, 'table', new RegExp(`row A24 differs .*Expected: .*M1a: ${reLiteral(A24_SCOPE)} · M3: exchange`));
-    expectError(res, 'table', /counts sentences differ .*Counts by final stage: M1a 4 · M1b 3 · M2 20 · M3 14 /);
+    expectError(res, 'table', /counts sentences differ .*Counts by final stage: M1a 4 · M1b 2 · M2 21 · M3 14 /);
   });
 
   test('not compared when a subcase table_text is malformed', () => {
@@ -970,8 +970,8 @@ describe('rule subcases', () => {
     const res = check(fixture({ [SUBCASES]: withSub('A58.05') }));
     expectOk(res);
     assert.deepEqual(res.notes, []);
-    const stale = check(fixture({ [SUBCASES]: withSub('A58.05'), [LAYOUT]: (t) => replaceOnce(t, 'Counts by first stage: M1a 20', 'Counts by first stage: M1a 21') }));
-    expectOnly(stale, 'table', /error \[table\] the counts sentences differ from the registry; expected: Counts by first stage: M1a 20 /);
+    const stale = check(fixture({ [SUBCASES]: withSub('A58.05'), [LAYOUT]: (t) => replaceOnce(t, 'Counts by first stage: M1a 19', 'Counts by first stage: M1a 21') }));
+    expectOnly(stale, 'table', /error \[table\] the counts sentences differ from the registry; expected: Counts by first stage: M1a 19 /);
     assert.deepEqual(stale.notes, []);
   });
 

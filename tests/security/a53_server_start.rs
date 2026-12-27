@@ -28,7 +28,7 @@
 //! impersonation record (no such check exists, and the `0004` checks
 //! refuse such a row on every insert, so a restore fixture cannot seed it
 //! as stored rows: docs/testing/conformance-layout.md, "Restore-state
-//! cases"); export and import; the M1b forward migration.
+//! cases"); export and import (A53's M2 stage); the M1b forward migration.
 
 use std::{collections::HashMap, ffi::OsString, net::SocketAddr};
 

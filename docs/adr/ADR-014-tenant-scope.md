@@ -118,7 +118,9 @@ Existing contract questions that touch this ADR:
 - **OQ-IR-7** — grants with several audiences. Decided (lead decision,
   2026-11-19): a grant may hold several resource servers; each request selects
   one (IR-083).
-- **OQ-IR-9** — audience string syntax and comparison rules (open).
+- **OQ-IR-9** — audience string syntax and comparison rules. Decided (owner
+  decision, 2026-12-27): printable ASCII without the space, compared byte for
+  byte (IR-070).
 - **OQ-TM-13** ([threat model](../threat-model.md) §6) — external secret
   references and egress approval. Decided (lead decision, 2026-11-19):
   per-tenant secret namespaces and a `security_admin`-approved egress
