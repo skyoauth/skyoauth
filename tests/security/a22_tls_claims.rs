@@ -260,7 +260,7 @@ fn role_uris() -> Vec<(&'static str, String)> {
             .filter(|route| route.contains("{tenant}"))
             .map(|route| (*route, uri_of(route, "ten_b"))),
     );
-    assert_eq!(uris.len(), 55, "{uris:?}");
+    assert_eq!(uris.len(), 57, "{uris:?}");
     uris
 }
 
