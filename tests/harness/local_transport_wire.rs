@@ -19,9 +19,13 @@
 //!   any one member, with an unknown member, with any member mistyped, or
 //!   with another `op` is the golden `invalid_request` line, before the
 //!   store (no database needed);
-//! - the golden exchange on a database: the transport with the fixture's
-//!   ID seed and clock answers each golden request line with exactly its
-//!   golden reply line, byte for byte;
+//! - the golden exchanges on a database, `exchange` (Ed25519 recovery
+//!   keys) and `pair_exchange` (`mldsa87+p384`, the pairs of
+//!   `_recovery/recovery_pair.test-key.json`, whose identities its `status`
+//!   replies name): the transport with the fixture's ID seed and clock
+//!   answers each golden request line with exactly its golden reply line,
+//!   byte for byte; every golden success reply but `status_policy_only` is
+//!   one of theirs;
 //! - the kept version 1, `local_transport.v1.json`: its constants and codes
 //!   are still the service's, and its golden `bootstrap` and
 //!   `issue_challenge` request lines, which lack the recovery key
@@ -98,10 +102,15 @@ fn list<'a>(value: &'a Value, name: &str) -> &'a [Value] {
 
 /// The case `name` of the list `cases`.
 fn case<'a>(cases: &'a [Value], name: &str) -> &'a Value {
+    case_named(cases, "case", name)
+}
+
+/// The entry of `cases` whose member `member` is `name`.
+fn case_named<'a>(cases: &'a [Value], member: &str, name: &str) -> &'a Value {
     cases
         .iter()
-        .find(|case| text(case, "case") == name)
-        .unwrap_or_else(|| panic!("no case {name}"))
+        .find(|case| text(case, member) == name)
+        .unwrap_or_else(|| panic!("no {member} {name}"))
 }
 
 /// The golden refusal line of `code`.
@@ -432,8 +441,78 @@ fn names_of(members: &Value) -> Vec<&str> {
 /// by a transport with the fixture's ID seed and clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_golden_exchange_is_the_services() {
+    run_exchange(&fixture(), "exchange").await;
+}
+
+/// The golden exchange of the pair, `pair_exchange`, on a fresh database,
+/// as [`the_golden_exchange_is_the_services`]; its `status` replies name
+/// the algorithm `mldsa87+p384` and the identities the test-key file gives
+/// the pair `a` it bootstraps with and the pair `b` it restores to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_golden_pair_exchange_is_the_services() {
     let fixture = fixture();
-    let exchange = &fixture["exchange"];
+    let pairs = read_fixture(&format!(
+        "{}/conformance/fixtures/_recovery/recovery_pair.test-key.json",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    let pair = |name: &str| case_named(list(&pairs, "keys"), "name", name).clone();
+    let replies = list(&fixture, "golden_replies");
+    let mut steps = Vec::new();
+    for step in list(&fixture["pair_exchange"], "steps") {
+        steps.push((text(step, "request"), text(step, "reply")));
+    }
+    for (reply, key) in [
+        ("status_bootstrapped_pair", pair("a")),
+        ("status_restored_pair", pair("b")),
+    ] {
+        assert!(steps.iter().any(|(_, step)| *step == reply), "{reply}");
+        let values = &case(replies, reply)["values"];
+        assert_eq!(text(values, "recovery_key_algorithm"), "mldsa87+p384");
+        assert_eq!(
+            text(values, "recovery_public_key"),
+            text(&key, "public_key")
+        );
+        assert_eq!(
+            text(values, "recovery_key_identity"),
+            text(&key, "identity")
+        );
+    }
+    for request in ["bootstrap_pair", "issue_challenge_pair", "preview_pair"] {
+        assert!(steps.iter().any(|(step, _)| *step == request), "{request}");
+    }
+    run_exchange(&fixture, "pair_exchange").await;
+}
+
+/// Every golden success reply is one the service sent in an exchange, but
+/// `status_policy_only`, which `the_golden_policy_only_status_is_the_services`
+/// checks (no database needed).
+#[test]
+fn every_golden_success_reply_is_exchanged() {
+    let fixture = fixture();
+    let mut exchanged = Vec::new();
+    for name in ["exchange", "pair_exchange"] {
+        for step in list(&fixture[name], "steps") {
+            exchanged.push(text(step, "reply"));
+        }
+    }
+    for reply in list(&fixture, "golden_replies") {
+        let name = text(reply, "case");
+        if text(reply, "reply") != "error" && name != "status_policy_only" {
+            assert!(exchanged.contains(&name), "{name} is in no exchange");
+        }
+    }
+}
+
+/// Runs the exchange `name` of `fixture` on a fresh database: each golden
+/// request line of its steps, in order, is answered with exactly its
+/// golden reply line, by a transport with its ID seed and clock.
+async fn run_exchange(fixture: &Value, name: &str) {
+    let exchange = &fixture[name];
+    assert_eq!(
+        exchange["challenge_ttl_seconds"],
+        Settings::default().challenge_ttl.as_secs(),
+        "{name}"
+    );
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let server = Server::start(
@@ -442,13 +521,17 @@ async fn the_golden_exchange_is_the_services() {
         exchange["now_micros"].as_u64().unwrap(),
     )
     .await;
-    let requests = list(&fixture, "golden_requests");
-    let replies = list(&fixture, "golden_replies");
+    let requests = list(fixture, "golden_requests");
+    let replies = list(fixture, "golden_replies");
     for step in list(exchange, "steps") {
         let request = text(case(requests, text(step, "request")), "line");
         let reply = text(case(replies, text(step, "reply")), "line");
         let received = server.exchange(request.as_bytes().to_vec()).await;
-        assert_eq!(String::from_utf8(received).unwrap(), reply, "{step}");
+        assert_eq!(
+            String::from_utf8(received).unwrap(),
+            reply,
+            "{name}: {step}"
+        );
     }
     server.stop().await;
     db.drop([pool]).await;

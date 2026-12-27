@@ -25,8 +25,13 @@
 //!   the vector's `M`; every `verify_cases` case of that vector verified
 //!   with that key, through [`preview_recovery_response`] and
 //!   [`restore_operator`], is its `service_expected` (each refusal leaves
-//!   the challenge unconsumed, each valid signature previews); the first
-//!   valid one restores, and a replay of it is `Consumed`. The cases
+//!   the challenge unconsumed, each valid signature previews the plan's
+//!   admin, credential, binding and epoch 2); the first valid one restores,
+//!   the state then holds the plan's new key and algorithm (`mldsa87+p384`
+//!   after the Ed25519 key to a pair), and a replay of it is `Consumed`.
+//!   The Ed25519 cases include the lengths, the malleability and the
+//!   cofactor cases of version 1 (`mixed_order_r`, R = rB + T for T of
+//!   small order, is one a cofactored verifier would accept). The cases
 //!   verified with another key than the vector's are the verifier's
 //!   (`service/tests/recovery_pair`): the service verifies with the stored
 //!   key only.
@@ -48,9 +53,10 @@ use skyoauth_service::{
         registry::{
             BootstrapRequest, DEFAULT_CHALLENGE_TTL, IssueChallenge, NotRestorableReason,
             OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID,
-            PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_RECOVERY_KEY_EPOCH, RestoreError,
-            RestoreRequest, SignedRecoveryResponse, bootstrap_instance, issue_recovery_challenge,
-            preview_recovery_response, restore_operator,
+            PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_NEW_RECOVERY_PUBLIC_KEY,
+            PLAN_RECOVERY_KEY_EPOCH, RestoreError, RestoreRequest, SignedRecoveryResponse,
+            bootstrap_instance, issue_recovery_challenge, preview_recovery_response,
+            restore_operator,
         },
     },
 };
@@ -445,7 +451,23 @@ async fn signature_fixture_cases_through_preview_and_restore() {
             let previewed = preview(&pool, &issued.operation_id, &bytes, at).await;
             assert_eq!(outcome_v2(&previewed, what), expected, "{what}: preview");
             checked.push(what);
-            if expected == "valid" {
+            if let Ok(previewed) = previewed {
+                assert_eq!(
+                    previewed.admin_id,
+                    text(plan_value, PLAN_ADMIN_ID),
+                    "{what}"
+                );
+                assert_eq!(
+                    previewed.credential_id,
+                    text(plan_value, PLAN_CREDENTIAL_ID),
+                    "{what}"
+                );
+                assert_eq!(
+                    previewed.binding_id,
+                    text(plan_value, PLAN_BINDING_ID),
+                    "{what}"
+                );
+                assert_eq!(previewed.new_recovery_key_epoch, 2, "{what}");
                 valid.push(bytes);
                 continue;
             }
@@ -477,6 +499,25 @@ async fn signature_fixture_cases_through_preview_and_restore() {
             restored.revoked_credential_ids,
             ["crd_signature_fixture".to_owned()]
         );
+        // The state holds the plan's new key, of the plan's new algorithm.
+        let (state_algorithm, state_key, state_epoch): (String, Vec<u8>, i64) = sqlx::query_as(
+            "SELECT recovery_key_algorithm, recovery_public_key, recovery_key_epoch \
+             FROM recovery_state",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let new_algorithm = text(plan_value, PLAN_NEW_RECOVERY_KEY_ALGORITHM);
+        assert_eq!(state_algorithm, new_algorithm, "{name}");
+        assert_eq!(
+            state_key,
+            unhex(text(plan_value, PLAN_NEW_RECOVERY_PUBLIC_KEY)),
+            "{name}"
+        );
+        assert_eq!(state_epoch, 2, "{name}");
+        if name == "ed25519_to_pair" {
+            assert_eq!(state_algorithm, "mldsa87+p384");
+        }
         let replay = restore(
             &pool,
             &issued.operation_id,
@@ -494,15 +535,20 @@ async fn signature_fixture_cases_through_preview_and_restore() {
         );
         db.drop([pool]).await;
     }
-    // The Ed25519 lengths, malleability and small-order cases, the prefix
+    // The Ed25519 lengths, malleability and cofactor cases (each refused:
+    // `mixed_order_r` is one a cofactored verifier would accept), the prefix
     // cases and a pair half alone, each among those checked.
     for name in [
         "ed25519_valid",
         "ed25519_valid_new_key_is_a_pair",
         "ed25519_length_0",
+        "ed25519_length_63",
         "ed25519_length_65",
+        "ed25519_length_128",
         "ed25519_s_plus_l",
         "ed25519_small_order_r",
+        "ed25519_non_canonical_r",
+        "ed25519_mixed_order_r",
         "ed25519_over_v1_prefix",
         "pair_signature_offered_to_an_ed25519_key",
         "pair_valid",
@@ -514,7 +560,7 @@ async fn signature_fixture_cases_through_preview_and_restore() {
     ] {
         assert!(checked.contains(&name), "{name} is not checked");
     }
-    assert!(checked.len() >= 30, "{checked:?}");
+    assert!(checked.len() >= 33, "{checked:?}");
 }
 
 /// Version 1 after the cutover: the service issues `M` of the format v2

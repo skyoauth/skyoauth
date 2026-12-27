@@ -149,7 +149,8 @@
 //! `_recovery/challenge.v1.json` is no longer issued or read,
 //! `harness::local_transport_wire` checks `_wire/local_transport.v2.json`
 //! against its `local_transport` (constants and golden request lines with
-//! no database, the golden exchange on one) and that the golden writes of
+//! no database, the golden exchanges of Ed25519 and `mldsa87+p384` recovery
+//! keys on one) and that the golden writes of
 //! `_wire/local_transport.v1.json` are refused, and
 //! `harness::recovery_signature_fixture` checks the cases of
 //! `_recovery/signature.v2.json` (and refuses those of `signature.v1.json`),

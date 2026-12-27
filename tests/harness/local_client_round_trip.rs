@@ -129,6 +129,10 @@ const INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const SEED: [u8; 32] = [0x51; 32];
 /// The seed of the key a restore rotates to.
 const NEW_SEED: [u8; 32] = [0x52; 32];
+/// The recovery identities of the keys of [`SEED`] and [`NEW_SEED`], as
+/// `tests/conformance/fixtures/_wire/local_transport.v2.json` has them.
+const IDENTITY: &str = "recovery-sha384:f462331048bc8fd7263277a4730888b8c786bab3fdc7f4198cec84bb46a1434c3314a7ce9b6cf4aaea2f30408762f522";
+const NEW_IDENTITY: &str = "recovery-sha384:b0d6eea281234a4bad45b06f6ee0ecf4d8d1af08318c846ac0870fcc8c5ad7dc4bc0547c5aac19289a7056e4550ccf9f";
 const ANCHOR: &str = "deployment/operator-ca";
 /// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -1562,10 +1566,10 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
         plan.binding_id,
         plan.public_identity,
         plan.trust_anchor_ref,
-        plan.recovery_public_key.algorithm().name(),
-        plan.recovery_public_key.identity(),
-        plan.new_recovery_public_key.algorithm().name(),
-        plan.new_recovery_public_key.identity(),
+        "ed25519",
+        IDENTITY,
+        "ed25519",
+        NEW_IDENTITY,
     );
     assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
 
