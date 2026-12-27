@@ -93,6 +93,35 @@ for (const [what, stub, message] of [
   });
 }
 
+test('runs of the gate verdict itself are left out, finished or not', () => {
+  const gate = (id, status) => ({ ...run(id, 'workflow_dispatch', status), workflowName: 'Gate verdict' });
+  const r = collect({ runs: [run(1), gate(2, 'in_progress'), gate(3, 'completed')], artifacts: { 3: [artifact('gate-verdict-1')] } });
+  assert.equal(r.status, 0, r.err);
+  assert.ok(existsSync(path.join(r.out, 'artifacts', '1', 'run.json')));
+  assert.ok(!existsSync(path.join(r.out, 'artifacts', '2')) && !existsSync(path.join(r.out, 'artifacts', '3')));
+  assert.doesNotMatch(r.calls, /run view [23] |runs\/[23]\//);
+
+  const only = collect({ runs: [gate(2, 'in_progress')] });
+  assert.equal(only.status, 2, only.err);
+  assert.match(only.err, /no push, schedule or workflow_dispatch run/);
+});
+
+test('the gate workflow has the name left out, runs on main by hand only, and pins its actions', () => {
+  const wf = readFileSync(path.join(root, '.github/workflows/gate-verdict.yml'), 'utf8');
+  assert.match(wf, /^name: Gate verdict$/m);
+  assert.match(readFileSync(script, 'utf8'), /\.workflowName != "Gate verdict"/);
+  assert.deepEqual(wf.match(/^on:\n((?:  .*\n)+)/m)[1].match(/^  \S+/gm), ['  workflow_dispatch:']);
+  assert.match(wf, /\[ "\$GITHUB_REF" = refs\/heads\/main \]/);
+  assert.match(wf, /^permissions: \{\}$/m);
+  assert.match(wf, /^    permissions:\n      contents: read\n      actions: read\n    env:$/m);
+  const uses = wf.match(/^\s*(?:- )?uses: .*$/gm);
+  assert.equal(uses.length, 3);
+  for (const line of uses) assert.match(line, /uses: actions\/[a-z-]+@[0-9a-f]{40} # v\d+$/);
+  // An input reaches a script through env only, never by interpolation.
+  assert.equal(wf.match(/\$\{\{ *inputs\./g).length, 3);
+  assert.equal(wf.match(/^      (COMMIT|MILESTONE|GATE_PR_HEAD): \$\{\{ inputs\.[a-z_]+ \}\}$/gm).length, 3);
+});
+
 test('a dry run may skip the unfinished and the expired, and says so', () => {
   const r = collect(
     { runs: [run(1, 'push', 'queued'), run(2)], artifacts: { 2: [artifact('old', true), artifact('new')] } },

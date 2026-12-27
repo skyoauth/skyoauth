@@ -8,7 +8,9 @@
 # COMMIT is the judged commit (a gate PR's merge-base), 40 hexadecimal
 # digits, present in this checkout; OUT is a new directory. Trusted runs are
 # the push, schedule and workflow_dispatch runs on main (layout §3 "Result
-# join"). OUT/artifacts is the reporter's --artifacts: for each run its
+# join"), except those of the workflow "Gate verdict" (gate-verdict.yml):
+# the run that judges is itself a run of main's tip, and an earlier verdict
+# is not evidence. OUT/artifacts is the reporter's --artifacts: for each run its
 # run.json and one directory per artifact, each artifact downloaded by name
 # and every name the Actions API lists for the run present (layout §6 "Still
 # open", item 6). With MILESTONE, OUT/root is a detached worktree of COMMIT (removed at the end),
@@ -51,6 +53,7 @@ runs=$(gh run list --commit "$commit" --branch main --limit 1000 \
 [ "$(jq length <<<"$runs")" -lt 1000 ] || fail "1000 runs or more: raise --limit"
 trusted=$(jq -r '.[]
   | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")
+  | select(.workflowName != "Gate verdict")
   | [.databaseId, .status, .workflowName] | @tsv' <<<"$runs")
 [ -n "$trusted" ] || fail "no push, schedule or workflow_dispatch run of $commit on main"
 
