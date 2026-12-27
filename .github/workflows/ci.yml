@@ -1000,13 +1000,21 @@ jobs:
   # the response applied at the carried clock, the replay and another
   # instance refused, one same-job run in real time on the served binary's
   # local socket, and no private seed in the dump, the artifacts or the
-  # served binary's log. The real time never enters the chain, so runner
+  # served binary's log. The emit job also runs the workstation's
+  # `skyoauth-operator keygen` (its key file removed in that job, its public
+  # key file handed on) for the chain of the hybrid pair, in `pair/` of
+  # each artifact: a second database bootstrapped with the TEST-ONLY pair
+  # `a` issues a challenge to rotate to the generated pair, the sign job
+  # signs it with `a`'s key file (`--key-file`) and the generated public key
+  # file unchanged (`--new-recovery-key-file`), and the last job restores
+  # its dump beside the first. The real time never enters the chain, so runner
   # latency between the jobs cannot expire the challenge. Only the last job
   # is a leg job, with the leg's one JUnit report; the first two upload
   # their files under names of NOT_CONFORMANCE (scripts/ci/report-conformance.mjs)
   # and name them in an output, by which the next job downloads them. Each
   # needs the one before it, and ci-passed needs all three. The artifacts
-  # hold the TEST-ONLY keys' public halves and a test database only.
+  # hold the TEST-ONLY keys' public halves, the generated pair's public key
+  # file and identity, and test databases only.
   recovery-offline-emit:
     name: Recovery offline (1/3, emit)
     needs: changes
@@ -1103,15 +1111,19 @@ jobs:
           trap - EXIT
           echo "The role can create, connect to and drop a database ($db)"
 
-      - name: Build the helper
-        run: cargo build --locked -p skyoauth-scenarios --example recovery_offline_db
+      # The operator binary for the pair chain's `keygen`.
+      - name: Build the helper and the operator binary
+        run: |
+          cargo build --locked -p skyoauth-scenarios --example recovery_offline_db
+          cargo build --locked -p skyoauth-operator
 
       # pg_dump runs in the service container, so its version is the
       # server's (the runner's client is older).
-      - name: Issue the challenge at the injected clock and dump the database
+      - name: Issue the challenges at the injected clock and dump the databases
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
           SKYOAUTH_RECOVERY_OFFLINE_HELPER: ${{ github.workspace }}/target/debug/examples/recovery_offline_db
+          SKYOAUTH_OPERATOR_BIN: ${{ github.workspace }}/target/debug/skyoauth-operator
         run: bash scripts/ci/recovery-offline.sh emit "$RUNNER_TEMP/recovery-offline-emit"
 
       - name: Upload the emitted files
@@ -1124,6 +1136,12 @@ jobs:
             ${{ runner.temp }}/recovery-offline-emit/instance
             ${{ runner.temp }}/recovery-offline-emit/clock
             ${{ runner.temp }}/recovery-offline-emit/database.sql
+            ${{ runner.temp }}/recovery-offline-emit/pair/challenge
+            ${{ runner.temp }}/recovery-offline-emit/pair/instance
+            ${{ runner.temp }}/recovery-offline-emit/pair/clock
+            ${{ runner.temp }}/recovery-offline-emit/pair/database.sql
+            ${{ runner.temp }}/recovery-offline-emit/pair/keygen
+            ${{ runner.temp }}/recovery-offline-emit/pair/new-recovery.pub
           if-no-files-found: error
 
   recovery-offline-sign:
@@ -1167,6 +1185,8 @@ jobs:
           path: |
             ${{ runner.temp }}/recovery-offline-sign/response
             ${{ runner.temp }}/recovery-offline-sign/clock
+            ${{ runner.temp }}/recovery-offline-sign/pair/response
+            ${{ runner.temp }}/recovery-offline-sign/pair/clock
           if-no-files-found: error
 
   # Runs unless the run is cancelled, so that a failed emit or sign job
@@ -1311,7 +1331,7 @@ jobs:
             echo "SKYOAUTH_${name%:*}=$bin" >> "$GITHUB_ENV"
           done
 
-      - name: Restore the emitted database
+      - name: Restore the emitted databases
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: bash scripts/ci/recovery-offline.sh restore-dump "$RUNNER_TEMP/recovery-offline/emit"

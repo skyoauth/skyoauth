@@ -10,7 +10,14 @@
 #       skyoauth-scenarios, $SKYOAUTH_RECOVERY_OFFLINE_HELPER), and writes to the new
 #       directory DIR: `challenge`, `instance` and `clock` (the helper's),
 #       and `database.sql`, a plain pg_dump of that database (test keys'
-#       public halves only).
+#       public halves only). Then the hybrid pair's chain, in DIR/pair:
+#       `skyoauth-operator keygen` ($SKYOAUTH_OPERATOR_BIN) makes a new pair,
+#       whose key file, in a private temporary directory, is removed at
+#       once and whose public key file is `new-recovery.pub` (its printed
+#       algorithm and identity: `keygen`); a second fresh database is
+#       bootstrapped with the TEST-ONLY pair `a` and issues, at the same
+#       ISSUED_AT, a challenge whose new recovery key is the generated pair;
+#       `challenge`, `instance`, `clock` and `database.sql` as above.
 #   sign EMIT DIR     (job recovery-offline-sign; the operator binary only)
 #       The workstation, offline: `verify-challenge`, `sign` and
 #       `verify-response` of $SKYOAUTH_OPERATOR_BIN on EMIT's challenge,
@@ -21,11 +28,17 @@
 #       committed key file, not from the challenge: the replacement's
 #       identity is computed here from `rfc8032_test1`'s public key. Writes
 #       to the new directory DIR: `response`, and `clock` with the signing
-#       time added.
+#       time added. Then the same for EMIT/pair into DIR/pair: `sign
+#       --key-file` with the key file of the pair `a` (from
+#       recovery_pair.test-key.json, mode 0600 in the private directory),
+#       the replacement key given as EMIT/pair/new-recovery.pub unchanged
+#       (`--new-recovery-key-file`), and `verify-response
+#       --recovery-key-file` with `a`'s public key file.
 #   restore-dump EMIT (job recovery-offline; PostgreSQL)
 #       Restores EMIT's `database.sql` into a new database
 #       $SKYOAUTH_RECOVERY_OFFLINE_DATABASE, which the `recovery_offline` target of
-#       skyoauth-operator clones for each test and applies the response to.
+#       skyoauth-operator clones for each test and applies the response to,
+#       and EMIT/pair/database.sql into ${SKYOAUTH_RECOVERY_OFFLINE_DATABASE}_pair.
 #
 # PostgreSQL is $SKYOAUTH_IT_DATABASE_URL. With $PG_CONTAINER set, pg_dump
 # and psql run in that container (`docker exec`), so their version is the
@@ -39,6 +52,14 @@ INSTANCE_ID=019a9f3c-5b2e-7c41-9d8e-0000000a6401
 OPERATION_ID=op_a64_recovery_offline
 ISSUED_AT=1790000000000000
 EMIT_DATABASE=a64_recovery_offline_emit
+# The hybrid pair's chain: its own database and operation, the same clock
+# and instance; the TEST-ONLY pair `a` is its recovery key of epoch 1.
+PAIR_EMIT_DATABASE=a64_recovery_offline_emit_pair
+PAIR_OPERATION_ID=op_a64_recovery_offline_pair
+PAIR_KEYS=tests/conformance/fixtures/_recovery/recovery_pair.test-key.json
+PAIR_SIGNER=a
+KEY_FILE_HEADER='skyoauth-recovery-key-v1 mldsa87+p384'
+PUBLIC_KEY_FILE_HEADER='skyoauth-recovery-public-key-v1 mldsa87+p384'
 # One minute between the steps, well inside the default TTL of 300 s.
 STEP=60000000
 TRUST_ANCHOR=deployment/operator-ca
@@ -75,9 +96,35 @@ db_url() {
   printf '%s/%s' "${SKYOAUTH_IT_DATABASE_URL%/*}" "$1"
 }
 
-# The member $2 of the test key $1 in the committed key file.
+# The member $2 of the test key $1 in the committed key file ($3, by
+# default the Ed25519 keys').
 key() {
-  jq -er --arg name "$1" --arg member "$2" '.keys[] | select(.name == $name) | .[$member]' "$KEYS"
+  jq -er --arg name "$1" --arg member "$2" \
+    '.keys[] | select(.name == $name) | .[$member] | ascii_downcase' "${3:-$KEYS}"
+}
+
+# The pair $1's public key file (recovery_pair.test-key.json) to the new
+# file $2.
+pair_public_file() {
+  local public
+  public=$(key "$1" public_key "$PAIR_KEYS")
+  printf '%s\n%s\n' "$PUBLIC_KEY_FILE_HEADER" "$public" > "$2"
+}
+
+# The pair $1's key file to the new file $2, mode 0600.
+pair_key_file() {
+  local seed scalar
+  seed=$(key "$1" seed "$PAIR_KEYS")
+  scalar=$(key "$1" private_key "$PAIR_KEYS")
+  (umask 077 && printf '%s\n%s\n%s\n' "$KEY_FILE_HEADER" "$seed" "$scalar" > "$2")
+}
+
+# Dumps the database $1 to the file $2, which must hold the operation $3.
+dump() {
+  local target_url
+  target_url=$(db_url "$1") || exit 1
+  pg pg_dump --no-owner --no-privileges --dbname="$target_url" > "$2"
+  grep -q "$3" "$2" || fail "the dump of $1 holds no row of the issued challenge"
 }
 
 # The database name $1, which SQL takes unquoted: PostgreSQL would fold an
@@ -106,7 +153,33 @@ emit() {
     --operation-id "$OPERATION_ID" --issued-at "$ISSUED_AT" --out "$out"
   pg pg_dump --no-owner --no-privileges --dbname="$target_url" > "$out/database.sql"
   grep -q "$OPERATION_ID" "$out/database.sql" || fail "the dump holds no row of the issued challenge"
-  ls -l "$out"
+  emit_pair "$out/pair"
+  ls -l "$out" "$out/pair"
+}
+
+# The hybrid pair's chain of `emit`, into the new directory $1.
+emit_pair() {
+  local out=$1 printed
+  need SKYOAUTH_OPERATOR_BIN
+  new_dir "$out"
+  # Not local: the EXIT trap also runs when a command below fails.
+  private=$(mktemp -d)
+  trap 'rm -rf "$private"' EXIT
+  # The workstation's keygen: the key file stays in the private directory
+  # and is removed below; only the public key file is handed on.
+  printed=$("$SKYOAUTH_OPERATOR_BIN" keygen --out "$private/new.key" --public-out "$out/new-recovery.pub")
+  [[ "$printed" =~ ^recovery_key_algorithm:\ mldsa87\+p384$'\n'recovery_key_identity:\ recovery-sha384:[0-9a-f]{96}$ ]] \
+    || fail "keygen printed something else than the algorithm and the identity"
+  printf '%s\n' "$printed" > "$out/keygen"
+  [ "$(stat -c %a "$private/new.key")" = 600 ] || fail "keygen's key file is not of mode 0600"
+  [ "$(stat -c %a "$out/new-recovery.pub")" = 644 ] || fail "keygen's public key file is not of mode 0644"
+  pair_public_file "$PAIR_SIGNER" "$private/recovery.pub"
+  "$SKYOAUTH_RECOVERY_OFFLINE_HELPER" emit --database "$PAIR_EMIT_DATABASE" --instance-id "$INSTANCE_ID" \
+    --operation-id "$PAIR_OPERATION_ID" --issued-at "$ISSUED_AT" --out "$out" \
+    --recovery-key-file "$private/recovery.pub" --new-recovery-key-file "$out/new-recovery.pub"
+  rm -rf "$private"
+  trap - EXIT
+  dump "$PAIR_EMIT_DATABASE" "$out/database.sql" "$PAIR_OPERATION_ID"
 }
 
 sign() {
@@ -116,16 +189,13 @@ sign() {
     [ -f "$emit/$file" ] || fail "the emit artifact has no $file"
   done
   new_dir "$out"
-  local instance epoch issued now identity new_key recovery_key replacement_key
+  local instance epoch issued now identity new_key recovery_key
   instance=$(jq -er .instance_id "$emit/instance")
   epoch=$(jq -er .recovery_key_epoch "$emit/instance")
   issued=$(jq -er .issued_at "$emit/clock")
   now=$((issued + STEP))
   # Its own line, so that a failed lookup stops the script here.
-  replacement_key=$(key rfc8032_test1 public_key)
-  # spki-sha256: and the lowercase hex SHA-256 of the replacement's SPKI.
-  identity="spki-sha256:$(printf '%s%s' "$ED25519_SPKI_PREFIX" "$replacement_key" \
-    | tr a-f A-F | basenc --base16 -d | sha256sum | cut -d' ' -f1)"
+  identity=$(replacement_identity)
   new_key=$(key other public_key)
   recovery_key=$(key recovery public_key)
   # Not local: the EXIT trap also runs when a command below fails.
@@ -143,20 +213,73 @@ sign() {
   trap - EXIT
   jq -nc --argjson issued "$issued" --argjson signed "$now" \
     '{issued_at: $issued, signed_at: $signed}' > "$out/clock"
-  ls -l "$out"
+  sign_pair "$emit/pair" "$out/pair"
+  ls -l "$out" "$out/pair"
+}
+
+# The replacement's public identity: spki-sha256: and the lowercase hex
+# SHA-256 of `rfc8032_test1`'s Ed25519 SPKI.
+replacement_identity() {
+  local replacement_key
+  replacement_key=$(key rfc8032_test1 public_key) || return 1
+  printf 'spki-sha256:%s\n' "$(printf '%s%s' "$ED25519_SPKI_PREFIX" "$replacement_key" \
+    | tr a-f A-F | basenc --base16 -d | sha256sum | cut -d' ' -f1)"
+}
+
+# The hybrid pair's chain of `sign`: EMIT/pair $1 into the new directory $2.
+sign_pair() {
+  local emit=$1 out=$2 instance epoch issued now identity generated printed
+  for file in challenge instance clock new-recovery.pub keygen; do
+    [ -f "$emit/$file" ] || fail "the emit artifact has no pair/$file"
+  done
+  new_dir "$out"
+  instance=$(jq -er .instance_id "$emit/instance")
+  epoch=$(jq -er .recovery_key_epoch "$emit/instance")
+  issued=$(jq -er .issued_at "$emit/clock")
+  now=$((issued + STEP))
+  identity=$(replacement_identity)
+  generated=$(sed -n 's/^recovery_key_identity: //p' "$emit/keygen")
+  [ -n "$generated" ] || fail "pair/keygen names no identity"
+  # Not local: the EXIT trap also runs when a command below fails.
+  private=$(mktemp -d)
+  trap 'rm -rf "$private"' EXIT
+  pair_key_file "$PAIR_SIGNER" "$private/recovery.key"
+  pair_public_file "$PAIR_SIGNER" "$private/recovery.pub"
+  # keygen's public key file, unchanged, is the replacement recovery key.
+  local expect=(--instance-id "$instance" --epoch "$epoch" --replacement-identity "$identity"
+    --trust-anchor "$TRUST_ANCHOR" --new-recovery-key-file "$emit/new-recovery.pub" --now "$now")
+  printed=$("$SKYOAUTH_OPERATOR_BIN" verify-challenge --challenge "$emit/challenge" "${expect[@]}")
+  printf '%s\n' "$printed"
+  grep -qxE "new_recovery_key_identity: \"?$generated\"?" <<< "$printed" \
+    || fail "verify-challenge names another new recovery key than the one keygen made"
+  "$SKYOAUTH_OPERATOR_BIN" sign --challenge "$emit/challenge" --key-file "$private/recovery.key" \
+    --out "$out/response" "${expect[@]}"
+  "$SKYOAUTH_OPERATOR_BIN" verify-response --challenge "$emit/challenge" \
+    --response "$out/response" --recovery-key-file "$private/recovery.pub"
+  rm -rf "$private"
+  trap - EXIT
+  jq -nc --argjson issued "$issued" --argjson signed "$now" \
+    '{issued_at: $issued, signed_at: $signed}' > "$out/clock"
 }
 
 restore_dump() {
-  local emit=$1 target_url
+  local emit=$1
   need SKYOAUTH_IT_DATABASE_URL
   need SKYOAUTH_RECOVERY_OFFLINE_DATABASE
-  database_name "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE"
-  target_url=$(db_url "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE") || exit 1
-  [ -s "$emit/database.sql" ] || fail "the emit artifact has no database.sql"
+  restore_one "$emit/database.sql" "$SKYOAUTH_RECOVERY_OFFLINE_DATABASE"
+  restore_one "$emit/pair/database.sql" "${SKYOAUTH_RECOVERY_OFFLINE_DATABASE}_pair"
+}
+
+# Restores the dump $1 into the new database $2.
+restore_one() {
+  local dump=$1 database=$2 target_url
+  database_name "$database"
+  target_url=$(db_url "$database") || exit 1
+  [ -s "$dump" ] || fail "the emit artifact has no ${dump#*/emit/}"
   pg psql -v ON_ERROR_STOP=1 -q --dbname="$SKYOAUTH_IT_DATABASE_URL" \
-    -c "CREATE DATABASE $SKYOAUTH_RECOVERY_OFFLINE_DATABASE TEMPLATE template0 ENCODING 'UTF8'"
-  pg psql -v ON_ERROR_STOP=1 -q --dbname="$target_url" < "$emit/database.sql" > /dev/null
-  echo "restored the emit job's database into $SKYOAUTH_RECOVERY_OFFLINE_DATABASE"
+    -c "CREATE DATABASE $database TEMPLATE template0 ENCODING 'UTF8'"
+  pg psql -v ON_ERROR_STOP=1 -q --dbname="$target_url" < "$dump" > /dev/null
+  echo "restored the emit job's database into $database"
 }
 
 case "${1:-}" in

@@ -4,28 +4,52 @@
 //! it), each artifact the chain handed on, and the served binary's log
 //! (`real_time`) hold no seed of any of the three test keys, raw, as
 //! lowercase or uppercase hexadecimal, or as base64 (standard and URL-safe,
-//! padded and not), alone or in its PKCS #8 DER. The scan is shown to find a seed planted in the dump's
-//! own text in each encoding, so a scan that reads nothing, or an encoding
-//! it misses, fails. The dump is shown to hold the public halves (the
-//! recovery key as PostgreSQL's `\x` hexadecimal of a `bytea`, the plan's
-//! new recovery key), so it is the registry's data that was scanned.
+//! padded and not), alone or in its PKCS #8 DER; nor any ML-DSA-87 seed or
+//! P-384 scalar of the four TEST-ONLY pairs (`recovery_pair.test-key.json`),
+//! in the same encodings. The hybrid pair's chain (`pair/` of each
+//! artifact, its dump included) is scanned the same way. The generated
+//! pair's secret is not scanned for: it never left the emit job, whose
+//! `keygen` wrote its key file to a private directory and removed it. The
+//! scan is shown to find a secret planted in the dump's own text in each
+//! encoding, so a scan that reads nothing, or an encoding it misses,
+//! fails. Each dump is shown to hold the public halves (the recovery key as
+//! PostgreSQL's `\x` hexadecimal of a `bytea`, the plan's new recovery
+//! key), so it is the registry's data that was scanned.
 //!
 //! The request bytes the operator sends (a remote enrollment and the
 //! deployment-local requests) are checked by `cli::a64` of the `operator`
 //! target.
 
 use super::{
-    TEST_KEYS, artifact, from_hex,
+    PAIR_SIGNER, PAIR_TEST_KEYS, TEST_KEYS, artifact, from_hex, pair_key,
     secret_scan::{encodings, found, holds, seed_and_pkcs8},
     test_key,
 };
 
-/// The seed encodings `bytes` holds: "<key> as <encoding>" each.
+/// The secrets of the TEST-ONLY pair `name`: its ML-DSA-87 seed and its
+/// P-384 scalar.
+fn pair_secrets(name: &str) -> [(String, Vec<u8>); 2] {
+    let [seed, scalar, _, _] = pair_key(name);
+    [
+        (format!("{name} ML-DSA-87 seed"), from_hex(&seed)),
+        (format!("{name} P-384 scalar"), from_hex(&scalar)),
+    ]
+}
+
+/// The secret encodings `bytes` holds: "<key> as <encoding>" each.
 pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
-    let seeds: Vec<(String, Vec<u8>)> = (TEST_KEYS.iter())
+    let mut seeds: Vec<(String, Vec<u8>)> = (TEST_KEYS.iter())
         .flat_map(|name| seed_and_pkcs8(name, &from_hex(&test_key(name).0)))
         .collect();
+    seeds.extend(PAIR_TEST_KEYS.iter().flat_map(|name| pair_secrets(name)));
     found(bytes, &seeds)
+}
+
+/// The public key of the public key file `bytes`, in lowercase
+/// hexadecimal: its second line.
+fn public_key_file_hex(bytes: &[u8]) -> String {
+    let text = std::str::from_utf8(bytes).unwrap();
+    text.lines().nth(1).expect("a public key line").to_owned()
 }
 
 #[test]
@@ -42,18 +66,42 @@ fn a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed() {
             "the dump holds no {public}: it is not the registry's"
         );
     }
+    // The pair's dump: the recovery key of epoch 1 is the pair `a`, and the
+    // plan's new recovery key the generated pair's public key file's.
+    let pair_dump = std::fs::read(artifact("emit", "pair/database.sql")).unwrap();
+    let generated = std::fs::read(artifact("emit", "pair/new-recovery.pub")).unwrap();
+    for public in [
+        format!("\\\\x{}", pair_key(PAIR_SIGNER)[2]),
+        format!(
+            "\"new_recovery_public_key\": \"{}\"",
+            public_key_file_hex(&generated)
+        ),
+    ] {
+        assert!(
+            holds(&pair_dump, public.as_bytes()),
+            "the pair's dump holds no {public}: it is not the registry's"
+        );
+    }
     let mut files = vec![("emit", "database.sql")];
     files.extend(["challenge", "instance", "clock"].map(|f| ("emit", f)));
     files.extend(["response", "clock"].map(|f| ("sign", f)));
+    // The hybrid pair's chain.
+    files.push(("emit", "pair/database.sql"));
+    files.extend(["pair/challenge", "pair/instance", "pair/clock"].map(|f| ("emit", f)));
+    files.extend(["pair/keygen", "pair/new-recovery.pub"].map(|f| ("emit", f)));
+    files.extend(["pair/response", "pair/clock"].map(|f| ("sign", f)));
     for (job, name) in files {
         let bytes = std::fs::read(artifact(job, name)).unwrap();
         assert_eq!(seeds_in(&bytes), Vec::<String>::new(), "{job}/{name}");
     }
 
     // The control: each encoding of a seed planted in the dump's middle is
-    // found, and nothing else.
+    // found, and nothing else; likewise each secret of the pair `a`.
     let middle = dump.len() / 2;
-    for (name, secret) in seed_and_pkcs8("recovery", &from_hex(&test_key("recovery").0)) {
+    let planted_secrets = (seed_and_pkcs8("recovery", &from_hex(&test_key("recovery").0))
+        .into_iter())
+    .chain(pair_secrets(PAIR_SIGNER));
+    for (name, secret) in planted_secrets {
         for (encoding, needle) in encodings(&secret) {
             let planted = [&dump[..middle], &needle, &dump[middle..]].concat();
             let found = seeds_in(&planted);

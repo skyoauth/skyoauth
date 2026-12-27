@@ -25,7 +25,12 @@
 //!   and `clock` (`{"issued_at":MICROS}`). The database also holds the
 //!   tenant `ten_a64` with a `single_use` trust source and one consumed
 //!   proof of it (replay key digest of 32 bytes `a6`), so that the dump
-//!   carries a consumption.
+//!   carries a consumption. With `--recovery-key-file FILE` and
+//!   `--new-recovery-key-file FILE`, given together, the recovery key of
+//!   epoch 1 and the plan's new recovery key are those hybrid pairs
+//!   (`mldsa87+p384`), each read from its public key file (the format
+//!   `skyoauth-operator keygen` writes to `--public-out`), in place of the
+//!   Ed25519 keys `recovery` and `other`.
 //! - `consume --database DB --digest HEX --at MICROS`: consumes the proof
 //!   of that source with that replay key digest at `MICROS`; prints
 //!   `consumed`, or `replay`.
@@ -60,7 +65,8 @@
 //! `tests/conformance/fixtures/_recovery/recovery.test-key.json`: the
 //! bootstrap's operator credential is the Ed25519 SPKI of `other`, the
 //! replacement's that of `rfc8032_test1`, the recovery key of epoch 1 is
-//! `recovery` and the plan's new recovery key is `other`. No seed is read.
+//! `recovery` and the plan's new recovery key is `other`, unless `emit` is
+//! given the pairs' public key files. No seed or key file is read.
 
 use std::{
     collections::{BTreeMap, hash_map::RandomState},
@@ -74,6 +80,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use skyoauth_operator::recovery::parse_public_key_file;
 use skyoauth_scenarios::pg::{IT_DATABASE_URL_VAR, drop_database, login_url};
 use skyoauth_service::persistence::{
     self, DatabaseConfig, PgPool,
@@ -192,6 +199,10 @@ impl Flags {
         Ok(Self(flags))
     }
 
+    fn optional(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
     fn get(&self, name: &str) -> Result<&str, Failure> {
         self.0
             .get(name)
@@ -232,6 +243,35 @@ fn public_key(name: &str) -> Vec<u8> {
     let public = from_hex(key["public_key"].as_str().expect("public_key")).expect("hex");
     assert_eq!(public.len(), 32);
     public
+}
+
+/// A recovery key: its algorithm and its public encoding.
+type RecoveryKey = (RecoveryKeyAlgorithm, Vec<u8>);
+
+/// The recovery keys of `emit`: the key of epoch 1 and the plan's new key,
+/// the Ed25519 keys `recovery` and `other`, or the pairs of the public key
+/// files `--recovery-key-file` and `--new-recovery-key-file`.
+fn emit_keys(flags: &Flags) -> Result<(RecoveryKey, RecoveryKey), Failure> {
+    let ed25519 = |name| (RecoveryKeyAlgorithm::Ed25519, public_key(name));
+    match (
+        flags.optional("recovery-key-file"),
+        flags.optional("new-recovery-key-file"),
+    ) {
+        (None, None) => Ok((ed25519("recovery"), ed25519("other"))),
+        (Some(recovery), Some(new)) => Ok((pair_key(recovery)?, pair_key(new)?)),
+        _ => Err(Failure::Error(
+            "--recovery-key-file and --new-recovery-key-file are given together or not at all"
+                .into(),
+        )),
+    }
+}
+
+/// The hybrid pair of the public key file at `path`, checked by the
+/// workstation's parser of that format.
+fn pair_key(path: &str) -> Result<RecoveryKey, Failure> {
+    let key = parse_public_key_file(&std::fs::read(path)?)
+        .map_err(|err| Failure::Error(format!("{path} is not a public key file: {err:?}")))?;
+    Ok((RecoveryKeyAlgorithm::MlDsa87P384, key.as_bytes().to_vec()))
 }
 
 /// The Ed25519 `SubjectPublicKeyInfo` of the test key `name`.
@@ -344,26 +384,35 @@ async fn emit(admin: &str, flags: &Flags) -> Outcome {
     if !out.is_dir() {
         return Err(Failure::Error("--out is not a directory".into()));
     }
+    let keys = emit_keys(flags)?;
     create_database(admin, database).await?;
-    let issued = issue(admin, database, instance_id, operation_id, issued_at, &out).await;
+    let issued = issue(
+        admin,
+        database,
+        (instance_id, operation_id),
+        &keys,
+        issued_at,
+        &out,
+    )
+    .await;
     if issued.is_err() {
         remove(admin, database, &[]).await?;
     }
     issued
 }
 
-/// The steps of `emit` in the database it just created.
+/// The steps of `emit` in the database it just created: `keys` are the
+/// recovery key of epoch 1 and the plan's new key.
 async fn issue(
     admin: &str,
     database: &str,
-    instance_id: &str,
-    operation_id: &str,
+    (instance_id, operation_id): (&str, &str),
+    (recovery, new): &(RecoveryKey, RecoveryKey),
     issued_at: SystemTime,
     out: &Path,
 ) -> Outcome {
     let pool = migrated(admin, database).await?;
 
-    let recovery = public_key("recovery");
     let first = spki("other");
     let mut tx = pool.begin().await?;
     bootstrap_instance(
@@ -375,8 +424,8 @@ async fn issue(
             credential_public_key_der: &first,
             trust_anchor_ref: TRUST_ANCHOR,
             binding_id: "rb_a64_first",
-            recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
-            recovery_public_key: &recovery,
+            recovery_key_algorithm: recovery.0,
+            recovery_public_key: &recovery.1,
             audit_event_id: "aud_a64_bootstrap",
             now: issued_at,
         },
@@ -394,8 +443,8 @@ async fn issue(
         "credential_id": "crd_a64_restored",
         "binding_id": "rb_a64_restored",
         "trust_anchor_ref": TRUST_ANCHOR,
-        "new_recovery_key_algorithm": "ed25519",
-        "new_recovery_public_key": to_hex(&public_key("other")),
+        "new_recovery_key_algorithm": new.0.name(),
+        "new_recovery_public_key": to_hex(&new.1),
     }) {
         Value::Object(plan) => plan,
         _ => unreachable!(),

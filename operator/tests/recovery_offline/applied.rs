@@ -50,7 +50,7 @@ fn expectations(chain: &Chain, instance_id: &str, now: i64) -> Vec<OsString> {
 
 /// Asserts that `restored` is the plan's replacement at epoch 2, the
 /// bootstrap credential revoked.
-fn assert_restored(chain: &Chain, restored: &super::Run) {
+pub(super) fn assert_restored(chain: &Chain, restored: &super::Run) {
     assert_eq!(restored.code, 0, "{restored:?}");
     assert_eq!(restored.line("restored"), chain.operation_id);
     for (name, value) in [
@@ -64,7 +64,7 @@ fn assert_restored(chain: &Chain, restored: &super::Run) {
     }
 }
 
-fn assert_refused(run: &super::Run, reason: &str) {
+pub(super) fn assert_refused(run: &super::Run, reason: &str) {
     assert_eq!(
         (run.code, run.stdout.as_str()),
         (1, format!("refused: NotRestorable({reason})\n").as_str()),

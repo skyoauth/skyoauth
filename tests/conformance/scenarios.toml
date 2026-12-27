@@ -2012,9 +2012,9 @@ envs = ["hermetic", "pg", "native-3os"]
 harness = ["OP on Linux", "Linux service", "SoftHSM2"]
 owners = ["T13.3", "T13.5", "T13.7", "T13.10"]
 note = "The remote client loads Ed25519 and P-256 keys; enforcing the signature algorithm policy on them at the TLS handshake is deferred to a later stage, and neither this entry nor A65's M1a stage claims it (the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`). M1a has the hardware-signer interface only: a signer that fails is refused with no fallback. Adapter selection and PKCS#11 with SoftHSM2 are a gate before the first release, not a milestone gate."
-positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic)"
-negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly"
-matrix_sha256 = "147b7741442d35b778535e29e4db4e3160d2560d85cfdc41500f295b02c27c35"
+positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic); the chain with a hybrid pair: `keygen` makes the new recovery pair (its key file never leaves the emit job), `sign --key-file` signs with the committed TEST-ONLY pair's key file, and the response restores at the carried clock"
+negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly; the pair's response replayed; a key file of another mode than 0600 or of another owner refused before anything is signed, with no response written"
+matrix_sha256 = "33608ac76092b0ad746177084fb2b855f8b32197aeaa9ff7b0409adbf945d3db"
 
 [[scenario.stage]]
 milestone = "M1a"
@@ -2027,7 +2027,7 @@ legs = [
   "recovery-offline/ubuntu",
 ]
 status = "implemented"
-implemented_sha256 = "b3e0522aca652873969b47d99da664009295bcb2139ed7baf80bd1b334d74e0a"
+implemented_sha256 = "be0aa7f2cc5110c531eae99edfa9365e9931b5bd9c85ab5f377abebc67bc78a3"
 tests = [
   "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_pos_a_challenge_signed_within_its_ttl_is_accepted",
   "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_neg_a_challenge_is_refused_from_its_expiry",
@@ -2052,6 +2052,9 @@ tests = [
   "nextest:skyoauth-operator/recovery_offline/secrets::a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed",
   "nextest:skyoauth-operator/recovery_offline/restored_state::a64_neg_the_imported_dump_keeps_a_consumed_proof_consumed",
   "nextest:skyoauth-operator/recovery_offline/restored_state::a64_neg_the_imported_dump_keeps_bootstrap_closed",
+  "nextest:skyoauth-operator/recovery_offline/pair::a64_pos_the_offline_chain_with_a_keygen_pair_and_a_key_file_restores",
+  "nextest:skyoauth-operator/recovery_offline/pair::a64_neg_a_replayed_pair_response_is_refused",
+  "nextest:skyoauth-operator/recovery_offline/pair::a64_neg_a_key_file_of_another_mode_or_owner_is_refused_before_signing",
 ]
 
 [[scenario]]

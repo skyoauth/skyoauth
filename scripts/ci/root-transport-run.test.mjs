@@ -2213,6 +2213,14 @@ const ROOT_ALLOWLIST = [
     lines: ['.is_ok_and(|metadata| metadata.uid() == 0 && metadata.mode() & 0o1002 == 0o1002)', 'eprintln!("NOTICE: no root-owned sticky /tmp: links in it were NOT tested");', 'if uid == 0 {', 'if uid == 0 {'],
     reason: `${LIBRARY_ROOT_TESTS}; its notice is about the machine's /tmp, which running as root does not change`,
   },
+  {
+    file: 'operator/tests/recovery_offline/pair.rs',
+    fn: 'a64_neg_a_key_file_of_another_mode_or_owner_is_refused_before_signing',
+    // The second line checks that /etc/passwd is root's (not that the test
+    // runs as root).
+    lines: ['let root = fs::metadata(&key_file).unwrap().uid() == 0;', 'metadata.is_file() && metadata.uid() == 0,'],
+    reason: "it needs the chain's artifacts, which only the recovery-offline job has, and that job runs as the runner's user: there the other owner is /etc/passwd, which root owns, and the refusal is checked; as root (a manual run) the other owner is a copy given UID 65534, with no notice and no skip",
+  },
 ];
 
 // Every root-only finding of the workspace's test targets: { file, line,

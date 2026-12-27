@@ -1990,7 +1990,10 @@ describe('the resolution check in operator and the recovery-offline chain', () =
   });
 
   test('the emit and sign jobs upload exactly the files that the chain\'s seed scan reads', () => {
-    const scanned = { 'recovery-offline-emit': ['challenge', 'instance', 'clock', 'database.sql'], 'recovery-offline-sign': ['response', 'clock'] };
+    const scanned = {
+      'recovery-offline-emit': ['challenge', 'instance', 'clock', 'database.sql', ...['challenge', 'instance', 'clock', 'database.sql', 'keygen', 'new-recovery.pub'].map((f) => `pair/${f}`)],
+      'recovery-offline-sign': ['response', 'clock', 'pair/response', 'pair/clock'],
+    };
     for (const [job, files] of Object.entries(scanned)) {
       const [upload, ...more] = stepNamed(jobs().get(job), /uses: actions\/upload-artifact@/);
       assert.deepEqual(more, [], job);
@@ -2000,6 +2003,11 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.ok(scan.includes(`("emit", "database.sql")`));
     assert.ok(scan.includes(`["challenge", "instance", "clock"].map(|f| ("emit", f))`));
     assert.ok(scan.includes(`["response", "clock"].map(|f| ("sign", f))`));
+    // The hybrid pair's chain, in pair/ of each artifact.
+    assert.ok(scan.includes(`("emit", "pair/database.sql")`));
+    assert.ok(scan.includes(`["pair/challenge", "pair/instance", "pair/clock"].map(|f| ("emit", f))`));
+    assert.ok(scan.includes(`["pair/keygen", "pair/new-recovery.pub"].map(|f| ("emit", f))`));
+    assert.ok(scan.includes(`["pair/response", "pair/clock"].map(|f| ("sign", f))`));
   });
 
   // Runs the chain script's `emit` or `restore-dump` with stubs for the
@@ -2009,8 +2017,9 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     try {
       const ran = join(dir, 'ran');
       for (const name of ['helper', 'psql', 'pg_dump', 'docker']) writeFileSync(join(dir, name), `#!/bin/sh\necho "${name} $*" >> '${ran}'\n`, { mode: 0o755 });
-      mkdirSync(join(dir, 'emit'));
+      mkdirSync(join(dir, 'emit', 'pair'), { recursive: true });
       writeFileSync(join(dir, 'emit', 'database.sql'), 'SELECT 1;\n');
+      writeFileSync(join(dir, 'emit', 'pair', 'database.sql'), 'SELECT 2;\n');
       const script = join(dirname(fileURLToPath(import.meta.url)), 'recovery-offline.sh');
       const env = { PATH: `${dir}:${process.env.PATH}`, SKYOAUTH_RECOVERY_OFFLINE_HELPER: join(dir, 'helper'), SKYOAUTH_RECOVERY_OFFLINE_DATABASE: 'applied', ...variables };
       const r = spawnSync('bash', [script, args, join(dir, args === 'emit' ? 'out' : 'emit')], { env, encoding: 'utf8' });
@@ -2049,6 +2058,8 @@ describe('the resolution check in operator and the recovery-offline chain', () =
       assert.deepEqual(restored.ran, [
         `psql -v ON_ERROR_STOP=1 -q --dbname=${given} -c CREATE DATABASE applied TEMPLATE template0 ENCODING 'UTF8'`,
         `psql -v ON_ERROR_STOP=1 -q --dbname=${at}/applied`,
+        `psql -v ON_ERROR_STOP=1 -q --dbname=${given} -c CREATE DATABASE applied_pair TEMPLATE template0 ENCODING 'UTF8'`,
+        `psql -v ON_ERROR_STOP=1 -q --dbname=${at}/applied_pair`,
       ]);
       // The stub dumps nothing, so `emit` stops after its pg_dump.
       const emitted = chainScript('emit', { SKYOAUTH_IT_DATABASE_URL: given });
