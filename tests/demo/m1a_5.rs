@@ -4,10 +4,10 @@
 //! journey runs it twice, in the challenge format v2
 //! (docs/proposals/recovery-hybrid-key.md): with an Ed25519 recovery key,
 //! and with the hybrid pair `mldsa87+p384`. The viewer sees the
-//! instance-bound challenge the service issues, the signature made on the
-//! workstation (its key and its bytes never shown), the restore, the same
-//! response refused a second time, and the move from the Ed25519 key to a
-//! pair. It maps to
+//! instance-bound challenge the service issues, the new pair made on the
+//! workstation by `keygen`, the signature made there (its key and its bytes
+//! never shown), the restore, the same response refused a second time, and
+//! the move from the Ed25519 key to a pair. It maps to
 //! A32 (the recovery half: "signed recovery restores", "replayed
 //! recovery"), as `security::a32` tests it
 //! (`a32_pos_signed_recovery_restores_a_replacement_operator`,
@@ -30,14 +30,18 @@
 //!   `issue-challenge`, `preview`, `restore`, `status`) against the
 //!   service's deployment-local transport on a socket in a private
 //!   directory, its clock fixed at [`T0`].
-//! - **The workstation** runs its offline commands (`verify-challenge`,
-//!   `sign`, `verify-response`) on the files the socket commands read and
-//!   write, `--now` the transport's [`T0`]. `sign` reads a committed
-//!   TEST-ONLY recovery key from a file of mode 0600: an Ed25519 key's seed
+//! - **The workstation** runs its offline commands (`keygen`,
+//!   `verify-challenge`, `sign`, `verify-response`) on the files the socket
+//!   commands read and write, `--now` the transport's [`T0`]. `keygen`
+//!   makes the pair `fresh` during the run, its key file and public
+//!   key file (`keys`, the module `m1a_5_keys.rs`). `sign` reads a
+//!   recovery key from a file of mode 0600: that key file, unchanged
+//!   (`--key-file`), or a committed TEST-ONLY key, an Ed25519 key's seed
 //!   (`--seed-file`; `recovery.test-key.json`) or a pair's key file, its
 //!   seed and scalar (`--key-file`; `recovery_pair.test-key.json`), both
 //!   under `tests/conformance/fixtures/_recovery/`. A command is given an
-//!   Ed25519 public key in hexadecimal, a pair's in its public key file.
+//!   Ed25519 public key in hexadecimal, a pair's in its public key file:
+//!   `keygen`'s, unchanged, or one the test writes for a committed pair.
 //!
 //! The operators are TLS fixture keys, so the admin listener (mutual TLS)
 //! shows who is an operator: `remote status`.
@@ -48,10 +52,15 @@
 //!
 //! 1. `bootstrap`: the first `security_admin` and the recovery key, epoch
 //!    1; `remote status` answers its key and refuses the replacement's
-//!    (`unauthenticated`);
-//! 2. `issue-challenge` for the replacement, rotating to the pair `a` (the
-//!    move from an Ed25519 key to a pair): `M` goes to `--out` only, and
-//!    expires 300 seconds after the issue (the transport's default TTL);
+//!    (`unauthenticated`); then, on the workstation, `keygen` makes the
+//!    pair `fresh` (its files' modes, lengths and identity asserted),
+//!    and refuses (exit 3, no new file left, the pair's files unchanged)
+//!    an existing `--out`, an existing `--public-out`, and each output in
+//!    a directory that does not exist;
+//! 2. `issue-challenge` for the replacement, rotating to the pair
+//!    `fresh` (the move from an Ed25519 key to a pair): `M` goes to
+//!    `--out` only, and expires 300 seconds after the issue (the
+//!    transport's default TTL);
 //! 3. `verify-challenge` accepts `M`, confirms the replacement and names
 //!    both recovery keys by their algorithm and recovery identity; the same
 //!    command with another instance ID, and with `--now` at the expiry,
@@ -76,9 +85,10 @@
 //!    identity and never by its hex, and the one revoked credential;
 //!    nothing written.
 //!
-//! The second is bootstrapped with the pair `a` (`--recovery-key-file`)
-//! and runs the same steps with pairs: the rotation to `b`, signed with
-//! `--key-file`; the pair `c` refused by `sign` (`KeyMismatch`); and, in
+//! The second is bootstrapped with the pair `fresh`
+//! (`--recovery-key-file`, `keygen`'s public key file) and runs the same
+//! steps with pairs: the rotation to `b`, signed with `--key-file`,
+//! `keygen`'s key file; the pair `c` refused by `sign` (`KeyMismatch`); and, in
 //! place of another key's response, which the test cannot sign with a
 //! pair (the operator's pair signer signs only a challenge that passed its
 //! checks, with the plan's key), the first response with one hexadecimal
@@ -106,7 +116,10 @@
 //! key, if the status reports another recovery state or restore than the
 //! registry's or shows the recovery key's hex, or if the workstation
 //! accepts another instance, an expired challenge, another key's or a
-//! damaged signature, or signs with a key that is not the plan's.
+//! damaged signature, or signs with a key that is not the plan's, or if
+//! `keygen` prints another identity than its public key file's, writes
+//! files that are not one pair or not of modes 0600 and 0644, prints a
+//! secret, overwrites a file or leaves a new one after a refusal.
 //!
 //! It does not show the consumed-challenge check: the refusal of the
 //! replayed `restore` is `not_restorable`, the one code of every reason, so
@@ -116,7 +129,8 @@
 //!
 //! Redaction: the binary prints neither `M`, a signature, a seed nor a
 //! scalar. The seeds and scalars of the committed test keys are refused in
-//! the transcript by `Secrets::for_database`; each `M` and each signature,
+//! the transcript by `Secrets::for_database`; the generated pair's seed and
+//! scalar, read back from its key file, each `M` and each signature,
 //! read back from the files or made by the test, are registered here
 //! ([`Secrets::add`]), so a slip of any of them into the transcript fails
 //! the run; the machine values of the second installation are checked in
@@ -147,17 +161,17 @@ use std::fs;
 use ed25519_dalek::{Signer as _, SigningKey};
 use skyoauth_operator::{
     local::{Op, Reply, parse_reply},
-    recovery::{
-        KEY_FILE_HEADER, PUBLIC_KEY_FILE_HEADER, RecoveryKey, RecoveryKeyAlgorithm,
-        RestorationPlanV2, parse_challenge_v2, recovery_key_identity,
-    },
+    recovery::{RestorationPlanV2, parse_challenge_v2},
 };
 use skyoauth_service::persistence::{
     PgPool,
-    registry::{
-        self, AdminRole, AuthorizedOperator, OperatorRequest, OperatorScope, RecoveryState,
-    },
+    registry::{self, AdminRole, AuthorizedOperator, OperatorRequest, OperatorScope},
 };
+
+#[path = "m1a_5_keys.rs"]
+mod keys;
+
+use keys::{TestKey, keygen, test_key, unhex};
 
 use super::helpers::unchanged_line;
 use super::installation::{Installation, SECURITY_ADMIN, hex, shown};
@@ -186,10 +200,10 @@ const OTHER_INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000055";
 /// registry refuses.
 const RECOVERY: &str = "recovery";
 const WRONG_SIGNER: &str = "rfc8032_test1";
-/// The committed TEST-ONLY pairs ([`test_key`]): the key the Ed25519 half
-/// rotates to, which is also the pair half's bootstrap key; the key the
-/// pair half rotates to; and the key `sign` refuses there.
-const PAIR: &str = "a";
+/// The committed TEST-ONLY pairs ([`test_key`]): the key the pair half
+/// rotates to, and the key `sign` refuses there. The key the Ed25519 half
+/// rotates to, which is also the pair half's bootstrap key, is the pair
+/// `keygen` makes during the run ([`keys::GENERATED`]).
 const PAIR_ROTATED: &str = "b";
 const PAIR_WRONG: &str = "c";
 /// The transport's default challenge TTL, in microseconds
@@ -197,148 +211,6 @@ const PAIR_WRONG: &str = "c";
 const TTL_MICROS: i64 = 300_000_000;
 /// The longest line of an error output shown before it is broken.
 const WIDTH: usize = 100;
-
-/// Bytes from lowercase hexadecimal digits.
-fn unhex(digits: &str) -> Vec<u8> {
-    (0..digits.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap())
-        .collect()
-}
-
-/// A committed TEST-ONLY recovery key: an Ed25519 key of
-/// `recovery.test-key.json` or a pair of `recovery_pair.test-key.json`.
-struct TestKey {
-    name: &'static str,
-    algorithm: RecoveryKeyAlgorithm,
-    /// An Ed25519 key's seed; a pair's ML-DSA-87 seed and P-384 scalar.
-    secrets: Vec<String>,
-    /// The public key's encoding, in lowercase hexadecimal.
-    public: String,
-    /// The recovery identity, computed from the encoding (and, for a pair,
-    /// equal to the fixture's).
-    identity: String,
-}
-
-fn test_key(name: &'static str) -> TestKey {
-    for (file, algorithm, secrets) in [
-        (
-            "recovery.test-key.json",
-            RecoveryKeyAlgorithm::Ed25519,
-            &["seed"][..],
-        ),
-        (
-            "recovery_pair.test-key.json",
-            RecoveryKeyAlgorithm::MlDsa87P384,
-            &["seed", "private_key"][..],
-        ),
-    ] {
-        let path = format!(
-            "{}/conformance/fixtures/_recovery/{file}",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let fixture: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        let Some(key) = fixture["keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|key| key["name"] == name)
-        else {
-            continue;
-        };
-        let member = |member: &str| key[member].as_str().unwrap().to_ascii_lowercase();
-        let public = member("public_key");
-        let identity = recovery_key_identity(algorithm, &unhex(&public));
-        if algorithm == RecoveryKeyAlgorithm::MlDsa87P384 {
-            assert_eq!(member("identity"), identity, "the identity of {name}");
-        }
-        return TestKey {
-            name,
-            algorithm,
-            secrets: secrets.iter().map(|secret| member(secret)).collect(),
-            public,
-            identity,
-        };
-    }
-    panic!("the test key `{name}`");
-}
-
-impl TestKey {
-    const fn is_pair(&self) -> bool {
-        matches!(self.algorithm, RecoveryKeyAlgorithm::MlDsa87P384)
-    }
-
-    /// Whether `key`, of a plan, is this key.
-    fn is(&self, key: &RecoveryKey) -> bool {
-        key.algorithm() == self.algorithm
-            && key.to_hex() == self.public
-            && key.identity() == self.identity
-    }
-
-    /// Whether `state` stores this key.
-    fn is_stored(&self, state: &RecoveryState) -> bool {
-        state.recovery_key_algorithm == self.algorithm.name()
-            && hex(&state.recovery_public_key) == self.public
-            && state.recovery_key_identity == self.identity
-    }
-
-    /// The flag and value that give this public key to a command of
-    /// `installation`: `hex_flag` and the hexadecimal of an Ed25519 key, or
-    /// `file_flag` and a pair's public key file, `NAME.pub` in the
-    /// workstation's directory.
-    fn public_flag(
-        &self,
-        installation: &Installation,
-        hex_flag: &str,
-        file_flag: &str,
-    ) -> [String; 2] {
-        if self.is_pair() {
-            let file = installation.seed_file(
-                &format!("{}.pub", self.name),
-                &format!("{PUBLIC_KEY_FILE_HEADER}\n{}", self.public),
-            );
-            [file_flag.to_owned(), file]
-        } else {
-            [hex_flag.to_owned(), self.public.clone()]
-        }
-    }
-
-    /// [`Self::public_flag`] as a transcript shows it.
-    fn public_shown(&self, hex_flag: &str, file_flag: &str) -> String {
-        if self.is_pair() {
-            format!("{file_flag} {}.pub", self.name)
-        } else {
-            format!("{hex_flag} HEX")
-        }
-    }
-
-    /// The flag and file of `sign`'s signing key, mode 0600 in the
-    /// workstation's directory: an Ed25519 key's seed file `NAME.seed`, a
-    /// pair's key file `NAME.key`.
-    fn signer_flag(&self, installation: &Installation) -> [String; 2] {
-        if self.is_pair() {
-            let text = format!(
-                "{KEY_FILE_HEADER}\n{}\n{}",
-                self.secrets[0], self.secrets[1]
-            );
-            let file = installation.seed_file(&format!("{}.key", self.name), &text);
-            ["--key-file".to_owned(), file]
-        } else {
-            let file = installation.seed_file(&format!("{}.seed", self.name), &self.secrets[0]);
-            ["--seed-file".to_owned(), file]
-        }
-    }
-
-    /// [`Self::signer_flag`] as a transcript shows it.
-    fn signer_shown(&self) -> String {
-        if self.is_pair() {
-            format!("--key-file {}.key", self.name)
-        } else {
-            format!("--seed-file {}.seed", self.name)
-        }
-    }
-}
 
 /// `lines` with each recovery identity of `keys`, quoted or not, shown as
 /// `[the identity of NAME]`.
@@ -1297,9 +1169,9 @@ async fn journey(
     second: &mut Installation,
     held: &mut Held,
 ) -> Transcript {
-    let keys = [RECOVERY, WRONG_SIGNER, PAIR, PAIR_ROTATED, PAIR_WRONG].map(test_key);
-    let [recovery, wrong, pair, pair_rotated, pair_wrong] = &keys;
-    for key in &keys {
+    let committed = [RECOVERY, WRONG_SIGNER, PAIR_ROTATED, PAIR_WRONG].map(test_key);
+    let [recovery, wrong, pair_rotated, pair_wrong] = &committed;
+    for key in &committed {
         for secret in &key.secrets {
             held.0.push(("a test key's secret", secret.clone()));
         }
@@ -1318,9 +1190,10 @@ async fn journey(
     );
     t.note(
         "Twice: with an Ed25519 recovery key, then on another installation with the hybrid pair\n\
-         mldsa87+p384. Every recovery key is a committed TEST-ONLY key, named in quotes. A recovery\n\
-         identity is \"recovery-sha384:\" and 96 hexadecimal digits, as long as a signature's hex, which\n\
-         no transcript shows: it is shown as [the identity of NAME], NAME its key's.",
+         mldsa87+p384. Every recovery key is named in quotes: \"fresh\", which keygen makes on the\n\
+         workstation during the run, and committed TEST-ONLY keys. A recovery identity is\n\
+         \"recovery-sha384:\" and 96 hexadecimal digits, as long as a signature's hex, which no transcript\n\
+         shows: it is shown as [the identity of NAME], NAME its key's.",
     );
 
     // The Ed25519 half. 1. Bootstrap.
@@ -1357,6 +1230,9 @@ async fn journey(
         authenticated(first, "the bootstrapped key", SECURITY_ADMIN),
         unauthenticated(first, "the replacement's key", REPLACEMENT),
     ]);
+
+    // The key the Ed25519 key rotates to, made on the workstation.
+    let pair = keygen(&mut t, held, first);
     let half = Half {
         installation: first,
         pool: first.pool().clone(),
@@ -1375,7 +1251,7 @@ async fn journey(
         &Rotation {
             epoch: 1,
             signer: recovery,
-            new: pair,
+            new: &pair,
             current,
             old_leaf: SECURITY_ADMIN,
             leaf: REPLACEMENT,
@@ -1388,7 +1264,7 @@ async fn journey(
     // The pair half. 1. Bootstrap.
     let instance_id = second.start().await;
     t.caption(
-        "The hybrid pair: another installation, bootstrapped with one security_admin and the pair \"a\"",
+        "The hybrid pair: another installation, bootstrapped with one security_admin and the pair \"fresh\"",
     );
     t.note("instance_id: another new UUIDv7, also shown as ID");
     t.command(format!(
@@ -1397,7 +1273,7 @@ async fn journey(
         pair.name
     ));
     t.note(format!("REF: {CLIENT_CA_REF}, as above"));
-    let (printed, current) = bootstrap_pair(second, &instance_id, pair).await;
+    let (printed, current) = bootstrap_pair(second, &instance_id, &pair).await;
     t.output(&shown(printed.lines(), &instance_id));
     t.command("operator remote status, as the bootstrapped key, then as the replacement's key");
     t.output(&[
@@ -1416,7 +1292,7 @@ async fn journey(
         held,
         &Rotation {
             epoch: 1,
-            signer: pair,
+            signer: &pair,
             new: pair_rotated,
             current,
             old_leaf: SECURITY_ADMIN,
