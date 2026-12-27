@@ -2819,6 +2819,46 @@ mod tests {
         db.drop().await;
     }
 
+    /// D6d: [`Forwarder::run`] sends the first heartbeat a full interval
+    /// after it starts, however long before that the forwarder was built,
+    /// and the next one a full interval after the one before.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn run_sends_each_heartbeat_a_full_interval_on() {
+        let interval = Duration::from_secs(1);
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let behaviours = vec![Behaviour::Clean, Behaviour::Clean];
+        let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+        let settings = Settings {
+            heartbeat: interval,
+            poll: Duration::from_millis(20),
+            ..quick()
+        };
+        let forwarder = forwarder(pool, &fixture, acceptors.address, settings);
+        policy(pool, Some(forwarder.holder.digest)).await;
+        // Past the time the constructor set: only `run` setting it again
+        // keeps a heartbeat from going at start.
+        sleep(interval + Duration::from_millis(200)).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let started = Instant::now();
+        let task = tokio::spawn(forwarder.run(async {
+            let _ = stopped.await;
+        }));
+        // The chain is empty, so each connection carries a heartbeat alone.
+        let reports = acceptors.reports().await;
+        let elapsed = started.elapsed();
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        assert!(elapsed >= 2 * interval, "{elapsed:?}");
+        for report in &reports {
+            assert_eq!(frames_of(&report.data).len(), 1);
+            assert_eq!(heartbeats(&report.data).len(), 1);
+        }
+        db.drop().await;
+    }
+
     /// D6d: a stall is alerted even while the due heartbeat cannot be
     /// delivered.
     #[tokio::test(flavor = "current_thread")]
