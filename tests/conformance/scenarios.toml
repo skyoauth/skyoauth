@@ -2037,6 +2037,8 @@ tests = [
   "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_the_offline_response_is_refused_for_another_instance",
   "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_the_offline_response_is_refused_from_its_expiry",
   "nextest:skyoauth-operator/recovery_offline/secrets::a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed",
+  "nextest:skyoauth-operator/recovery_offline/restored_state::a64_neg_the_imported_dump_keeps_a_consumed_proof_consumed",
+  "nextest:skyoauth-operator/recovery_offline/restored_state::a64_neg_the_imported_dump_keeps_bootstrap_closed",
 ]
 
 [[scenario]]

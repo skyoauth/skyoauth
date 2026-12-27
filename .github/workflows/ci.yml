@@ -130,6 +130,11 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/report-conformance.test.mjs
 
+      # gate-collect.sh against a stub gh (no network).
+      - name: Self-test the gate collection script
+        if: success() || failure()
+        run: node --test scripts/ci/gate-collect.test.mjs
+
       # publish-badges.sh against local bare repositories (no network, no
       # git configuration of the runner), with one round of the concurrent
       # publishers' stress test; verify-badges-render.sh against a stub curl
