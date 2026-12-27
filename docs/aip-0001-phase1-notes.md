@@ -382,6 +382,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 21:55: T13.3 PR2 = claude/dry-run-routes (ff8350c); lead signed ungated_writes_private.rs MENTIONS; lead review running; TEST drafting security coverage. S9c needs cryptoki 0.12 + softhsm2: asked owner as U11.
 - 12-27 22:20: #568 (PR2) review: no P1; 2 P2 + P3s sent to CODING. Follow-ups after T13.3: dry run at deadline = 503 without Retry-After; dry runs hold write locks, share the write in-flight cap, have no rate limit, log nothing on success. TEST tests signed at e037cfe.
 - 12-27 23:40: #568 merged (1f7cfa8; vicaya is reviewing again). Next: TEST dry-run tests PR; CODING T13.3 PR3 (CLI), then policy 'blocked' (plan first).
+- 12-27 23:42 lead rulings, slice 4 'blocked' (after PR3): per request 401 (not 403); TLS handshake alert deferred (documented as not built); blocking the only security_admin's algorithm allowed with WARN, restore-with-allowed-key tested. Checker and keyset-verification parts wait for T11.7/T11.2.
 
 ## Environment facts
 
