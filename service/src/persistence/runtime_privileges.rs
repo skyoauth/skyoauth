@@ -16,8 +16,11 @@ use std::fmt;
 
 use sqlx::{Connection, PgPool};
 
+use std::time::Duration;
+
 use super::config::RUNTIME_ROLE_VAR;
 use super::start_checks::{RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role};
+use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 
 /// The grants step's SQL, run in one transaction: a dedicated
 /// transaction-level advisory lock; a check that a schema is selected,
@@ -199,13 +202,28 @@ impl From<sqlx::Error> for GrantsStepError {
 /// of) every table, sequence, function and type of the schema, or when the
 /// role check refuses the runtime role. The role check's warnings (an extra
 /// `SELECT`, another role that can write the tables) are logged and
-/// returned. `migrate` calls it after the migrations, on every run.
+/// returned. `migrate` calls it after the migrations, on every run. Each
+/// lock wait in the transaction is bounded by [`MIGRATE_LOCK_WAIT`].
 pub async fn apply_runtime_privileges(
     pool: &PgPool,
     runtime_role: &str,
 ) -> Result<RoleReport, GrantsStepError> {
+    apply_runtime_privileges_within(pool, runtime_role, MIGRATE_LOCK_WAIT).await
+}
+
+/// [`apply_runtime_privileges`] with `lock_wait` as the bound of each lock
+/// wait.
+pub async fn apply_runtime_privileges_within(
+    pool: &PgPool,
+    runtime_role: &str,
+    lock_wait: Duration,
+) -> Result<RoleReport, GrantsStepError> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
+        .bind(lock_timeout_setting(lock_wait))
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT pg_catalog.set_config('skyoauth.runtime_role', $1, true)")
         .bind(runtime_role)
         .execute(&mut *tx)
