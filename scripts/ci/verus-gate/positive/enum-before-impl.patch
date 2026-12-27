@@ -1,0 +1,20 @@
+Positive test of the Verus proof gate: an enum with a field before an impl.
+Verus adds an impl of the enum's field accessors after it, so it numbers the
+impl below one higher than the ordinary build does; the gate must pass as on
+the unmodified tree.
+diff --git a/core/src/opaque.rs b/core/src/opaque.rs
+index 6e689db6..7792a008 100644
+--- a/core/src/opaque.rs
++++ b/core/src/opaque.rs
+@@ -32,6 +32,11 @@ pub struct Opaque<Kind> {
+     pub kind: PhantomData<Kind>,
+ }
+ 
++/// An enum with a field: Verus adds an impl of its field accessors here.
++pub enum Renumbered {
++    Field { field: u8 },
++}
++
+ impl<Kind> Opaque<Kind> {
+     /// `bytes` as a string of this kind.
+     pub fn new(bytes: Vec<u8>) -> (opaque: Self)

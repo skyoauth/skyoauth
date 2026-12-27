@@ -53,7 +53,10 @@ an ordinary `cargo check` of the same tree):
      ones. Any other kind of body is a problem.
   8. Spans, paired by name: each fn, method, const or static is a VIR
      function at the same DefPath with the same span. This catches a body
-     of the same name chosen by a cfg (a "cfg twin").
+     of the same name chosen by a cfg (a "cfg twin"). An impl may have
+     another number in Verus's DefPath, since Verus adds impls of its own
+     (an enum's field accessors, after the enum); the impls so paired must
+     be one to one and in the same order.
   9. Trusted items: the derived set equals core/trusted-items.txt (lines
      `PATH KIND REASON`). From the VIR log, for the crate's own items:
      the function attributes in TRUSTED_ATTRS (`trusted` is a function
@@ -72,9 +75,12 @@ an ordinary `cargo check` of the same tree):
   11. Source rule, over the tokens of those files (comments and literals
      are not code): every attribute is in ALLOWED_ATTRS or a lint level
      with plain lint names; every macro called is in ALLOWED_MACROS (so no
-     `macro_rules!`, `cfg!`, `env!`, `include!` ...); no `extern`; no glob
+     `macro_rules!`, `cfg!`, `env!`, `include!` ...), where inside `verus!`
+     a spec clause keyword of CLAUSE_WORDS before `!` is the clause and a
+     negation (`ensures !(x)`), not a call; no `extern`; no glob
      import but `use vstd::prelude::*;`; no renaming import (`as` could
-     bind `verus` to another of vstd's macros). A cfg is allowed in two
+     bind `verus` to another of vstd's macros) and no import of a name in
+     CLAUSE_WORDS (it could bring a macro of that name). A cfg is allowed in two
      forms only: `#[cfg(test)] mod tests;` and `#[cfg(verus_keep_ghost)]`
      on a `use crate::...;` of plain names (no `self`, `super` or glob).
      Each name imported so must be listed in core/ghost-imports.txt (lines
@@ -606,11 +612,64 @@ def span_key(span):
 
 
 NAMED = {"Fn", "AssocFn", "Const", "AssocConst"}
+IMPL_SEGMENT = re.compile(r"impl&%([0-9]+)")
+
+
+def impl_shape(path):
+    """A DefPath without the numbers of its impls."""
+    return "::".join("impl&%" if IMPL_SEGMENT.fullmatch(s) else s for s in path.split("::"))
+
+
+def pair_vir(name, vpath, span, shapes, impls):
+    """Pairs a body with its VIR function: the one at its DefPath, where an
+    impl may have another number, from its span. Records in `impls`, for
+    each impl in the DefPath, the impl of Verus's it is paired with."""
+    candidates = shapes.get(impl_shape(vpath), [])
+    same = [p for p, s in candidates if s == span]
+    if len(same) == 1:
+        segments, paired = vpath.split("::"), same[0].split("::")
+        for k, segment in enumerate(segments):
+            if IMPL_SEGMENT.fullmatch(segment):
+                impls["::".join(segments[:k + 1])].add("::".join(paired[:k + 1]))
+    elif same:
+        problem(f"more than one VIR function for {name} (DefPath {vpath}) from {span}: {', '.join(sorted(same))}")
+    elif candidates:
+        spans = ", ".join(sorted(s for _, s in candidates))
+        problem(f"span mismatch: {name} is built from {span} but Verus verified {spans}")
+    else:
+        problem(f"no verified VIR function for {name} (DefPath {vpath})")
+
+
+def check_impls(impls):
+    """Verus numbers the impls of a module as the ordinary build does, with
+    its own (the field accessors of an enum, after it) among them: each impl
+    of the ordinary build is one of Verus's, no two the same one, in the
+    same order."""
+    which, siblings = {}, collections.defaultdict(list)
+    for impl, paired in sorted(impls.items()):
+        if len(paired) != 1:
+            problem(f"impl {impl} of the ordinary build is more than one of Verus's: {', '.join(sorted(paired))}")
+            continue
+        (verus,) = paired
+        if verus in which:
+            problem(f"impls {which[verus]} and {impl} of the ordinary build are both Verus's {verus}")
+        which[verus] = impl
+        number = int(IMPL_SEGMENT.fullmatch(impl.rpartition("::")[2]).group(1))
+        siblings[impl.rpartition("::")[0]].append(
+            (number, int(IMPL_SEGMENT.fullmatch(verus.rpartition("::")[2]).group(1)), impl, verus))
+    for pairs in siblings.values():
+        pairs.sort()
+        for a, b in zip(pairs, pairs[1:]):
+            if b[1] < a[1]:  # the same one is a problem above
+                problem(f"impls out of order: {a[2]} and {b[2]} of the ordinary build are Verus's {a[3]} and {b[3]}")
 
 
 def check_bodies(bodies, verified, vir, anon_path):
     reviewed = {(name, span) for name, span, _ in read_list(anon_path, 3)}
     anon = set()
+    shapes, impls = collections.defaultdict(list), collections.defaultdict(set)
+    for path, span in (vir.functions.items() if vir is not None else ()):
+        shapes[impl_shape(path)].append((path, span))
     for name, kind, vpath, root, span in bodies:
         if kind in NAMED or kind.startswith("Static"):
             ok = verified.get(name, []) if verified is not None else []
@@ -618,11 +677,7 @@ def check_bodies(bodies, verified, vir, anon_path):
                 state = "not reported" if not ok else f"reported {len(ok)} time(s), success {ok}"
                 problem(f"body not verified: {name} ({kind} at {span}; Verus: {state})")
             if vir is not None:
-                if vpath not in vir.functions:
-                    problem(f"no verified VIR function for {name} (DefPath {vpath})")
-                elif vir.functions[vpath] != span:
-                    problem(f"span mismatch: {name} is built from {span} "
-                            f"but Verus verified {vir.functions[vpath]}")
+                pair_vir(name, vpath, span, shapes, impls)
         elif kind == "Closure":
             if verified is not None and verified.get(root, []) != [True]:
                 problem(f"body not verified: {name} ({kind} at {span}; its root {root} is not verified)")
@@ -632,6 +687,7 @@ def check_bodies(bodies, verified, vir, anon_path):
                 problem(f"anonymous const not reviewed: {name} {span_key(span)} (add it to {ANON_LIST})")
         else:
             problem(f"unknown body kind {kind}: {name} at {span}")
+    check_impls(impls)
     for name, span in sorted(reviewed - anon):
         problem(f"reviewed anonymous const no longer built: {name} {span} (remove it from {ANON_LIST})")
 
@@ -717,6 +773,13 @@ KEYWORDS = {
     "true", "type", "unsafe", "use", "where", "while",
 }
 ALLOWED_MACROS = {"verus", "seq", "matches"}
+# Verus's spec clause keywords (verus_syn's token.rs at the pinned commit).
+# Inside `verus!`, `ensures !(x)` is the clause and a negation, not a call;
+# rustc would read it as one, so no macro of these names may be in scope:
+# neither std's nor vstd::prelude's macros have one at the pinned commit,
+# and the source rule refuses an import of these names.
+CLAUSE_WORDS = {"requires", "recommends", "ensures", "default_ensures", "returns", "decreases",
+                "invariant", "invariant_except_break", "invariant_ensures"}
 LINT_LEVELS = {"allow", "expect", "warn", "deny", "forbid"}
 LINT_ARGS = re.compile(r"\([^\W\d]\w*(?:::[^\W\d]\w*)*(?:,[^\W\d]\w*(?:::[^\W\d]\w*)*)*,?\)")
 # Outer attributes allowed anywhere, as render() prints them, besides lint
@@ -786,10 +849,14 @@ def ghost_use(tokens):
 
 
 def check_tokens(tokens, rel, trusted, ghosts):
-    i = 0
+    i, verus_end = 0, 0  # verus_end: the index after the `verus!` group being read
     while i < len(tokens):
         t = tokens[i]
         nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if i >= verus_end and t.kind == "ident" and not t.raw and t.text == "verus" \
+                and nxt is not None and nxt.text == "!" and i + 2 < len(tokens) \
+                and tokens[i + 2].text in ("(", "[", "{") and not (i and tokens[i - 1].text == "::"):
+            verus_end = group_end(tokens, i + 2)
         if t.kind == "punct" and t.text == "#":
             inner = nxt is not None and nxt.text == "!"
             start = i + 2 if inner else i + 1
@@ -827,9 +894,13 @@ def check_tokens(tokens, rel, trusted, ghosts):
                 and (t.raw or t.text not in KEYWORDS):
             after = tokens[i + 2] if i + 2 < len(tokens) else None
             # A call has a bracket after `!`; only `macro_rules!` has a name there.
-            # Anything else is a negation, as after `ensures`.
+            # Anything else is a negation, as after `ensures`. Inside `verus!`, a
+            # clause keyword written as itself and not as a path is followed by
+            # its first expression, so `ensures !(x)` is a negation there too.
             call = after is not None and after.text in ("(", "[", "{")
-            if t.text == "macro_rules" or call and (
+            clause = i < verus_end and not t.raw and t.text in CLAUSE_WORDS \
+                and not (i and tokens[i - 1].text == "::")
+            if t.text == "macro_rules" or call and not clause and (
                     t.text not in ALLOWED_MACROS or (i and tokens[i - 1].text == "::")):
                 problem(f"macro not allowed: {rel}:{t.line}: {t.text}!")
         elif t.kind == "ident" and not t.raw and t.text == "extern":
@@ -842,6 +913,9 @@ def check_tokens(tokens, rel, trusted, ghosts):
                 problem(f"glob import not allowed (only a private `use vstd::prelude::*;`): {rel}:{t.line}: {stmt}")
             if any(x.kind == "ident" and not x.raw and x.text == "as" for x in tokens[i:stop]):
                 problem(f"renaming import not allowed: {rel}:{t.line}: {stmt}")
+            if any(x.kind == "ident" and x.text in CLAUSE_WORDS and y.text in (",", "}", ";")
+                   for x, y in zip(tokens[i:stop], tokens[i + 1:stop])):
+                problem(f"import of a Verus clause keyword not allowed: {rel}:{t.line}: {stmt}")
         elif t.kind == "ident" and t.text in TRUST_WORDS:
             trusted.append((f"{rel}:{t.line}", t.text))
         i += 1
