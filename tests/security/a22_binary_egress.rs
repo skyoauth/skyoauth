@@ -83,7 +83,7 @@ const FAMILY: &str = "egress-allowlist";
 const MEMBERS: [&str; 5] = ["id", "purpose", "exact_destination", "status", "revision"];
 /// The server's default page (the proposal's PR 4a: a list sends no
 /// `limit`, "and the server's default page (100) is read").
-const PAGE: usize = 100;
+pub(super) const PAGE: usize = 100;
 
 /// The tables an applied entry write changes.
 const WRITTEN: [&str; 3] = ["audit_chain_head", "audit_event", "egress_allowlist_entry"];
@@ -144,13 +144,13 @@ fn entry_uri(id: &str) -> String {
 
 /// The ID of the `n`th seeded entry: three digits, so that the byte-wise
 /// order of the IDs is `n`'s.
-fn id(n: usize) -> String {
+pub(super) fn id(n: usize) -> String {
     format!("egr_p{n:03}")
 }
 
 /// Seeds the entries `range` ([`id`]): the three purposes in turn, every
 /// second one disabled, each a destination of its own.
-async fn seed(stage: &Stage, range: Range<usize>) {
+pub(super) async fn seed(stage: &Stage, range: Range<usize>) {
     for n in range {
         let purpose = [
             EgressPurpose::OidcDiscovery,
