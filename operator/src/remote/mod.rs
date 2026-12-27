@@ -95,7 +95,10 @@
 //!   and their shapes ([`Object::egress_entry`], [`Page::egress_allowlist`]:
 //!   the entry's five members, a page's IDs increasing past `--after` and
 //!   its `next` its last element's ID), read by [`read_route`] as the
-//!   others.
+//!   others; and the tenant view of the entries (T11.2,
+//!   [`Request::tenant_egress_allowlist_list`],
+//!   [`Page::tenant_egress_allowlist`]: each entry's four members, without
+//!   `revision`, with the same page rule).
 //! - S9b PR 4b, the egress allowlist writes: [`write_egress`] (`remote
 //!   egress-allowlist create`, `enable` and `disable`, an [`EgressWrite`]),
 //!   one connection as [`write_policy`]'s, each body the client's own (a

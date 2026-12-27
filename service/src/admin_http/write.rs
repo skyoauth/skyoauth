@@ -2793,8 +2793,8 @@ mod tests {
         /// Every `GET` reads in a bounded transaction: a session that holds
         /// a lock the read's credential lookup waits for (an `ACCESS
         /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
-        /// every path of the sixteen read tables
-        /// (`crate::admin_http::tests::read_paths`, the thirty-six read
+        /// every path of the seventeen read tables
+        /// (`crate::admin_http::tests::read_paths`, the thirty-nine read
         /// routes, checked to be exactly the router's `GET` routes) by the
         /// `lock_timeout`, or by the `statement_timeout` when that is the
         /// shorter, within [200 ms, 2 s) (the S7 note, 2(c)), 503
@@ -2823,7 +2823,7 @@ mod tests {
             let mut routed = crate::admin_http::tests::registered_read_paths();
             routed.sort();
             assert_eq!(covered, routed, "a GET route this test does not read");
-            assert_eq!(paths.len(), 38, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 39, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let state_with = |lock, statement| {
                 AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -4197,7 +4197,7 @@ mod tests {
             let ceiling = Duration::from_secs(2);
             let long = Duration::from_secs(30);
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 38, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 39, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")

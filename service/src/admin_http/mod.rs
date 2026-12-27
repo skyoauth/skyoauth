@@ -55,7 +55,8 @@
 //! ([`POLICY_READ_ROUTES`]), the instance-identity read
 //! ([`IDENTITY_READ_ROUTES`]), the operator reads
 //! ([`OPERATOR_READ_ROUTES`]), the egress allowlist reads
-//! ([`EGRESS_READ_ROUTES`]), the resource server reads
+//! ([`EGRESS_READ_ROUTES`]), the tenant view of the egress allowlist
+//! ([`TENANT_EGRESS_READ_ROUTES`]), the resource server reads
 //! ([`RESOURCE_SERVER_READ_ROUTES`]), the tenant assignment reads
 //! ([`ASSIGNMENT_READ_ROUTES`]), the resource action reads
 //! ([`ACTION_READ_ROUTES`]), the checker reads ([`CHECKER_READ_ROUTES`]),
@@ -110,6 +111,7 @@
 //! | `POST` | `/admin/v1/egress-allowlist` | instance `security_admin` | 201 applied, 202 pending |
 //! | `GET` | `/admin/v1/egress-allowlist/{entry}` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/egress-allowlist/{entry}` | instance `security_admin` | enable: 200 applied, 202 pending; disable: 200 |
+//! | `GET` | `/admin/v1/tenants/{tenant}/egress-allowlist` | the tenant's `trust_admin` or `auditor` | 200 |
 //! | `GET` | `/admin/v1/resource-servers` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/resource-servers` | instance `security_admin` | 201 |
 //! | `GET` | `/admin/v1/resource-servers/{rs}` | instance `security_admin` | 200 |
@@ -174,11 +176,7 @@
 //! `docs/proposals/workload-admin-routes.md`); and no operator identity
 //! re-enable (no such write exists). The keyset parent's create and update
 //! ([`crate::trust::keyset_parent`]) are exposed by the keyset routes (see
-//! "Keysets"). The tenant-scope
-//! egress allowlist read (`GET /admin/v1/tenants/{tenant}/egress-allowlist`,
-//! a tenant `trust_admin`'s or `auditor`'s) is not served either: it waits
-//! for its own read class of those two roles, which will pass them to the
-//! tenant read's lookup (tasks section 13; the proposal, OQ-WR-6). The
+//! "Keysets"). The
 //! single-object
 //! `GET`s served are an operation's, a trust source's, a keyset's, a keyset
 //! version's,
@@ -962,7 +960,8 @@
 //!
 //! # Egress allowlist
 //!
-//! In `egress`, for an instance `security_admin` only, on the
+//! In `egress`, for an instance `security_admin` only (but the tenant
+//! view, below), on the
 //! [`crate::admin`] egress writes ([`create_egress_entry`],
 //! [`enable_egress_entry`], [`disable_egress_entry`]), which authorize,
 //! gate, check the destination rule and audit (see their module docs); a
@@ -1018,9 +1017,25 @@
 //! entry gone or moved, a pair or ID taken, a destination the rule refuses)
 //! is 409 `not_approvable` (see "Errors").
 //!
-//! The tenant-scope read of the entries (public-api
-//! `/admin/v1/tenants/{tenant}/egress-allowlist`) is not served: no read
-//! class of a tenant's `trust_admin` or `auditor` exists on the router yet.
+//! **The tenant view** (`GET /admin/v1/tenants/{tenant}/egress-allowlist`,
+//! [`TENANT_EGRESS_READ_ROUTES`]; public-api §7.1, OQ-API-13) is the one
+//! egress route a tenant operator calls: the read class of `{tenant}`'s
+//! `trust_admin` or `auditor`, looked up in that order by the tenant read's
+//! helper (`read_as_one_of`; OQ-WR-6 of
+//! `docs/proposals/workload-admin-routes.md`), a binding on a disabled
+//! tenant counting; an instance `security_admin`, an instance `auditor`
+//! and any other tenant role are 403 (an instance `security_admin` reads
+//! the instance routes). In one `REPEATABLE READ`, `READ ONLY`
+//! transaction, the binding (401, 403), then the page: every instance entry
+//! (an entry is instance-global, so every tenant sees every destination,
+//! an accepted v0.1 property, IR-152), disabled ones included, by ID with
+//! `limit`, `after` and `next` as the instance list, under the same member
+//! name, `{"egress_allowlist":[{"id","purpose","exact_destination",
+//! "status"},...],"next":...}`: no `revision`, as only an instance
+//! `security_admin` writes an entry (inferred: the contract names the four
+//! members and not the page; the paging is the instance list's). It reads
+//! no tenant row: a role of a tenant that does not exist is held by no
+//! binding, so such a path is 403.
 //!
 //! [`create_egress_entry`]: crate::admin::create_egress_entry
 //! [`enable_egress_entry`]: crate::admin::enable_egress_entry
@@ -2227,6 +2242,17 @@ pub const EGRESS_ENTRY: &str = "/admin/v1/egress-allowlist/{entry}";
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
 pub const EGRESS_READ_ROUTES: [&str; 2] = [EGRESS_ALLOWLIST, EGRESS_ENTRY];
 
+/// `GET`: one page of the instance egress allowlist entries as the tenant
+/// view lists them, for the tenant's `trust_admin` or `auditor`.
+pub const TENANT_EGRESS_ALLOWLIST: &str = "/admin/v1/tenants/{tenant}/egress-allowlist";
+
+/// The tenant view of the egress allowlist on [`admin_router`], `GET` (see
+/// the module docs, "Egress allowlist"). A table of its own, beside
+/// [`EGRESS_READ_ROUTES`], as its read class is not theirs (the tenant's
+/// `trust_admin` or `auditor`, not an instance `security_admin`); not in
+/// [`ADMIN_ROUTES`], which stays the operation reads'.
+pub const TENANT_EGRESS_READ_ROUTES: [&str; 1] = [TENANT_EGRESS_ALLOWLIST];
+
 /// `GET`: one page of resource servers; `POST`: create one.
 pub const RESOURCE_SERVERS: &str = "/admin/v1/resource-servers";
 /// `PATCH`: update or disable the resource server `{rs}`; `GET`: read it.
@@ -2508,7 +2534,8 @@ pub fn admin_router(state: AdminState) -> Router {
 /// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
 /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
-/// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
+/// [`EGRESS_READ_ROUTES`], [`TENANT_EGRESS_READ_ROUTES`],
+/// [`RESOURCE_SERVER_READ_ROUTES`],
 /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
 /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
 /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
@@ -2527,7 +2554,8 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// a route. A unit test pins its methods and paths to [`ADMIN_ROUTES`],
 /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
-/// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
+/// [`EGRESS_READ_ROUTES`], [`TENANT_EGRESS_READ_ROUTES`],
+/// [`RESOURCE_SERVER_READ_ROUTES`],
 /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
 /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
 /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
@@ -2536,7 +2564,7 @@ type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
 /// its own.
-fn registered() -> [Route; 87] {
+fn registered() -> [Route; 88] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -2599,6 +2627,7 @@ fn registered() -> [Route; 87] {
         read(EGRESS_ENTRY, egress::read),
         write_post(EGRESS_ALLOWLIST, RouteClass::Write, egress::create),
         write_patch(EGRESS_ENTRY, RouteClass::Write, egress::update),
+        read(TENANT_EGRESS_ALLOWLIST, egress::list_tenant),
         read(RESOURCE_SERVERS, resource_servers::list),
         read(RESOURCE_SERVER, resource_servers::read),
         write_post(
@@ -2835,11 +2864,12 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the seventeen tables,
+    /// The router registers exactly the routes of the eighteen tables,
     /// each once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
     /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
     /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
-    /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
+    /// [`EGRESS_READ_ROUTES`], [`TENANT_EGRESS_READ_ROUTES`],
+    /// [`RESOURCE_SERVER_READ_ROUTES`],
     /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
     /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
     /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
@@ -2848,7 +2878,7 @@ mod tests {
     /// The table-driven tests (`write::tests`) prove every listed route 401
     /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_seventeen_tables() {
+    fn the_router_registers_exactly_the_eighteen_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
@@ -2858,6 +2888,7 @@ mod tests {
                 .chain(IDENTITY_READ_ROUTES)
                 .chain(OPERATOR_READ_ROUTES)
                 .chain(EGRESS_READ_ROUTES)
+                .chain(TENANT_EGRESS_READ_ROUTES)
                 .chain(RESOURCE_SERVER_READ_ROUTES)
                 .chain(ASSIGNMENT_READ_ROUTES)
                 .chain(ACTION_READ_ROUTES)
@@ -2911,7 +2942,7 @@ mod tests {
                 "/admin/v1/operator-roles/rb_1/x",
                 "/admin/v1/tenants/ten_a/trust-sources/tsrc_1/x",
                 "/admin/v1/egress-allowlist/egr_1/x",
-                "/admin/v1/tenants/ten_a/egress-allowlist",
+                "/admin/v1/tenants/ten_a/egress-allowlist/egr_1",
                 "/admin/v1/tenants/ten_a/principals/wld_1/x",
                 "/admin/v1/tenants/ten_a/services/svc_1/x",
                 "/admin/v1/tenants/ten_a/services/svc_1/audiences/rsrv_1/x",
@@ -2925,10 +2956,11 @@ mod tests {
         paths
     }
 
-    /// Every read route, of the sixteen read tables ([`ADMIN_ROUTES`],
+    /// Every read route, of the seventeen read tables ([`ADMIN_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
     /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
     /// [`OPERATOR_READ_ROUTES`], [`EGRESS_READ_ROUTES`],
+    /// [`TENANT_EGRESS_READ_ROUTES`],
     /// [`RESOURCE_SERVER_READ_ROUTES`], [`ASSIGNMENT_READ_ROUTES`],
     /// [`ACTION_READ_ROUTES`], [`CHECKER_READ_ROUTES`],
     /// [`TENANT_READ_ROUTES`], [`PRINCIPAL_READ_ROUTES`],
@@ -2944,6 +2976,7 @@ mod tests {
             .chain(IDENTITY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(EGRESS_READ_ROUTES)
+            .chain(TENANT_EGRESS_READ_ROUTES)
             .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
@@ -2967,9 +3000,9 @@ mod tests {
             .collect()
     }
 
-    /// [`read_paths`], the sixteen read tables, is exactly the router's `GET`
+    /// [`read_paths`], the seventeen read tables, is exactly the router's `GET`
     /// routes, each once: a read route added to the router but to no table
-    /// read here (a seventeenth read table, say) fails this, so the tests driven
+    /// read here (an eighteenth read table, say) fails this, so the tests driven
     /// by [`read_paths`] (the held table lock of `write::tests` among them)
     /// cannot miss it.
     #[test]
@@ -3219,8 +3252,8 @@ mod tests {
             ),
             // An egress allowlist entry is not replaced or deleted (no
             // delete exists, IR-152), the collection is not patched, and
-            // nothing under an entry is read; the tenant-scope read is not
-            // served.
+            // nothing under an entry is read; the tenant view is a read
+            // alone, of the collection only.
             (Method::PATCH, "/admin/v1/egress-allowlist"),
             (Method::PUT, "/admin/v1/egress-allowlist"),
             (Method::DELETE, "/admin/v1/egress-allowlist"),
@@ -3231,7 +3264,13 @@ mod tests {
             (Method::GET, "/admin/v1/egress-allowlist/egr_1/"),
             (Method::GET, "/admin/v1/egress-allowlist/egr_1/x"),
             (Method::PATCH, "/admin/v1/egress-allowlist/egr_1/x"),
-            (Method::GET, "/admin/v1/tenants/ten_a/egress-allowlist"),
+            (Method::POST, "/admin/v1/tenants/ten_a/egress-allowlist"),
+            (Method::PATCH, "/admin/v1/tenants/ten_a/egress-allowlist"),
+            (Method::GET, "/admin/v1/tenants/ten_a/egress-allowlist/"),
+            (
+                Method::GET,
+                "/admin/v1/tenants/ten_a/egress-allowlist/egr_1",
+            ),
             // A resource server is not replaced or deleted, the collection
             // is not patched, and nothing under one but its tenant
             // assignments, actions and checkers is served.
@@ -3410,6 +3449,7 @@ mod tests {
             .chain(IDENTITY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(EGRESS_READ_ROUTES)
+            .chain(TENANT_EGRESS_READ_ROUTES)
             .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
@@ -3642,7 +3682,7 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the seventeen route tables
+        // The paths probed are exactly those of the eighteen route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
@@ -3652,6 +3692,7 @@ mod tests {
             .chain(&IDENTITY_READ_ROUTES)
             .chain(&OPERATOR_READ_ROUTES)
             .chain(&EGRESS_READ_ROUTES)
+            .chain(&TENANT_EGRESS_READ_ROUTES)
             .chain(&RESOURCE_SERVER_READ_ROUTES)
             .chain(&ASSIGNMENT_READ_ROUTES)
             .chain(&ACTION_READ_ROUTES)
@@ -3703,6 +3744,7 @@ mod tests {
             .chain(KEYSET_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(EGRESS_READ_ROUTES)
+            .chain(TENANT_EGRESS_READ_ROUTES)
             .chain(RESOURCE_SERVER_READ_ROUTES)
             .chain(ASSIGNMENT_READ_ROUTES)
             .chain(ACTION_READ_ROUTES)
