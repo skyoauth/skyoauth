@@ -261,10 +261,15 @@
 //!    `recovery_key_algorithm` and `recovery_public_key` are the state's
 //!    (`NotBound`); the signature is of the algorithm's length and verifies
 //!    over `M` with the state's key (`BadSignature`). The stored key is
-//!    parsed before the plan's key is compared with it (so a stored key that
-//!    no longer parses, an Ed25519 key in a build without the
-//!    `ed25519-recovery` feature, is `WeakKey` whatever the plan says;
-//!    `docs/proposals/recovery-hybrid-key.md`, section 4);
+//!    parsed before the plan's key is compared with it, so a stored key that
+//!    does not parse is `WeakKey` whatever key the plan names
+//!    (`docs/proposals/recovery-hybrid-key.md`, section 4). An Ed25519 key
+//!    in a build without the `ed25519-recovery` feature, with the plan the
+//!    issue wrote, fails earlier: the plan names that Ed25519 key, which the
+//!    v2 plan checks of the rebuild of `M` refuse, so it is
+//!    `NotLibraryEncoding`; only a plan that names a pair (a row written by
+//!    other means) reaches `WeakKey`. Both are `not_restorable` on the
+//!    wire;
 //! 4. consumes the challenge (see "Consume"), at `now`, bound to the row's
 //!    own values, against the state it holds;
 //! 5. takes the replacement from the consumed plan and checks it as the
@@ -1288,12 +1293,15 @@ pub enum NotRestorableReason {
     NotBound,
     /// The stored request digest or challenge hash is not the library's
     /// encoding of the row, or the row is a challenge of the format v1,
-    /// issued before the cutover (it is issued again).
+    /// issued before the cutover (it is issued again), or its plan fails
+    /// the v2 plan checks (a plan naming an Ed25519 key in a build without
+    /// the `ed25519-recovery` feature among them).
     NotLibraryEncoding,
     /// The current recovery key does not pass its stored algorithm's
     /// checks (for `ed25519`: not 32 bytes, not a canonically encoded
     /// point, or of small order, or a build without the `ed25519-recovery`
-    /// feature; for a pair, the proposal's section 2).
+    /// feature when the plan names a pair; for a pair, the proposal's
+    /// section 2).
     WeakKey,
     /// The signature is not of the stored algorithm's length and encoding,
     /// or does not verify over the challenge with the current recovery key

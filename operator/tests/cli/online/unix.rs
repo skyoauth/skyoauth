@@ -24,7 +24,7 @@ use skyoauth_operator::{
         AncestorTrust, CallError, DEFAULT_IDLE_WAIT, DEFAULT_TOTAL_WAIT, ErrorCode, Op,
         SocketExpectations, UnknownOutcome, check_socket, parse_reply,
     },
-    recovery::PUBLIC_KEY_FILE_HEADER,
+    recovery::{PUBLIC_KEY_FILE_HEADER, RecoveryKeyAlgorithm, recovery_key_identity},
 };
 
 use super::{Run, SIGNATURE, SPKI_HEX, UNCHANGED_NEXT, online};
@@ -350,6 +350,12 @@ fn shown(text: &str) -> String {
 fn status_output(values: &Value, walked: Option<&[String]>) -> String {
     let mut out = String::new();
     for (name, kind) in status_members() {
+        // The current recovery key is named by its algorithm and identity
+        // only, never by its hex (docs/proposals/recovery-hybrid-key.md,
+        // section 3).
+        if name == "recovery_public_key" {
+            continue;
+        }
         let value = &values[name.as_str()];
         if name == "revoked_credential_ids" {
             let ids: Option<Vec<String>> = walked.map(<[String]>::to_vec).or_else(|| {
@@ -808,9 +814,15 @@ fn every_bootstrap_verdict_and_its_next_step() {
     let other_instance = "019a9f3c-5b2e-7c41-9d8e-0000000c1002";
     let mut disabled = golden_values("status_bootstrapped");
     disabled["enrolled_state"] = Value::from("disabled");
+    // Another key, with its own identity: a reply whose identity is not its
+    // key's is malformed.
+    let other_recovery_key = "2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7";
     let mut other_key = golden_values("status_bootstrapped");
-    other_key["recovery_public_key"] =
-        Value::from("2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7");
+    other_key["recovery_public_key"] = Value::from(other_recovery_key);
+    other_key["recovery_key_identity"] = Value::from(recovery_key_identity(
+        RecoveryKeyAlgorithm::Ed25519,
+        &unhex(other_recovery_key),
+    ));
     let cases = [
         (
             golden_values("status_bootstrapped"),
@@ -2608,6 +2620,13 @@ fn a_lost_bootstrap_reply_of_a_pair_is_reconciled() {
                         .contains(&format!("recovery_key_identity: \"{}\"\n", pair.identity)),
                 "{run:?}"
             );
+        }
+        // The key is named by its identity, never by its hex
+        // (docs/proposals/recovery-hybrid-key.md, section 3).
+        assert!(!run.stdout.contains("recovery_public_key"), "{run:?}");
+        for key in [&pair.public_key, &other.public_key] {
+            let digits: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert!(!run.stdout.contains(&digits[8..72]), "{run:?}");
         }
     }
 }

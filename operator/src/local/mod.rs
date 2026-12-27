@@ -830,10 +830,14 @@ impl EnrolledState {
 
 /// The success of a `status`: every member, `None` where the service wrote
 /// `null`. Times are whole microseconds since the Unix epoch. The codec
-/// checks the reply's shape only (the members, their types and nulls, the
+/// checks the reply's shape (the members, their types and nulls, the
 /// state values, and a list of at most [`MAX_REVOKED_IDS_PER_REPLY`] IDs
-/// in strictly increasing byte order), not how the members agree with each
-/// other or with the request.
+/// in strictly increasing byte order) and the current recovery key against
+/// itself (its algorithm, key and identity all `null` or all present, the
+/// algorithm a known name, the key of its length, the identity the one
+/// [`recovery_key_identity`](crate::recovery::recovery_key_identity)
+/// gives), not how the other members agree with each other or with the
+/// request.
 ///
 /// `Debug` prints `Status(..)`, none of the values.
 #[derive(Clone, PartialEq, Eq)]
@@ -848,13 +852,14 @@ pub struct Status {
     pub recovery_key_epoch: Option<i64>,
     pub recovery_state_revision: Option<i64>,
     /// The current recovery key's algorithm, `ed25519` or `mldsa87+p384`,
-    /// as the service stores it (not checked against the names here: a
-    /// name of a later build is read too).
+    /// as the service stores it; any other name is refused by the codec.
     pub recovery_key_algorithm: Option<String>,
-    /// The current recovery public key (sent in lowercase hexadecimal).
+    /// The current recovery public key (sent in lowercase hexadecimal), of
+    /// its algorithm's length.
     pub recovery_public_key: Option<Vec<u8>>,
     /// The current key's recovery identity, as the service's database
-    /// generates it (docs/proposals/recovery-hybrid-key.md, section 3).
+    /// generates it (docs/proposals/recovery-hybrid-key.md, section 3),
+    /// equal to the one the codec computed from the algorithm and the key.
     pub recovery_key_identity: Option<String>,
     /// The challenge's state; `None` when no `operation_id` was asked.
     pub operation_state: Option<OperationState>,

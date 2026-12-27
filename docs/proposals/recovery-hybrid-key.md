@@ -457,7 +457,9 @@ never by the signature's length or bytes:
 
 0. The stored algorithm is one this build reads and the stored key is
    parsed by section 2, or by the Ed25519 checks where the switch of
-   section 6 is on (a failure is `WeakKey`).
+   section 6 is on (a failure is `WeakKey`; but see below for an Ed25519
+   key stored in a build with the switch off, which fails earlier as
+   `NotLibraryEncoding`).
 1. The plan's `recovery_key_algorithm` and `recovery_public_key` equal
    the stored state's algorithm and key, byte for byte, as its instance
    and epoch must today (a failure is `NotBound`; revised 2026-12-19).
@@ -471,15 +473,23 @@ never by the signature's length or bytes:
    the plan's key is compared with it (step 1), the reverse of this
    section's first text. Why: the stored key is the library's own row,
    checked without reference to anything the challenge says, so a stored
-   key this build cannot use (an Ed25519 key in a build with the switch
-   off, or a row written outside the library) is reported as what it is,
-   `WeakKey`, whatever the plan names; and the comparison is then made
-   between a parsed stored key and the plan's member, never against
-   bytes that no algorithm reads. Both are `not_restorable` on the wire,
-   so only the library's reason changes. The instance, epoch and
-   revision check (`NotBound`) and the rebuild of `M`
-   (`NotLibraryEncoding`, which refuses a v1 row and a plan the v2 parser
-   refuses) still come before both.
+   key this build cannot read (a row written outside the library) is
+   reported as what it is, `WeakKey`, whatever key the plan names; and
+   the comparison is then made between a parsed stored key and the
+   plan's member, never against bytes that no algorithm reads. Both are
+   `not_restorable` on the wire, so only the library's reason changes.
+   The instance, epoch and revision check (`NotBound`) and the rebuild of
+   `M` (`NotLibraryEncoding`, which refuses a v1 row and a plan the v2
+   parser refuses) still come before both.
+
+   An Ed25519 key stored in a build with the switch off (corrected in PR
+   2, from the code): the plan the issue wrote names that same Ed25519
+   key, and the v2 plan parser (`parse_plan_v2`) refuses an Ed25519 key
+   in such a build, so the rebuild of `M` fails first and the reason is
+   `NotLibraryEncoding`, not `WeakKey`. Only a row whose plan names a
+   pair while the stored key is Ed25519 (written outside the library)
+   reaches step 0 and is `WeakKey`. Either way the wire code is
+   `not_restorable`.
 2. The signature is exactly 4729 bytes, encoding version `0x01`, the
    stored key's suite, length fields 4627 and 96 (a failure is
    `BadSignature`).
@@ -1011,6 +1021,7 @@ byte, an offset or a length.
 | issue: new key, or one of its halves, is in the history | `ChallengeError::RecoveryKeyRetired` (new) | `conflict` |
 | restore: plan's key or algorithm is not the state's | `NotRestorable(NotBound)` | `not_restorable` |
 | restore: stored key fails section 2 | `NotRestorable(WeakKey)` | `not_restorable` |
+| restore: stored `ed25519` key without the Ed25519 switch, plan as issued (it names that key; `parse_plan_v2` refuses it in the rebuild of `M`) | `NotRestorable(NotLibraryEncoding)` (corrected in PR 2) | `not_restorable` |
 | restore: signature malformed, or either half fails | `NotRestorable(BadSignature)` | `not_restorable` |
 | restore: v1 row | `NotRestorable(NotLibraryEncoding)` (pick) | `not_restorable` |
 | restore: new key is the current one | `RecoveryKeyUnchanged`, unchanged | `not_restorable` |
@@ -1185,7 +1196,13 @@ Writing these tests is the test session's job; this is the list.
   Ed25519 journey runs over v2 unchanged in substance, and the pair
   journey is added (bootstrap with the pair, issue, `verify-challenge`,
   `sign --key-file`, restore, a second rotation) with the move from an
-  Ed25519 key to a pair; PR 3 adds `keygen` to it.
+  Ed25519 key to a pair; PR 3 adds `keygen` to it. As built in PR 2:
+  the Ed25519 journey's restore is the move to the pair `a`, and the
+  pair journey, on a second installation, rotates from `a` to `b`. There
+  is no second rotation on one installation: the registry finds the
+  credentials a restore revoked by `revoked_at = consumed_at`, and the
+  demo's transport clock is fixed, so a second restore there would also
+  list the credential the first one revoked.
 - **Conformance rows** (`docs/testing/conformance-layout.md`, not edited
   here; tasks §8 says A32 and A64 "are amended, or a row is added, when
   the pair's format is chosen"):

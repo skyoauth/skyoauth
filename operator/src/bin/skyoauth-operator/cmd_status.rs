@@ -9,7 +9,11 @@
 //!
 //! The output: every member of the reply in its order, one `name: value`
 //! per line (`null` where the service wrote `null`; strings quoted, byte
-//! values in lowercase hexadecimal, states as their wire values), the list
+//! values in lowercase hexadecimal, states as their wire values), but the
+//! current recovery public key, which is named by its algorithm and its
+//! recovery identity only, never by its hex
+//! (docs/proposals/recovery-hybrid-key.md, section 3; the client checked
+//! the identity against the key), the list
 //! of revoked IDs as `revoked_credential_ids: N` and then N lines
 //! `revoked_credential_id: "…"`, then `verdict:` and `next:` for a
 //! reconcile, then `result:`. A call or a walk that does not succeed
@@ -192,7 +196,6 @@ fn members(status: &Status, walked: Option<&[String]>) -> String {
          recovery_key_epoch: {}\n\
          recovery_state_revision: {}\n\
          recovery_key_algorithm: {}\n\
-         recovery_public_key: {}\n\
          recovery_key_identity: {}\n\
          operation_state: {}\n\
          expires_at: {}\n\
@@ -207,7 +210,6 @@ fn members(status: &Status, walked: Option<&[String]>) -> String {
         integer_or_null(status.recovery_key_epoch),
         integer_or_null(status.recovery_state_revision),
         text_or_null(status.recovery_key_algorithm.as_deref()),
-        hex_or_null(status.recovery_public_key.as_deref()),
         text_or_null(status.recovery_key_identity.as_deref()),
         status
             .operation_state

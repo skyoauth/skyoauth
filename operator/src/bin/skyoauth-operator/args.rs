@@ -145,15 +145,17 @@ use skyoauth_operator::remote::{
 
 use super::Failure;
 
-/// The text of `--help`.
-pub const HELP: &str = "\
-skyoauth-operator: checks and signs a recovery challenge offline, and checks
-its signed response; on the service's host, bootstraps the instance, issues
-the challenge, restores with its signed response and reads the recovery
-state over the service's deployment-local socket
+// The pieces of `--help` that name the Ed25519 recovery flags (`--seed-file`
+// and the HEX key flags), one text for each setting of the
+// `ed25519-recovery` feature: a build without it does not list the flags
+// it does not have (docs/proposals/recovery-hybrid-key.md, section 6).
+// Each expands to a string literal for `concat!` in [`HELP`].
 
-Usage:
-  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+/// The usage lines of the recovery commands, with the Ed25519 flags.
+#[cfg(feature = "ed25519-recovery")]
+macro_rules! recovery_usage {
+    () => {
+        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
       [--replacement-identity ID] [--trust-anchor REF]
       [--new-recovery-key HEX | --new-recovery-key-file FILE] [--now MICROS]
   skyoauth-operator sign --challenge FILE (--seed-file FILE | --key-file FILE)
@@ -177,7 +179,170 @@ Usage:
   skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
       --credential-spki FILE --trust-anchor REF
       (--recovery-key HEX | --recovery-key-file FILE)              (Unix only)
-  skyoauth-operator remote status CONN                             (Unix only)
+"
+    };
+}
+
+/// The usage lines of the recovery commands, the pair's flags only.
+#[cfg(not(feature = "ed25519-recovery"))]
+macro_rules! recovery_usage {
+    () => {
+        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+      [--replacement-identity ID] [--trust-anchor REF]
+      [--new-recovery-key-file FILE] [--now MICROS]
+  skyoauth-operator sign --challenge FILE --key-file FILE
+      --out FILE --instance-id ID --epoch N --replacement-identity ID
+      --trust-anchor REF
+      --new-recovery-key-file FILE [--now MICROS]
+  skyoauth-operator verify-response --challenge FILE --response FILE
+      --recovery-key-file FILE
+  skyoauth-operator bootstrap SOCKET --instance-id ID --credential-spki FILE
+      --trust-anchor REF
+      --recovery-key-file FILE                                     (Unix only)
+  skyoauth-operator issue-challenge SOCKET --credential-spki FILE
+      --trust-anchor REF --out FILE
+      --new-recovery-key-file FILE                                 (Unix only)
+  skyoauth-operator preview SOCKET --response FILE                 (Unix only)
+  skyoauth-operator restore SOCKET --response FILE                 (Unix only)
+  skyoauth-operator status SOCKET [--challenge FILE | --response FILE]
+      [--credential-spki FILE]                                     (Unix only)
+  skyoauth-operator status SOCKET --reconcile restore
+      (--challenge FILE | --response FILE)                         (Unix only)
+  skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
+      --credential-spki FILE --trust-anchor REF
+      --recovery-key-file FILE                                     (Unix only)
+"
+    };
+}
+
+/// The help of `verify-challenge` and `sign`, with the Ed25519 flags.
+#[cfg(feature = "ed25519-recovery")]
+macro_rules! offline_help {
+    () => {
+        "verify-challenge reads the challenge artifact (the issue_challenge reply
+line, verbatim), checks it against the given values and the clock, and
+prints the restoration plan to compare. The replacement is confirmed
+(replacement_confirmed: yes, exit 0) only when --replacement-identity,
+--trust-anchor and --new-recovery-key are all given and match; when one of
+them is not given, the output names it and the exit code is 4. Signing
+also needs the signer's key to differ from the plan's new recovery key,
+which this command cannot check.
+
+sign checks the challenge as verify-challenge does, with every value
+required, then signs it with the recovery private key of the seed file and
+writes the response artifact to --out, a new file (mode 0600 on Unix; an
+existing file is never overwritten). The seed file holds the 32-byte seed
+as 64 lowercase hex digits and at most one newline. On Unix it must be a
+regular file, not a symbolic link, owned by the effective user, of mode
+0600 exactly: run sign as the seed file's owner (not with sudo), and never
+install this binary setuid or setgid. That check reads no access control
+list: on macOS an ACL can let others read the seed file or a new --out file
+(inherited from its directory) whatever the mode shows, so remove ACLs from
+the seed file and from the --out directory (ls -le, chmod -N).
+On Windows its protection is NOT checked: keep it where only you can read
+it. The seed is never taken from the command line or the environment,
+never printed, and wiped from this process's memory once used. That is a
+best effort; not wiped are copies the system makes (swap, a core dump),
+copies the compiler leaves when it moves a value, and the signing
+library's intermediate values: ed25519-dalek 3.0.0 leaves the 64-byte
+SHA-512 digest of the seed (the expanded key) and a copy of its first
+half on the stack. Disable core dumps and use encrypted or no swap.
+"
+    };
+}
+
+/// The help of `verify-challenge` and `sign`, the pair's flags only.
+#[cfg(not(feature = "ed25519-recovery"))]
+macro_rules! offline_help {
+    () => {
+        "verify-challenge reads the challenge artifact (the issue_challenge reply
+line, verbatim), checks it against the given values and the clock, and
+prints the restoration plan to compare. The replacement is confirmed
+(replacement_confirmed: yes, exit 0) only when --replacement-identity,
+--trust-anchor and --new-recovery-key-file are all given and match; when
+one of them is not given, the output names it and the exit code is 4.
+Signing also needs the signer's key to differ from the plan's new
+recovery key, which this command cannot check.
+
+sign checks the challenge as verify-challenge does, with every value
+required, then signs it with the recovery private key of the key file
+(--key-file) and writes the response artifact to --out, a new file (mode
+0600 on Unix; an existing file is never overwritten). On Unix the key file
+must be a regular file, not a symbolic link, owned by the effective user,
+of mode 0600 exactly: run sign as the key file's owner (not with sudo),
+and never install this binary setuid or setgid. That check reads no
+access control list: on macOS an ACL can let others read the key file or
+a new --out file (inherited from its directory) whatever the mode shows,
+so remove ACLs from the key file and from the --out directory (ls -le,
+chmod -N). On Windows its protection is NOT checked: keep it where only
+you can read it. The key is never taken from the command line or the
+environment, never printed, and the file's bytes are wiped from this
+process's memory once used. That is a best effort; not wiped are copies
+the system makes (swap, a core dump), copies the compiler leaves when it
+moves a value, and what the signing library holds while it signs.
+Disable core dumps and use encrypted or no swap.
+"
+    };
+}
+
+/// The help of `verify-response` and of the recovery keys, with the
+/// Ed25519 flags.
+#[cfg(feature = "ed25519-recovery")]
+macro_rules! recovery_key_help {
+    () => {
+        "verify-response checks the response artifact's signature over the
+challenge with the recovery public key --key (64 lowercase hex digits) or
+--recovery-key-file (a recovery public key file).
+
+The recovery challenge is of the format v2 (skyoauth.recovery_challenge.v2);
+a challenge of the format v1 is refused. A recovery key is an Ed25519 key
+(the HEX flags and --seed-file) or the hybrid ML-DSA-87 + ECDSA P-384 pair
+(mldsa87+p384): its public key file (--recovery-key-file,
+--new-recovery-key-file) and its key file (--key-file, of mode 0600, read as
+the seed file is). verify-challenge prints the algorithm and the identity of
+the current and of the new key, never the key itself. sign signs with the
+key the challenge names, of its algorithm, and checks its own signature
+before it writes it; a pair signs randomized. The Ed25519 flags exist only
+in a build with the ed25519-recovery feature (on by default until the
+first release).
+"
+    };
+}
+
+/// The help of `verify-response` and of the recovery keys, the pair's
+/// flags only.
+#[cfg(not(feature = "ed25519-recovery"))]
+macro_rules! recovery_key_help {
+    () => {
+        "verify-response checks the response artifact's signature over the
+challenge with the recovery public key of --recovery-key-file (a recovery
+public key file).
+
+The recovery challenge is of the format v2 (skyoauth.recovery_challenge.v2);
+a challenge of the format v1 is refused. A recovery key is the hybrid
+ML-DSA-87 + ECDSA P-384 pair (mldsa87+p384): its public key file
+(--recovery-key-file, --new-recovery-key-file) and its key file
+(--key-file, of mode 0600). verify-challenge prints the algorithm and the
+identity of the current and of the new key, never the key itself. sign
+signs with the key the challenge names, and checks its own signature
+before it writes it; a pair signs randomized. This build has no Ed25519
+recovery key flags: it was built without the ed25519-recovery feature.
+"
+    };
+}
+
+/// The text of `--help`.
+pub const HELP: &str = concat!(
+    "\
+skyoauth-operator: checks and signs a recovery challenge offline, and checks
+its signed response; on the service's host, bootstraps the instance, issues
+the challenge, restores with its signed response and reads the recovery
+state over the service's deployment-local socket
+
+Usage:
+",
+    recovery_usage!(),
+    "  skyoauth-operator remote status CONN                             (Unix only)
   skyoauth-operator remote operations list CONN [--tenant ID]
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote operations get CONN [--tenant ID]
@@ -381,35 +546,9 @@ Usage:
   file (the default, --key) is the only one this release has, and pkcs11 is
   refused (exit 2) before any file is read, never replaced by the file.
 
-verify-challenge reads the challenge artifact (the issue_challenge reply
-line, verbatim), checks it against the given values and the clock, and
-prints the restoration plan to compare. The replacement is confirmed
-(replacement_confirmed: yes, exit 0) only when --replacement-identity,
---trust-anchor and --new-recovery-key are all given and match; when one of
-them is not given, the output names it and the exit code is 4. Signing
-also needs the signer's key to differ from the plan's new recovery key,
-which this command cannot check.
-
-sign checks the challenge as verify-challenge does, with every value
-required, then signs it with the recovery private key of the seed file and
-writes the response artifact to --out, a new file (mode 0600 on Unix; an
-existing file is never overwritten). The seed file holds the 32-byte seed
-as 64 lowercase hex digits and at most one newline. On Unix it must be a
-regular file, not a symbolic link, owned by the effective user, of mode
-0600 exactly: run sign as the seed file's owner (not with sudo), and never
-install this binary setuid or setgid. That check reads no access control
-list: on macOS an ACL can let others read the seed file or a new --out file
-(inherited from its directory) whatever the mode shows, so remove ACLs from
-the seed file and from the --out directory (ls -le, chmod -N).
-On Windows its protection is NOT checked: keep it where only you can read
-it. The seed is never taken from the command line or the environment,
-never printed, and wiped from this process's memory once used. That is a
-best effort; not wiped are copies the system makes (swap, a core dump),
-copies the compiler leaves when it moves a value, and the signing
-library's intermediate values: ed25519-dalek 3.0.0 leaves the 64-byte
-SHA-512 digest of the seed (the expanded key) and a copy of its first
-half on the stack. Disable core dumps and use encrypted or no swap.
-
+",
+    offline_help!(),
+    "
 A refused sign creates no file. A write to --out that fails (exit 3) may
 leave a partial or empty file: remove it. Under a file-size limit
 (ulimit -f) the process may instead be killed by SIGXFSZ, without exiting
@@ -418,22 +557,9 @@ output fails (exit 3), --out is complete: check it with verify-response
 before signing again, since a retry at the same path fails while the file
 exists.
 
-verify-response checks the response artifact's signature over the
-challenge with the recovery public key --key (64 lowercase hex digits) or
---recovery-key-file (a recovery public key file).
-
-The recovery challenge is of the format v2 (skyoauth.recovery_challenge.v2);
-a challenge of the format v1 is refused. A recovery key is an Ed25519 key
-(the HEX flags and --seed-file) or the hybrid ML-DSA-87 + ECDSA P-384 pair
-(mldsa87+p384): its public key file (--recovery-key-file,
---new-recovery-key-file) and its key file (--key-file, of mode 0600, read as
-the seed file is). verify-challenge prints the algorithm and the identity of
-the current and of the new key, never the key itself. sign signs with the
-key the challenge names, of its algorithm, and checks its own signature
-before it writes it; a pair signs randomized. The Ed25519 flags exist only
-in a build with the ed25519-recovery feature (on by default until the
-first release).
-
+",
+    recovery_key_help!(),
+    "
 --now MICROS is the time to check against, in microseconds since the Unix
 epoch; without it the system clock is used. The clock used is printed.
 
@@ -1654,7 +1780,8 @@ or service write: the write was not sent; a service grant write: the
 same), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
-";
+"
+);
 
 /// A command and its flags.
 pub enum Command {
