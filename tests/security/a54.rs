@@ -7,7 +7,7 @@
 //! TokenReview tokens. Rejected"; OQ-ADR005-2).
 //!
 //! **A54 partial: the enrollment half of the M1a stage ("single_use
-//! rejection") only; the stage stays `planned`, with no stamp.** These
+//! rejection (at import: M2)") only; the stage stays `planned`, with no stamp.** These
 //! tests are registered on A54's planned M1a stage, so they are no
 //! evidence for it: the reporter lists their results as not counted, and
 //! they are no claim. They run against a real PostgreSQL, one fresh
@@ -107,8 +107,10 @@
 //!
 //! - **Import.** The row's "enrollment/import": an import path does not
 //!   exist yet and is blocked on T10.5, so a `single_use` TokenReview or
-//!   projected source in an import is untested; tracked under T10.5.
-//! - **Renewal (A54's M2 stage, "renewal").** A reused projected token
+//!   projected source in an import is untested; it is A54's M2 stage's, with
+//!   T10.5.
+//! - **Renewal (A54's M2 stage, "renewal, and single_use rejection at
+//!   import").** A reused projected token
 //!   renewing with the same token and then the rotated one, each with a
 //!   fresh validation and a new output `jti`, and no verified-`jti`
 //!   assumption (T21.6, T23.5, T23.6): it needs the verifiers and the

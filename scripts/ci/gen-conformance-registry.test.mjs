@@ -235,7 +235,7 @@ describe('drift is detected', () => {
   });
 
   test('a stale counts sentence fails --check and is rendered back', () => {
-    const root = fixture((rel, t) => (rel === LAYOUT ? replaceOnce(t, 'Counts by first stage: M1a 20 ', 'Counts by first stage: M1a 21 ') : t));
+    const root = fixture((rel, t) => (rel === LAYOUT ? replaceOnce(t, 'Counts by first stage: M1a 19 ', 'Counts by first stage: M1a 21 ') : t));
     assert.match(cli('--root', root, '--check').stderr, /conformance-layout\.md:\d+: the §2 counts sentences differ/);
     assert.equal(cli('--root', root).status, 0);
     assert.equal(read(root, LAYOUT), registry(LAYOUT));
@@ -353,16 +353,16 @@ describe('spec errors stop generation', () => {
   });
 
   // clients-rust (env hermetic) exists from M2 (JOB_FROM).
-  const A03_LEGS = '"scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"';
-  const a03Legs = (stageAt, extra) => fixture((rel, t) => (rel === SCENARIOS ? editStageAt(t, 'A03', stageAt, `legs = [${A03_LEGS}]`, `legs = [\n  ${A03_LEGS.split(', ').join(',\n  ')},\n  ${extra},\n]`) : t));
+  const A05_LEGS = '"scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"';
+  const a05Legs = (stageAt, extra) => fixture((rel, t) => (rel === SCENARIOS ? editStageAt(t, 'A05', stageAt, `legs = [${A05_LEGS}]`, `legs = [\n  ${A05_LEGS.split(', ').join(',\n  ')},\n  ${extra},\n]`) : t));
 
   test('a leg whose job does not exist yet at the stage milestone', () => {
-    failsBothModes(a03Legs('M1a', '"clients-rust/x86_64"'), /A03 M1a: job clients-rust exists only from M2$/m);
+    failsBothModes(a05Legs('M1a', '"clients-rust/x86_64"'), /A05 M1a: job clients-rust exists only from M2$/m);
   });
 
   test('a leg whose job exists from the stage milestone, or earlier, is accepted', () => {
     for (const [m, leg] of [['M2', '"clients-rust/x86_64"'], ['M1a', '"typescript/node22"']]) {
-      const root = a03Legs(m, leg);
+      const root = a05Legs(m, leg);
       assert.deepEqual(generate(root).errors, [], `${m} ${leg}`);
       assert.equal(cli('--root', root, '--check').status, 0, `${m} ${leg}`);
     }
@@ -945,7 +945,7 @@ describe('hand-authored fields are kept', () => {
     const a24 = parseToml(read(root, SCENARIOS)).scenario.find((e) => e.id === 'A24');
     assert.deepEqual([a24.stage[0].milestone, a24.stage[0].tests.length], ['M1b', 2]);
     assert.match(specLine(read(root, LAYOUT), 'A24'), new RegExp(`\\| M1b: ${reLiteral(A24_SCOPE)} · M2: exchange \\|`));
-    assert.match(read(root, LAYOUT), /Counts by first stage: M1a 19 · M1b 7 /);
+    assert.match(read(root, LAYOUT), /Counts by first stage: M1a 18 · M1b 7 /);
   });
 });
 
@@ -1024,7 +1024,7 @@ describe('TOML', () => {
     const a03 = parseToml(files[SCENARIOS]).scenario.find((e) => e.id === 'A03');
     assert.equal(a03.positive, '"selected" \\ source\tverifies');
     assert.equal(files[SCENARIOS], read(root, SCENARIOS));
-    assert.match(specLine(files[LAYOUT], 'A03'), /\| \+ "selected" \\ source\tverifies; − /);
+    assert.match(specLine(files[LAYOUT], 'A03'), / \+ "selected" \\ source\tverifies; − /);
   });
 
   test('local dates', () => {
