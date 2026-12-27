@@ -1,0 +1,106 @@
+# AIP-0001 phase 2 (M2) notes
+
+Work plan from the lead's readiness consultation at main b60fb1c (M1a declared). Line, time and ratio figures are estimates from one sample. M2 can start now; M1b runs only as filler until the owner decides otherwise (U10). Two things gate the first M2 code: T13.11 PR 2 merged, and the owner's answers to U1-U9 (written into the C0 decision record).
+
+## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
+| ID | Work (tasks) | Needs | Closes, with test WP |
+|---|---|---|---|
+| C0 | Decision record: U1-U9, lead items in §6, requirement-to-theorem map for V1-V5, core API signatures (docs) | user answers | - |
+| C1 | Migration 0014: `policy_revision` + runtime grants; digest-key config loading (T10.4, T12.6, T10.9) | T13.11 PR 2 merged, U4 | - |
+| C2 | Pure JWS/JWK verification: strict JSON (duplicate members refused), header policy (none/jku/x5u/jwk/crit refused), aws-lc-rs signatures, iss/aud/exp/nbf/iat with skew (T11.5, T24.3, T20.4 inbound) | C0 | - |
+| C3 | Selected-source verifier for uploaded_jwks: tenant taken from the source, version window, disabled parent unusable (IR-052), evidence carries version IDs/revision/fingerprint (T11.6-7, T24.1-2) | C2 | - |
+| C4 | **Verus** V4 `check_signable` + V2 `decide_exchange` | C0, T2 | - |
+| C5 | Signer, `/.well-known/jwks.json` (max-age <=300 s, disabled key removed at once), metadata, `/admin/v1/issuer-keys` with the D7 sink refusal, every signature logged to the sink; `remote issuer-keys` CLI (T20.1-2, T20.6, T20.8) | C1, C4, U2, U3 | A30 A55 (T4) |
+| C6 | `/oauth/token` WIF, reusable path: form parser, ERR-024 errors, verifier -> core -> PolicyRevision -> sign; production calls core, `verus-proof` becomes required (T21.1-6, T20.3, T20.5) | C3-C5 | A04 A23 A25 A26 A29 A38 A50 (T5) |
+| C7 | Egress fetcher + oidc_discovery/GitHub: exact allowlist URL, no redirects, size/time bounds, bounded cache, unknown-kid limit, degraded signal, fail closed (T11.2, T11.4, T22.1-2) | C2, U6 | A03 A05 (T4) |
+| C8 | **Verus** V1 consumption rows + receipt match; V3 `finish_reusable`/`finish_consumption` | C4 | - |
+| C9 | Single-use path: atomic consumption; fresh finalize transaction with shared/exclusive advisory locks so writers progress (AIP); digest-key rotation drain (T21.6, T21.8, T22.7) | C6, C8 | A24 A35 (T6) |
+| C10 | Tenant secret resolver (IR-034) + TokenReview source: fixed endpoint/CA/reviewer, timeout, no fallback, single_use refused (T11.8, T11.11, T23.2-4, T23.6-7) | C6, U5 | A06 A07 A28 (T7) |
+| C11 | ext_authz gRPC v3 on the private listener: WIF profile check, original credential kept, identity/assertion headers stripped, mixed credentials denied (T25.1-4) | C5, U6 | A10 A13 A18 A19 A43 (T8) |
+| C12 | `clients/rust` skyoauth-client: selectors, redaction, memory cache, cancellable transport, GitHub and projected-token providers, reconnect helper (T21.9, T22.3, T23.5, T26.6) | C6 wire | A12 (T8) |
+| C13 | **Verus** V5 + `/internal/v1/policy/check`: checker mTLS, audience/tenant set, superseded authorization denied, unavailable never allows (T26.1-5, T14.3) | C9 | A31 A45 (T10), A21 (T6) |
+| C14 | Export/import v1: redacted; semantic diff, preconditions, approval; ID mapping; active impersonation and single_use refused at import and startup; operator commands (T10.5, T14.8, T10.11) | C0 | A49 A53 A54 (T11) |
+| C15 | Step-6 cleanup (retire the service `policy::` resolvers), T20.7/T24.4 docs, task ticks | all | - |
+
+## 2. Test lane (runs alongside)
+| ID | Work | Needs | Closes |
+|---|---|---|---|
+| T1 | envoy-k3s leg: k3d x2, pinned Envoy Gateway/egctl/Envoy, PG, reference backend (RB) with raw capture, artifact and gate-collect wiring, smoke test | pins, U7 | - |
+| T2 | Fix the carried Verus gate items (§5.3); add `verus-proof` to `ci-passed` at C6 | - | - |
+| T3 | GH mock with fetch counter, TRm mock, `_profiles/wif.v1.json`, shared A05 builders, A49 generator, shared secret scanner | C0 | - |
+| T4 | Hermetic suites: A03, A05, A30, A55; A13 and A19 hermetic halves | C5, C7 | A03 A05 A30 A55 |
+| T5 | pg exchange suites, incl. the A02 pg part and the A43 issuance half | C6 | A04 A23 A25 A26 A29 A38 A50 |
+| T6 | Replica and lock suites: A24 across replicas, A35, A21 with two connections and writer progress | C9, C13 | A21 A24 A35 |
+| T7 | TokenReview suites on pg (TRm) and k3s; A54 renewal; nightly kubelet-rotation leg | C10, C12, T1 | A06 A07 A28 |
+| T8 | Envoy suites: A10, A13, A18, A19 Envoy half, A43 backend half, A12 bearer close and reconnect | C11, C12, T1 | A10 A12 A13 A18 A19 A43 |
+| T9 | live-wif-push and live-wif-negative jobs (id-token: write on these two only); deploy/examples github, k3s, envoy | T1, C7, C11, C12, U8 | A01 A02 A36 |
+| T10 | Live-check suites | C13 | A31 A45 |
+| T11 | Export/import suites | C14 | A49 A53 A54 |
+| T12 | Fuzz targets: form parser, selectors, profile roles (T21.7) | C6 | - |
+| T13 | M2 demo journeys; gate verdict on a code merge-base (dispatch live-wif-negative there, since unfinished legs block); gate PR | all | gate |
+
+Pairing: T1 to T3 run beside C0-C4; T4 and T5 beside C5-C9; T6, T7 and T12 beside C9-C11; T8 to T10 beside C12-C14; T11 and T13 at the end.
+Critical path: C2 -> C3 -> C4 -> C5 -> C6, then C11/C12 with T1 -> T9 for the live rows. If T13.11 PR 2 slips, move C1 to just after C4.
+
+## 3. Verus: where proofs add most (calibration: the pilot's approval.rs is 2.1k nonblank lines plus 1.4k test lines; the step-5 rule change took 2.3x, one sample)
+| V | Decision (tasks; stages) | Core lines (exec+spec+proof) | Why it pays |
+|---|---|---|---|
+| V4 | `check_signable` (T20.2; A30 A55) | 0.3-0.5k | The last guard before every signature: typ/profile, iss, a registered `aud` string, the exact WIF claim set, act.iss, exp-iat <=300 s. It holds whatever bug sits upstream. Best value per line. |
+| V2 | `decide_exchange` (T21.3-5, T12.3-8, IR-083; A25 A26 A29 A43 A50) | 1.5-2.5k | Exact sub/act/aud/scope/constraints/expiry. The audience must be in the grant, in an active assignment, and in the delegated service's set too. Reuses the proved scope, binding and predicate checks. ERR-024 precedence still rests on tests (step-5 finding). |
+| V1 | Consumption rows + receipt (T21.6, T21.8; A24 A35) | 0.8-1.2k | Checked retain_until/drain arithmetic; a retiring-version row exactly when consumed_at < drain_until; an exact receipt match that ignores row order. Its bugs are one-microsecond replay holes that tests sample poorly. |
+| V3 | Finalizers (AIP "Final issuance"; A21) | 0.8-1.2k | Identities, revision vector and PolicyRevision unchanged; expiry checked at final_now; key version still eligible. Locks and commit stay in the adapter, under the two-connection tests. |
+| V5 | Live-check decision (T26.3-5; A31 A45 A21) | 0.8-1.3k | Checker authority, action rule, superseded authorization denied, "unavailable never allows". |
+| V6 | Inbound key/claim acceptance (T11.5/7, IR-052; A03 A04) | 0.6-1k | Optional: tests already cover windows and skew well. |
+- Total for V1-V5: about 4.2-6.7k core lines in 3 of 16 coding PRs (AIP allotted M2 2.4k verified + 9.6k proof lines). At 2.3-3.5x on those PRs, total M2 coding time comes to about 1.3-1.7x.
+- Not worth proving: the form parser (fuzz it), JWS/JSON parsing and crypto, the fetcher and SSRF guards, the TokenReview client, ext_authz glue, the Rust client, export/import (round-trip tests instead).
+- Stop rule: per PR, record wall and active time, proof edits, review findings and CI p95 (as the step-5 table did). Report at C6 and C13. Warn at 2x cumulative; stop and ask the owner as it nears 3x. Also check the cost of 1,024-member lists in V1/V2, as #483 and #486 had to.
+
+## 4. M1b alongside M2 (one coding and one test session)
+- Now, no session time: the lead settles the five pre-M1b blockers: OQ-GW-15 + the §3 RouteBundle.kind and issuer-host scope (GW-116), OQ-ADR012-4, OQ-API-15, OQ-ADR021-3.
+- Worth doing as filler, because it is unblocked and shares no code with M2:
+  - B1: human-state schema and repositories with no handlers (T10.3, the M1b part of T10.9, T10.10: client, code, browser flow, refresh family, session, all keyed hashes). Number its migration after 0014.
+  - B2: T14.4 stream fields + the IR-103 write-time rejection (carried from S10a-3).
+  - Test side: the A53 M1b forward-migration harness, which also exercises 0014.
+- Defer:
+  - T14.5/T14.9 route bundles and A58: the largest item, blocked by OQ-GW-15.
+  - T13.9 provider transition and A16/A17/A47/A63: blocked by three OQs.
+  - A29/A46/A48 M1b: they need B1 and the routes first.
+- Trade-off: M1b (about 22k implementation lines, against M2's 24k in the AIP estimate) is M3's other prerequisite. With filler only, M3 starts about one M1b-length after M2 (U10).
+
+## 5. Carried follow-ups that block
+1. T13.11 PR 2 (claude/recovery-cutover) amends 0005/0006 in place and changes the A32/A64 rows, which must be re-stamped now that M1a is in gates_passed. Merge it before C1 and before any other registry-row edit.
+2. D7: C5 must refuse issuer-key enrollment, activation and publication without a validated sink, in the same PR that adds the routes. Gate M1a held this only because no such operation existed.
+3. Verus gate items carried from #471: `ensures !(x)` parsed as a macro; the vstd count-1 control uses an invalid root report; a tools DIR inside the checkout trips the symlink check; an enum placed before a module's last impl renumbers hidden impls and breaks the body comparison. T2 fixes them before C4.
+4. `verus-proof` becomes required at C6. The owner sets the branch ruleset; T2 adds the job to `ci-passed`.
+5. The owner must approve the new dependencies (U6, U7) before C7, C10, C11 and T1.
+6. Items moved to M2 and now due: PolicyRevision (C1, with A21), the fetcher side of T11.4 (C7), IR-052 (C3).
+7. Retiring `policy::` (AIP step 6) touches code under the implemented M1a stages A02, A25, A26, A37, A50 and demo m1a_3. Do it in C15 with TEST, and re-stamp if the rows change.
+8. TEST's carried items (A05 builders, A49 generator, shared secret scanner) feed the A05/A49 M2 stages and the T20.6 log-redaction tests. They go in T3.
+Not blocking: the admin wire-fixture byte match; T13.3 diff/dry-run (C14's import diff can share it); the PKCS#11 adapter; the list fetch-budget test gap.
+
+## 6. Decisions for the owner (default in brackets; open ones are listed in OWNER_ITEMS.md)
+- U1 Verus scope: [V1-V5 in C4/C8/C13; V6 only if the cumulative ratio is <=2x at C9. The pilot grant approval stays test-only and is not switched. `verus-proof` becomes required at C6.]
+- U2 Algorithm of issued tokens (OQ-TP-3): [ES256 only for issuer keys. Freeze inbound to the six provisional names under the deployment policy. Post-quantum JWS waits for crypto-agility.]
+- U3 Public-signer custody (`signing_key_reference`): [in-process signer reading the active key from a deployment-mounted file. The standby private key is not mounted on serving replicas; promotion is a redeploy. KMS/PKCS#11 later (T50.3).]
+- U4 Replay digest key: [HMAC-SHA-256 keys in deployment config files with versioned IDs. Rotation at restart under the migrations README drain rule. Never stored in the DB or exported.]
+- U5 Tenant secret references (IR-034; TokenReview CA and reviewer): [a file-backed resolver `<root>/<secret_namespace>/<ref>`, so the service holds no Kubernetes Secret read rights] versus Kubernetes API reads.
+- U6 Dependencies: [hyper client features + the hyper-util client for egress; tonic/prost for gRPC ext_authz with vendored generated code, so no protoc in the build; no reqwest, and no JWT crate: our own JWS on aws-lc-rs].
+- U7 Reference backend: [TypeScript connect-node + jose under tests/. It gives an independent verifier and needs no Go toolchain.]
+- U8 Live legs: [an in-runner k3s stack with no persistent environment or secrets; live-wif-negative daily and on dispatch].
+- U9 Rust crate: [skyoauth-client stays publish = false through M2, with a consumer test from a `cargo package` tarball; the crates.io name is decided at release].
+- U10 Capacity: [keep one coding and one test session on M2, with M1b as filler; revisit after C9] versus a second pair for M1b to protect M3's start.
+- Lead items (each blocks the WP named), defaults to settle in C0:
+  - OQ-API-5 check wire [JSON; 200 with allow or deny; 503 when unavailable; no-store] (C13).
+  - OQ-API-8 metadata [RFC 8414; list only implemented grants, token-exchange and the private URI; nothing implying two-token delegation] (C5).
+  - OQ-ERR-7 store failure at /oauth/token [503 + bounded Retry-After + no-store, never invalid_grant] (C9).
+  - OQ-ERR-9 and who closes A12's streams [the backend closes at exp; Envoy max_stream_duration as a backstop] (C11, T8).
+  - OQ-LT-11 cache values [unknown-kid refetch <=1/min per source; negative cache 60 s; discovery refresh <=1 h; hard staleness <=24 h] (C7).
+  - OQ-IR-11 [dedupe repeated scope tokens, matching the core's sorted unique output] (C4).
+  - OQ-TP-7 [the two versions are independent, both 1] (C5).
+  - OQ-IR-6 [export v1 uses the §3 storage names] (C14).
+  - Public-standby tripwire at the WIF live check [deny and alert on signing_state=standby] (C13).
+  - Pins [Envoy Gateway v1.10.x as cited in §12, with its Envoy; k3s] (T1).
+
+## Not verified
+
+Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, library algorithm support, crate maturity, and the cost figures. ADR-005/015/016 and design sections 5-6 were not read in full.
