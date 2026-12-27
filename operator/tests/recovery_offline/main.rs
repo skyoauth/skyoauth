@@ -35,6 +35,9 @@
 //!   instance (the workstation's check, and the registry of an instance
 //!   issued the same challenge ID), refused from its expiry and restored a
 //!   microsecond before it;
+//! - `restored_state`: what the dump and its import keep besides the
+//!   challenge: a consumed `single_use` proof stays consumed, and bootstrap
+//!   stays closed (no scenario names);
 //! - `real_time`: the one same-job run in real time: the built service on
 //!   its deployment-local socket and the operator binary's online and
 //!   offline commands with the system clock, no `--now`;
@@ -50,6 +53,7 @@
 
 mod applied;
 mod real_time;
+mod restored_state;
 // Shared with the `operator` target; `decode_base64` is its alone.
 #[allow(dead_code)]
 #[path = "../support/secret_scan.rs"]
