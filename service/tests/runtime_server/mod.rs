@@ -225,6 +225,16 @@ pub fn all_output(output: &Output) -> String {
     text
 }
 
+/// `text` without the alert every server of [`server_command`] raises,
+/// which names no audit sink; for tests that expect no other warning.
+#[allow(dead_code, reason = "not every test binary expects a quiet start")]
+pub fn without_sink_alert(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.contains("alert=\"audit_sink.not_configured\""))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 /// Runs `sql`, fixed test SQL with role names spliced in, on `pool`.
 pub async fn run(pool: &PgPool, sql: &str) {
     sqlx::raw_sql(AssertSqlSafe(sql.to_string()))

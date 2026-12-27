@@ -30,7 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use runtime_server::{RuntimeDb, Server, all_output, server_command, spawn_until_listening};
+use runtime_server::{
+    RuntimeDb, Server, all_output, server_command, spawn_until_listening, without_sink_alert,
+};
 use skyoauth_service::persistence::PgPool;
 use sqlx::AssertSqlSafe;
 
@@ -117,7 +119,7 @@ async fn the_mirror_commits_before_the_server_listens_and_logs_each_start() {
     );
     assert!(first < lines.find("listening").unwrap(), "{lines}");
     let text = stop(server, &lines);
-    assert!(!text.contains("WARN"), "{text}");
+    assert!(!without_sink_alert(&text).contains("WARN"), "{text}");
 
     let mut command = server_command(Some(&runtime.url));
     command.env("SKYOAUTH_SINGLE_ACTOR_MODE", "true");

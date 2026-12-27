@@ -32,7 +32,7 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(60);
 use common::TestDb;
 use runtime_server::{
     RuntimeDb, Server, all_output, login_url, run, server_command, spawn_until_listening,
-    url_with_login,
+    url_with_login, without_sink_alert,
 };
 use skyoauth_service::persistence::{
     DatabaseConfig, PgPool, SessionMoved, StartError, connect_runtime, open_runtime,
@@ -90,7 +90,7 @@ async fn the_server_starts_as_a_runtime_login_on_a_migrated_schema() {
         .unwrap_or_else(|| panic!("no start-check line: {lines}"));
     assert!(passed.contains("INFO"), "{passed}");
     assert!(passed.contains("schema=public"), "{passed}");
-    assert!(!lines.contains("WARN"), "{lines}");
+    assert!(!without_sink_alert(&lines).contains("WARN"), "{lines}");
     assert!(lines.contains("purpose: runtime,"), "{lines}");
     assert!(!lines.contains(&runtime.password), "{lines}");
 
