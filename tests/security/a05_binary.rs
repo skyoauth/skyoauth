@@ -68,9 +68,9 @@ use serde_json::{Value, json};
 use skyoauth_service::admin_http::{EGRESS_ALLOWLIST, EGRESS_ENTRY, KEYSET_VERSIONS};
 
 use super::{
+    a05_keys::{P256_X, P256_Y},
     a05_wire::{
-        P256_X, P256_Y, UNSAFE, UPLOAD_REFUSED, WILDCARD, assert_no_private_member, ed25519,
-        refused_uploads, rsa,
+        UNSAFE, UPLOAD_REFUSED, WILDCARD, assert_no_private_member, ed25519, refused_uploads, rsa,
     },
     a22_binary::{Run, Workstation, refused},
     a22_tls_writes::SECOND,

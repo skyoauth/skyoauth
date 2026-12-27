@@ -87,10 +87,11 @@ use skyoauth_service::{
 };
 
 use super::a49::{
-    self, Fixture, LABEL, LoggedIds, SEC_KEY, SEED, TRUST_A_KEY, TRUST_B_KEY, UNKNOWN_KEY,
-    committed, fixture, not_found, refused,
+    self, Fixture, LABEL, SEC_KEY, SEED, TRUST_A_KEY, TRUST_B_KEY, UNKNOWN_KEY, committed, fixture,
+    not_found, refused,
 };
 use super::egress_fixture::Egress;
+use super::logged_ids::LoggedIds;
 
 /// The audience of the one resource server, assigned to both tenants.
 const AUDIENCE: &str = "https://api.a49-services.example";
