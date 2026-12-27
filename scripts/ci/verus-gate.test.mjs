@@ -204,16 +204,20 @@ test('an import of a clause keyword is refused', () => {
 
 // The problems check_bodies reports for the ordinary build's methods
 // `bodies` ([name, vir-path, span]) and Verus's VIR functions `functions`
-// ({vir-path: span}); Verus verified every body by name.
-function bodyProblems(t, bodies, functions) {
+// ({vir-path: span}), in the mode `mode` gives or else Spec if named
+// `arrow_*` and Exec if not; Verus verified every body by name.
+function bodyProblems(t, bodies, functions, mode = {}) {
   const anon = path.join(scratch(t), 'anon.txt');
   writeFileSync(anon, '');
-  const input = JSON.stringify({ anon, bodies, functions });
+  const modes = Object.fromEntries(
+    Object.keys(functions).map((p) => [p, mode[p] ?? (/::arrow_\w+$/.test(p) ? 'Spec' : 'Exec')]),
+  );
+  const input = JSON.stringify({ anon, bodies, functions, modes });
   return checkProblems(
     `
 a = json.loads(arg)
 bodies = [[n, "AssocFn", p, n, s] for n, p, s in a["bodies"]]
-vir = check.Vir(a["functions"], {}, set(), [])
+vir = check.Vir(a["functions"], a["modes"], set(), [])
 check.check_bodies(bodies, {n: [True] for n, _, _ in a["bodies"]}, vir, a["anon"])
 `,
     input,
@@ -268,15 +272,16 @@ test('a body from another span is still refused, in a renumbered impl too', (t) 
   ]);
 });
 
-test('the impls pair one to one and in order', (t) => {
+test('the impls pair one to one', (t) => {
   const at = (paths) => Object.fromEntries(impls.map(([, p, s], i) => [paths[i], s]));
   // A's methods in two of Verus's impls.
   assert.deepEqual(bodyProblems(t, impls, at(['t%m::impl&%1::f', 't%m::impl&%2::g', 't%m::impl&%3::f', 't%m::free'])), [
     "impl t%m::impl&%0 of the ordinary build is more than one of Verus's: t%m::impl&%1, t%m::impl&%2",
+    "impl t%m::impl&%1 of the ordinary build is Verus's t%m::impl&%3, but Verus has 0 impl(s) of field accessors before it",
   ]);
   // B before A.
   assert.deepEqual(bodyProblems(t, impls, at(['t%m::impl&%2::f', 't%m::impl&%2::g', 't%m::impl&%1::f', 't%m::free'])), [
-    "impls out of order: t%m::impl&%0 and t%m::impl&%1 of the ordinary build are Verus's t%m::impl&%2 and t%m::impl&%1",
+    "impl t%m::impl&%0 of the ordinary build is Verus's t%m::impl&%2, but Verus has 0 impl(s) of field accessors before it",
   ]);
   // Two functions of Verus's from A::f's span.
   const both = { ...verusImpls([]), 't%m::impl&%2::f': impls[0][2] };
@@ -284,11 +289,42 @@ test('the impls pair one to one and in order', (t) => {
   both['t%m::impl&%3::f'] = impls[2][2];
   assert.deepEqual(bodyProblems(t, impls, both), [
     'more than one VIR function for m::A::f (DefPath t%m::impl&%0::f) from core/src/m.rs:5:5: 5:20: t%m::impl&%0::f, t%m::impl&%2::f',
+    "impl t%m::impl&%1 of the ordinary build is Verus's t%m::impl&%3, but Verus has 0 impl(s) of field accessors before it",
   ]);
   // A's and B's methods in one of Verus's impls.
   const two = [impls[0], ['m::B::h', 't%m::impl&%1::h', 'core/src/m.rs:9:5: 9:20']];
   assert.deepEqual(bodyProblems(t, two, { 't%m::impl&%1::f': two[0][2], 't%m::impl&%1::h': two[1][2] }), [
+    "impl t%m::impl&%0 of the ordinary build is Verus's t%m::impl&%1, but Verus has 0 impl(s) of field accessors before it",
     "impls t%m::impl&%0 and t%m::impl&%1 of the ordinary build are both Verus's t%m::impl&%1",
+  ]);
+});
+
+test('the gaps in Verus numbering are exactly its accessor impls', (t) => {
+  // An impl of the ordinary build that Verus lacks, before a bodied one.
+  const ordinaryOnly = impls.map(([n, p, s]) => [n, p.replace(/impl&%(\d+)/, (_, k) => `impl&%${Number(k) + 1}`), s]);
+  assert.deepEqual(bodyProblems(t, ordinaryOnly, verusImpls([])), [
+    "impl t%m::impl&%1 of the ordinary build is Verus's t%m::impl&%0, but Verus has 0 impl(s) of field accessors before it",
+    "impl t%m::impl&%2 of the ordinary build is Verus's t%m::impl&%1, but Verus has 0 impl(s) of field accessors before it",
+  ]);
+  // An impl of Verus's own that is not of field accessors: a function of
+  // another name, one in another mode, or an accessor beside another function.
+  const span = 'core/src/m.rs:1:1: 3:2';
+  for (const [own, mode] of [
+    [{ 't%m::impl&%0::helper': span }, { 't%m::impl&%0::helper': 'Spec' }],
+    [{ 't%m::impl&%0::arrow_x': span }, { 't%m::impl&%0::arrow_x': 'Exec' }],
+    [{ 't%m::impl&%0::arrow_x': span }, { 't%m::impl&%0::arrow_x': 'Proof' }],
+    [{ 't%m::impl&%0::arrow_x': span, 't%m::impl&%0::y': span }, { 't%m::impl&%0::y': 'Spec' }],
+  ]) {
+    const functions = { ...verusImpls([0]), ...own };
+    assert.deepEqual(bodyProblems(t, impls, functions, mode), [
+      "impl t%m::impl&%0 of the ordinary build is Verus's t%m::impl&%1, but Verus has 0 impl(s) of field accessors before it",
+      "impl t%m::impl&%1 of the ordinary build is Verus's t%m::impl&%2, but Verus has 0 impl(s) of field accessors before it",
+    ], JSON.stringify({ own, mode }));
+  }
+  // A body of the ordinary build paired with an accessor impl.
+  const intoAccessor = [['m::A::arrow_y', 't%m::impl&%0::arrow_y', 'core/src/m.rs:5:5: 5:20']];
+  assert.deepEqual(bodyProblems(t, intoAccessor, { 't%m::impl&%0::arrow_y': intoAccessor[0][2] }), [
+    "impl t%m::impl&%0 of the ordinary build is Verus's t%m::impl&%0, but Verus has 0 impl(s) of field accessors before it",
   ]);
 });
 

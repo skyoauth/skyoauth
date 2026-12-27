@@ -55,8 +55,10 @@ an ordinary `cargo check` of the same tree):
      function at the same DefPath with the same span. This catches a body
      of the same name chosen by a cfg (a "cfg twin"). An impl may have
      another number in Verus's DefPath, since Verus adds impls of its own
-     (an enum's field accessors, after the enum); the impls so paired must
-     be one to one and in the same order.
+     (an enum's field accessors, after the enum): the impls so paired must
+     be one to one, and Verus's number of each the ordinary one plus the
+     number of Verus's accessor impls before it (impls whose functions are
+     all `arrow_*` spec functions).
   9. Trusted items: the derived set equals core/trusted-items.txt (lines
      `PATH KIND REASON`). From the VIR log, for the crate's own items:
      the function attributes in TRUSTED_ATTRS (`trusted` is a function
@@ -77,7 +79,10 @@ an ordinary `cargo check` of the same tree):
      with plain lint names; every macro called is in ALLOWED_MACROS (so no
      `macro_rules!`, `cfg!`, `env!`, `include!` ...), where inside `verus!`
      a spec clause keyword of CLAUSE_WORDS before `!` is the clause and a
-     negation (`ensures !(x)`), not a call; no `extern`; no glob
+     negation (`ensures !(x)`), not a call. That reading holds only in
+     clause position: elsewhere (`ensures!(x);` as a statement) it is a
+     call that rustc refuses, since no macro of that name is in scope
+     (negative test clause-word-call); no `extern`; no glob
      import but `use vstd::prelude::*;`; no renaming import (`as` could
      bind `verus` to another of vstd's macros) and no import of a name in
      CLAUSE_WORDS (it could bring a macro of that name). A cfg is allowed in two
@@ -640,12 +645,30 @@ def pair_vir(name, vpath, span, shapes, impls):
         problem(f"no verified VIR function for {name} (DefPath {vpath})")
 
 
-def check_impls(impls):
+def accessor_impls(vir):
+    """Verus's impls of an enum's field accessors, by parent: the impls whose
+    VIR functions are all directly in them, named `arrow_*` and in Spec mode."""
+    inside = collections.defaultdict(list)  # impl: (rest of the path, mode)
+    for path in vir.functions:
+        segments = path.split("::")
+        for k, segment in enumerate(segments):
+            if IMPL_SEGMENT.fullmatch(segment):
+                inside["::".join(segments[:k + 1])].append((segments[k + 1:], vir.modes[path]))
+    out = collections.defaultdict(set)
+    for impl, functions in inside.items():
+        if all(len(rest) == 1 and rest[0].startswith("arrow_") and mode == "Spec" for rest, mode in functions):
+            parent, _, segment = impl.rpartition("::")
+            out[parent].add(int(IMPL_SEGMENT.fullmatch(segment).group(1)))
+    return out
+
+
+def check_impls(impls, vir):
     """Verus numbers the impls of a module as the ordinary build does, with
-    its own (the field accessors of an enum, after it) among them: each impl
-    of the ordinary build is one of Verus's, no two the same one, in the
-    same order."""
-    which, siblings = {}, collections.defaultdict(list)
+    its impls of enums' field accessors (after each enum) among them: each
+    impl of the ordinary build is one of Verus's, no two the same one, and
+    Verus's number is the ordinary one plus the number of accessor impls
+    before it under the same parent."""
+    which, accessors = {}, accessor_impls(vir)
     for impl, paired in sorted(impls.items()):
         if len(paired) != 1:
             problem(f"impl {impl} of the ordinary build is more than one of Verus's: {', '.join(sorted(paired))}")
@@ -655,13 +678,12 @@ def check_impls(impls):
             problem(f"impls {which[verus]} and {impl} of the ordinary build are both Verus's {verus}")
         which[verus] = impl
         number = int(IMPL_SEGMENT.fullmatch(impl.rpartition("::")[2]).group(1))
-        siblings[impl.rpartition("::")[0]].append(
-            (number, int(IMPL_SEGMENT.fullmatch(verus.rpartition("::")[2]).group(1)), impl, verus))
-    for pairs in siblings.values():
-        pairs.sort()
-        for a, b in zip(pairs, pairs[1:]):
-            if b[1] < a[1]:  # the same one is a problem above
-                problem(f"impls out of order: {a[2]} and {b[2]} of the ordinary build are Verus's {a[3]} and {b[3]}")
+        parent, _, segment = verus.rpartition("::")
+        verus_number = int(IMPL_SEGMENT.fullmatch(segment).group(1))
+        before = len([n for n in accessors[parent] if n < verus_number])
+        if verus_number in accessors[parent] or verus_number != number + before:
+            problem(f"impl {impl} of the ordinary build is Verus's {verus}, but Verus has "
+                    f"{before} impl(s) of field accessors before it")
 
 
 def check_bodies(bodies, verified, vir, anon_path):
@@ -687,7 +709,8 @@ def check_bodies(bodies, verified, vir, anon_path):
                 problem(f"anonymous const not reviewed: {name} {span_key(span)} (add it to {ANON_LIST})")
         else:
             problem(f"unknown body kind {kind}: {name} at {span}")
-    check_impls(impls)
+    if vir is not None:
+        check_impls(impls, vir)
     for name, span in sorted(reviewed - anon):
         problem(f"reviewed anonymous const no longer built: {name} {span} (remove it from {ANON_LIST})")
 
