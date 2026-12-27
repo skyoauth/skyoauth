@@ -6,8 +6,8 @@
 //! cross-tenant probe, and no ID consumed by a refused create (tasks §8;
 //! T10.2; identity-registry IR-020 to IR-024, section 5.1).
 //!
-//! **A49 partial, as [`super::a49`] is: registered on A49's planned M1a
-//! stage, no evidence for it and no claim.** The writes are the audited
+//! **Evidence for A49's `implemented` M1a stage, as [`super::a49`] is.**
+//! The writes are the audited
 //! ones of `skyoauth_service::admin` (`create_service_principal`, which
 //! gives the principal and its service identity one generated ID of kind
 //! `ServicePrincipal`, tasks section 3 "Ownership";

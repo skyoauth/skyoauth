@@ -9,13 +9,11 @@
 //! private or symmetric member, a key URL or certificate reference, or an
 //! embedded `jwk` refuses the whole upload, its good keys included.
 //!
-//! **A05 partial: the upload rejection of the M1a stage ("upload and
-//! egress-allowlist rejection") only, on its
-//! `scenarios-hermetic` legs; the stage stays `planned`, with no stamp.**
-//! These tests are registered on A05's planned M1a stage beside the `pg`
-//! target's (`security::a05`, `security::a05_wire`, `security::a05_binary`,
-//! `security::a05_binary_sources`), so they are no evidence for it: the
-//! reporter lists their results as not counted, and they are no claim.
+//! **Evidence for A05's `implemented` M1a stage ("upload and
+//! egress-allowlist rejection"): the upload rejection, on its
+//! `scenarios-hermetic` legs.** The rest of the stage is the `pg` target's
+//! (`security::a05`, `security::a05_wire`, `security::a05_binary`,
+//! `security::a05_binary_sources`).
 //!
 //! Pure: no database, no socket, no clock and no process environment. Each
 //! set is checked through every surface that sees an upload or a stored set

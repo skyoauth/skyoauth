@@ -9,11 +9,9 @@
 //! path, object or reference answers exactly as a tenant, object or
 //! reference that does not exist, writing nothing.
 //!
-//! **A49 partial: these tests are no claim, and A49's M1a stage stays
-//! `planned`, with no stamp.** They are registered on that planned stage,
-//! beside [`super::a49_wire`]'s, so the reporter lists their results as not
-//! counted. The stage's export and reapply half (T10.5, T14.8) is not built
-//! and stays open. The body references are probed in
+//! **Evidence for A49's M1a stage ("IDs"), which is `implemented`**, beside
+//! [`super::a49_wire`]'s. Export and reapply (T10.5, T14.8) are A49's M2
+//! stage. The body references are probed in
 //! [`super::a49_workload_refs`], and the instance routes and the one 401 of
 //! every route here and there in [`super::a49_workload_instance`]; all
 //! three modules share this module's stage and request builder.
@@ -104,8 +102,8 @@
 //! - A pending workload write's operation on the other tenant's path: the
 //!   gate stays off here; [`super::a49_wire`] probes the pending trust
 //!   source and keyset writes.
-//! - The reads of these objects across tenants: only the read back of the
-//!   positive test, on the writer's own path.
+//! - The reads of these objects across tenants: [`super::a49_reads`]; here
+//!   only the read back of the positive test, on the writer's own path.
 //! - The full-replace bodies of the principal, service, binding and grant
 //!   `PATCH` routes: each is probed with its short disable only.
 //! - The mTLS leg, export and reapply, the M2 exchange and timing: as

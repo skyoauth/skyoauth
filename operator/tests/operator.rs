@@ -13,6 +13,14 @@
 //! names the signer, and that the seed is wiped (compile-time and source
 //! checks, and the wipe observed on values still alive).
 //!
+//! `pair` checks the hybrid recovery pair's primitives
+//! (docs/proposals/recovery-hybrid-key.md, PR 1a) against the `_recovery`
+//! files `pair_key.v1.json`, `p384_point.v1.json`, `weak_key.v1.json`,
+//! `recovery_identity.v1.json`, `recovery_pair.test-key.json` and
+//! `key_file.v1.json`, and the vendored Wycheproof and NIST ACVP vectors
+//! under `vendor/`, which the service's `recovery_pair` target also reads;
+//! `every_fixture_file_and_case_is_covered` runs them all.
+//!
 //! `local_wire` (portable, like the codec) checks the
 //! deployment-local transport's wire codec against
 //! `tests/conformance/fixtures/_wire/local_transport.v1.json`, which the
@@ -73,6 +81,7 @@ mod local_exchange;
 #[cfg(unix)]
 mod local_path;
 mod local_wire;
+mod pair;
 mod redaction;
 mod remote;
 mod signature;
@@ -415,13 +424,13 @@ fn key_classes(cases: &[Value]) -> BTreeSet<&str> {
 
 #[test]
 fn every_fixture_file_and_case_is_covered() {
-    // Exactly the files this target reads: a new fixture file under
-    // `_recovery/` fails here until a reader is added.
-    let mut files: Vec<String> = std::fs::read_dir(fixtures_dir().join("_recovery"))
+    // Exactly the files this target reads (and the pair's offline
+    // generator and vendored vectors, which `pair` lists): a new fixture
+    // file under `_recovery/` fails here until a reader is added.
+    let files: BTreeSet<String> = std::fs::read_dir(fixtures_dir().join("_recovery"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    files.sort();
     assert_eq!(
         files,
         [
@@ -429,9 +438,22 @@ fn every_fixture_file_and_case_is_covered() {
             KEY_FIXTURE,
             IDENTITY_FIXTURE,
             TEST_KEY_FIXTURE,
-            SIGNATURE_FIXTURE
+            SIGNATURE_FIXTURE,
+            pair::PAIR_KEY_FIXTURE,
+            pair::P384_POINT_FIXTURE,
+            pair::WEAK_KEY_FIXTURE,
+            pair::WEAK_KEY_GENERATOR,
+            pair::RECOVERY_IDENTITY_FIXTURE,
+            pair::PAIR_TEST_KEY_FIXTURE,
+            pair::KEY_FILE_FIXTURE,
+            pair::VENDOR_DIR,
         ]
+        .map(String::from)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
     );
+    // The pair's files (docs/proposals/recovery-hybrid-key.md, PR 1a).
+    pair::every_pair_case_is_covered();
 
     let challenge = recovery_fixture(CHALLENGE_FIXTURE);
     assert_eq!(

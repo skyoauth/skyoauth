@@ -4,11 +4,9 @@
 //! objects instead of their generated IDs is rejected (tasks §8; T10.2,
 //! T10.5, T14.8, T21.1; identity-registry IR-020 to IR-024).
 //!
-//! **A49 partial: the M1a stage ("IDs"), which stays `planned`, with no
-//! stamp; export and reapply are A49's M2 stage.** These
-//! tests are registered on A49's planned M1a stage, so they are no
-//! evidence for it: the reporter lists their results as not counted, and
-//! they are no claim. They run through the audited workload writes of
+//! **Evidence for A49's M1a stage ("IDs"), which is `implemented`; export
+//! and reapply are A49's M2 stage.**
+//! They run through the audited workload writes of
 //! `skyoauth_service::admin` (`create_tenant`, `create_workload_principal`,
 //! `update_principal`, `disable_principal`, `create_resource_server`,
 //! `create_audience_tenant_assignment`, `create_resource_server_checker`,

@@ -61,8 +61,7 @@
 //! [`source_create`], [`source_change`]) are also the A54 write route tests'
 //! (`security::a54_wire`).
 //!
-//! **A05 partial: no claim.** Registered (by the test session) on A05's
-//! planned M1a stage, these count for nothing until it says otherwise.
+//! **Evidence for A05's `implemented` M1a stage.**
 
 use std::{collections::BTreeSet, time::UNIX_EPOCH};
 

@@ -61,8 +61,8 @@
 //! [`super::a05`]). The binary's exits 5 and 6 are the operator's own
 //! tests'.
 //!
-//! **A05 partial: no claim.** Registered on A05's planned M1a stage, these
-//! count for nothing. The binary runs as in [`super::a22_binary`]
+//! **Evidence for A05's `implemented` M1a stage.**
+//! The binary runs as in [`super::a22_binary`]
 //! (`SKYOAUTH_OPERATOR_BIN`, which must be set: the tests fail otherwise).
 
 use serde_json::{Value, json};

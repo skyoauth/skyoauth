@@ -67,11 +67,40 @@
 //! sides check; `recovery.test-key.json` holds the test-only keys that
 //! sign them.
 //!
-//! No I/O, clock or random source is used: the time is the caller's.
+//! # The hybrid pair
+//!
+//! The primitives of the hybrid recovery key, ML-DSA-87 and ECDSA P-384
+//! (`mldsa87+p384`, T13.11; docs/proposals/recovery-hybrid-key.md,
+//! sections 1 to 4), which no command uses yet (PR 1a of that proposal):
+//!
+//! - [`PairPublicKey`]: the canonical public encoding of section 2,
+//!   [`PAIR_PUBLIC_KEY_LENGTH`] bytes, read strictly, with the provider's
+//!   parse of each half and the weak-key guard of the ML-DSA-87 half;
+//! - [`verify_pair_signature`]: the signature encoding of section 4,
+//!   [`PAIR_SIGNATURE_LENGTH`] bytes, both halves verified over the same
+//!   message and both required, one refusal for every failure;
+//! - [`recovery_key_identity`]: the recovery identity of section 3,
+//!   `recovery-sha384:` and 96 lowercase hexadecimal digits, for either
+//!   algorithm;
+//! - [`PairSigner`]: the pair built from its two secrets, the ML-DSA-87
+//!   seed and the P-384 scalar, which signs a [`SigningRequest`] with
+//!   both halves;
+//! - [`parse_key_file`] and [`parse_public_key_file`]: the text of the key
+//!   file and of the public key file of section 1, bytes to keys. Reading
+//!   the files (their checks and bounds) is the binary's.
+//!
+//! No I/O or clock is used: the time is the caller's. The one random
+//! source is the [`PairSigner`]'s: both halves sign with hedged
+//! randomness drawn by `aws-lc-rs` from the operating system (the owner's
+//! exception for the recovery signer, 2026-12-12); everything else,
+//! Ed25519 signing included, is deterministic.
 
 pub(crate) mod canonical;
 mod challenge;
 mod key;
+mod key_file;
+mod pair;
+mod pair_sign;
 mod sign;
 
 use std::time::Duration;
@@ -82,6 +111,12 @@ pub use challenge::{
     check_challenge, parse_challenge,
 };
 pub use key::{KeyError, RecoveryPublicKey};
+pub use key_file::{KeyTextError, PublicKeyTextError, parse_key_file, parse_public_key_file};
+pub use pair::{
+    PairKeyError, PairPublicKey, PairVerifyError, RecoveryKeyAlgorithm, recovery_key_identity,
+    verify_pair_signature,
+};
+pub use pair_sign::{PairSeedError, PairSigner};
 pub use sign::{
     RecoverySigner, SignError, SignedResponse, SignerError, SigningRequest, SoftwareSigner,
     VerifyError, sign_challenge, verify_response,
@@ -151,3 +186,89 @@ pub const PLAN_TRUST_ANCHOR_REF: &str = "trust_anchor_ref";
 /// The plan member that holds the new recovery public key, 64 lowercase
 /// hexadecimal digits.
 pub const PLAN_NEW_RECOVERY_PUBLIC_KEY: &str = "new_recovery_public_key";
+
+/// The name of the Ed25519 recovery key's algorithm, in the identity's
+/// preimage (docs/proposals/recovery-hybrid-key.md, section 3).
+pub const ED25519_ALGORITHM: &str = "ed25519";
+
+/// The name of the hybrid pair's algorithm, ML-DSA-87 and ECDSA P-384
+/// with SHA-384 (section 2; approved, 2026-12-19).
+pub const PAIR_ALGORITHM: &str = "mldsa87+p384";
+
+/// The encoding version byte of the pair's public encoding and of its
+/// signature encoding, the first byte of each (sections 2 and 4).
+pub const PAIR_ENCODING_VERSION: u8 = 0x01;
+
+/// The suite byte of [`PAIR_ALGORITHM`], the second byte of the public
+/// encoding and of the signature encoding: pure ML-DSA-87 with an empty
+/// context and ECDSA P-384 with SHA-384, permanently (ruled, 2026-12-19).
+pub const PAIR_SUITE: u8 = 0x01;
+
+/// The length of an ML-DSA-87 public key, in bytes (FIPS 204: `rho`, 32
+/// bytes, and `t1`, 2560 bytes).
+pub const MLDSA87_PUBLIC_KEY_LENGTH: usize = 2592;
+
+/// The length of an uncompressed SEC1 P-384 point, in bytes: `0x04`, `X`
+/// and `Y`, 48 bytes each.
+pub const P384_POINT_LENGTH: usize = 97;
+
+/// The length of the pair's public encoding, in bytes: the version, the
+/// suite, a `u16` length, the ML-DSA-87 key, a `u16` length and the P-384
+/// point (section 2).
+pub const PAIR_PUBLIC_KEY_LENGTH: usize = 4 + MLDSA87_PUBLIC_KEY_LENGTH + 2 + P384_POINT_LENGTH;
+
+/// The length of an ML-DSA-87 signature, in bytes.
+pub const MLDSA87_SIGNATURE_LENGTH: usize = 4627;
+
+/// The length of a fixed-size P-384 signature, `r` and `s`, 48 bytes each,
+/// big-endian.
+pub const P384_SIGNATURE_LENGTH: usize = 96;
+
+/// The length of the pair's signature encoding, in bytes: the version,
+/// the suite, a `u16` length, the ML-DSA-87 signature, a `u16` length and
+/// the P-384 signature (section 4).
+pub const PAIR_SIGNATURE_LENGTH: usize = 4 + MLDSA87_SIGNATURE_LENGTH + 2 + P384_SIGNATURE_LENGTH;
+
+/// The length of an ML-DSA-87 seed, in bytes (FIPS 204 `xi`).
+pub const MLDSA87_SEED_LENGTH: usize = 32;
+
+/// The length of a P-384 private scalar, in bytes, big-endian and padded
+/// to this length on the left.
+pub const P384_SCALAR_LENGTH: usize = 48;
+
+/// The prefix of a recovery identity (section 3).
+pub const RECOVERY_IDENTITY_PREFIX: &str = "recovery-sha384:";
+
+/// The length of a recovery identity, in characters: the prefix and the
+/// 96 lowercase hexadecimal digits of a SHA-384 digest.
+pub const RECOVERY_IDENTITY_LENGTH: usize = 112;
+
+/// The first line of the key file, without its newline (section 1).
+pub const KEY_FILE_HEADER: &str = "skyoauth-recovery-key-v1 mldsa87+p384";
+
+/// The start of the first line of every version of the key file: a file
+/// that starts with it but does not start with [`KEY_FILE_HEADER`] is of a
+/// version this build does not read.
+pub const KEY_FILE_VERSION_PREFIX: &str = "skyoauth-recovery-key-v";
+
+/// The length of the key file, in bytes: the header, the 64 digits of the
+/// seed and the 96 digits of the scalar, each line ended by a newline.
+pub const KEY_FILE_LENGTH: usize =
+    KEY_FILE_HEADER.len() + 1 + 2 * MLDSA87_SEED_LENGTH + 1 + 2 * P384_SCALAR_LENGTH + 1;
+
+/// The most bytes the binary reads of a key file: a longer file is an I/O
+/// refusal, not a content one (section 1, "Size bound").
+pub const MAX_KEY_FILE_BYTES: usize = 256;
+
+/// The first line of the public key file, without its newline (section
+/// 1).
+pub const PUBLIC_KEY_FILE_HEADER: &str = "skyoauth-recovery-public-key-v1 mldsa87+p384";
+
+/// The length of the public key file, in bytes: the header and the
+/// lowercase hexadecimal digits of the public encoding, each line ended by
+/// a newline.
+pub const PUBLIC_KEY_FILE_LENGTH: usize =
+    PUBLIC_KEY_FILE_HEADER.len() + 1 + 2 * PAIR_PUBLIC_KEY_LENGTH + 1;
+
+/// The most bytes the binary reads of a public key file: 8 KiB.
+pub const MAX_PUBLIC_KEY_FILE_BYTES: usize = 8 * 1024;

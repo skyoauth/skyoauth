@@ -3,11 +3,10 @@
 //! (tasks §8; T11.3, T11.6, T11.9, T24.2; ADR-005 items 1 and 5; design
 //! §5.4; tasks §3 "Verifier union").
 //!
-//! **A04 partial: the registry-level keyset lifecycle only; A04 M1a stays
-//! planned (scope "keyset lifecycle (keys outside
-//! their window are M2's)").** These tests are registered on
-//! A04's planned M1a stage, so they are no evidence for it: the reporter
-//! lists their results as not counted, and they are no claim. They run
+//! **Evidence for A04's M1a stage (scope "keyset lifecycle (keys outside
+//! their window are M2's)"), which is `implemented`: here the
+//! registry-level keyset lifecycle.** The served routes are driven by
+//! `security::a04_binary` and `security::a04_binary_refusals`. They run
 //! through the typed registry API (`skyoauth_service::persistence::registry`:
 //! the trust keyset and keyset version writes and reads, and the reads of
 //! the source, binding and grant that hang off a keyset) against a real
@@ -257,8 +256,7 @@
 //! T11.6, T10.4 and T10.2; docs/proposals/second-approver-gated-writes.md).
 //! The registry tests create, enable and re-enable versions with no
 //! approval because the registry has none to ask for; the gated positive
-//! drives the flow's create once, partial and no claim, like every test
-//! here.
+//! drives the flow's create once.
 //!
 //! # Not expressible in the registry, so not tested
 //!
@@ -299,13 +297,12 @@
 //!   check, which is A05's upload rejection and the service tests', not
 //!   A04's lifecycle.
 //!
-//! **Missing, so not a claim.** A04 M1a needs its keyset lifecycle through
-//! the in-process service (UC); these tests reach the registry and, for the
+//! **What these tests leave to others.** A04 M1a needs its keyset lifecycle
+//! through the in-process service (UC); these tests reach the registry and, for the
 //! gated create and the live kid and upload checks, the service's library,
 //! never an endpoint (the served routes are driven by
-//! `security::a04_binary` and `security::a04_binary_refusals`, partial
-//! too). Still needed, and not claimed here, with the owner of each
-//! part:
+//! `security::a04_binary` and `security::a04_binary_refusals`). Not part
+//! of the M1a stage, or covered by those, with the owner of each part:
 //!
 //! - **Not claimed:** the verifier's window decision at token time: each
 //!   key valid in its window, the old and the new key both valid in the
@@ -314,7 +311,7 @@
 //!   T24.2 "explicit validity windows"). It is A04's M2 stage's (lead
 //!   ruling on the owner's move of the verifier to M2, 2026-12-27). `skyoauth_service::jwk::live_keys`
 //!   and `KeysetVersion::is_live` are the unwired building blocks.
-//! - **Covered, partial, not claimed:** the live kid conflict, a unique,
+//! - **Covered:** the live kid conflict, a unique,
 //!   nonconflicting kid across overlapping versions where a version becomes
 //!   enabled, and the algorithm, strength and size checks of an upload
 //!   (T11.3; the conflicting kid is also in A05's M2 negative, T24.3), by
@@ -323,7 +320,7 @@
 //!   verification time (`live_keys`, the runtime backstop, unwired), and
 //!   the import and restore paths that must run the check too (T10.5; none
 //!   exists).
-//! - **Covered, partial, not claimed, elsewhere:** the audited trust_admin
+//! - **Covered elsewhere:** the audited trust_admin
 //!   keyset endpoints for rotation and disable (T13.8 provisioning, T13.2
 //!   roles), writing the version and its audit event atomically, with the
 //!   expected revision (T11.6; IR-052). The registry writes no event; the

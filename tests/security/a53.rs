@@ -3,11 +3,10 @@
 //! round-trips normally; enabled unsupported input rejects;
 //! upgrade/PATCH/import cannot activate (tasks §8; T10.11, T12.10).
 //!
-//! **A53 partial: A53 M1a stays planned; its restore-state case (the
-//! database refusing to store an active record) is not written.** The
-//! export/import round-trip and the startup and import rejection are A53's
-//! M2 stage. These tests are registered on A53's planned M1a stage, so they
-//! are no evidence for it: the reporter lists their results as not counted.
+//! **Evidence for A53's M1a stage ("disabled record: create and PATCH
+//! refusal, restart, database refusal of an active record"), which is
+//! `implemented`.** The export/import round-trip and the startup and import
+//! rejection are A53's M2 stage.
 //! They run through the typed registry API
 //! (`skyoauth_service::persistence::registry`) against a real PostgreSQL,
 //! one fresh database per test; the record is the dormant impersonation
@@ -39,23 +38,28 @@
 //! modules take the cases and assertions from `security::grant_fixture`, so
 //! each refusal is stated once.
 //!
-//! Not covered here: export and import (rejecting an enabled or
-//! reapproval-cleared record on import; A53's M2 stage), startup with an active
-//! unsupported record seeded by the restore fixture, rewriting nothing on
-//! that refusal, and the M1b forward-migration stage (a forward migration
-//! over the repository's own migration chain: the dormant record and the
-//! restore-fixture state seeded at an earlier version with
-//! `MIGRATOR.run_to(N)`, then migrated to head; from the first tagged
-//! release on, from the previous tagged release). The database bounds
-//! that fixture (docs/testing/conformance-layout.md, "Restore-state
-//! cases"): the `0004` checks refuse an active impersonation row on every
-//! insert, so it cannot be seeded as stored rows; a seeded grant and its
-//! list rows are written in one transaction, since `0009` lets only the
-//! creating transaction write them; and since `0009` a stored
-//! impersonation grant cannot be rewritten (`Guard`), though the refusal
-//! must still be shown to rewrite nothing.
+//! - **Restore state.**
+//!   `a53_neg_the_database_refuses_to_store_an_active_record`: a restore
+//!   writes rows, not API calls, so this one test sends SQL. It copies the
+//!   stored dormant record and its list rows under a new ID and name, with
+//!   the `status` or `activation_state` of an active record, as an ordinary
+//!   insert and again with `session_replication_role = replica`, as a data
+//!   restore that skips triggers runs: the `0004` check refuses each and no
+//!   row is stored. The control is the same copy left dormant, which
+//!   commits.
+//!
+//! Not covered here: export and import, startup with an active unsupported
+//! record and rewriting nothing on that refusal (A53's M2 stage; no such
+//! record can be stored to seed it,
+//! docs/testing/conformance-layout.md, "Restore-state cases"), and the M1b
+//! forward-migration stage (a forward migration over the repository's own
+//! migration chain from a database seeded at an earlier version).
 
-use skyoauth_service::persistence::registry::{ActivationState, GrantMode, Status};
+use skyoauth_service::persistence::{
+    PgPool,
+    registry::{self, ActivationState, GrantMode, RegistryError, Status},
+};
+use sqlx::AssertSqlSafe;
 
 use super::grant_fixture::{
     CREATE_REFUSALS, UPDATE_REFUSALS, assert_create_refused, assert_stored, assert_update_refused,
@@ -124,6 +128,89 @@ async fn a53_neg_enabling_patch_refused() {
     for (status, activation_state) in [enabling, enabling_and_clearing] {
         assert_eq!(status, Status::Enabled);
         assert_update_refused(&pool, &stored, status, activation_state).await;
+    }
+    db.drop([pool]).await;
+}
+
+/// Copies the stored grant `grt_imp` and its list rows to `id` with
+/// `status` and `activation_state`, in one transaction, by SQL.
+async fn restore_copy(
+    pool: &PgPool,
+    id: &str,
+    status: Status,
+    activation_state: ActivationState,
+    replica: bool,
+) -> Result<(), sqlx::Error> {
+    let status = match status {
+        Status::Enabled => "enabled",
+        Status::Disabled => "disabled",
+    };
+    let activation_state = match activation_state {
+        ActivationState::NotRequired => "not_required",
+        ActivationState::RequiresReapproval => "requires_reapproval",
+    };
+    let mut transaction = pool.begin().await?;
+    if replica {
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO service_grant \
+         SELECT (jsonb_populate_record(g, jsonb_build_object(\
+             'id', $1::text, 'name', $1::text, 'status', $2::text, \
+             'activation_state', $3::text))).* \
+         FROM service_grant g WHERE g.id = 'grt_imp'",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(activation_state)
+    .execute(&mut *transaction)
+    .await?;
+    for table in ["service_grant_binding", "service_grant_resource_server"] {
+        let copied = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} \
+             SELECT (jsonb_populate_record(r, jsonb_build_object('grant_id', $1::text))).* \
+             FROM {table} r WHERE r.grant_id = 'grt_imp'"
+        )))
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        assert_eq!(copied.rows_affected(), 1, "{table}");
+    }
+    transaction.commit().await
+}
+
+#[tokio::test]
+async fn a53_neg_the_database_refuses_to_store_an_active_record() {
+    let (db, pool) = tenant().await;
+    let stored = assert_stored(&pool, &dormant("grt_imp")).await;
+    for (index, (status, activation_state, constraint)) in CREATE_REFUSALS.into_iter().enumerate() {
+        for replica in [false, true] {
+            let id = format!("grt_restored_{index}_{replica}");
+            let error = restore_copy(&pool, &id, status, activation_state, replica)
+                .await
+                .expect_err("an active record was stored");
+            let refused = error.as_database_error().expect("a database error");
+            assert_eq!(refused.constraint(), Some(constraint), "{id}: {error}");
+            let read = registry::get_service_grant(&pool, &stored.tenant_id, &id).await;
+            assert!(matches!(read, Err(RegistryError::NotFound)), "{read:?}");
+        }
+    }
+    // The control: the same copy, left dormant.
+    for replica in [false, true] {
+        let id = format!("grt_dormant_{replica}");
+        restore_copy(
+            &pool,
+            &id,
+            Status::Disabled,
+            ActivationState::RequiresReapproval,
+            replica,
+        )
+        .await
+        .unwrap();
+        let read = registry::get_service_grant(&pool, &stored.tenant_id, &id).await;
+        assert_eq!(read.unwrap().status, Status::Disabled);
     }
     db.drop([pool]).await;
 }

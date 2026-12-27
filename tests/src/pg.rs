@@ -28,10 +28,11 @@
 //! vacuously (layout §1.2, "Loud failure"), and scenario tests are never
 //! `#[ignore]`d.
 //!
-//! No test of this package sets `session_replication_role`, so a role that
-//! is not a superuser needs no `GRANT SET ON PARAMETER
-//! session_replication_role TO <role>` here; the replica-role tests of
-//! `service/tests` need it, and fail with SQLSTATE 42501 without it
+//! One test of this package sets `session_replication_role`
+//! (`security::a53`, `a53_neg_the_database_refuses_to_store_an_active_record`),
+//! so a role that is not a superuser needs `GRANT SET ON PARAMETER
+//! session_replication_role TO <role>`, as the replica-role tests of
+//! `service/tests` do; without it they fail with SQLSTATE 42501
 //! (README.md).
 //!
 //! Timing. Retrying a refused `DROP DATABASE` has no event to wait on, so

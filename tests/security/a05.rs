@@ -7,15 +7,13 @@
 //! goes through a disabled entry (tasks §8; T11.2, T11.3, T11.5, T11.8,
 //! T24.3, T52.1; ADR-005 item 8; design §5.4; identity-registry IR-152).
 //!
-//! **A05 partial: the upload rejection and the write-time egress rejection
-//! of the M1a stage ("upload and egress-allowlist
-//! rejection") only, on `scenarios-pg/x86_64`; the stage stays `planned`,
-//! with no stamp.** Its hermetic legs have partial tests of the upload
-//! rejection only, `security::a05_hermetic` of the `hermetic` target, which
-//! the `scenarios-hermetic` job runs on x86_64 and on aarch64. These tests
-//! are registered on A05's planned M1a stage, so they are no evidence for
-//! it: the reporter lists their results as not counted, and they are no
-//! claim (so are `security::a05_hermetic`'s). They run against a real
+//! **Evidence for A05's M1a stage ("upload and egress-allowlist
+//! rejection"), which is `implemented`**, here the upload rejection and the
+//! write-time egress rejection on `scenarios-pg/x86_64`. Its hermetic legs
+//! test the upload rejection, `security::a05_hermetic` of the `hermetic`
+//! target, which the `scenarios-hermetic` job runs on x86_64 and on
+//! aarch64.
+//! They run against a real
 //! PostgreSQL, one fresh database per test, through these library
 //! paths:
 //!
@@ -185,7 +183,7 @@
 //! - **The hermetic legs** (`scenarios-hermetic/x86_64`,
 //!   `scenarios-hermetic/aarch64`): not here. The `scenarios-hermetic` job
 //!   runs the `hermetic` target on both; A05's tests there are
-//!   `security::a05_hermetic`'s (partial, no claim), the upload rejection
+//!   `security::a05_hermetic`'s, the upload rejection
 //!   through the validator, Stage A and the stored read-back only. The
 //!   floor, the write, the provenance and the egress rejection need a
 //!   database and are tested on the `pg` target only.
@@ -195,9 +193,8 @@
 //! - **Endpoints.** The admin write routes of the keyset versions, the
 //!   trust sources and the egress allowlist exist (`admin_http`); the gated
 //!   functions here are the library they call. `security::a05_wire` sends
-//!   their refusals over the router and over mutual TLS (partial, no claim;
-//!   the gate is off there, and the fetches and the OP client are not
-//!   covered).
+//!   their refusals over the router and over mutual TLS (the gate is off
+//!   there, and the fetches and the OP client are not covered).
 //!
 //! # Overlap
 //!
