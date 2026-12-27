@@ -12,12 +12,21 @@
 //!    (the registry's `issue_recovery_challenge` with that `now`; the
 //!    served binary takes no injected clock), and hands on `challenge`,
 //!    `instance`, `clock` and `database.sql`, a pg_dump of the database;
+//!    then the hybrid pair's chain, in `pair/`: `skyoauth-operator keygen`
+//!    makes a new pair (its key file removed in that job; `new-recovery.pub`
+//!    and the printed `keygen` handed on), and a second database,
+//!    bootstrapped with the TEST-ONLY pair `a`, issues a challenge to
+//!    rotate to it, handed on as above;
 //! 2. `recovery-offline-sign` (the operator binary only) checks, signs and
 //!    verifies the challenge offline with `--now` one minute after
-//!    `issued_at`, and hands on `response` and `clock` with that time;
+//!    `issued_at`, and hands on `response` and `clock` with that time; and
+//!    the pair's challenge in `pair/`, signed with `a`'s key file
+//!    (`--key-file`), the generated public key file given unchanged
+//!    (`--new-recovery-key-file`);
 //! 3. `recovery-offline` (PostgreSQL) restores the dump into the database
-//!    `SKYOAUTH_RECOVERY_OFFLINE_DATABASE` and runs this target, the only
-//!    tests of the chain, which upload the leg's one JUnit report.
+//!    `SKYOAUTH_RECOVERY_OFFLINE_DATABASE`, and the pair's into that name
+//!    with `_pair` appended, and runs this target, the only tests of the
+//!    chain, which upload the leg's one JUnit report.
 //!
 //! What the tests read, each a failure when missing (never a skip): the
 //! artifacts under `SKYOAUTH_RECOVERY_OFFLINE_DIR` (`emit/` and `sign/`),
@@ -35,6 +44,11 @@
 //!   instance (the workstation's check, and the registry of an instance
 //!   issued the same challenge ID), refused from its expiry and restored a
 //!   microsecond before it;
+//! - `pair`: the hybrid pair's chain: the generated pair is the
+//!   challenge's new recovery key (the identity `keygen` printed), the
+//!   response signed with `--key-file` verifies with `a`'s public key file
+//!   and restores at the carried clock, and a replay is refused; a key
+//!   file of another mode or owner is refused before anything is signed;
 //! - `restored_state`: what the dump and its import keep besides the
 //!   challenge: a consumed `single_use` proof stays consumed, and bootstrap
 //!   stays closed;
@@ -43,8 +57,9 @@
 //!   offline commands with the system clock, no `--now`;
 //! - `secrets`: no private seed of the TEST-ONLY recovery keys, raw, in
 //!   hexadecimal or in base64, in the dumped database, the artifacts or
-//!   the served binary's log, with a control that the scan finds a planted
-//!   one in each encoding.
+//!   the served binary's log, nor any seed or P-384 scalar of the TEST-ONLY
+//!   pairs, with a control that the scan finds a planted one in each
+//!   encoding.
 //!
 //! The operator package keeps no dependency on the service: the helper and
 //! the served binary run as processes. Unix only, like the chain's leg.
@@ -52,6 +67,7 @@
 #![cfg(unix)]
 
 mod applied;
+mod pair;
 mod real_time;
 mod restored_state;
 // Shared with the `operator` target; `decode_base64` is its alone.
@@ -68,6 +84,7 @@ use std::{
 };
 
 use serde_json::Value;
+use skyoauth_operator::recovery::{KEY_FILE_HEADER, PUBLIC_KEY_FILE_HEADER};
 
 /// The operator binary, built with this target.
 const OPERATOR: &str = env!("CARGO_BIN_EXE_skyoauth-operator");
@@ -141,12 +158,24 @@ struct Chain {
 }
 
 impl Chain {
+    /// The Ed25519 chain's.
     fn read() -> Self {
-        let instance = read_json(&artifact("emit", "instance"));
-        let emitted = read_json(&artifact("emit", "clock"));
-        let signed = read_json(&artifact("sign", "clock"));
-        let challenge = read_json(&artifact("emit", "challenge"));
-        let response = read_json(&artifact("sign", "response"));
+        Self::read_in("")
+    }
+
+    /// The hybrid pair's chain's, in `pair/` of each artifact.
+    fn read_pair() -> Self {
+        Self::read_in(PAIR)
+    }
+
+    /// The chain whose files are under `dir` of each artifact.
+    fn read_in(dir: &str) -> Self {
+        let file = |job: &str, name: &str| read_json(&artifact(job, &format!("{dir}{name}")));
+        let instance = file("emit", "instance");
+        let emitted = file("emit", "clock");
+        let signed = file("sign", "clock");
+        let challenge = file("emit", "challenge");
+        let response = file("sign", "response");
         let chain = Self {
             instance_id: string(&instance, "instance_id"),
             recovery_key_epoch: integer(&instance, "recovery_key_epoch"),
@@ -184,6 +213,38 @@ fn test_key(name: &str) -> (String, String) {
 
 /// Every test key's name.
 const TEST_KEYS: [&str; 3] = ["recovery", "other", "rfc8032_test1"];
+
+/// The directory of the hybrid pair's chain in each artifact.
+const PAIR: &str = "pair/";
+
+/// Every TEST-ONLY pair's name, and the pair the pair's chain bootstraps
+/// with and signs with.
+const PAIR_TEST_KEYS: [&str; 4] = ["a", "b", "c", "d"];
+const PAIR_SIGNER: &str = "a";
+
+/// The TEST-ONLY pair `name` of the committed key file: (ML-DSA-87 seed,
+/// P-384 scalar, public key, recovery identity), each as lowercase text.
+fn pair_key(name: &str) -> [String; 4] {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/conformance/fixtures/_recovery/recovery_pair.test-key.json");
+    let keys = read_json(&path);
+    let key = (keys["keys"].as_array().unwrap().iter())
+        .find(|key| key["name"] == name)
+        .unwrap_or_else(|| panic!("no test pair {name}"));
+    ["seed", "private_key", "public_key", "identity"].map(|m| string(key, m).to_ascii_lowercase())
+}
+
+/// The pair `name`'s key file (mode `mode`) and public key file (mode
+/// 0644), new files `NAME.key` and `NAME.pub` of `dir`.
+fn pair_files(dir: &TempDir, name: &str, mode: u32) -> (PathBuf, PathBuf) {
+    let [seed, scalar, public, _] = pair_key(name);
+    let key = format!("{KEY_FILE_HEADER}\n{seed}\n{scalar}\n");
+    let public = format!("{PUBLIC_KEY_FILE_HEADER}\n{public}\n");
+    (
+        dir.file(&format!("{name}.key"), key.as_bytes(), mode),
+        dir.file(&format!("{name}.pub"), public.as_bytes(), 0o644),
+    )
+}
 
 /// A finished process: its exit code, standard output and standard error.
 #[derive(Debug)]
@@ -273,8 +334,19 @@ impl Database {
 
     /// Such a copy under the name `name`.
     fn cloned(name: String) -> Self {
-        let template = var("SKYOAUTH_RECOVERY_OFFLINE_DATABASE");
-        helper(&["clone", "--template", &template, "--database", &name]).ok("clone");
+        Self::cloned_from(&var("SKYOAUTH_RECOVERY_OFFLINE_DATABASE"), name)
+    }
+
+    /// A copy of the database the chain's job restored from the pair's
+    /// dump (`SKYOAUTH_RECOVERY_OFFLINE_DATABASE` and `_pair`).
+    fn restored_pair(tag: &str) -> Self {
+        let template = format!("{}_pair", var("SKYOAUTH_RECOVERY_OFFLINE_DATABASE"));
+        Self::cloned_from(&template, Self::name_for(tag))
+    }
+
+    /// A copy of `template` under the name `name`.
+    fn cloned_from(template: &str, name: String) -> Self {
+        helper(&["clone", "--template", template, "--database", &name]).ok("clone");
         Self { name, fresh: false }
     }
 

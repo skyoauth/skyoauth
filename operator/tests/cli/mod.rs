@@ -52,6 +52,8 @@
 
 #[cfg(unix)]
 mod a64;
+#[cfg(unix)]
+mod keygen;
 mod online;
 mod remote;
 mod remote_action_writes;
@@ -1412,6 +1414,7 @@ fn help_is_exit_0() {
     assert_eq!(help.code, 0);
     assert!(help.stdout.starts_with("skyoauth-operator: "), "{help:?}");
     for command in [
+        "keygen --out FILE --public-out FILE",
         "verify-challenge --challenge",
         "sign --challenge",
         "verify-response --challenge",

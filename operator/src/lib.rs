@@ -43,17 +43,18 @@
 //! `skyoauth-scenarios` feeds the same cases to the service.
 //!
 //! [`recovery`] also holds the primitives of the hybrid recovery key,
-//! ML-DSA-87 and ECDSA P-384 (docs/proposals/recovery-hybrid-key.md, PR
-//! 1a), which no command uses yet: its public encoding, signature
-//! encoding and verifier, its identity, its signer from seeds, and the
-//! parsers of its key file and public key file.
+//! ML-DSA-87 and ECDSA P-384 (docs/proposals/recovery-hybrid-key.md): its
+//! public encoding, signature encoding and verifier, its identity, its
+//! signer from seeds, the parsers of its key file and public key file, and
+//! the generation of a new one.
 //!
 //! Outside `local`'s client and `remote`'s credential files, no I/O or
 //! clock is used: a time is always the caller's. Ed25519 signing is
-//! deterministic; the one random source is the hybrid pair's signer,
+//! deterministic; the random sources are the hybrid pair's signer,
 //! [`recovery::PairSigner`], which signs with hedged randomness from the
 //! operating system (the owner's exception for the recovery signer,
-//! 2026-12-12). The client connects to a socket and bounds its
+//! 2026-12-12), and [`recovery::generate_key`] (`keygen`, ruled
+//! 2026-12-19). The client connects to a socket and bounds its
 //! waits with the monotonic clock; `remote` reads the files it is named,
 //! and writes none.
 

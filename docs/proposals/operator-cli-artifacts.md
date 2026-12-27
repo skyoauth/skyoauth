@@ -2,7 +2,11 @@
 
 Status: Interim, until the contracts define the artifacts; this document
 changes no contract under `docs/contracts/`. Implemented: `verify-challenge`
-and `verify-response` (D1a), `sign` and its seed file (D1b).
+and `verify-response` (D1a), `sign` and its seed file (D1b). Since T13.11
+the recovery key can be the hybrid pair and the challenge is of the format
+v2: [the hybrid recovery key](#the-hybrid-recovery-key-t1311) says what
+changes, and the rest of this document is the Ed25519 design it was built
+on.
 
 ## Who decided what
 
@@ -57,6 +61,50 @@ no environment and no configuration file, and write no file but the one
 deployment-local socket, on the service's host, and `issue-challenge`
 writes the challenge artifact to its own new `--out`; they read no
 environment and no configuration file either.
+
+## The hybrid recovery key (T13.11)
+
+[The hybrid recovery key proposal](recovery-hybrid-key.md) is the design;
+this is what it changes in the commands here.
+
+- **`keygen`** (offline, Unix only):
+  `skyoauth-operator keygen --out FILE --public-out FILE` makes a new pair
+  `mldsa87+p384`, writes its key file (`--out`, mode 0600, secret) and its
+  public key file (`--public-out`, mode 0644), and prints
+  `recovery_key_algorithm` and `recovery_key_identity`. Neither file may
+  exist. The key file is complete and synchronized, its directory too,
+  before the public key file is created; a failed run leaves neither, unless
+  its message says that one could not be removed. A crash between the two
+  leaves a key file without its public key file, which nothing can enroll:
+  remove it and run `keygen` again.
+- **The files** are those of [section 1](recovery-hybrid-key.md#1-the-key-file):
+  the 200-byte key file, read with the seed file's checks, and the 5436-byte
+  public key file, which is not secret.
+- **`sign`** takes exactly one of `--seed-file` (Ed25519) and `--key-file`
+  (the pair), which must be of the challenge's `recovery_key_algorithm`.
+- **A public key** is given as `--new-recovery-key HEX` or `--key HEX`
+  (Ed25519), or as `--new-recovery-key-file FILE` or
+  `--recovery-key-file FILE` (the pair).
+- A build without the `ed25519-recovery` feature has no `--seed-file` and no
+  HEX key flag.
+- **Challenges of the format v1** are refused (`refused (Version)`).
+- **Exit codes** keep their meanings below, with the cases of
+  [section 7](recovery-hybrid-key.md#7-failures-and-exit-codes). `keygen`:
+  0 both files are written; 1 the key cannot be generated or fails its
+  self-test (no file is created); 2 a flag is missing or unknown; 3 an output
+  exists or cannot be created, written, given its mode or synchronized, or
+  the identity cannot be printed (the files are then complete); 5 both files
+  are complete and neither standard output nor standard error can be written.
+- **A killed `keygen`** removes nothing: under a file-size limit
+  (`ulimit -f`), `SIGXFSZ` may kill it, as it may kill `sign`, and it may
+  leave the key file and a partial public key file. Remove both and run it
+  again.
+- **Handling the key file.** Run `keygen` as the user who will sign with it.
+  The secret is wiped from memory as a best effort only (swap, a core dump
+  or a hibernation image are not covered). No access control list is set or
+  read: on macOS an ACL inherited from the `--out` directory can let others
+  read the key file whatever its mode shows, so remove the directory's ACLs
+  first.
 
 ## Commands
 

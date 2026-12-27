@@ -940,6 +940,11 @@ What each build accepts:
      refusal of an amended `0005` would also leave `_sqlx_migrations`
      unchanged, so an unchanged table alone proves nothing), with its
      applied migrations unchanged.
+  Also part of it (the lead, 2026-12-27): `cargo test -p skyoauth-operator
+  --no-default-features` fails today in the older tests that pass the
+  Ed25519 flags, which that build does not have (CI only builds the
+  operator that way). The change that turns the default off must make
+  them pass.
 - **Upgrade eligibility, before any migration** (revised 2026-12-19).
   Each migration runs in its own transaction, so a refusal inside a
   migration would leave the earlier ones of the run applied. `migrate`
@@ -1001,6 +1006,9 @@ and 6). The new cases **proposed (pick)**:
 | the replacement key given is not `M`'s `new_recovery_public_key` | 1 | as today's expectation refusal |
 | the self-check of a fresh signature fails | 1 | `refused (BadSignature)` |
 | `keygen` output exists (refused before any draw), or cannot be created, written, set to its mode or synchronized (the key file is written first; files it created are removed, the public file before the key file) | 3 | as `--out` today |
+| `keygen`: the provider generates no key, or the key fails its self-test (no file is created) | 1 | `keygen: the key cannot be generated`, `keygen: the generated key fails its self-test` |
+| `keygen`: both files complete, and neither standard output nor standard error can be written | 5 | none can be shown |
+| `keygen` killed by a signal (`SIGXFSZ`): nothing is removed, so the key file and a partial public file may be left | none | the help says to remove both |
 | public key file (`--recovery-key-file`, `--new-recovery-key-file`) not of section 1, or its key not of section 2 | 1 | `refused (PublicKey)` |
 | `verify-response`: any malformed or failing pair signature | 1 | `refused (BadSignature)` |
 | `verify-challenge`, `sign`: a v1 challenge on a hybrid-aware build | 1 | `refused (Version)` |
@@ -1267,6 +1275,15 @@ bump). Beyond it, PR 1a asks the lead for:
   same way).
 
 Nothing else in PR 1a changes a contract, a schema, a wire or a binary.
+
+**PR 3 as built** (2026-12-27): `keygen` is as section 5 says, its
+generation and self-test in the library (`generate_key`) and its files in
+the binary's `out_file.rs` (no new binary file). `O_EXCL` with `O_CREAT`
+refuses a symbolic link by itself, so no `O_NOFOLLOW` flag is passed.
+The binary's source check now allows one mode change and one removal, both
+in `out_file.rs`. The contracts of section 5 were amended with PR 2; this
+PR amends the artifacts and online commands proposals. The public API
+contract's workstation row needs no change.
 
 ### Protected tests in PR 2
 

@@ -18,6 +18,17 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     text
 }
 
+/// `bytes` in lowercase hexadecimal into `out`, which must have two bytes
+/// for each of them: for a secret, which no growable buffer may hold.
+pub(crate) fn encode_hex_into(bytes: &[u8], out: &mut [u8]) {
+    assert_eq!(out.len(), 2 * bytes.len());
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    for (byte, [high, low]) in bytes.iter().zip(pairs) {
+        *high = DIGITS[usize::from(byte >> 4)];
+        *low = DIGITS[usize::from(byte & 0x0f)];
+    }
+}
+
 /// The value of one lowercase hexadecimal digit.
 fn digit(digit: u8) -> Option<u8> {
     match digit {

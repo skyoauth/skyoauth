@@ -2,8 +2,11 @@
 //! formats and exit codes are in `docs/proposals/operator-cli-artifacts.md`,
 //! the online commands in `docs/proposals/operator-cli-online.md`).
 //!
-//! Three commands offline:
+//! Four commands offline:
 //!
+//! - `keygen` makes a new recovery key pair: its key file (`--out`, mode
+//!   0600) and its public key file (`--public-out`), neither an existing
+//!   file, and prints its identity (Unix only);
 //! - `verify-challenge` reads a challenge artifact (the `issue_challenge`
 //!   reply line, verbatim), checks it with
 //!   [`parse_challenge`](skyoauth_operator::recovery::parse_challenge) and
@@ -179,6 +182,8 @@ use std::{
 };
 
 use args::Command;
+#[cfg(unix)]
+use skyoauth_operator::recovery::{RecoveryKeyAlgorithm, generate_key};
 use skyoauth_operator::remote::output;
 
 /// Every check passed (for `verify-challenge`, the replacement is
@@ -354,6 +359,19 @@ fn run(command: Command) -> Outcome {
         },
         Command::VerifyChallenge(flags) => cmd_verify_challenge::run(&flags),
         Command::Sign(flags) => cmd_sign::run(&flags),
+        #[cfg(unix)]
+        Command::Keygen(flags) => match keygen(&flags) {
+            Ok(output) => Outcome {
+                output,
+                result: Ok(()),
+            },
+            Err(failure) => failure.into(),
+        },
+        #[cfg(not(unix))]
+        Command::Keygen(_) => {
+            Failure::Usage("keygen needs a Unix system: the first release is Linux only".to_owned())
+                .into()
+        }
         Command::VerifyResponse(flags) => cmd_verify_response::run(&flags),
         #[cfg(unix)]
         Command::Bootstrap(flags) => cmd_bootstrap::run(&flags),
@@ -554,6 +572,11 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::Restore(_) => Some(
             "the restore committed, but its output cannot be written: run status --reconcile \
              restore",
+        ),
+        Command::Keygen(_) => Some(
+            "the key file and the public key file are complete, but the output cannot be \
+             written: verify-challenge prints the identity of a key once it is enrolled, or \
+             remove both files and run keygen again",
         ),
         Command::RemoteDecide(_) => Some(
             "the decision committed, but its output cannot be written: read the operation's \
@@ -840,6 +863,37 @@ const fn queued(command: &Command) -> Option<&'static str> {
 /// it.
 fn is_pending(output: &str) -> bool {
     output.starts_with("result: pending,") || output.ends_with(",\"result\":\"pending\"}\n")
+}
+
+/// `keygen`: a new pair's key file (mode 0600) and public key file (mode
+/// 0644), and the identity of the key, which alone is printed. Both outputs
+/// are checked to be absent before anything is drawn.
+#[cfg(unix)]
+fn keygen(flags: &args::Keygen) -> Result<String, Failure> {
+    const OUT: &str = "--out";
+    const PUBLIC_OUT: &str = "--public-out";
+    out_file::refuse_existing(OUT, &flags.out)?;
+    out_file::refuse_existing(PUBLIC_OUT, &flags.public_out)?;
+    let key = generate_key().map_err(|err| Failure::Refused(format!("keygen: {err}")))?;
+    out_file::write_key_files(
+        &out_file::KeyOutput {
+            flag: OUT,
+            path: &flags.out,
+            mode: 0o600,
+            bytes: key.key_file(),
+        },
+        &out_file::KeyOutput {
+            flag: PUBLIC_OUT,
+            path: &flags.public_out,
+            mode: 0o644,
+            bytes: key.public_file(),
+        },
+    )?;
+    Ok(format!(
+        "recovery_key_algorithm: {}\nrecovery_key_identity: {}\n",
+        RecoveryKeyAlgorithm::MlDsa87P384.name(),
+        key.identity()
+    ))
 }
 
 /// An online command on a platform without Unix sockets: parsed, then

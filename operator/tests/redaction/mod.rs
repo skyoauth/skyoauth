@@ -838,8 +838,8 @@ const BIN_SIGNING_FILE: &str = "cmd_sign.rs";
 /// The binary's file that reads the seed file.
 const BIN_SEED_FILE: &str = "seed_file.rs";
 
-/// The binary's file that writes `sign`'s `--out`, the one place in it
-/// that may open a file for writing.
+/// The binary's file that writes `sign`'s `--out` and `keygen`'s two
+/// files, the one place in it that may open a file for writing.
 const BIN_OUT_FILE: &str = "out_file.rs";
 
 /// The binary's files that may name a seed: the flag and its help
@@ -858,8 +858,10 @@ const BIN_SEED_NAMING_FILES: [&str; 4] = ["args.rs", "main.rs", BIN_SIGNING_FILE
 ///   only with `create_new(true)`: never `create(true)`, `truncate` or
 ///   `append`, so no existing file is overwritten, and synchronizes it
 ///   (`sync_all`, which no test can observe); no source writes a file
-///   otherwise (`fs::write`, `File::create`), creates a directory, removes
-///   or renames anything or changes a permission;
+///   otherwise (`fs::write`, `File::create`), creates a directory or renames
+///   anything; only [`BIN_OUT_FILE`] removes a file or changes a mode, each
+///   in one place (`keygen`'s: the mode of a file it has just created, and
+///   the removal of what a failed run created);
 /// - [`BIN_SEED_FILE`] derives nothing and formats nothing with `Debug`,
 ///   so the seed's bytes have no way into a message, and it checks the
 ///   path without following a link and the opened file again, as the same
@@ -929,9 +931,8 @@ fn the_binary_signs_and_writes_only_in_sign() {
                 "fs::write",
                 "File::create",
                 "create_dir",
-                "remove_",
+                "remove_dir",
                 "rename",
-                "set_permissions",
                 "env::var",
                 "env::set",
                 "env::current",
@@ -943,7 +944,7 @@ fn the_binary_signs_and_writes_only_in_sign() {
                 "dbg!",
             ];
             if name != BIN_OUT_FILE {
-                tokens.push("OpenOptions");
+                tokens.extend(["OpenOptions", "remove_", "set_permissions"]);
             }
             if name == BIN_SEED_FILE {
                 tokens.extend(["derive", ":?"]);
@@ -980,6 +981,17 @@ fn the_binary_signs_and_writes_only_in_sign() {
             );
             for token in [".create(true)", "truncate", "append"] {
                 assert!(!code.contains(token), "{token} in {}", path.display());
+            }
+            // The one mode change is on the file just created, the one
+            // removal is of a `keygen` output.
+            for token in [
+                "file.set_permissions(Permissions::from_mode(output.mode))",
+                "std::fs::remove_file(output.path)",
+            ] {
+                assert_eq!(code.matches(token).count(), 1, "{token}");
+            }
+            for token in ["set_permissions", "remove_"] {
+                assert_eq!(code.matches(token).count(), 1, "{token}");
             }
         }
     }

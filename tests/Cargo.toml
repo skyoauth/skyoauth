@@ -66,7 +66,8 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 # run alone. The edge goes from this package to the operator crate only:
 # `skyoauth-operator` keeps no dependency on `skyoauth-service`, not even
 # as a dev-dependency (its manifest), so it still builds and tests with no
-# server or database.
+# server or database. The `recovery_offline_db` example below reads a
+# hybrid pair's public key file with its parser (`parse_public_key_file`).
 skyoauth-operator = { path = "../operator" }
 # The admin TLS harness (`harness/admin_tls.rs`): a blocking `rustls` client
 # that presents the fixture leaves of `_tls/tls.test-key.json` to the admin

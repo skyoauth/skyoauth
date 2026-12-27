@@ -220,9 +220,11 @@
 //! the CLI cannot show, at library level on every platform,
 //! `demo::m1a_4_library`),
 //! `demo::m1a_5` (M1a-5, recovery: the built `skyoauth-operator` on the
-//! service's local socket and, offline, as the workstation that checks and
-//! signs the challenge, the restore and its replay refused; Linux on
-//! x86_64, aarch64 and riscv64 only), `demo::m1a_6` (M1a-6, fail closed, over the wire: a missing role,
+//! service's local socket and, offline, as the workstation that makes a
+//! recovery key with `keygen` and checks and signs the challenge, the
+//! restore and its replay refused; its recovery keys and `keygen` step are
+//! its child module `keys`, `tests/demo/m1a_5_keys.rs`; Linux on x86_64,
+//! aarch64 and riscv64 only), `demo::m1a_6` (M1a-6, fail closed, over the wire: a missing role,
 //! a certificate no operator holds, a chain the listener does not trust, a
 //! token or claim in place of a registered credential and a second
 //! bootstrap, each refused with nothing written; Linux on x86_64, aarch64

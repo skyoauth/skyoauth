@@ -155,7 +155,8 @@ use super::Failure;
 #[cfg(feature = "ed25519-recovery")]
 macro_rules! recovery_usage {
     () => {
-        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+        "  skyoauth-operator keygen --out FILE --public-out FILE            (Unix only)
+  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
       [--replacement-identity ID] [--trust-anchor REF]
       [--new-recovery-key HEX | --new-recovery-key-file FILE] [--now MICROS]
   skyoauth-operator sign --challenge FILE (--seed-file FILE | --key-file FILE)
@@ -187,7 +188,8 @@ macro_rules! recovery_usage {
 #[cfg(not(feature = "ed25519-recovery"))]
 macro_rules! recovery_usage {
     () => {
-        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+        "  skyoauth-operator keygen --out FILE --public-out FILE            (Unix only)
+  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
       [--replacement-identity ID] [--trust-anchor REF]
       [--new-recovery-key-file FILE] [--now MICROS]
   skyoauth-operator sign --challenge FILE --key-file FILE
@@ -545,6 +547,29 @@ Usage:
   CONN also takes [--key-source file|pkcs11], what holds the client's key:
   file (the default, --key) is the only one this release has, and pkcs11 is
   refused (exit 2) before any file is read, never replaced by the file.
+
+",
+    "keygen makes a new recovery key, the hybrid pair mldsa87+p384: its secret
+to --out, a key file (mode 0600), and its public key to --public-out, a
+public key file (mode 0644), and prints the key's recovery identity. Neither
+file may exist (exit 3, before anything is drawn); a file that cannot be
+created, written or synchronized is exit 3 too, and then neither file is
+left, unless the message says that one could not be removed. The key file is
+complete before the public key file is created. A key that cannot be
+generated, or fails its self-test, is exit 1, and no file is created. When
+both files are complete and neither standard output nor standard error can
+be written, the exit code is 5.
+
+A run that is killed (a signal, such as SIGXFSZ under a file-size limit,
+ulimit -f) removes nothing: it may leave the key file, and a partial public
+key file. Remove both and run keygen again.
+
+Run keygen as the user who will sign with the key file, and keep that file
+offline. keygen wipes the secret from its memory as a best effort only:
+copies the system makes (swap, a core dump, a hibernation image) are not
+covered. No access control list is set or read: on macOS an ACL inherited
+from the --out directory can let others read the key file whatever its mode
+shows, so remove the ACLs of that directory first.
 
 ",
     offline_help!(),
@@ -1749,7 +1774,8 @@ server, tenant assignment, action, checker, tenant, principal or service
 write: applied; an operator disable or a credential revocation: applied,
 or already so after stale_revision),
 or the help was printed; 1 refused
-(sign: also a seed file of at most 128 bytes that is not a seed; online:
+(keygen: the key cannot be generated or fails its self-test;
+sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
 anything is sent); 2 usage error; 3 a file, the clock or the output could
@@ -1780,6 +1806,8 @@ or service write: the write was not sent; a service grant write: the
 same), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
+For keygen, 5 means that both files are complete, but neither standard
+output nor standard error can be written.
 "
 );
 
@@ -1792,6 +1820,8 @@ pub enum Command {
     VerifyChallenge(VerifyChallenge),
     /// `sign`.
     Sign(Sign),
+    /// `keygen`.
+    Keygen(Keygen),
     /// `verify-response`.
     VerifyResponse(VerifyResponse),
     /// `bootstrap` (its flags are read on Unix only).
@@ -1938,6 +1968,16 @@ pub struct Sign {
     pub new_recovery_key: KeyInput,
     pub now: Option<i64>,
     pub out: PathBuf,
+}
+
+/// The flags of `keygen`.
+pub struct Keygen {
+    /// `--out`: the key file, secret.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub out: PathBuf,
+    /// `--public-out`: the public key file.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub public_out: PathBuf,
 }
 
 /// The flags of `verify-response`.
@@ -3100,6 +3140,7 @@ impl Command {
             | Self::VerifyChallenge(_)
             | Self::Sign(_)
             | Self::VerifyResponse(_)
+            | Self::Keygen(_)
             | Self::RemoteStatus(_)
             | Self::RemoteRead(_)
             | Self::RemoteDecide(_)
@@ -3127,6 +3168,9 @@ impl Command {
 const VERIFY_CHALLENGE: &str = "verify-challenge";
 const VERIFY_RESPONSE: &str = "verify-response";
 const SIGN: &str = "sign";
+const KEYGEN: &str = "keygen";
+const PUBLIC_OUT: &str = "--public-out";
+const KEYGEN_FLAGS: &[&str] = &[OUT, PUBLIC_OUT];
 const BOOTSTRAP: &str = "bootstrap";
 const ISSUE_CHALLENGE: &str = "issue-challenge";
 const PREVIEW: &str = "preview";
@@ -3420,6 +3464,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
                 challenge: given.required_path(CHALLENGE)?,
                 response: given.required_path(RESPONSE)?,
                 key: given.required_key_input(KEY, RECOVERY_KEY_FILE)?,
+            }))
+        }
+        Some(KEYGEN) => {
+            let Some(mut given) = Given::read(KEYGEN, KEYGEN_FLAGS, flags)? else {
+                return Ok(Command::Help);
+            };
+            Ok(Command::Keygen(Keygen {
+                out: given.required_path(OUT)?,
+                public_out: given.required_path(PUBLIC_OUT)?,
             }))
         }
         Some(SIGN) => {
