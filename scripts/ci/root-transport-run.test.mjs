@@ -2006,6 +2006,7 @@ describe('summarize', () => {
         'skyoauth-scenarios::pg tests/harness/recovery_key_fixture.rs harness::recovery_key_fixture::',
         'skyoauth-scenarios::pg tests/harness/recovery_signature_fixture.rs harness::recovery_signature_fixture::',
         'skyoauth-scenarios::pg tests/harness/remote_bounds_drift.rs harness::remote_bounds_drift::',
+        'skyoauth-scenarios::pg operator/tests/support/secret_scan.rs harness::secret_scan::',
         'skyoauth-scenarios::pg tests/harness/socket_path_fixture.rs harness::socket_path_fixture::',
         'skyoauth-scenarios::pg tests/harness/wire_errors.rs harness::wire_errors::',
         'skyoauth-scenarios::pg tests/harness/wire_fixture_keys.rs harness::wire_fixture_keys::',

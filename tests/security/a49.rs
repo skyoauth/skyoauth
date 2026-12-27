@@ -101,7 +101,6 @@
 
 use std::{
     collections::HashSet,
-    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -112,7 +111,7 @@ use skyoauth_service::{
         self, ActionCreate, AdminRequest, AdminWriteError, AssignmentCreate, Audited,
         CheckerCreate, PrincipalCreate, ResourceServerCreate, TenantCreate,
     },
-    ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
+    ids::{IdGenerator, IdKind, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
@@ -123,6 +122,9 @@ use skyoauth_service::{
     },
 };
 use sqlx::{Postgres, Transaction};
+
+use super::logged_ids::LoggedIds;
+use super::wire_fixture::spki_der;
 
 /// The identical operator label: the name of a workload principal in each
 /// tenant.
@@ -145,48 +147,6 @@ const T0: u64 = 1_790_000_000_000_000;
 
 fn at(micros: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_micros(T0 + micros)
-}
-
-/// The generator of every write here: [`SequentialIds`] with [`SEED`],
-/// recording each ID it gives with its kind.
-pub(super) struct LoggedIds {
-    inner: SequentialIds,
-    given: Mutex<Vec<(IdKind, String)>>,
-}
-
-impl LoggedIds {
-    fn new() -> Self {
-        Self {
-            inner: SequentialIds::with_seed(SEED),
-            given: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Every ID given so far, in order, with its kind.
-    pub(super) fn given(&self) -> Vec<(IdKind, String)> {
-        self.given.lock().unwrap().clone()
-    }
-
-    /// How many IDs of `kind` were given so far.
-    pub(super) fn count(&self, kind: IdKind) -> usize {
-        self.given().iter().filter(|(k, _)| *k == kind).count()
-    }
-
-    /// Whether `id` is an ID this generator gave for `kind`, compared byte
-    /// for byte.
-    pub(super) fn gave(&self, kind: IdKind, id: &str) -> bool {
-        self.given()
-            .iter()
-            .any(|(k, given)| *k == kind && given == id)
-    }
-}
-
-impl IdGenerator for LoggedIds {
-    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
-        let id = self.inner.new_id(kind)?;
-        self.given.lock().unwrap().push((kind, id.clone()));
-        Ok(id)
-    }
 }
 
 /// A bootstrapped instance, tenants A and B created through
@@ -316,7 +276,7 @@ pub(super) async fn fixture() -> Fixture {
     .await
     .unwrap();
     transaction.commit().await.unwrap();
-    let ids = LoggedIds::new();
+    let ids = LoggedIds::with_seed(SEED);
     let mut tenants = Vec::new();
     for (name, namespace) in [("Tenant A", "ns_a"), ("Tenant B", "ns_b")] {
         let request = AdminRequest {
@@ -420,20 +380,6 @@ pub(super) fn not_found<T: std::fmt::Debug>(result: Result<T, RegistryError>, wh
         matches!(result, Err(RegistryError::NotFound)),
         "{what}: {result:?}"
     );
-}
-
-/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed` (RFC 8410:
-/// the algorithm identifier with parameters absent, then the 32-byte key).
-fn ed25519_spki(seed: u8) -> Vec<u8> {
-    let mut der = vec![
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    der.extend_from_slice(
-        &SigningKey::from_bytes(&[seed; 32])
-            .verifying_key()
-            .to_bytes(),
-    );
-    der
 }
 
 /// The same label in two tenants: two principals with distinct generated
@@ -562,7 +508,7 @@ async fn a49_pos_every_created_object_takes_its_id_from_the_generator() {
     let checker = committed(&f.pool, async |tx| {
         let new = CheckerCreate {
             resource_server_id: server.row.id.clone(),
-            public_key_der: ed25519_spki(0x49),
+            public_key_der: spki_der(0x49),
             status: Status::Enabled,
         };
         admin::create_resource_server_checker(tx, &sec, &new).await

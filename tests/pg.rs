@@ -33,7 +33,7 @@
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
 //! and A49 wire tests, of `security::a32_binary_forged`, of
-//! `security::a65_served` (its SPKI encoder) and of `demo::m1a_6`,
+//! `security::a49` and `security::a65_served` (its SPKI encoder) and of `demo::m1a_6`,
 //! `demo::m1a_4`, `demo::m1a_1` and `demo::m1a_2`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
@@ -47,7 +47,13 @@
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. `security::rsa_fixture`
 //! (the unpadded base64url encoder and the RSA JWK builder) is a helper
-//! module of the A65 tests, here and in the `hermetic` target.
+//! module of the A65 tests, here and in the `hermetic` target, and
+//! `security::a05_keys` (the A05 key vectors and the builders of keys and
+//! sets) one of `security::a05` and `security::a05_wire` (its vectors
+//! only), here, and of `security::a05_hermetic` in the `hermetic` target.
+//! `security::logged_ids` (the `SequentialIds` generator that records each
+//! ID it gives with its kind) is a helper module of `security::a49` and
+//! `security::a49_services`.
 //! `security::tls_fixture`
 //! is a helper module of the A22, A32, A43, A48, A49, A53 and A65 tests over real mutual TLS
 //! (`security::a22_tls`, `security::binary_local_fixture`, `security::a22_tls_writes`,
@@ -118,8 +124,9 @@
 //! use the bodies and keys of `security::a05_wire`): the tenants, the
 //! seeded egress entry and keyset, the operators' workstations and the gate
 //! turned on through the binaries. None of them is a scenario.
-//! `security::a49_services` takes its fixture, generator and assertions
-//! from the scenario module `security::a49`, and
+//! `security::a49_services` takes its fixture (with its generator, a
+//! `security::logged_ids::LoggedIds`) and assertions from the scenario
+//! module `security::a49`, and
 //! `security::a49_services_probe` its stage from `security::a49_services`;
 //! `security::a49_workload_wire` builds its stage on the fixture of
 //! `security::a49_wire`, and `security::a49_workload_refs` and
@@ -182,7 +189,13 @@
 //! `_tls/tls.test-key.json` by entry name, a blocking `rustls` client at
 //! the fixture's clock, sockets with read and write timeouts, a
 //! hand-written HTTP/1.1 client and a leaf's credential identity, with
-//! tests that need no server and no database. Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
+//! tests that need no server and no database; `harness::secret_scan` is the
+//! `skyoauth-operator` tests' scan of bytes for secrets
+//! (`operator/tests/support/secret_scan.rs`, declared here by `#[path]`,
+//! one copy for both packages): the encodings of a secret it looks for and
+//! the secrets of an Ed25519 seed, a P-256 scalar, a compact JWS and a
+//! JWK's private members, with tests that pin them to published vectors
+//! (no database needed). Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
 //! (`tests/conformance/scenarios.toml`) does not list them.
 //!
 //! The `demo` layer (`tests/demo/`) holds the demo walk-through journeys
@@ -295,6 +308,8 @@ mod security {
     ))]
     #[path = "a05_binary_sources.rs"]
     mod a05_binary_sources;
+    #[path = "a05_keys.rs"]
+    mod a05_keys;
     #[path = "a05_wire.rs"]
     mod a05_wire;
     #[path = "a22.rs"]
@@ -789,6 +804,8 @@ mod security {
     ))]
     #[path = "local_fixture.rs"]
     pub(crate) mod local_fixture;
+    #[path = "logged_ids.rs"]
+    pub(crate) mod logged_ids;
     #[path = "rsa_fixture.rs"]
     mod rsa_fixture;
     #[path = "selection_fixture.rs"]
@@ -835,6 +852,10 @@ mod harness {
     mod recovery_signature_fixture;
     #[path = "remote_bounds_drift.rs"]
     mod remote_bounds_drift;
+    // The operator package's secret scan: one copy, shared with its
+    // `operator` and `recovery_offline` targets.
+    #[path = "../../operator/tests/support/secret_scan.rs"]
+    pub(crate) mod secret_scan;
     #[cfg(unix)]
     #[path = "socket_path_fixture.rs"]
     mod socket_path_fixture;
