@@ -331,6 +331,13 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "skyoauth_reject_delete",
                 DELETE,
             ),
+            // The issuer keys of 0013: disabled or retired, never deleted.
+            trigger(
+                "issuer_key_version",
+                "no_delete",
+                "skyoauth_reject_delete",
+                DELETE,
+            ),
             trigger("schema_info", "append_only", reject, UPDATE_OR_DELETE),
             trigger("audit_event", "append_only", reject, UPDATE_OR_DELETE),
             trigger(

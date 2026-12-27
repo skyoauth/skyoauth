@@ -3144,6 +3144,34 @@ proposal's picks are listed there under "D6b as implemented".
   tests of crash and resend, two forwarders and a digest mismatch belong to
   the test session.
 
+## What 0013 adds
+
+`issuer_key_version`, the public access-token signer's public-key metadata
+(tasks section 3, `IssuerKeyVersion`; ADR-002 item 3). M1a has the table
+only: the signer, the JWKS and the `/admin/v1/issuer-keys` routes that
+write it are later work, and the runtime role holds `SELECT` alone. The row
+holds public material and a reference to the signing key, never private key
+bytes.
+
+- **Fixed at insert** (`_immutable`): `kid`, `algorithm`, `public_key`,
+  `signing_key_reference`, `published_at`, `activate_after`, `valid_until`.
+  Only `signing_state`, `status` and `revision` change.
+- **Revision** (`_revision`): 1 at insert, then exactly one more on each
+  `UPDATE`.
+- **Never removed** (`_no_delete`, `_no_truncate`): a key is disabled or
+  retired, so its `kid` is not used again.
+- **Checks:** `activate_after` is not before `published_at`; `valid_until`,
+  when set, is after `activate_after`; `signing_state` is `active`,
+  `standby` or `retired`; `status` is `enabled` or `disabled`;
+  `public_key` is 1 to 8192 bytes; `kid` is at most 255 bytes, as the
+  other key columns are bounded.
+- **Left to the writing service:** which algorithm names are accepted, the
+  encoding of `public_key`, the minimum delay between `published_at` and
+  `activate_after`, how many keys may be `active`, the allowed transitions
+  of `signing_state` and `status`, and the audit events. The table does not
+  constrain those transitions yet (a `retired` row can be set `active`
+  again): decide them with the writer (M2).
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a

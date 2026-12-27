@@ -70,7 +70,8 @@ DECLARE
   "admin_role_binding":               {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "recovery_state":                   {"select": true,  "insert": true,  "delete": false, "update": ["recovery_public_key", "recovery_key_epoch", "revision"]},
   "administrative_operation":         {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "revoked_at", "revocation_operation_id", "outcome", "revision"]},
-  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []}
+  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []},
+  "issuer_key_version":               {"select": true,  "insert": false, "delete": false, "update": []}
 }
 $expected$;
     entry_table text;
