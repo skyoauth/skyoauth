@@ -232,7 +232,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   closes; a stop while the socket is being bound exits 0 without serving.
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
-  transaction mode. Waiting for the lock has no timeout yet (follow-up).
+  transaction mode. A `migrate` run waits at most 60 seconds for any one
+  lock (the runners' lock, or a table or row another session holds) and
+  then fails; run it again once that session is done.
   The supported way to put the runtime URL behind such a pooler is a
   pooler that tracks protocol-level named prepared statements (reportedly
   PgBouncer 1.21 or later with `max_prepared_statements` above 0; not
@@ -430,8 +432,9 @@ The configuration, its digest, its startup validation and the forwarder
 are implemented (`skyoauth_service::audit_sink`), and the server reads
 these variables after its start checks:
 
-- No variable set: one INFO line (`no audit sink is configured`), and the
-  server serves as before; no event is forwarded.
+- No variable set: one warning-level alert, `audit_sink.not_configured`
+  (`no audit sink is configured`), and the server serves as before; no event
+  is forwarded.
 - A partial or invalid configuration (below) never stops the server: it
   starts and serves as usual, forwards nothing, and raises
   `audit_sink.config_invalid` (error), naming the variable, never its

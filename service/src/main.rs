@@ -448,7 +448,8 @@ async fn serve() -> Result<(), String> {
     };
     let sink_task = match sink_config {
         Ok(None) => {
-            tracing::info!(
+            tracing::warn!(
+                alert = "audit_sink.not_configured",
                 "no audit sink is configured ({} is not set); audit events are not forwarded",
                 audit_sink::ENDPOINT_VAR
             );
