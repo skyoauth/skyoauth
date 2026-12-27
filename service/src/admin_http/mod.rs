@@ -1801,22 +1801,36 @@
 //! ```
 //!
 //! `events` are the actions of the audit events the write appended, in
-//! order, and `mode` comes from their outcomes; `acknowledgement_required`
-//! is whether `mode` is not `success`. Each change is an object as its
+//! order, and `mode` comes from their outcomes. `acknowledgement_required`
+//! is whether the write would be refused without `acknowledge_widening`:
+//! for the policy toggle the handler sets it from the request (turning
+//! `widening_second_approver` off, applied or pending); for every other
+//! write it is whether `mode` is not `success` (`pending` included). Each
+//! change is an object as its
 //! `GET` renders it, read on the write's transaction with that `GET`'s
 //! authorization: `before` first, then the write, then `after`. A create
 //! has `before` `null` and every member in `after`, a delete the reverse;
-//! an update shows only the members that differ (a set whole). An operator
+//! an update shows only the members that differ (a set whole). The members
+//! an object takes from rows its revision does not cover are carried from
+//! `before` into `after`, so never shown: a tenant's two policy mirrors,
+//! and the policy's `single_actor_mode`, `audit_sink_config_digest` and
+//! `audit_sink_validated_at` (written without a revision by `start`'s
+//! mirror and the sink forwarder's validation record). An operator
 //! enroll changes the operator and its credential, a service create the
 //! service principal and the service identity; a set addition or removal
 //! changes the set's owner. An ID the run generated is `null`, its place in
-//! `generated` as a dotted path. `not_shown` names what the objects do not
-//! render: a keyset version's `public_jwks`, a credential's
-//! `key_algorithm`. When the write applies, the `before` read must be of
-//! the revision the request expected (an operator's or credential's
-//! disable: of an enabled one), or the answer is 503 `auth_unavailable`
-//! with `Retry-After`; a refusal of the write is never replaced by one of
-//! the `before` read. The whole run is in a `dry_run` tracing span.
+//! `generated` as a dotted path. `not_shown` names the request members the
+//! write takes and no object renders: a keyset version create's
+//! `public_jwks`, and `public_key_der` of an operator enroll, a credential
+//! add, a checker create and a checker update that rotates the key. When
+//! the write applies, the `before` read must be of the row the write
+//! changed: of the revision the request expected (an operator's disable:
+//! of an enabled one; a credential's revocation: of one whose `revoked_at`
+//! is unset, the revocation's own check), or the answer is 503
+//! `auth_unavailable` with `Retry-After`, as it is when that read found no
+//! object and the write then did; a refusal of the write is never
+//! replaced by one of the `before` read. The whole run is in a `dry_run`
+//! tracing span.
 //!
 //! # Objects
 //!

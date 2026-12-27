@@ -140,18 +140,27 @@ impl Runner for Dry {
 /// ([`OperationBody`]), previewed. A write that never goes pending returns
 /// `()`, which is never previewed.
 pub(super) trait Previewed {
-    /// The preview of the pending operation, without the IDs in `ids`.
-    fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError>;
+    /// The preview of the pending operation, without the IDs in `ids`;
+    /// `acknowledgement_required` as [`PendingPreview`] shows it.
+    fn preview(
+        self,
+        ids: &[String],
+        acknowledgement_required: bool,
+    ) -> Result<PendingPreview, RegistryError>;
 }
 
 impl Previewed for OperationBody {
-    fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError> {
-        OperationBody::preview(self, ids)
+    fn preview(
+        self,
+        ids: &[String],
+        acknowledgement_required: bool,
+    ) -> Result<PendingPreview, RegistryError> {
+        OperationBody::preview(self, ids, acknowledgement_required)
     }
 }
 
 impl Previewed for () {
-    fn preview(self, _: &[String]) -> Result<PendingPreview, RegistryError> {
+    fn preview(self, _: &[String], _: bool) -> Result<PendingPreview, RegistryError> {
         Err(RegistryError::Other(sqlx::Error::Decode(
             "a write that never goes pending went pending".into(),
         )))
@@ -166,6 +175,11 @@ pub(super) struct Preview<O> {
     /// The members of the request that no answer shows (a keyset version's
     /// `public_jwks`), so the dry run cannot show them either.
     not_shown: &'static [&'static str],
+    /// Whether the write is refused without `acknowledge_widening`, where
+    /// the handler knows it from the request alone (a policy toggle:
+    /// exactly when it sets `false`). Otherwise the write needs it exactly
+    /// when it is widening: when its mode is not `success`.
+    acknowledgement_required: Option<bool>,
 }
 
 enum Rows<O> {
@@ -189,9 +203,13 @@ type Creates<O> = Box<dyn FnOnce(&O) -> Vec<Target> + Send>;
 enum Basis {
     /// The body's `expected_revision`.
     Revision(i64),
-    /// `status` `enabled`, for an object with no revision (an operator, a
-    /// credential) whose one change is its disable.
+    /// `status` `enabled`, for an operator, which has no revision and whose
+    /// one change is its disable (the disable's compare-and-set).
     Enabled,
+    /// `revoked_at` `null`, for a credential, which has no revision and
+    /// whose one change is its revocation (the revocation's compare-and-set,
+    /// whatever its `status`).
+    Unrevoked,
 }
 
 impl Basis {
@@ -201,6 +219,7 @@ impl Basis {
                 before.get("revision").and_then(Value::as_i64) == Some(*revision)
             }
             Self::Enabled => before.get("status").and_then(Value::as_str) == Some("enabled"),
+            Self::Unrevoked => before.get("revoked_at") == Some(&Value::Null),
         }
     }
 }
@@ -211,9 +230,16 @@ impl<O> Preview<O> {
         Self::changed(target, Basis::Revision(expected_revision), false)
     }
 
-    /// A disable of `target`, which has no revision and must be enabled.
+    /// A disable of `target`, an operator, which has no revision and must be
+    /// enabled.
     pub(super) fn disable(target: Target) -> Self {
         Self::changed(target, Basis::Enabled, false)
+    }
+
+    /// The revocation of `target`, a credential, which has no revision and
+    /// must be unrevoked.
+    pub(super) fn revoke(target: Target) -> Self {
+        Self::changed(target, Basis::Unrevoked, false)
     }
 
     /// The delete of `target` at `expected_revision`.
@@ -226,6 +252,7 @@ impl<O> Preview<O> {
         Self {
             rows: Rows::Created(Box::new(created)),
             not_shown: &[],
+            acknowledgement_required: None,
         }
     }
 
@@ -233,6 +260,15 @@ impl<O> Preview<O> {
     pub(super) fn not_shown(self, names: &'static [&'static str]) -> Self {
         Self {
             not_shown: names,
+            ..self
+        }
+    }
+
+    /// With `required`: whether the write is refused without
+    /// `acknowledge_widening`, whatever its mode.
+    pub(super) fn acknowledgement_required(self, required: bool) -> Self {
+        Self {
+            acknowledgement_required: Some(required),
             ..self
         }
     }
@@ -245,6 +281,7 @@ impl<O> Preview<O> {
                 deleted,
             },
             not_shown: &[],
+            acknowledgement_required: None,
         }
     }
 }
@@ -371,6 +408,14 @@ impl Target {
     fn mirrored(&self) -> &'static [&'static str] {
         match self {
             Self::Tenant { .. } => &["single_actor_mode", "widening_second_approver"],
+            // The policy's own row, but written without a revision by the
+            // start's mirror (`single_actor_mode`) and the sink forwarder's
+            // validation record (the other two); no toggle changes them.
+            Self::Policy => &[
+                "single_actor_mode",
+                "audit_sink_config_digest",
+                "audit_sink_validated_at",
+            ],
             _ => &[],
         }
     }
@@ -546,7 +591,14 @@ where
     for<'e> AdminHttpError: From<&'e E>,
 {
     let identity = input.public_identity;
-    let Preview { rows, not_shown } = preview;
+    let Preview {
+        rows,
+        not_shown,
+        acknowledgement_required,
+    } = preview;
+    // A write goes pending only through the gate, which a widening write
+    // passes acknowledged.
+    let pending_acknowledged = acknowledgement_required.unwrap_or(true);
     let changes = match rows {
         Rows::Changed {
             target,
@@ -559,11 +611,19 @@ where
             {
                 return Err(err);
             }
-            if let Err(operation) = written(transaction, input, call).await? {
-                before?;
-                return pending(operation, recorded);
+            let written = written(transaction, input, call).await?;
+            // The write found the object, so a `before` that did not was
+            // read before the object's create committed.
+            let before = before.map_err(|err| {
+                if err == AdminHttpError::NOT_FOUND {
+                    AdminHttpError::retry(ErrorCode::AuthUnavailable)
+                } else {
+                    err
+                }
+            })?;
+            if let Err(operation) = written {
+                return pending(operation, recorded, pending_acknowledged);
             }
-            let before = before?;
             if !basis.holds(&before) {
                 // Another write committed between the read and the write's
                 // lock: `before` is not what the write changed.
@@ -580,7 +640,7 @@ where
         Rows::Created(created) => {
             let object = match written(transaction, input, call).await? {
                 Ok(object) => object,
-                Err(operation) => return pending(operation, recorded),
+                Err(operation) => return pending(operation, recorded, pending_acknowledged),
             };
             let mut changes = Vec::new();
             for target in created(&object) {
@@ -611,7 +671,7 @@ where
     Ok(DryAnswer::Applied(AppliedPreview {
         dry_run: true,
         mode,
-        acknowledgement_required: mode != "success",
+        acknowledgement_required: acknowledgement_required.unwrap_or(mode != "success"),
         events: events.into_iter().map(|(action, _)| action).collect(),
         changes,
         not_shown,
@@ -648,9 +708,10 @@ where
 fn pending<P: Previewed>(
     operation: P,
     recorded: &Recorded<'_>,
+    acknowledgement_required: bool,
 ) -> Result<DryAnswer, AdminHttpError> {
     operation
-        .preview(&recorded.ids())
+        .preview(&recorded.ids(), acknowledgement_required)
         .map(DryAnswer::Pending)
         .map_err(|err| failed(&err))
 }
@@ -720,10 +781,13 @@ fn change(kind: &str, before: Option<Value>, after: Option<Value>) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::{Target, carried, change};
+    use super::{Basis, Target, carried, change};
 
+    /// A change leaves out the members its object shows from writes its
+    /// revision does not cover: a tenant's mirrors of the policy, and the
+    /// policy's own mirrored and sink members.
     #[test]
-    fn a_tenant_change_leaves_out_the_policys_members() {
+    fn a_change_leaves_out_the_mirrored_members() {
         let tenant = Target::Tenant {
             tenant: "ten_a".to_owned(),
         };
@@ -742,6 +806,39 @@ mod tests {
                 "after": {"revision": 2},
             })
         );
+
+        // The policy's members that the start's mirror and the sink
+        // forwarder write without a revision, changed between the two reads.
+        let before = json!({"instance_id": "inst_1", "widening_second_approver": false,
+            "single_actor_mode": false, "audit_sink_config_digest": null,
+            "audit_sink_validated_at": null, "revision": 1});
+        let after = json!({"instance_id": "inst_1", "widening_second_approver": true,
+            "single_actor_mode": true, "audit_sink_config_digest": "00ff",
+            "audit_sink_validated_at": 1_790_000_000_000_000_i64, "revision": 2});
+        let after = carried(Target::Policy.mirrored(), &before, after);
+        assert_eq!(
+            change("instance_security_policy", Some(before), Some(after)),
+            json!({
+                "kind": "instance_security_policy",
+                "id": "inst_1",
+                "before": {"widening_second_approver": false, "revision": 1},
+                "after": {"widening_second_approver": true, "revision": 2},
+            })
+        );
+    }
+
+    /// The basis of each object kind: its expected revision, an operator's
+    /// `enabled` status, a credential's unset `revoked_at` (whatever its
+    /// status: a disabled credential can still be revoked).
+    #[test]
+    fn a_basis_holds_only_for_the_row_the_write_checks() {
+        assert!(Basis::Revision(2).holds(&json!({"revision": 2})));
+        assert!(!Basis::Revision(2).holds(&json!({"revision": 3})));
+        assert!(Basis::Enabled.holds(&json!({"status": "enabled"})));
+        assert!(!Basis::Enabled.holds(&json!({"status": "disabled"})));
+        let unrevoked = json!({"status": "disabled", "revoked_at": null});
+        assert!(Basis::Unrevoked.holds(&unrevoked));
+        assert!(!Basis::Unrevoked.holds(&json!({"status": "disabled", "revoked_at": 1})));
     }
 
     #[test]

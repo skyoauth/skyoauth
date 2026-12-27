@@ -932,7 +932,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::admin_http::dry_run::{Dry, DryAnswer, run_dry_run};
+    use crate::admin_http::dry_run::{Dry, DryAnswer, Target, run_dry_run};
     use crate::admin_http::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
         BINDING_READ_ROUTES, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, ErrorCode, GRANT_READ_ROUTES,
@@ -1152,13 +1152,20 @@ mod tests {
 
     /// [`create_probe`]'s write as a dry run, with no object to read: the
     /// answer has no change, and the IDs the run generated. A transaction
-    /// that is not `READ COMMITTED` fails the `isolation` probe (409).
+    /// that is not `READ COMMITTED` fails the `isolation` probe (409). The
+    /// `shows-policy` probe shows the policy as the object it created, read
+    /// under the policy's `GET` authorization, which the probe's own write
+    /// does not check.
     async fn dry_probe(
         State(state): State<AdminState>,
         write: AdminWrite<ProbeBody, WRITE_BODY_LIMIT, Dry>,
     ) -> Result<DryAnswer, AdminHttpError> {
         let AdminWrite { peer, body, .. } = write;
-        let preview = Preview::create(|_: &ProbeObject| Vec::new());
+        let preview = if body.name == "shows-policy" {
+            Preview::create(|_: &ProbeObject| vec![Target::Policy])
+        } else {
+            Preview::create(|_: &ProbeObject| Vec::new())
+        };
         run_dry_run(
             &state,
             &peer,
@@ -2801,6 +2808,50 @@ mod tests {
             assert_eq!(count, 0);
             let (status, _, _) = create(&state, KEY, "after").await;
             assert_eq!(status, StatusCode::CREATED);
+            db.drop().await;
+        }
+
+        /// A dry run shows an object only to a caller its `GET` route
+        /// authorizes, whatever the write authorized: the `shows-policy`
+        /// probe, which needs no role, shows the policy, an instance
+        /// `security_admin`'s read. Without the binding it is that read's
+        /// 403, and nothing is kept; with it, the policy.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_dry_run_shows_only_what_the_caller_may_read() {
+            let db = Db::create().await;
+            let state = state_of(&db);
+            sqlx::raw_sql(
+                "INSERT INTO instance_security_policy \
+                   (instance_id, widening_second_approver, single_actor_mode) \
+                   VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', true, false)",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let body = r#"{"name":"shows-policy","expected_revision":0}"#;
+
+            let (status, _, answer) = send(&state, KEY, Method::POST, DRY_PROBES, body).await;
+            assert_eq!(
+                (status, answer),
+                (StatusCode::FORBIDDEN, error("forbidden"))
+            );
+            assert_eq!(rows(db.pool(), "shows-policy").await, 0);
+
+            sqlx::raw_sql(
+                "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+                   VALUES ('rb_probe', 'adm_probe', 'security_admin', NULL, 'enabled')",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let (status, _, answer) = send(&state, KEY, Method::POST, DRY_PROBES, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let change = &answer["changes"][0];
+            assert_eq!(change["kind"], "instance_security_policy");
+            assert_eq!(change["before"], serde_json::Value::Null);
+            assert_eq!(change["after"]["widening_second_approver"], true);
+            assert_eq!(rows(db.pool(), "shows-policy").await, 0);
             db.drop().await;
         }
 

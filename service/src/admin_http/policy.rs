@@ -75,7 +75,9 @@ pub(super) async fn toggle<R: Runner>(
 ) -> Result<R::Answer<PolicyObject, OperationBody>, AdminHttpError> {
     let AdminWrite { peer, body, .. } = write;
     let kinds = [IdKind::AdministrativeOperation, IdKind::AuditEvent];
-    let preview = Preview::update(Target::Policy, body.expected_revision);
+    // Only setting `false` needs the acknowledgement, applied or pending.
+    let preview = Preview::update(Target::Policy, body.expected_revision)
+        .acknowledgement_required(!body.widening_second_approver);
     R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [operation_id, event_id] = &call.ids;

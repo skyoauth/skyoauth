@@ -233,7 +233,8 @@ pub(super) async fn enroll<R: Runner>(
 ) -> Result<R::Answer<EnrolledObject, OperationBody>, AdminHttpError> {
     let AdminWrite { peer, body, .. } = write;
     let (key, acknowledge_widening) = body.into_key();
-    // The key's algorithm, which the credential's row keeps, is in no read.
+    // The key itself is in no read (the credential shows its fingerprint,
+    // and its algorithm, which the row keeps, nowhere).
     let preview = Preview::create(|enrolled: &EnrolledObject| {
         let (admin, credential) = enrolled.ids();
         vec![
@@ -246,7 +247,7 @@ pub(super) async fn enroll<R: Runner>(
             },
         ]
     })
-    .not_shown(&["key_algorithm"]);
+    .not_shown(&["public_key_der"]);
     R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
@@ -305,7 +306,7 @@ pub(super) async fn add_credential<R: Runner>(
             credential: credential.id().to_owned(),
         }]
     })
-    .not_shown(&["key_algorithm"]);
+    .not_shown(&["public_key_der"]);
     R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
@@ -375,7 +376,7 @@ pub(super) async fn revoke<R: Runner>(
     let AdminWrite { peer, .. } = write;
     let Path((admin_id, credential_id)) = parameter(path)?;
     no_nul([admin_id.as_str(), credential_id.as_str()])?;
-    let preview = Preview::disable(Target::Credential {
+    let preview = Preview::revoke(Target::Credential {
         admin: admin_id.clone(),
         credential: credential_id.clone(),
     });
