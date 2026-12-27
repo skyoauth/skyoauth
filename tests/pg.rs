@@ -603,6 +603,8 @@ mod security {
     mod a49_wire;
     #[path = "a49_workload_instance.rs"]
     mod a49_workload_instance;
+    #[path = "a49_workload_labels.rs"]
+    mod a49_workload_labels;
     #[path = "a49_workload_refs.rs"]
     mod a49_workload_refs;
     #[path = "a49_workload_wire.rs"]

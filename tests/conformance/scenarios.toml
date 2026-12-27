@@ -94,8 +94,8 @@ envs = ["pg"]
 harness = ["PG", "UC"]
 owners = ["T11.3", "T11.6", "T11.9", "T13.8", "T24.2"]
 note = "The signature algorithm policy's refusal of a re-enable under a narrowed set is A65's (`tests/security/a65.rs`)."
-positive = "old and new keys valid in the overlap, with parent/source/binding/grant IDs unchanged"
-negative = "each key outside its window"
+positive = "parent/source/binding/grant IDs unchanged across an overlapping rotation; M2 adds old and new keys valid in the overlap"
+negative = "each key outside its window (M2)"
 matrix_sha256 = "6696cc6b4667526db2eac6068e43c2d5a887700924c91acf93c425950af442a2"
 
 [[scenario.stage]]
@@ -145,7 +145,7 @@ harness = ["UC", "FX"]
 owners = ["T11.2", "T11.3", "T11.5", "T11.8", "T24.3", "T52.1"]
 note = "The signature algorithm policy's refusals at keyset upload and trust source writes are A65's (`tests/security/a65.rs`)."
 positive = "public-only JWK"
-negative = "private members, jku, x5u, embedded jwk, unsafe key URL; a `discovery_url` or `token_review_endpoint` with no enabled matching egress allowlist entry rejected on create or change, a discovered `jwks_uri` with no enabled `jwks` entry not fetched, no new discovery or JWKS fetch through a disabled entry (IR-152); M2 adds disallowed issuer/alg, conflicting kid across a fetched issuer keyset's versions (verifier, T24.3; the upload-time kid check at create and enable is A04's, T11.3), cross-tenant keyset"
+negative = "upload with private members, `jku`, `x5u` or an embedded `jwk`; a `discovery_url` or `token_review_endpoint` with no enabled matching egress allowlist entry rejected on create or change (IR-152); M2 adds token-header `jku`, `x5u` and embedded `jwk`, unsafe key URL, a discovered `jwks_uri` with no enabled `jwks` entry not fetched, no new discovery or JWKS fetch through a disabled entry, disallowed issuer/alg, conflicting kid across a fetched issuer keyset's versions (verifier, T24.3; the upload-time kid check at create and enable is A04's, T11.3), cross-tenant keyset"
 matrix_sha256 = "38d5da59b73f237d10ec57d4518aa8ab0522c6bbf67c5abb4affab307d9e1dc8"
 
 [[scenario.stage]]
@@ -1585,6 +1585,8 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_revoked_credential_or_disabled_identity_of_a_tenant_admin_is_the_401_of_no_peer",
   "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_disabled_binding_of_a_tenant_admin_is_the_403_of_no_tenant_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_binding_on_a_disabled_tenant_is_the_403_of_no_binding_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_labels::a49_pos_identical_labels_over_the_routes_get_distinct_generated_ids",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_labels::a49_neg_a_create_that_names_its_own_id_is_refused",
 ]
 
 [[scenario.stage]]
@@ -1721,8 +1723,8 @@ layers = ["conformance", "integration"]
 envs = ["pg", "envoy-k3s"]
 harness = ["TRm with token-file swap (PR)", "K3 kubelet rotation (nightly)"]
 owners = ["T10.5", "T11.11", "T13.8", "T21.6", "T23.1", "T23.5", "T23.6"]
-positive = "reusable enrollment/import of a TokenReview/projected source accepted (M1a); renews with the same token, then with the rotated token (M2)"
-negative = "single_use enrollment/import on a TokenReview/projected source"
+positive = "reusable enrollment of a TokenReview/projected source accepted (M1a); reusable import accepted, and renews with the same token, then with the rotated token (M2)"
+negative = "single_use enrollment on a TokenReview/projected source; single_use import (M2)"
 matrix_sha256 = "ccb6b97d5650f0cf6392ecccfc8ba44cc76c77f21283f86115b6335d30f478e3"
 
 [[scenario.stage]]
@@ -1745,7 +1747,7 @@ tests = [
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "renewal, and single_use rejection at import"
+scope = "renewal, reusable import, and single_use rejection at import"
 legs = ["scenarios-pg/x86_64", "scenarios-envoy-k3s/x86_64", "scenarios-envoy-k3s-nightly"]
 status = "planned"
 tests = []
