@@ -25,7 +25,8 @@
 //!   `ed25519`, on a database without a recovery state: a valid key passes
 //!   the checks and the issue is then refused as
 //!   [`ChallengeError::NotIssuable`], text that is not lowercase
-//!   hexadecimal digits in pairs is refused with [`PLAN_NOT_HEX`], and any
+//!   hexadecimal digits in pairs is refused with the fixture's
+//!   `service_plan_messages.not_hex`, and any
 //!   other with [`PLAN_KEY_REFUSED`].
 //!
 //! They need `SKYOAUTH_IT_DATABASE_URL`, like every test of the `pg`
@@ -46,10 +47,6 @@ use skyoauth_service::persistence::registry::{
 /// The bootstrap's refusal of a recovery key that is not a valid key of
 /// its algorithm, whatever the fixture's class.
 const KEY_REFUSED: &str = "recovery public key is not a valid key of its algorithm";
-
-/// The issue's refusal of a plan's new key that is not lowercase
-/// hexadecimal digits in pairs.
-const PLAN_NOT_HEX: &str = "plan new_recovery_public_key is not lowercase hexadecimal digits";
 
 /// The issue's refusal of a plan's new key, in hexadecimal, that is not a
 /// valid key of its algorithm, whatever the fixture's class.
@@ -214,7 +211,7 @@ async fn key_text_cases_through_issue_recovery_challenge() {
                 if !(key.len().is_multiple_of(2)
                     && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) =>
             {
-                PLAN_NOT_HEX
+                text(&fixture["service_plan_messages"], "not_hex")
             }
             _ => PLAN_KEY_REFUSED,
         };
