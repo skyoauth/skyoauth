@@ -88,9 +88,7 @@
 //! refusals (the A48 and service tests), the short disable (no replay mode
 //! in its body) and the operator client (`skyoauth-operator`).
 //!
-//! **A54 partial: no claim.** Registered (by the test session) on A54's
-//! planned M1a stage, with `a54`'s, these count for nothing until it says
-//! otherwise.
+//! **Evidence for A54's `implemented` M1a stage, as [`super::a54`] is.**
 
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};

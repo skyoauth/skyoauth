@@ -54,8 +54,7 @@
 //! 403 of no binding); each at the next request of the open connection and
 //! on a fresh one, equal to the oneshot answer, the other readers unaffected.
 //!
-//! **A49 partial: no claim.** Like the wire tests, these count for nothing
-//! on A49's planned M1a stage until the registry says otherwise.
+//! **Evidence for A49's `implemented` M1a stage, as the wire tests are.**
 
 use std::collections::BTreeSet;
 

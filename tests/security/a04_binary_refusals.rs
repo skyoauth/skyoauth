@@ -62,7 +62,7 @@
 //! (`tenant_disabled`) and the signature algorithm policy's refusals
 //! (A65) are not here.
 //!
-//! **A04 partial: no claim**, as [`super::a04_binary`].
+//! **Evidence for A04's M1a stage**, as [`super::a04_binary`].
 
 use serde_json::Value;
 
