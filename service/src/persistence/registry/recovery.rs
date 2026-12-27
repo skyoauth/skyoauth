@@ -595,6 +595,7 @@ use crate::algorithm_enforcement::{
     ADMIN_CREDENTIAL_FLAGGED, Refused, check_new_use, flagged_use_id, warn_flagged,
 };
 use crate::algorithm_policy::AlgorithmPolicy;
+use crate::identity::{Ed25519PointError, ed25519_point};
 use crate::operation::{DigestEnvelope, NotCanonical};
 
 /// The TTL of a challenge when the caller has no other: 5 minutes (LT-107;
@@ -1503,22 +1504,17 @@ pub(super) fn bounded(value: &str) -> bool {
 /// The recovery key in `bytes`, if it passes the checks of the module
 /// docs, "Keys": 32 bytes, a point, canonically encoded, not of small
 /// order. Otherwise the fixed message of the first check it fails. Shared
-/// with [`bootstrap_instance`](super::bootstrap_instance), with
+/// with [`bootstrap_instance`](super::bootstrap_instance) and with
 /// `crate::local_transport`, which checks a request's key before it calls
-/// the registry, and with [`crate::identity`], whose Ed25519 key check of an
-/// mTLS key it is.
+/// the registry. The point checks are
+/// [`ed25519_point`](crate::identity::ed25519_point)'s.
 pub(crate) fn recovery_key(bytes: &[u8]) -> Result<VerifyingKey, &'static str> {
     let bytes: &[u8; RECOVERY_PUBLIC_KEY_LENGTH] = bytes.try_into().map_err(|_| KEY_LENGTH)?;
-    // ZIP-215 decoding: accepts a `y` at or above the field prime and a
-    // negative zero `x`, so the re-encoding below is the canonical check.
-    let key = VerifyingKey::from_bytes(bytes).map_err(|_| KEY_UNDECODABLE)?;
-    if key.to_edwards().compress().as_bytes() != bytes {
-        return Err(KEY_NOT_CANONICAL);
-    }
-    if key.is_weak() {
-        return Err(KEY_SMALL_ORDER);
-    }
-    Ok(key)
+    ed25519_point(bytes).map_err(|err| match err {
+        Ed25519PointError::Undecodable => KEY_UNDECODABLE,
+        Ed25519PointError::NotCanonical => KEY_NOT_CANONICAL,
+        Ed25519PointError::SmallOrder => KEY_SMALL_ORDER,
+    })
 }
 
 /// Whether `signature` verifies over `message` with the recovery key
