@@ -1,7 +1,7 @@
 {
   "fixture_version": 1,
   "kind": "recovery_key_file",
-  "description": "The pair's key file and public key file (docs/proposals/recovery-hybrid-key.md, sections 1 and 8). content is the file's exact bytes and public_key the 2695-byte public encoding, both in lowercase hexadecimal. key_file_cases go to parse_key_file and public_key_file_cases to parse_public_key_file; expected is valid (with the public key and identity of the pair) or the refusal, with its Display text in messages; key:<name> is a public key refusal inside a well-laid-out public key file, whose own message is public_key.key and whose source is the pair refusal of that name in pair_key.v1.json. The 256- and 257-byte cases are for the parser; the binary's bounded read of a longer file is not tested here. The secrets are TEST-ONLY (a and b are those of recovery_pair.test-key.json). The public keys were computed outside the build (Python cryptography on OpenSSL 4.0.2).",
+  "description": "The pair's key file and public key file (docs/proposals/recovery-hybrid-key.md, sections 1 and 8). content is the file's exact bytes and public_key the 2695-byte public encoding, both in lowercase hexadecimal. key_file_cases go to parse_key_file and public_key_file_cases to parse_public_key_file; expected is valid (with the public key and identity of the pair) or the refusal, with its Display text in messages; key:<name> is a public key refusal inside a well-laid-out public key file, whose own message is public_key.key and whose source is the pair refusal of that name in pair_key.v1.json. The 256- and 257-byte cases are for the parser; the binary's bounded read of a longer file is not tested here. The secrets are TEST-ONLY (a to d of recovery_pair.test-key.json: valid_a, valid_b, valid_zero_seed_scalar_n_minus_1 is c and valid_all_ff_seed_scalar_1 is d). The public keys were computed outside the build (Python cryptography on OpenSSL 4.0.2).",
   "messages": {
     "key_file": {
       "unknown_version": "unknown key file version",
@@ -180,12 +180,12 @@
     {
       "case": "crlf_throughout",
       "content": "736b796f617574682d7265636f766572792d6b65792d7631206d6c64736138372b703338340d0a393165623939643739393031653434343938363634383438323363376639353434613161323132643265323539306131643037393464303034333436313639310d0a6666623864623565653464383666376230356338646662623837303536653936616431346430326164383062373761316634396265373433653434613032336533376234346536356435306432313735643865316337656364333563613935650d0a",
-      "expected": "unknown_version"
+      "expected": "not_recovery_key"
     },
     {
       "case": "header_trailing_space",
       "content": "736b796f617574682d7265636f766572792d6b65792d7631206d6c64736138372b70333834200a393165623939643739393031653434343938363634383438323363376639353434613161323132643265323539306131643037393464303034333436313639310a6666623864623565653464383666376230356338646662623837303536653936616431346430326164383062373761316634396265373433653434613032336533376234346536356435306432313735643865316337656364333563613935650a",
-      "expected": "unknown_version"
+      "expected": "not_recovery_key"
     },
     {
       "case": "version_prefix_alone",
