@@ -155,7 +155,8 @@ use super::Failure;
 #[cfg(feature = "ed25519-recovery")]
 macro_rules! recovery_usage {
     () => {
-        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+        "  skyoauth-operator keygen --out FILE --public-out FILE            (Unix only)
+  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
       [--replacement-identity ID] [--trust-anchor REF]
       [--new-recovery-key HEX | --new-recovery-key-file FILE] [--now MICROS]
   skyoauth-operator sign --challenge FILE (--seed-file FILE | --key-file FILE)
@@ -187,7 +188,8 @@ macro_rules! recovery_usage {
 #[cfg(not(feature = "ed25519-recovery"))]
 macro_rules! recovery_usage {
     () => {
-        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+        "  skyoauth-operator keygen --out FILE --public-out FILE            (Unix only)
+  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
       [--replacement-identity ID] [--trust-anchor REF]
       [--new-recovery-key-file FILE] [--now MICROS]
   skyoauth-operator sign --challenge FILE --key-file FILE
@@ -545,6 +547,15 @@ Usage:
   CONN also takes [--key-source file|pkcs11], what holds the client's key:
   file (the default, --key) is the only one this release has, and pkcs11 is
   refused (exit 2) before any file is read, never replaced by the file.
+
+",
+    "keygen makes a new recovery key, the hybrid pair mldsa87+p384: its secret
+to --out, a key file (mode 0600), and its public key to --public-out, a
+public key file (mode 0644), and prints the key's recovery identity. Neither
+file may exist (exit 3, before anything is drawn); a file that cannot be
+created, written or synchronized is exit 3 too, and then neither file is
+left, unless the message says that one could not be removed. The key file is
+complete before the public key file is created. Keep the key file offline.
 
 ",
     offline_help!(),
@@ -1792,6 +1803,8 @@ pub enum Command {
     VerifyChallenge(VerifyChallenge),
     /// `sign`.
     Sign(Sign),
+    /// `keygen`.
+    Keygen(Keygen),
     /// `verify-response`.
     VerifyResponse(VerifyResponse),
     /// `bootstrap` (its flags are read on Unix only).
@@ -1938,6 +1951,16 @@ pub struct Sign {
     pub new_recovery_key: KeyInput,
     pub now: Option<i64>,
     pub out: PathBuf,
+}
+
+/// The flags of `keygen`.
+pub struct Keygen {
+    /// `--out`: the key file, secret.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub out: PathBuf,
+    /// `--public-out`: the public key file.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub public_out: PathBuf,
 }
 
 /// The flags of `verify-response`.
@@ -3100,6 +3123,7 @@ impl Command {
             | Self::VerifyChallenge(_)
             | Self::Sign(_)
             | Self::VerifyResponse(_)
+            | Self::Keygen(_)
             | Self::RemoteStatus(_)
             | Self::RemoteRead(_)
             | Self::RemoteDecide(_)
@@ -3127,6 +3151,9 @@ impl Command {
 const VERIFY_CHALLENGE: &str = "verify-challenge";
 const VERIFY_RESPONSE: &str = "verify-response";
 const SIGN: &str = "sign";
+const KEYGEN: &str = "keygen";
+const PUBLIC_OUT: &str = "--public-out";
+const KEYGEN_FLAGS: &[&str] = &[OUT, PUBLIC_OUT];
 const BOOTSTRAP: &str = "bootstrap";
 const ISSUE_CHALLENGE: &str = "issue-challenge";
 const PREVIEW: &str = "preview";
@@ -3420,6 +3447,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
                 challenge: given.required_path(CHALLENGE)?,
                 response: given.required_path(RESPONSE)?,
                 key: given.required_key_input(KEY, RECOVERY_KEY_FILE)?,
+            }))
+        }
+        Some(KEYGEN) => {
+            let Some(mut given) = Given::read(KEYGEN, KEYGEN_FLAGS, flags)? else {
+                return Ok(Command::Help);
+            };
+            Ok(Command::Keygen(Keygen {
+                out: given.required_path(OUT)?,
+                public_out: given.required_path(PUBLIC_OUT)?,
             }))
         }
         Some(SIGN) => {

@@ -128,11 +128,12 @@
 //! The prefix of `M` separates the two formats: each parser refuses the
 //! other's `M`.
 //!
-//! No I/O or clock is used: the time is the caller's. The one random
-//! source is the [`PairSigner`]'s: both halves sign with hedged
-//! randomness drawn by `aws-lc-rs` from the operating system (the owner's
-//! exception for the recovery signer, 2026-12-12); everything else,
-//! Ed25519 signing included, is deterministic.
+//! No I/O or clock is used: the time is the caller's. Randomness, drawn by
+//! `aws-lc-rs` from the operating system, is used in two places: the
+//! [`PairSigner`], both halves of which sign hedged (the owner's exception
+//! for the recovery signer, 2026-12-12), and [`generate_key`], which makes a
+//! new pair (`keygen`, ruled 2026-12-19); everything else, Ed25519 signing
+//! included, is deterministic.
 
 pub(crate) mod canonical;
 mod challenge;
@@ -155,7 +156,10 @@ pub use challenge_v2::{
     check_challenge_v2, parse_challenge_v2,
 };
 pub use key::{KeyError, RecoveryPublicKey};
-pub use key_file::{KeyTextError, PublicKeyTextError, parse_key_file, parse_public_key_file};
+pub use key_file::{
+    GeneratedKey, KeyTextError, KeygenError, PublicKeyTextError, generate_key, parse_key_file,
+    parse_public_key_file,
+};
 pub use pair::{
     PairKeyError, PairPublicKey, PairVerifyError, RecoveryKeyAlgorithm, recovery_key_identity,
     verify_pair_signature,

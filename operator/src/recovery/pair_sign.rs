@@ -5,8 +5,9 @@
 //! [`sign_challenge_v2`](super::sign_challenge_v2) alone makes, so no
 //! caller has it sign other bytes; and by its type never a
 //! [`SigningRequest`](super::SigningRequest), so never a challenge of the
-//! format v1, whose `M` names no algorithm and no signing key. No command
-//! uses it yet: signing with the pair is PR 2 of the proposal.
+//! format v1, whose `M` names no algorithm and no signing key. The one other
+//! message it signs is `keygen`'s fixed self-test, whose signature is
+//! verified and discarded.
 
 use std::fmt;
 
@@ -25,7 +26,12 @@ use super::{
     P384_SCALAR_LENGTH, P384_SIGNATURE_LENGTH, PAIR_SIGNATURE_LENGTH, PairKeyError, PairPublicKey,
     SignerError, SigningRequestV2,
     pair::{encode_public_key, encode_signature},
+    verify_pair_signature,
 };
+
+/// What [`PairSigner::self_test`] signs: a label that is never a prefix of
+/// `M`, so the signature is worthless to anyone.
+const SELF_TEST_MESSAGE: &[u8] = b"skyoauth.recovery_keygen_self_test.v1\n";
 
 /// Why [`PairSigner::from_seeds`] made no signer. Carries no byte of
 /// either secret: `Debug` names the variant only, `Display` is fixed text.
@@ -195,7 +201,23 @@ impl PairSigner {
         &self,
         request: &SigningRequestV2<'_>,
     ) -> Result<[u8; PAIR_SIGNATURE_LENGTH], SignerError> {
-        let message = request.message();
+        self.sign_message(request.message())
+    }
+
+    /// Signs [`SELF_TEST_MESSAGE`] and verifies it with this pair's public
+    /// key; the signature goes nowhere.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError::Failed`] when the provider does not sign, or the
+    /// signature does not verify.
+    pub(super) fn self_test(&self) -> Result<(), SignerError> {
+        let signature = self.sign_message(SELF_TEST_MESSAGE)?;
+        verify_pair_signature(&self.public_key, SELF_TEST_MESSAGE, &signature)
+            .map_err(|_| SignerError::Failed)
+    }
+
+    fn sign_message(&self, message: &[u8]) -> Result<[u8; PAIR_SIGNATURE_LENGTH], SignerError> {
         let mut mldsa = [0_u8; MLDSA87_SIGNATURE_LENGTH];
         let length = self
             .mldsa

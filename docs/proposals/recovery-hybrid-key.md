@@ -1268,6 +1268,15 @@ bump). Beyond it, PR 1a asks the lead for:
 
 Nothing else in PR 1a changes a contract, a schema, a wire or a binary.
 
+**PR 3 as built** (2026-12-27): `keygen` is as section 5 says, its
+generation and self-test in the library (`generate_key`) and its files in
+the binary's `out_file.rs` (no new binary file). `O_EXCL` with `O_CREAT`
+refuses a symbolic link by itself, so no `O_NOFOLLOW` flag is passed.
+The binary's source check now allows one mode change and one removal, both
+in `out_file.rs`. The contracts of section 5 were amended with PR 2; this
+PR amends the artifacts and online commands proposals. The public API
+contract's workstation row needs no change.
+
 ### Protected tests in PR 2
 
 Revised 2026-12-19 (the lead's finding that PR 2 as first written left
