@@ -951,42 +951,42 @@ admin/workload.rs | pub async fn remove_service_grant_resource_server( | remove_
 admin/workload.rs | use crate::persistence::registry::{ | append_audit_event | 1
 admin_http/resource_servers.rs | use crate::admin::{ | create_resource_server | 1
 admin_http/resource_servers.rs | use crate::admin::{ | update_resource_server | 1
-admin_http/resource_servers.rs | pub(super) async fn create( | create_resource_server | 1
-admin_http/resource_servers.rs | pub(super) async fn update( | update_resource_server | 1
+admin_http/resource_servers.rs | pub(super) async fn create<R: Runner>( | create_resource_server | 1
+admin_http/resource_servers.rs | pub(super) async fn update<R: Runner>( | update_resource_server | 1
 admin_http/assignments.rs | use crate::admin::{ | create_audience_tenant_assignment | 1
 admin_http/assignments.rs | use crate::admin::{ | update_audience_tenant_assignment | 1
-admin_http/assignments.rs | pub(super) async fn create( | create_audience_tenant_assignment | 1
-admin_http/assignments.rs | pub(super) async fn update( | update_audience_tenant_assignment | 1
+admin_http/assignments.rs | pub(super) async fn create<R: Runner>( | create_audience_tenant_assignment | 1
+admin_http/assignments.rs | pub(super) async fn update<R: Runner>( | update_audience_tenant_assignment | 1
 admin_http/actions.rs | use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action}; | create_resource_action | 1
 admin_http/actions.rs | use crate::admin::{ActionCreate, AdminWriteError, create_resource_action, update_resource_action}; | update_resource_action | 1
-admin_http/actions.rs | pub(super) async fn create( | create_resource_action | 1
-admin_http/actions.rs | pub(super) async fn update( | update_resource_action | 1
+admin_http/actions.rs | pub(super) async fn create<R: Runner>( | create_resource_action | 1
+admin_http/actions.rs | pub(super) async fn update<R: Runner>( | update_resource_action | 1
 admin_http/checkers.rs | use crate::admin::{ | add_resource_server_checker_tenant | 1
 admin_http/checkers.rs | use crate::admin::{ | create_resource_server_checker | 1
 admin_http/checkers.rs | use crate::admin::{ | remove_resource_server_checker_tenant | 1
 admin_http/checkers.rs | use crate::admin::{ | update_resource_server_checker | 1
-admin_http/checkers.rs | pub(super) async fn create( | create_resource_server_checker | 1
-admin_http/checkers.rs | pub(super) async fn update( | update_resource_server_checker | 1
-admin_http/checkers.rs | pub(super) async fn add_tenant( | add_resource_server_checker_tenant | 1
-admin_http/checkers.rs | pub(super) async fn remove_tenant( | remove_resource_server_checker_tenant | 1
+admin_http/checkers.rs | pub(super) async fn create<R: Runner>( | create_resource_server_checker | 1
+admin_http/checkers.rs | pub(super) async fn update<R: Runner>( | update_resource_server_checker | 1
+admin_http/checkers.rs | pub(super) async fn add_tenant<R: Runner>( | add_resource_server_checker_tenant | 1
+admin_http/checkers.rs | pub(super) async fn remove_tenant<R: Runner>( | remove_resource_server_checker_tenant | 1
 admin_http/tenants.rs | use crate::admin::{ | create_tenant | 1
 admin_http/tenants.rs | use crate::admin::{ | update_tenant | 1
-admin_http/tenants.rs | pub(super) async fn create( | create_tenant | 1
-admin_http/tenants.rs | pub(super) async fn update( | update_tenant | 1
+admin_http/tenants.rs | pub(super) async fn create<R: Runner>( | create_tenant | 1
+admin_http/tenants.rs | pub(super) async fn update<R: Runner>( | update_tenant | 1
 admin_http/principals.rs | use crate::admin::{ | update_principal | 1
-admin_http/principals.rs | pub(super) async fn update( | update_principal | 1
+admin_http/principals.rs | pub(super) async fn update<R: Runner>( | update_principal | 1
 admin_http/services.rs | use crate::admin::{ | add_service_identity_resource_server | 1
 admin_http/services.rs | use crate::admin::{ | remove_service_identity_resource_server | 1
 admin_http/services.rs | use crate::admin::{ | update_service_identity | 1
-admin_http/services.rs | pub(super) async fn update( | update_service_identity | 1
-admin_http/services.rs | pub(super) async fn add_audience( | add_service_identity_resource_server | 1
-admin_http/services.rs | pub(super) async fn remove_audience( | remove_service_identity_resource_server | 1
+admin_http/services.rs | pub(super) async fn update<R: Runner>( | update_service_identity | 1
+admin_http/services.rs | pub(super) async fn add_audience<R: Runner>( | add_service_identity_resource_server | 1
+admin_http/services.rs | pub(super) async fn remove_audience<R: Runner>( | remove_service_identity_resource_server | 1
 admin_http/bindings.rs | use crate::admin::{ | create_principal_binding | 1
 admin_http/bindings.rs | use crate::admin::{ | delete_principal_binding | 1
 admin_http/bindings.rs | use crate::admin::{ | update_principal_binding | 1
-admin_http/bindings.rs | pub(super) async fn create( | create_principal_binding | 1
-admin_http/bindings.rs | pub(super) async fn update( | update_principal_binding | 1
-admin_http/bindings.rs | pub(super) async fn delete( | delete_principal_binding | 1
+admin_http/bindings.rs | pub(super) async fn create<R: Runner>( | create_principal_binding | 1
+admin_http/bindings.rs | pub(super) async fn update<R: Runner>( | update_principal_binding | 1
+admin_http/bindings.rs | pub(super) async fn delete<R: Runner>( | delete_principal_binding | 1
 admin_http/grants.rs | use crate::admin::{ | add_service_grant_binding | 1
 admin_http/grants.rs | use crate::admin::{ | add_service_grant_resource_server | 1
 admin_http/grants.rs | use crate::admin::{ | create_service_grant | 1
@@ -994,13 +994,13 @@ admin_http/grants.rs | use crate::admin::{ | delete_service_grant | 1
 admin_http/grants.rs | use crate::admin::{ | remove_service_grant_binding | 1
 admin_http/grants.rs | use crate::admin::{ | remove_service_grant_resource_server | 1
 admin_http/grants.rs | use crate::admin::{ | update_service_grant | 1
-admin_http/grants.rs | pub(super) async fn create( | create_service_grant | 1
-admin_http/grants.rs | pub(super) async fn update( | update_service_grant | 1
-admin_http/grants.rs | pub(super) async fn delete( | delete_service_grant | 1
-admin_http/grants.rs | pub(super) async fn add_binding( | add_service_grant_binding | 1
-admin_http/grants.rs | pub(super) async fn remove_binding( | remove_service_grant_binding | 1
-admin_http/grants.rs | pub(super) async fn add_audience( | add_service_grant_resource_server | 1
-admin_http/grants.rs | pub(super) async fn remove_audience( | remove_service_grant_resource_server | 1
+admin_http/grants.rs | pub(super) async fn create<R: Runner>( | create_service_grant | 1
+admin_http/grants.rs | pub(super) async fn update<R: Runner>( | update_service_grant | 1
+admin_http/grants.rs | pub(super) async fn delete<R: Runner>( | delete_service_grant | 1
+admin_http/grants.rs | pub(super) async fn add_binding<R: Runner>( | add_service_grant_binding | 1
+admin_http/grants.rs | pub(super) async fn remove_binding<R: Runner>( | remove_service_grant_binding | 1
+admin_http/grants.rs | pub(super) async fn add_audience<R: Runner>( | add_service_grant_resource_server | 1
+admin_http/grants.rs | pub(super) async fn remove_audience<R: Runner>( | remove_service_grant_resource_server | 1
 admin/mod.rs | use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError, append_audit_event}; | append_audit_event | 1
 admin/mod.rs | async fn append_applied_event( | append_applied_event | 1
 admin/mod.rs | async fn append_applied_event( | append_audit_event | 1
