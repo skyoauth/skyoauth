@@ -2015,6 +2015,7 @@ tests = [
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_challenge_for_another_instance_is_refused_offline",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_local_requests_carry_no_private_key_material",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_remote_enrollment_carries_only_the_public_key",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_private_key_given_as_the_public_key_is_refused_before_any_connection",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_an_unsupported_key_source_is_refused_with_no_fallback_to_the_key_file",
   "nextest:skyoauth-operator/operator/signature::a64_neg_a_signer_that_fails_is_refused_with_no_fallback",
   "nextest:skyoauth-operator/recovery_offline/applied::a64_pos_the_offline_response_restores_at_the_carried_clock",

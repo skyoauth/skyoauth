@@ -46,8 +46,9 @@
 //!
 //! Not here: an approve against the served binary
 //! (`security::a64_remote_approve`, on this stage), "unsupported adapter
-//! fails explicitly" (the operator's `cli::a64`) and the SoftHSM2/PKCS#11
-//! adapter (due before the first release).
+//! fails explicitly" (the operator's `cli::a64` and `signature` tests), the
+//! refusal of a private key as `--public-key` (`cli::a64`) and the
+//! SoftHSM2/PKCS#11 adapter (due before the first release).
 
 use std::{
     cell::RefCell,

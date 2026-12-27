@@ -77,6 +77,8 @@
 //! of `security::a64_remote` (the same targets), whose installation it
 //! lends: A64's remote scoped write by the built operator against that
 //! server, its log kept whole, on `security::a22_binary`'s workstations;
+//! `security::a64_remote_approve` (the same targets) approves a pending
+//! write with that operator on the stage of `security::a64_remote`;
 //! `security::a65_issue` (the same targets) runs the deployment-local
 //! socket server of `security::a65`, whose recovery stage it shares.
 //! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
@@ -638,6 +640,14 @@ mod security {
     ))]
     #[path = "a64_remote.rs"]
     mod a64_remote;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
     #[path = "a64_remote_approve.rs"]
     mod a64_remote_approve;
     #[path = "a65.rs"]

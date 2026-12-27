@@ -23,7 +23,12 @@
 //!   the TEST-ONLY recovery keys nor the TLS client's private key (its
 //!   PKCS #8 DER and its Ed25519 seed), raw, in hexadecimal or in base64
 //!   (`support::secret_scan`). A control shows the scan finds those secrets
-//!   in the files that hold them.
+//!   in the files that hold them;
+//! - a private key is never taken as `--public-key` (the key export the row
+//!   denies): its PEM, its DER and that DER in a `PUBLIC KEY` section are
+//!   each refused (exit 3) before any connection;
+//! - a key source other than the file is refused with no fallback to
+//!   `--key`.
 //!
 //! The challenge is built here with the library's canonical writer and the
 //! committed test keys (`recovery` signs; the plan rotates to `other`; the
@@ -33,6 +38,8 @@
 use std::{
     ffi::OsString,
     fs,
+    io::ErrorKind,
+    net::TcpListener,
     os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
 };
@@ -347,6 +354,72 @@ fn a64_neg_the_local_requests_carry_no_private_key_material() {
     // The control: the seed file holds the seed, and the scan finds it.
     let seed_file = fs::read(&offline.seed).unwrap();
     assert!(found(&seed_file, &seeds()).contains(&"recovery as lowercase hex".to_owned()));
+}
+
+/// A private key given as `--public-key`, as itself or disguised as a
+/// public one, is refused before any connection: the workstation's own TLS
+/// client key as its PKCS #8 PEM file, as that key's DER, and as the same
+/// DER in a `PUBLIC KEY` section, for both writes that send a key.
+#[test]
+fn a64_neg_a_private_key_given_as_the_public_key_is_refused_before_any_connection() {
+    let fixture = tls_fixture();
+    let files = Files::new(&fixture, "client_ed25519");
+    let key_pem = fs::read_to_string(&files.key).unwrap();
+    let body: String = (key_pem.lines())
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let disguised = format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n");
+    let not_spki = "not a DER SubjectPublicKeyInfo (nor one PUBLIC KEY PEM section)";
+    let cases: [(&str, Vec<u8>, &str); 3] = [
+        (
+            "pem",
+            key_pem.clone().into_bytes(),
+            "a private key's PEM section: only a public key is ever sent",
+        ),
+        ("der", decode_base64(&body), not_spki),
+        ("disguised", disguised.into_bytes(), not_spki),
+    ];
+    // Nothing may reach it: a connection would wait in its backlog.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+    for (name, bytes, message) in cases {
+        let path = files.ca.with_file_name(format!("private-{name}"));
+        fs::write(&path, bytes).unwrap();
+        for (family, command, more) in [
+            ("operators", "enroll", &[][..]),
+            ("credentials", "add", &["--operator", "adm_1"][..]),
+        ] {
+            let mut flags: Vec<OsString> = vec!["--public-key".into(), path.clone().into()];
+            flags.extend(more.iter().map(OsString::from));
+            flags.extend(
+                ["--trust-anchor-ref", TRUST_ANCHOR, "--acknowledge-widening"].map(OsString::from),
+            );
+            let arguments = remote_command(
+                family,
+                command,
+                &endpoint,
+                [&paths[0], &paths[1], &paths[2]],
+                &flags,
+            );
+            let refused = remote(&arguments, &files.hidden);
+            assert_eq!(
+                refused,
+                Run {
+                    code: 3,
+                    stdout: String::new(),
+                    stderr: format!("skyoauth-operator: --public-key: {message}\n"),
+                },
+                "{command} {name}"
+            );
+            assert_eq!(
+                listener.accept().map(|_| ()).map_err(|e| e.kind()),
+                Err(ErrorKind::WouldBlock),
+                "{command} {name}: a connection was made"
+            );
+        }
+    }
 }
 
 #[test]
