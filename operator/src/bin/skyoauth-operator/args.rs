@@ -3250,14 +3250,19 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
             let Some(mut given) = Given::read(BOOTSTRAP, &BOOTSTRAP_FLAGS, flags)? else {
                 return Ok(Command::Help);
             };
+            let socket = given.socket_flags()?;
+            let BootstrapValues {
+                instance_id,
+                credential_spki,
+                trust_anchor,
+                recovery_key,
+            } = given.bootstrap_values()?;
             Ok(Command::Bootstrap(Bootstrap {
-                socket: given.socket_flags()?,
-                instance_id: given.required_text(INSTANCE_ID)?,
-                credential_spki: given.required_path(CREDENTIAL_SPKI)?,
-                trust_anchor: given.required_text(TRUST_ANCHOR)?,
-                recovery_key: given
-                    .key(RECOVERY_KEY)?
-                    .ok_or_else(|| usage(format!("{RECOVERY_KEY} is required")))?,
+                socket,
+                instance_id,
+                credential_spki,
+                trust_anchor,
+                recovery_key,
             }))
         }
         Some(ISSUE_CHALLENGE) => {
@@ -4899,13 +4904,17 @@ fn status_query(given: &mut Given) -> Result<StatusQuery, Failure> {
                     "{CHALLENGE} and {RESPONSE} are not for {RECONCILE} bootstrap"
                 )));
             }
+            let BootstrapValues {
+                instance_id,
+                credential_spki,
+                trust_anchor,
+                recovery_key,
+            } = given.bootstrap_values()?;
             Ok(StatusQuery::ReconcileBootstrap {
-                instance_id: given.required_text(INSTANCE_ID)?,
-                credential_spki: given.required_path(CREDENTIAL_SPKI)?,
-                trust_anchor: given.required_text(TRUST_ANCHOR)?,
-                recovery_key: given
-                    .key(RECOVERY_KEY)?
-                    .ok_or_else(|| usage(format!("{RECOVERY_KEY} is required")))?,
+                instance_id,
+                credential_spki,
+                trust_anchor,
+                recovery_key,
             })
         }
         Some(_) => Err(usage(format!("{RECONCILE} is not restore or bootstrap"))),
@@ -4917,7 +4926,29 @@ struct Given {
     values: Vec<(&'static str, OsString)>,
 }
 
+/// The values of a bootstrap, which `bootstrap` sends and `status
+/// --reconcile bootstrap` compares.
+struct BootstrapValues {
+    instance_id: String,
+    credential_spki: PathBuf,
+    trust_anchor: String,
+    recovery_key: RecoveryPublicKey,
+}
+
 impl Given {
+    /// The values of a bootstrap, all required, read by the one parser of
+    /// both commands, so that what one takes the other takes.
+    fn bootstrap_values(&mut self) -> Result<BootstrapValues, Failure> {
+        Ok(BootstrapValues {
+            instance_id: self.required_text(INSTANCE_ID)?,
+            credential_spki: self.required_path(CREDENTIAL_SPKI)?,
+            trust_anchor: self.required_text(TRUST_ANCHOR)?,
+            recovery_key: self
+                .key(RECOVERY_KEY)?
+                .ok_or_else(|| usage(format!("{RECOVERY_KEY} is required")))?,
+        })
+    }
+
     /// Reads `arguments` as pairs of a flag of `allowed` and its value.
     /// `None` when `--help` or `-h` comes where a flag is expected (never
     /// as a value: `--challenge -h` names a file `-h`).
