@@ -28,10 +28,10 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   accepted until S9c with no protection checked, the residual documented
   and the help warning of it (option (b); the reading confirmed by the
   user, 2026-12-11, relayed by the lead), so every `remote` command runs on
-  Windows (deferred with macOS and Windows support: next bullet). Still
-  open for the user: real OS and hardware signer adapters
-  for S9c, and the exit code of a pending gated write (a lead interim
-  until then).
+  Windows (deferred with macOS and Windows support: next bullet).
+  Decided since (the owner, 2026-12-27, relayed by the lead): a hardware
+  signer is an interface only in M1a, its PKCS#11 adapter due before the
+  first release, and a pending gated write exits 0, for now.
 - **Platforms deferred** (the user, 2026-12-11, relayed by the lead:
   "skip macOS and Windows support altogether for the first release"): the
   first release is Linux only, this client included (tasks §8, "Platforms
@@ -1361,8 +1361,8 @@ and role-grant gating, tasks §13)
   from the write's kind.
 - **Exit code (LEAD INTERIM):** a pending result exits **0**, with the
   unmistakable `pending, not applied` line, and with `"result":"pending"`
-  (versus `"applied"`) in `--json`. A script must read `result`. This is
-  the lead's interim until the user decides (open question 4).
+  (versus `"applied"`) in `--json`. A script must read `result`. The owner
+  decided it, for now (2026-12-27; open question 4).
 - **`acknowledge_widening`:** sent (`"acknowledge_widening":true`) only
   when the operator gives `--acknowledge-widening`, never implied, and
   only on the request that creates or changes the object, never on an
@@ -1454,7 +1454,7 @@ is the full table; 4 is `verify-challenge`'s only):
 
 | Code | Meaning for a `remote` command |
 | --- | --- |
-| 0 | A read answered; a write applied; a gated write left pending (`result: pending, not applied`, `"result":"pending"`: the lead interim, open question 4); a narrowing that finds the row already disabled or revoked. |
+| 0 | A read answered; a write applied; a gated write left pending (`result: pending, not applied`, `"result":"pending"`: open question 4); a narrowing that finds the row already disabled or revoked. |
 | 1 | Refused: a catalogue error (after a read also 500 and 503; after a write a 503 with exactly one `Retry-After: 1`), another instance, a key or a `--body` file's syntax refused, an approve whose digest, revision or outcome does not match (the decision not sent). |
 | 2 | Usage, before any file is read; and, once read, a `--body` file naming `acknowledge_widening`, or `expected_revision` with `--expected-revision`. Nothing sent. |
 | 3 | A credential, `--body` or `--public-key` file that cannot be read as required (and a `--public-key` that is not one public key), or an output that cannot be written (a decision's review included, before the decision is sent). |
@@ -1532,7 +1532,7 @@ named by its title there, with the row "S9b closing" as their index):
 | --- | --- |
 | coding | "Operator remote decisions: what 1b-a left open" (but (b)); "Operator remote keyset-version reads: open" (but (g)); "Operator remote keyset-version writes: what 2b left open" (with its questions for the lead); "Keyset version re-disable" (service and contract); "Operator remote trust-source writes: a body the service refuses"; "Operator remote write tests: refusals to a keyset or trust source body the service refuses first"; "Operator credential files: the check-then-open race" (no owner named in the row); the lift of open question 10 (below) |
 | TEST | "Operator remote trust-source approve check against the real service"; "Operator remote trust-source writes: a real-router test"; "Operator remote keyset-version writes: a real-router test"; "Operator remote instance-security-policy: a real-router test for get and update"; "Operator remote egress allowlist: a drift check and a real-listener test"; "Operator remote operator, credential and role binding reads: a drift check and a real-listener test" (its (c) the role binding writes); "Operator remote decisions: what 1b-a left open" (b); "Operator remote keyset-version reads: open" (g); the real-listener test of the 5c and 5d writes, in no row but "S9b closing" |
-| lead or user | Open question 4, the exit code of a pending gated write (the user; the lead interim stands); open question 3, the S9c adapters (the user); open question 8, the identity the commands show (not ruled); keep-alive in the contract (open question 6); "Operator remote trust-source writes: what 1b-b left open" (questions for the lead) |
+| lead or user | Open question 8, the identity the commands show (not ruled); keep-alive in the contract (open question 6); "Operator remote trust-source writes: what 1b-b left open" (questions for the lead) |
 
 ### S9b PR 1a, the reads, as built
 
@@ -3792,8 +3792,11 @@ and in [S9b as built, overview](#s9b-as-built-overview).
    Windows CNG adapters are deferred with macOS and Windows support (S9c
    does not parse their names in the first release, D6 of
    [the Linux-only first release proposal](linux-only-first-release.md#decisions)).
-   **Still open** (the user's decision): S9c is not built, and no
-   `--key-source` flag exists; the file key source is the only one.
+   **Decided** (the owner, 2026-12-27, relayed by the lead): a hardware
+   signer is an interface only in M1a; the PKCS#11 adapter, with its
+   SoftHSM2 test leg, comes before the first release (T13.7).
+   **Outcome:** the seam and `--key-source` are built
+   ([S9c](#s9c-the-signer-seam)); no adapter is.
 4. **User decision on the lead interim: the exit code of a pending gated
    write.** Interim: 0, with `result: pending, not applied: ...` and
    `"result":"pending"`. The trade-off (lead, 2026-12-03, N8): with 0, a
