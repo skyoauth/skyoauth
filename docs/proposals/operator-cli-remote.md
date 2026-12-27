@@ -3794,10 +3794,10 @@ and in [S9b as built, overview](#s9b-as-built-overview).
    new code (the D1/D2 table has no free meaning for it) and breaks D2's
    "every exit code within 0 to 6" assertion in the `operator` target and
    the binary journey, which would have to move to 0 to 7.
-   **Still open** (the user's decision): every S9b gated write is built
-   on the interim (exit 0, `result: pending, not applied`,
-   `"result":"pending"`; [D3 gated writes](#d3-gated-writes)), so a
-   change of the code changes all of them and their tests.
+   **Decided** (the owner, 2026-12-27, relayed by the lead): exit 0, for
+   now. Every S9b gated write is built on it (`result: pending, not
+   applied`, `"result":"pending"`; [D3 gated writes](#d3-gated-writes)),
+   so a later change of the code changes all of them and their tests.
 5. **A hand-written HTTP client versus a crate** (the lead's call; a crate
    is a new dependency and goes to the user). **Outcome:** built as the
    pick, a hand-written client with no HTTP crate (S9a PR B, #406,
