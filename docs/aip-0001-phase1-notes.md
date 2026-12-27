@@ -362,6 +362,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 03:55 Gate M1a list beyond the matrix (review of A64 flip): gate PR on a main merge-base with every M1a stage passed on all legs in trusted runs (reporter does not enforce trusted runs; join is manual; not a docs-only commit); audit sink: forwarder open question 2 (A19 local record wording) and D6d heartbeat timing test through run(); public-signer refusal holds by absence until T20.2 (D7); non-mechanical review of tasks §3-§7 coverage.
 - 12-27 05:10: #546 merged (c99fc18): A04 A05 A49 A53 A54 M1a implemented; M1a 18 of 19 (A64 branch with TEST, key-export negative added). #547 (T13.11 PR 1b) open, reviewed; PR 2 must fix restore check order vs proposal §4 and check the pair key equals the plan's before signing.
 - 12-27 06:15: #549 merged (2676505): all 19 M1a stages implemented. Gate M1a itself still open (list above). Next: #547 (reviewed, green; re-merge main), #548 (walkthrough docs + A64 rows).
+- 12-27 06:20 Lead ruling (forwarder OQ2): A19's local append-only record = database audit chain + head sequence/hash log line; no file. CODING: docs PR + D6d heartbeat timing test through run().
 
 ## Environment facts
 
