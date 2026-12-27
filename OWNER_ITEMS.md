@@ -18,6 +18,7 @@ Reply "agree with defaults" or name the ones to change. Full plan: `docs/aip-000
 | U8 | Live end-to-end tests | A throwaway k3s cluster inside the CI runner, no standing environment or secrets. New tools come from pinned release downloads, not new third-party Actions. |
 | U9 | Publish the Rust client crate in M2? | No. Test it from a packaged tarball; choose the public name at release. |
 | U10 | Staffing for M1b (human login), needed before M3 | Keep one coding and one test session on M2, with M1b as filler; revisit partway through M2. |
+| U11 | New dependencies for the hardware signer (needed before first release, not for M2) | Approve the `cryptoki` 0.12 crate (Apache-2.0, loads the PKCS#11 module at run time) and the distro package `softhsm2` in CI for tests. |
 
 Later in M2 you will also need to make `verus-proof` a required check in the branch ruleset.
 

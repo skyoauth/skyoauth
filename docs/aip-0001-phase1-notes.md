@@ -379,6 +379,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 18:30: #564 merged (b55cf4d, Verus gate fixes). #565 (keygen, T13.11 PR 3) reviewed: merge after CODING fixes four P3s; then T13.11 done except the release-time change (switch default off). After that nothing unblocked for M2 until owner answers U1-U10.
 - 12-27 19:13: #565 merged: T13.11 done except the release-time change (switch default off, before first tag). Coding/test sessions idle pending owner answers U1-U10 (M2). Unblocked candidates: T13.3 diff/dry-run (before first release).
 - 12-27 20:11: T13.3 dry-run: PR1 #566 (reviewed; fixes in 91ea31b, CI), PR2 (row diff + routes; P3-4/P3-5 carried; TEST owns route security tests), PR3 CLI. #567 TEST shared helpers (signed at 54a9cbb). Then policy 'blocked' enforcement. Dependabot PRs stay held and #354 parked (earlier ruling).
+- 12-27 21:55: T13.3 PR2 = claude/dry-run-routes (ff8350c); lead signed ungated_writes_private.rs MENTIONS; lead review running; TEST drafting security coverage. S9c needs cryptoki 0.12 + softhsm2: asked owner as U11.
 
 ## Environment facts
 
