@@ -15,6 +15,15 @@
 #   bash scripts/ci/verus-gate.sh gate DIR   only run the gate, with the
 #                                            tools a `tools DIR` built
 #
+# for example `tools ~/.cache/verus-tools`, then `gate ~/.cache/verus-tools`.
+# DIR and the work directory (under RUNNER_TEMP or TMPDIR) must be outside
+# the checkout, which the script checks before it builds anything: the
+# copies of the tree would hold them (the Z3 venv's symlinks fail check 1),
+# and cargo reads the configuration of each directory above the one it
+# runs in, so files of the checkout that the gate neither copies nor checks
+# (an ignored .cargo/config.toml) would configure the build of Verus or of
+# the crate.
+#
 # Needs Linux x86_64 (the Z3 wheel), bash, git, tar, rustup, python3 with
 # its venv module, and HTTPS access to github.com, PyPI, crates.io and
 # static.rust-lang.org. The pins are in scripts/ci/verus-pins.env.
@@ -57,6 +66,9 @@
 #      `expect:` header line in Verus's stderr or check.py's output, where
 #      every `.rs:LINE` reads `.rs:N` (an unrelated edit moves the lines).
 #      The unmodified copy is step 2's.
+#   6. Each positive test, verus-gate/positive/NAME.patch: the same, but
+#      steps 1 to 4 must pass. Each is a change that the gate once refused
+#      although the proof was sound.
 #
 # The temporary directories the script creates are removed when it passes and
 # kept, with their paths printed, when it fails. A DIR given to `tools` or
@@ -98,6 +110,7 @@ timed() { # LABEL COMMAND...: runs COMMAND, reports its wall time, returns its s
   return "$status"
 }
 
+temp=${RUNNER_TEMP:-${TMPDIR:-/tmp}} # where they are created
 temps=() # the temporary directories this run created
 cleanup() {
   local status=$?
@@ -146,6 +159,7 @@ install_verus() { # DIR
 tools() { # DIR
   mkdir -p "$1"
   [ -z "$(ls -A "$1")" ] || die "$1 is not empty"
+  outside_checkout "$1"
   set -- "$(cd "$1" && pwd)"
   timed "installing Rust $RUST_TOOLCHAIN" install_rust "$1"
   timed "installing Z3 $Z3_VERSION" install_z3 "$1"
@@ -161,6 +175,15 @@ check_tools() { # DIR
   grep -qx "  Version: $VERUS_VERSION" <<<"$v" || die "verus --version does not report $VERUS_VERSION: $v"
   grep -q "^  Toolchain: $RUST_TOOLCHAIN-x86_64-unknown-linux-gnu" <<<"$v" ||
     die "verus --version does not report Rust $RUST_TOOLCHAIN: $v"
+}
+
+outside_checkout() { # DIR: fails unless DIR is outside the checkout
+  local top dir
+  top=$(cd "$repo" && pwd -P)
+  dir=$(cd "$1" && pwd -P)
+  case $dir/ in
+    "$top"/*) die "$1 is inside the checkout $repo: give a directory outside it" ;;
+  esac
 }
 
 copy_tree() { # DEST: the working tree's tracked and untracked, not ignored, files
@@ -236,14 +259,33 @@ negative() { # PATCH
   return 1
 }
 
+positive() { # PATCH
+  local name tree out status=0
+  name=$(basename "$1" .patch)
+  tree=$work/pos-$name/tree out=$work/pos-$name/out
+  copy_tree "$tree" || return 1
+  (cd "$tree" && git apply --check "$1" && git apply "$1") ||
+    { say "positive test $name: the patch no longer applies"; return 1; }
+  run_tree "$tree" "$out" "$work/target" >"$out.txt" || status=$?
+  if [ "$status" = 0 ]; then
+    say "positive test $name: passed as expected"
+    return 0
+  fi
+  cat "$out/verus.err" "$out.txt"
+  say "positive test $name: expected the gate to pass"
+  return 1
+}
+
 gate() { # TOOLS
   local tools_dir failed=0 p
   tools_dir=$(cd "$1" && pwd)
+  outside_checkout "$tools_dir"
   bin=$tools_dir/verus/source/target-verus/release
   check_tools "$tools_dir"
   export PATH="$bin:$PATH" VERUS_Z3_PATH="$tools_dir/z3/bin/z3"
   sysroot=$(rustc --print sysroot)
-  work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/verus-gate.XXXXXX")
+  outside_checkout "$temp"
+  work=$(mktemp -d "$temp/verus-gate.XXXXXX")
   temps+=("$work")
   say "work directory: $work"
   export CARGO_HOME=$work/cargo-home
@@ -255,14 +297,19 @@ gate() { # TOOLS
     [ -e "$p" ] || die "no negative test in $here/verus-gate/negative"
     timed "negative test $(basename "$p" .patch)" negative "$p" || failed=1
   done
-  [ "$failed" = 0 ] || die "a negative test did not fail as expected"
+  for p in "$here"/verus-gate/positive/*.patch; do
+    [ -e "$p" ] || die "no positive test in $here/verus-gate/positive"
+    timed "positive test $(basename "$p" .patch)" positive "$p" || failed=1
+  done
+  [ "$failed" = 0 ] || die "a negative test did not fail or a positive test did not pass as expected"
   say "passed"
 }
 
 case "${1-}" in
   "")
     [ $# = 0 ] || die "usage: $0 [tools DIR | gate DIR]"
-    t=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/verus-tools.XXXXXX")
+    outside_checkout "$temp"
+    t=$(mktemp -d "$temp/verus-tools.XXXXXX")
     temps+=("$t")
     tools "$t"
     gate "$t"

@@ -1,0 +1,17 @@
+Negative test of the Verus proof gate: a clause keyword called as a macro.
+Inside verus!, the source rule reads `ensures !(x)` as a clause and a negation;
+as a statement in an exec body it is a macro call, which must not resolve
+(no macro named ensures in std or vstd::prelude; a vstd bump could add one).
+expect: cannot find macro `ensures`
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 58958297..09b1e03e 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -137,6 +137,7 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+ {
++    ensures!(true);
+     matches!(compare(a, b), Order::Equal)
+ }
+ 

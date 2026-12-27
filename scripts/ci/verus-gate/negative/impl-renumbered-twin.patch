@@ -1,0 +1,36 @@
+Negative test of the Verus proof gate: a cfg twin in an impl that Verus numbers
+one higher than the ordinary build (an enum with a field comes before it).
+Verus verifies one body of Opaque::new, the ordinary build compiles another under
+the same name. The span check must name it (the source rule fails too).
+expect: verus-gate: span mismatch: opaque::Opaque::<Kind>::new is built from core/src/opaque.rs:
+diff --git a/core/src/opaque.rs b/core/src/opaque.rs
+index 6e689db6..4abcc937 100644
+--- a/core/src/opaque.rs
++++ b/core/src/opaque.rs
+@@ -32,8 +32,14 @@ pub struct Opaque<Kind> {
+     pub kind: PhantomData<Kind>,
+ }
+ 
++/// An enum with a field: Verus adds an impl of its field accessors here.
++pub enum Renumbered {
++    Field { field: u8 },
++}
++
+ impl<Kind> Opaque<Kind> {
+     /// `bytes` as a string of this kind.
++    #[cfg(verus_keep_ghost)]
+     pub fn new(bytes: Vec<u8>) -> (opaque: Self)
+         ensures
+             opaque.bytes@ == bytes@,
+@@ -182,3 +188,11 @@ pub(crate) fn all_distinct<Kind>(list: &[Opaque<Kind>]) -> (distinct: bool)
+ }
+ 
+ } // verus!
++
++/// A twin that only the ordinary build compiles, under the same name.
++#[cfg(not(verus_keep_ghost))]
++impl<Kind> Opaque<Kind> {
++    pub fn new(bytes: Vec<u8>) -> Self {
++        Opaque { bytes: Vec::new(), kind: PhantomData }
++    }
++}
