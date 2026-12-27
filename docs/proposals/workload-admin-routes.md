@@ -55,7 +55,7 @@ keyset versions are served already (S4-2, S4-3, S5d) and are not
 replanned. Out of scope: the M1b part of T13.8, the keyset parent's create
 and update (then with no writer and no kind; since served apart from this
 plan, `/admin/v1/tenants/{tenant}/keysets`, T11.9, and sent by the
-operator's `remote keysets` commands), the tenant-scope egress read (a small follow-up: it keeps its own class,
+operator's `remote keysets` commands), the tenant-scope egress read (a small follow-up, built since in T11.2: it keeps its own class,
 the tenant's `trust_admin` or `auditor`, public-api §7.1, and reuses the
 lookup helper S10a-5 adds for the tenant read, OQ-WR-6), import and
 export (T10.5), and S9c.
@@ -864,7 +864,10 @@ tenant read and 403 on a `trust_admin` read of the same tenant (S10a-5),
 and 403 on the tenant egress read (its follow-up). **Built (S10a-5):**
 the helper is `read_as_one_of`, which `read_as` now calls with one role;
 the tenant read passes instance `security_admin` first, then the four
-tenant roles of `{tenant}`.
+tenant roles of `{tenant}`. **Built (T11.2):** the tenant egress read
+(`egress::list_tenant`) passes the tenant's `trust_admin`, then its
+`auditor`; a `client_admin` of `{tenant}` and an instance
+`security_admin` are 403 on it.
 
 ## Slice plan
 

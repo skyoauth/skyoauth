@@ -411,6 +411,31 @@ impl From<EgressAllowlistEntry> for EgressEntryObject {
     }
 }
 
+/// An egress allowlist entry as the tenant view lists it (IR-152, public-api
+/// §7.1, the `/admin/v1/tenants/{tenant}/egress-allowlist` row): the entry
+/// a tenant operator chooses from, its `id`, `purpose`, `exact_destination`
+/// and `status`, in the instance view's order, without its `revision`
+/// (only an instance `security_admin` writes an entry, so only the instance
+/// view, [`EgressEntryObject`], answers the revision a write expects).
+#[derive(Debug, Serialize)]
+pub(super) struct EgressViewObject {
+    id: String,
+    purpose: &'static str,
+    exact_destination: String,
+    status: &'static str,
+}
+
+impl From<EgressAllowlistEntry> for EgressViewObject {
+    fn from(entry: EgressAllowlistEntry) -> Self {
+        Self {
+            id: entry.id,
+            purpose: entry.purpose.as_str(),
+            exact_destination: entry.exact_destination,
+            status: entry.status.as_str(),
+        }
+    }
+}
+
 /// A resource server (IR-070, IR-071): every column of its row,
 /// `allowed_profiles` and `status` by their stored names and
 /// `constraint_versions` the stored list, each element any JSON value.

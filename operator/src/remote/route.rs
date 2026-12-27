@@ -12,7 +12,9 @@
 //!   `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
 //!   `.../versions/{version}`;
 //! - the instance's egress allowlist (S9b PR 4a), with no tenant:
-//!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`;
+//!   `GET /admin/v1/egress-allowlist` and `.../egress-allowlist/{entry}`,
+//!   and the tenant view of its entries (T11.2), on a tenant's path:
+//!   `GET /admin/v1/tenants/{tenant}/egress-allowlist`;
 //!   and its writes (S9b PR 4b), crate-internal, each body the client's
 //!   own: `POST /admin/v1/egress-allowlist` (a create) and `PATCH
 //!   .../egress-allowlist/{entry}` (an enable or a disable);
@@ -214,6 +216,15 @@ impl Request {
             &cursor(after),
             MAX_PAGE_BODY_BYTES,
         )
+    }
+
+    /// One page of the tenant view of the instance's egress allowlist on
+    /// the path of `tenant`, after the cursor `after`, if given.
+    #[must_use]
+    pub fn tenant_egress_allowlist_list(tenant: &PathValue, after: Option<&PathValue>) -> Self {
+        let mut segments = scope(Some(tenant));
+        segments.push(Segment::Fixed(EGRESS_ALLOWLIST));
+        Self::get(&segments, &cursor(after), MAX_PAGE_BODY_BYTES)
     }
 
     /// The egress allowlist entry `entry`.
@@ -1461,6 +1472,16 @@ mod tests {
                 Request::egress_allowlist_entry(&entry),
                 "GET /admin/v1/egress-allowlist/egr_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
+            ),
+            (
+                Request::tenant_egress_allowlist_list(&tenant, None),
+                "GET /admin/v1/tenants/ten_a/egress-allowlist HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::tenant_egress_allowlist_list(&tenant, Some(&after)),
+                "GET /admin/v1/tenants/ten_a/egress-allowlist?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
             ),
             (
                 Request::operators_list(None),
