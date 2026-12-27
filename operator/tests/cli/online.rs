@@ -14,7 +14,7 @@
 //! in a private 0700 directory, `--service-uid` the directory's owner read
 //! from its metadata (so the socket path checks pass for any user, root
 //! included), serving the golden reply lines of
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json` (the bytes
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json` (the bytes
 //! the real service sent) and checking that each request line received is
 //! the fixture's golden request, byte for byte, and how many connections
 //! were made. Every outcome: each command's output, every member of a
