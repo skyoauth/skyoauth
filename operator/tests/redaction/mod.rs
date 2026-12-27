@@ -657,6 +657,15 @@ fn the_remote_module_reads_its_credential_files_only() {
             "signing_key",
             "sign_challenge",
         ] {
+            // The TLS client's signer seam (S9c) names `rustls`'s trait of
+            // that name: there alone, and never beside the recovery key's
+            // library.
+            if name == "SigningKey"
+                && *path == src.join("remote/tls.rs")
+                && !text.contains("ed25519_dalek")
+            {
+                continue;
+            }
             assert!(!text.contains(name), "{name} in {}", path.display());
         }
         for (number, line) in code_lines(text) {

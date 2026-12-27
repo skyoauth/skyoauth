@@ -3509,6 +3509,14 @@ Beyond the note, accepted by the lead (PR 5d's review):
 
 ## S9c, the signer seam
 
+**Built** (2026-12-27; the owner's decision that a hardware signer is an
+interface only in M1a). The seam is `ClientTls::with_signer`, which takes a
+`rustls` `SigningKey`; the key file goes through the same configuration.
+`--key-source file|pkcs11` is on every remote command, `pkcs11` exits 2 with
+`pkcs11 is not supported in M1a on Linux` before any file is read, and any
+other value is a usage error. The PKCS#11 adapter and its SoftHSM2 test leg
+are due before the first release (T13.7).
+
 (lead, 2026-12-03, item 15) A real OS or hardware signer needs a foreign
 function interface (`unsafe` calls into PKCS#11, Security.framework or
 CNG) or new crates; either is a **user decision**.

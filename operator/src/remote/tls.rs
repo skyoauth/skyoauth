@@ -43,6 +43,11 @@
 //! 1), found before any socket is opened. The [`ClientKey`] is taken by
 //! value and dropped, so wiped, on every return of [`ClientTls::new`].
 //!
+//! The configuration holds the key only as a `rustls` [`SigningKey`], which
+//! its resolver hands to the handshake (S9c, the signer seam).
+//! [`ClientTls::with_signer`] takes one from the caller, for a key a
+//! hardware or OS signer holds; the key file's is the only one M1a ships.
+//!
 //! No owned copy of the key's DER is made here, so there is none to wipe
 //! (step 6 is met by never making one). **Residuals** (the proposal's):
 //! the provider's key pair, which holds the key for as long as the
@@ -77,7 +82,7 @@ use rustls::{
     client::{ResolvesClientCert, Resumption},
     crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-    sign::CertifiedKey,
+    sign::{CertifiedKey, SigningKey},
     time_provider::{DefaultTimeProvider, TimeProvider},
     version,
 };
@@ -220,24 +225,67 @@ impl ClientTls {
         key: ClientKey,
         time: Arc<dyn TimeProvider>,
     ) -> Result<Self, CredentialError> {
-        let refused = |flag, problem| CredentialError::Refused { flag, problem };
-        let mut roots = RootCertStore::empty();
-        for certificate in ca.certificates() {
-            roots
-                .add(CertificateDer::from(certificate.to_vec()))
-                .map_err(|_| refused(CredentialFlag::Ca, ContentProblem::NotTrustAnchor))?;
+        let roots = trust_anchors(ca)?;
+        let signer = load_key(&key)?;
+        drop(key);
+        Self::assemble(roots, cert, signer, time)
+    }
+
+    /// The signer seam (S9c): [`ClientTls::new`] with the client's key held
+    /// by `signer` and never read here, so it need not leave its holder. A
+    /// hardware or OS signer adapter enters here; none ships in M1a.
+    /// Refusals of the signer's key name `--key`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientTls::new`]; of `--key` when `signer` gives no public key,
+    /// or one in neither canonical form (tasks §13).
+    pub fn with_signer(
+        ca: &CertificateChain,
+        cert: &CertificateChain,
+        signer: Arc<dyn SigningKey>,
+        time: Arc<dyn TimeProvider>,
+    ) -> Result<Self, CredentialError> {
+        let roots = trust_anchors(ca)?;
+        if signer
+            .public_key()
+            .and_then(|spki| canonical_kind(spki.as_ref()))
+            .is_none()
+        {
+            return Err(refused(CredentialFlag::Key, ContentProblem::PublicKeyForm));
         }
-        let provider = provider();
+        Self::assemble(roots, cert, signer, time)
+    }
+
+    /// The configuration of `roots`, the `cert` chain and `signer`, once
+    /// `signer`'s public key is the first certificate's (step 5).
+    fn assemble(
+        roots: RootCertStore,
+        cert: &CertificateChain,
+        signer: Arc<dyn SigningKey>,
+        time: Arc<dyn TimeProvider>,
+    ) -> Result<Self, CredentialError> {
         let chain: Vec<CertificateDer<'static>> = cert
             .certificates()
             .map(|certificate| CertificateDer::from(certificate.to_vec()))
             .collect();
-        let certified = certified_key(chain, &key)?;
-        drop(key);
+        let certified = CertifiedKey::new(chain, signer);
+        match certified.keys_match() {
+            Ok(()) => {}
+            Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => {
+                return Err(refused(CredentialFlag::Key, ContentProblem::KeyMismatch));
+            }
+            Err(_) => {
+                return Err(refused(
+                    CredentialFlag::Cert,
+                    ContentProblem::CertificateUnreadable,
+                ));
+            }
+        }
         Ok(Self {
             roots: Arc::new(roots),
             certified: Arc::new(certified),
-            provider,
+            provider: provider(),
             time,
         })
     }
@@ -276,13 +324,24 @@ impl ClientTls {
     }
 }
 
-/// Loads `key` with the provider, checks its public key's form (step 4)
-/// and that it is `chain`'s first certificate's (step 5).
-fn certified_key(
-    chain: Vec<CertificateDer<'static>>,
-    key: &ClientKey,
-) -> Result<CertifiedKey, CredentialError> {
-    let refused = |flag, problem| CredentialError::Refused { flag, problem };
+fn refused(flag: CredentialFlag, problem: ContentProblem) -> CredentialError {
+    CredentialError::Refused { flag, problem }
+}
+
+/// The `--ca` certificates as trust anchors.
+fn trust_anchors(ca: &CertificateChain) -> Result<RootCertStore, CredentialError> {
+    let mut roots = RootCertStore::empty();
+    for certificate in ca.certificates() {
+        roots
+            .add(CertificateDer::from(certificate.to_vec()))
+            .map_err(|_| refused(CredentialFlag::Ca, ContentProblem::NotTrustAnchor))?;
+    }
+    Ok(roots)
+}
+
+/// Loads `key` with the provider and checks its public key's form (step 4):
+/// the key file's signer.
+fn load_key(key: &ClientKey) -> Result<Arc<dyn SigningKey>, CredentialError> {
     let der = PrivatePkcs8KeyDer::from(key.der());
     let loaded = match key.kind() {
         KeyKind::Ed25519 => aws_lc_rs::sign::any_eddsa_type(&der),
@@ -295,17 +354,7 @@ fn certified_key(
     if !check_public_key(key.kind(), public_key.as_ref()) {
         return Err(refused(CredentialFlag::Key, ContentProblem::PublicKeyForm));
     }
-    let certified = CertifiedKey::new(chain, loaded);
-    match certified.keys_match() {
-        Ok(()) => Ok(certified),
-        Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => {
-            Err(refused(CredentialFlag::Key, ContentProblem::KeyMismatch))
-        }
-        Err(_) => Err(refused(
-            CredentialFlag::Cert,
-            ContentProblem::CertificateUnreadable,
-        )),
-    }
+    Ok(loaded)
 }
 
 /// The client's certificate resolver for one connection: gives the
