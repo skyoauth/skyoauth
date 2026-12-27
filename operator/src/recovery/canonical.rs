@@ -15,7 +15,7 @@
 //! [`parse_challenge_v2`]: super::parse_challenge_v2
 
 use super::{
-    CHALLENGE_PREFIX, CHALLENGE_PREFIX_V2, DEPLOYMENT_OPERATOR_ACTOR, OPERATOR_RESTORATION,
+    CHALLENGE_PREFIX_V1, CHALLENGE_PREFIX_V2, DEPLOYMENT_OPERATOR_ACTOR, OPERATOR_RESTORATION,
     PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
     PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY,
     PLAN_RECOVERY_KEY_ALGORITHM, PLAN_RECOVERY_KEY_EPOCH, PLAN_RECOVERY_PUBLIC_KEY,
@@ -108,8 +108,9 @@ fn envelope(
     out
 }
 
-/// `M`, the bytes the recovery key signs: [`CHALLENGE_PREFIX`] followed by
-/// [`canonical_json`] of the same values.
+/// `M` of the format v1, which the service no longer issues:
+/// [`CHALLENGE_PREFIX_V1`] followed by [`canonical_json`] of the same
+/// values.
 pub fn challenge_message(
     operation_id: &str,
     expected_revision: i64,
@@ -117,8 +118,8 @@ pub fn challenge_message(
     plan: &RestorationPlan,
 ) -> Vec<u8> {
     let canonical = canonical_json(operation_id, expected_revision, expires_at_micros, plan);
-    let mut message = Vec::with_capacity(CHALLENGE_PREFIX.len() + canonical.len());
-    message.extend_from_slice(CHALLENGE_PREFIX);
+    let mut message = Vec::with_capacity(CHALLENGE_PREFIX_V1.len() + canonical.len());
+    message.extend_from_slice(CHALLENGE_PREFIX_V1);
     message.extend_from_slice(canonical.as_bytes());
     message
 }

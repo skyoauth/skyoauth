@@ -36,7 +36,7 @@ use super::{
     MAX_REPLY_BYTES, NotSent, Op, Previewed, Reply, Request, RequestLine, ResponseRequest,
     Restored, Status, StatusRequest, UnknownOutcome, parse_reply, path::not_sent, wire::fits,
 };
-use crate::recovery::{Challenge, parse_challenge};
+use crate::recovery::{ChallengeV2, parse_challenge_v2};
 
 /// The default of [`Timeouts::total`]: 100 seconds, the longest an
 /// accepted connection lasts on a server with the default settings (its
@@ -375,19 +375,22 @@ impl<C: Connector> LocalClient<C> {
     }
 
     /// Issues a recovery challenge and reads its `M` with
-    /// [`parse_challenge`]. The reply's `operation_id`, `expires_at` and
-    /// `expected_revision` must be `M`'s; the challenge is still to be
-    /// checked against the operator's expectations
-    /// ([`check_challenge`](crate::recovery::check_challenge)).
+    /// [`parse_challenge_v2`] (the service issues the format v2 only). The
+    /// reply's `operation_id`, `expires_at` and `expected_revision` must be
+    /// `M`'s; the challenge is still to be checked against the operator's
+    /// expectations ([`check_challenge_v2`](crate::recovery::check_challenge_v2)).
     ///
     /// # Errors
     ///
     /// See "Outcomes": a store failure (`auth_unavailable`,
     /// `server_error`) is [`UnknownOutcome::UncertainCommit`]; a reply
-    /// whose `M` [`parse_challenge`] refuses, or whose members are not
+    /// whose `M` [`parse_challenge_v2`] refuses, or whose members are not
     /// `M`'s, is [`UnknownOutcome::ChallengeMismatch`];
     /// [`Retry::ReconcileFirst`].
-    pub fn issue_challenge(&self, request: &IssueChallengeRequest) -> Result<Challenge, CallError> {
+    pub fn issue_challenge(
+        &self,
+        request: &IssueChallengeRequest,
+    ) -> Result<ChallengeV2, CallError> {
         self.issue_challenge_verbatim(request)
             .map(|issued| issued.challenge)
     }
@@ -398,7 +401,7 @@ impl<C: Connector> LocalClient<C> {
     /// challenge artifact is the reply, verbatim). The line is given only
     /// with a success: once it was read in full, parsed as an issue's reply
     /// and its challenge checked, so it is the bytes [`parse_reply`] and
-    /// [`parse_challenge`] accepted, its newline included.
+    /// [`parse_challenge_v2`] accepted, its newline included.
     ///
     /// # Errors
     ///
@@ -526,9 +529,9 @@ impl<C: Connector> LocalClient<C> {
 /// `Debug` prints `IssuedChallenge(..)`, none of the values.
 #[derive(Clone, PartialEq, Eq)]
 pub struct IssuedChallenge {
-    /// The reply's `M`, read with [`parse_challenge`], whose operation ID,
+    /// The reply's `M`, read with [`parse_challenge_v2`], whose operation ID,
     /// expiry and expected revision are the reply's.
-    pub challenge: Challenge,
+    pub challenge: ChallengeV2,
     /// The reply line, its newline included: the bytes read, unchanged.
     pub line: Vec<u8>,
 }
@@ -562,11 +565,11 @@ const fn refusal(op: Op, code: ErrorCode) -> CallError {
     }
 }
 
-/// The challenge of an issue's reply: `M` as [`parse_challenge`] reads it,
-/// whose operation ID, expiry and expected revision must be the reply's.
-fn challenge_of(reply: &Issued) -> Result<Challenge, CallError> {
+/// The challenge of an issue's reply: `M` as [`parse_challenge_v2`] reads
+/// it, whose operation ID, expiry and expected revision must be the reply's.
+fn challenge_of(reply: &Issued) -> Result<ChallengeV2, CallError> {
     let mismatch = CallError::Unknown(UnknownOutcome::ChallengeMismatch);
-    let challenge = parse_challenge(&reply.challenge).map_err(|_| mismatch)?;
+    let challenge = parse_challenge_v2(&reply.challenge).map_err(|_| mismatch)?;
     if challenge.operation_id() == reply.operation_id
         && challenge.expires_at_micros() == reply.expires_at
         && challenge.expected_revision() == reply.expected_revision

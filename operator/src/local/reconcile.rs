@@ -145,11 +145,14 @@ impl BootstrapVerdict {
             Some(EnrolledState::NotFound) | None => None,
         };
         let same_instance = status.instance_id.as_ref() == Some(&bootstrap.instance_id);
-        // 1. All four values equal.
+        // 1. All four values equal: the recovery key by its algorithm and
+        // its encoding.
         if let Some(enabled) = enrolled
             && same_instance
+            && status.recovery_key_algorithm.as_deref()
+                == Some(bootstrap.recovery_public_key.algorithm().name())
             && status.recovery_public_key.as_deref()
-                == Some(bootstrap.recovery_public_key.as_bytes().as_slice())
+                == Some(bootstrap.recovery_public_key.as_bytes())
             && status.enrolled_trust_anchor_sha256.as_deref() == Some(anchor.as_slice())
         {
             return Self::Matches { enabled };
@@ -379,7 +382,9 @@ mod tests {
             instance_id: None,
             recovery_key_epoch: None,
             recovery_state_revision: None,
+            recovery_key_algorithm: None,
             recovery_public_key: None,
+            recovery_key_identity: None,
             operation_state: None,
             expires_at: None,
             settles_at: None,
@@ -403,7 +408,9 @@ mod tests {
             instance_id: Some(request.instance_id),
             recovery_key_epoch: Some(1),
             recovery_state_revision: Some(1),
+            recovery_key_algorithm: Some("ed25519".into()),
             recovery_public_key: Some(request.recovery_public_key.as_bytes().to_vec()),
+            recovery_key_identity: Some(request.recovery_public_key.identity()),
             enrolled_state: Some(enrolled),
             enrolled_admin_id: Some("admin".into()),
             enrolled_credential_id: Some("credential".into()),
@@ -419,7 +426,7 @@ mod tests {
     fn the_reconcile_requests_carry_the_original_values() {
         let restore = ResponseRequest {
             operation_id: "operation".into(),
-            signature: [1; 64],
+            signature: vec![1; 64],
         };
         assert!(
             StatusRequest::reconciling_restore(&restore)
@@ -649,6 +656,15 @@ mod tests {
             },
             Status {
                 recovery_public_key: None,
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+            // The same bytes under another algorithm, or none.
+            Status {
+                recovery_key_algorithm: Some("mldsa87+p384".into()),
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+            Status {
+                recovery_key_algorithm: None,
                 ..bootstrapped(EnrolledState::Enabled)
             },
             Status {

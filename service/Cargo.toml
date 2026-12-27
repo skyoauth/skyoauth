@@ -124,6 +124,20 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # "Registry hardening PR as implemented" and "Registry writers follow-up
 # as implemented"). Only a `[dev-dependencies]` entry may name it.
 test-support = []
+# `ed25519-recovery`: the Ed25519 recovery path (docs/proposals/
+# recovery-hybrid-key.md, section 6, "The Ed25519 switch"): the enrollment
+# of an `ed25519` recovery key at bootstrap and as a replacement, the issue
+# of a challenge an Ed25519 key signs, and the verification of an Ed25519
+# response. Without it every Ed25519 recovery key is refused, and only
+# `mldsa87+p384` is enrolled and verified. The Ed25519 point check of mTLS
+# credential keys is outside it. On by default in the cutover, so untagged
+# builds keep today's behaviour; the release-time change turns the default
+# off before the first tag. The switch-off tests run in a build of their
+# own: `cargo test -p skyoauth-service --no-default-features --features
+# test-support --test ed25519_recovery_off` (the self dev-dependency below
+# does not turn the defaults back on).
+default = ["ed25519-recovery"]
+ed25519-recovery = []
 
 [dev-dependencies]
 # This package itself with `test-support`, so its integration tests and
@@ -133,8 +147,11 @@ test-support = []
 # database tests enrolls its operator through
 # `persistence::registry::test_support`). Cargo applies a dev-dependency's
 # features only to builds that need dev-dependencies, so `cargo build` and
-# `cargo run` leave it off.
-skyoauth-service = { path = ".", features = ["test-support"] }
+# `cargo run` leave it off. Without the default features, so that a
+# `--no-default-features` test build keeps `ed25519-recovery` off (the
+# switch-off build, above); an ordinary test build has them from the
+# package itself.
+skyoauth-service = { path = ".", default-features = false, features = ["test-support"] }
 # The verified decisions, which only `tests/core_differential.rs` calls: no
 # production code uses them yet (AIP-0001 step 2).
 skyoauth-core = { path = "../core" }

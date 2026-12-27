@@ -60,8 +60,13 @@ pub(super) struct BootstrapWire {
     /// derives its canonical public identity.
     pub(super) credential_spki: String,
     pub(super) trust_anchor_ref: String,
-    /// The raw 32-byte Ed25519 recovery public key, 64 lowercase
-    /// hexadecimal digits.
+    /// The recovery key's algorithm, `ed25519` or `mldsa87+p384`:
+    /// required, no default (`docs/proposals/recovery-hybrid-key.md`,
+    /// section 5); `ed25519` only in a build with the `ed25519-recovery`
+    /// feature.
+    pub(super) recovery_key_algorithm: String,
+    /// The recovery public key in its algorithm's encoding, lowercase
+    /// hexadecimal: 64 digits for `ed25519`, 5390 for `mldsa87+p384`.
     pub(super) recovery_public_key: String,
 }
 
@@ -74,8 +79,11 @@ pub(super) struct IssueWire {
     /// As [`BootstrapWire::credential_spki`], for the replacement.
     pub(super) credential_spki: String,
     pub(super) trust_anchor_ref: String,
-    /// The recovery public key the restore rotates to, 64 lowercase
-    /// hexadecimal digits (the plan's own form).
+    /// The algorithm of the key the restore rotates to, as
+    /// [`BootstrapWire::recovery_key_algorithm`]: required, no default.
+    pub(super) new_recovery_key_algorithm: String,
+    /// The recovery public key the restore rotates to, as
+    /// [`BootstrapWire::recovery_public_key`] (the plan's own form).
     pub(super) new_recovery_public_key: String,
 }
 
@@ -85,7 +93,8 @@ pub(super) struct IssueWire {
 pub(super) struct ResponseWire {
     pub(super) operation_id: String,
     /// The signature over the challenge's `M`, lowercase hexadecimal, of
-    /// any even length: the restore refuses one that is not 64 bytes.
+    /// any even length: the restore refuses one that is not of the stored
+    /// key's algorithm (64 bytes for `ed25519`, 4729 for `mldsa87+p384`).
     pub(super) signature: String,
 }
 
@@ -179,8 +188,13 @@ pub(super) struct StatusReply {
     pub(super) instance_id: Option<String>,
     pub(super) recovery_key_epoch: Option<i64>,
     pub(super) recovery_state_revision: Option<i64>,
+    /// `ed25519` or `mldsa87+p384`, as stored.
+    pub(super) recovery_key_algorithm: Option<String>,
     /// Lowercase hexadecimal.
     pub(super) recovery_public_key: Option<String>,
+    /// The key's recovery identity (`recovery-sha384:` and 96 lowercase
+    /// hexadecimal digits), as the database generates it.
+    pub(super) recovery_key_identity: Option<String>,
     pub(super) operation_state: Option<&'static str>,
     pub(super) expires_at: Option<i64>,
     pub(super) settles_at: Option<i64>,
@@ -269,11 +283,11 @@ mod tests {
     fn each_op_parses_with_exactly_its_members() {
         for (text, op) in [
             (
-                r#"{"op":"bootstrap","instance_id":"i","credential_spki":"00","trust_anchor_ref":"t","recovery_public_key":"00"}"#,
+                r#"{"op":"bootstrap","instance_id":"i","credential_spki":"00","trust_anchor_ref":"t","recovery_key_algorithm":"ed25519","recovery_public_key":"00"}"#,
                 "bootstrap",
             ),
             (
-                r#"{"credential_spki":"00","op":"issue_challenge","trust_anchor_ref":"t","new_recovery_public_key":"00"}"#,
+                r#"{"credential_spki":"00","op":"issue_challenge","trust_anchor_ref":"t","new_recovery_key_algorithm":"mldsa87+p384","new_recovery_public_key":"00"}"#,
                 "issue_challenge",
             ),
             (
@@ -307,11 +321,13 @@ mod tests {
             r#"{"op":"issue-challenge","credential_spki":"00","trust_anchor_ref":"t","new_recovery_public_key":"00"}"#,
             // Unknown member.
             r#"{"op":"restore","operation_id":"o","signature":"00","now":1}"#,
-            r#"{"op":"bootstrap","instance_id":"i","credential_spki":"00","trust_anchor_ref":"t","recovery_public_key":"00","admin_id":"adm_x"}"#,
-            r#"{"op":"issue_challenge","credential_spki":"00","trust_anchor_ref":"t","new_recovery_public_key":"00","ttl":900}"#,
-            // Missing member.
+            r#"{"op":"bootstrap","instance_id":"i","credential_spki":"00","trust_anchor_ref":"t","recovery_key_algorithm":"ed25519","recovery_public_key":"00","admin_id":"adm_x"}"#,
+            r#"{"op":"issue_challenge","credential_spki":"00","trust_anchor_ref":"t","new_recovery_key_algorithm":"ed25519","new_recovery_public_key":"00","ttl":900}"#,
+            // Missing member: the algorithm members have no default.
             r#"{"op":"restore","operation_id":"o"}"#,
             r#"{"op":"bootstrap","instance_id":"i","credential_spki":"00","trust_anchor_ref":"t"}"#,
+            r#"{"op":"bootstrap","instance_id":"i","credential_spki":"00","trust_anchor_ref":"t","recovery_public_key":"00"}"#,
+            r#"{"op":"issue_challenge","credential_spki":"00","trust_anchor_ref":"t","new_recovery_public_key":"00"}"#,
             // Repeated member, repeated op.
             r#"{"op":"restore","operation_id":"o","operation_id":"p","signature":"00"}"#,
             r#"{"op":"restore","op":"preview","operation_id":"o","signature":"00"}"#,
@@ -376,7 +392,8 @@ mod tests {
         assert_eq!(
             String::from_utf8(nothing.line()).unwrap(),
             "{\"server_time\":1,\"instance_id\":null,\"recovery_key_epoch\":null,\
-             \"recovery_state_revision\":null,\"recovery_public_key\":null,\
+             \"recovery_state_revision\":null,\"recovery_key_algorithm\":null,\
+             \"recovery_public_key\":null,\"recovery_key_identity\":null,\
              \"operation_state\":null,\"expires_at\":null,\"settles_at\":null,\
              \"restored_at\":null,\"admin_id\":null,\"credential_id\":null,\
              \"binding_id\":null,\"revoked_credential_count\":null,\
@@ -411,8 +428,10 @@ mod tests {
             instance_id: Some(worst.clone()),
             recovery_key_epoch: Some(i64::MIN),
             recovery_state_revision: Some(i64::MIN),
-            // The database allows a recovery key of 8192 bytes.
-            recovery_public_key: Some("ff".repeat(8192)),
+            recovery_key_algorithm: Some("mldsa87+p384".into()),
+            // The longest recovery key the database allows: a pair.
+            recovery_public_key: Some("ff".repeat(2695)),
+            recovery_key_identity: Some(format!("recovery-sha384:{}", "f".repeat(96))),
             operation_state: Some("not_found"),
             expires_at: Some(i64::MIN),
             settles_at: Some(i64::MIN),

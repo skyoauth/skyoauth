@@ -7,10 +7,9 @@
 //! [`verify_recovery_response_v2`], by the algorithm of the stored recovery
 //! key.
 //!
-//! PR 1b: nothing calls them yet. The issue, the preview and the restore
-//! of `super::recovery` still write and verify the format v1 only, byte for
-//! byte as before; the cutover (the proposal's PR 2) issues the format v2
-//! and refuses a v1 row at the restore. The workstation
+//! Since the cutover (the proposal's PR 2), the issue, the preview and the
+//! restore of `super::recovery` write and verify the format v2 only, and
+//! refuse a v1 row at the restore. The workstation
 //! (`skyoauth-operator`, `recovery::parse_challenge_v2` and its neighbours)
 //! reimplements each of these; the shared fixtures pin both.
 //!
@@ -161,8 +160,14 @@ impl fmt::Debug for RecoveryKey {
 impl RecoveryKey {
     /// The key of `algorithm` whose encoding is `encoding`, if it passes
     /// that algorithm's checks.
+    ///
+    /// An `ed25519` key is a key only in a build with the
+    /// `ed25519-recovery` feature (`docs/proposals/recovery-hybrid-key.md`,
+    /// section 6): without it every Ed25519 recovery key is refused here,
+    /// at enrollment, in a plan and at verification alike.
     pub fn from_bytes(algorithm: RecoveryKeyAlgorithm, encoding: &[u8]) -> Option<Self> {
         match algorithm {
+            RecoveryKeyAlgorithm::Ed25519 if !super::ED25519_RECOVERY => None,
             RecoveryKeyAlgorithm::Ed25519 => {
                 let key = recovery_key(encoding).ok()?;
                 Some(Self::Ed25519(*key.as_bytes()))
@@ -399,8 +404,9 @@ fn algorithm(value: &Value) -> Result<RecoveryKeyAlgorithm, ChallengeV2Error> {
     RecoveryKeyAlgorithm::from_name(text(value)?).ok_or(ChallengeV2Error::Algorithm)
 }
 
-/// The bytes of `digits`, lowercase hexadecimal, two digits a byte.
-fn lowercase_hex(digits: &str) -> Option<Vec<u8>> {
+/// The bytes of `digits`, lowercase hexadecimal, two digits a byte. Shared
+/// with `super::recovery`, which reads a caller's plan with it.
+pub(super) fn lowercase_hex(digits: &str) -> Option<Vec<u8>> {
     let (pairs, rest) = digits.as_bytes().as_chunks::<2>();
     if !rest.is_empty() {
         return None;

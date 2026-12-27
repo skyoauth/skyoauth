@@ -20,6 +20,12 @@
 //! [`DigestEnvelope`] and the prefix, as the workstation does, so the
 //! encoding is checked independently of the library's own.
 //!
+//! The hybrid pair (`docs/proposals/recovery-hybrid-key.md`): the last
+//! tests sign with test pairs made here with the provider (`test_pair`,
+//! `pair_sign`, the layout of sections 2 and 4 written out here), rotate
+//! from Ed25519 to a pair and on, and check the history and the refused
+//! replacements (a downgrade, a retired key or half).
+//!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`); each
 //! creates and drops its own database. They are registry tests, not
 //! conformance scenarios (A48 and A64 belong to the test session in
@@ -37,6 +43,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::{
+    agreement::{self, ECDH_P384},
+    rand::SystemRandom,
+    signature::{
+        ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _, ML_DSA_87_SIGNING,
+        PqdsaKeyPair,
+    },
+};
 use common::TestDb;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use log_capture::{Captured, warn};
@@ -88,8 +102,9 @@ const THIRD_KEY: [u8; 32] = [
     0xf8, 0x0c, 0xcc, 0xdc, 0xe4, 0xae, 0x1c, 0x07, 0xae, 0x20, 0x8a, 0x2a, 0xdf, 0x99, 0xa3, 0x10,
     0xae, 0x42, 0x07, 0xe0, 0x30, 0x6f, 0xa0, 0x23, 0x61, 0x10, 0xb0, 0x68, 0x27, 0xbb, 0xb8, 0xd0,
 ];
-/// The prefix of `M` (the recovery module, "What is signed").
-const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v1\n";
+/// The prefix of `M` (the recovery module, "What is signed"): the format
+/// v2 (`docs/proposals/recovery-hybrid-key.md`, section 4).
+const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v2\n";
 /// The refusal of the shared trust anchor check
 /// (`registry::is_valid_trust_anchor_ref`).
 const ANCHOR_REFUSED: &str =
@@ -131,8 +146,8 @@ const FIXED_SIGNATURE: [u8; 64] = {
 const SMALL_ORDER_R_SIGNATURE: [u8; 64] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xe7, 0xea, 0x26, 0xa7, 0x8c, 0x0d, 0x7b, 0xe3, 0xe9, 0x39, 0x24, 0x14, 0xcf, 0xc5, 0xa2, 0x0a,
-    0x89, 0x0e, 0xa1, 0x8a, 0xdd, 0x8d, 0xaa, 0x3f, 0x8f, 0x74, 0xcc, 0x2b, 0x3e, 0x1c, 0xbe, 0x02,
+    0xce, 0x72, 0xfb, 0xf6, 0x8b, 0x4d, 0xc1, 0x79, 0x17, 0x06, 0x22, 0xf6, 0x5a, 0xd9, 0xb3, 0xd9,
+    0x40, 0x54, 0xfc, 0x2c, 0x39, 0xe9, 0x7b, 0x11, 0x2a, 0x78, 0x3f, 0x1f, 0xd9, 0x5c, 0xf3, 0x0d,
 ];
 const T0: u64 = 1_790_000_000_123_456;
 
@@ -226,6 +241,7 @@ fn plan_for(instance: &str, epoch: Value, replacement: &Replacement<'_>) -> Json
         "binding_id": replacement.binding_id,
         "public_identity": replacement.public_identity,
         "trust_anchor_ref": replacement.trust_anchor_ref,
+        "new_recovery_key_algorithm": "ed25519",
         "new_recovery_public_key": hex(replacement.key),
     }))
 }
@@ -235,8 +251,11 @@ fn plan(instance: &str, epoch: Value) -> JsonObject {
     plan_for(instance, epoch, &NEW)
 }
 
+/// The plan of [`plan`] for epoch 1 as an issue stores it: with the
+/// bootstrap key [`KEY`] as the current key (see [`stored_plan`]). An
+/// issue takes it as it takes the plan without those two members.
 fn good_plan() -> JsonObject {
-    plan(INSTANCE, json!(1))
+    stored_plan(plan(INSTANCE, json!(1)), &KEY)
 }
 
 fn issue_request<'a>(id: &'a str, audit: &'a str, plan: &'a JsonObject) -> IssueChallenge<'a> {
@@ -793,12 +812,68 @@ fn op_1_canonical() -> String {
         "{{\"actor_id\":\"deployment_operator\",\"expected_revision\":1,\"expires_at\":{},\
          \"id\":\"op_1\",\"kind\":\"operator_restoration\",\"plan\":{{\
          \"admin_id\":\"adm_new\",\"binding_id\":\"rb_new\",\"credential_id\":\"crd_new\",\
-         \"instance_id\":\"{INSTANCE}\",\"new_recovery_public_key\":\"{}\",\
-         \"public_identity\":\"spki-sha256:new\",\"recovery_key_epoch\":1,\
+         \"instance_id\":\"{INSTANCE}\",\"new_recovery_key_algorithm\":\"ed25519\",\
+         \"new_recovery_public_key\":\"{}\",\
+         \"public_identity\":\"spki-sha256:new\",\"recovery_key_algorithm\":\"ed25519\",\
+         \"recovery_key_epoch\":1,\"recovery_public_key\":\"{}\",\
          \"trust_anchor_ref\":\"deployment/operator-ca\"}},\"tenant_id\":null}}",
         micros(expires()),
         hex(&NEW_KEY),
+        hex(&KEY),
     )
+}
+
+/// `plan` as an issue stores it when the current key is the Ed25519 key
+/// `current`: with the new key's algorithm (`ed25519`, when absent) and
+/// the current key's algorithm and encoding, the members of the format v2.
+fn stored_plan(mut plan: JsonObject, current: &[u8]) -> JsonObject {
+    plan.entry("new_recovery_key_algorithm")
+        .or_insert_with(|| json!("ed25519"));
+    plan.insert("recovery_key_algorithm".into(), json!("ed25519"));
+    plan.insert("recovery_public_key".into(), json!(hex(current)));
+    plan
+}
+
+/// Rotates the recovery key to `key` of `algorithm` by other means, as a
+/// restore's step 8 does: the epoch and the revision advance, and the key
+/// enters the history (`0005` requires both, the history at commit).
+async fn rotate_raw(pool: &PgPool, algorithm: &str, key: &[u8]) {
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO recovery_key_history (epoch, recovery_key_algorithm, recovery_public_key) \
+         SELECT recovery_key_epoch + 1, $1, $2 FROM recovery_state",
+    )
+    .bind(algorithm)
+    .bind(key)
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE recovery_state SET recovery_key_algorithm = $1, recovery_public_key = $2, \
+         recovery_key_epoch = recovery_key_epoch + 1, revision = revision + 1",
+    )
+    .bind(algorithm)
+    .bind(key)
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+}
+
+/// The recovery state row with the Ed25519 key `key` at `epoch`.
+fn ed25519_state(key: &[u8], epoch: i64, revision: i64) -> RecoveryState {
+    RecoveryState {
+        instance_id: INSTANCE.into(),
+        bootstrap_closed: true,
+        recovery_key_algorithm: "ed25519".into(),
+        recovery_public_key: key.to_vec(),
+        recovery_key_identity: registry::recovery_key_identity(
+            registry::RecoveryKeyAlgorithm::Ed25519,
+            key,
+        ),
+        recovery_key_epoch: epoch,
+        revision,
+    }
 }
 
 #[tokio::test]
@@ -811,13 +886,7 @@ async fn the_recovery_state_is_read_after_bootstrap_only() {
     let (db, pool) = bootstrapped().await;
     assert_eq!(
         get_recovery_state(&pool).await.unwrap(),
-        Some(RecoveryState {
-            instance_id: INSTANCE.into(),
-            bootstrap_closed: true,
-            recovery_public_key: KEY.to_vec(),
-            recovery_key_epoch: 1,
-            revision: 1,
-        })
+        Some(ed25519_state(&KEY, 1, 1))
     );
     db.drop([pool]).await;
 }
@@ -892,7 +961,7 @@ async fn an_issue_appends_its_event_and_then_inserts_the_operation() {
             kind: "operator_restoration".into(),
             request_digest: Sha256::digest([DIGEST_PREFIX, canonical.as_bytes()].concat()).to_vec(),
             expected_revision: 1,
-            immutable_plan: Value::Object(good_plan()),
+            immutable_plan: Value::Object(stored_plan(good_plan(), &KEY)),
             challenge_hash: Some(Sha256::digest(&m).to_vec()),
             expires_us: Some(micros(expires())),
             consumed_us: None,
@@ -1024,12 +1093,16 @@ async fn an_issue_checks_its_kind_and_plan_before_any_statement() {
     ];
     let key_plans = [
         changed("new_recovery_public_key", None),
-        changed("new_recovery_public_key", Some(json!(hex(&NEW_KEY[..31])))),
         changed(
             "new_recovery_public_key",
             Some(json!(hex(&NEW_KEY).to_uppercase())),
         ),
         changed("new_recovery_public_key", Some(json!(NEW_KEY.to_vec()))),
+    ];
+    let algorithm_plans = [
+        changed("new_recovery_key_algorithm", Some(json!("Ed25519"))),
+        changed("new_recovery_key_algorithm", Some(json!(1))),
+        changed("new_recovery_key_algorithm", Some(json!("ed448"))),
     ];
     let open_plans = [
         changed("operation", Some(json!("operator_restoration"))),
@@ -1060,26 +1133,27 @@ async fn an_issue_checks_its_kind_and_plan_before_any_statement() {
             ANCHOR_REFUSED,
         ),
     ];
+    // A key that is no key of its algorithm: one message, whatever the
+    // check that refuses it.
+    let invalid_key = "plan new_recovery_public_key is not a valid key of its algorithm";
     let weak_plans = [
-        (
-            plan_for(INSTANCE, json!(1), &other(&IDENTITY)),
-            "recovery public key is a small-order Ed25519 point",
-        ),
-        (
-            plan_for(INSTANCE, json!(1), &other(&[0; 32])),
-            "recovery public key is a small-order Ed25519 point",
-        ),
+        (plan_for(INSTANCE, json!(1), &other(&IDENTITY)), invalid_key),
+        (plan_for(INSTANCE, json!(1), &other(&[0; 32])), invalid_key),
         (
             plan_for(INSTANCE, json!(1), &other(&IDENTITY_P_PLUS_1)),
-            "recovery public key is not canonically encoded",
+            invalid_key,
         ),
         (
             plan_for(INSTANCE, json!(1), &other(&LARGE_P_PLUS_3)),
-            "recovery public key is not canonically encoded",
+            invalid_key,
         ),
         (
             plan_for(INSTANCE, json!(1), &other(&UNDECODABLE)),
-            "recovery public key is not an Ed25519 point",
+            invalid_key,
+        ),
+        (
+            plan_for(INSTANCE, json!(1), &other(&NEW_KEY[..31])),
+            invalid_key,
         ),
     ];
     let mut connection = pool.acquire().await.unwrap();
@@ -1105,11 +1179,15 @@ async fn an_issue_checks_its_kind_and_plan_before_any_statement() {
         ),
         (
             &key_plans[..],
-            "plan new_recovery_public_key is not 64 lowercase hexadecimal digits",
+            "plan new_recovery_public_key is not lowercase hexadecimal digits",
+        ),
+        (
+            &algorithm_plans[..],
+            "plan new_recovery_key_algorithm is not a recovery key algorithm",
         ),
         (
             &open_plans[..],
-            "plan has a member other than the eight of an operator restoration",
+            "plan has a member other than those of an operator restoration",
         ),
     ] {
         for plan in plans {
@@ -1171,8 +1249,12 @@ async fn no_challenge_is_issued_without_a_closed_recovery_state() {
     sqlx::raw_sql(
         "INSERT INTO instance_security_policy (instance_id) \
          VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab'); \
-         INSERT INTO recovery_state (instance_id, bootstrap_closed, recovery_public_key, \
-         recovery_key_epoch) VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', false, \
+         INSERT INTO recovery_key_history (epoch, recovery_key_algorithm, \
+         recovery_public_key) VALUES (1, 'ed25519', \
+         '\\xc050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a'); \
+         INSERT INTO recovery_state (instance_id, bootstrap_closed, recovery_key_algorithm, \
+         recovery_public_key, recovery_key_epoch) \
+         VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', false, 'ed25519', \
          '\\xc050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a', 1)",
     )
     .execute(&pool)
@@ -1945,39 +2027,35 @@ async fn a_signature_of_another_length_is_bad_signature_at_the_verify_step() {
 }
 
 /// A current recovery key that is not a canonical point of large order (a
-/// row written by other means: bootstrap refuses one) is `WeakKey`, even
-/// with the signature that a plain verification accepts for the identity
-/// key over any message.
+/// row written by other means: bootstrap refuses one), or not a pair its
+/// algorithm reads, is `WeakKey`, even with the signature that a plain
+/// verification accepts for the identity key over any message. The stored
+/// key is parsed before the plan's key is compared with it: the plan here
+/// names the bootstrap key, not the stored one, and the refusal is still
+/// `WeakKey`, not `NotBound` (the proposal, section 4). A key of another
+/// length than its algorithm's the database refuses.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_weak_current_key_is_refused() {
-    for (index, key) in [
-        &IDENTITY[..],
-        &[0; 32][..],
-        &IDENTITY_P_PLUS_1[..],
-        &LARGE_P_PLUS_3[..],
-        &UNDECODABLE[..],
-        &KEY[..31],
-        &[KEY, KEY].concat()[..],
+    let junk_pair = [0x11; 2695];
+    for (index, (algorithm, key)) in [
+        ("ed25519", &IDENTITY[..]),
+        ("ed25519", &[0; 32][..]),
+        ("ed25519", &IDENTITY_P_PLUS_1[..]),
+        ("ed25519", &LARGE_P_PLUS_3[..]),
+        ("ed25519", &UNDECODABLE[..]),
+        ("mldsa87+p384", &junk_pair[..]),
     ]
     .into_iter()
     .enumerate()
     {
         let (db, pool) = issued().await;
-        // The rotation trigger requires the epoch to advance with the key.
-        sqlx::query(
-            "UPDATE recovery_state SET recovery_public_key = $1, \
-             recovery_key_epoch = recovery_key_epoch + 1, revision = revision + 1",
-        )
-        .bind(key)
-        .execute(&pool)
-        .await
-        .unwrap();
+        rotate_raw(&pool, algorithm, key).await;
         insert_raw(
             &pool,
             "raw_weak",
             OPERATOR_RESTORATION,
-            json!(plan(INSTANCE, json!(2))),
+            json!(stored_plan(plan(INSTANCE, json!(2)), &KEY)),
             Stored::Library,
             2,
         )
@@ -2020,14 +2098,7 @@ async fn a_weak_current_key_is_refused() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_key_change_between_issue_and_restore_retires_the_challenge() {
     let (db, pool) = issued().await;
-    sqlx::query(
-        "UPDATE recovery_state SET recovery_public_key = $1, \
-         recovery_key_epoch = recovery_key_epoch + 1, revision = revision + 1",
-    )
-    .bind(&THIRD_KEY[..])
-    .execute(&pool)
-    .await
-    .unwrap();
+    rotate_raw(&pool, "ed25519", &THIRD_KEY).await;
     for seed in [&SEED, &THIRD_SEED] {
         let signature = signature_by(&mut pool.acquire().await.unwrap(), "op_1", seed).await;
         assert_refused(
@@ -2074,7 +2145,7 @@ async fn a_tampered_plan_is_refused() {
         public_identity: "spki-sha256:evil",
         ..other(&THIRD_KEY)
     };
-    let evil_plan = json!(plan_for(INSTANCE, json!(1), &evil));
+    let evil_plan = json!(stored_plan(plan_for(INSTANCE, json!(1), &evil), &KEY));
     let op_1 = pool_operation(&pool, "op_1").await;
     insert_raw(
         &pool,
@@ -2653,13 +2724,7 @@ async fn a_restore_enrolls_a_replacement_revokes_every_credential_and_rotates_th
     // The key is rotated and the used one retired.
     assert_eq!(
         get_recovery_state(&pool).await.unwrap(),
-        Some(RecoveryState {
-            instance_id: INSTANCE.into(),
-            bootstrap_closed: true,
-            recovery_public_key: NEW_KEY.to_vec(),
-            recovery_key_epoch: 2,
-            revision: 2,
-        })
+        Some(ed25519_state(&NEW_KEY, 2, 2))
     );
     // The operation: consumed at `now`, restored, at revision 3.
     assert_eq!(
@@ -2835,6 +2900,7 @@ async fn a_restore_changes_nothing_else() {
             "administrative_operation",
             "audit_chain_head",
             "audit_event",
+            "recovery_key_history",
             "recovery_state",
         ]
     );
@@ -2845,6 +2911,7 @@ async fn a_restore_changes_nothing_else() {
         ("admin_role_binding", 1),
         ("audit_event", 2),
         ("administrative_operation", 0),
+        ("recovery_key_history", 1),
         ("recovery_state", 0),
         ("audit_chain_head", 0),
     ] {
@@ -3216,10 +3283,12 @@ async fn a_colliding_replacement_is_already_exists() {
 /// A stored plan that the issue would refuse (a row written by other
 /// means, encoded and signed as the library would) is refused at step 5,
 /// at the preview and the restore: a new key equal to the current one is
-/// `RecoveryKeyUnchanged`, a reserved admin ID `ReservedActorId`, and a new
-/// key that is not a canonical point of large order or not in hexadecimal,
-/// a member other than the eight, or an empty public identity an encode
-/// error. A time outside the audit years is an encode error before any
+/// `RecoveryKeyUnchanged`, a reserved admin ID `ReservedActorId`, and a
+/// trust anchor with a space an encode error; a new key that is not a
+/// canonical point of large order or not in hexadecimal, a member other
+/// than those of the format v2, or an empty public identity is no plan of
+/// the format v2, `NotLibraryEncoding` at step 3 already. A time outside
+/// the audit years is an encode error before any
 /// statement. None leaves anything written, and the transaction stays
 /// usable for a good restore.
 #[tokio::test]
@@ -3231,11 +3300,10 @@ async fn a_refused_restore_leaves_nothing_written() {
         plan.insert(name.into(), value);
         json!(plan)
     };
+    let other_plan =
+        |key: &[u8]| json!(stored_plan(plan_for(INSTANCE, json!(1), &other(key)), &KEY));
     let rows = [
-        (
-            "raw_same",
-            json!(plan_for(INSTANCE, json!(1), &other(&KEY))),
-        ),
+        ("raw_same", other_plan(&KEY)),
         (
             "raw_reserved",
             with("admin_id", json!("deployment_operator")),
@@ -3244,18 +3312,9 @@ async fn a_refused_restore_leaves_nothing_written() {
             "raw_recovery_actor",
             with("admin_id", json!("recovery_key:2")),
         ),
-        (
-            "raw_small_order",
-            json!(plan_for(INSTANCE, json!(1), &other(&IDENTITY))),
-        ),
-        (
-            "raw_non_canonical",
-            json!(plan_for(INSTANCE, json!(1), &other(&LARGE_P_PLUS_3))),
-        ),
-        (
-            "raw_undecodable",
-            json!(plan_for(INSTANCE, json!(1), &other(&UNDECODABLE))),
-        ),
+        ("raw_small_order", other_plan(&IDENTITY)),
+        ("raw_non_canonical", other_plan(&LARGE_P_PLUS_3)),
+        ("raw_undecodable", other_plan(&UNDECODABLE)),
         (
             "raw_upper_key",
             with(
@@ -3268,6 +3327,10 @@ async fn a_refused_restore_leaves_nothing_written() {
             with("operation", json!("operator_restoration")),
         ),
         ("raw_empty_identity", with("public_identity", json!(""))),
+        (
+            "raw_anchor_space",
+            with("trust_anchor_ref", json!("operator ca")),
+        ),
     ];
     let mut signatures = BTreeMap::new();
     for (id, plan) in rows {
@@ -3318,42 +3381,36 @@ async fn a_refused_restore_leaves_nothing_written() {
             }
         }
     }
-    for (id, message) in [
-        (
-            "raw_small_order",
-            "recovery public key is a small-order Ed25519 point",
-        ),
-        (
-            "raw_non_canonical",
-            "recovery public key is not canonically encoded",
-        ),
-        (
-            "raw_undecodable",
-            "recovery public key is not an Ed25519 point",
-        ),
-        (
-            "raw_upper_key",
-            "plan new_recovery_public_key is not 64 lowercase hexadecimal digits",
-        ),
-        (
-            "raw_extra",
-            "plan has a member other than the eight of an operator restoration",
-        ),
-        (
-            "raw_empty_identity",
-            "public identity is empty or over 2048 bytes",
-        ),
+    // What the format v2 refuses is no challenge of it: refused at step 3,
+    // before the signature, whatever digest and hash the row stores.
+    for id in [
+        "raw_small_order",
+        "raw_non_canonical",
+        "raw_undecodable",
+        "raw_upper_key",
+        "raw_extra",
+        "raw_empty_identity",
     ] {
         let presented = response(id, &signatures[id]);
-        assert_restore_encode(
+        assert_not_restorable(
             preview_recovery_response(&mut transaction, &presented, now()).await,
-            message,
+            NotRestorableReason::NotLibraryEncoding,
         );
-        assert_restore_encode(
+        assert_not_restorable(
             restore_operator(&mut transaction, &presented, &restore_request()).await,
-            message,
+            NotRestorableReason::NotLibraryEncoding,
         );
     }
+    // What only the restore's own checks refuse: step 5's encode error.
+    let presented = response("raw_anchor_space", &signatures["raw_anchor_space"]);
+    assert_restore_encode(
+        preview_recovery_response(&mut transaction, &presented, now()).await,
+        ANCHOR_REFUSED,
+    );
+    assert_restore_encode(
+        restore_operator(&mut transaction, &presented, &restore_request()).await,
+        ANCHOR_REFUSED,
+    );
     let mut request = restore_request();
     request.now = UNIX_EPOCH + Duration::from_secs(253_402_300_800);
     assert_restore_encode(
@@ -3693,8 +3750,11 @@ async fn a_plan_instance_is_a_json_string() {
     let (db, pool) = migrated().await;
     sqlx::raw_sql(
         "INSERT INTO instance_security_policy (instance_id) VALUES ('12345'); \
-         INSERT INTO recovery_state (instance_id, bootstrap_closed, recovery_public_key, \
-         recovery_key_epoch) VALUES ('12345', true, \
+         INSERT INTO recovery_key_history (epoch, recovery_key_algorithm, \
+         recovery_public_key) VALUES (1, 'ed25519', \
+         '\\xc050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a'); \
+         INSERT INTO recovery_state (instance_id, bootstrap_closed, recovery_key_algorithm, \
+         recovery_public_key, recovery_key_epoch) VALUES ('12345', true, 'ed25519', \
          '\\xc050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a', 1)",
     )
     .execute(&pool)
@@ -4853,10 +4913,15 @@ async fn an_issue_records_the_key_algorithm_and_the_restore_copies_it() {
         let Value::Object(stored_plan) = &stored.immutable_plan else {
             panic!("{stored:?}");
         };
-        assert_eq!(stored_plan.len(), 8, "{stored_plan:?}");
+        // The eleven members of the format v2; the credential key's
+        // algorithm is in none of them (the recovery keys' algorithms are
+        // `ed25519` here, which the two members name).
+        assert_eq!(stored_plan.len(), 11, "{stored_plan:?}");
+        let mut without_recovery_algorithms = stored_plan.clone();
+        without_recovery_algorithms.remove("recovery_key_algorithm");
+        without_recovery_algorithms.remove("new_recovery_key_algorithm");
         assert!(
-            !stored
-                .immutable_plan
+            !Value::Object(without_recovery_algorithms)
                 .to_string()
                 .contains(&format!("\"{key_algorithm}\"")),
             "{stored:?}"
@@ -5196,5 +5261,381 @@ async fn the_original_restore_entry_point_writes_a_flagged_use_with_a_generated_
     assert_eq!(flagged.actor, restored.audit_event.actor);
     assert_eq!(flagged.sequence, restored.rotation_audit_event.sequence + 1);
     assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
+}
+
+// The hybrid pair (docs/proposals/recovery-hybrid-key.md, sections 2, 4, 6
+// and 7): a rotation from Ed25519 to a pair and on to another pair, each
+// restore verified by the stored key's algorithm, the history the restores
+// append, and the replacements an issue and a restore refuse (a downgrade,
+// a retired key, a half of a key in the history).
+
+/// A test pair made here with the provider, never enrolled anywhere but a
+/// test: the ML-DSA-87 seed, the P-384 scalar and the public encoding of
+/// section 2.
+struct TestPair {
+    seed: [u8; 32],
+    scalar: [u8; 48],
+    public_key: Vec<u8>,
+}
+
+/// The pair of the ML-DSA-87 seed of 32 bytes `seed` and the P-384 scalar
+/// of 48 bytes `scalar` (below the group order for every byte). Two pairs
+/// with the same `seed`, or the same `scalar`, share that half.
+fn test_pair(seed: u8, scalar: u8) -> TestPair {
+    let seed = [seed; 32];
+    let scalar = [scalar; 48];
+    let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &seed).unwrap();
+    let point = agreement::PrivateKey::from_private_key(&ECDH_P384, &scalar)
+        .unwrap()
+        .compute_public_key()
+        .unwrap();
+    let public_key = [
+        &[0x01, 0x01, 0x0a, 0x20][..],
+        mldsa.public_key().as_ref(),
+        &[0x00, 0x61],
+        point.as_ref(),
+    ]
+    .concat();
+    TestPair {
+        seed,
+        scalar,
+        public_key,
+    }
+}
+
+/// The pair signature of section 4 by `pair` over `message`: the encoding
+/// version, the suite, the ML-DSA-87 half (pure, empty context) and the
+/// fixed `r || s` of ECDSA P-384 with SHA-384, each after its length.
+fn pair_sign(pair: &TestPair, message: &[u8]) -> Vec<u8> {
+    let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &pair.seed).unwrap();
+    let mut mldsa_signature = vec![0; registry::MLDSA87_SIGNATURE_LENGTH];
+    assert_eq!(
+        mldsa.sign(message, &mut mldsa_signature).unwrap(),
+        registry::MLDSA87_SIGNATURE_LENGTH
+    );
+    let point_at = registry::PAIR_PUBLIC_KEY_LENGTH - registry::P384_POINT_LENGTH;
+    let p384 = EcdsaKeyPair::from_private_key_and_public_key(
+        &ECDSA_P384_SHA384_FIXED_SIGNING,
+        &pair.scalar,
+        &pair.public_key[point_at..],
+    )
+    .unwrap()
+    .sign(&SystemRandom::new(), message)
+    .unwrap();
+    let signature = [
+        &[
+            registry::PAIR_ENCODING_VERSION,
+            registry::PAIR_SUITE,
+            0x12,
+            0x13,
+        ][..],
+        &mldsa_signature,
+        &[0x00, 0x60],
+        p384.as_ref(),
+    ]
+    .concat();
+    assert_eq!(signature.len(), registry::PAIR_SIGNATURE_LENGTH);
+    signature
+}
+
+/// The identity of the pair `key`.
+fn pair_identity(key: &[u8]) -> String {
+    registry::recovery_key_identity(registry::RecoveryKeyAlgorithm::MlDsa87P384, key)
+}
+
+/// The plan for `epoch` that names `replacement`, whose key is a pair.
+fn pair_plan(epoch: i64, replacement: &Replacement<'_>) -> JsonObject {
+    let mut plan = plan_for(INSTANCE, json!(epoch), replacement);
+    plan.insert("new_recovery_key_algorithm".into(), json!("mldsa87+p384"));
+    plan
+}
+
+/// `plan` as an issue stores it when the current key is the pair
+/// `current`.
+fn stored_pair_plan(mut plan: JsonObject, current: &[u8]) -> JsonObject {
+    plan.insert("recovery_key_algorithm".into(), json!("mldsa87+p384"));
+    plan.insert("recovery_public_key".into(), json!(hex(current)));
+    plan
+}
+
+/// The recovery key history, by epoch: epoch, algorithm, key, identity.
+async fn key_history(pool: &PgPool) -> Vec<(i64, String, Vec<u8>, String)> {
+    sqlx::query_as(
+        "SELECT epoch, recovery_key_algorithm, recovery_public_key, recovery_key_identity \
+         FROM recovery_key_history ORDER BY epoch",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// A preview and then a restore of `id` with `signature` are both
+/// `RecoveryKeyRefused`, and neither writes anything.
+async fn assert_replacement_refused(pool: &PgPool, id: &str, signature: &[u8]) {
+    let before = pool_snapshot(pool).await;
+    assert!(
+        matches!(
+            preview_with(pool, id, signature, now()).await,
+            Err(RestoreError::RecoveryKeyRefused)
+        ),
+        "{id}"
+    );
+    assert!(
+        matches!(
+            restore_with(pool, id, signature, &restore_request()).await,
+            Err(RestoreError::RecoveryKeyRefused)
+        ),
+        "{id}"
+    );
+    assert_eq!(pool_snapshot(pool).await, before, "{id}");
+}
+
+/// The test pairs are pairs the service takes, and their signatures verify
+/// under their own key only, both halves of one pair needed.
+#[test]
+fn the_test_pairs_are_pairs_the_service_accepts() {
+    let pair = test_pair(0x61, 0x71);
+    let key = registry::PairPublicKey::from_bytes(&pair.public_key).unwrap();
+    assert_eq!(key.identity(), pair_identity(&pair.public_key));
+    let signature = pair_sign(&pair, b"message");
+    assert!(registry::verify_pair_signature(&key, b"message", &signature).is_ok());
+    assert!(registry::verify_pair_signature(&key, b"other message", &signature).is_err());
+    for other in [test_pair(0x61, 0x72), test_pair(0x62, 0x71)] {
+        let signature = pair_sign(&other, b"message");
+        assert!(registry::verify_pair_signature(&key, b"message", &signature).is_err());
+    }
+}
+
+/// An Ed25519 key rotates to a pair (signed with Ed25519) and the pair to
+/// another pair (signed with the pair): each issue stores both algorithms
+/// and the current key in the plan, each restore verifies by the stored
+/// key's algorithm (an Ed25519 signature, a signature by another pair or
+/// by a pair sharing one half, and a tampered one are `BadSignature`), and
+/// each rotation appends its key to the history.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_ed25519_key_rotates_to_a_pair_and_the_pair_signs_the_next_restore() {
+    let (db, pool) = bootstrapped().await;
+    let first = test_pair(0x61, 0x71);
+    let second = test_pair(0x62, 0x72);
+
+    let plan = pair_plan(
+        1,
+        &Replacement {
+            key: &first.public_key,
+            ..NEW
+        },
+    );
+    issue_on(&pool, &issue_request("op_1", "aud_issue_1", &plan))
+        .await
+        .unwrap();
+    assert_eq!(
+        pool_operation(&pool, "op_1").await.immutable_plan,
+        json!(stored_plan(plan, &KEY))
+    );
+    let restored = restore_on(&pool, "op_1", &restore_request()).await.unwrap();
+    assert_eq!(restored.recovery_key_epoch, 2);
+    let state = get_recovery_state(&pool).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            state.recovery_key_algorithm.as_str(),
+            &state.recovery_public_key[..],
+            state.recovery_key_identity.as_str(),
+            state.recovery_key_epoch,
+        ),
+        (
+            "mldsa87+p384",
+            &first.public_key[..],
+            pair_identity(&first.public_key).as_str(),
+            2,
+        )
+    );
+
+    let plan = pair_plan(2, &other(&second.public_key));
+    let issue = IssueChallenge {
+        now: at(3_000_000),
+        ..issue_request("op_2", "aud_issue_2", &plan)
+    };
+    issue_on(&pool, &issue).await.unwrap();
+    assert_eq!(
+        pool_operation(&pool, "op_2").await.immutable_plan,
+        json!(stored_pair_plan(plan, &first.public_key))
+    );
+    let challenge = stored_challenge(&mut pool.acquire().await.unwrap(), "op_2")
+        .await
+        .unwrap();
+    let later = at(4_000_000);
+    let mut tampered = pair_sign(&first, &challenge);
+    tampered[100] ^= 1;
+    for signature in [
+        sign(&SEED, &challenge),
+        pair_sign(&second, &challenge),
+        pair_sign(&test_pair(0x61, 0x72), &challenge),
+        pair_sign(&test_pair(0x63, 0x71), &challenge),
+        tampered,
+    ] {
+        assert_refused(
+            &pool,
+            "op_2",
+            &signature,
+            later,
+            NotRestorableReason::BadSignature,
+        )
+        .await;
+    }
+    let signature = pair_sign(&first, &challenge);
+    let preview = preview_with(&pool, "op_2", &signature, later)
+        .await
+        .unwrap();
+    assert_eq!(preview.new_recovery_key_epoch, 3);
+    let request = RestoreRequest {
+        audit_event_id: "aud_restore_2",
+        rotation_audit_event_id: "aud_rotate_2",
+        now: later,
+    };
+    let restored = restore_with(&pool, "op_2", &signature, &request)
+        .await
+        .unwrap();
+    assert_eq!(restored.recovery_key_epoch, 3);
+    let state = get_recovery_state(&pool).await.unwrap().unwrap();
+    assert_eq!(
+        (&state.recovery_public_key[..], state.recovery_key_epoch),
+        (&second.public_key[..], 3)
+    );
+    assert_eq!(
+        key_history(&pool).await,
+        [
+            (
+                1,
+                "ed25519".to_owned(),
+                KEY.to_vec(),
+                registry::recovery_key_identity(registry::RecoveryKeyAlgorithm::Ed25519, &KEY),
+            ),
+            (
+                2,
+                "mldsa87+p384".to_owned(),
+                first.public_key.clone(),
+                pair_identity(&first.public_key),
+            ),
+            (
+                3,
+                "mldsa87+p384".to_owned(),
+                second.public_key.clone(),
+                pair_identity(&second.public_key),
+            ),
+        ]
+    );
+    assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
+}
+
+/// Once the key is a pair, an Ed25519 replacement is a downgrade: the
+/// issue refuses it (`RecoveryKeyAlgorithm`) before writing anything, and
+/// a challenge naming one written by other means is `RecoveryKeyRefused`
+/// at the preview and the restore, though signed by the current pair.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pair_is_never_replaced_by_an_ed25519_key() {
+    let (db, pool) = issued().await;
+    let pair = test_pair(0x63, 0x73);
+    rotate_raw(&pool, "mldsa87+p384", &pair.public_key).await;
+
+    let plan = plan(INSTANCE, json!(2));
+    let before = pool_snapshot(&pool).await;
+    assert!(matches!(
+        issue_on(&pool, &issue_request("op_2", "aud_issue_2", &plan)).await,
+        Err(ChallengeError::RecoveryKeyAlgorithm)
+    ));
+    assert_eq!(pool_snapshot(&pool).await, before);
+
+    let mut stored = stored_pair_plan(plan, &pair.public_key);
+    stored.insert("new_recovery_key_algorithm".into(), json!("ed25519"));
+    insert_raw(
+        &pool,
+        "raw_downgrade",
+        OPERATOR_RESTORATION,
+        Value::Object(stored),
+        Stored::Library,
+        2,
+    )
+    .await;
+    let challenge = stored_challenge(&mut pool.acquire().await.unwrap(), "raw_downgrade")
+        .await
+        .unwrap();
+    assert_replacement_refused(&pool, "raw_downgrade", &pair_sign(&pair, &challenge)).await;
+    db.drop([pool]).await;
+}
+
+/// A key in the recovery key history, or a pair with one half of a key in
+/// it, never returns: the issue refuses it (`RecoveryKeyRetired`), and a
+/// challenge naming one written by other means is `RecoveryKeyRefused` at
+/// the preview and the restore. A fresh pair is still issued.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_retired_key_or_half_is_refused_at_issue_and_restore() {
+    let (db, pool) = issued().await;
+    rotate_raw(&pool, "ed25519", &NEW_KEY).await;
+
+    // The epoch 1 key, though Ed25519 may still replace Ed25519.
+    let retired = plan_for(INSTANCE, json!(2), &other(&KEY));
+    assert!(matches!(
+        issue_on(&pool, &issue_request("op_2", "aud_issue_2", &retired)).await,
+        Err(ChallengeError::RecoveryKeyRetired)
+    ));
+    insert_raw(
+        &pool,
+        "raw_retired",
+        OPERATOR_RESTORATION,
+        json!(stored_plan(retired, &NEW_KEY)),
+        Stored::Library,
+        2,
+    )
+    .await;
+    let signature =
+        signature_by(&mut pool.acquire().await.unwrap(), "raw_retired", &NEW_SEED).await;
+    assert_replacement_refused(&pool, "raw_retired", &signature).await;
+
+    let current = test_pair(0x64, 0x74);
+    rotate_raw(&pool, "mldsa87+p384", &current.public_key).await;
+    for (index, half) in [test_pair(0x64, 0x75), test_pair(0x65, 0x74)]
+        .into_iter()
+        .enumerate()
+    {
+        let plan = pair_plan(3, &other(&half.public_key));
+        assert!(
+            matches!(
+                issue_on(&pool, &issue_request("op_2", "aud_issue_2", &plan)).await,
+                Err(ChallengeError::RecoveryKeyRetired)
+            ),
+            "{index}"
+        );
+        let id = format!("raw_half_{index}");
+        insert_raw(
+            &pool,
+            &id,
+            OPERATOR_RESTORATION,
+            json!(stored_pair_plan(plan, &current.public_key)),
+            Stored::Library,
+            3,
+        )
+        .await;
+        let challenge = stored_challenge(&mut pool.acquire().await.unwrap(), &id)
+            .await
+            .unwrap();
+        assert_replacement_refused(&pool, &id, &pair_sign(&current, &challenge)).await;
+    }
+
+    let fresh = test_pair(0x66, 0x76);
+    issue_on(
+        &pool,
+        &issue_request(
+            "op_2",
+            "aud_issue_2",
+            &pair_plan(3, &other(&fresh.public_key)),
+        ),
+    )
+    .await
+    .unwrap();
     db.drop([pool]).await;
 }

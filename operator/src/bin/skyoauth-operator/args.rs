@@ -134,37 +134,42 @@
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-use skyoauth_operator::{
-    recovery::RecoveryPublicKey,
-    remote::{
-        APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision,
-        InstanceId, KEYSET_CREATE_IDLE_WAIT, KeysetName, MAX_WAIT, MIN_APPROVE_WAIT,
-        MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue,
-        PrincipalName, READ_IDLE_WAIT, RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
-    },
+#[cfg(feature = "ed25519-recovery")]
+use skyoauth_operator::recovery::RecoveryPublicKey;
+use skyoauth_operator::remote::{
+    APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision, InstanceId,
+    KEYSET_CREATE_IDLE_WAIT, KeysetName, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
+    MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName, READ_IDLE_WAIT,
+    RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
 };
 
 use super::Failure;
 
-/// The text of `--help`.
-pub const HELP: &str = "\
-skyoauth-operator: checks and signs a recovery challenge offline, and checks
-its signed response; on the service's host, bootstraps the instance, issues
-the challenge, restores with its signed response and reads the recovery
-state over the service's deployment-local socket
+// The pieces of `--help` that name the Ed25519 recovery flags (`--seed-file`
+// and the HEX key flags), one text for each setting of the
+// `ed25519-recovery` feature: a build without it does not list the flags
+// it does not have (docs/proposals/recovery-hybrid-key.md, section 6).
+// Each expands to a string literal for `concat!` in [`HELP`].
 
-Usage:
-  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
-      [--replacement-identity ID] [--trust-anchor REF] [--new-recovery-key HEX]
-      [--now MICROS]
-  skyoauth-operator sign --challenge FILE --seed-file FILE --out FILE
-      --instance-id ID --epoch N --replacement-identity ID --trust-anchor REF
-      --new-recovery-key HEX [--now MICROS]
-  skyoauth-operator verify-response --challenge FILE --response FILE --key HEX
+/// The usage lines of the recovery commands, with the Ed25519 flags.
+#[cfg(feature = "ed25519-recovery")]
+macro_rules! recovery_usage {
+    () => {
+        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+      [--replacement-identity ID] [--trust-anchor REF]
+      [--new-recovery-key HEX | --new-recovery-key-file FILE] [--now MICROS]
+  skyoauth-operator sign --challenge FILE (--seed-file FILE | --key-file FILE)
+      --out FILE --instance-id ID --epoch N --replacement-identity ID
+      --trust-anchor REF
+      (--new-recovery-key HEX | --new-recovery-key-file FILE) [--now MICROS]
+  skyoauth-operator verify-response --challenge FILE --response FILE
+      (--key HEX | --recovery-key-file FILE)
   skyoauth-operator bootstrap SOCKET --instance-id ID --credential-spki FILE
-      --trust-anchor REF --recovery-key HEX                        (Unix only)
+      --trust-anchor REF
+      (--recovery-key HEX | --recovery-key-file FILE)              (Unix only)
   skyoauth-operator issue-challenge SOCKET --credential-spki FILE
-      --trust-anchor REF --new-recovery-key HEX --out FILE         (Unix only)
+      --trust-anchor REF --out FILE
+      (--new-recovery-key HEX | --new-recovery-key-file FILE)      (Unix only)
   skyoauth-operator preview SOCKET --response FILE                 (Unix only)
   skyoauth-operator restore SOCKET --response FILE                 (Unix only)
   skyoauth-operator status SOCKET [--challenge FILE | --response FILE]
@@ -172,8 +177,172 @@ Usage:
   skyoauth-operator status SOCKET --reconcile restore
       (--challenge FILE | --response FILE)                         (Unix only)
   skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
-      --credential-spki FILE --trust-anchor REF --recovery-key HEX (Unix only)
-  skyoauth-operator remote status CONN                             (Unix only)
+      --credential-spki FILE --trust-anchor REF
+      (--recovery-key HEX | --recovery-key-file FILE)              (Unix only)
+"
+    };
+}
+
+/// The usage lines of the recovery commands, the pair's flags only.
+#[cfg(not(feature = "ed25519-recovery"))]
+macro_rules! recovery_usage {
+    () => {
+        "  skyoauth-operator verify-challenge --challenge FILE --instance-id ID --epoch N
+      [--replacement-identity ID] [--trust-anchor REF]
+      [--new-recovery-key-file FILE] [--now MICROS]
+  skyoauth-operator sign --challenge FILE --key-file FILE
+      --out FILE --instance-id ID --epoch N --replacement-identity ID
+      --trust-anchor REF
+      --new-recovery-key-file FILE [--now MICROS]
+  skyoauth-operator verify-response --challenge FILE --response FILE
+      --recovery-key-file FILE
+  skyoauth-operator bootstrap SOCKET --instance-id ID --credential-spki FILE
+      --trust-anchor REF
+      --recovery-key-file FILE                                     (Unix only)
+  skyoauth-operator issue-challenge SOCKET --credential-spki FILE
+      --trust-anchor REF --out FILE
+      --new-recovery-key-file FILE                                 (Unix only)
+  skyoauth-operator preview SOCKET --response FILE                 (Unix only)
+  skyoauth-operator restore SOCKET --response FILE                 (Unix only)
+  skyoauth-operator status SOCKET [--challenge FILE | --response FILE]
+      [--credential-spki FILE]                                     (Unix only)
+  skyoauth-operator status SOCKET --reconcile restore
+      (--challenge FILE | --response FILE)                         (Unix only)
+  skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
+      --credential-spki FILE --trust-anchor REF
+      --recovery-key-file FILE                                     (Unix only)
+"
+    };
+}
+
+/// The help of `verify-challenge` and `sign`, with the Ed25519 flags.
+#[cfg(feature = "ed25519-recovery")]
+macro_rules! offline_help {
+    () => {
+        "verify-challenge reads the challenge artifact (the issue_challenge reply
+line, verbatim), checks it against the given values and the clock, and
+prints the restoration plan to compare. The replacement is confirmed
+(replacement_confirmed: yes, exit 0) only when --replacement-identity,
+--trust-anchor and --new-recovery-key are all given and match; when one of
+them is not given, the output names it and the exit code is 4. Signing
+also needs the signer's key to differ from the plan's new recovery key,
+which this command cannot check.
+
+sign checks the challenge as verify-challenge does, with every value
+required, then signs it with the recovery private key of the seed file and
+writes the response artifact to --out, a new file (mode 0600 on Unix; an
+existing file is never overwritten). The seed file holds the 32-byte seed
+as 64 lowercase hex digits and at most one newline. On Unix it must be a
+regular file, not a symbolic link, owned by the effective user, of mode
+0600 exactly: run sign as the seed file's owner (not with sudo), and never
+install this binary setuid or setgid. That check reads no access control
+list: on macOS an ACL can let others read the seed file or a new --out file
+(inherited from its directory) whatever the mode shows, so remove ACLs from
+the seed file and from the --out directory (ls -le, chmod -N).
+On Windows its protection is NOT checked: keep it where only you can read
+it. The seed is never taken from the command line or the environment,
+never printed, and wiped from this process's memory once used. That is a
+best effort; not wiped are copies the system makes (swap, a core dump),
+copies the compiler leaves when it moves a value, and the signing
+library's intermediate values: ed25519-dalek 3.0.0 leaves the 64-byte
+SHA-512 digest of the seed (the expanded key) and a copy of its first
+half on the stack. Disable core dumps and use encrypted or no swap.
+"
+    };
+}
+
+/// The help of `verify-challenge` and `sign`, the pair's flags only.
+#[cfg(not(feature = "ed25519-recovery"))]
+macro_rules! offline_help {
+    () => {
+        "verify-challenge reads the challenge artifact (the issue_challenge reply
+line, verbatim), checks it against the given values and the clock, and
+prints the restoration plan to compare. The replacement is confirmed
+(replacement_confirmed: yes, exit 0) only when --replacement-identity,
+--trust-anchor and --new-recovery-key-file are all given and match; when
+one of them is not given, the output names it and the exit code is 4.
+Signing also needs the signer's key to differ from the plan's new
+recovery key, which this command cannot check.
+
+sign checks the challenge as verify-challenge does, with every value
+required, then signs it with the recovery private key of the key file
+(--key-file) and writes the response artifact to --out, a new file (mode
+0600 on Unix; an existing file is never overwritten). On Unix the key file
+must be a regular file, not a symbolic link, owned by the effective user,
+of mode 0600 exactly: run sign as the key file's owner (not with sudo),
+and never install this binary setuid or setgid. That check reads no
+access control list: on macOS an ACL can let others read the key file or
+a new --out file (inherited from its directory) whatever the mode shows,
+so remove ACLs from the key file and from the --out directory (ls -le,
+chmod -N). On Windows its protection is NOT checked: keep it where only
+you can read it. The key is never taken from the command line or the
+environment, never printed, and the file's bytes are wiped from this
+process's memory once used. That is a best effort; not wiped are copies
+the system makes (swap, a core dump), copies the compiler leaves when it
+moves a value, and what the signing library holds while it signs.
+Disable core dumps and use encrypted or no swap.
+"
+    };
+}
+
+/// The help of `verify-response` and of the recovery keys, with the
+/// Ed25519 flags.
+#[cfg(feature = "ed25519-recovery")]
+macro_rules! recovery_key_help {
+    () => {
+        "verify-response checks the response artifact's signature over the
+challenge with the recovery public key --key (64 lowercase hex digits) or
+--recovery-key-file (a recovery public key file).
+
+The recovery challenge is of the format v2 (skyoauth.recovery_challenge.v2);
+a challenge of the format v1 is refused. A recovery key is an Ed25519 key
+(the HEX flags and --seed-file) or the hybrid ML-DSA-87 + ECDSA P-384 pair
+(mldsa87+p384): its public key file (--recovery-key-file,
+--new-recovery-key-file) and its key file (--key-file, of mode 0600, read as
+the seed file is). verify-challenge prints the algorithm and the identity of
+the current and of the new key, never the key itself. sign signs with the
+key the challenge names, of its algorithm, and checks its own signature
+before it writes it; a pair signs randomized. The Ed25519 flags exist only
+in a build with the ed25519-recovery feature (on by default until the
+first release).
+"
+    };
+}
+
+/// The help of `verify-response` and of the recovery keys, the pair's
+/// flags only.
+#[cfg(not(feature = "ed25519-recovery"))]
+macro_rules! recovery_key_help {
+    () => {
+        "verify-response checks the response artifact's signature over the
+challenge with the recovery public key of --recovery-key-file (a recovery
+public key file).
+
+The recovery challenge is of the format v2 (skyoauth.recovery_challenge.v2);
+a challenge of the format v1 is refused. A recovery key is the hybrid
+ML-DSA-87 + ECDSA P-384 pair (mldsa87+p384): its public key file
+(--recovery-key-file, --new-recovery-key-file) and its key file
+(--key-file, of mode 0600). verify-challenge prints the algorithm and the
+identity of the current and of the new key, never the key itself. sign
+signs with the key the challenge names, and checks its own signature
+before it writes it; a pair signs randomized. This build has no Ed25519
+recovery key flags: it was built without the ed25519-recovery feature.
+"
+    };
+}
+
+/// The text of `--help`.
+pub const HELP: &str = concat!(
+    "\
+skyoauth-operator: checks and signs a recovery challenge offline, and checks
+its signed response; on the service's host, bootstraps the instance, issues
+the challenge, restores with its signed response and reads the recovery
+state over the service's deployment-local socket
+
+Usage:
+",
+    recovery_usage!(),
+    "  skyoauth-operator remote status CONN                             (Unix only)
   skyoauth-operator remote operations list CONN [--tenant ID]
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote operations get CONN [--tenant ID]
@@ -377,35 +546,9 @@ Usage:
   file (the default, --key) is the only one this release has, and pkcs11 is
   refused (exit 2) before any file is read, never replaced by the file.
 
-verify-challenge reads the challenge artifact (the issue_challenge reply
-line, verbatim), checks it against the given values and the clock, and
-prints the restoration plan to compare. The replacement is confirmed
-(replacement_confirmed: yes, exit 0) only when --replacement-identity,
---trust-anchor and --new-recovery-key are all given and match; when one of
-them is not given, the output names it and the exit code is 4. Signing
-also needs the signer's key to differ from the plan's new recovery key,
-which this command cannot check.
-
-sign checks the challenge as verify-challenge does, with every value
-required, then signs it with the recovery private key of the seed file and
-writes the response artifact to --out, a new file (mode 0600 on Unix; an
-existing file is never overwritten). The seed file holds the 32-byte seed
-as 64 lowercase hex digits and at most one newline. On Unix it must be a
-regular file, not a symbolic link, owned by the effective user, of mode
-0600 exactly: run sign as the seed file's owner (not with sudo), and never
-install this binary setuid or setgid. That check reads no access control
-list: on macOS an ACL can let others read the seed file or a new --out file
-(inherited from its directory) whatever the mode shows, so remove ACLs from
-the seed file and from the --out directory (ls -le, chmod -N).
-On Windows its protection is NOT checked: keep it where only you can read
-it. The seed is never taken from the command line or the environment,
-never printed, and wiped from this process's memory once used. That is a
-best effort; not wiped are copies the system makes (swap, a core dump),
-copies the compiler leaves when it moves a value, and the signing
-library's intermediate values: ed25519-dalek 3.0.0 leaves the 64-byte
-SHA-512 digest of the seed (the expanded key) and a copy of its first
-half on the stack. Disable core dumps and use encrypted or no swap.
-
+",
+    offline_help!(),
+    "
 A refused sign creates no file. A write to --out that fails (exit 3) may
 leave a partial or empty file: remove it. Under a file-size limit
 (ulimit -f) the process may instead be killed by SIGXFSZ, without exiting
@@ -414,9 +557,9 @@ output fails (exit 3), --out is complete: check it with verify-response
 before signing again, since a retry at the same path fails while the file
 exists.
 
-verify-response checks the response artifact's signature over the
-challenge with the recovery public key --key (64 lowercase hex digits).
-
+",
+    recovery_key_help!(),
+    "
 --now MICROS is the time to check against, in microseconds since the Unix
 epoch; without it the system clock is used. The clock used is printed.
 
@@ -1637,7 +1780,8 @@ or service write: the write was not sent; a service grant write: the
 same), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
-";
+"
+);
 
 /// A command and its flags.
 pub enum Command {
@@ -1747,6 +1891,25 @@ pub enum Command {
     RemoteKeysetParentWrite(RemoteKeysetParentWrite),
 }
 
+/// A recovery public key as the command line gives it: its HEX (Ed25519,
+/// only where the `ed25519-recovery` switch is on) or the path of a public
+/// key file (`skyoauth-recovery-public-key-v1 mldsa87+p384`), which the
+/// command reads (`input::recovery_key`). The key is boxed: a
+/// `RecoveryPublicKey` holds room for a pair's encoding.
+pub enum KeyInput {
+    #[cfg(feature = "ed25519-recovery")]
+    Hex(Box<RecoveryPublicKey>),
+    File(PathBuf),
+}
+
+/// The signing key of `sign`: a seed file (Ed25519, only where the switch
+/// is on) or a key file (the pair), each read by the command.
+pub enum SignerFile {
+    #[cfg(feature = "ed25519-recovery")]
+    Seed(PathBuf),
+    Pair(PathBuf),
+}
+
 /// The flags of `verify-challenge`.
 pub struct VerifyChallenge {
     pub challenge: PathBuf,
@@ -1754,22 +1917,25 @@ pub struct VerifyChallenge {
     pub epoch: i64,
     pub replacement_identity: Option<String>,
     pub trust_anchor: Option<String>,
-    pub new_recovery_key: Option<RecoveryPublicKey>,
+    /// `--new-recovery-key` or `--new-recovery-key-file`, at most one.
+    pub new_recovery_key: Option<KeyInput>,
     pub now: Option<i64>,
 }
 
 /// The flags of `sign`: those of `verify-challenge`, the replacement's
-/// three values required, the seed file and the output file (required:
+/// three values required, the signing key and the output file (required:
 /// the response is never written to standard output, where a closed or
 /// redirected descriptor would lose it or bypass the new file's checks).
 pub struct Sign {
     pub challenge: PathBuf,
-    pub seed_file: PathBuf,
+    /// `--seed-file` or `--key-file`, exactly one.
+    pub signer_file: SignerFile,
     pub instance_id: String,
     pub epoch: i64,
     pub replacement_identity: String,
     pub trust_anchor: String,
-    pub new_recovery_key: RecoveryPublicKey,
+    /// `--new-recovery-key` or `--new-recovery-key-file`, exactly one.
+    pub new_recovery_key: KeyInput,
     pub now: Option<i64>,
     pub out: PathBuf,
 }
@@ -1778,7 +1944,8 @@ pub struct Sign {
 pub struct VerifyResponse {
     pub challenge: PathBuf,
     pub response: PathBuf,
-    pub key: RecoveryPublicKey,
+    /// `--key` or `--recovery-key-file`, exactly one.
+    pub key: KeyInput,
 }
 
 /// Whom the client trusts with the directories on the way to the socket
@@ -1819,7 +1986,8 @@ pub struct Bootstrap {
     pub instance_id: String,
     pub credential_spki: PathBuf,
     pub trust_anchor: String,
-    pub recovery_key: RecoveryPublicKey,
+    /// `--recovery-key` or `--recovery-key-file`, exactly one.
+    pub recovery_key: KeyInput,
 }
 
 /// The flags of `issue-challenge`: the three values of its request and the
@@ -1830,7 +1998,8 @@ pub struct IssueChallenge {
     pub socket: SocketFlags,
     pub credential_spki: PathBuf,
     pub trust_anchor: String,
-    pub new_recovery_key: RecoveryPublicKey,
+    /// `--new-recovery-key` or `--new-recovery-key-file`, exactly one.
+    pub new_recovery_key: KeyInput,
     pub out: PathBuf,
 }
 
@@ -1871,7 +2040,7 @@ pub enum StatusQuery {
         instance_id: String,
         credential_spki: PathBuf,
         trust_anchor: String,
-        recovery_key: RecoveryPublicKey,
+        recovery_key: KeyInput,
     },
 }
 
@@ -3009,6 +3178,9 @@ const EPOCH: &str = "--epoch";
 const REPLACEMENT_IDENTITY: &str = "--replacement-identity";
 const TRUST_ANCHOR: &str = "--trust-anchor";
 const NEW_RECOVERY_KEY: &str = "--new-recovery-key";
+const NEW_RECOVERY_KEY_FILE: &str = "--new-recovery-key-file";
+const KEY_FILE: &str = "--key-file";
+const RECOVERY_KEY_FILE: &str = "--recovery-key-file";
 const NOW: &str = "--now";
 const RESPONSE: &str = "--response";
 const KEY: &str = "--key";
@@ -3084,29 +3256,44 @@ const _: () =
 /// off Unix.
 const DEFAULT_SOCKET: &str = "/run/skyoauth/local.sock";
 
-/// The flags of each command.
-const VERIFY_CHALLENGE_FLAGS: [&str; 7] = [
+/// The flags of each command. The Ed25519 flags (`--seed-file` and the
+/// HEX key flags) are known only in a build with the `ed25519-recovery`
+/// switch: without it they are unknown flags, a usage error
+/// (docs/proposals/recovery-hybrid-key.md, sections 6 and 7).
+const VERIFY_CHALLENGE_FLAGS: &[&str] = &[
     CHALLENGE,
     INSTANCE_ID,
     EPOCH,
     REPLACEMENT_IDENTITY,
     TRUST_ANCHOR,
+    #[cfg(feature = "ed25519-recovery")]
     NEW_RECOVERY_KEY,
+    NEW_RECOVERY_KEY_FILE,
     NOW,
 ];
-const SIGN_FLAGS: [&str; 9] = [
+const SIGN_FLAGS: &[&str] = &[
     CHALLENGE,
+    #[cfg(feature = "ed25519-recovery")]
     SEED_FILE,
+    KEY_FILE,
     OUT,
     INSTANCE_ID,
     EPOCH,
     REPLACEMENT_IDENTITY,
     TRUST_ANCHOR,
+    #[cfg(feature = "ed25519-recovery")]
     NEW_RECOVERY_KEY,
+    NEW_RECOVERY_KEY_FILE,
     NOW,
 ];
-const VERIFY_RESPONSE_FLAGS: [&str; 3] = [CHALLENGE, RESPONSE, KEY];
-const BOOTSTRAP_FLAGS: [&str; 9] = [
+const VERIFY_RESPONSE_FLAGS: &[&str] = &[
+    CHALLENGE,
+    RESPONSE,
+    #[cfg(feature = "ed25519-recovery")]
+    KEY,
+    RECOVERY_KEY_FILE,
+];
+const BOOTSTRAP_FLAGS: &[&str] = &[
     SOCKET,
     SERVICE_UID,
     TRUST_ANCESTORS,
@@ -3115,9 +3302,11 @@ const BOOTSTRAP_FLAGS: [&str; 9] = [
     INSTANCE_ID,
     CREDENTIAL_SPKI,
     TRUST_ANCHOR,
+    #[cfg(feature = "ed25519-recovery")]
     RECOVERY_KEY,
+    RECOVERY_KEY_FILE,
 ];
-const ISSUE_CHALLENGE_FLAGS: [&str; 9] = [
+const ISSUE_CHALLENGE_FLAGS: &[&str] = &[
     SOCKET,
     SERVICE_UID,
     TRUST_ANCESTORS,
@@ -3125,7 +3314,9 @@ const ISSUE_CHALLENGE_FLAGS: [&str; 9] = [
     IDLE_WAIT,
     CREDENTIAL_SPKI,
     TRUST_ANCHOR,
+    #[cfg(feature = "ed25519-recovery")]
     NEW_RECOVERY_KEY,
+    NEW_RECOVERY_KEY_FILE,
     OUT,
 ];
 /// The flags of `preview` and of `restore`.
@@ -3137,7 +3328,7 @@ const RESPONSE_FLAGS: [&str; 6] = [
     IDLE_WAIT,
     RESPONSE,
 ];
-const STATUS_FLAGS: [&str; 12] = [
+const STATUS_FLAGS: &[&str] = &[
     SOCKET,
     SERVICE_UID,
     TRUST_ANCESTORS,
@@ -3149,7 +3340,9 @@ const STATUS_FLAGS: [&str; 12] = [
     RECONCILE,
     INSTANCE_ID,
     TRUST_ANCHOR,
+    #[cfg(feature = "ed25519-recovery")]
     RECOVERY_KEY,
+    RECOVERY_KEY_FILE,
 ];
 /// The connection flags of every remote command that take a value (CONN).
 const CONN_FLAGS: [&str; 9] = [
@@ -3202,7 +3395,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
     }
     match command.to_str() {
         Some(VERIFY_CHALLENGE) => {
-            let Some(mut given) = Given::read(VERIFY_CHALLENGE, &VERIFY_CHALLENGE_FLAGS, flags)?
+            let Some(mut given) = Given::read(VERIFY_CHALLENGE, VERIFY_CHALLENGE_FLAGS, flags)?
             else {
                 return Ok(Command::Help);
             };
@@ -3214,25 +3407,23 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
                     .ok_or_else(|| usage(format!("{EPOCH} is required")))?,
                 replacement_identity: given.text(REPLACEMENT_IDENTITY)?,
                 trust_anchor: given.text(TRUST_ANCHOR)?,
-                new_recovery_key: given.key(NEW_RECOVERY_KEY)?,
+                new_recovery_key: given.key_input(NEW_RECOVERY_KEY, NEW_RECOVERY_KEY_FILE)?,
                 now: given.integer(NOW)?,
             }))
         }
         Some(VERIFY_RESPONSE) => {
-            let Some(mut given) = Given::read(VERIFY_RESPONSE, &VERIFY_RESPONSE_FLAGS, flags)?
+            let Some(mut given) = Given::read(VERIFY_RESPONSE, VERIFY_RESPONSE_FLAGS, flags)?
             else {
                 return Ok(Command::Help);
             };
             Ok(Command::VerifyResponse(VerifyResponse {
                 challenge: given.required_path(CHALLENGE)?,
                 response: given.required_path(RESPONSE)?,
-                key: given
-                    .key(KEY)?
-                    .ok_or_else(|| usage(format!("{KEY} is required")))?,
+                key: given.required_key_input(KEY, RECOVERY_KEY_FILE)?,
             }))
         }
         Some(SIGN) => {
-            let Some(mut given) = Given::read(SIGN, &SIGN_FLAGS, flags)? else {
+            let Some(mut given) = Given::read(SIGN, SIGN_FLAGS, flags)? else {
                 return Ok(Command::Help);
             };
             // Every expectation is required: `sign` signs only a confirmed
@@ -3240,7 +3431,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
             // command line alone, before anything is read.
             Ok(Command::Sign(Sign {
                 challenge: given.required_path(CHALLENGE)?,
-                seed_file: given.required_path(SEED_FILE)?,
+                signer_file: given.signer_file()?,
                 out: given.required_path(OUT)?,
                 instance_id: given.required_text(INSTANCE_ID)?,
                 epoch: given
@@ -3249,13 +3440,12 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
                 replacement_identity: given.required_text(REPLACEMENT_IDENTITY)?,
                 trust_anchor: given.required_text(TRUST_ANCHOR)?,
                 new_recovery_key: given
-                    .key(NEW_RECOVERY_KEY)?
-                    .ok_or_else(|| usage(format!("{NEW_RECOVERY_KEY} is required")))?,
+                    .required_key_input(NEW_RECOVERY_KEY, NEW_RECOVERY_KEY_FILE)?,
                 now: given.integer(NOW)?,
             }))
         }
         Some(BOOTSTRAP) => {
-            let Some(mut given) = Given::read(BOOTSTRAP, &BOOTSTRAP_FLAGS, flags)? else {
+            let Some(mut given) = Given::read(BOOTSTRAP, BOOTSTRAP_FLAGS, flags)? else {
                 return Ok(Command::Help);
             };
             let socket = given.socket_flags()?;
@@ -3274,7 +3464,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
             }))
         }
         Some(ISSUE_CHALLENGE) => {
-            let Some(mut given) = Given::read(ISSUE_CHALLENGE, &ISSUE_CHALLENGE_FLAGS, flags)?
+            let Some(mut given) = Given::read(ISSUE_CHALLENGE, ISSUE_CHALLENGE_FLAGS, flags)?
             else {
                 return Ok(Command::Help);
             };
@@ -3283,8 +3473,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
                 credential_spki: given.required_path(CREDENTIAL_SPKI)?,
                 trust_anchor: given.required_text(TRUST_ANCHOR)?,
                 new_recovery_key: given
-                    .key(NEW_RECOVERY_KEY)?
-                    .ok_or_else(|| usage(format!("{NEW_RECOVERY_KEY} is required")))?,
+                    .required_key_input(NEW_RECOVERY_KEY, NEW_RECOVERY_KEY_FILE)?,
                 out: given.required_path(OUT)?,
             }))
         }
@@ -3307,7 +3496,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
             }))
         }
         Some(STATUS) => {
-            let Some(mut given) = Given::read(STATUS, &STATUS_FLAGS, flags)? else {
+            let Some(mut given) = Given::read(STATUS, STATUS_FLAGS, flags)? else {
                 return Ok(Command::Help);
             };
             let socket = given.socket_flags()?;
@@ -4885,7 +5074,7 @@ fn status_query(given: &mut Given) -> Result<StatusQuery, Failure> {
     };
     match reconcile.as_deref() {
         None => {
-            given.refuse(&[INSTANCE_ID, TRUST_ANCHOR, RECOVERY_KEY], |flag| {
+            given.refuse(BOOTSTRAP_ONLY_FLAGS, |flag| {
                 format!("{flag} is only for {RECONCILE} bootstrap")
             })?;
             Ok(StatusQuery::Read {
@@ -4897,7 +5086,7 @@ fn status_query(given: &mut Given) -> Result<StatusQuery, Failure> {
             given.refuse(&[CREDENTIAL_SPKI], |flag| {
                 format!("{flag} is not for {RECONCILE} restore")
             })?;
-            given.refuse(&[INSTANCE_ID, TRUST_ANCHOR, RECOVERY_KEY], |flag| {
+            given.refuse(BOOTSTRAP_ONLY_FLAGS, |flag| {
                 format!("{flag} is only for {RECONCILE} bootstrap")
             })?;
             let operation = operation.ok_or_else(|| {
@@ -4935,26 +5124,95 @@ struct Given {
     values: Vec<(&'static str, OsString)>,
 }
 
+/// The flags of `status` that only `--reconcile bootstrap` takes.
+const BOOTSTRAP_ONLY_FLAGS: &[&str] = &[
+    INSTANCE_ID,
+    TRUST_ANCHOR,
+    #[cfg(feature = "ed25519-recovery")]
+    RECOVERY_KEY,
+    RECOVERY_KEY_FILE,
+];
+
 /// The values of a bootstrap, which `bootstrap` sends and `status
 /// --reconcile bootstrap` compares.
 struct BootstrapValues {
     instance_id: String,
     credential_spki: PathBuf,
     trust_anchor: String,
-    recovery_key: RecoveryPublicKey,
+    recovery_key: KeyInput,
 }
 
 impl Given {
     /// The values of a bootstrap, all required, read by the one parser of
-    /// both commands, so that what one takes the other takes.
+    /// both commands, so that what one takes the other takes: the recovery
+    /// key by exactly one of `--recovery-key HEX` (where the Ed25519 switch
+    /// is on) and `--recovery-key-file FILE`.
     fn bootstrap_values(&mut self) -> Result<BootstrapValues, Failure> {
         Ok(BootstrapValues {
             instance_id: self.required_text(INSTANCE_ID)?,
             credential_spki: self.required_path(CREDENTIAL_SPKI)?,
             trust_anchor: self.required_text(TRUST_ANCHOR)?,
-            recovery_key: self
-                .key(RECOVERY_KEY)?
-                .ok_or_else(|| usage(format!("{RECOVERY_KEY} is required")))?,
+            recovery_key: self.required_key_input(RECOVERY_KEY, RECOVERY_KEY_FILE)?,
+        })
+    }
+
+    /// A recovery public key given by `hex_flag` (64 lowercase hexadecimal
+    /// digits, Ed25519; read only where the Ed25519 switch is on: without
+    /// it the flag is unknown and refused before this) or by `file_flag`
+    /// (a public key file, read by the command). `None` when neither is
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Usage`] when both are given, or for a HEX that is not a
+    /// key.
+    #[cfg_attr(not(feature = "ed25519-recovery"), allow(clippy::unnecessary_wraps))]
+    fn key_input(&mut self, hex_flag: &str, file_flag: &str) -> Result<Option<KeyInput>, Failure> {
+        let file = self.take(file_flag).map(PathBuf::from);
+        #[cfg(feature = "ed25519-recovery")]
+        if let Some(key) = self.key(hex_flag)? {
+            if file.is_some() {
+                return Err(usage(format!(
+                    "{hex_flag} and {file_flag} cannot both be given"
+                )));
+            }
+            return Ok(Some(KeyInput::Hex(Box::new(key))));
+        }
+        #[cfg(not(feature = "ed25519-recovery"))]
+        let _ = hex_flag;
+        Ok(file.map(KeyInput::File))
+    }
+
+    /// [`Given::key_input`], required: exactly one of the two flags.
+    fn required_key_input(&mut self, hex_flag: &str, file_flag: &str) -> Result<KeyInput, Failure> {
+        self.key_input(hex_flag, file_flag)?.ok_or_else(|| {
+            if cfg!(feature = "ed25519-recovery") {
+                usage(format!("{hex_flag} or {file_flag} is required"))
+            } else {
+                usage(format!("{file_flag} is required"))
+            }
+        })
+    }
+
+    /// The signing key of `sign`: exactly one of `--seed-file` (Ed25519,
+    /// where the switch is on) and `--key-file` (the pair).
+    fn signer_file(&mut self) -> Result<SignerFile, Failure> {
+        let pair = self.take(KEY_FILE).map(PathBuf::from);
+        #[cfg(feature = "ed25519-recovery")]
+        if let Some(seed) = self.take(SEED_FILE).map(PathBuf::from) {
+            if pair.is_some() {
+                return Err(usage(format!(
+                    "{SEED_FILE} and {KEY_FILE} cannot both be given"
+                )));
+            }
+            return Ok(SignerFile::Seed(seed));
+        }
+        pair.map(SignerFile::Pair).ok_or_else(|| {
+            if cfg!(feature = "ed25519-recovery") {
+                usage(format!("{SEED_FILE} or {KEY_FILE} is required"))
+            } else {
+                usage(format!("{KEY_FILE} is required"))
+            }
         })
     }
 
@@ -5237,6 +5495,7 @@ impl Given {
         }
     }
 
+    #[cfg(feature = "ed25519-recovery")]
     fn key(&mut self, flag: &str) -> Result<Option<RecoveryPublicKey>, Failure> {
         self.text(flag)?
             .map(|text| {

@@ -66,7 +66,8 @@
 //! a workspace member enabling the feature through a normal or build
 //! dependency would change), in a target directory of its own, and then:
 //!
-//! - asserts that `skyoauth-service`'s library was built with no feature;
+//! - asserts that `skyoauth-service`'s library was built without the
+//!   `test-support` feature (its default features only);
 //! - asserts that the library emitted no warning. Without the feature each
 //!   `trust` writer and each registry writer of [`REGISTRY_DEAD`] carry
 //!   `expect(dead_code)`, so a caller in their visibility, a public
@@ -1261,10 +1262,10 @@ fn text(output: &Output) -> String {
     text
 }
 
-/// The library checked without features: the path of its `.rmeta` and the
-/// directories of every artifact of the build (one `deps` directory, or one
-/// directory per unit, depending on the cargo version: 1.100 uses the
-/// latter).
+/// The library checked without `test-support`: the path of its `.rmeta`
+/// and the directories of every artifact of the build (one `deps`
+/// directory, or one directory per unit, depending on the cargo version:
+/// 1.100 uses the latter).
 struct PlainLibrary {
     rmeta: PathBuf,
     deps: BTreeSet<PathBuf>,
@@ -1323,12 +1324,15 @@ fn check_plain_library(target_dir: &Path) -> PlainLibrary {
         if !is_service_library(&message) {
             continue;
         }
-        // The build this test relies on: no feature, so no `test-support`,
-        // whichever workspace member asks for it.
-        assert_eq!(
-            message["features"],
-            Value::Array(Vec::new()),
-            "the plain library was built with features"
+        // The build this test relies on: no `test-support`, whichever
+        // workspace member asks for it. The default features (today
+        // `ed25519-recovery`) gate no ungated write.
+        let features = message["features"]
+            .as_array()
+            .expect("the library's features");
+        assert!(
+            !features.iter().any(|feature| feature == "test-support"),
+            "the plain library was built with `test-support`: {features:?}"
         );
         let rmeta = message["filenames"]
             .as_array()

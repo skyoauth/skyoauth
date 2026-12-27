@@ -26,7 +26,8 @@ const GUARD: &str = "SK001";
 /// tables `admin_identity`, `admin_credential` and `admin_role_binding` of
 /// `0005`, `egress_allowlist_entry`, which the egress writes of
 /// [`crate::admin::egress`] write, `instance_security_policy` and
-/// `recovery_state`, which bootstrap writes, and `administrative_operation`,
+/// `recovery_state` and `recovery_key_history`, which bootstrap and the
+/// restore write, and `administrative_operation`,
 /// which the recovery challenges write) and of the three list domains, as migrations `0002` to `0005`, `0007`,
 /// `0008` and `0009` name them, the constraint names that the `0010`
 /// assignment guards raise ([`ASSIGNMENT_ACTIVE`]), the two names the
@@ -225,12 +226,24 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "principal_tenant_id_id_kind_key",
     "principal_tenant_id_kind_name_key",
     "principal_tenant_id_octet_length_check",
+    // The recovery key history, written by bootstrap and the restore
+    // (`0005`). Its per-half unique indexes are not constraints.
+    "recovery_key_history_algorithm_check",
+    "recovery_key_history_epoch_check",
+    "recovery_key_history_epoch_identity_key",
+    "recovery_key_history_identity_key",
+    "recovery_key_history_identity_octet_length_check",
+    "recovery_key_history_key_length_check",
+    "recovery_key_history_pkey",
+    "recovery_state_algorithm_check",
+    "recovery_state_current_key_fkey",
     "recovery_state_instance_id_check",
     "recovery_state_instance_id_fkey",
     "recovery_state_instance_id_octet_length_check",
+    "recovery_state_key_identity_octet_length_check",
+    "recovery_state_key_length_check",
     "recovery_state_pkey",
     "recovery_state_recovery_key_epoch_check",
-    "recovery_state_recovery_public_key_octet_length_check",
     "recovery_state_revision_check",
     "resource_action_action_name_check",
     "resource_action_action_name_no_space_check",
@@ -704,12 +717,30 @@ impl fmt::Display for UnreadableTimestamp {
 
 impl StdError for UnreadableTimestamp {}
 
+/// The unique indexes, not constraints, whose `23505` a registry write maps
+/// to [`RegistryError::AlreadyExists`] like a unique constraint's: the two
+/// per-half indexes of `recovery_key_history` (`0005`), which a restore's
+/// history insert meets when a concurrent writer enrolled a half first
+/// (`docs/proposals/recovery-hybrid-key.md`, section 7). Sorted byte-wise.
+const KNOWN_UNIQUE_INDEXES: &[&str] = &[
+    "recovery_key_history_mldsa87_half",
+    "recovery_key_history_p384_half",
+];
+
 /// The constraint name as listed in [`KNOWN_CONSTRAINTS`].
 fn known_constraint(name: &str) -> Option<&'static str> {
     KNOWN_CONSTRAINTS
         .binary_search(&name)
         .ok()
         .map(|index| KNOWN_CONSTRAINTS[index])
+}
+
+/// The unique index name as listed in [`KNOWN_UNIQUE_INDEXES`].
+fn known_unique_index(name: &str) -> Option<&'static str> {
+    KNOWN_UNIQUE_INDEXES
+        .binary_search(&name)
+        .ok()
+        .map(|index| KNOWN_UNIQUE_INDEXES[index])
 }
 
 /// Whether a database error aborted the transaction so that only a retry
@@ -726,7 +757,7 @@ fn classify(error: &dyn DatabaseError) -> Option<RegistryError> {
     let named = || error.constraint().and_then(known_constraint);
     Some(match error.code()?.as_ref() {
         UNIQUE_VIOLATION => RegistryError::AlreadyExists {
-            constraint: named()?,
+            constraint: named().or_else(|| error.constraint().and_then(known_unique_index))?,
         },
         FOREIGN_KEY_VIOLATION => RegistryError::Invariant {
             kind: InvariantKind::ForeignKey,

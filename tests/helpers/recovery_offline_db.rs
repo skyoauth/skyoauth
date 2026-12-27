@@ -80,10 +80,10 @@ use skyoauth_service::persistence::{
     registry::{
         AssertionProfile, BootstrapError, ChallengeIssue, Consumption, DEFAULT_CHALLENGE_TTL,
         EgressPurpose, InstanceBootstrap, JsonObject, NewConsumedAssertion,
-        NewEgressAllowlistEntry, NewTenant, NewTrustSource, OPERATOR_RESTORATION, ReplayMode,
-        RestoreError, RestoreRequest, SignedRecoveryResponse, Status, TrustSourceKind,
-        bootstrap_instance, consume_assertion, issue_recovery_challenge, restore_operator,
-        test_support,
+        NewEgressAllowlistEntry, NewTenant, NewTrustSource, OPERATOR_RESTORATION,
+        RecoveryKeyAlgorithm, ReplayMode, RestoreError, RestoreRequest, SignedRecoveryResponse,
+        Status, TrustSourceKind, bootstrap_instance, consume_assertion, issue_recovery_challenge,
+        restore_operator, test_support,
     },
 };
 use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions};
@@ -375,6 +375,7 @@ async fn issue(
             credential_public_key_der: &first,
             trust_anchor_ref: TRUST_ANCHOR,
             binding_id: "rb_a64_first",
+            recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
             recovery_public_key: &recovery,
             audit_event_id: "aud_a64_bootstrap",
             now: issued_at,
@@ -393,6 +394,7 @@ async fn issue(
         "credential_id": "crd_a64_restored",
         "binding_id": "rb_a64_restored",
         "trust_anchor_ref": TRUST_ANCHOR,
+        "new_recovery_key_algorithm": "ed25519",
         "new_recovery_public_key": to_hex(&public_key("other")),
     }) {
         Value::Object(plan) => plan,
@@ -540,6 +542,7 @@ async fn bootstrap(admin: &str, flags: &Flags) -> Outcome {
             credential_public_key_der: &spki("rfc8032_test1"),
             trust_anchor_ref: TRUST_ANCHOR,
             binding_id: "rb_a64_second",
+            recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
             recovery_public_key: &public_key("other"),
             audit_event_id: "aud_a64_second_bootstrap",
             now: at,

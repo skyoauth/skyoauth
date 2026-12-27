@@ -318,21 +318,27 @@ T00.8–T00.17 and Gate M0):
   closed; and a startup insert racing a bootstrap on an empty database is
   adopted by it, not a false closure.
 - **Recovery key at bootstrap.** The offline recovery public key enrolled
-  at bootstrap is the raw 32-byte Ed25519 key of IR-058, and the registry
-  refuses any other length before writing, and any key that does not decode
-  to a curve point, is not canonically encoded or is of small order (ADR-013
-  item 7; the user, 2026-11-24; the checks of every recovery-key enrollment
-  point). `bootstrap_instance` takes the operator credential's DER key and
-  derives `public_identity` from it itself (§7.3; tasks §13 "Canonical public
+  at bootstrap is of the algorithm the caller names, never inferred
+  (`docs/proposals/recovery-hybrid-key.md`, T13.11; amended in its PR 2):
+  `mldsa87+p384`, the hybrid pair's 2695-byte public encoding with its
+  checks (the proposal, section 2), or `ed25519`, the raw 32-byte key,
+  only in a build with the `ed25519-recovery` switch (on by default until
+  the release-time change). The registry refuses a key of another length
+  before writing, and an Ed25519 key that does not decode to a curve
+  point, is not canonically encoded or is of small order (ADR-013 item 7;
+  the user, 2026-11-24; the checks of every recovery-key enrollment
+  point). The key enters the recovery key history at epoch 1 with the
+  recovery state, in one transaction. `bootstrap_instance` takes the
+  operator credential's DER key and derives `public_identity` from it itself (§7.3; tasks §13 "Canonical public
   identity"), refusing any key that derivation refuses; the registry trusts
   the deployment-local bootstrap caller for the rest, while the recovery
   challenge canonicalization and signing are in `operator/src/recovery/`
   (`skyoauth-operator`); the signing is pinned by
-  `tests/conformance/fixtures/_recovery/signature.v1.json`, the identity
+  `tests/conformance/fixtures/_recovery/signature.v2.json`, the identity
   derivation by `tests/conformance/fixtures/_recovery/public_identity.v1.json`
   and the challenge by
-  `tests/conformance/fixtures/_recovery/challenge.v1.json` (T13.1, T13.10;
-  ADR-013 items 6 and 7). Besides the key, the registry checks only that
+  `tests/conformance/fixtures/_recovery/challenge.v2.json` (T13.1, T13.10,
+  T13.11; ADR-013 items 6 and 7). Besides the key, the registry checks only that
   `trust_anchor_ref`, naming the configured trust anchor of the mTLS chain,
   has the `0005` format (1 to 2048 bytes, no space or control character;
   the one check of every enrollment; the lead, 2026-12-04: a trust anchor
@@ -407,7 +413,9 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   is the same refusal, naming no reason. The registry verifies the recovery
   signature itself, inside `restore_operator` and before the consume (ADR-013
   item 7; user ruling, 2026-11-24). The response is only the operation's ID
-  and the 64-byte Ed25519 signature: the restoration reads the challenge row
+  and the signature, of the length of the stored key's algorithm (64 bytes
+  for `ed25519`, 4729 for `mldsa87+p384`; T13.11): the restoration reads
+  the challenge row
   under its locks, rebuilds the signed challenge from it, requires that it
   hashes to the row's stored request digest and challenge hash, and checks
   the signature over it against the current recovery public key, which it
@@ -435,9 +443,10 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   bytes the recovery key signs and the signature are defined by
   `service/src/persistence/registry/recovery.rs` ("What is signed") and
   `operator/src/recovery/`, and pinned, on both sides, by
-  `tests/conformance/fixtures/_recovery/challenge.v1.json` and
-  `tests/conformance/fixtures/_recovery/signature.v1.json`; they are not
-  restated here (ADR-013 items 7 and 8; provisional lead pick, 2026-11-24, as
+  `tests/conformance/fixtures/_recovery/challenge.v2.json` and
+  `tests/conformance/fixtures/_recovery/signature.v2.json` (the format v2,
+  T13.11; the v1 files are kept as challenges and signatures both sides
+  refuse); they are not restated here (ADR-013 items 7 and 8; provisional lead pick, 2026-11-24, as
   `recovery.rs` records it).
 - **Restoration.** One transaction enrolls the replacement instance
   `security_admin` (identity, credential and role assignment, under IDs that
@@ -445,8 +454,13 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   replaced operators' included, in one statement, and rotates the recovery
   key to a new one at the next epoch. It disables no identity and no role
   assignment and changes no workload registry row. It refuses a new key
-  equal to the current one; the table keeps no older key, so reusing an
-  older retired key is not refused (a follow-up). It appends two events
+  equal to the current one, and (T13.11) a replacement that is no longer
+  acceptable: an Ed25519 key replacing a pair (no downgrade), an Ed25519
+  key in a build without the `ed25519-recovery` switch, or a key, or a
+  half of a pair, already in `recovery_key_history`, which keeps every
+  key the instance has had, append-only, one row per epoch; the issue
+  refuses the same keys first. The rotation appends the new key to that
+  history in the same transaction. It appends two events
   last but the flagged-use event (lead ruling): `admin_identity.restore`
   with the new operator's ID as `object_id` and no revisions, then
   `recovery_state.rotate_key` with the `instance_id` as `object_id` and the
@@ -790,7 +804,12 @@ slice 1a)
   existing events is unchanged. The break-glass recovery challenge is signed
   with Ed25519 (ADR-013 item 7), with the raw 32-byte public key in
   `recovery_state.recovery_public_key` (lead pick, 2026-11-21; provisional).
-  The registry stores and rotates that key and verifies the signature in
+  Amended by T13.11 (`docs/proposals/recovery-hybrid-key.md`, PR 2): the
+  key is of the algorithm `recovery_state.recovery_key_algorithm` names,
+  the hybrid pair `mldsa87+p384` (its 2695-byte public encoding), or
+  `ed25519` (the raw 32-byte key) only in a build with the
+  `ed25519-recovery` switch; every key the instance has had is kept in
+  `recovery_key_history`. The registry stores and rotates that key and verifies the signature in
   `restore_operator` (section 5.2); the offline signing is in the operator
   crate (`skyoauth-operator`).
 - **IR-059** `AuditEvent.action` is a dotted lowercase `<resource>.<verb>`

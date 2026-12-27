@@ -21,9 +21,9 @@ use std::time::Duration;
 /// Two tenants, the instance policy row and three audit events; a single-use
 /// source in each tenant; two operators with one credential each, both
 /// `security_admin`, the second also `trust_admin` of `ten_a`; the recovery
-/// state; a pending instance operation (`op_1`) with its approval (`op_2`), a
-/// pending tenant operation (`op_3`) and a pending recovery challenge
-/// (`op_4`); and one consumed proof.
+/// state and its key's history row; a pending instance operation (`op_1`)
+/// with its approval (`op_2`), a pending tenant operation (`op_3`) and a
+/// pending recovery challenge (`op_4`); and one consumed proof.
 const SEED: &str = r#"
     INSERT INTO tenant VALUES ('ten_a', 'a', 'ns_a', 'enabled'), ('ten_b', 'b', 'ns_b', 'enabled');
     INSERT INTO instance_security_policy (instance_id) VALUES ('inst_1');
@@ -54,7 +54,8 @@ const SEED: &str = r#"
         ('rb_1', 'adm_1', 'security_admin', NULL, 'enabled'),
         ('rb_2', 'adm_2', 'security_admin', NULL, 'enabled'),
         ('rb_3', 'adm_2', 'trust_admin', 'ten_a', 'enabled');
-    INSERT INTO recovery_state VALUES ('inst_1', true, '\x0a0b', 1);
+    INSERT INTO recovery_state VALUES ('inst_1', true, 'ed25519', '\x0a0b0000000000000000000000000000000000000000000000000000000000ff', 1);
+    INSERT INTO recovery_key_history VALUES (1, 'ed25519', '\x0a0b0000000000000000000000000000000000000000000000000000000000ff');
     INSERT INTO administrative_operation VALUES
         ('op_1', NULL, 'adm_1', 'instance_security_policy.update', sha256('op_1'), 1,
          '{"widening_second_approver": true}', NULL, '2026-11-20 01:00Z', NULL, NULL, NULL, NULL, 1, 'pending', 'evt_1'),
@@ -65,11 +66,12 @@ const SEED: &str = r#"
          sha256('challenge'), '2026-11-20 00:05Z', NULL, NULL, NULL, NULL, 1, 'pending', 'evt_1');
     INSERT INTO consumed_assertion VALUES ('ten_a', 'src_a', sha256('jti_1'), 'dk_1', '2026-11-20Z', '2026-11-20 00:10Z')"#;
 
-/// Every table of 0005.
-const TABLES: [&str; 6] = [
+/// Every table of 0005 (the recovery key history is T13.11's).
+const TABLES: [&str; 7] = [
     "admin_identity",
     "admin_credential",
     "admin_role_binding",
+    "recovery_key_history",
     "recovery_state",
     "administrative_operation",
     "consumed_assertion",
@@ -101,6 +103,14 @@ const READERS: [&str; 2] = [
 /// its schema (schema_operation_approval_guard.rs).
 const AUDIT_READER: &str = "skyoauth_check_operation_audit_event";
 
+/// The recovery key history's order guard; it reads the history, named with
+/// its schema.
+const HISTORY_ORDER: &str = "skyoauth_check_recovery_key_history_order";
+
+/// The deferred check of the history against the state; it reads both,
+/// each named with its schema.
+const HISTORY_CURRENT: &str = "skyoauth_check_recovery_key_history_current";
+
 /// A row as column and SQL value pairs.
 type Row = &'static [(&'static str, &'static str)];
 
@@ -126,8 +136,15 @@ const BINDING: Row = &[
 const RECOVERY: Row = &[
     ("instance_id", "'inst_1'"),
     ("bootstrap_closed", "true"),
-    ("recovery_public_key", r"'\x01'"),
+    ("recovery_key_algorithm", "'ed25519'"),
+    ("recovery_public_key", "sha256('k')"),
     ("recovery_key_epoch", "1"),
+];
+/// The seed's next history epoch, with a key the seed does not hold.
+const HISTORY: Row = &[
+    ("epoch", "2"),
+    ("recovery_key_algorithm", "'ed25519'"),
+    ("recovery_public_key", "sha256('h')"),
 ];
 const OPERATION: Row = &[
     ("id", "'op_x'"),
@@ -326,7 +343,9 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
     let tables: Vec<String> = TABLES.iter().map(|t| t.to_string()).collect();
 
     // Every trigger of 0005 is a guard that fires in every
-    // session_replication_role, none deferred, each calling its function.
+    // session_replication_role, each calling its function; none is deferred
+    // but the two constraint triggers that check the recovery key history
+    // against the state at commit.
     let mut triggers: Vec<(String, String, String, String, bool)> = sqlx::query_as(
         "SELECT c.relname::text, t.tgname::text, t.tgenabled::text, p.proname::text,
                 t.tgdeferrable OR t.tginitdeferred
@@ -365,6 +384,26 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
             "skyoauth_check_recovery_key_rotation",
         ),
         guard("recovery_state", "revision", revision),
+        guard(
+            "recovery_key_history",
+            "append_only",
+            "skyoauth_reject_mutation",
+        ),
+        guard("recovery_key_history", "order", HISTORY_ORDER),
+        (
+            "recovery_key_history".to_string(),
+            "recovery_key_history_current".to_string(),
+            "A".to_string(),
+            HISTORY_CURRENT.to_string(),
+            true,
+        ),
+        (
+            "recovery_state".to_string(),
+            "recovery_state_history_current".to_string(),
+            "A".to_string(),
+            HISTORY_CURRENT.to_string(),
+            true,
+        ),
         guard("administrative_operation", "immutable", immutable),
         guard("administrative_operation", "set_once", once),
         guard(
@@ -439,7 +478,15 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
             assert_eq!((*tgtype, *columns), (1 | 4 | 16, 1), "{name}");
             continue;
         }
-        let want = if name.ends_with("_revision") {
+        let want = if name == "recovery_key_history_append_only" {
+            1 | 2 | 8 | 16
+        } else if name == "recovery_key_history_order" {
+            1 | 2 | 4
+        } else if name == "recovery_key_history_current" {
+            1 | 4
+        } else if name == "recovery_state_history_current" {
+            1 | 4 | 16
+        } else if name.ends_with("_revision") {
             1 | 2 | 4 | 16
         } else if name.ends_with("_no_truncate") {
             2 | 32
@@ -530,6 +577,45 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
     for table in TABLES {
         assert!(!read.contains(table), "{AUDIT_READER} names {table}");
     }
+    // The history guards pin the same path, run as the invoker and name the
+    // tables they read with their schema only: the order guard the history,
+    // the commit check the history and the state.
+    for (function, reads) in [
+        (HISTORY_ORDER, &["recovery_key_history h"][..]),
+        (
+            HISTORY_CURRENT,
+            &["recovery_key_history h", "recovery_state s"][..],
+        ),
+    ] {
+        let (config, definer, source): (Vec<String>, bool, String) = sqlx::query_as(
+            "SELECT p.proconfig, p.prosecdef, p.prosrc FROM pg_proc p
+             WHERE p.pronamespace = to_regnamespace(quote_ident(current_schema()))
+               AND p.proname = $1",
+        )
+        .bind(function)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(config, ["search_path=pg_catalog, pg_temp"], "{function}");
+        assert!(!definer, "{function}");
+        // No table is read without its schema; the messages name tables
+        // otherwise.
+        assert_eq!(
+            source.matches(" FROM public.").count(),
+            reads.len(),
+            "{source}"
+        );
+        for table in TABLES {
+            assert!(!source.contains(&format!(" FROM {table}")), "{function}");
+        }
+        for read in reads {
+            assert_eq!(
+                source.matches(&format!(" FROM public.{read};")).count(),
+                1,
+                "{function}: {read}"
+            );
+        }
+    }
 
     // IDs, keys, references and enumerations compare byte-wise; only the
     // outcome text does not.
@@ -552,7 +638,8 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
     );
 
     // Every foreign key of 0005 is named, takes no action on update or
-    // delete, is MATCH SIMPLE and is checked at once.
+    // delete, is MATCH SIMPLE and is checked at once, but the recovery
+    // state's key, checked against the history at commit.
     let mut fkeys: Vec<(String, String, String, bool, String)> = sqlx::query_as(
         "SELECT c.relname::text, k.conname::text, pg_get_constraintdef(k.oid),
                 k.condeferrable OR k.condeferred,
@@ -622,6 +709,15 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
             "recovery_state_instance_id_fkey",
             "(instance_id) REFERENCES instance_security_policy(instance_id)",
         ),
+        (
+            "recovery_state".to_string(),
+            "recovery_state_current_key_fkey".to_string(),
+            "FOREIGN KEY (recovery_key_epoch, recovery_key_identity) REFERENCES \
+             recovery_key_history(epoch, recovery_key_identity) DEFERRABLE INITIALLY DEFERRED"
+                .to_string(),
+            true,
+            "aas".to_string(),
+        ),
     ];
     expected.sort();
     assert_eq!(fkeys, expected);
@@ -659,6 +755,35 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
         ),
         index("recovery_state_pkey", "recovery_state", "(instance_id)"),
         index("recovery_state_single_row", "recovery_state", "((true))"),
+        index(
+            "recovery_state_current_key",
+            "recovery_state",
+            "(recovery_key_epoch, recovery_key_identity)",
+        ),
+        index("recovery_key_history_pkey", "recovery_key_history", "(epoch)"),
+        index(
+            "recovery_key_history_identity_key",
+            "recovery_key_history",
+            "(recovery_key_identity)",
+        ),
+        index(
+            "recovery_key_history_epoch_identity_key",
+            "recovery_key_history",
+            "(epoch, recovery_key_identity)",
+        ),
+        // Half reuse: neither half of a pair is enrolled again.
+        index(
+            "recovery_key_history_mldsa87_half",
+            "recovery_key_history",
+            "(sha384(SUBSTRING(recovery_public_key FROM 5 FOR 2592))) \
+             WHERE (recovery_key_algorithm = 'mldsa87+p384'::text)",
+        ),
+        index(
+            "recovery_key_history_p384_half",
+            "recovery_key_history",
+            "(sha384(SUBSTRING(recovery_public_key FROM 2599 FOR 97))) \
+             WHERE (recovery_key_algorithm = 'mldsa87+p384'::text)",
+        ),
         index(
             "administrative_operation_pkey",
             "administrative_operation",
@@ -757,8 +882,9 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
     expected.sort();
     assert_eq!(defaults, expected);
 
-    // Every column of a primary key, unique constraint, unique index or
-    // foreign key of the 0005 tables has a named bound: an
+    // Every text or bytea column of a primary key, unique constraint, unique
+    // index or foreign key of the 0005 tables (the recovery epochs are
+    // integers) has a named bound: an
     // <table>_<column>_octet_length_check (the name may abbreviate the
     // column) of at most 255 or 2048 bytes, or of 32 to 64 bytes for a
     // bytea digest, or, for an enumeration, its value-set check. The key
@@ -796,7 +922,11 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
         ("consumed_assertion", "replay_key_digest"),
         ("consumed_assertion", "tenant_id"),
         ("consumed_assertion", "trust_source_id"),
+        ("recovery_key_history", "epoch"),
+        ("recovery_key_history", "recovery_key_identity"),
         ("recovery_state", "instance_id"),
+        ("recovery_state", "recovery_key_epoch"),
+        ("recovery_state", "recovery_key_identity"),
     ];
     let expected_keys: Vec<(String, String)> = expected_keys
         .iter()
@@ -807,7 +937,7 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
         r"WITH keys AS ({key_columns})
           SELECT k.rel::regclass::text, a.attname::text
           FROM keys k JOIN pg_attribute a ON a.attrelid = k.rel AND a.attnum = k.attnum
-          WHERE NOT EXISTS (
+          WHERE a.atttypid IN ('text'::regtype, 'bytea'::regtype) AND NOT EXISTS (
               SELECT FROM pg_constraint c
               WHERE c.conrelid = k.rel AND c.contype = 'c' AND c.conkey = ARRAY[k.attnum]
                 AND ((c.conname ~ ('^' || k.rel::regclass::text || '_[a-z_]+_octet_length_check$')
@@ -854,6 +984,13 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
     let revision = "CHECK ((revision >= 1))".to_string();
     let key_algorithm =
         |column: &str| format!("CHECK (({column} = ANY (ARRAY['ed25519'::text, 'p256'::text])))");
+    let recovery_algorithm = "CHECK ((recovery_key_algorithm = ANY \
+         (ARRAY['ed25519'::text, 'mldsa87+p384'::text])))"
+        .to_string();
+    let recovery_key_length = "CHECK ((((recovery_key_algorithm = 'ed25519'::text) AND \
+         (octet_length(recovery_public_key) = 32)) OR ((recovery_key_algorithm = \
+         'mldsa87+p384'::text) AND (octet_length(recovery_public_key) = 2695))))"
+        .to_string();
     let mut expected: Vec<(String, String)> = [
         ("admin_credential_admin_id_octet_length_check", at_most("admin_id", 255)),
         ("admin_credential_id_check", non_empty("id")),
@@ -993,17 +1130,29 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
             "consumed_assertion_trust_source_id_octet_length_check",
             at_most("trust_source_id", 255),
         ),
+        ("recovery_state_algorithm_check", recovery_algorithm.clone()),
         ("recovery_state_instance_id_check", non_empty("instance_id")),
         ("recovery_state_instance_id_octet_length_check", at_most("instance_id", 255)),
+        (
+            "recovery_state_key_identity_octet_length_check",
+            at_most("recovery_key_identity", 255),
+        ),
+        ("recovery_state_key_length_check", recovery_key_length.clone()),
         (
             "recovery_state_recovery_key_epoch_check",
             "CHECK ((recovery_key_epoch >= 1))".to_string(),
         ),
-        (
-            "recovery_state_recovery_public_key_octet_length_check",
-            between("recovery_public_key", 1, 8192),
-        ),
         ("recovery_state_revision_check", revision.clone()),
+        ("recovery_key_history_algorithm_check", recovery_algorithm),
+        (
+            "recovery_key_history_epoch_check",
+            "CHECK ((epoch >= 1))".to_string(),
+        ),
+        (
+            "recovery_key_history_identity_octet_length_check",
+            at_most("recovery_key_identity", 255),
+        ),
+        ("recovery_key_history_key_length_check", recovery_key_length),
     ]
     .into_iter()
     .map(|(name, def)| (name.to_string(), def))
@@ -1272,11 +1421,17 @@ async fn required_columns_reject_null() {
     for column in [
         "instance_id",
         "bootstrap_closed",
+        "recovery_key_algorithm",
         "recovery_public_key",
         "recovery_key_epoch",
         "revision",
     ] {
         cases.push(insert("recovery_state", RECOVERY, &[(column, "NULL")]));
+    }
+    // A NULL epoch meets the history's order guard first (SK001,
+    // recovery_key_history_rows_are_ordered_and_append_only).
+    for column in ["recovery_key_algorithm", "recovery_public_key"] {
+        cases.push(insert("recovery_key_history", HISTORY, &[(column, "NULL")]));
     }
     for column in [
         "id",
@@ -1427,9 +1582,9 @@ async fn ids_and_references_are_bounded() {
     db.drop([pool]).await;
 }
 
-/// Digests are 32 to 64 bytes and the recovery key 1 to 8192 bytes; each
-/// bound is a named check, so an over-long digest in the consumed-proof key
-/// fails with 23514, not 54000.
+/// Digests are 32 to 64 bytes and the recovery key is of its algorithm's
+/// length; each bound is a named check, so an over-long digest in the
+/// consumed-proof key fails with 23514, not 54000.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn digests_and_keys_are_bounded() {
@@ -1474,19 +1629,65 @@ async fn digests_and_keys_are_bounded() {
         )
         .await;
     }
-    for value in [
-        r"'\x'::bytea".to_string(),
-        bytes(format!("left({}, 8193)", md5_hex(1, 257))),
-        bytes(md5_hex(1, 257)),
+    // A recovery key is 32 bytes for ed25519 and 2695 for mldsa87+p384, in
+    // the state and in the history; no other algorithm is stored.
+    let pair = bytes(format!("left({}, 2695)", md5_hex(1, 85)));
+    for (algorithm, value) in [
+        ("'ed25519'", r"'\x'::bytea".to_string()),
+        (
+            "'ed25519'",
+            "substring(sha256('x') from 1 for 31)".to_string(),
+        ),
+        ("'ed25519'", r"sha256('x') || '\x00'::bytea".to_string()),
+        ("'ed25519'", pair.clone()),
+        ("'mldsa87+p384'", "sha256('x')".to_string()),
+        ("'mldsa87+p384'", format!(r"{pair} || '\x00'::bytea")),
+        (
+            "'mldsa87+p384'",
+            bytes(format!("left({}, 2694)", md5_hex(1, 85))),
+        ),
     ] {
+        let set = [
+            ("recovery_key_algorithm", algorithm),
+            ("recovery_public_key", value.as_str()),
+        ];
+        let mut state = set.to_vec();
+        state.push(("instance_id", "'inst_2'"));
+        violates(
+            &pool,
+            insert("recovery_state", RECOVERY, &state),
+            "recovery_state_key_length_check",
+        )
+        .await;
+        violates(
+            &pool,
+            insert("recovery_key_history", HISTORY, &set),
+            "recovery_key_history_key_length_check",
+        )
+        .await;
+    }
+    for algorithm in ["'p256'", "'mldsa87'", "'ED25519'", "''"] {
         violates(
             &pool,
             insert(
                 "recovery_state",
                 RECOVERY,
-                &[("instance_id", "'inst_2'"), ("recovery_public_key", &value)],
+                &[
+                    ("instance_id", "'inst_2'"),
+                    ("recovery_key_algorithm", algorithm),
+                ],
             ),
-            "recovery_state_recovery_public_key_octet_length_check",
+            "recovery_state_algorithm_check",
+        )
+        .await;
+        violates(
+            &pool,
+            insert(
+                "recovery_key_history",
+                HISTORY,
+                &[("recovery_key_algorithm", algorithm)],
+            ),
+            "recovery_key_history_algorithm_check",
         )
         .await;
     }
@@ -1523,15 +1724,16 @@ async fn digests_and_keys_are_bounded() {
         )
         .await;
     }
-    for key in [
-        r"'\x01'".to_string(),
-        bytes(format!("left({}, 8192)", md5_hex(1, 256))),
+    for (algorithm, key) in [
+        ("'ed25519'", "sha256('y')".to_string()),
+        ("'mldsa87+p384'", pair),
     ] {
         accepts(
             &pool,
             &format!(
-                "UPDATE recovery_state SET recovery_public_key = {key}, recovery_key_epoch = 2,
-                     revision = 2"
+                "UPDATE recovery_state SET recovery_key_algorithm = {algorithm},
+                     recovery_public_key = {key}, recovery_key_epoch = 2, revision = 2;
+                 INSERT INTO recovery_key_history VALUES (2, {algorithm}, {key})"
             ),
         )
         .await;
@@ -1688,7 +1890,8 @@ async fn the_largest_keys_fit_their_indexes() {
         &empty,
         format!(
             r"INSERT INTO instance_security_policy (instance_id) VALUES ({i});
-              INSERT INTO recovery_state VALUES ({i}, true, '\x01', 1)"
+              INSERT INTO recovery_state VALUES ({i}, true, 'ed25519', sha256('k'), 1);
+              INSERT INTO recovery_key_history VALUES (1, 'ed25519', sha256('k'))"
         ),
     )
     .await;
@@ -1839,7 +2042,7 @@ async fn role_bindings_scope_each_role_explicitly() {
 }
 
 /// One recovery row per instance; bootstrap never reopens, and the recovery
-/// key changes only with a higher epoch.
+/// key changes only with a higher epoch, its algorithm only with the key.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn recovery_state_never_reopens_bootstrap_and_rotates_forward() {
@@ -1847,57 +2050,203 @@ async fn recovery_state_never_reopens_bootstrap_and_rotates_forward() {
     rejects(
         &pool,
         r"
-        23505 INSERT INTO recovery_state VALUES ('inst_1', true, '\x01', 1)
-        23505 INSERT INTO recovery_state VALUES ('inst_2', true, '\x01', 1)
-        23514 INSERT INTO recovery_state VALUES ('', true, '\x01', 1)
-        23514 INSERT INTO recovery_state VALUES ('inst_2', true, '\x01', 0)
+        23505 INSERT INTO recovery_state VALUES ('inst_1', true, 'ed25519', sha256('k1'), 1)
+        23505 INSERT INTO recovery_state VALUES ('inst_2', true, 'ed25519', sha256('k1'), 1)
+        23514 INSERT INTO recovery_state VALUES ('', true, 'ed25519', sha256('k1'), 1)
+        23514 INSERT INTO recovery_state VALUES ('inst_2', true, 'ed25519', sha256('k1'), 0)
         SK001 UPDATE recovery_state SET instance_id = 'inst_2', revision = revision + 1
         SK001 UPDATE recovery_state SET bootstrap_closed = false, revision = revision + 1
-        SK001 UPDATE recovery_state SET recovery_public_key = '\x0c', revision = revision + 1
+        SK001 UPDATE recovery_state SET recovery_public_key = sha256('k2'), revision = revision + 1
         SK001 UPDATE recovery_state SET recovery_key_epoch = 2, revision = revision + 1
-        SK001 UPDATE recovery_state SET recovery_public_key = '\x0c', recovery_key_epoch = 2
+        SK001 UPDATE recovery_state SET recovery_public_key = sha256('k2'), recovery_key_epoch = 2
         SK001 UPDATE recovery_state SET recovery_key_epoch = 0, revision = revision + 1
         SK001 UPDATE recovery_state SET revision = revision + 2
-        SK001 INSERT INTO recovery_state VALUES ('inst_2', true, '\x01', 1, 2)
+        SK001 UPDATE recovery_state SET recovery_key_algorithm = 'mldsa87+p384', revision = revision + 1
+        SK001 INSERT INTO recovery_state VALUES ('inst_2', true, 'ed25519', sha256('k1'), 1, 2)
     ",
     )
     .await;
     // An empty instance: the row may start open and is then closed; the key
-    // rotates forward, by any step.
+    // rotates forward, one epoch at a time, each key with its history row.
     let fresh = TestDb::create().await;
     let empty = fresh.pool().await;
     persistence::migrate(&empty).await.unwrap();
     rejects(
         &empty,
-        r"23503 INSERT INTO recovery_state VALUES ('inst_1', false, '\x01', 1)",
+        r"23503 INSERT INTO recovery_state VALUES ('inst_1', false, 'ed25519', sha256('k1'), 1)",
     )
     .await;
     run(
         &empty,
         r"INSERT INTO instance_security_policy (instance_id) VALUES ('inst_1');
-          INSERT INTO recovery_state VALUES ('inst_1', false, '\x01', 1);
+          INSERT INTO recovery_state VALUES ('inst_1', false, 'ed25519', sha256('k1'), 1);
+          INSERT INTO recovery_key_history VALUES (1, 'ed25519', sha256('k1'));
           UPDATE recovery_state SET bootstrap_closed = false, revision = revision + 1;
           UPDATE recovery_state SET bootstrap_closed = true, revision = revision + 1;
           UPDATE recovery_state SET bootstrap_closed = true, revision = revision + 1;
-          UPDATE recovery_state SET recovery_public_key = '\x02', recovery_key_epoch = 2, revision = revision + 1;
-          UPDATE recovery_state SET recovery_public_key = '\x03', recovery_key_epoch = 5, revision = revision + 1",
+          UPDATE recovery_state SET recovery_public_key = sha256('k2'), recovery_key_epoch = 2, revision = revision + 1;
+          INSERT INTO recovery_key_history VALUES (2, 'ed25519', sha256('k2'));
+          UPDATE recovery_state SET recovery_public_key = sha256('k3'), recovery_key_epoch = 3, revision = revision + 1;
+          INSERT INTO recovery_key_history VALUES (3, 'ed25519', sha256('k3'))",
     )
     .await;
     rejects(&empty, r"
         SK001 UPDATE recovery_state SET bootstrap_closed = false, revision = revision + 1
-        SK001 UPDATE recovery_state SET recovery_public_key = '\x04', recovery_key_epoch = 4, revision = revision + 1
-        SK001 UPDATE recovery_state SET recovery_public_key = '\x02', recovery_key_epoch = 5, revision = revision + 1
+        SK001 UPDATE recovery_state SET recovery_public_key = sha256('k4'), recovery_key_epoch = 2, revision = revision + 1
+        SK001 UPDATE recovery_state SET recovery_public_key = sha256('k4'), recovery_key_epoch = 3, revision = revision + 1
+        SK001 UPDATE recovery_state SET recovery_key_epoch = 2, revision = revision + 1
         SK001 UPDATE recovery_state SET recovery_key_epoch = 4, revision = revision + 1
-        SK001 UPDATE recovery_state SET recovery_key_epoch = 6, revision = revision + 1
     ").await;
-    let row: (bool, Vec<u8>, i64, i64) = sqlx::query_as(
-        "SELECT bootstrap_closed, recovery_public_key, recovery_key_epoch, revision FROM recovery_state",
+    let row: (bool, bool, i64, i64) = sqlx::query_as(
+        "SELECT bootstrap_closed, recovery_public_key = sha256('k3'), recovery_key_epoch, revision \
+         FROM recovery_state",
     )
     .fetch_one(&empty)
     .await
     .unwrap();
-    assert_eq!(row, (true, vec![3], 5, 6));
+    assert_eq!(row, (true, true, 3, 6));
     fresh.drop([empty]).await;
+    db.drop([pool]).await;
+}
+
+/// The recovery key history (T13.11): one row per enrolled key, the next
+/// epoch each time, never updated or deleted, and at every commit its
+/// highest epoch is the state's, whose key it holds; a key's identity is
+/// never enrolled again, nor either half of a pair inside another pair.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn recovery_key_history_rows_are_ordered_and_append_only() {
+    let (db, pool) = seeded().await;
+    let pair = |halves: &str| {
+        format!(
+            "decode('{}', 'hex')",
+            (0..2695 * 2)
+                .map(|i| if i < (4 + 2592) * 2 {
+                    &halves[..1]
+                } else {
+                    &halves[1..]
+                })
+                .collect::<String>()
+        )
+    };
+    let seeded_key = r"'\x0a0b0000000000000000000000000000000000000000000000000000000000ff'";
+    let rotate = |algorithm: &str, key: &str| {
+        format!(
+            "UPDATE recovery_state SET recovery_key_algorithm = '{algorithm}', \
+             recovery_public_key = {key}, recovery_key_epoch = 2, revision = 2; \
+             INSERT INTO recovery_key_history VALUES (2, '{algorithm}', {key})"
+        )
+    };
+    rejects_each(
+        &pool,
+        &[
+            // Never updated, deleted or truncated.
+            (
+                "SK001",
+                "UPDATE recovery_key_history SET epoch = 1".to_string(),
+            ),
+            (
+                "SK001",
+                "UPDATE recovery_key_history SET recovery_public_key = sha256('k2')".to_string(),
+            ),
+            ("SK001", "DELETE FROM recovery_key_history".to_string()),
+            // The state's foreign key refuses a plain TRUNCATE (0A000) before
+            // the guard; with CASCADE the guard refuses it.
+            ("0A000", "TRUNCATE recovery_key_history".to_string()),
+            ("SK001", "TRUNCATE recovery_key_history CASCADE".to_string()),
+            // Not the next epoch.
+            (
+                "SK001",
+                "INSERT INTO recovery_key_history VALUES (3, 'ed25519', sha256('k2'))".to_string(),
+            ),
+            (
+                "SK001",
+                "INSERT INTO recovery_key_history VALUES (1, 'ed25519', sha256('k2'))".to_string(),
+            ),
+            // A history row ahead of the state, or a state key without its
+            // row: refused at commit.
+            (
+                "SK001",
+                "INSERT INTO recovery_key_history VALUES (2, 'ed25519', sha256('k2'))".to_string(),
+            ),
+            (
+                "23503",
+                "UPDATE recovery_state SET recovery_public_key = sha256('k2'), \
+                 recovery_key_epoch = 2, revision = 2"
+                    .to_string(),
+            ),
+            // The history row of another key than the state's.
+            (
+                "23503",
+                "UPDATE recovery_state SET recovery_public_key = sha256('k2'), \
+                 recovery_key_epoch = 2, revision = 2; \
+                 INSERT INTO recovery_key_history VALUES (2, 'ed25519', sha256('k3'))"
+                    .to_string(),
+            ),
+            // The current key enrolled again.
+            (
+                "23505",
+                format!("INSERT INTO recovery_key_history VALUES (2, 'ed25519', {seeded_key})"),
+            ),
+        ],
+    )
+    .await;
+    // A rotation to a pair; then the retired key, and pairs that reuse
+    // either half of it, are refused by the history's unique indexes.
+    run_owned(&pool, rotate("mldsa87+p384", &pair("12"))).await;
+    let next = |algorithm: &str, key: &str| {
+        format!(
+            "UPDATE recovery_state SET recovery_key_algorithm = '{algorithm}', \
+             recovery_public_key = {key}, recovery_key_epoch = 3, revision = 3; \
+             INSERT INTO recovery_key_history VALUES (3, '{algorithm}', {key})"
+        )
+    };
+    for (sql, index) in [
+        (
+            next("ed25519", seeded_key),
+            "recovery_key_history_identity_key",
+        ),
+        (
+            next("mldsa87+p384", &pair("13")),
+            "recovery_key_history_mldsa87_half",
+        ),
+        (
+            next("mldsa87+p384", &pair("32")),
+            "recovery_key_history_p384_half",
+        ),
+    ] {
+        let err = sqlx::raw_sql(AssertSqlSafe(sql.clone()))
+            .execute(&pool)
+            .await
+            .expect_err(&sql);
+        assert_eq!(sqlstate(&err), "23505", "{err}");
+        assert_eq!(
+            err.as_database_error().and_then(|e| e.constraint()),
+            Some(index),
+            "{err}"
+        );
+    }
+    let history: Vec<(i64, String, i32, String)> = sqlx::query_as(
+        "SELECT epoch, recovery_key_algorithm, octet_length(recovery_public_key), \
+         recovery_key_identity FROM recovery_key_history ORDER BY epoch",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|(e, a, l, _)| (*e, a.as_str(), *l))
+            .collect::<Vec<_>>(),
+        [(1, "ed25519", 32), (2, "mldsa87+p384", 2695)]
+    );
+    // The state's identity is its history row's.
+    let identity: String = sqlx::query_scalar("SELECT recovery_key_identity FROM recovery_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(identity, history[1].3);
+    assert!(identity.starts_with("recovery-sha384:") && identity.len() == 16 + 96);
     db.drop([pool]).await;
 }
 
@@ -3227,9 +3576,12 @@ async fn operator_guards_hold_under_replica_role() {
         SK001 UPDATE admin_role_binding SET status = 'disabled' WHERE id = 'rb_1'
         SK001 UPDATE recovery_state SET instance_id = 'inst_2', revision = revision + 1
         SK001 UPDATE recovery_state SET bootstrap_closed = false, revision = revision + 1
-        SK001 UPDATE recovery_state SET recovery_public_key = '\x0c', revision = revision + 1
+        SK001 UPDATE recovery_state SET recovery_public_key = sha256('k2'), revision = revision + 1
         SK001 UPDATE recovery_state SET recovery_key_epoch = 0
         SK001 UPDATE recovery_state SET revision = revision + 2
+        SK001 UPDATE recovery_key_history SET epoch = 2
+        SK001 DELETE FROM recovery_key_history
+        SK001 INSERT INTO recovery_key_history VALUES (3, 'ed25519', sha256('k3'))
         SK001 UPDATE administrative_operation SET immutable_plan = '{}', revision = revision + 1 WHERE id = 'op_1'
         SK001 UPDATE administrative_operation SET consumed_at = NULL, revision = revision + 1 WHERE id = 'op_1'
         SK001 UPDATE administrative_operation SET consumed_at = '2026-11-20 00:02Z', revision = revision + 1 WHERE id = 'op_4'
@@ -3307,7 +3659,7 @@ async fn operator_guards_ignore_operators_on_the_callers_search_path() {
         &mut writer,
         r"
         SK001 UPDATE recovery_state SET bootstrap_closed = false, revision = 2
-        SK001 UPDATE recovery_state SET recovery_public_key = '\x0c', revision = 2
+        SK001 UPDATE recovery_state SET recovery_public_key = sha256('k2'), revision = 2
         SK001 UPDATE recovery_state SET recovery_key_epoch = 2, revision = 2
         SK001 UPDATE administrative_operation SET consumed_at = NULL, revision = 3 WHERE id = 'op_1'
     ",
@@ -3320,7 +3672,9 @@ async fn operator_guards_ignore_operators_on_the_callers_search_path() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(row, (true, vec![10, 11], 1));
+    let mut seeded_key = vec![0; 32];
+    (seeded_key[0], seeded_key[1], seeded_key[31]) = (0x0a, 0x0b, 0xff);
+    assert_eq!(row, (true, seeded_key, 1));
     db.drop([pool]).await;
 }
 

@@ -116,7 +116,7 @@ fn issue_line(der: &[u8]) -> Vec<u8> {
         .to_bytes();
     format!(
         "{{\"op\":\"issue_challenge\",\"credential_spki\":\"{}\",\"trust_anchor_ref\":\"{ANCHOR}\",\
-         \"new_recovery_public_key\":\"{}\"}}\n",
+         \"new_recovery_key_algorithm\":\"ed25519\",\"new_recovery_public_key\":\"{}\"}}\n",
         hex(der),
         hex(&new_key)
     )

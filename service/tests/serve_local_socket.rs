@@ -204,6 +204,7 @@ fn bootstrap_request(instance_id: &str, credential: u8) -> Value {
         "instance_id": instance_id,
         "credential_spki": spki(credential),
         "trust_anchor_ref": ANCHOR,
+        "recovery_key_algorithm": "ed25519",
         "recovery_public_key": hex(&public_key(&SEED)),
     })
 }
@@ -281,7 +282,9 @@ async fn the_server_serves_its_socket_as_the_runtime_role() {
     for member in [
         "recovery_key_epoch",
         "recovery_state_revision",
+        "recovery_key_algorithm",
         "recovery_public_key",
+        "recovery_key_identity",
         "operation_state",
         "enrolled_state",
     ] {
@@ -299,6 +302,7 @@ async fn the_server_serves_its_socket_as_the_runtime_role() {
             "op": "issue_challenge",
             "credential_spki": spki(2),
             "trust_anchor_ref": ANCHOR,
+            "new_recovery_key_algorithm": "ed25519",
             "new_recovery_public_key": hex(&public_key(&NEW_SEED)),
         }),
     );
@@ -392,6 +396,7 @@ async fn a_bootstrap_and_a_restore_each_raise_one_alert() {
             "op": "issue_challenge",
             "credential_spki": spki(2),
             "trust_anchor_ref": ANCHOR,
+            "new_recovery_key_algorithm": "ed25519",
             "new_recovery_public_key": new_key,
         }),
     );

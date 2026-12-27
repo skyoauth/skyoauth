@@ -28,7 +28,7 @@
 //!
 //! `local_wire` (portable, like the codec) checks the
 //! deployment-local transport's wire codec against
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json`, which the
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json`, which the
 //! `pg` target of `skyoauth-scenarios` checks against the service
 //! (`tests/harness/local_transport_wire.rs`); its
 //! `every_wire_fixture_file_and_case_is_covered` fails for a `_wire` file,

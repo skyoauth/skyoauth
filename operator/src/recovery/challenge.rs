@@ -15,9 +15,9 @@
 use std::{cmp::Ordering, fmt, time::Duration};
 
 use super::{
-    CHALLENGE_PREFIX, DEPLOYMENT_OPERATOR_ACTOR, KeyError, MAX_CHALLENGE_BYTES, MAX_CHALLENGE_TTL,
-    OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
-    PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
+    CHALLENGE_PREFIX_V1, DEPLOYMENT_OPERATOR_ACTOR, KeyError, MAX_CHALLENGE_BYTES,
+    MAX_CHALLENGE_TTL, OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID,
+    PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
     PLAN_TRUST_ANCHOR_REF, PairKeyError, RecoveryPublicKey, canonical_json,
 };
 
@@ -68,7 +68,8 @@ pub(super) const EXPIRY_HORIZON: Duration = MAX_CHALLENGE_TTL;
 pub enum ChallengeError {
     /// More than [`MAX_CHALLENGE_BYTES`] bytes; nothing of them is read.
     TooLarge,
-    /// The bytes do not begin with [`CHALLENGE_PREFIX`], its newline
+    /// The bytes do not begin with the prefix of their format
+    /// ([`CHALLENGE_PREFIX_V1`] or [`CHALLENGE_PREFIX_V2`](super::CHALLENGE_PREFIX_V2)), its newline
     /// included.
     Prefix,
     /// `C` is not UTF-8.
@@ -536,7 +537,7 @@ fn plan(members: Vec<(String, Value)>) -> Result<RestorationPlan, ChallengeError
 }
 
 /// Reads the challenge `M` the service issued, strictly: `M` must be
-/// [`CHALLENGE_PREFIX`] followed by `C`, the UTF-8 text of one JSON object
+/// [`CHALLENGE_PREFIX_V1`] followed by `C`, the UTF-8 text of one JSON object
 /// with exactly the seven members of a challenge, its `actor_id`, `kind`
 /// and `tenant_id` the fixed values, and a plan with exactly its eight
 /// members; and `C` must be the byte-for-byte canonical encoding
@@ -569,7 +570,7 @@ fn plan(members: Vec<(String, Value)>) -> Result<RestorationPlan, ChallengeError
 ///    after the plan;
 /// 5. the canonical comparison, [`ChallengeError::NotCanonical`].
 pub fn parse_challenge(message: &[u8]) -> Result<Challenge, ChallengeError> {
-    let read = read_challenge(message, CHALLENGE_PREFIX, plan)?;
+    let read = read_challenge(message, CHALLENGE_PREFIX_V1, plan)?;
     let encoded = canonical_json(
         &read.operation_id,
         read.expected_revision,

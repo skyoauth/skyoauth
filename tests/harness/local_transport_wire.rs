@@ -1,5 +1,5 @@
 //! The deployment-local transport's wire fixture
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json` against the
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json` against the
 //! service (`skyoauth_service::local_transport`), so that the operator's
 //! codec (`skyoauth_operator::local`, which `operator/tests/local_wire`
 //! checks against the same file) and the service cannot drift apart. They
@@ -19,9 +19,20 @@
 //!   any one member, with an unknown member, with any member mistyped, or
 //!   with another `op` is the golden `invalid_request` line, before the
 //!   store (no database needed);
-//! - the golden exchange on a database: the transport with the fixture's
-//!   ID seed and clock answers each golden request line with exactly its
-//!   golden reply line, byte for byte.
+//! - the golden exchanges on a database, `exchange` (Ed25519 recovery
+//!   keys) and `pair_exchange` (`mldsa87+p384`, the pairs of
+//!   `_recovery/recovery_pair.test-key.json`, whose identities its `status`
+//!   replies name): the transport with the fixture's ID seed and clock
+//!   answers each golden request line with exactly its golden reply line,
+//!   byte for byte; every golden success reply but `status_policy_only` is
+//!   one of theirs;
+//! - the kept version 1, `local_transport.v1.json`: its constants and codes
+//!   are still the service's, and its golden `bootstrap` and
+//!   `issue_challenge` request lines, which lack the recovery key
+//!   algorithm members of version 2, are the golden `invalid_request`
+//!   line, while its other golden requests still reach the store
+//!   (docs/proposals/recovery-hybrid-key.md, section 5, "Contracts and
+//!   wire"; no database needed).
 //!
 //! The reply encoder of the service is private, so the success shapes and
 //! the `conflict` and `not_restorable` lines are pinned through the
@@ -54,11 +65,23 @@ use tokio::{sync::oneshot, task::JoinHandle};
 /// How long the client waits for a reply.
 const CLIENT_WAIT: Duration = Duration::from_secs(20);
 
+/// The fixture's version 2, the wire the service speaks.
 fn fixture() -> Value {
-    let path = concat!(
+    read_fixture(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/conformance/fixtures/_wire/local_transport.v1.json"
-    );
+        "/conformance/fixtures/_wire/local_transport.v2.json"
+    ))
+}
+
+/// The kept version 1, whose golden writes the service refuses.
+fn fixture_v1() -> Value {
+    read_fixture(&format!(
+        "{}/conformance/fixtures/_wire/local_transport.v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+}
+
+fn read_fixture(path: &str) -> Value {
     let text = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{path}: {err}"));
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("{path}: {err}"))
 }
@@ -79,10 +102,15 @@ fn list<'a>(value: &'a Value, name: &str) -> &'a [Value] {
 
 /// The case `name` of the list `cases`.
 fn case<'a>(cases: &'a [Value], name: &str) -> &'a Value {
+    case_named(cases, "case", name)
+}
+
+/// The entry of `cases` whose member `member` is `name`.
+fn case_named<'a>(cases: &'a [Value], member: &str, name: &str) -> &'a Value {
     cases
         .iter()
-        .find(|case| text(case, "case") == name)
-        .unwrap_or_else(|| panic!("no case {name}"))
+        .find(|case| text(case, member) == name)
+        .unwrap_or_else(|| panic!("no {member} {name}"))
 }
 
 /// The golden refusal line of `code`.
@@ -97,10 +125,16 @@ fn refusal_line(fixture: &Value, code: ErrorCode) -> String {
     .to_owned()
 }
 
+/// Both versions: the constants and codes did not change with version 2.
 #[test]
 fn local_wire_fixture_constants_are_the_services() {
-    let fixture = fixture();
-    assert_eq!(fixture["fixture_version"], 1);
+    for (version, fixture) in [(2, fixture()), (1, fixture_v1())] {
+        assert_constants(version, &fixture);
+    }
+}
+
+fn assert_constants(version: u64, fixture: &Value) {
+    assert_eq!(fixture["fixture_version"], version);
     assert_eq!(fixture["kind"], "local_transport_wire");
     assert_eq!(fixture["status"], "proposed");
     assert_eq!(fixture["op_member"], "op");
@@ -115,11 +149,11 @@ fn local_wire_fixture_constants_are_the_services() {
     );
     // The client's own cap holds every golden line.
     let max_reply = fixture["framing"]["max_reply_bytes"].as_u64().unwrap();
-    for reply in list(&fixture, "golden_replies") {
+    for reply in list(fixture, "golden_replies") {
         assert!(text(reply, "line").len() as u64 <= max_reply);
     }
     // The closed set, in the service's order.
-    let listed: Vec<&str> = list(&fixture, "error_codes")
+    let listed: Vec<&str> = list(fixture, "error_codes")
         .iter()
         .map(|entry| text(entry, "code"))
         .collect();
@@ -128,7 +162,7 @@ fn local_wire_fixture_constants_are_the_services() {
     // Each code's refusal is `{"error":"<code>"}` and its newline.
     for code in ErrorCode::ALL {
         assert_eq!(
-            refusal_line(&fixture, code),
+            refusal_line(fixture, code),
             format!("{{\"error\":\"{}\"}}\n", code.as_str())
         );
     }
@@ -359,6 +393,40 @@ async fn golden_requests_pass_the_transports_checks_and_variants_do_not() {
     server.stop().await;
 }
 
+/// The kept version 1 after the cutover: its golden `bootstrap` and
+/// `issue_challenge` lines lack the recovery key algorithm members that
+/// version 2 requires, so the transport refuses them as `invalid_request`
+/// before the store; its other golden requests (`preview`, `restore`,
+/// `status`), which version 2 did not change, still pass its checks and
+/// reach the (unreachable) store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_v1_golden_writes_are_refused() {
+    let v1 = fixture_v1();
+    let unavailable = refusal_line(&v1, ErrorCode::AuthUnavailable);
+    let invalid = refusal_line(&v1, ErrorCode::InvalidRequest);
+    let server = Server::start(&unreachable_pool(), 1, 1_790_000_000_000_000).await;
+    let mut refused = Vec::new();
+    for case in list(&v1, "golden_requests") {
+        let name = text(case, "case");
+        let line = text(case, "line").as_bytes().to_vec();
+        let write = matches!(text(case, "op"), "bootstrap" | "issue_challenge");
+        if write {
+            refused.push(name);
+        }
+        let expected = if write { &invalid } else { &unavailable };
+        assert_eq!(
+            String::from_utf8(server.exchange(line).await).unwrap(),
+            *expected,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        refused,
+        ["bootstrap", "issue_challenge", "issue_challenge_escapes"]
+    );
+    server.stop().await;
+}
+
 fn names_of(members: &Value) -> Vec<&str> {
     members
         .as_array()
@@ -373,8 +441,78 @@ fn names_of(members: &Value) -> Vec<&str> {
 /// by a transport with the fixture's ID seed and clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_golden_exchange_is_the_services() {
+    run_exchange(&fixture(), "exchange").await;
+}
+
+/// The golden exchange of the pair, `pair_exchange`, on a fresh database,
+/// as [`the_golden_exchange_is_the_services`]; its `status` replies name
+/// the algorithm `mldsa87+p384` and the identities the test-key file gives
+/// the pair `a` it bootstraps with and the pair `b` it restores to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_golden_pair_exchange_is_the_services() {
     let fixture = fixture();
-    let exchange = &fixture["exchange"];
+    let pairs = read_fixture(&format!(
+        "{}/conformance/fixtures/_recovery/recovery_pair.test-key.json",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    let pair = |name: &str| case_named(list(&pairs, "keys"), "name", name).clone();
+    let replies = list(&fixture, "golden_replies");
+    let mut steps = Vec::new();
+    for step in list(&fixture["pair_exchange"], "steps") {
+        steps.push((text(step, "request"), text(step, "reply")));
+    }
+    for (reply, key) in [
+        ("status_bootstrapped_pair", pair("a")),
+        ("status_restored_pair", pair("b")),
+    ] {
+        assert!(steps.iter().any(|(_, step)| *step == reply), "{reply}");
+        let values = &case(replies, reply)["values"];
+        assert_eq!(text(values, "recovery_key_algorithm"), "mldsa87+p384");
+        assert_eq!(
+            text(values, "recovery_public_key"),
+            text(&key, "public_key")
+        );
+        assert_eq!(
+            text(values, "recovery_key_identity"),
+            text(&key, "identity")
+        );
+    }
+    for request in ["bootstrap_pair", "issue_challenge_pair", "preview_pair"] {
+        assert!(steps.iter().any(|(step, _)| *step == request), "{request}");
+    }
+    run_exchange(&fixture, "pair_exchange").await;
+}
+
+/// Every golden success reply is one the service sent in an exchange, but
+/// `status_policy_only`, which `the_golden_policy_only_status_is_the_services`
+/// checks (no database needed).
+#[test]
+fn every_golden_success_reply_is_exchanged() {
+    let fixture = fixture();
+    let mut exchanged = Vec::new();
+    for name in ["exchange", "pair_exchange"] {
+        for step in list(&fixture[name], "steps") {
+            exchanged.push(text(step, "reply"));
+        }
+    }
+    for reply in list(&fixture, "golden_replies") {
+        let name = text(reply, "case");
+        if text(reply, "reply") != "error" && name != "status_policy_only" {
+            assert!(exchanged.contains(&name), "{name} is in no exchange");
+        }
+    }
+}
+
+/// Runs the exchange `name` of `fixture` on a fresh database: each golden
+/// request line of its steps, in order, is answered with exactly its
+/// golden reply line, by a transport with its ID seed and clock.
+async fn run_exchange(fixture: &Value, name: &str) {
+    let exchange = &fixture[name];
+    assert_eq!(
+        exchange["challenge_ttl_seconds"],
+        Settings::default().challenge_ttl.as_secs(),
+        "{name}"
+    );
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let server = Server::start(
@@ -383,13 +521,17 @@ async fn the_golden_exchange_is_the_services() {
         exchange["now_micros"].as_u64().unwrap(),
     )
     .await;
-    let requests = list(&fixture, "golden_requests");
-    let replies = list(&fixture, "golden_replies");
+    let requests = list(fixture, "golden_requests");
+    let replies = list(fixture, "golden_replies");
     for step in list(exchange, "steps") {
         let request = text(case(requests, text(step, "request")), "line");
         let reply = text(case(replies, text(step, "reply")), "line");
         let received = server.exchange(request.as_bytes().to_vec()).await;
-        assert_eq!(String::from_utf8(received).unwrap(), reply, "{step}");
+        assert_eq!(
+            String::from_utf8(received).unwrap(),
+            reply,
+            "{name}: {step}"
+        );
     }
     server.stop().await;
     db.drop([pool]).await;

@@ -57,6 +57,9 @@ const T0: u64 = 1_790_000_000_123_456;
 /// (`registry::is_valid_trust_anchor_ref`).
 const ANCHOR_REFUSED: &str =
     "trust anchor reference is empty, over 2048 bytes, or has a space or control character";
+/// The refusal of a recovery key that is not a valid key of the algorithm
+/// named.
+const KEY_REFUSED: &str = "recovery public key is not a valid key of its algorithm";
 
 /// The bootstrap time: sub-microsecond digits, so a write truncates it.
 fn now() -> SystemTime {
@@ -687,16 +690,28 @@ async fn bootstrap_adopts_a_policy_row_written_before_it() {
 async fn a_recovery_state_not_marked_closed_still_closes_bootstrap() {
     let (db, pool) = migrated().await;
     seed_policy(&pool, INSTANCE).await;
+    // One transaction: the history's agreement with the state is checked at
+    // commit.
+    let mut transaction = pool.begin().await.unwrap();
     sqlx::query(
         "INSERT INTO recovery_state \
-         (instance_id, bootstrap_closed, recovery_public_key, recovery_key_epoch) \
-         VALUES ($1, false, $2, 1)",
+         (instance_id, bootstrap_closed, recovery_key_algorithm, recovery_public_key, \
+         recovery_key_epoch) VALUES ($1, false, 'ed25519', $2, 1)",
     )
     .bind(INSTANCE)
     .bind(&KEY[..])
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO recovery_key_history \
+         (epoch, recovery_key_algorithm, recovery_public_key) VALUES (1, 'ed25519', $1)",
+    )
+    .bind(&KEY[..])
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
     let before = state(&pool).await;
     assert_closed(bootstrap_on(&pool, &request(INSTANCE)).await);
     assert_closed(bootstrap_on(&pool, &request(OTHER_INSTANCE)).await);
@@ -1142,7 +1157,7 @@ async fn bad_input_is_refused_before_any_statement() {
         bad.recovery_public_key = &key;
         assert_encode(
             bootstrap_instance(&mut transaction, &bad).await,
-            "recovery public key is not a 32-byte Ed25519 key",
+            KEY_REFUSED,
         );
         usable_and_empty(&mut transaction).await;
     }
@@ -1161,32 +1176,22 @@ async fn bad_input_is_refused_before_any_statement() {
     identity_p_plus_1[31] = 0x7f;
     let mut large_p_plus_3 = identity_p_plus_1;
     large_p_plus_3[0] = 0xf0;
-    for (key, message) in [
-        (
-            identity,
-            "recovery public key is a small-order Ed25519 point",
-        ),
-        (
-            order_two,
-            "recovery public key is a small-order Ed25519 point",
-        ),
-        (
-            [0; 32],
-            "recovery public key is a small-order Ed25519 point",
-        ),
-        (
-            identity_p_plus_1,
-            "recovery public key is not canonically encoded",
-        ),
-        (
-            large_p_plus_3,
-            "recovery public key is not canonically encoded",
-        ),
-        ([7; 32], "recovery public key is not an Ed25519 point"),
+    // One text for every refused key, of whichever algorithm (the
+    // recovery-hybrid-key proposal, section 7).
+    for key in [
+        identity,
+        order_two,
+        [0; 32],
+        identity_p_plus_1,
+        large_p_plus_3,
+        [7; 32],
     ] {
         let mut bad = request(INSTANCE);
         bad.recovery_public_key = &key;
-        assert_encode(bootstrap_instance(&mut transaction, &bad).await, message);
+        assert_encode(
+            bootstrap_instance(&mut transaction, &bad).await,
+            KEY_REFUSED,
+        );
         usable_and_empty(&mut transaction).await;
     }
 
@@ -1330,6 +1335,7 @@ fn key_request(instance_id: &'static str) -> InstanceBootstrap<'static> {
         credential_public_key_der: &SPKI,
         trust_anchor_ref: "deployment/operator-ca",
         binding_id: "rb_first",
+        recovery_key_algorithm: registry::RecoveryKeyAlgorithm::Ed25519,
         recovery_public_key: &KEY,
         audit_event_id: "aud_bootstrap",
         now: now(),

@@ -1032,6 +1032,18 @@ columns are named in their table's immutability trigger
 "Keys and bounds" and "Named checks" below. A database created from an
 earlier `0005` is recreated.
 
+Since its amendment in place on 2026-12-27 (pre-beta exception,
+"Conventions"; T13.11, `docs/proposals/recovery-hybrid-key.md` section 5,
+"Database"), `0005` also adds `recovery_key_history`, one insert-only row
+per recovery key the instance ever enrolled, and `recovery_state` has
+`recovery_key_algorithm` (`ed25519` or `mldsa87+p384`), a generated
+`recovery_key_identity` and a deferred foreign key to the history row of
+its epoch; see "Recovery key history" below. `0006` gains the history's
+truncate guard in the same change. **Development databases created from
+an earlier `0005` or `0006` are recreated**: sqlx refuses them on the
+changed checksum, and no forward migration converts them (no release is
+tagged yet).
+
 - **Authority.** Operators, their credentials and the recovery state are
   instance authority: instance security_admin enrolls operators and scoped
   roles and manages recovery policy (design §7.2), and operators are not
@@ -1073,7 +1085,8 @@ earlier `0005` is recreated.
   to the credential it enrolls; it is `NULL` on every other kind, and a
   restore refuses a challenge without it (`not_restorable`). The digests
   `request_digest`, `challenge_hash` and `replay_key_digest` are `bytea` of
-  32 to 64 bytes, and the recovery public key is 1 to 8192 bytes. Every ID,
+  32 to 64 bytes, and the recovery public key is 32 bytes (`ed25519`) or
+  2695 bytes (`mldsa87+p384`), by its algorithm. Every ID,
   key, reference and enumeration is `COLLATE "C"`; only `outcome` keeps the
   database collation, as `audit_event.outcome` does.
 - **`0002` key bounds.** `0005` makes `audit_event` and
@@ -1125,8 +1138,29 @@ earlier `0005` is recreated.
   bootstrap fails with `23505` (T13.6). Its `instance_id` references the
   `instance_security_policy` row. `bootstrap_closed` goes from `false` to
   `true` only (T13.4). `recovery_key_epoch` never decreases, and it
-  increases exactly when `recovery_public_key` changes (OQ-TM-8). The step
-  size is free.
+  increases exactly when `recovery_public_key` changes (OQ-TM-8), and
+  `recovery_key_algorithm` changes only with the key. The step size is
+  free in this table; the history below makes each step one.
+- **Recovery key history** (T13.11). `recovery_key_history` holds one row
+  per enrolled key: `epoch` (the primary key), `recovery_key_algorithm`,
+  `recovery_public_key` and the generated `recovery_key_identity`
+  (`recovery-sha384:` and the hex SHA-384 of
+  `skyoauth.recovery_key_identity.v1\n`, the algorithm, a newline and the
+  key; the proposal's section 3), unique. Two partial unique indexes,
+  `recovery_key_history_mldsa87_half` and `recovery_key_history_p384_half`,
+  refuse either half of a pair enrolled again in another pair. No row is
+  updated or deleted (`recovery_key_history_append_only`, on
+  `skyoauth_reject_mutation()`), and `0006` refuses a truncate. A new row's
+  epoch is the highest plus one (`recovery_key_history_order`). At commit,
+  the highest history epoch is `recovery_state.recovery_key_epoch`, and the
+  history is empty without a state row (the deferred constraint triggers
+  `recovery_key_history_current` and `recovery_state_history_current`), and
+  the state's `(recovery_key_epoch, recovery_key_identity)` is a history
+  row (`recovery_state_current_key_fkey`, deferred). Bootstrap inserts the
+  state row first and then the history row of epoch 1; a rotation updates
+  the state and then inserts the new epoch's row. A key is current at the
+  state's epoch and retired below it; a retired key, or a half of one,
+  fails the history's unique constraints when enrolled again.
 - **Administrative operations** (tasks §3; ADR-008 item 12; IR-054;
   public-api OQ-API-13). The request digest, plan, kind and actor are
   immutable, as are the ID, tenant, expected revision, challenge, expiry,
@@ -1209,6 +1243,10 @@ earlier `0005` is recreated.
   | `recovery_state_set_once`                          | `UPDATE`           | `skyoauth_reject_change_once_set(…)`     |
   | `recovery_state_key_rotation`                      | `UPDATE`           | `skyoauth_check_recovery_key_rotation()` |
   | `recovery_state_revision`                          | `INSERT`, `UPDATE` | `skyoauth_check_revision()`              |
+  | `recovery_state_history_current` (deferred)        | `INSERT`, `UPDATE` | `skyoauth_check_recovery_key_history_current()` |
+  | `recovery_key_history_append_only`                 | `UPDATE`, `DELETE` | `skyoauth_reject_mutation()`             |
+  | `recovery_key_history_order`                       | `INSERT`           | `skyoauth_check_recovery_key_history_order()` |
+  | `recovery_key_history_current` (deferred)          | `INSERT`           | `skyoauth_check_recovery_key_history_current()` |
   | `administrative_operation_immutable`               | `UPDATE`           | `skyoauth_reject_immutable_change(…)`    |
   | `administrative_operation_set_once`                | `UPDATE`           | `skyoauth_reject_change_once_set(…)`     |
   | `administrative_operation_no_consume_after_revoke` | `UPDATE`           | `skyoauth_reject_consume_after_revoke()` |
@@ -1216,7 +1254,10 @@ earlier `0005` is recreated.
   | `consumed_assertion_no_update`                     | `UPDATE`           | `skyoauth_reject_mutation()`             |
 
 - **References.** Every foreign key takes no action on delete or update, is
-  not deferrable and is named:
+  named, and is not deferrable except `recovery_state_current_key_fkey`
+  (deferred to the commit, so the state row is written before its history
+  row; served by the unique index `recovery_state_current_key` on its
+  columns):
 
   | Constraint                                              | Columns                                            |
   | ------------------------------------------------------- | -------------------------------------------------- |
@@ -1224,6 +1265,7 @@ earlier `0005` is recreated.
   | `admin_role_binding_admin_id_fkey`                      | `admin_id` → `admin_identity`                      |
   | `admin_role_binding_tenant_id_fkey`                     | `tenant_id` → `tenant`                             |
   | `recovery_state_instance_id_fkey`                       | `instance_id` → `instance_security_policy`         |
+  | `recovery_state_current_key_fkey`                       | `(recovery_key_epoch, recovery_key_identity)` → `recovery_key_history` |
   | `administrative_operation_tenant_id_fkey`               | `tenant_id` → `tenant`                             |
   | `administrative_operation_revocation_operation_id_fkey` | `revocation_operation_id` → the revoking operation |
   | `administrative_operation_approves_operation_id_fkey`   | `approves_operation_id` → the approved operation   |
@@ -1235,14 +1277,20 @@ earlier `0005` is recreated.
   the 63-byte identifier limit: `administrative_operation_revocation_id_octet_length_check`
   (`revocation_operation_id`) and
   `administrative_operation_approves_id_octet_length_check`
-  (`approves_operation_id`). The others:
+  (`approves_operation_id`), and the two bounds of the generated recovery
+  identity abbreviate it: `recovery_key_history_identity_octet_length_check`
+  and `recovery_state_key_identity_octet_length_check` (255 bytes; the
+  identity is always 112). The others:
 
   | Constraint                                              | Rule                                                                                             |
   | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
   | `admin_credential_trust_anchor_ref_no_space_check`      | `trust_anchor_ref` has no whitespace or controls                                                 |
   | `admin_credential_revoked_disabled_check`               | a revoked credential is `disabled`                                                               |
   | `admin_role_binding_scope_check`                        | `tenant_id` is `NULL` for `security_admin`, set for the three tenant roles, either for `auditor` |
-  | `recovery_state_recovery_public_key_octet_length_check` | the key is 1 to 8192 bytes                                                                       |
+  | `recovery_state_algorithm_check`                        | the algorithm is `ed25519` or `mldsa87+p384`                                                     |
+  | `recovery_state_key_length_check`                       | the key is 32 bytes for `ed25519`, 2695 for `mldsa87+p384`                                       |
+  | `recovery_key_history_algorithm_check`                  | as `recovery_state_algorithm_check`                                                              |
+  | `recovery_key_history_key_length_check`                 | as `recovery_state_key_length_check`                                                             |
   | `administrative_operation_kind_no_space_check`          | `kind` has no whitespace or controls                                                             |
   | `administrative_operation_approve_kind_check`           | an `approve` names the operation it approves                                                     |
   | `administrative_operation_approves_self_check`          | no operation approves itself                                                                     |
@@ -1410,8 +1458,11 @@ Choices marked "(inferred)" in `0005`, which no source dictates:
   so an operator has at most one instance `auditor` binding;
 - `recovery_state.instance_id` references the policy row;
   `bootstrap_closed` has no default and may be inserted `true`; the recovery
-  key is 1 to 8192 bytes, the epoch is at least 1, and the epoch changes exactly
-  when the key does, by any increase;
+  key is 32 or 2695 bytes by its algorithm, the epoch is at least 1, and the
+  epoch changes exactly when the key does, by any increase; at commit the
+  key is the history row of its epoch, the highest;
+- a recovery key, or a half of a pair, is enrolled at most once in the
+  instance's history;
 - digests are 32 to 64 bytes;
 - `kind` is an open, bounded name; `expected_revision` is 0 for a create;
   `immutable_plan` is a JSON object (`'{}'` accepted); `outcome` is
@@ -1476,11 +1527,11 @@ The database does not enforce these rules; the service must:
 - cap the challenge lifetime at 15 minutes (LT-107): the table has no
   creation time to measure it from. The registry's
   `issue_recovery_challenge` does (see "Rust registry surface");
-- refuse a retired recovery key; the table keeps only the current one. The
-  registry's restoration consumes only a challenge bound to the current
-  epoch and refuses a new key equal to the current one; it does not
-  refuse a new key equal to an older retired key, which the table no
-  longer holds (a follow-up, below);
+- answer a retired recovery key with its own error: the history's unique
+  constraints refuse it, and the registry checks the history first
+  (`ChallengeError::RecoveryKeyRetired`, `RestoreError::RecoveryKeyRefused`);
+  the registry's restoration consumes only a challenge bound to the current
+  epoch;
 - record a consumed proof only for a `single_use` source, and set
   `retain_until` to at least the proof's `exp` plus skew (lifetimes §9);
 - prune `consumed_assertion` with a job that runs the `DELETE` after
@@ -4171,10 +4222,6 @@ Follow-ups for the registry surface:
 - Replacing a checker's whole tenant set with `k` adds and removes advances
   its revision by `k`. T14.3 may want a single replace operation that
   advances it by one.
-- A restoration refuses a new recovery key equal to the current one, but
-  not one equal to an older retired key: `recovery_state` keeps only the
-  current key. Refusing reuse needs the retired keys (or their digests)
-  kept somewhere; no code yet.
 - A restoration can deadlock (`40P01`, fail-closed, retried) with a caller
   that authorizes on a credential enrolled between the restoration's
   credential lock and its `recovery_state` lock and then writes. Closing

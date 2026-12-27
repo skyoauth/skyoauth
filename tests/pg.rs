@@ -100,6 +100,12 @@
 //! `_bootstrap`, `_recovery` and `_forged`): the transport and the admin
 //! listener on one database, the operator's workstation for the local
 //! commands and the stored-state checks.
+//! `security::a32_pair_fixture` (the same targets) holds the helpers of
+//! the A32 tests of the hybrid recovery pair (`security::a32_pair`, on
+//! `security::binary_local_fixture`'s stage, and `security::a32_pair_served`,
+//! on `security::a48_server_start`'s start): the TEST-ONLY pairs of
+//! `_recovery/recovery_pair.test-key.json`, their key and public key files,
+//! the binary's steps with either algorithm and the stored key history.
 //! `security::binary_tenant_fixture` (the same targets) is the stage of the
 //! A22 tests of a tenant's writes with the built `skyoauth-operator`
 //! (`security::a22_binary_writes_tenant`, `_tenant_keysets`, `_direct`,
@@ -144,14 +150,18 @@
 //! those of `_recovery/public_identity.v1.json` to its
 //! `canonical_public_identity` (no database needed),
 //! `harness::recovery_challenge_fixture` checks the vectors of
-//! `_recovery/challenge.v1.json` against its `DigestEnvelope` (no database
-//! needed) and its `issue_recovery_challenge` (on a database), and
-//! `harness::local_transport_wire` checks `_wire/local_transport.v1.json`
+//! `_recovery/challenge.v2.json` against its `DigestEnvelope` (no database
+//! needed) and its `issue_recovery_challenge` (on a database), and that
+//! `_recovery/challenge.v1.json` is no longer issued or read,
+//! `harness::local_transport_wire` checks `_wire/local_transport.v2.json`
 //! against its `local_transport` (constants and golden request lines with
-//! no database, the golden exchange on one), and
+//! no database, the golden exchanges of Ed25519 and `mldsa87+p384` recovery
+//! keys on one) and that the golden writes of
+//! `_wire/local_transport.v1.json` are refused, and
 //! `harness::recovery_signature_fixture` checks the cases of
-//! `_recovery/signature.v1.json`, signed with the test keys of
-//! `_recovery/recovery.test-key.json`, against its
+//! `_recovery/signature.v2.json` (and refuses those of `signature.v1.json`),
+//! signed with the test keys of `_recovery/recovery.test-key.json` and
+//! `_recovery/recovery_pair.test-key.json`, against its
 //! `preview_recovery_response` and `restore_operator` (on a database): the
 //! cases the `skyoauth-operator` tests check against the workstation's
 //! copies; `harness::remote_bounds_drift` holds the remote client's copies
@@ -523,6 +533,40 @@ mod security {
     ))]
     #[path = "a32_local.rs"]
     mod a32_local;
+    // The hybrid recovery pair with the built operator binary, on
+    // `binary_local_fixture`'s stage: the same targets.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_pair.rs"]
+    mod a32_pair;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_pair_fixture.rs"]
+    mod a32_pair_fixture;
+    // The pair between the built server and the built operator, on
+    // `a48_server_start`'s start: the same targets.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_pair_served.rs"]
+    mod a32_pair_served;
     #[path = "a37.rs"]
     mod a37;
     #[path = "a38.rs"]

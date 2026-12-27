@@ -32,6 +32,7 @@
 //!   (`a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces`).
 
 use std::{
+    ffi::OsString,
     fs,
     time::{Duration, UNIX_EPOCH},
 };
@@ -149,7 +150,7 @@ async fn a32_pos_the_binary_bootstraps_once_and_a_signed_recovery_restores() {
             state.recovery_key_epoch,
             state.bootstrap_closed
         ),
-        (INSTANCE, &recovery_key(NEW_SEED).as_bytes()[..], 2, true)
+        (INSTANCE, recovery_key(NEW_SEED).as_bytes(), 2, true)
     );
     let client = stage.server.client();
     let status = call(|| {
@@ -183,9 +184,12 @@ async fn a32_pos_the_binary_bootstraps_once_and_a_signed_recovery_restores() {
 /// and a bootstrap naming it is `conflict` (bootstrap is closed: closure,
 /// not revocation); and the
 /// recovery key the restore rotated away no longer authorizes a
-/// restoration: a challenge issued at epoch 2 and signed by `sign` with the
-/// old seed is `not_restorable` at the preview and the restore, while the
-/// same challenge signed with the current seed restores (the control).
+/// restoration: `sign` with the old seed refuses a challenge issued at
+/// epoch 2, whose `M` names the current key (`KeyMismatch`), and the old
+/// key's signature over it, made outside the workstation, is
+/// `not_restorable` at the preview and the restore, while the same
+/// challenge signed by `sign` with the current seed restores (the
+/// control).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces() {
     let stage = stage().await;
@@ -263,7 +267,27 @@ async fn a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces() {
     stage.clock.advance(Duration::from_secs(1));
     let third = stage.leaf_spki(STRANGER);
     let next = stage.issue(&third, CLIENT_CA_REF, THIRD_SEED, 2);
-    let by_old = stage.sign(&next, SEED);
+    let mut arguments: Vec<OsString> = vec![
+        "sign".into(),
+        "--challenge".into(),
+        next.file.clone().into(),
+        "--seed-file".into(),
+        stage.local.seed_file(SEED).into(),
+        "--out".into(),
+        stage.local.fresh("response").into(),
+    ];
+    arguments.extend(next.expect.flags());
+    assert_eq!(
+        stage.local.run(arguments),
+        Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: "skyoauth-operator: refused (KeyMismatch): the challenge is for another \
+                     recovery key than the signer's\n"
+                .into(),
+        }
+    );
+    let by_old = stage.raw_response(&next, SEED);
     stage
         .assert_not_restorable(
             &by_old,

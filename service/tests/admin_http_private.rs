@@ -752,10 +752,12 @@ fn check_plain_library(target_dir: &Path) -> PlainLibrary {
         if !is_service_library(&message) {
             continue;
         }
+        // The default features only (the `ed25519-recovery` switch, on by
+        // default until the release-time change): never `test-support`.
         assert_eq!(
             message["features"],
-            Value::Array(Vec::new()),
-            "the plain library was built with features"
+            serde_json::json!(["default", "ed25519-recovery"]),
+            "the plain library was built with other features than the defaults"
         );
         let rmeta = message["filenames"]
             .as_array()

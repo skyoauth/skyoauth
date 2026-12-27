@@ -247,8 +247,8 @@
 //!
 //! | `op` | Members | Registry call | Success members |
 //! | ---- | ------- | ------------- | --------------- |
-//! | `bootstrap` | `instance_id`, `credential_spki`, `trust_anchor_ref`, `recovery_public_key` | [`bootstrap_instance`] | `instance_id`, `admin_id`, `credential_id`, `binding_id`, `recovery_key_epoch` |
-//! | `issue_challenge` | `credential_spki`, `trust_anchor_ref`, `new_recovery_public_key` | [`get_recovery_state`](crate::persistence::registry::get_recovery_state), then [`issue_recovery_challenge`] | `operation_id`, `expires_at`, `expected_revision`, `challenge` (`M`) |
+//! | `bootstrap` | `instance_id`, `credential_spki`, `trust_anchor_ref`, `recovery_key_algorithm`, `recovery_public_key` | [`bootstrap_instance`] | `instance_id`, `admin_id`, `credential_id`, `binding_id`, `recovery_key_epoch` |
+//! | `issue_challenge` | `credential_spki`, `trust_anchor_ref`, `new_recovery_key_algorithm`, `new_recovery_public_key` | [`get_recovery_state`](crate::persistence::registry::get_recovery_state), then [`issue_recovery_challenge`] | `operation_id`, `expires_at`, `expected_revision`, `challenge` (`M`, the format v2) |
 //! | `preview` | `operation_id`, `signature` | [`preview_recovery_response`] | `admin_id`, `credential_id`, `binding_id`, `new_recovery_key_epoch`, `expires_at` |
 //! | `restore` | `operation_id`, `signature` | [`restore_operator`] | `admin_id`, `credential_id`, `binding_id`, `revoked_credential_count`, `revoked_credential_ids`, `recovery_key_epoch`, `recovery_state_revision` |
 //! | `status` | `operation_id`, `credential_spki`, `revoked_after`, each a string or `null` | [`read_recovery_status`] | every member of "Status", `null` where it has nothing to say |
@@ -276,8 +276,13 @@
 //! - `issue_challenge` builds the plan: the instance and the key epoch
 //!   from the recovery state read in the same transaction (the issue reads
 //!   it again `FOR SHARE` and refuses a plan that no longer matches), the
-//!   generated replacement IDs, the trust anchor and the new key; the issue
-//!   adds the derived identity (eight members). The TTL is the transport's
+//!   generated replacement IDs, the trust anchor and the new key with its
+//!   stated algorithm; the issue adds the derived identity and the state's
+//!   key and algorithm (eleven members, the format v2 of
+//!   `docs/proposals/recovery-hybrid-key.md`, section 4). The algorithm
+//!   members are required, never inferred from a key's length (an unknown
+//!   name, or `ed25519` in a build without the `ed25519-recovery` feature,
+//!   is `invalid_request`). The TTL is the transport's
 //!   setting ([`Settings::challenge_ttl`], default 5 minutes, 1 second to
 //!   15 minutes, OQ-LT-17), not the request's.
 //! - The `restore` reply lists at most [`MAX_REVOKED_IDS_PER_REPLY`]
@@ -324,7 +329,7 @@
 //! | ------ | ----- |
 //! | `server_time` | the [`Clock`]'s `now`, read after the barrier |
 //! | `instance_id` | the recovery state row's, closed or not; with no recovery state, the policy row's (the ID a bootstrap must name: bootstrap adopts the row and refuses another ID); `null` when there is neither |
-//! | `recovery_key_epoch`, `recovery_state_revision`, `recovery_public_key` | the recovery state row's, closed or not; `null` before bootstrap |
+//! | `recovery_key_epoch`, `recovery_state_revision`, `recovery_key_algorithm`, `recovery_public_key`, `recovery_key_identity` | the recovery state row's, closed or not (the key's algorithm, its encoding in lowercase hexadecimal digits, and its `recovery-sha384:` identity); `null` before bootstrap |
 //! | `operation_state` | `null` when no `operation_id` was asked; else `not_found`, `restored`, `revoked`, `retired`, `issued`, `expiring` or `expired` (the recovery module, "Reading the state") |
 //! | `expires_at` | the challenge's, unless `not_found` |
 //! | `settles_at` | when `expiring`: `expires_at` plus [`Settings::transaction_timeout`], after which a restore of this transport that took its `now` before the expiry has ended |
@@ -500,14 +505,16 @@
 //! | ----- | ---- |
 //! | the peer's UID is neither the service UID nor 0, or has no credentials | `forbidden` |
 //! | a malformed or oversized request (see "Protocol") | `invalid_request` |
-//! | a value the transport's checks refuse: not lowercase hexadecimal, an `instance_id` that is not a lowercase UUIDv7, a key that is not a canonical Ed25519 point of large order, a DER that is not one `SubjectPublicKeyInfo` of a valid Ed25519 or P-256 key in its accepted form, a bad `trust_anchor_ref`, an operation ID or `revoked_after` with a NUL, a `status` with `revoked_after` but no `operation_id` | `invalid_request` |
+//! | a value the transport's checks refuse: not lowercase hexadecimal, an `instance_id` that is not a lowercase UUIDv7, a recovery key algorithm this build does not accept, a recovery key that is not a valid key of its algorithm (for Ed25519, a canonical point of large order), a DER that is not one `SubjectPublicKeyInfo` of a valid Ed25519 or P-256 key in its accepted form, a bad `trust_anchor_ref`, an operation ID or `revoked_after` with a NUL, a `status` with `revoked_after` but no `operation_id` | `invalid_request` |
 //! | idle timeout, deadline before the transaction began, no end of stream after the line | (closed, no response, nothing written) |
 //! | the transaction not ended within the transaction timeout, or cut at shutdown (the database connection is discarded; nothing written unless the commit was sent, whose outcome is then unknown) | (closed, no response) |
 //! | `BootstrapError::AlgorithmRefused`, `ChallengeError::AlgorithmRefused`: a credential or replacement key whose algorithm the signature algorithm policy refuses (`docs/proposals/signature-algorithm-policy.md`, slice 2; a restore or preview of such a recorded algorithm is `NotRestorable(KeyAlgorithm)`, below) | `invalid_request` |
 //! | an issue whose replacement key a credential (live or revoked) already has | `conflict` |
 //! | [`BootstrapError`](crate::persistence::registry::BootstrapError) `AlreadyClosed`, `InstanceIdMismatch` | `conflict` |
 //! | [`ChallengeError`](crate::persistence::registry::ChallengeError) `NotIssuable`; no closed recovery state at the issue | `conflict` |
-//! | [`RestoreError`](crate::persistence::registry::RestoreError) `NotRestorable(_)` (every reason, a bad signature included), `RecoveryKeyUnchanged` | `not_restorable` |
+//! | `ChallengeError::RecoveryKeyAlgorithm`: a new key that is a downgrade (an Ed25519 key after a pair; `docs/proposals/recovery-hybrid-key.md`, section 7) | `invalid_request` |
+//! | `ChallengeError::RecoveryKeyRetired`: a new key in the recovery key history, by its identity or a half of a pair | `conflict` |
+//! | [`RestoreError`](crate::persistence::registry::RestoreError) `NotRestorable(_)` (every reason, a bad signature included), `RecoveryKeyUnchanged`, `RecoveryKeyRefused` (a stored plan's downgrade or retired key) | `not_restorable` |
 //! | `RestoreError::UnsupportedIsolation` (unreachable: every transaction is `READ COMMITTED`) | `server_error` |
 //! | [`IdError`](crate::ids::IdError) (D1: nothing written) | `server_error` |
 //! | [`RegistryError`](crate::persistence::registry::RegistryError) `NotFound`, `StaleRevision`, `AlreadyExists` (a registered key, say), `Guard`, `Invariant` `ForeignKey`, `AssignmentActive`, `EgressEntryEnabled` | `conflict` |

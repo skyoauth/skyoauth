@@ -275,7 +275,8 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `admin_identity`                   | yes    | `status`                                                                                                                            | no     | bootstrap, recovery (`operator.rs:633`); `disable_admin_identity` (`:670`)                                                         |
 | `admin_credential`                 | yes    | `status`, `revoked_at`                                                                                                              | no     | bootstrap, recovery (`operator.rs:691`, `recovery.rs:613`); `revoke_admin_credential` (`operator.rs:735`)                          |
 | `admin_role_binding`               | yes    | `status`                                                                                                                            | no     | bootstrap (`operator.rs:761`); update tests only (`:602`, `:802`); locked `FOR SHARE` (`operation.rs:401`)                         |
-| `recovery_state`                   | yes    | `recovery_public_key`, `recovery_key_epoch`                                                                                         | no     | bootstrap (`bootstrap.rs:271`), restore (`recovery.rs:619`)                                                                        |
+| `recovery_state`                   | yes    | `recovery_key_algorithm`, `recovery_public_key`, `recovery_key_epoch` (the algorithm added by T13.11 PR 2)                          | no     | bootstrap (`bootstrap.rs:271`), restore (`recovery.rs:619`)                                                                        |
+| `recovery_key_history`             | yes    | none (T13.11 PR 2; append-only)                                                                                                     | no     | bootstrap (epoch 1) and restore (each rotation), in the transaction that writes `recovery_state`; read by the issue and the restore |
 | `administrative_operation`         | yes    | `consumed_at`, `revoked_at`, `revocation_operation_id`, `outcome`                                                                   | no     | `registry::operation` (`operation.rs:301`, `:362`, `:366`), recovery (`recovery.rs:570`, `:580`, `:626`)                           |
 | `consumed_assertion`               | yes    | **none**                                                                                                                            | no     | `registry::assertion` only (`assertion.rs:147`, `:223`), no conflict target, so `INSERT` alone (README :1034-1039); no `SELECT`    |
 | `issuer_key_version`               | no     | none                                                                                                                                | no     | none yet (added by `0013`; the `/admin/v1/issuer-keys` routes bring their grants)                                                  |
@@ -665,7 +666,7 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   and `admin_role_binding.role`, among other tables).
   `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
   in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
-  columns for all 30 tables, written out in the test, and compares each
+  columns for all 31 tables, written out in the test, and compares each
   entry with them; widening an entry now takes a second edit. The two
   gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the

@@ -14,10 +14,10 @@ use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::*;
 use crate::recovery::{
-    CHALLENGE_PREFIX, Expectations, KeyError, PairKeyError, PairSigner, RecoverySigner as _,
-    RestorationPlan, SignError, SoftwareSigner, VerifyError, challenge_message,
-    challenge_message_v2, check_challenge, pair::encode_signature, parse_challenge, sign_challenge,
-    sign_challenge_v2, verify_response, verify_response_v2,
+    CHALLENGE_PREFIX_V1 as CHALLENGE_PREFIX, Expectations, KeyError, PairKeyError, PairSigner,
+    RecoverySigner as _, RestorationPlan, SignError, SoftwareSigner, VerifyError,
+    challenge_message, challenge_message_v2, check_challenge, pair::encode_signature,
+    parse_challenge, sign_challenge, sign_challenge_v2, verify_response, verify_response_v2,
 };
 
 /// The expiry of every challenge here, and the operator's time.

@@ -63,7 +63,7 @@ use skyoauth_operator::{
         BootstrapRequest, CallError, ErrorCode, Issued, Op, OperationState, Reply, ResponseRequest,
         StatusRequest, parse_reply,
     },
-    recovery::{Challenge, parse_challenge},
+    recovery::{ChallengeV2, parse_challenge_v2},
 };
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::persistence::{
@@ -296,7 +296,7 @@ impl Stage {
                 stderr: String::new(),
             }
         );
-        let challenge = parse_challenge(&issued.challenge).unwrap();
+        let challenge = parse_challenge_v2(&issued.challenge).unwrap();
         let expect = Expect {
             epoch,
             identity,
@@ -368,7 +368,8 @@ impl Stage {
             operation_id: issue.issued.operation_id.clone(),
             signature: SigningKey::from_bytes(&seed)
                 .sign(issue.challenge.message())
-                .to_bytes(),
+                .to_bytes()
+                .to_vec(),
         };
         let path = self.local.fresh("raw-response");
         fs::write(&path, response_artifact(&response)).unwrap();
@@ -516,7 +517,7 @@ pub(super) fn value<'a>(output: &'a str, name: &str) -> &'a str {
 pub(super) struct Issue {
     pub(super) file: PathBuf,
     pub(super) issued: Issued,
-    pub(super) challenge: Challenge,
+    pub(super) challenge: ChallengeV2,
     pub(super) expect: Expect,
 }
 
@@ -802,7 +803,7 @@ pub(super) async fn assert_only_bootstrap(
         ),
         (
             &request.instance_id[..],
-            &request.recovery_public_key.as_bytes()[..],
+            request.recovery_public_key.as_bytes(),
             true,
             1
         )
@@ -811,6 +812,7 @@ pub(super) async fn assert_only_bootstrap(
     for table in [
         "instance_security_policy",
         "recovery_state",
+        "recovery_key_history",
         "admin_identity",
         "admin_credential",
         "admin_role_binding",
@@ -830,6 +832,7 @@ pub(super) async fn assert_only_bootstrap(
             "audit_chain_head",
             "audit_event",
             "instance_security_policy",
+            "recovery_key_history",
             "recovery_state",
         ]
     );

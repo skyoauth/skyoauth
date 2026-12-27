@@ -6,19 +6,28 @@
 //! no name here matches `a\d\d_`, and no stage of
 //! `tests/conformance/scenarios.toml` lists them (layout §3).
 //!
-//! The service's checks (`recovery_key`) are crate-private, so the cases go
-//! through the public functions that run them before any statement, each
-//! in a transaction of its own that is rolled back:
+//! The service's checks are crate-private, so the cases go through the
+//! public functions that run them before any statement, each in a
+//! transaction of its own that is rolled back. Since the hybrid recovery
+//! key (docs/proposals/recovery-hybrid-key.md, section 7, "The service"),
+//! those functions check a key by its algorithm and refuse every key that
+//! is not one of it with one message, without the fixture's class: the
+//! classes and their messages are the workstation's alone, and here every
+//! refused class is refused, before any statement, with the service's
+//! message.
 //!
 //! - every `byte_cases` key as the `recovery_public_key` of
-//!   [`bootstrap_instance`]: a valid key bootstraps, any other is refused
-//!   with the fixture's message for its class;
+//!   [`bootstrap_instance`] (the test-support request, which infers the
+//!   algorithm from the key's length: 32 bytes are `ed25519`): a valid key
+//!   bootstraps, any other is refused with [`KEY_REFUSED`];
 //! - every `text_cases` text as the plan's `new_recovery_public_key` of
-//!   [`issue_recovery_challenge`] on a database without a recovery state: a
-//!   valid key passes the checks and the issue is then refused as
-//!   [`ChallengeError::NotIssuable`], text that is not 64 lowercase
-//!   hexadecimal digits is refused with `service_plan_messages.not_hex`, and
-//!   any other with the fixture's message for its class.
+//!   [`issue_recovery_challenge`], beside `new_recovery_key_algorithm`
+//!   `ed25519`, on a database without a recovery state: a valid key passes
+//!   the checks and the issue is then refused as
+//!   [`ChallengeError::NotIssuable`], text that is not lowercase
+//!   hexadecimal digits in pairs is refused with the fixture's
+//!   `service_plan_messages.not_hex`, and any
+//!   other with [`PLAN_KEY_REFUSED`].
 //!
 //! They need `SKYOAUTH_IT_DATABASE_URL`, like every test of the `pg`
 //! target, except [`key_fixture_length_is_the_services`].
@@ -30,10 +39,18 @@ use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::persistence::registry::{
     BootstrapError, BootstrapRequest, ChallengeError, DEFAULT_CHALLENGE_TTL, IssueChallenge,
     OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
-    PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
-    PLAN_TRUST_ANCHOR_REF, RECOVERY_PUBLIC_KEY_LENGTH, RegistryError, bootstrap_instance,
-    issue_recovery_challenge,
+    PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY,
+    PLAN_RECOVERY_KEY_EPOCH, PLAN_TRUST_ANCHOR_REF, RECOVERY_PUBLIC_KEY_LENGTH, RegistryError,
+    bootstrap_instance, issue_recovery_challenge,
 };
+
+/// The bootstrap's refusal of a recovery key that is not a valid key of
+/// its algorithm, whatever the fixture's class.
+const KEY_REFUSED: &str = "recovery public key is not a valid key of its algorithm";
+
+/// The issue's refusal of a plan's new key, in hexadecimal, that is not a
+/// valid key of its algorithm, whatever the fixture's class.
+const PLAN_KEY_REFUSED: &str = "plan new_recovery_public_key is not a valid key of its algorithm";
 
 /// A lowercase hyphenated UUIDv7, for the instance.
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000f1c75";
@@ -88,8 +105,8 @@ fn encode_message(err: &RegistryError) -> Option<String> {
     }
 }
 
-/// A restoration plan with `new_recovery_public_key` set to `key`; every
-/// other member passes the service's checks.
+/// A restoration plan with `new_recovery_public_key` set to `key`, of the
+/// algorithm `ed25519`; every other member passes the service's checks.
 fn plan(key: &str) -> Map<String, Value> {
     match json!({
         PLAN_INSTANCE_ID: INSTANCE_ID,
@@ -99,6 +116,7 @@ fn plan(key: &str) -> Map<String, Value> {
         PLAN_BINDING_ID: "rb_fixture",
         PLAN_PUBLIC_IDENTITY: PUBLIC_IDENTITY,
         PLAN_TRUST_ANCHOR_REF: "deployment/operator-ca",
+        PLAN_NEW_RECOVERY_KEY_ALGORITHM: "ed25519",
         PLAN_NEW_RECOVERY_PUBLIC_KEY: key,
     }) {
         Value::Object(plan) => plan,
@@ -145,9 +163,9 @@ async fn key_byte_cases_through_bootstrap_instance() {
         match (text(case, "expected"), result) {
             ("valid", Ok(outcome)) => assert_eq!(outcome.instance_id, INSTANCE_ID, "{name}"),
             ("valid", Err(err)) => panic!("{name}: refused: {err:?}"),
-            (class, Err(BootstrapError::Store(err))) => assert_eq!(
+            (_, Err(BootstrapError::Store(err))) => assert_eq!(
                 encode_message(&err).as_deref(),
-                Some(text(&fixture["messages"], class)),
+                Some(KEY_REFUSED),
                 "{name}: {err:?}"
             ),
             (class, other) => panic!("{name}: expected {class}: {other:?}"),
@@ -178,6 +196,7 @@ async fn key_text_cases_through_issue_recovery_challenge() {
         )
         .await;
         transaction.rollback().await.unwrap();
+        let key = text(case, "text");
         let expected_message = match text(case, "expected") {
             // Past every check: the database has no recovery state.
             "valid" => {
@@ -187,8 +206,14 @@ async fn key_text_cases_through_issue_recovery_challenge() {
                 );
                 continue;
             }
-            "not_hex" => text(&fixture["service_plan_messages"], "not_hex"),
-            class => text(&fixture["messages"], class),
+            // Hexadecimal of another length is read, and refused as a key.
+            "not_hex"
+                if !(key.len().is_multiple_of(2)
+                    && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) =>
+            {
+                text(&fixture["service_plan_messages"], "not_hex")
+            }
+            _ => PLAN_KEY_REFUSED,
         };
         match result {
             Err(ChallengeError::Store(err)) => assert_eq!(

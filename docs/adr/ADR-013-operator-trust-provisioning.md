@@ -95,6 +95,12 @@ tenant preparation and instance approval (design §4.2).
    for upgrades between tagged releases (a forward migration) and not for
    an untagged alpha database, which is recreated. The pair's
    encoding is open: docs/proposals/recovery-key-signature-format.md.
+   Implemented (T13.11 PR 2, 2026-12-27, pending the lead's review):
+   the pair `mldsa87+p384` is enrolled, signed over the v2 message and
+   verified with `aws-lc-rs` inside `restore_operator`, by the stored
+   key's algorithm; Ed25519 stays behind the `ed25519-recovery` switch,
+   on by default until the release-time change
+   (docs/proposals/recovery-hybrid-key.md).
 8. **Break-glass recovery.** The restricted local service emits a
    short-lived, single-use challenge with the instance identity, the
    operation/arguments digest and the expected revision. The workstation

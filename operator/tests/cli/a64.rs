@@ -46,7 +46,7 @@ use std::{
 
 use skyoauth_operator::{
     identity::public_identity_of_spki,
-    recovery::{RecoveryPublicKey, RestorationPlan, challenge_message},
+    recovery::{RecoveryKey, RecoveryPublicKey, RestorationPlanV2, challenge_message_v2},
 };
 
 use super::{
@@ -122,7 +122,9 @@ struct Offline {
 
 impl Offline {
     fn new() -> Self {
-        let plan = RestorationPlan {
+        let ed25519 =
+            |name| RecoveryKey::Ed25519(RecoveryPublicKey::from_hex(&test_key(name).1).unwrap());
+        let plan = RestorationPlanV2 {
             instance_id: INSTANCE.into(),
             recovery_key_epoch: 1,
             admin_id: "adm_a64_restored".into(),
@@ -130,9 +132,10 @@ impl Offline {
             binding_id: "rb_a64_restored".into(),
             public_identity: public_identity_of_spki(&spki("rfc8032_test1")).unwrap(),
             trust_anchor_ref: TRUST_ANCHOR.into(),
-            new_recovery_public_key: RecoveryPublicKey::from_hex(&test_key("other").1).unwrap(),
+            recovery_public_key: ed25519("recovery"),
+            new_recovery_public_key: ed25519("other"),
         };
-        let message = challenge_message(OPERATION_ID, 1, EXPIRES_AT, &plan);
+        let message = challenge_message_v2(OPERATION_ID, 1, EXPIRES_AT, &plan);
         let line = format!(
             "{{\"operation_id\":\"{OPERATION_ID}\",\"expires_at\":{EXPIRES_AT},\"expected_revision\":1,\"challenge\":\"{}\"}}\n",
             hex(&message)

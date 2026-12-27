@@ -70,7 +70,8 @@ const SEED: &str = r#"
         ('crd_1', 'adm_1', 'sha256:c1', 'ed25519', 'ops-ca', 'enabled', NULL),
         ('crd_r', 'adm_1', 'sha256:cr', 'ed25519', 'ops-ca', 'disabled', '2026-11-20Z');
     INSERT INTO admin_role_binding VALUES ('rb_1', 'adm_1', 'security_admin', NULL, 'enabled');
-    INSERT INTO recovery_state VALUES ('inst_1', true, '\x0a0b', 1);
+    INSERT INTO recovery_state VALUES ('inst_1', true, 'ed25519', sha256('k1'), 1);
+    INSERT INTO recovery_key_history VALUES (1, 'ed25519', sha256('k1'));
     INSERT INTO administrative_operation VALUES
         ('op_1', NULL, 'adm_1', 'tenant.update', sha256('op_1'), 1, '{}', NULL, NULL, NULL, NULL, NULL, NULL, 1, 'applied', 'evt_1');
     INSERT INTO consumed_assertion VALUES
@@ -107,7 +108,7 @@ const LIST_TABLES: [&str; 4] = [
 
 /// Every table that `0006` gives a truncate guard, each with a table whose
 /// `TRUNCATE ... CASCADE` reaches it (itself where nothing else does).
-const CASCADES: [(&str, &str); 22] = [
+const CASCADES: [(&str, &str); 23] = [
     ("tenant", "tenant"),
     ("principal", "tenant"),
     ("resource_server", "resource_server"),
@@ -128,6 +129,7 @@ const CASCADES: [(&str, &str); 22] = [
     ("admin_credential", "admin_identity"),
     ("admin_role_binding", "tenant"),
     ("recovery_state", "instance_security_policy"),
+    ("recovery_key_history", "recovery_key_history"),
     ("administrative_operation", "audit_event"),
     ("consumed_assertion", "trust_source"),
 ];
@@ -340,6 +342,13 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
             ),
             trigger("schema_info", "append_only", reject, UPDATE_OR_DELETE),
             trigger("audit_event", "append_only", reject, UPDATE_OR_DELETE),
+            // The recovery key history of 0005 (schema_operator.rs).
+            trigger(
+                "recovery_key_history",
+                "append_only",
+                reject,
+                UPDATE_OR_DELETE,
+            ),
             trigger(
                 "principal_binding",
                 "delete_disabled_only",
@@ -470,6 +479,8 @@ async fn records_and_one_time_state_are_never_deleted() {
             "DELETE FROM admin_role_binding WHERE id = 'rb_1'",
             "DELETE FROM recovery_state",
             "DELETE FROM administrative_operation WHERE id = 'op_1'",
+            // The recovery key history is append-only (0005).
+            "DELETE FROM recovery_key_history",
         ] {
             rejected(&mut conn, sql, "SK001", None).await;
         }
