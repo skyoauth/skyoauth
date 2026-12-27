@@ -895,6 +895,13 @@ slice 1a)
 - **IR-070** A `ResourceServer` MUST be created only by instance
   `security_admin`, with one globally unique exact audience. (design §7.1;
   tasks T14.1)
+  An audience, registered on a `ResourceServer` or named in a trust source's
+  `audiences`, is 1 to 2048 bytes, each a printable ASCII character from
+  0x21 to 0x7E: the space is excluded, which is tighter than "printable
+  ASCII", as is every other control and non-ASCII character. Audiences are
+  compared byte for byte, with no case folding, trimming or normalization.
+  Any other value is refused with 400 `invalid_request`. (owner decision,
+  2026-12-27, OQ-IR-9; the space and the length bound by lead ruling)
 - **IR-071** Audience strings are not tenant-controlled. Tenants MUST NOT
   self-assign an existing audience or create a competing registration.
   (design §7.1; tasks A43)
@@ -1285,9 +1292,9 @@ follow-up. All other items are not resolved by this contract.
   whether an action is "critical", "mutating" or "noncritical read-only", but
   the `ResourceAction` model has no explicit field for that classification,
   and the values of `stream_class` are not defined.
-- **OQ-IR-9 — Audience string syntax.** Audiences are "globally unique exact"
-  strings; the example `control-plane-api` is not a URI. Allowed syntax and
-  comparison rules (case, normalization) are not stated.
+- **OQ-IR-9 — Audience string syntax.** Decided (owner decision,
+  2026-12-27): printable ASCII without the space, compared byte for byte
+  (IR-070). No URI form is required.
 - **OQ-IR-10 — `human_session` constraint source for streams.** Human
   constraints carry no dimensions, while actions may list
   `required_resource_dimensions`. Whether required dimensions apply to human

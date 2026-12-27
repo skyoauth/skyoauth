@@ -72,8 +72,9 @@ ALTER TABLE tenant ADD CONSTRAINT tenant_secret_namespace_octet_length_check
     CHECK (octet_length(secret_namespace) <= 255);
 
 -- ResourceServer (IR-070, IR-071). The audience is globally unique and exact
--- (IR-070); that it never changes is (inferred). Its syntax and comparison
--- rules are open (OQ-IR-9), so the database compares it byte-wise.
+-- (IR-070); that it never changes is (inferred). It holds printable ASCII
+-- without the space (0x21 to 0x7E) and is compared byte for byte, with no
+-- case folding or normalization (OQ-IR-9, owner decision 2026-12-27).
 CREATE TABLE resource_server (
     id                   text COLLATE "C" PRIMARY KEY CHECK (id <> '')
         CONSTRAINT resource_server_id_octet_length_check
@@ -82,8 +83,11 @@ CREATE TABLE resource_server (
         CONSTRAINT resource_server_audience_no_space_check
         CHECK (audience !~ '[[:space:][:cntrl:]]')
         CONSTRAINT resource_server_audience_octet_length_check
-        CHECK (octet_length(audience) <= 2048),
-    name                 text        NOT NULL CHECK (name <> ''),
+        CHECK (octet_length(audience) <= 2048)
+        -- Named to sort after the two checks above, which report first.
+        CONSTRAINT resource_server_audience_printable_check
+        CHECK (audience ~ '^[!-~]+$'),
+    name                text        NOT NULL CHECK (name <> ''),
     allowed_profiles     skyoauth_profile_list NOT NULL,
     scopes               skyoauth_scope_list   NOT NULL,
     -- Versions of the per-resource-server constraint schema (IR-141). Their

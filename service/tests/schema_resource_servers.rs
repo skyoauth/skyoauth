@@ -297,6 +297,10 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
             "resource_server_audience_octet_length_check",
             at_most("audience", 2048),
         ),
+        (
+            "resource_server_audience_printable_check",
+            "CHECK ((audience ~ '^[!-~]+$'::text))".to_string(),
+        ),
         ("resource_server_constraint_versions_check", versions),
         ("resource_server_id_check", non_empty("id")),
         ("resource_server_id_octet_length_check", at_most("id", 255)),
@@ -558,6 +562,8 @@ async fn free_text_keys_are_bounded_and_names_have_no_whitespace_or_controls() {
         23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(1), 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(127), 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(133), 'X', '[]', '[]', '[]', 'enabled')
+        23514 INSERT INTO resource_server VALUES ('rs_3', 'café-api', 'X', '[]', '[]', '[]', 'enabled')
+        23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(160), 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', repeat('a', 2049), '[]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', repeat('a', 5000), '[]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'projects.list ', '[]', '[]', '[]', false, 'enabled')
