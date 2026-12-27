@@ -47,7 +47,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn key(algorithm: &str, digits: &str) -> RecoveryKey {
+/// The key of `algorithm` whose encoding is `digits`.
+pub fn key(algorithm: &str, digits: &str) -> RecoveryKey {
     match algorithm {
         "ed25519" => RecoveryKey::Ed25519(RecoveryPublicKey::from_hex(digits).unwrap()),
         "mldsa87+p384" => RecoveryKey::Pair(PairPublicKey::from_bytes(&unhex(digits)).unwrap()),

@@ -26,7 +26,8 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 use super::{
-    Challenge, ChallengeV2, KeyError, RecoveryKey, RecoveryPublicKey, SIGNATURE_LENGTH,
+    Challenge, ChallengeV2, KeyError, PAIR_SIGNATURE_LENGTH, PairSigner,
+    RECOVERY_PUBLIC_KEY_LENGTH, RecoveryKey, RecoveryPublicKey, SIGNATURE_LENGTH,
     VerifiedChallenge, VerifiedChallengeV2, verify_pair_signature,
 };
 
@@ -528,6 +529,88 @@ pub fn sign_challenge_v2(
     })
 }
 
+/// The pair's answer to a challenge of the format v2: the challenge's
+/// operation ID and the pair signature over its `M`
+/// ([`PAIR_SIGNATURE_LENGTH`] bytes). Made only by [`sign_challenge_pair`].
+///
+/// `Debug` prints `PairSignedResponse(..)`, none of the values, as for
+/// [`SignedResponse`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairSignedResponse {
+    operation_id: String,
+    signature: Box<[u8; PAIR_SIGNATURE_LENGTH]>,
+}
+
+impl fmt::Debug for PairSignedResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PairSignedResponse(..)")
+    }
+}
+
+impl PairSignedResponse {
+    /// The operation ID of the challenge, `C`'s `id`.
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    /// The pair signature over the challenge's `M`.
+    pub fn signature(&self) -> &[u8; PAIR_SIGNATURE_LENGTH] {
+        &self.signature
+    }
+}
+
+/// Signs a checked challenge of the format v2 with the hybrid pair: the
+/// pair's own entry point, beside [`sign_challenge_v2`] (Ed25519), in this
+/// order:
+///
+/// 1. the challenge's replacement was confirmed
+///    ([`VerifiedChallengeV2::replacement_confirmed`]);
+/// 2. the plan's `recovery_public_key` is the signer's pair
+///    ([`PairSigner::public_key`]): of the pair's algorithm, with the same
+///    public encoding; a challenge for an Ed25519 key or for another pair
+///    is refused before anything is signed;
+/// 3. the plan's new recovery key is not the signer's pair: the service
+///    would refuse it;
+/// 4. the pair signs `M`, the challenge's bytes exactly as received, as a
+///    [`SigningRequestV2`] (randomized: two signatures of one `M` differ);
+/// 5. the signature verifies with the pair's public key over `M` as the
+///    service verifies it ([`verify_pair_signature`]: its encoding and both
+///    halves), or nothing is returned.
+///
+/// # Errors
+///
+/// The [`SignError`] of the first step that fails:
+/// [`SignError::ReplacementNotConfirmed`], [`SignError::OtherSigningKey`],
+/// [`SignError::RecoveryKeyUnchanged`], [`SignError::Signer`],
+/// [`SignError::NotVerified`].
+pub fn sign_challenge_pair(
+    challenge: &VerifiedChallengeV2<'_>,
+    signer: &PairSigner,
+) -> Result<PairSignedResponse, SignError> {
+    if !challenge.replacement_confirmed() {
+        return Err(SignError::ReplacementNotConfirmed);
+    }
+    let checked = challenge.challenge();
+    let public_key = signer.public_key();
+    let signing = RecoveryKey::Pair(public_key.clone());
+    if checked.plan().recovery_public_key != signing {
+        return Err(SignError::OtherSigningKey);
+    }
+    if checked.plan().new_recovery_public_key == signing {
+        return Err(SignError::RecoveryKeyUnchanged);
+    }
+    let request = SigningRequestV2 {
+        message: checked.message(),
+    };
+    let signature = signer.sign(&request).map_err(SignError::Signer)?;
+    verify_pair_signature(public_key, checked.message(), &signature)
+        .map_err(|_| SignError::NotVerified)?;
+    Ok(PairSignedResponse {
+        operation_id: checked.operation_id().to_owned(),
+        signature: Box::new(signature),
+    })
+}
+
 /// Checks `signature` over the challenge's `M`, of the format v2, with the
 /// recovery key `key`, in this order:
 ///
@@ -569,9 +652,12 @@ fn verify_message(
     message: &[u8],
     signature: &[u8; SIGNATURE_LENGTH],
 ) -> Result<(), VerifyError> {
-    // A `RecoveryPublicKey` always decodes; a failure is refused all the
-    // same.
-    let key = VerifyingKey::from_bytes(key.as_bytes()).map_err(|_| VerifyError::NotVerified)?;
+    // An Ed25519 `RecoveryPublicKey` always decodes; a pair's encoding is
+    // not 32 bytes, and a failure is refused all the same.
+    let Ok(key) = <&[u8; RECOVERY_PUBLIC_KEY_LENGTH]>::try_from(key.as_bytes()) else {
+        return Err(VerifyError::NotVerified);
+    };
+    let key = VerifyingKey::from_bytes(key).map_err(|_| VerifyError::NotVerified)?;
     key.verify_strict(message, &Signature::from_bytes(signature))
         .map_err(|_| VerifyError::NotVerified)
 }

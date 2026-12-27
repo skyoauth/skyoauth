@@ -68,7 +68,8 @@ DECLARE
   "admin_identity":                   {"select": true,  "insert": true,  "delete": false, "update": ["status"]},
   "admin_credential":                 {"select": true,  "insert": true,  "delete": false, "update": ["status", "revoked_at"]},
   "admin_role_binding":               {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
-  "recovery_state":                   {"select": true,  "insert": true,  "delete": false, "update": ["recovery_public_key", "recovery_key_epoch", "revision"]},
+  "recovery_state":                   {"select": true,  "insert": true,  "delete": false, "update": ["recovery_key_algorithm", "recovery_public_key", "recovery_key_epoch", "revision"]},
+  "recovery_key_history":             {"select": true,  "insert": true,  "delete": false, "update": []},
   "administrative_operation":         {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "revoked_at", "revocation_operation_id", "outcome", "revision"]},
   "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []}
 }

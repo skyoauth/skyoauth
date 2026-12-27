@@ -27,11 +27,12 @@ use crate::ids::IdKind;
 use crate::persistence::registry::{
     ChallengeIssue, ChallengeStatus, EnrolledState, Enrollment, InstanceBootstrap, JsonObject,
     OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
-    PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_RECOVERY_KEY_EPOCH, PLAN_TRUST_ANCHOR_REF,
-    RecoveryChallenge, RecoveryStatus, RestoreRequest, SignedRecoveryResponse, StatusQuery,
-    bootstrap_instance, get_recovery_state, is_lowercase_uuid_v7, is_valid_trust_anchor_ref,
-    issue_recovery_challenge, preview_recovery_response, read_recovery_status, recovery_key,
-    restore_operator_with_flagged_event, revoked_by_restoration,
+    PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_RECOVERY_KEY_EPOCH,
+    PLAN_TRUST_ANCHOR_REF, RecoveryChallenge, RecoveryKey, RecoveryKeyAlgorithm, RecoveryStatus,
+    RestoreRequest, SignedRecoveryResponse, StatusQuery, bootstrap_instance, get_recovery_state,
+    is_lowercase_uuid_v7, is_valid_trust_anchor_ref, issue_recovery_challenge,
+    preview_recovery_response, read_recovery_status, restore_operator_with_flagged_event,
+    revoked_by_restoration,
 };
 
 /// Every transaction of the transport: `restore_operator` runs only at
@@ -127,12 +128,14 @@ fn check_trust_anchor_ref(value: &str) -> Result<(), ErrorCode> {
     }
 }
 
-/// A recovery public key in `hex` that passes the registry's checks: 32
-/// bytes, a canonically encoded Ed25519 point not of small order.
-fn checked_recovery_key(hex: &str) -> Result<Vec<u8>, ErrorCode> {
+/// A recovery public key in `hex` of the algorithm named `algorithm` that
+/// passes the registry's checks ([`RecoveryKey::from_bytes`]): an Ed25519
+/// key, only in a build with the `ed25519-recovery` feature, or an
+/// `mldsa87+p384` pair key. Any other name or key is `invalid_request`.
+fn checked_recovery_key(algorithm: &str, hex: &str) -> Result<RecoveryKey, ErrorCode> {
+    let algorithm = RecoveryKeyAlgorithm::from_name(algorithm).ok_or(ErrorCode::InvalidRequest)?;
     let key = decode_hex(hex).ok_or(ErrorCode::InvalidRequest)?;
-    recovery_key(&key).map_err(|_| ErrorCode::InvalidRequest)?;
-    Ok(key)
+    RecoveryKey::from_bytes(algorithm, &key).ok_or(ErrorCode::InvalidRequest)
 }
 
 /// An operation ID the database can bind: no NUL character.
@@ -279,7 +282,8 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
     }
     let credential_public_key_der = credential_key(&wire.credential_spki)?;
     check_trust_anchor_ref(&wire.trust_anchor_ref)?;
-    let recovery_public_key = checked_recovery_key(&wire.recovery_public_key)?;
+    let recovery_key =
+        checked_recovery_key(&wire.recovery_key_algorithm, &wire.recovery_public_key)?;
     let admin_id = new_id(shared, IdKind::AdminIdentity)?;
     let credential_id = new_id(shared, IdKind::AdminCredential)?;
     let binding_id = new_id(shared, IdKind::AdminRoleBinding)?;
@@ -297,7 +301,8 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
                 credential_public_key_der: &credential_public_key_der,
                 trust_anchor_ref: &wire.trust_anchor_ref,
                 binding_id: &binding_id,
-                recovery_public_key: &recovery_public_key,
+                recovery_key_algorithm: recovery_key.algorithm(),
+                recovery_public_key: recovery_key.encoding(),
                 audit_event_id: &audit_event_id,
                 now: shared.clock.now(),
             };
@@ -322,12 +327,14 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
 
 /// The restoration plan: the instance and the key epoch of the recovery
 /// state read in the transaction, and the replacement but its identity,
-/// which the registry derives from the DER key into the plan.
+/// which the registry derives from the DER key into the plan. The registry
+/// adds the current key's algorithm and encoding from the state row.
 struct Replacement<'a> {
     admin_id: &'a str,
     credential_id: &'a str,
     binding_id: &'a str,
     trust_anchor_ref: &'a str,
+    new_recovery_key_algorithm: &'a str,
     new_recovery_public_key: &'a str,
 }
 
@@ -350,6 +357,10 @@ fn plan(instance_id: &str, recovery_key_epoch: i64, replacement: &Replacement<'_
             text(replacement.trust_anchor_ref),
         ),
         (
+            PLAN_NEW_RECOVERY_KEY_ALGORITHM.to_owned(),
+            text(replacement.new_recovery_key_algorithm),
+        ),
+        (
             PLAN_NEW_RECOVERY_PUBLIC_KEY.to_owned(),
             text(replacement.new_recovery_public_key),
         ),
@@ -362,7 +373,10 @@ async fn issue(shared: &Shared, wire: IssueWire, deadline: Instant) -> Result<Re
     let credential_public_key_der = credential_key(&wire.credential_spki)?;
     check_trust_anchor_ref(&wire.trust_anchor_ref)?;
     // Checked as the registry checks it; the plan carries the hex text.
-    checked_recovery_key(&wire.new_recovery_public_key)?;
+    checked_recovery_key(
+        &wire.new_recovery_key_algorithm,
+        &wire.new_recovery_public_key,
+    )?;
     let operation_id = new_id(shared, IdKind::AdministrativeOperation)?;
     let audit_event_id = new_id(shared, IdKind::AuditEvent)?;
     let admin_id = new_id(shared, IdKind::AdminIdentity)?;
@@ -373,6 +387,7 @@ async fn issue(shared: &Shared, wire: IssueWire, deadline: Instant) -> Result<Re
         credential_id: &credential_id,
         binding_id: &binding_id,
         trust_anchor_ref: &wire.trust_anchor_ref,
+        new_recovery_key_algorithm: &wire.new_recovery_key_algorithm,
         new_recovery_public_key: &wire.new_recovery_public_key,
     };
 
@@ -609,7 +624,9 @@ fn status_reply(status: RecoveryStatus) -> Result<StatusReply, ErrorCode> {
         reply.instance_id = Some(state.instance_id);
         reply.recovery_key_epoch = Some(state.recovery_key_epoch);
         reply.recovery_state_revision = Some(state.revision);
+        reply.recovery_key_algorithm = Some(state.recovery_key_algorithm.clone());
         reply.recovery_public_key = Some(encode_hex(&state.recovery_public_key));
+        reply.recovery_key_identity = Some(state.recovery_key_identity.clone());
     }
     if let Some(challenge) = status.challenge {
         let (name, expires_at) = match challenge {
@@ -735,26 +752,62 @@ mod tests {
         );
     }
 
+    /// A pair key made with the provider: the encoding of section 2 of
+    /// `docs/proposals/recovery-hybrid-key.md`.
+    fn pair_key_hex() -> String {
+        use aws_lc_rs::signature::{
+            ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _, ML_DSA_87_SIGNING,
+            PqdsaKeyPair,
+        };
+        let mldsa = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+        let p384 = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING).unwrap();
+        let encoding = [
+            &[1, 1, 0x0a, 0x20][..],
+            mldsa.public_key().as_ref(),
+            &[0, 97],
+            p384.public_key().as_ref(),
+        ]
+        .concat();
+        encode_hex(&encoding)
+    }
+
     #[test]
-    fn a_recovery_key_passes_the_registry_checks() {
+    fn a_recovery_key_passes_the_registry_checks_of_its_algorithm() {
         // The public key of the seed `[0x51; 32]` (`registry_recovery.rs`).
         let good = "c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a";
-        assert_eq!(checked_recovery_key(good), Ok(decode_hex(good).unwrap()));
+        let ed25519 = checked_recovery_key("ed25519", good).map(|key| key.encoding().to_vec());
+        if crate::persistence::registry::ED25519_RECOVERY {
+            assert_eq!(ed25519, Ok(decode_hex(good).unwrap()));
+        } else {
+            assert_eq!(ed25519, Err(ErrorCode::InvalidRequest));
+        }
+        let pair = pair_key_hex();
+        assert_eq!(
+            checked_recovery_key("mldsa87+p384", &pair).map(|key| key.encoding().to_vec()),
+            Ok(decode_hex(&pair).unwrap())
+        );
         let mut identity = [0; 32];
         identity[0] = 1;
-        for bad in [
-            String::new(),
-            encode_hex(&[0x11; 31]),
-            encode_hex(&[0x11; 33]),
-            encode_hex(&[7; 32]),
-            encode_hex(&identity),
-            good.to_uppercase(),
-            format!("{good}00"),
+        for (algorithm, bad) in [
+            ("ed25519", String::new()),
+            ("ed25519", encode_hex(&[0x11; 31])),
+            ("ed25519", encode_hex(&[0x11; 33])),
+            ("ed25519", encode_hex(&[7; 32])),
+            ("ed25519", encode_hex(&identity)),
+            ("ed25519", good.to_uppercase()),
+            ("ed25519", format!("{good}00")),
+            ("ed25519", pair.clone()),
+            ("mldsa87+p384", good.to_owned()),
+            ("mldsa87+p384", pair[..pair.len() - 2].to_owned()),
+            ("mldsa87+p384", pair.to_uppercase()),
+            ("Ed25519", good.to_owned()),
+            ("mldsa87", pair.clone()),
+            ("", good.to_owned()),
         ] {
             assert_eq!(
-                checked_recovery_key(&bad),
+                checked_recovery_key(algorithm, &bad).map(|key| key.encoding().to_vec()),
                 Err(ErrorCode::InvalidRequest),
-                "{bad}"
+                "{algorithm} {bad}"
             );
         }
     }
@@ -805,14 +858,16 @@ mod tests {
     }
 
     /// The eight members but `public_identity`, which the registry derives
-    /// from the DER key and adds.
+    /// from the DER key and adds, and the new key's algorithm; the
+    /// registry adds the current key's algorithm and encoding.
     #[test]
-    fn the_plan_has_seven_members_without_the_identity() {
+    fn the_plan_has_eight_members_without_the_identity() {
         let replacement = Replacement {
             admin_id: "adm_1",
             credential_id: "cred_1",
             binding_id: "role_1",
             trust_anchor_ref: "anchor",
+            new_recovery_key_algorithm: "mldsa87+p384",
             new_recovery_public_key: "ab",
         };
         let plan = plan("i", 7, &replacement);
@@ -825,6 +880,7 @@ mod tests {
                 "credential_id": "cred_1",
                 "binding_id": "role_1",
                 "trust_anchor_ref": "anchor",
+                "new_recovery_key_algorithm": "mldsa87+p384",
                 "new_recovery_public_key": "ab",
             })
         );

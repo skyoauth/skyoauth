@@ -69,8 +69,8 @@ use skyoauth_service::persistence::{
     self, DatabaseConfig, PgPool,
     registry::{
         ChallengeIssue, DEFAULT_CHALLENGE_TTL, InstanceBootstrap, OPERATOR_RESTORATION,
-        RestoreError, RestoreRequest, SignedRecoveryResponse, bootstrap_instance,
-        issue_recovery_challenge, restore_operator,
+        RecoveryKeyAlgorithm, RestoreError, RestoreRequest, SignedRecoveryResponse,
+        bootstrap_instance, issue_recovery_challenge, restore_operator,
     },
 };
 use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions};
@@ -351,6 +351,7 @@ async fn issue(
             credential_public_key_der: &first,
             trust_anchor_ref: TRUST_ANCHOR,
             binding_id: "rb_a64_first",
+            recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
             recovery_public_key: &recovery,
             audit_event_id: "aud_a64_bootstrap",
             now: issued_at,
@@ -367,6 +368,7 @@ async fn issue(
         "credential_id": "crd_a64_restored",
         "binding_id": "rb_a64_restored",
         "trust_anchor_ref": TRUST_ANCHOR,
+        "new_recovery_key_algorithm": "ed25519",
         "new_recovery_public_key": to_hex(&public_key("other")),
     }) {
         Value::Object(plan) => plan,

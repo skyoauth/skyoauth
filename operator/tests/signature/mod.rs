@@ -12,9 +12,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use skyoauth_operator::recovery::{
-    CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey, RecoverySigner, Refusal,
-    SIGNATURE_LENGTH, SignError, SignerError, SigningRequest, SoftwareSigner, VerifyError,
-    check_challenge, parse_challenge, sign_challenge, verify_response,
+    CHALLENGE_PREFIX_V1 as CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey,
+    RecoverySigner, Refusal, SIGNATURE_LENGTH, SignError, SignerError, SigningRequest,
+    SoftwareSigner, VerifyError, check_challenge, parse_challenge, sign_challenge, verify_response,
 };
 
 use crate::support::{list, recovery_fixture, text, unhex};
@@ -169,7 +169,7 @@ pub fn run_signature_cases(fixture: &Value) -> Vec<String> {
     let challenge_case = text(fixture, "challenge_case");
     let challenge = challenge(challenge_case);
     let key = signer(text(fixture, "signer")).public_key();
-    let lax = VerifyingKey::from_bytes(key.as_bytes()).unwrap();
+    let lax = VerifyingKey::from_bytes(key.as_bytes().try_into().unwrap()).unwrap();
     let mut names = Vec::new();
     for case in list(fixture, "cases") {
         let name = text(case, "case");

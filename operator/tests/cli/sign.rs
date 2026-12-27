@@ -1,9 +1,11 @@
-//! `skyoauth-operator sign`: the round trip of every challenge vector with
-//! the recovery test key's seed file (the response byte for byte the
-//! library's, verified by `verify-response`), every refusal, the required
+//! `skyoauth-operator sign`: the round trip of every challenge vector of
+//! the format v2 with the recovery test key's seed file or the test pair
+//! `a`'s key file (an Ed25519 response byte for byte the library's; each
+//! verified by `verify-response`), every refusal, the required
 //! expectations, the seed file's checks (its content on every platform,
 //! its protection on Unix) and the output file, which is created new or
-//! not at all (docs/proposals/operator-cli-artifacts.md).
+//! not at all (docs/proposals/operator-cli-artifacts.md,
+//! docs/proposals/recovery-hybrid-key.md).
 //!
 //! Every run is checked for what it must never do ([`run_sign`]): print a
 //! seed or a signature in any form (the response goes to `--out` only),
@@ -19,16 +21,18 @@ use std::{
 
 use serde_json::Value;
 use skyoauth_operator::recovery::{
-    Expectations, RecoveryPublicKey, Refusal, check_challenge, parse_challenge, sign_challenge,
+    ExpectationsV2, KEY_FILE_HEADER, Refusal, check_challenge_v2, parse_challenge_v2,
+    sign_challenge_v2,
 };
 
 use super::{
-    BINARY, HINT, NEW_KEY, NOW, Run, TempDir, challenge_artifact, confirming_flags,
-    fixture_signature, integer, refusal_flags, response_artifact, test_public_key, vector,
-    verify_response,
+    BINARY, HINT, KEY_MISMATCH, NOW, OP_1, Run, TempDir, VALID, challenge_artifact,
+    confirming_flags, confirming_flags_in, fixture_signature, integer, key_arguments, message,
+    refusal_flags, response_artifact, test_key_hex, vector, verify_response_with,
 };
 use crate::{
-    challenge::CHALLENGE_FIXTURE,
+    challenge_v2::{CHALLENGE_V2_FIXTURE, SIGNATURE_V2_FIXTURE, key},
+    pair::{PAIR_TEST_KEY_FIXTURE, test_pair},
     signature::{SIGNATURE_FIXTURE, TEST_KEY_FIXTURE, signer},
     support::{list, recovery_fixture, text, unhex},
 };
@@ -76,39 +80,59 @@ fn forms(hex: &str) -> Vec<String> {
     ]
 }
 
-/// Every test key's seed, in every form: never printed.
+/// Every test key's seed and every test pair's seed and scalar, in every
+/// form: never printed.
 fn seed_needles() -> Vec<String> {
-    list(&recovery_fixture(TEST_KEY_FIXTURE), "keys")
+    let mut needles: Vec<String> = list(&recovery_fixture(TEST_KEY_FIXTURE), "keys")
         .iter()
         .flat_map(|key| forms(text(key, "seed")))
-        .collect()
+        .collect();
+    for pair in list(&recovery_fixture(PAIR_TEST_KEY_FIXTURE), "keys") {
+        needles.extend(forms(text(pair, "seed")));
+        needles.extend(forms(text(pair, "private_key")));
+    }
+    needles
 }
 
-/// Every signature of the signature fixture, and every test key's
-/// signature over every challenge vector, in every form: never printed.
+/// Every signature of the signature fixtures, and the recovery test key's
+/// signature over every Ed25519 challenge vector it signs, in every form:
+/// never printed. (A pair's signature is not deterministic: it is not
+/// known before the run.)
 fn signature_needles() -> Vec<String> {
     let mut hexes: Vec<String> = list(&recovery_fixture(SIGNATURE_FIXTURE), "cases")
         .iter()
         .map(|case| text(case, "signature").to_owned())
         .filter(|signature| signature.len() >= 16)
         .collect();
-    for vector in list(&recovery_fixture(CHALLENGE_FIXTURE), "vectors") {
-        for name in ["recovery", "other"] {
-            hexes.push(library_signature(vector, name));
-        }
+    hexes.extend(
+        recovery_fixture(SIGNATURE_V2_FIXTURE)["signatures"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|signature| signature.as_str().unwrap().to_owned()),
+    );
+    for vector in list(&recovery_fixture(CHALLENGE_V2_FIXTURE), "vectors") {
+        hexes.extend(library_signature(vector));
     }
     hexes.iter().flat_map(|hex| forms(hex)).collect()
 }
 
 /// The library's signature over `vector`'s challenge, its replacement
-/// confirmed, by the test key `name`, in hexadecimal.
-fn library_signature(vector: &Value, name: &str) -> String {
+/// confirmed, by the recovery test key, in hexadecimal: for a vector whose
+/// recovery key is that key and whose new key is not.
+fn library_signature(vector: &Value) -> Option<String> {
     let plan = &vector["plan"];
-    let challenge = parse_challenge(&unhex(text(vector, "message_hex"))).unwrap();
-    let new_key = RecoveryPublicKey::from_hex(text(plan, "new_recovery_public_key")).unwrap();
-    let verified = check_challenge(
+    if text(plan, "recovery_key_algorithm") != "ed25519" {
+        return None;
+    }
+    let challenge = parse_challenge_v2(&message(vector)).unwrap();
+    let new_key = key(
+        text(plan, "new_recovery_key_algorithm"),
+        text(plan, "new_recovery_public_key"),
+    );
+    let verified = check_challenge_v2(
         &challenge,
-        &Expectations {
+        &ExpectationsV2 {
             instance_id: text(plan, "instance_id"),
             now_micros: integer(vector, "expires_at") - 1,
             recovery_key_epoch: Some(integer(plan, "recovery_key_epoch")),
@@ -118,9 +142,24 @@ fn library_signature(vector: &Value, name: &str) -> String {
         },
     )
     .unwrap();
-    hex(sign_challenge(&verified, &signer(name))
-        .unwrap()
-        .signature())
+    sign_challenge_v2(&verified, &signer("recovery"))
+        .ok()
+        .map(|response| hex(response.signature()))
+}
+
+/// The key file of the test pair `name`, of mode 0600 on Unix.
+fn pair_key_file(dir: &TempDir, file: &str, name: &str) -> PathBuf {
+    let pair = test_pair(name);
+    seed_file(
+        dir,
+        file,
+        format!(
+            "{KEY_FILE_HEADER}\n{}\n{}\n",
+            hex(&pair.seed),
+            hex(&pair.scalar)
+        )
+        .as_bytes(),
+    )
 }
 
 /// Runs the binary with `arguments` and no input, and checks what every
@@ -183,12 +222,23 @@ fn set_mode(_path: &Path, _mode: u32) {}
 /// The arguments of `sign` with `challenge`, `seed`, `out` and `flags`
 /// (a vector's confirming flags).
 fn sign_arguments(challenge: &Path, seed: &Path, flags: &[String], out: &Path) -> Vec<OsString> {
+    signing_arguments(challenge, ("--seed-file", seed), flags, out)
+}
+
+/// The arguments of `sign` with `challenge`, the signing key file `key`
+/// (`--seed-file` or `--key-file` and its path), `out` and `flags`.
+fn signing_arguments(
+    challenge: &Path,
+    (key_flag, key): (&str, &Path),
+    flags: &[String],
+    out: &Path,
+) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = vec![
         "sign".into(),
         "--challenge".into(),
         challenge.into(),
-        "--seed-file".into(),
-        seed.into(),
+        key_flag.into(),
+        key.into(),
         "--out".into(),
         out.into(),
     ];
@@ -222,7 +272,7 @@ struct Op1 {
 impl Op1 {
     fn new() -> Self {
         let dir = TempDir::new();
-        let challenge = dir.file("challenge", &challenge_artifact(&vector("op_1")));
+        let challenge = dir.file("challenge", &challenge_artifact(&vector(OP_1)));
         let seed = seed_file(
             &dir,
             "seed",
@@ -238,7 +288,7 @@ impl Op1 {
     /// `sign` of op_1 with `seed`, the confirming flags changed by
     /// `change`, writing to `out`.
     fn sign_with(&self, seed: &Path, change: impl FnOnce(&mut Vec<String>), out: &Path) -> Run {
-        let mut flags = confirming_flags(&vector("op_1"), NOW);
+        let mut flags = confirming_flags(&vector(OP_1), NOW);
         change(&mut flags);
         run_sign(&sign_arguments(&self.challenge, seed, &flags, out))
     }
@@ -251,34 +301,57 @@ impl Op1 {
     }
 }
 
-/// Every vector of the challenge fixture, its escapes and integer extremes
-/// included, signed with the recovery test key's seed file: the response
-/// artifact in the new `--out` file is byte for byte the library's response
-/// ([`sign_challenge`], deterministic Ed25519) in the artifact's form, and
-/// the file is of mode 0600 at most (Unix; the umask may remove bits);
-/// op_1's is the signature fixture's `valid`. Each verifies with
-/// `verify-response` and the recovery key, and not with another. The same
-/// run gives the same artifact.
+/// Every vector of the challenge fixture of the format v2, its escapes and
+/// integer extremes included, signed with the signing key of its recovery
+/// key: the recovery test key's seed file (`--seed-file`) or the test pair
+/// `a`'s key file (`--key-file`). An Ed25519 response artifact in the new
+/// `--out` file is byte for byte the library's response
+/// ([`sign_challenge_v2`], deterministic Ed25519) in the artifact's form,
+/// and op_1's is `signature.v2.json`'s; a pair's (not deterministic) is the
+/// operation ID and a signature of the pair's length. The file is of mode
+/// 0600 at most (Unix; the umask may remove bits). Each verifies with
+/// `verify-response` and the recovery key, and is `KeyMismatch` with
+/// another of its algorithm. The vector whose new key is its recovery key
+/// is refused (`RecoveryKeyUnchanged`) and writes nothing.
 #[test]
 fn sign_round_trip_of_every_challenge_vector() {
     let dir = TempDir::new();
     let seed = seed_file(&dir, "seed", seed_hex("recovery").as_bytes());
-    let recovery_key = test_public_key("recovery");
-    let vectors = list(&recovery_fixture(CHALLENGE_FIXTURE), "vectors").to_vec();
-    assert!(vectors.len() >= 3);
+    let pair_key = pair_key_file(&dir, "pair.key", "a");
+    let vectors = list(&recovery_fixture(CHALLENGE_V2_FIXTURE), "vectors").to_vec();
+    assert!(vectors.len() >= 7);
     for vector in &vectors {
         let case = text(vector, "case");
+        let algorithm = text(&vector["plan"], "recovery_key_algorithm");
         let now = integer(vector, "expires_at") - 1;
         let challenge = dir.file(&format!("{case}.challenge"), &challenge_artifact(vector));
-        let flags = confirming_flags(vector, now);
-        let expected =
-            response_artifact(text(vector, "id"), &library_signature(vector, "recovery"));
-        let expected = String::from_utf8(expected).unwrap();
+        let flags = confirming_flags_in(&dir, vector, now);
+        let (signing_key, signing, other) = match algorithm {
+            "ed25519" => (("--seed-file", seed.as_path()), "recovery", "other"),
+            _ => (("--key-file", pair_key.as_path()), "a", "b"),
+        };
+        let out = dir.0.join(format!("{case}.response"));
+        if case == "unchanged_key" {
+            assert_eq!(
+                run_sign(&signing_arguments(&challenge, signing_key, &flags, &out)),
+                Run {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: "skyoauth-operator: refused (RecoveryKeyUnchanged): the challenge's \
+                             new recovery public key is the signer's own key\n"
+                        .into(),
+                },
+            );
+            assert!(fs::symlink_metadata(&out).is_err());
+            continue;
+        }
+        let expected = library_signature(vector).map(|signature| {
+            String::from_utf8(response_artifact(text(vector, "id"), &signature)).unwrap()
+        });
 
         let operation_id = quoted(text(vector, "id"));
-        let out = dir.0.join(format!("{case}.response"));
         for path in [&out, &dir.0.join(format!("{case}.again"))] {
-            let run = run_sign(&sign_arguments(&challenge, &seed, &flags, path));
+            let run = run_sign(&signing_arguments(&challenge, signing_key, &flags, path));
             assert_eq!(
                 run,
                 Run {
@@ -288,7 +361,21 @@ fn sign_round_trip_of_every_challenge_vector() {
                 },
                 "{case}"
             );
-            assert_eq!(fs::read_to_string(path).unwrap(), expected, "{case}");
+            let artifact = fs::read_to_string(path).unwrap();
+            match &expected {
+                Some(expected) => assert_eq!(&artifact, expected, "{case}"),
+                None => {
+                    let prefix = format!(
+                        "{{\"operation_id\":{},\"signature\":\"",
+                        serde_json::to_string(text(vector, "id")).unwrap()
+                    );
+                    let digits = artifact
+                        .strip_prefix(&prefix)
+                        .and_then(|rest| rest.strip_suffix("\"}\n"))
+                        .unwrap_or_else(|| panic!("{case}: {artifact}"));
+                    assert_eq!(digits.len(), 2 * 4729, "{case}");
+                }
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -297,20 +384,36 @@ fn sign_round_trip_of_every_challenge_vector() {
             }
         }
 
-        let run = verify_response(&challenge, &out, &recovery_key);
+        let key_flags = ("--key", "--recovery-key-file");
+        let recovery_key = key_arguments(
+            &dir,
+            &format!("{case}.key"),
+            algorithm,
+            &test_key_hex(algorithm, signing),
+            key_flags,
+        );
+        let run = verify_response_with(&challenge, &out, &recovery_key);
         assert_eq!(run.code, 0, "{case}: {run:?}");
-        let run = verify_response(&challenge, &out, &test_public_key("other"));
-        assert_eq!(run.code, 1, "{case}: {run:?}");
+        let other_key = key_arguments(
+            &dir,
+            &format!("{case}.other_key"),
+            algorithm,
+            &test_key_hex(algorithm, other),
+            key_flags,
+        );
+        let run = verify_response_with(&challenge, &out, &other_key);
+        assert_eq!((run.code, run.stderr.as_str()), (1, KEY_MISMATCH), "{case}");
     }
-    let op_1 = dir.0.join("op_1.response");
     assert_eq!(
-        fs::read(op_1).unwrap(),
-        response_artifact("op_1", &fixture_signature("valid"))
+        fs::read(dir.0.join(format!("{OP_1}.response"))).unwrap(),
+        response_artifact("op_1", &fixture_signature(VALID))
     );
 }
 
-/// Every refusal of the challenge's check, `RecoveryKeyUnchanged` (the
-/// seed of op_1's new recovery key), a challenge artifact that is not one
+/// Every refusal of the challenge's check, `KeyMismatch` (the seed of
+/// op_1's new recovery key), `KeyAlgorithm` (a pair's key file for an
+/// Ed25519 challenge; `RecoveryKeyUnchanged` is in the round trip), a
+/// challenge artifact that is not one
 /// and one that cannot be read: the exit code and the fixed message,
 /// nothing on standard output, and no `--out` file. The challenge is
 /// checked before the seed file is read: a refused challenge is refused
@@ -356,21 +459,45 @@ fn every_refusal_writes_nothing() {
         fs::remove_file(bad_seed).unwrap();
     }
 
-    // The signer's key is the plan's new recovery key.
-    let unchanged = seed_file(&op.dir, "unchanged", seed_hex("rfc8032_test1").as_bytes());
-    assert_eq!(test_public_key("rfc8032_test1"), NEW_KEY);
+    // The signer's key is not the plan's recovery key: another Ed25519 key
+    // (the plan's new one, read and refused by the library), or a pair,
+    // refused before its key file is read (a key file that is not one is
+    // refused all the same).
+    let other = seed_file(&op.dir, "other", seed_hex("rfc8032_test1").as_bytes());
     let out = op.out("response");
     assert_eq!(
-        op.sign_with(&unchanged, |_| {}, &out),
+        op.sign_with(&other, |_| {}, &out),
         Run {
             code: 1,
             stdout: String::new(),
-            stderr: "skyoauth-operator: refused (RecoveryKeyUnchanged): the challenge's new \
-                     recovery public key is the signer's own key\n"
+            stderr: "skyoauth-operator: refused (KeyMismatch): the challenge is for another \
+                     recovery key than the signer's\n"
                 .into(),
         }
     );
     assert!(fs::symlink_metadata(&out).is_err());
+    let flags = confirming_flags(&vector(OP_1), NOW);
+    for key_file in [
+        pair_key_file(&op.dir, "pair.key", "a"),
+        op.dir.file("not_a_key", b"not a key"),
+    ] {
+        assert_eq!(
+            run_sign(&signing_arguments(
+                &op.challenge,
+                ("--key-file", &key_file),
+                &flags,
+                &out
+            )),
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: "skyoauth-operator: refused (KeyAlgorithm): the signing key is not of \
+                         the challenge's recovery_key_algorithm\n"
+                    .into(),
+            }
+        );
+        assert!(fs::symlink_metadata(&out).is_err());
+    }
 
     // A challenge artifact that is not one, and one that is missing.
     let refusal = op.dir.file("refusal", b"{\"error\":\"conflict\"}\n");
@@ -391,7 +518,6 @@ fn every_refusal_writes_nothing() {
             ),
         ),
     ] {
-        let flags = confirming_flags(&vector("op_1"), NOW);
         let run = run_sign(&sign_arguments(challenge, &op.seed, &flags, &out));
         assert_eq!(
             run,
@@ -416,7 +542,7 @@ fn sign_requires_every_expectation() {
     let all = sign_arguments(
         &op.dir.0.join("missing-challenge"),
         &op.dir.0.join("missing-seed"),
-        &confirming_flags(&vector("op_1"), NOW),
+        &confirming_flags(&vector(OP_1), NOW),
         &op.out("response"),
     );
     for flag in [
@@ -429,12 +555,17 @@ fn sign_requires_every_expectation() {
         "--trust-anchor",
         "--new-recovery-key",
     ] {
+        let required = match flag {
+            "--seed-file" => "--seed-file or --key-file",
+            "--new-recovery-key" => "--new-recovery-key or --new-recovery-key-file",
+            other => other,
+        };
         assert_eq!(
             run_sign(&without(all.clone(), flag)),
             Run {
                 code: 2,
                 stdout: String::new(),
-                stderr: format!("skyoauth-operator: {flag} is required\n{HINT}"),
+                stderr: format!("skyoauth-operator: {required} is required\n{HINT}"),
             },
             "{flag}"
         );
@@ -451,7 +582,7 @@ fn sign_requires_every_expectation() {
 fn no_flag_and_no_variable_takes_the_seed() {
     let op = Op1::new();
     let seed = seed_hex("recovery");
-    let flags = confirming_flags(&vector("op_1"), NOW);
+    let flags = confirming_flags(&vector(OP_1), NOW);
     let out = op.out("response");
     for flag in [
         "--seed",
@@ -525,7 +656,7 @@ fn no_flag_and_no_variable_takes_the_seed() {
         assert_eq!(output.status.code(), Some(2), "{variable}");
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
-            format!("skyoauth-operator: --seed-file is required\n{HINT}"),
+            format!("skyoauth-operator: --seed-file or --key-file is required\n{HINT}"),
             "{variable}"
         );
         assert!(output.stdout.is_empty());
@@ -537,7 +668,7 @@ fn no_flag_and_no_variable_takes_the_seed() {
 #[test]
 fn sign_usage_errors_and_help() {
     let op = Op1::new();
-    let flags = confirming_flags(&vector("op_1"), NOW);
+    let flags = confirming_flags(&vector(OP_1), NOW);
     let out = op.out("response");
     // Without `--out`, so that each case can give it.
     let base = without(
@@ -577,9 +708,9 @@ fn sign_usage_errors_and_help() {
     let help = run_sign(&["--help"]);
     assert_eq!(help.code, 0);
     assert!(
-        help.stdout
-            .contains("skyoauth-operator sign --challenge FILE --seed-file FILE --out FILE")
-            && help.stdout.contains("On Windows its protection is NOT")
+        help.stdout.contains(
+            "skyoauth-operator sign --challenge FILE (--seed-file FILE | --key-file FILE)"
+        ) && help.stdout.contains("On Windows its protection is NOT")
             && help
                 .stdout
                 .contains("never\ninstall this binary setuid or setgid"),
@@ -699,7 +830,7 @@ fn seed_file_content() {
         assert_eq!(run.code, 0, "{name}: {run:?}");
         assert_eq!(
             fs::read(&out).unwrap(),
-            response_artifact("op_1", &fixture_signature("valid"))
+            response_artifact("op_1", &fixture_signature(VALID))
         );
     }
 }
@@ -827,7 +958,7 @@ fn out_is_created_new_or_not_at_all() {
     io(&op.challenge, exists_message);
     assert_eq!(
         fs::read(&op.challenge).unwrap(),
-        challenge_artifact(&vector("op_1"))
+        challenge_artifact(&vector(OP_1))
     );
     io(
         &op.dir.0.join("no-such-directory").join("response"),
@@ -854,7 +985,7 @@ fn out_is_created_new_or_not_at_all() {
     assert_eq!(op.sign_with(&op.seed, |_| {}, &out).code, 0);
     assert_eq!(
         fs::read(&out).unwrap(),
-        response_artifact("op_1", &fixture_signature("valid"))
+        response_artifact("op_1", &fixture_signature(VALID))
     );
 }
 
@@ -864,7 +995,7 @@ fn out_is_created_new_or_not_at_all() {
 #[test]
 fn a_summary_that_cannot_be_written_is_exit_3() {
     let op = Op1::new();
-    let flags = confirming_flags(&vector("op_1"), NOW);
+    let flags = confirming_flags(&vector(OP_1), NOW);
     let out = op.out("response");
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
@@ -887,7 +1018,7 @@ fn a_summary_that_cannot_be_written_is_exit_3() {
     }
     assert_eq!(
         fs::read(&out).unwrap(),
-        response_artifact("op_1", &fixture_signature("valid"))
+        response_artifact("op_1", &fixture_signature(VALID))
     );
 }
 
@@ -900,7 +1031,7 @@ fn a_summary_that_cannot_be_written_is_exit_3() {
 #[test]
 fn an_out_write_that_fails_is_exit_3() {
     let op = Op1::new();
-    let flags = confirming_flags(&vector("op_1"), NOW);
+    let flags = confirming_flags(&vector(OP_1), NOW);
     let out = op.out("response");
     let script = r#"trap "" XFSZ; ulimit -f 0 || exit 99; exec "$0" "$@""#;
     let Ok(output) = Command::new("sh")

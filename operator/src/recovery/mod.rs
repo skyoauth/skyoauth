@@ -162,9 +162,9 @@ pub use pair::{
 };
 pub use pair_sign::{PairSeedError, PairSigner};
 pub use sign::{
-    RecoverySigner, RecoverySignerV2, SignError, SignedResponse, SignerError, SigningRequest,
-    SigningRequestV2, SoftwareSigner, VerifyError, sign_challenge, sign_challenge_v2,
-    verify_response, verify_response_v2,
+    PairSignedResponse, RecoverySigner, RecoverySignerV2, SignError, SignedResponse, SignerError,
+    SigningRequest, SigningRequestV2, SoftwareSigner, VerifyError, sign_challenge,
+    sign_challenge_pair, sign_challenge_v2, verify_response, verify_response_v2,
 };
 
 /// The length of a recovery public key, in bytes (the service's
@@ -175,9 +175,16 @@ pub const RECOVERY_PUBLIC_KEY_LENGTH: usize = 32;
 /// (RFC 8032).
 pub const SIGNATURE_LENGTH: usize = 64;
 
-/// The domain-separation prefix of `M`, with its newline (the service's
-/// `CHALLENGE_PREFIX`).
-pub const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v1\n";
+/// The domain-separation prefix of `M` the service issues, with its
+/// newline: the challenge format v2's, [`CHALLENGE_PREFIX_V2`]
+/// (docs/proposals/recovery-hybrid-key.md, section 9, "Protected tests in
+/// PR 2"). The format v1's is [`CHALLENGE_PREFIX_V1`], kept for the
+/// checks that refuse it.
+pub const CHALLENGE_PREFIX: &[u8] = CHALLENGE_PREFIX_V2;
+
+/// The domain-separation prefix of `M` in the challenge format v1, with
+/// its newline, which the service no longer issues.
+pub const CHALLENGE_PREFIX_V1: &[u8] = b"skyoauth.recovery_challenge.v1\n";
 
 /// The domain-separation prefix of `M` in the challenge format v2, with
 /// its newline (the service's `CHALLENGE_PREFIX_V2`).

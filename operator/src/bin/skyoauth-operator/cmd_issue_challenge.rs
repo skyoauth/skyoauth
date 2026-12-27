@@ -41,7 +41,7 @@ use skyoauth_operator::{
     local::{CallError, ErrorCode, IssueChallengeRequest, Op, Request},
 };
 
-use crate::{Failure, Outcome, args::IssueChallenge, online, out_file, show::quoted};
+use crate::{Failure, Outcome, args::IssueChallenge, input, online, out_file, show::quoted};
 
 /// What to do after an issue whose outcome is unknown.
 const REISSUE: &str =
@@ -78,7 +78,10 @@ fn issue(flags: &IssueChallenge) -> Result<String, Failure> {
     let request = IssueChallengeRequest {
         credential_spki,
         trust_anchor_ref: flags.trust_anchor.clone(),
-        new_recovery_public_key: flags.new_recovery_key,
+        new_recovery_public_key: input::recovery_public_key(
+            "--new-recovery-key-file",
+            &flags.new_recovery_key,
+        )?,
     };
     // A request too large to send is refused before `--out` is created.
     Request::IssueChallenge(request.clone())

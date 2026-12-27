@@ -107,7 +107,7 @@ const NEW_SEED: [u8; 32] = [0x52; 32];
 /// The seed of a key that is never enrolled.
 const THIRD_SEED: [u8; 32] = [0x53; 32];
 /// The prefix of `M` (the recovery module, "What is signed").
-const CHALLENGE_PREFIX: &str = "skyoauth.recovery_challenge.v1\n";
+const CHALLENGE_PREFIX: &str = "skyoauth.recovery_challenge.v2\n";
 const ANCHOR: &str = "deployment/operator-ca";
 /// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
 const ED25519_SPKI_PREFIX: &str = "302a300506032b6570032100";
@@ -404,8 +404,20 @@ fn bootstrap_request(credential: u8, recovery_key: &[u8]) -> Value {
         "instance_id": INSTANCE,
         "credential_spki": spki(credential),
         "trust_anchor_ref": ANCHOR,
+        "recovery_key_algorithm": algorithm_of(recovery_key),
         "recovery_public_key": hex(recovery_key),
     })
+}
+
+/// The algorithm a key of `key`'s length is sent under: the pair's 2695
+/// bytes, else Ed25519 (a malformed key included, which the transport
+/// refuses by its algorithm's checks).
+fn algorithm_of(key: &[u8]) -> &'static str {
+    if key.len() == 2695 {
+        "mldsa87+p384"
+    } else {
+        "ed25519"
+    }
 }
 
 fn issue_request(credential: u8, new_key: &[u8]) -> Value {
@@ -413,6 +425,7 @@ fn issue_request(credential: u8, new_key: &[u8]) -> Value {
         "op": "issue_challenge",
         "credential_spki": spki(credential),
         "trust_anchor_ref": ANCHOR,
+        "new_recovery_key_algorithm": algorithm_of(new_key),
         "new_recovery_public_key": hex(new_key),
     })
 }
@@ -3031,9 +3044,12 @@ async fn a_challenge_is_issued_answered_and_consumed_once() {
                 "binding_id": replacement[2],
                 "credential_id": replacement[1],
                 "instance_id": INSTANCE,
+                "new_recovery_key_algorithm": "ed25519",
                 "new_recovery_public_key": hex(&public_key(&NEW_SEED)),
                 "public_identity": identity_of(2),
+                "recovery_key_algorithm": "ed25519",
                 "recovery_key_epoch": 1,
+                "recovery_public_key": hex(&public_key(&SEED)),
                 "trust_anchor_ref": ANCHOR,
             },
             "tenant_id": null,
@@ -4379,12 +4395,14 @@ async fn the_deadline_does_not_cut_a_transaction() {
 // The status operation (docs/proposals/local-read-operation.md)
 
 /// The members of a `status` reply, in their order.
-const STATUS_MEMBERS: [&str; 18] = [
+const STATUS_MEMBERS: [&str; 20] = [
     "server_time",
     "instance_id",
     "recovery_key_epoch",
     "recovery_state_revision",
+    "recovery_key_algorithm",
     "recovery_public_key",
+    "recovery_key_identity",
     "operation_state",
     "expires_at",
     "settles_at",
@@ -4456,7 +4474,15 @@ fn state_and(
         ("instance_id", json!(INSTANCE)),
         ("recovery_key_epoch", json!(epoch)),
         ("recovery_state_revision", json!(epoch)),
+        ("recovery_key_algorithm", json!("ed25519")),
         ("recovery_public_key", json!(hex(&public_key(seed)))),
+        (
+            "recovery_key_identity",
+            json!(registry::recovery_key_identity(
+                registry::RecoveryKeyAlgorithm::Ed25519,
+                &public_key(seed)
+            )),
+        ),
     ];
     members.extend_from_slice(extra);
     members
@@ -5132,6 +5158,7 @@ async fn an_unclosed_recovery_state_is_reported_and_its_challenges_are_not() {
     let (operation_id, _) = issue(&server, 2).await;
     sqlx::raw_sql(
         "BEGIN; \
+         SET CONSTRAINTS ALL IMMEDIATE; \
          ALTER TABLE recovery_state DISABLE TRIGGER recovery_state_set_once; \
          UPDATE recovery_state SET bootstrap_closed = false, revision = revision + 1; \
          ALTER TABLE recovery_state ENABLE ALWAYS TRIGGER recovery_state_set_once; \
@@ -5293,6 +5320,7 @@ async fn a_consumed_operation_of_another_kind_is_not_found() {
 /// enrolled mTLS key and the SHA-256 of the trust anchor reference sent.
 fn matches_bootstrap(reply: &Value, request: &Value) -> bool {
     reply["instance_id"] == request["instance_id"]
+        && reply["recovery_key_algorithm"] == request["recovery_key_algorithm"]
         && reply["recovery_public_key"] == request["recovery_public_key"]
         && !reply["enrolled_state"].is_null()
         && reply["enrolled_state"] != "not_found"
@@ -5593,7 +5621,15 @@ async fn a_bootstrap_of_the_reported_instance_commits_and_another_is_refused() {
                 ("instance_id", json!(instance_id)),
                 ("recovery_key_epoch", json!(1)),
                 ("recovery_state_revision", json!(1)),
+                ("recovery_key_algorithm", json!("ed25519")),
                 ("recovery_public_key", json!(hex(&public_key(&SEED)))),
+                (
+                    "recovery_key_identity",
+                    json!(registry::recovery_key_identity(
+                        registry::RecoveryKeyAlgorithm::Ed25519,
+                        &public_key(&SEED)
+                    )),
+                ),
                 ("enrolled_state", json!("enabled")),
                 // The refused bootstrap drew the first IDs and wrote
                 // nothing: these are the ones the reply names.

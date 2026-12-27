@@ -41,8 +41,13 @@
 //!
 //! The wire format is inferred: the service's module docs say no contract
 //! text fixes it. The fixture
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json` holds its
-//! golden lines; this crate's `operator` test target and the service's side
+//! `tests/conformance/fixtures/_wire/local_transport.v1.json` held its
+//! golden lines before the recovery key cutover, which added the
+//! algorithm members (`recovery_key_algorithm`,
+//! `new_recovery_key_algorithm`, required) and the `status` members
+//! `recovery_key_algorithm` and `recovery_key_identity`; its successor,
+//! `local_transport.v2.json`, is TEST's to add (docs/proposals/recovery-hybrid-key.md,
+//! section 9). This crate's `operator` test target and the service's side
 //! (`tests/harness/local_transport_wire.rs` in `skyoauth-scenarios`) check
 //! the same file.
 //!
@@ -165,7 +170,7 @@
 //! # Key material
 //!
 //! A `preview` or `restore` request carries only the operation ID and the
-//! 64 signature bytes ([`ResponseRequest`]); nothing here holds or names a
+//! signature bytes, 64 or 4729 ([`ResponseRequest`]); nothing here holds or names a
 //! private key. `Debug` of every request, reply and error type names its
 //! kind only, and `Display` of every error is fixed text: no ID, key,
 //! signature or challenge byte is shown.
@@ -422,7 +427,7 @@ pub enum UnknownOutcome {
     /// which a failed `COMMIT` is also answered with (see [`LocalClient`]).
     UncertainCommit(ErrorCode),
     /// An issue's reply whose challenge
-    /// [`parse_challenge`](crate::recovery::parse_challenge) refuses, or
+    /// [`parse_challenge_v2`](crate::recovery::parse_challenge_v2) refuses, or
     /// whose `operation_id`, `expires_at` or `expected_revision` is not its
     /// challenge's.
     ChallengeMismatch,
@@ -511,7 +516,10 @@ pub struct BootstrapRequest {
     pub credential_spki: Vec<u8>,
     /// The first operator's trust anchor reference.
     pub trust_anchor_ref: String,
-    /// The recovery public key, sent as 64 lowercase hexadecimal digits.
+    /// The recovery public key, sent in lowercase hexadecimal (64 digits
+    /// for Ed25519, 5390 for a pair), after its algorithm, which the
+    /// request's `recovery_key_algorithm` member names
+    /// ([`RecoveryPublicKey::algorithm`]).
     pub recovery_public_key: RecoveryPublicKey,
 }
 
@@ -533,7 +541,9 @@ pub struct IssueChallengeRequest {
     pub credential_spki: Vec<u8>,
     /// The replacement's trust anchor reference.
     pub trust_anchor_ref: String,
-    /// The recovery public key a restoration rotates to.
+    /// The recovery public key a restoration rotates to, sent as
+    /// [`BootstrapRequest::recovery_public_key`] is, its algorithm in the
+    /// request's `new_recovery_key_algorithm` member.
     pub new_recovery_public_key: RecoveryPublicKey,
 }
 
@@ -544,16 +554,18 @@ impl fmt::Debug for IssueChallengeRequest {
 }
 
 /// The values of a `preview` or `restore` request, the signed response:
-/// the challenge's operation ID and the 64-byte signature over its `M`.
-/// Nothing else: no key, and nothing that signs.
+/// the challenge's operation ID and the signature over its `M`. Nothing
+/// else: no key, and nothing that signs.
 ///
 /// `Debug` prints `ResponseRequest(..)`, none of the values.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResponseRequest {
     /// The challenge's operation ID.
     pub operation_id: String,
-    /// The signature, sent as 128 lowercase hexadecimal digits.
-    pub signature: [u8; 64],
+    /// The signature, sent in lowercase hexadecimal: 64 bytes of Ed25519
+    /// or 4729 of a pair. Not checked here: the service refuses one that
+    /// is not of its stored key's algorithm.
+    pub signature: Vec<u8>,
 }
 
 impl fmt::Debug for ResponseRequest {
@@ -669,7 +681,7 @@ impl fmt::Debug for Bootstrapped {
 
 /// The success of an `issue_challenge`: the challenge to check and sign.
 /// The codec checks the reply's shape only; `challenge` is still to be
-/// read with [`parse_challenge`](crate::recovery::parse_challenge) and
+/// read with [`parse_challenge_v2`](crate::recovery::parse_challenge_v2) and
 /// checked against the other members and the operator's expectations.
 ///
 /// `Debug` prints `Issued(..)`, none of the values.
@@ -835,8 +847,15 @@ pub struct Status {
     pub instance_id: Option<String>,
     pub recovery_key_epoch: Option<i64>,
     pub recovery_state_revision: Option<i64>,
+    /// The current recovery key's algorithm, `ed25519` or `mldsa87+p384`,
+    /// as the service stores it (not checked against the names here: a
+    /// name of a later build is read too).
+    pub recovery_key_algorithm: Option<String>,
     /// The current recovery public key (sent in lowercase hexadecimal).
     pub recovery_public_key: Option<Vec<u8>>,
+    /// The current key's recovery identity, as the service's database
+    /// generates it (docs/proposals/recovery-hybrid-key.md, section 3).
+    pub recovery_key_identity: Option<String>,
     /// The challenge's state; `None` when no `operation_id` was asked.
     pub operation_state: Option<OperationState>,
     /// The challenge's expiry, when found.

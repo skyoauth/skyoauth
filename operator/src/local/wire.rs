@@ -67,6 +67,11 @@ impl Request {
                 push_member(&mut line, "trust_anchor_ref", &request.trust_anchor_ref);
                 push_member(
                     &mut line,
+                    "recovery_key_algorithm",
+                    request.recovery_public_key.algorithm().name(),
+                );
+                push_member(
+                    &mut line,
                     "recovery_public_key",
                     &request.recovery_public_key.to_hex(),
                 );
@@ -78,6 +83,11 @@ impl Request {
                     &encode_hex(&request.credential_spki),
                 );
                 push_member(&mut line, "trust_anchor_ref", &request.trust_anchor_ref);
+                push_member(
+                    &mut line,
+                    "new_recovery_key_algorithm",
+                    request.new_recovery_public_key.algorithm().name(),
+                );
                 push_member(
                     &mut line,
                     "new_recovery_public_key",
@@ -165,7 +175,9 @@ impl ResponseRequest {
     /// The lower bound of its request line's length (see
     /// [`Request::encoded_len_lower_bound`]).
     pub(super) const fn encoded_len_lower_bound(&self) -> usize {
-        self.operation_id.len()
+        self.operation_id
+            .len()
+            .saturating_add(self.signature.len().saturating_mul(2))
     }
 }
 
@@ -320,7 +332,9 @@ pub fn parse_reply(op: Op, line: &[u8]) -> Result<Reply, CallError> {
             instance_id: reader.nullable("instance_id", Reader::string)?,
             recovery_key_epoch: reader.nullable("recovery_key_epoch", Reader::integer)?,
             recovery_state_revision: reader.nullable("recovery_state_revision", Reader::integer)?,
+            recovery_key_algorithm: reader.nullable("recovery_key_algorithm", Reader::string)?,
             recovery_public_key: reader.nullable("recovery_public_key", Reader::hex)?,
+            recovery_key_identity: reader.nullable("recovery_key_identity", Reader::string)?,
             operation_state: reader.nullable("operation_state", |reader| {
                 reader.named(&OperationState::ALL, |state| state.as_str())
             })?,

@@ -107,6 +107,12 @@ fn online_usage_errors_are_exit_2() {
         arguments
     };
     let key = "c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a";
+    // A recovery key is given by its HEX or its public key file: the
+    // message names both.
+    let required = |flag: &str| match flag {
+        "--recovery-key" | "--new-recovery-key" => format!("{flag} or {flag}-file is required"),
+        other => format!("{other} is required"),
+    };
     let bootstrap_flags = [
         "--instance-id",
         "SENTINEL-INSTANCE",
@@ -239,7 +245,7 @@ fn online_usage_errors_are_exit_2() {
                 arguments.push(argument);
             }
         }
-        cases.push((arguments, format!("{left_out} is required")));
+        cases.push((arguments, required(left_out)));
     }
     let uid_message = "--service-uid is not a UID: an integer from 0 to 4294967295 in its \
                        shortest decimal form";
@@ -295,7 +301,7 @@ fn online_usage_errors_are_exit_2() {
                     arguments.push(argument);
                 }
             }
-            cases.push((arguments, format!("{} is required", flags[at])));
+            cases.push((arguments, required(flags[at])));
         }
         let mut arguments = vec![command];
         arguments.extend(flags);
@@ -406,9 +412,10 @@ fn the_help_names_the_online_commands() {
     assert!(!help.stdout.contains("not implemented"), "{help:?}");
     for text in [
         "skyoauth-operator bootstrap SOCKET --instance-id ID --credential-spki FILE\n      \
-         --trust-anchor REF --recovery-key HEX",
+         --trust-anchor REF\n      (--recovery-key HEX | --recovery-key-file FILE)",
         "skyoauth-operator issue-challenge SOCKET --credential-spki FILE\n      \
-         --trust-anchor REF --new-recovery-key HEX --out FILE",
+         --trust-anchor REF --out FILE\n      \
+         (--new-recovery-key HEX | --new-recovery-key-file FILE)",
         "skyoauth-operator restore SOCKET --response FILE",
         "skyoauth-operator preview SOCKET --response FILE",
         "skyoauth-operator status SOCKET [--challenge FILE | --response FILE]",

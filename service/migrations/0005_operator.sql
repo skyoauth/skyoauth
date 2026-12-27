@@ -188,6 +188,63 @@ CREATE TABLE admin_role_binding (
     UNIQUE NULLS NOT DISTINCT (admin_id, role, tenant_id)
 );
 
+-- RecoveryKeyHistory: one row per offline recovery key the instance ever
+-- enrolled (T13.11; docs/proposals/recovery-hybrid-key.md section 5,
+-- "Database"). A retired key is never enrolled again, and these rows
+-- enforce it: a key's identity and, for a pair, each of its halves are
+-- unique across the history. Insert-only: no row is updated or deleted
+-- (trigger below; the truncate guard is in 0006). A key is current when its
+-- epoch is recovery_state.recovery_key_epoch and retired when its epoch is
+-- lower; the time of a retirement is in the restore's audit event. The
+-- bootstrap inserts epoch 1 after the state row, and a rotation the new
+-- epoch after updating the state (the state's foreign key below is checked
+-- at commit), so a concurrent bootstrap's loser still meets
+-- recovery_state_pkey or recovery_state_single_row first.
+CREATE TABLE recovery_key_history (
+    epoch                   bigint PRIMARY KEY CHECK (epoch >= 1),
+    -- The key's algorithm (the proposal, section 2): ed25519, a raw
+    -- 32-byte key, or mldsa87+p384, the 2695-byte pair encoding. The
+    -- CHECK also keeps backslashes out of the identity's escape input.
+    recovery_key_algorithm  text COLLATE "C" NOT NULL
+        CONSTRAINT recovery_key_history_algorithm_check
+        CHECK (recovery_key_algorithm IN ('ed25519', 'mldsa87+p384')),
+    recovery_public_key     bytea NOT NULL,
+    -- The section 3 identity: "recovery-sha384:" and the lowercase hex of
+    -- SHA-384 over the label, the algorithm and the encoding. E'\n' is a
+    -- newline (in a standard string '\n' is a backslash and an n).
+    recovery_key_identity   text COLLATE "C" GENERATED ALWAYS AS (
+        'recovery-sha384:' || encode(sha384(
+            decode('skyoauth.recovery_key_identity.v1' || E'\n' || recovery_key_algorithm
+                || E'\n', 'escape') || recovery_public_key), 'hex')
+    ) STORED NOT NULL
+        CONSTRAINT recovery_key_history_identity_key UNIQUE
+        -- The bound every key column has (always 112 bytes here).
+        CONSTRAINT recovery_key_history_identity_octet_length_check
+        CHECK (octet_length(recovery_key_identity) <= 255),
+    CONSTRAINT recovery_key_history_key_length_check CHECK (
+        (recovery_key_algorithm = 'ed25519' AND octet_length(recovery_public_key) = 32)
+        OR (recovery_key_algorithm = 'mldsa87+p384'
+            AND octet_length(recovery_public_key) = 2695)),
+    -- The target of recovery_state's foreign key.
+    CONSTRAINT recovery_key_history_epoch_identity_key UNIQUE (epoch, recovery_key_identity)
+);
+
+-- Half reuse (the proposal, section 3): neither half of a pair is enrolled
+-- again inside another pair. The halves are at fixed offsets of the
+-- encoding: the ML-DSA-87 key at byte 5 for 2592 bytes, the P-384 point at
+-- byte 2599 for 97 bytes (1-based).
+CREATE UNIQUE INDEX recovery_key_history_mldsa87_half
+    ON recovery_key_history (sha384(substring(recovery_public_key FROM 5 FOR 2592)))
+    WHERE recovery_key_algorithm = 'mldsa87+p384';
+CREATE UNIQUE INDEX recovery_key_history_p384_half
+    ON recovery_key_history (sha384(substring(recovery_public_key FROM 2599 FOR 97)))
+    WHERE recovery_key_algorithm = 'mldsa87+p384';
+
+CREATE TRIGGER recovery_key_history_append_only
+    BEFORE UPDATE OR DELETE ON recovery_key_history
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_mutation();
+ALTER TABLE recovery_key_history ENABLE ALWAYS TRIGGER recovery_key_history_append_only;
+
 -- RecoveryState: one row per instance (tasks section 3; ADR-013 item 8 and
 -- OQ-ADR013-1). The bootstrap transaction inserts it with the first
 -- security_admin credential and the offline recovery public key and closes
@@ -205,26 +262,53 @@ CREATE TABLE recovery_state (
     -- section 7.2; T13.4): false to true only (trigger below). No default:
     -- the service states it (inferred).
     bootstrap_closed     boolean     NOT NULL,
-    -- The current offline recovery public key. Its encoding is the
-    -- service's (inferred: bytes, non-empty, at most 8192 bytes, room for a
-    -- post-quantum key).
-    recovery_public_key  bytea       NOT NULL
-        CONSTRAINT recovery_state_recovery_public_key_octet_length_check
-        CHECK (octet_length(recovery_public_key) BETWEEN 1 AND 8192),
+    -- The current offline recovery key's algorithm (the history's values).
+    recovery_key_algorithm text COLLATE "C" NOT NULL
+        CONSTRAINT recovery_state_algorithm_check
+        CHECK (recovery_key_algorithm IN ('ed25519', 'mldsa87+p384')),
+    -- The current offline recovery public key, in its algorithm's encoding
+    -- (32 bytes for ed25519, 2695 for mldsa87+p384).
+    recovery_public_key  bytea       NOT NULL,
     -- Advanced with every key rotation (OQ-TM-8; trigger below); the first
     -- key is epoch 1 (inferred).
     recovery_key_epoch   bigint      NOT NULL CHECK (recovery_key_epoch >= 1),
-    revision             bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1)
+    revision             bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    -- The current key's identity, as the history computes it, with the
+    -- bound every key column has (always 112 bytes here).
+    recovery_key_identity text COLLATE "C" GENERATED ALWAYS AS (
+        'recovery-sha384:' || encode(sha384(
+            decode('skyoauth.recovery_key_identity.v1' || E'\n' || recovery_key_algorithm
+                || E'\n', 'escape') || recovery_public_key), 'hex')
+    ) STORED NOT NULL
+        CONSTRAINT recovery_state_key_identity_octet_length_check
+        CHECK (octet_length(recovery_key_identity) <= 255),
+    CONSTRAINT recovery_state_key_length_check CHECK (
+        (recovery_key_algorithm = 'ed25519' AND octet_length(recovery_public_key) = 32)
+        OR (recovery_key_algorithm = 'mldsa87+p384'
+            AND octet_length(recovery_public_key) = 2695)),
+    -- At every commit the current key is the history row of its epoch, so
+    -- the state and the history cannot disagree on the key, its algorithm
+    -- or its identity. Deferred: the state row is written first.
+    CONSTRAINT recovery_state_current_key_fkey
+        FOREIGN KEY (recovery_key_epoch, recovery_key_identity)
+        REFERENCES recovery_key_history (epoch, recovery_key_identity)
+        DEFERRABLE INITIALLY DEFERRED
 );
 
 CREATE UNIQUE INDEX recovery_state_single_row ON recovery_state ((true));
 
+-- Serves recovery_state_current_key_fkey, as every foreign key's columns
+-- lead an index of their table; unique, as the table holds one row.
+CREATE UNIQUE INDEX recovery_state_current_key
+    ON recovery_state (recovery_key_epoch, recovery_key_identity);
+
 -- The recovery key is replaced only by rotation (design section 7.2;
 -- OQ-TM-8, OQ-TM-15): recovery_key_epoch never decreases, and it increases
 -- exactly when recovery_public_key changes (inferred: a rotation enrolls a
--- new key and an epoch without a new key means nothing). The database holds
--- only the current key, so it cannot refuse a retired key; the service
--- does.
+-- new key and an epoch without a new key means nothing); the algorithm
+-- changes only with the key. A retired key is refused by the history's
+-- unique constraints (above); the service checks first, to answer with its
+-- own error.
 CREATE FUNCTION skyoauth_check_recovery_key_rotation() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
@@ -240,9 +324,89 @@ BEGIN
         RAISE EXCEPTION 'recovery_key_epoch advances exactly when recovery_public_key changes'
             USING ERRCODE = 'SK001';
     END IF;
+    IF NEW.recovery_key_algorithm IS DISTINCT FROM OLD.recovery_key_algorithm
+        AND NEW.recovery_public_key IS NOT DISTINCT FROM OLD.recovery_public_key THEN
+        RAISE EXCEPTION 'recovery_key_algorithm changes only with recovery_public_key'
+            USING ERRCODE = 'SK001';
+    END IF;
     RETURN NEW;
 END;
 $$;
+
+-- The history's order and its agreement with the state. Both functions read
+-- the tables, so they are created as the readers below are: the schema is
+-- resolved by current_schema() at migrate time and the table named with it,
+-- search_path pinned, SECURITY INVOKER (the runtime role has SELECT on both
+-- tables).
+--
+-- skyoauth_check_recovery_key_history_order, BEFORE INSERT: a new history
+-- row's epoch is the highest epoch plus one (1 for the first).
+--
+-- skyoauth_check_recovery_key_history_current, a deferred constraint trigger
+-- on the history and on recovery_state: at commit the highest history epoch
+-- is the state's recovery_key_epoch, and the history is empty when there is
+-- no state row. So the runtime role cannot insert a history row ahead of the
+-- state (which would make the next real rotation fail).
+DO $migration$
+DECLARE
+    schema_name constant text := current_schema();
+BEGIN
+    EXECUTE format('CREATE FUNCTION %I() RETURNS trigger
+    LANGUAGE plpgsql
+    SECURITY INVOKER
+    SET search_path = pg_catalog, pg_temp
+    AS %L', 'skyoauth_check_recovery_key_history_order',
+        replace($body$
+DECLARE
+    highest bigint;
+BEGIN
+    SELECT max(h.epoch) INTO highest FROM @schema@.recovery_key_history h;
+    IF NEW.epoch IS DISTINCT FROM coalesce(highest, 0) + 1 THEN
+        RAISE EXCEPTION 'recovery_key_history epoch % is not the next epoch', NEW.epoch
+            USING ERRCODE = 'SK001';
+    END IF;
+    RETURN NEW;
+END;
+$body$, '@schema@', quote_ident(schema_name)));
+
+    EXECUTE format('CREATE FUNCTION %I() RETURNS trigger
+    LANGUAGE plpgsql
+    SECURITY INVOKER
+    SET search_path = pg_catalog, pg_temp
+    AS %L', 'skyoauth_check_recovery_key_history_current',
+        replace($body$
+DECLARE
+    highest bigint;
+    current_epoch bigint;
+BEGIN
+    SELECT max(h.epoch) INTO highest FROM @schema@.recovery_key_history h;
+    SELECT s.recovery_key_epoch INTO current_epoch FROM @schema@.recovery_state s;
+    IF highest IS DISTINCT FROM current_epoch THEN
+        RAISE EXCEPTION 'the highest recovery_key_history epoch is not recovery_state''s'
+            USING ERRCODE = 'SK001';
+    END IF;
+    RETURN NULL;
+END;
+$body$, '@schema@', quote_ident(schema_name)));
+END;
+$migration$;
+
+CREATE TRIGGER recovery_key_history_order
+    BEFORE INSERT ON recovery_key_history
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_check_recovery_key_history_order();
+ALTER TABLE recovery_key_history ENABLE ALWAYS TRIGGER recovery_key_history_order;
+
+CREATE CONSTRAINT TRIGGER recovery_key_history_current
+    AFTER INSERT ON recovery_key_history
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_check_recovery_key_history_current();
+ALTER TABLE recovery_key_history ENABLE ALWAYS TRIGGER recovery_key_history_current;
+
+CREATE CONSTRAINT TRIGGER recovery_state_history_current
+    AFTER INSERT OR UPDATE ON recovery_state
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_check_recovery_key_history_current();
+ALTER TABLE recovery_state ENABLE ALWAYS TRIGGER recovery_state_history_current;
 
 -- AdministrativeOperation (tasks section 3; ADR-008 item 12; IR-054;
 -- public-api section 7.1): an operator write, a pending gated write, an

@@ -912,8 +912,16 @@ fn the_binary_signs_and_writes_only_in_sign() {
         if !BIN_SEED_NAMING_FILES.contains(&name.as_str()) {
             forbidden.push("seed");
         }
+        // The library's refusal `SignError::OtherSigningKey`, which the
+        // signing file maps to `refused (KeyMismatch)`, names no key type:
+        // it is the one name with `SigningKey` in it allowed there.
+        let checked = if name == BIN_SIGNING_FILE {
+            text.replace("SignError::OtherSigningKey", "")
+        } else {
+            text.clone()
+        };
         for word in forbidden {
-            assert!(!text.contains(word), "{word} in {}", path.display());
+            assert!(!checked.contains(word), "{word} in {}", path.display());
         }
         for (number, line) in code_lines(text) {
             let place = format!("{}:{number}: {line}", path.display());
@@ -951,7 +959,7 @@ fn the_binary_signs_and_writes_only_in_sign() {
             let code = joined_code(text);
             for token in [
                 "fs::symlink_metadata(path)",
-                "check(&opened,&owner)?;",
+                "check(flag,max,&opened,&owner)?;",
                 "same_file(&checked,&opened)",
                 "checked.dev()==opened.dev()&&checked.ino()==opened.ino()",
             ] {
@@ -1099,7 +1107,8 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
     ));
     assert!(!code.contains("->SigningRequest"));
 
-    // The same for `SigningRequestV2`, made only in `sign_challenge_v2`.
+    // The same for `SigningRequestV2`, made only in `sign_challenge_v2`
+    // and in the pair's own entry point, `sign_challenge_pair`.
     assert_eq!(
         attributes_above(&lines, "pub struct SigningRequestV2"),
         Vec::<&str>::new()
@@ -1115,11 +1124,14 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
     );
     assert_eq!(
         code.matches("SigningRequestV2{").count(),
-        1,
-        "a SigningRequestV2 is made elsewhere than in sign_challenge_v2"
+        2,
+        "a SigningRequestV2 is made elsewhere than in sign_challenge_v2 and sign_challenge_pair"
     );
     assert!(code.contains(
         "letrequest=SigningRequestV2{message:checked.message(),};letsignature=signer.sign_v2(&request)"
+    ));
+    assert!(code.contains(
+        "letrequest=SigningRequestV2{message:checked.message(),};letsignature=signer.sign(&request)"
     ));
 
     for (number, line) in code_lines(&text) {
@@ -1140,10 +1152,13 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
                 continue;
             }
             // Public key bytes: the verifying key's, and a recovery public
-            // key's when it is decoded.
+            // key's when it is decoded (as an Ed25519 key's 32 bytes, its
+            // encoding a slice since a pair's is longer).
             if token == "as_bytes()"
                 && (line.contains("verifying_key().as_bytes()")
-                    || line.contains("VerifyingKey::from_bytes(key.as_bytes())"))
+                    || line.contains("VerifyingKey::from_bytes(key.as_bytes())")
+                    || line
+                        .contains("<&[u8; RECOVERY_PUBLIC_KEY_LENGTH]>::try_from(key.as_bytes())"))
             {
                 continue;
             }
@@ -1263,7 +1278,7 @@ fn body_of<'a>(code: &'a str, header: &str) -> &'a str {
 ///   of the bytes or the seed: no dereference of either, no `String`,
 ///   `Vec`, `Box`, `to_vec`, `to_owned`, `into_owned`, `from_utf8`,
 ///   `collect`, `copied`, `cloned`, `clone`, `Copy` or `mem::`;
-/// - `sign`'s block that holds the seed and the signer is pinned: the seed
+/// - `sign_ed25519`, which holds the seed and the signer, is pinned: the seed
 ///   is a `Seed`, read in place and lent to `from_seed`, never dereferenced,
 ///   dropped by hand or copied; the signer is borrowed from its `Result`,
 ///   never moved out of it.
@@ -1316,7 +1331,9 @@ fn the_seed_is_wiped_in_the_source() {
         "pubtypeSeed=Zeroizing<[u8;SEED_BYTES]>;",
         "typeBuffer=Zeroizing<[u8;MAX_SEED_FILE_BYTES+1]>;",
         "constfnassert_wiped_on_drop<T:ZeroizeOnDrop>(){}",
-        "const_:()={assert_wiped_on_drop::<Seed>();assert_wiped_on_drop::<Buffer>();};",
+        "const_:()={assert_wiped_on_drop::<Seed>();assert_wiped_on_drop::<Buffer>();\
+         assert_wiped_on_drop::<KeyFileBuffer>();};",
+        "pubtypeKeyFileBuffer=Zeroizing<[u8;MAX_KEY_FILE_BYTES+1]>;",
         "letmutbuffer=Buffer::new([0_u8;MAX_SEED_FILE_BYTES+1]);",
         "file.read(&mutbuffer[length..])",
         "decode(&buffer[..length],seed)",
@@ -1334,11 +1351,15 @@ fn the_seed_is_wiped_in_the_source() {
         (2, 1),
         "read uses its seed other than to decode into it"
     );
+    // The buffer is named three times: made, lent to `read_protected` (the
+    // file checks and the bounded read, shared with the pair's key file)
+    // and lent to `decode`.
     assert_eq!(
         read.matches("buffer").count(),
-        4,
+        3,
         "read uses its buffer otherwise"
     );
+    assert!(read.contains("read_protected(FLAG,path,&mutbuffer[..])"));
     assert_eq!(
         body_of(
             &seed_file,
@@ -1357,10 +1378,12 @@ fn the_seed_is_wiped_in_the_source() {
         1,
         "{BIN_SEED_FILE} declares an array other than its buffer"
     );
+    // The seed's, the seed buffer's and the pair key file buffer's types,
+    // and decode's seed parameter.
     assert_eq!(
         seed_file.matches("[u8;").count(),
-        3,
-        "{BIN_SEED_FILE} names an array type other than its seed's and its buffer's"
+        4,
+        "{BIN_SEED_FILE} names an array type other than its seed's and its buffers'"
     );
     for token in [
         "*seed",
@@ -1386,17 +1409,23 @@ fn the_seed_is_wiped_in_the_source() {
 
     let cmd_sign = joined_code(&bin_source(BIN_SIGNING_FILE));
     assert_eq!(
-        body_of(&cmd_sign, "letsigned={"),
+        body_of(
+            &cmd_sign,
+            "fnsign_ed25519(path:&Path,verified:&VerifiedChallengeV2<'_>)->Result<Signed,Failure>{"
+        ),
         "letmutseed=seed_file::Seed::default();\
-         seed_file::read(&flags.seed_file,&mutseed)?;\
+         seed_file::read(path,&mutseed)?;\
          letsigner=SoftwareSigner::from_seed(&mutseed);\
          letsigner=match&signer{\
          Ok(signer)=>signer,\
          Err(err)=>{returnErr(Failure::Refused(format!(\
          \"--seed-file:theseed'spublickeyisrefused({err:?}):{err}\"\
          )));}};\
-         sign_challenge(&verified,signer)\
-         .map_err(|err|Failure::Refused(format!(\"refused({err:?}):{err}\")))?",
+         letsigned=sign_challenge_v2(verified,signer).map_err(sign_refusal)?;\
+         Ok(Signed{\
+         operation_id:signed.operation_id().to_owned(),\
+         signature:signed.signature().to_vec(),\
+         })",
         "{BIN_SIGNING_FILE}'s signing block changed"
     );
     assert_eq!(cmd_sign.matches("seed_file::Seed").count(), 1);

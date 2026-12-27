@@ -19,14 +19,18 @@ use std::{
 };
 
 use serde_json::Value;
-use skyoauth_operator::local::{
-    AncestorTrust, CallError, DEFAULT_IDLE_WAIT, DEFAULT_TOTAL_WAIT, ErrorCode, Op,
-    SocketExpectations, UnknownOutcome, check_socket, parse_reply,
+use skyoauth_operator::{
+    local::{
+        AncestorTrust, CallError, DEFAULT_IDLE_WAIT, DEFAULT_TOTAL_WAIT, ErrorCode, Op,
+        SocketExpectations, UnknownOutcome, check_socket, parse_reply,
+    },
+    recovery::PUBLIC_KEY_FILE_HEADER,
 };
 
 use super::{Run, SIGNATURE, SPKI_HEX, UNCHANGED_NEXT, online};
 use crate::{
     local_wire::wire_fixture,
+    pair::test_pair,
     support::{list, text, unhex},
 };
 
@@ -1182,7 +1186,8 @@ fn a_connection_refused_is_exit_6() {
 /// one member longer, is not).
 #[test]
 fn inputs_refused_before_any_connection_are_exit_1() {
-    let length = "skyoauth-operator: refused (Length): the signature is not 64 bytes\n";
+    let length = "skyoauth-operator: refused (Length): the signature is not 64 bytes (Ed25519) or \
+                  4729 bytes (the pair)\n";
     let too_large = "skyoauth-operator: refused (TooLarge): the request was not sent: the request \
                      line is larger than 64 KiB\n";
     // An operation ID that makes the artifact exactly 64 KiB.
@@ -2141,14 +2146,13 @@ fn write_inputs_refused_before_any_connection() {
     let too_large = "refused (TooLarge): the request was not sent: the request line is larger \
                      than 64 KiB";
     let long_id = "o".repeat(64 * 1024 - 163);
+    let length =
+        "refused (Length): the signature is not 64 bytes (Ed25519) or 4729 bytes (the pair)";
     for (artifact, cause) in [
-        (
-            response_artifact(OPERATION, &SIGNATURE[..126]),
-            "refused (Length): the signature is not 64 bytes",
-        ),
+        (response_artifact(OPERATION, &SIGNATURE[..126]), length),
         (
             response_artifact(OPERATION, &format!("{SIGNATURE}00")),
-            "refused (Length): the signature is not 64 bytes",
+            length,
         ),
         (response_artifact(&long_id, SIGNATURE), too_large),
         (
@@ -2453,4 +2457,165 @@ fn an_out_write_that_fails_unheard_is_exit_5() {
     assert_eq!(fake.finish(), [golden_request("issue_challenge")]);
     assert_eq!(output.status.code(), Some(5), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+/// A `status` reply line of the format v2, its members in the service's
+/// order, written here (not read from a fixture): the instance [`INSTANCE`]
+/// at epoch 1, and, when `recovery` is given (its algorithm, its encoding
+/// and its identity), its recovery state and an enabled credential under
+/// [`ANCHOR`]; else no recovery state and no credential.
+fn status_line_v2(recovery: Option<(&str, &[u8], &str)>) -> Vec<u8> {
+    use sha2::Digest as _;
+
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let text = |value: &str| serde_json::to_string(value).unwrap();
+    let (epoch, revision, algorithm, key, identity, enrolled) = match recovery {
+        Some((algorithm, key, identity)) => (
+            "1".to_owned(),
+            "1".to_owned(),
+            text(algorithm),
+            text(&hex(key)),
+            text(identity),
+            format!(
+                "\"enrolled_state\":\"enabled\",\"enrolled_admin_id\":\"adm_1\",\
+                 \"enrolled_credential_id\":\"crd_1\",\"enrolled_trust_anchor_sha256\":\"{}\"",
+                hex(&sha2::Sha256::digest(ANCHOR.as_bytes()))
+            ),
+        ),
+        None => (
+            "null".to_owned(),
+            "null".to_owned(),
+            "null".to_owned(),
+            "null".to_owned(),
+            "null".to_owned(),
+            "\"enrolled_state\":\"not_found\",\"enrolled_admin_id\":null,\
+             \"enrolled_credential_id\":null,\"enrolled_trust_anchor_sha256\":null"
+                .to_owned(),
+        ),
+    };
+    format!(
+        "{{\"server_time\":1790000000000000,\"instance_id\":\"{INSTANCE}\",\
+         \"recovery_key_epoch\":{epoch},\"recovery_state_revision\":{revision},\
+         \"recovery_key_algorithm\":{algorithm},\"recovery_public_key\":{key},\
+         \"recovery_key_identity\":{identity},\"operation_state\":null,\"expires_at\":null,\
+         \"settles_at\":null,\"restored_at\":null,\"admin_id\":null,\"credential_id\":null,\
+         \"binding_id\":null,\"revoked_credential_count\":null,\"revoked_credential_ids\":null,\
+         {enrolled}}}\n"
+    )
+    .into_bytes()
+}
+
+/// A bootstrap with a pair (its public key file) whose reply is lost (the
+/// service reads the request and closes the connection: exit 5, what to
+/// run next), then `status --reconcile bootstrap` with the same flags: a
+/// service that holds that pair's recovery state, by its algorithm and its
+/// encoding, and the enabled credential is `matches (enabled: yes)`; one
+/// that holds no recovery state yet is `repeat_bootstrap`; one that holds
+/// another pair is `does_not_match`. The bootstrap request names the
+/// pair's algorithm and carries its public key, and the status request
+/// asks for the credential (docs/proposals/recovery-hybrid-key.md,
+/// section 8).
+#[test]
+fn a_lost_bootstrap_reply_of_a_pair_is_reconciled() {
+    let pair = test_pair("a");
+    let other = test_pair("b");
+    let key_file = |fake: &Fake| {
+        fake.dir.file(
+            "recovery.pub",
+            format!(
+                "{PUBLIC_KEY_FILE_HEADER}\n{}\n",
+                pair.public_key
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )
+            .as_bytes(),
+        )
+    };
+    let flags = |fake: &Fake| {
+        let mut rest: Vec<OsString> = vec!["--instance-id".into(), INSTANCE.into()];
+        rest.extend(path_flag(
+            "--credential-spki",
+            &fake.dir.file("spki", &unhex(SPKI_HEX)),
+        ));
+        rest.extend(["--trust-anchor", ANCHOR].map(OsString::from));
+        rest.extend(path_flag("--recovery-key-file", &key_file(fake)));
+        rest
+    };
+
+    let fake = Fake::new(vec![Answer::Line(Vec::new())]);
+    let run = fake.run("bootstrap", &flags(&fake));
+    let sent = fake.finish();
+    assert_eq!(run.code, 5, "{run:?}");
+    assert!(run.stdout.is_empty(), "{run:?}");
+    assert!(run.stderr.contains(BOOTSTRAP_NEXT), "{run:?}");
+    let [request] = sent.as_slice() else {
+        panic!("one request: {sent:?}");
+    };
+    let request = String::from_utf8(request.clone()).unwrap();
+    assert!(
+        request.starts_with("{\"op\":\"bootstrap\",")
+            && request.contains("\"recovery_key_algorithm\":\"mldsa87+p384\"")
+            && request.contains(&format!(
+                "\"recovery_public_key\":\"{}\"",
+                pair.public_key
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )),
+        "{request}"
+    );
+
+    for (reply, verdict, next) in [
+        (
+            status_line_v2(Some(("mldsa87+p384", &pair.public_key, &pair.identity))),
+            "matches (enabled: yes)",
+            "do not repeat; the credential is usable only when enabled",
+        ),
+        (
+            status_line_v2(None),
+            "repeat_bootstrap",
+            "run the same bootstrap",
+        ),
+        (
+            status_line_v2(Some(("mldsa87+p384", &other.public_key, &other.identity))),
+            "does_not_match",
+            "do not claim the bootstrap committed; stop",
+        ),
+    ] {
+        let fake = Fake::lines(&[reply]);
+        let mut rest: Vec<OsString> = ["--reconcile", "bootstrap"].map(OsString::from).to_vec();
+        rest.extend(flags(&fake));
+        let run = fake.run("status", &rest);
+        let sent = fake.finish();
+        assert_eq!(sent.len(), 1, "{verdict}");
+        assert!(
+            sent[0].starts_with(b"{\"op\":\"status\",") && holds_spki(&sent[0]),
+            "{verdict}: {sent:?}"
+        );
+        assert_eq!(run.code, 0, "{verdict}: {run:?}");
+        assert!(
+            run.stdout
+                .ends_with(&format!("verdict: {verdict}\nnext: {next}\n{STATUS_OK}")),
+            "{verdict}: {run:?}"
+        );
+        if verdict.starts_with("matches") {
+            assert!(
+                run.stdout
+                    .contains("recovery_key_algorithm: \"mldsa87+p384\"\n")
+                    && run
+                        .stdout
+                        .contains(&format!("recovery_key_identity: \"{}\"\n", pair.identity)),
+                "{run:?}"
+            );
+        }
+    }
+}
+
+/// Whether the request line `request` carries the test credential's SPKI.
+fn holds_spki(request: &[u8]) -> bool {
+    let needle = format!("\"credential_spki\":\"{SPKI_HEX}\"");
+    request
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
 }

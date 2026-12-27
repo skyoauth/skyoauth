@@ -511,6 +511,19 @@ pub(crate) use audience::{
     update_audience_tenant_assignment, update_resource_action, update_resource_server,
     update_resource_server_checker,
 };
+/// Whether this build has the Ed25519 recovery path, the `ed25519-recovery`
+/// feature (`docs/proposals/recovery-hybrid-key.md`, section 6): without
+/// it, [`RecoveryKey::from_bytes`] refuses every `ed25519` key, so no
+/// Ed25519 recovery key is enrolled, put in a challenge or verified.
+pub(crate) const ED25519_RECOVERY: bool = cfg!(feature = "ed25519-recovery");
+
+/// Test only (the `test-support` feature): [`ED25519_RECOVERY`], so that a
+/// switch-off test build can assert the configuration it resolved before
+/// anything else (the proposal, section 6, "Feature unification").
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const ED25519_RECOVERY_ENABLED: bool = ED25519_RECOVERY;
+
 #[cfg(feature = "test-support")]
 pub use bootstrap::BootstrapRequest;
 pub use bootstrap::{
@@ -555,8 +568,6 @@ pub(crate) use grant::{
 pub use instance::{
     get_egress_allowlist_entry, get_instance_security_policy, list_egress_allowlist_entries,
 };
-#[cfg(unix)]
-pub(crate) use recovery::recovery_key;
 // Crate-private: `crate::admin::egress` calls them from its audited,
 // authorized writes; tests reach them through `test_support`.
 pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry};

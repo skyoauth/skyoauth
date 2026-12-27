@@ -148,6 +148,11 @@ pub(super) fn from_challenge(err: &ChallengeError) -> ErrorCode {
         ChallengeError::NotIssuable => ErrorCode::Conflict,
         // As a bootstrap's.
         ChallengeError::AlgorithmRefused => ErrorCode::InvalidRequest,
+        // `docs/proposals/recovery-hybrid-key.md`, section 7: a downgrade,
+        // or `ed25519` without the switch, is a refused key; a key or half
+        // in the history conflicts with the stored state.
+        ChallengeError::RecoveryKeyAlgorithm => ErrorCode::InvalidRequest,
+        ChallengeError::RecoveryKeyRetired => ErrorCode::Conflict,
         ChallengeError::Store(err) => from_registry(err),
     }
 }
@@ -156,9 +161,9 @@ pub(super) fn from_challenge(err: &ChallengeError) -> ErrorCode {
 /// more than "not restorable".
 pub(super) fn from_restore(err: &RestoreError) -> ErrorCode {
     match err {
-        RestoreError::NotRestorable(_) | RestoreError::RecoveryKeyUnchanged => {
-            ErrorCode::NotRestorable
-        }
+        RestoreError::NotRestorable(_)
+        | RestoreError::RecoveryKeyUnchanged
+        | RestoreError::RecoveryKeyRefused => ErrorCode::NotRestorable,
         // The transport begins every transaction at `READ COMMITTED`.
         RestoreError::UnsupportedIsolation => ErrorCode::ServerError,
         RestoreError::Store(err) => from_registry(err),

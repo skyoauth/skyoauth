@@ -85,8 +85,8 @@ fn key(value: &Value, name: &str) -> RecoveryPublicKey {
     RecoveryPublicKey::from_hex(text(value, name)).unwrap()
 }
 
-fn signature(value: &Value) -> [u8; 64] {
-    unhex(text(value, "signature")).try_into().unwrap()
+fn signature(value: &Value) -> Vec<u8> {
+    unhex(text(value, "signature"))
 }
 
 /// The member `name` of `value`, which must be present: `None` for `null`,
@@ -197,7 +197,9 @@ fn reply_of(shape: &str, values: &Value) -> Reply {
             instance_id: nullable(values, "instance_id", as_text),
             recovery_key_epoch: nullable(values, "recovery_key_epoch", as_integer),
             recovery_state_revision: nullable(values, "recovery_state_revision", as_integer),
+            recovery_key_algorithm: nullable(values, "recovery_key_algorithm", as_text),
             recovery_public_key: nullable(values, "recovery_public_key", as_hex),
+            recovery_key_identity: nullable(values, "recovery_key_identity", as_text),
             operation_state: nullable(values, "operation_state", operation_state),
             expires_at: nullable(values, "expires_at", as_integer),
             settles_at: nullable(values, "settles_at", as_integer),
@@ -649,10 +651,12 @@ fn the_golden_exchange_holds_together() {
     assert_eq!(plan.trust_anchor_ref, issue.trust_anchor_ref);
     for response in [preview, restore, replay] {
         assert_eq!(response.operation_id, issued.operation_id);
-        let key = VerifyingKey::from_bytes(bootstrap.recovery_public_key.as_bytes()).unwrap();
+        let key =
+            VerifyingKey::from_bytes(bootstrap.recovery_public_key.as_bytes().try_into().unwrap())
+                .unwrap();
         key.verify_strict(
             verified.message(),
-            &Signature::from_bytes(&response.signature),
+            &Signature::from_slice(&response.signature).unwrap(),
         )
         .unwrap();
     }
@@ -741,7 +745,9 @@ fn empty_status() -> Status {
         instance_id: None,
         recovery_key_epoch: None,
         recovery_state_revision: None,
+        recovery_key_algorithm: None,
         recovery_public_key: None,
+        recovery_key_identity: None,
         operation_state: None,
         expires_at: None,
         settles_at: None,
@@ -794,13 +800,13 @@ fn the_request_limit_is_64_kib_with_the_newline() {
         &|text| {
             Request::Preview(ResponseRequest {
                 operation_id: text,
-                signature: [7; 64],
+                signature: vec![7; 64],
             })
         },
         &|text| {
             Request::Restore(ResponseRequest {
                 operation_id: text,
-                signature: [7; 64],
+                signature: vec![7; 64],
             })
         },
         &|text| {
@@ -914,13 +920,13 @@ fn oversized_values_are_refused_before_the_line_is_built() {
     let preview = |operation_id: usize| {
         Request::Preview(ResponseRequest {
             operation_id: "o".repeat(operation_id),
-            signature: [7; 64],
+            signature: vec![7; 64],
         })
     };
     let restore = |operation_id: usize| {
         Request::Restore(ResponseRequest {
             operation_id: "o".repeat(operation_id),
-            signature: [7; 64],
+            signature: vec![7; 64],
         })
     };
     let status = |operation_id: usize, spki: usize, after: usize| {
@@ -990,7 +996,7 @@ fn request_strings_are_escaped_as_serde_json_escapes_them() {
         }),
         Request::Restore(ResponseRequest {
             operation_id: every.clone(),
-            signature: [0xff; 64],
+            signature: vec![0xff; 64],
         }),
         Request::Status(StatusRequest {
             operation_id: Some(every.clone()),
@@ -1006,6 +1012,7 @@ fn request_strings_are_escaped_as_serde_json_escapes_them() {
             ("instance_id", every.clone().into()),
             ("credential_spki", "0001feff".into()),
             ("trust_anchor_ref", every.clone().into()),
+            ("recovery_key_algorithm", "ed25519".into()),
             ("recovery_public_key", key.to_hex().into()),
         ]),
         line_of(&[
@@ -1089,7 +1096,9 @@ fn replies_with_escapes_lists_and_extremes_parse() {
         instance_id: Some(every.clone()),
         recovery_key_epoch: Some(i64::MAX),
         recovery_state_revision: Some(-1),
+        recovery_key_algorithm: Some(every.clone()),
         recovery_public_key: Some(vec![0, 0xff]),
+        recovery_key_identity: Some("\\".into()),
         operation_state: Some(OperationState::Expiring),
         expires_at: Some(0),
         settles_at: Some(i64::MAX),
@@ -1109,7 +1118,9 @@ fn replies_with_escapes_lists_and_extremes_parse() {
         ("instance_id", every.clone().into()),
         ("recovery_key_epoch", i64::MAX.into()),
         ("recovery_state_revision", (-1).into()),
+        ("recovery_key_algorithm", every.clone().into()),
         ("recovery_public_key", "00ff".into()),
+        ("recovery_key_identity", "\\".into()),
         ("operation_state", "expiring".into()),
         ("expires_at", 0.into()),
         ("settles_at", i64::MAX.into()),
@@ -1133,7 +1144,9 @@ fn replies_with_escapes_lists_and_extremes_parse() {
         ("instance_id", Value::Null),
         ("recovery_key_epoch", Value::Null),
         ("recovery_state_revision", Value::Null),
+        ("recovery_key_algorithm", Value::Null),
         ("recovery_public_key", Value::Null),
+        ("recovery_key_identity", Value::Null),
         ("operation_state", Value::Null),
         ("expires_at", Value::Null),
         ("settles_at", Value::Null),
@@ -1312,7 +1325,9 @@ fn a_reply_lists_at_most_a_page_of_revoked_ids() {
                 "instance_id",
                 "recovery_key_epoch",
                 "recovery_state_revision",
+                "recovery_key_algorithm",
                 "recovery_public_key",
+                "recovery_key_identity",
                 "operation_state",
                 "expires_at",
                 "settles_at",
@@ -1357,7 +1372,7 @@ fn debug_and_display_show_no_value() {
     .unwrap();
     let response = ResponseRequest {
         operation_id: "SENTINEL-OPERATION".into(),
-        signature: [0x5a; 64],
+        signature: vec![0x5a; 64],
     };
     let bootstrap = BootstrapRequest {
         instance_id: "SENTINEL-INSTANCE".into(),
@@ -1421,7 +1436,9 @@ fn debug_and_display_show_no_value() {
         instance_id: Some(id()),
         recovery_key_epoch: Some(1),
         recovery_state_revision: Some(1),
+        recovery_key_algorithm: Some(id()),
         recovery_public_key: Some(vec![0x5a; 32]),
+        recovery_key_identity: Some(id()),
         operation_state: Some(OperationState::Restored),
         expires_at: Some(1),
         settles_at: Some(1),

@@ -57,7 +57,8 @@ const SEED: &str = r#"
     INSERT INTO admin_identity VALUES ('adm_1', 'enabled');
     INSERT INTO admin_credential VALUES ('crd_1', 'adm_1', 'sha256:c1', 'ed25519', 'ops-ca', 'enabled', NULL);
     INSERT INTO admin_role_binding VALUES ('rb_1', 'adm_1', 'security_admin', NULL, 'enabled');
-    INSERT INTO recovery_state VALUES ('inst_1', true, '\x0a0b', 1);
+    INSERT INTO recovery_state VALUES ('inst_1', true, 'ed25519', sha256('k1'), 1);
+    INSERT INTO recovery_key_history VALUES (1, 'ed25519', sha256('k1'));
     INSERT INTO administrative_operation VALUES
         ('op_1', NULL, 'adm_1', 'tenant.update', sha256('op_1'), 1, '{}', NULL, NULL, NULL, NULL, NULL, NULL, 1, 'applied', 'evt_1'),
         ('op_2', NULL, 'adm_1', 'tenant.update', sha256('op_2'), 1, '{}', NULL, NULL, NULL, NULL, NULL, NULL, 1, 'applied', 'evt_1');

@@ -5,9 +5,10 @@
 //!
 //! In this order: the response artifact is read and checked as `preview`
 //! reads it ([`online::response_request`]: exit 3 for the file, exit 1 for
-//! its bytes, and a signature that is not 64 bytes is refused,
-//! `refused (Length)`, never padded or cut), and only then is the socket's
-//! path checked and the one request sent. The signature is never printed.
+//! its bytes, and a signature of neither length this build signs is
+//! refused, `refused (Length)`, never padded or cut), and only then is the
+//! socket's path checked and the one request sent. The signature is never
+//! printed.
 //!
 //! One request only: the reply lists at most 1000 revoked IDs with their
 //! count, and `revoked_credential_ids_complete: yes|no` says whether the

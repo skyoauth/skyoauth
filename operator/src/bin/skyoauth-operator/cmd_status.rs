@@ -28,6 +28,7 @@ use skyoauth_operator::local::{
 use crate::{
     Failure, Outcome,
     args::{self, StatusQuery},
+    input,
     online::{self, hex_or_null, integer_or_null, text_or_null},
     show::quoted,
 };
@@ -35,7 +36,9 @@ use crate::{
 /// Which reconcile the command prints the verdict of.
 enum Reconcile {
     Restore,
-    Bootstrap(BootstrapRequest),
+    /// Boxed: the request holds the recovery public key inline, up to the
+    /// pair's 2695 bytes.
+    Bootstrap(Box<BootstrapRequest>),
 }
 
 pub fn run(flags: &args::Status) -> Outcome {
@@ -88,10 +91,13 @@ fn status(flags: &args::Status) -> Result<String, Failure> {
                 instance_id: instance_id.clone(),
                 credential_spki: online::credential_spki(credential_spki)?,
                 trust_anchor_ref: trust_anchor.clone(),
-                recovery_public_key: *recovery_key,
+                recovery_public_key: input::recovery_public_key(
+                    "--recovery-key-file",
+                    recovery_key,
+                )?,
             };
             let request = StatusRequest::reconciling_bootstrap(&bootstrap);
-            (request, Some(Reconcile::Bootstrap(bootstrap)))
+            (request, Some(Reconcile::Bootstrap(Box::new(bootstrap))))
         }
     };
     let failed = |err| online::failure(Op::Status, err);
@@ -185,7 +191,9 @@ fn members(status: &Status, walked: Option<&[String]>) -> String {
          instance_id: {}\n\
          recovery_key_epoch: {}\n\
          recovery_state_revision: {}\n\
+         recovery_key_algorithm: {}\n\
          recovery_public_key: {}\n\
+         recovery_key_identity: {}\n\
          operation_state: {}\n\
          expires_at: {}\n\
          settles_at: {}\n\
@@ -198,7 +206,9 @@ fn members(status: &Status, walked: Option<&[String]>) -> String {
         text_or_null(status.instance_id.as_deref()),
         integer_or_null(status.recovery_key_epoch),
         integer_or_null(status.recovery_state_revision),
+        text_or_null(status.recovery_key_algorithm.as_deref()),
         hex_or_null(status.recovery_public_key.as_deref()),
+        text_or_null(status.recovery_key_identity.as_deref()),
         status
             .operation_state
             .map_or("null", |state| state.as_str()),

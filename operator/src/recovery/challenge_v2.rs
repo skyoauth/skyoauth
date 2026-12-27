@@ -42,6 +42,11 @@ const PLAN_MEMBERS_V2: [&str; 11] = [
 /// Two keys are equal when they are of one algorithm and their encodings
 /// are equal. `Debug` prints no byte of either key.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a RecoveryPublicKey holds a pair's encoding inline so that it stays Copy for the \
+              transport's source-compatible requests; a RecoveryKey is made one at a time"
+)]
 pub enum RecoveryKey {
     /// A raw 32-byte Ed25519 key, [`ED25519_ALGORITHM`](super::ED25519_ALGORITHM).
     Ed25519(RecoveryPublicKey),

@@ -455,13 +455,31 @@ at today's step 3 (`service/src/persistence/registry/recovery.rs`
 :204-315), dispatched by the **stored** `recovery_key_algorithm` only,
 never by the signature's length or bytes:
 
-0. The plan's `recovery_key_algorithm` and `recovery_public_key` equal
+0. The stored algorithm is one this build reads and the stored key is
+   parsed by section 2, or by the Ed25519 checks where the switch of
+   section 6 is on (a failure is `WeakKey`).
+1. The plan's `recovery_key_algorithm` and `recovery_public_key` equal
    the stored state's algorithm and key, byte for byte, as its instance
    and epoch must today (a failure is `NotBound`; revised 2026-12-19).
    The issue copies them from the row, so only a rotation between the
    issue and the restore, or a row written outside the library, fails
    this.
-1. The stored key is parsed by section 2 (a failure is `WeakKey`).
+
+   **Order revised in PR 2** (the code's order, kept at the lead's
+   review, 2026-12-27; `a_stored_key_is_parsed_before_the_plans_key_is_compared`
+   in `recovery.rs` pins it): the stored key is parsed (step 0) before
+   the plan's key is compared with it (step 1), the reverse of this
+   section's first text. Why: the stored key is the library's own row,
+   checked without reference to anything the challenge says, so a stored
+   key this build cannot use (an Ed25519 key in a build with the switch
+   off, or a row written outside the library) is reported as what it is,
+   `WeakKey`, whatever the plan names; and the comparison is then made
+   between a parsed stored key and the plan's member, never against
+   bytes that no algorithm reads. Both are `not_restorable` on the wire,
+   so only the library's reason changes. The instance, epoch and
+   revision check (`NotBound`) and the rebuild of `M`
+   (`NotLibraryEncoding`, which refuses a v1 row and a plan the v2 parser
+   refuses) still come before both.
 2. The signature is exactly 4729 bytes, encoding version `0x01`, the
    stored key's suite, length fields 4627 and 96 (a failure is
    `BadSignature`).
@@ -664,8 +682,10 @@ schema **proposed (pick)** (revised 2026-12-19):
   `recovery_key_identity`, and the foreign key
   `(recovery_key_epoch, recovery_key_identity) REFERENCES
   recovery_key_history (epoch, recovery_key_identity) DEFERRABLE
-  INITIALLY DEFERRED`: at every commit the current key is the history
-  row of its epoch, so the state and the history cannot disagree on the
+  INITIALLY DEFERRED`, served by the unique index
+  `recovery_state_current_key` on its columns (added in PR 2: every
+  foreign key's columns lead an index, `schema_registry_shape.rs`): at
+  every commit the current key is the history row of its epoch, so the state and the history cannot disagree on the
   key, its algorithm or its identity. **Order** (revised 2026-12-19):
   bootstrap inserts the state row first, exactly as today, and then the
   history row of epoch 1; a rotation updates the state, then inserts
@@ -870,7 +890,23 @@ What each build accepts:
   turns the switch back on fails the step instead of passing it
   vacuously; the CI step also checks `cargo tree -e features` of the
   harness for the feature. TEST owns the harness; where it lives is a
-  pick. After the
+  pick. **As done in PR 2** (a deviation for the lead to rule on): no
+  new crate (PR 2's brief allows none). The service's self
+  dev-dependency is now `default-features = false, features =
+  ["test-support"]`, so `cargo test -p skyoauth-service
+  --no-default-features --features test-support --test
+  ed25519_recovery_off` resolves the switch off, and an ordinary test
+  build still has it on from the package's own default. That target
+  (`service/tests/ed25519_recovery_off.rs`, compiled empty when the
+  switch is on) asserts `registry::ED25519_RECOVERY_ENABLED` is false
+  first, then the bootstrap, issue and credential cases of section 8.
+  The operator library has no `test-support` feature and the switch
+  gates only its binary, so it exports no such constant; the
+  switch-off binary is `cargo build -p skyoauth-operator
+  --no-default-features`. `tests/Cargo.toml`'s service entries are
+  unchanged (the switch stays on in the scenario builds). The isolated
+  harness above remains TEST's to add if the lead prefers it.
+  After the
   default flips off (below), the tests that still need Ed25519 turn it
   on through dev-dependency feature entries, as `test-support` is turned
   on today, and the release guard keeps it out of release resolutions.
@@ -984,6 +1020,46 @@ byte, an offset or a length.
 
 Every refusal writes nothing (the savepoint rollback, as today). The
 new variants carry no key, identity or half, like every variant today.
+
+### The two crates' challenge error classes (added in PR 2)
+
+The service's `ChallengeV2Error` (`recovery_v2.rs`) and the operator
+library's `ChallengeError` (`operator/src/recovery/challenge.rs`) refuse
+the same bytes but do not class them the same way. Neither class
+reaches the wire: the service's ends in one restore refusal, the
+operator's in the binary's `refused (<Class>)` line. The differences,
+kept on purpose:
+
+- **One enum or two.** The operator has one `ChallengeError` for v1 and
+  v2 (`Algorithm`, `RecoveryKey` and the pair variants are v2 only); the
+  service keeps `ChallengeV2Error` beside its v1 parser's error.
+- **Ordering faults.** The operator's own reader names a duplicate
+  member (`DuplicateMember`) and members out of byte-wise order
+  (`UnsortedMembers`); the service parses with `serde_json` and then
+  compares with its canonical re-encoding, so both are `NotCanonical`
+  there.
+- **Leading zero and the first token.** A number with a leading zero is
+  `Number` in the operator and `Syntax` in the service (`serde_json`
+  refuses it as a token). A `t`, `f` or `[` where a value starts is
+  `WrongType` at once in the operator, whatever follows, so a boolean
+  under an unknown member is `WrongType` there and `UnknownMember` in
+  the service, which reads the whole value first.
+- **Key refusals.** The operator splits a refused key by algorithm and
+  carries the key check's reason (`RecoveryKey(KeyError)`,
+  `RecoveryKeyPair(PairKeyError)`, and the same for the new key); the
+  service has one `RecoveryKey` and one `NewRecoveryKey`, without a
+  reason.
+- **Where they surface.** The binary prints the operator class as
+  `refused (<Class>)` (section 7, "The workstation"), its `KeyAlgorithm`
+  and `KeyMismatch` checks coming after the parse; the service turns
+  every parse failure of a stored challenge into one restore refusal,
+  `NotRestorable(NotLibraryEncoding)` and the wire's `not_restorable`,
+  so its classes reach only its own tests.
+
+`challenge.v2.json` pins both: each refusal names its `operator_error`
+and its `service_error`, and the cases where they differ are exactly
+the ordering, first-token and key cases above (34 cases at PR 1b's
+revision of the fixture).
 
 ## 8. Test plan
 
@@ -1256,6 +1332,94 @@ are TEST's. PR 2 cannot be green without changes there, so:
   the push**; the coding side does not edit a protected path.
   `tests/pg.rs` (outside the protected paths) needs only its module
   comments on the fixture names updated.
+
+**What PR 2's run found** (2026-12-27, the cutover branch against a
+PostgreSQL 16 database, every `#[ignore]` included). This replaces the
+predictions above where they differ; TEST's edits are still the rule
+above, not a code workaround.
+
+- **The `pg` target of `skyoauth-scenarios` does not compile**, from
+  these protected files only (21 errors; every other target of the
+  workspace compiles and is clean under clippy):
+  - `tests/security/a32.rs`:1822 and :2035: `RecoveryState` literals
+    lack `recovery_key_algorithm` and `recovery_key_identity` (the
+    registry's state now reads both). Edit: add
+    `recovery_key_algorithm: "ed25519".to_owned()` and
+    `recovery_key_identity: registry::recovery_key_identity(RecoveryKeyAlgorithm::Ed25519, &key)`.
+  - `tests/security/a65.rs`:4042: `InstanceBootstrap` lacks
+    `recovery_key_algorithm`. Edit: add
+    `recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519`.
+  - `tests/security/a32_local.rs`:698 and :711,
+    `tests/security/a32_binary_forged.rs`:505,
+    `tests/security/binary_local_fixture.rs`:369 and
+    `tests/harness/local_client_round_trip.rs`:359: a 64-byte array
+    assigned to `ResponseRequest.signature`, now a `Vec<u8>`. Edit:
+    `.to_vec()`.
+  - `tests/security/a32_local.rs`:785, :786, :791, :831, :835, :839 and
+    `tests/harness/local_client_round_trip.rs`:490, :653, :791, :2148,
+    :2155: `signed` and `raw_signed` (a32_local.rs:672, :708;
+    local_client_round_trip.rs:338) take the v1 `&Challenge`, and the
+    issued reply now holds the v2 `ChallengeV2`. Edit: take
+    `&ChallengeV2`, sign with `sign_challenge_v2` over
+    `ExpectationsV2`.
+  - `tests/harness/local_client_round_trip.rs`:1641 and :2185: its
+    `secrets` helper (:1108, :1238) takes `&[u8; 64]` and is given the
+    response's `Vec<u8>`. Edit: take `&[u8]`.
+- **The v1 golden wire fixture**
+  (`tests/conformance/fixtures/_wire/local_transport.v1.json`) fails 25
+  operator tests and 1 service test, because its `bootstrap` and
+  `issue_challenge` requests lack `recovery_key_algorithm` and its
+  `status` replies lack `recovery_key_algorithm` and
+  `recovery_key_identity` (the strict parser takes each member exactly
+  and in order):
+  - `operator/tests/cli/online/unix.rs`: `a_tie_restarts_the_walk_once`,
+    `a_write_cut_off_after_it_was_sent_is_exit_5`,
+    `a_write_unheard_on_both_outputs_is_exit_5`,
+    `a_write_whose_output_fails_is_exit_3`,
+    `an_out_write_that_fails_after_the_issue_is_exit_3`,
+    `an_out_write_that_fails_unheard_is_exit_5`,
+    `each_refusal_of_a_write_is_exit_1_or_5`,
+    `each_status_form_sends_its_golden_request`,
+    `each_write_sends_its_golden_request_and_prints_the_reply`,
+    `every_bootstrap_verdict_and_its_next_step`,
+    `every_restore_verdict_and_its_next_step`,
+    `every_unknown_reply_of_a_write_is_exit_5`,
+    `issue_challenge_writes_the_reply_line_verbatim`,
+    `pages_that_do_not_hold_together_are_exit_6`,
+    `status_walks_every_revoked_id_over_pages`,
+    `the_reissue_and_retry_texts_are_exact`;
+  - `operator/tests/local_exchange`:
+    `a_lost_bootstrap_on_a_policy_only_row_reconciles`,
+    `an_unbounded_total_still_exchanges`,
+    `each_golden_success_is_its_operations_success`,
+    `the_golden_exchange_through_the_client_reconciles`,
+    `the_verbatim_issue_gives_the_reply_line_as_sent`;
+  - `operator/tests/local_wire`:
+    `every_wire_fixture_file_and_case_is_covered`,
+    `golden_replies_parse_to_their_values`,
+    `golden_requests_encode_to_their_lines`,
+    `the_golden_exchange_holds_together`;
+  - `service/tests/local_transport.rs`:
+    `status_reports_the_policy_rows_instance_before_bootstrap`.
+
+  Edit: TEST adds `local_transport.v2.json` (as listed above) with the
+  new request and reply members; these tests, which are not protected,
+  then move to it in the same PR.
+- **`service/tests/ungated_writes_private.rs`**:
+  `a_build_without_test_support_exposes_no_ungated_write` (:1328)
+  asserts that the plain library is built with no feature, and the
+  default build now has `["default", "ed25519-recovery"]`. Edit: assert
+  that `test-support` is not among the features (or that the list is
+  the default one).
+- **Passed unchanged**: `service/tests/runtime_privileges.rs` (the
+  history's grants), the switch-off build
+  (`service/tests/ed25519_recovery_off.rs`, and the operator's binaries
+  built without default features), the `hermetic` scenarios, and the
+  `recovery_offline` target and `recovery_offline_db` example under
+  clippy. `tests/demo`, `recovery_challenge_fixture.rs`,
+  `recovery_signature_fixture.rs` and `local_transport_wire.rs` are in
+  the `pg` target, so they were not run; the predictions above stand for
+  them.
 
 ## 10. Departures from the format note
 

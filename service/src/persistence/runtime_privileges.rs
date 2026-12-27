@@ -263,7 +263,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 29] = [
+    const CLASSIFIED: [&str; 30] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -278,6 +278,7 @@ mod tests {
         "instance_security_policy",
         "principal",
         "principal_binding",
+        "recovery_key_history",
         "recovery_state",
         "resource_action",
         "resource_server",
@@ -391,7 +392,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 29] = [
+        let pinned: [(&str, &[&str]); 30] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -453,9 +454,16 @@ mod tests {
                     "revision",
                 ],
             ),
+            // Append-only: inserted with each key, never updated.
+            ("recovery_key_history", &[]),
             (
                 "recovery_state",
-                &["recovery_public_key", "recovery_key_epoch", "revision"],
+                &[
+                    "recovery_key_algorithm",
+                    "recovery_public_key",
+                    "recovery_key_epoch",
+                    "revision",
+                ],
             ),
             (
                 "resource_action",

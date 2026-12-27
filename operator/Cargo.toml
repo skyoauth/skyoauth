@@ -54,6 +54,19 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs
 # locked package: the lock file gains dependency edges only.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 
+[features]
+# `ed25519-recovery`: the workstation's Ed25519 recovery path
+# (docs/proposals/recovery-hybrid-key.md, section 6, "The Ed25519
+# switch"): `--seed-file`, the HEX recovery key flags, and the enrollment of
+# an Ed25519 recovery key. Without it those flags are unknown (usage, exit
+# 2) and only the pair, `mldsa87+p384`, is used. On by default in the
+# cutover; the release-time change turns the default off before the first
+# tag. `cargo build -p skyoauth-operator --no-default-features` builds the
+# switch-off binary, and `cargo test -p skyoauth-operator
+# --no-default-features` runs the tests that need it off.
+default = ["ed25519-recovery"]
+ed25519-recovery = []
+
 [dev-dependencies]
 # Reads the fixture files.
 serde_json = "1.0.154"
