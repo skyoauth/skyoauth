@@ -1006,6 +1006,9 @@ and 6). The new cases **proposed (pick)**:
 | the replacement key given is not `M`'s `new_recovery_public_key` | 1 | as today's expectation refusal |
 | the self-check of a fresh signature fails | 1 | `refused (BadSignature)` |
 | `keygen` output exists (refused before any draw), or cannot be created, written, set to its mode or synchronized (the key file is written first; files it created are removed, the public file before the key file) | 3 | as `--out` today |
+| `keygen`: the provider generates no key, or the key fails its self-test (no file is created) | 1 | `keygen: the key cannot be generated`, `keygen: the generated key fails its self-test` |
+| `keygen`: both files complete, and neither standard output nor standard error can be written | 5 | none can be shown |
+| `keygen` killed by a signal (`SIGXFSZ`): nothing is removed, so the key file and a partial public file may be left | none | the help says to remove both |
 | public key file (`--recovery-key-file`, `--new-recovery-key-file`) not of section 1, or its key not of section 2 | 1 | `refused (PublicKey)` |
 | `verify-response`: any malformed or failing pair signature | 1 | `refused (BadSignature)` |
 | `verify-challenge`, `sign`: a v1 challenge on a hybrid-aware build | 1 | `refused (Version)` |

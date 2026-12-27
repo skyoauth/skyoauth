@@ -90,9 +90,21 @@ this is what it changes in the commands here.
 - **Challenges of the format v1** are refused (`refused (Version)`).
 - **Exit codes** keep their meanings below, with the cases of
   [section 7](recovery-hybrid-key.md#7-failures-and-exit-codes). `keygen`:
-  0 both files are written; 2 a flag is missing or unknown; 3 an output
+  0 both files are written; 1 the key cannot be generated or fails its
+  self-test (no file is created); 2 a flag is missing or unknown; 3 an output
   exists or cannot be created, written, given its mode or synchronized, or
-  the identity cannot be printed (the files are then complete).
+  the identity cannot be printed (the files are then complete); 5 both files
+  are complete and neither standard output nor standard error can be written.
+- **A killed `keygen`** removes nothing: under a file-size limit
+  (`ulimit -f`), `SIGXFSZ` may kill it, as it may kill `sign`, and it may
+  leave the key file and a partial public key file. Remove both and run it
+  again.
+- **Handling the key file.** Run `keygen` as the user who will sign with it.
+  The secret is wiped from memory as a best effort only (swap, a core dump
+  or a hibernation image are not covered). No access control list is set or
+  read: on macOS an ACL inherited from the `--out` directory can let others
+  read the key file whatever its mode shows, so remove the directory's ACLs
+  first.
 
 ## Commands
 

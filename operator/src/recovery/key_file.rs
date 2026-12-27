@@ -132,7 +132,9 @@ pub fn parse_key_file(bytes: &[u8]) -> Result<PairSigner, KeyTextError> {
 /// files and its identity. The key file's text is the secret, wiped on
 /// drop.
 pub struct GeneratedKey {
-    key_file: Zeroizing<[u8; KEY_FILE_LENGTH]>,
+    /// Boxed before a secret byte is in it, so that moving this value moves
+    /// no copy of the secret.
+    key_file: Box<Zeroizing<[u8; KEY_FILE_LENGTH]>>,
     public_file: String,
     identity: String,
 }
@@ -204,7 +206,7 @@ pub fn generate_key() -> Result<GeneratedKey, KeygenError> {
     if scalar.as_ref().len() != P384_SCALAR_LENGTH {
         return Err(KeygenError::Provider);
     }
-    let mut key_file = Zeroizing::new([b'\n'; KEY_FILE_LENGTH]);
+    let mut key_file = Box::new(Zeroizing::new([b'\n'; KEY_FILE_LENGTH]));
     key_file[..KEY_FILE_HEADER.len()].copy_from_slice(KEY_FILE_HEADER.as_bytes());
     encode_hex_into(&seed[..], &mut key_file[SEED_AT..SEED_END]);
     encode_hex_into(scalar.as_ref(), &mut key_file[SCALAR_AT..SCALAR_END]);

@@ -555,7 +555,21 @@ public key file (mode 0644), and prints the key's recovery identity. Neither
 file may exist (exit 3, before anything is drawn); a file that cannot be
 created, written or synchronized is exit 3 too, and then neither file is
 left, unless the message says that one could not be removed. The key file is
-complete before the public key file is created. Keep the key file offline.
+complete before the public key file is created. A key that cannot be
+generated, or fails its self-test, is exit 1, and no file is created. When
+both files are complete and neither standard output nor standard error can
+be written, the exit code is 5.
+
+A run that is killed (a signal, such as SIGXFSZ under a file-size limit,
+ulimit -f) removes nothing: it may leave the key file, and a partial public
+key file. Remove both and run keygen again.
+
+Run keygen as the user who will sign with the key file, and keep that file
+offline. keygen wipes the secret from its memory as a best effort only:
+copies the system makes (swap, a core dump, a hibernation image) are not
+covered. No access control list is set or read: on macOS an ACL inherited
+from the --out directory can let others read the key file whatever its mode
+shows, so remove the ACLs of that directory first.
 
 ",
     offline_help!(),
@@ -1760,7 +1774,8 @@ server, tenant assignment, action, checker, tenant, principal or service
 write: applied; an operator disable or a credential revocation: applied,
 or already so after stale_revision),
 or the help was printed; 1 refused
-(sign: also a seed file of at most 128 bytes that is not a seed; online:
+(keygen: the key cannot be generated or fails its self-test;
+sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
 anything is sent); 2 usage error; 3 a file, the clock or the output could
@@ -1791,6 +1806,8 @@ or service write: the write was not sent; a service grant write: the
 same), or the reply of
 preview, status, remote status or a remote read cannot be believed; the
 same command may be run again.
+For keygen, 5 means that both files are complete, but neither standard
+output nor standard error can be written.
 "
 );
 
