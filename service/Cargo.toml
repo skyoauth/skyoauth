@@ -33,6 +33,15 @@ getrandom = { version = "0.4.3", default-features = false }
 # Ed25519 verification of the recovery response (`verify_strict`),
 # `persistence::registry::recovery`.
 ed25519-dalek = { version = "3.0.0", default-features = false }
+# The hybrid recovery pair, ML-DSA-87 and ECDSA P-384
+# (docs/proposals/recovery-hybrid-key.md, T13.11 PR 1a; the direct
+# dependency approved by the lead, 2026-12-19): the pair's key parse, its
+# verifier and the SHA-384 of its identity,
+# `persistence::registry::recovery_pair`. The version `rustls` already
+# locks, exactly; without the default features (`ring-io` and
+# `ring-sig-verify` would bring `untrusted` 0.7.1). No new locked package:
+# the lock file gains dependency edges only.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # Exact pin: persistence::migrate calls the `#[doc(hidden)]` `Migrator::run_direct`.
 # `json` decodes and binds the registry's jsonb columns.
 # `tls-rustls-aws-lc-rs`, never `tls-rustls`: that alias means the `ring`

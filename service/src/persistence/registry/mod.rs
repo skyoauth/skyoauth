@@ -42,6 +42,12 @@
 //! ([`get_recovery_state`] reads the key and its epoch;
 //! [`preview_recovery_response`] checks a response without writing; design
 //! section 7.2; T13.5; see its module for the flow and what is signed).
+//! [`PairPublicKey`], [`verify_pair_signature`] and
+//! [`recovery_key_identity`] are the primitives of the hybrid recovery
+//! key, ML-DSA-87 and ECDSA P-384 (T13.11; PR 1a of
+//! `docs/proposals/recovery-hybrid-key.md`), which nothing uses yet: its
+//! public encoding, its signature encoding and verifier, and the recovery
+//! identity of either algorithm.
 //! `insert_administrative_operation` and the functions beside it are the
 //! unwired registry floor of the second-approver flow: the operation rows
 //! of a pending gated write, an approval and a revocation, the policy row
@@ -474,6 +480,7 @@ mod operation;
 mod operator;
 mod predicate;
 mod recovery;
+mod recovery_pair;
 mod selection;
 mod tenant;
 // Off in a normal build: for tests only, the bare registry trust writers
@@ -621,6 +628,13 @@ pub use recovery::{
     RevokedPage, SignedRecoveryResponse, StatusError, StatusQuery, get_recovery_state,
     issue_recovery_challenge, preview_recovery_response, read_recovery_status, restore_operator,
     restore_operator_with_flagged_event, revoked_by_restoration,
+};
+pub use recovery_pair::{
+    ED25519_ALGORITHM, MLDSA87_PUBLIC_KEY_LENGTH, MLDSA87_SIGNATURE_LENGTH, P384_POINT_LENGTH,
+    P384_SIGNATURE_LENGTH, PAIR_ALGORITHM, PAIR_ENCODING_VERSION, PAIR_PUBLIC_KEY_LENGTH,
+    PAIR_SIGNATURE_LENGTH, PAIR_SUITE, PairKeyError, PairPublicKey, PairVerifyError,
+    RECOVERY_IDENTITY_LENGTH, RECOVERY_IDENTITY_PREFIX, RecoveryKeyAlgorithm,
+    recovery_key_identity, verify_pair_signature,
 };
 pub use selection::{Selection, SelectionError, select_grant};
 pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
