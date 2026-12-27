@@ -373,6 +373,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 10:20: #558 merged (fcfe581). #559 (G2) in CI; G1 signed off at 3fd8ebf, PR pending; TEST trying first gate-verdict dispatch. Then: egress listener test (TEST), T13.11 cutover, gate PR.
 - 12-27 11:05: first Gate verdict dispatch (run 52098902694, commit fcfe581) exit 0: M1a 19/19 passed. Not yet the gate: #559, #560, egress listener test first, then name the merge-base and gate PR (changes gates_passed). Cutover PR after that must re-stamp A32/A64 if rows change.
 - 12-27 12:20: #559 #561 #560 merged (fd36fc2 = M1a gate merge-base; TEST runs verdict then opens gate PR). Cutover on side branch claude/recovery-cutover (no PR); TEST edits protected files for lead sign-off.
+- 12-27 14:11: **GATE M1a PASSED AND DECLARED** (#562 → b60fb1c; verdict run 52112262358 on fd36fc2, 19/19). Now: T13.11 PR 2 (claude/recovery-cutover + -tests, lead-signed tests at cca9e10; fixes in progress; A32 row/a32_pair + re-stamp M1a next), then PR; M1b/M2 planning.
 
 ## Environment facts
 
