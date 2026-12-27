@@ -2,9 +2,10 @@
 //! PR 4a: `remote egress-allowlist list` and `get`), run as a process.
 //!
 //! Portable: their usage errors (exit 2, before any file is read): `--entry`
-//! required by the get, `--after` and `--entry` checked as path values
-//! (either form), each flag of another read refused (`--tenant` and
-//! `--limit` among them), each ID once, no other command; and the help.
+//! required by the get, `--after`, the list's `--tenant` (T11.2, the
+//! tenant view) and `--entry` checked as path values (either form), each
+//! flag of another read refused (`--limit` among them, and `--tenant` on
+//! the get), each ID once, no other command; and the help.
 //! Unix: against `exchange`'s in-process TLS server, the request's exact
 //! path (`after` alone as its query, never a `limit`), the shared
 //! fixture's entry and page printed (`--json` too, the destination as
@@ -22,8 +23,9 @@ const FAMILY: &str = "egress-allowlist";
 // Mutants: `--entry` made optional; `PathValue::parse` not called for
 // `--entry` or `--after` (a bad ID taken), or its bound of 128 bytes off by
 // one; the `--flag=VALUE` form refused; a flag of another read taken (a
-// `--tenant` or a `--limit` among them, `--after` on the get, `--entry` on
-// the list); the "more than once" check dropped; a write command taken.
+// `--limit` among them, `--tenant` or `--after` on the get, `--entry` on
+// the list); the list's `--tenant` refused or not checked as a path value;
+// the "more than once" check dropped; a write command taken.
 #[test]
 fn an_egress_read_takes_its_own_flags_each_once() {
     assert_eq!(
@@ -40,7 +42,15 @@ fn an_egress_read_takes_its_own_flags_each_once() {
     );
     let long = "a".repeat(128);
     let too_long = "a".repeat(129);
-    for (command, flag) in [("list", "--after"), ("get", "--entry")] {
+    assert_eq!(
+        remote(&unread(FAMILY, "list", &["--tenant", "ten_a"]), &[]),
+        parsed(FAMILY, "list")
+    );
+    for (command, flag) in [
+        ("list", "--after"),
+        ("list", "--tenant"),
+        ("get", "--entry"),
+    ] {
         for value in [long.as_str(), "egr_1", "-x", "a--"] {
             assert_eq!(
                 remote(&unread(FAMILY, command, &[flag, value]), &[]),
@@ -80,7 +90,7 @@ fn an_egress_read_takes_its_own_flags_each_once() {
         let others: &[&str] = if command == "get" {
             &["--after", "--tenant", "--limit", "--source", "--version"]
         } else {
-            &["--entry", "--tenant", "--limit", "--operation", "--keyset"]
+            &["--entry", "--limit", "--operation", "--keyset"]
         };
         for other in others {
             let mut more = own.to_vec();
@@ -128,9 +138,12 @@ fn the_help_shows_the_egress_reads() {
     let help = remote(&["--help"], &[]);
     assert_eq!(help.code, 0);
     for text in [
-        "skyoauth-operator remote egress-allowlist list CONN [--after ID] (Unix only)",
+        "skyoauth-operator remote egress-allowlist list CONN [--tenant ID]\n      \
+         [--after ID]                                                 (Unix only)",
         "skyoauth-operator remote egress-allowlist get CONN --entry ID    (Unix only)",
-        "remote egress-allowlist\nreads the instance's egress allowlist (no --tenant)",
+        "remote egress-allowlist\nreads the instance's egress allowlist, each entry's id",
+        "list with --tenant reads the tenant's view of the\nsame entries instead",
+        "with no revision, and get\ntakes no --tenant",
         "--keyset, --version, --entry,\n--operator, --credential, --binding and --after are IDs: 1 to 128",
         "an entry's\nexact_destination at most 2048 bytes",
     ] {
@@ -287,6 +300,82 @@ mod unix {
             shown["exact_destination"],
             "https://jwks.example/k\u{e9}ys?a=\"b\"&c=\\d"
         );
+    }
+
+    /// The shared tenant view page's text lines: the shared page's without
+    /// the revisions.
+    const VIEW_TEXT: &str = "egress_allowlist: 2\n\
+        egress_allowlist[0].id: \"egr_1\"\n\
+        egress_allowlist[0].purpose: \"oidc_discovery\"\n\
+        egress_allowlist[0].exact_destination: \
+        \"https://issuer.example/.well-known/openid-configuration\"\n\
+        egress_allowlist[0].status: \"disabled\"\n\
+        egress_allowlist[1].id: \"egr_2\"\n\
+        egress_allowlist[1].purpose: \"token_review\"\n\
+        egress_allowlist[1].exact_destination: \
+        \"https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews\"\n\
+        egress_allowlist[1].status: \"enabled\"\n\
+        next: \"egr_2\"\nresult: ok\n";
+
+    // Mutants: `--tenant` ignored (the instance's path sent, or the
+    // instance page's shape read); the tenant's path wrong (another family,
+    // the tenant dropped); `after` not sent; the view's page taken without
+    // `--tenant`, or the instance's page with it; a refusal not exit 1.
+    #[test]
+    fn the_tenant_view_is_read_on_the_tenants_path() {
+        let view = shared("tenant_egress_page");
+        let tenant = ["--tenant", "ten_a"];
+        let (run, seen, host) = ask_read(FAMILY, "list", &tenant, response("200 OK", &view), &[]);
+        assert_eq!(run, ok(VIEW_TEXT.to_owned()));
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/tenants/ten_a/egress-allowlist")
+        );
+        assert!(!seen.requests.concat().windows(5).any(|w| w == b"limit"));
+        let (run, seen, host) = ask_read(
+            FAMILY,
+            "list",
+            &["--tenant=ten_a", "--after", "egr_0", "--json"],
+            response("200 OK", &view),
+            &[],
+        );
+        assert_eq!(run, json_ok(&view));
+        assert_eq!(
+            seen.requests[1],
+            request(
+                &host,
+                "/admin/v1/tenants/ten_a/egress-allowlist?after=egr_0"
+            )
+        );
+
+        // Each page is read with its own route's shape only.
+        let instance = shared("egress_page");
+        let (run, _, _) = ask_read(
+            FAMILY,
+            "list",
+            &tenant,
+            response("200 OK", &instance),
+            &["egr_"],
+        );
+        assert_eq!(run, unchanged("list"));
+        let (run, _, _) = ask_read(FAMILY, "list", &[], response("200 OK", &view), &["egr_"]);
+        assert_eq!(run, unchanged("list"));
+
+        for (status, code) in [
+            ("403 Forbidden", "forbidden"),
+            ("401 Unauthorized", "unauthenticated"),
+        ] {
+            let error = response(status, &format!("{{\"error\":\"{code}\"}}"));
+            let (run, _, _) = ask_read(FAMILY, "list", &tenant, error, &["ten_a"]);
+            assert_eq!(
+                run,
+                failed(
+                    1,
+                    &format!("remote egress-allowlist list: refused by the server: {code}")
+                ),
+                "{code}"
+            );
+        }
     }
 
     /// The exit 6 of `command`'s shape failure.

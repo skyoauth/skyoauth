@@ -223,7 +223,8 @@ Usage:
   skyoauth-operator remote instance-security-policy update CONN
       --widening-second-approver true|false --expected-revision N
       [--acknowledge-widening]                                     (Unix only)
-  skyoauth-operator remote egress-allowlist list CONN [--after ID] (Unix only)
+  skyoauth-operator remote egress-allowlist list CONN [--tenant ID]
+      [--after ID]                                                 (Unix only)
   skyoauth-operator remote egress-allowlist get CONN --entry ID    (Unix only)
   skyoauth-operator remote egress-allowlist create CONN
       --purpose oidc_discovery|jwks|token_review
@@ -567,9 +568,12 @@ status and revision, and get takes its ID as --keyset (an ID as --after
 is); remote keyset-versions reads the versions of a tenant's keyset
 (--tenant and --keyset required), each version's fingerprint, window,
 status, provenance and revision, never its keys; remote egress-allowlist
-reads the instance's egress allowlist (no --tenant), each entry's id,
-purpose, exact_destination (as received), status and revision, and get
-takes the entry's ID as --entry; remote operators reads the instance's
+reads the instance's egress allowlist, each entry's id, purpose,
+exact_destination (as received), status and revision, and get takes the
+entry's ID as --entry; list with --tenant reads the tenant's view of the
+same entries instead (a tenant trust_admin's or auditor's), each entry's
+id, purpose, exact_destination and status, with no revision, and get
+takes no --tenant; remote operators reads the instance's
 operators (no --tenant), each one's id, status and created_at, and get
 takes its ID as --operator; remote credentials reads the credentials of
 --operator (required), a list each one's id, admin_id, status and
@@ -2007,8 +2011,12 @@ pub enum Read {
     /// `remote instance-security-policy get`: the instance's policy.
     Policy,
     /// `remote egress-allowlist list`: the instance's egress allowlist
-    /// entries, the page after `--after`.
-    EgressEntries { after: Option<PathValue> },
+    /// entries, or with `--tenant` the tenant's view of them, the page
+    /// after `--after`.
+    EgressEntries {
+        tenant: Option<PathValue>,
+        after: Option<PathValue>,
+    },
     /// `remote egress-allowlist get`: the entry `--entry`.
     EgressEntry { entry: PathValue },
     /// `remote operators list`: the instance's operators, the page after
@@ -3530,7 +3538,7 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (KEYSET_VERSIONS, Some(LIST)) => ("remote keyset-versions list", &[TENANT, KEYSET, AFTER]),
         (KEYSET_VERSIONS, Some(GET)) => ("remote keyset-versions get", &[TENANT, KEYSET, VERSION]),
         (INSTANCE_SECURITY_POLICY, Some(GET)) => ("remote instance-security-policy get", &[]),
-        (EGRESS_ALLOWLIST, Some(LIST)) => ("remote egress-allowlist list", &[AFTER]),
+        (EGRESS_ALLOWLIST, Some(LIST)) => ("remote egress-allowlist list", &[TENANT, AFTER]),
         (EGRESS_ALLOWLIST, Some(GET)) => ("remote egress-allowlist get", &[ENTRY]),
         (OPERATORS, Some(LIST)) => ("remote operators list", &[AFTER]),
         (OPERATORS, Some(GET)) => ("remote operators get", &[OPERATOR]),
@@ -3602,6 +3610,7 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         },
         (INSTANCE_SECURITY_POLICY, _) => Read::Policy,
         (EGRESS_ALLOWLIST, true) => Read::EgressEntries {
+            tenant: given.path_value(TENANT)?,
             after: given.path_value(AFTER)?,
         },
         (EGRESS_ALLOWLIST, false) => Read::EgressEntry {

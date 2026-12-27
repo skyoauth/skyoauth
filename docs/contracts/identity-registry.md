@@ -1155,7 +1155,9 @@ Other allowlists in the registry, each with the rule its source states:
 - **IR-152** `EgressAllowlistEntry` records are instance-global and owned by
   instance `security_admin`; tenant operators only choose from them and read
   them through a read-only tenant view that lists every entry, an accepted
-  v0.1 property (public-api §7.1). `purpose` is `oidc_discovery`, `jwks` or
+  v0.1 property (public-api §7.1; served since T11.2, `GET
+  /admin/v1/tenants/{tenant}/egress-allowlist`, to the tenant's
+  `trust_admin` or `auditor`). `purpose` is `oidc_discovery`, `jwks` or
   `token_review`; `exact_destination` is an exact URL (scheme, host, port and
   path); (`purpose`, `exact_destination`) MUST be unique, and both are
   immutable: a PATCH changes only `status`, and entries are not deleted.

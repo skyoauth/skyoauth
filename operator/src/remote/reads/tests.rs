@@ -970,6 +970,76 @@ fn an_egress_allowlist_page_advances_and_ends_at_next() {
     }
 }
 
+/// The tenant view's page after `after`, read from `body`: its length.
+fn read_view(body: &str, after: Option<&str>) -> Result<usize, RemoteError> {
+    Page::tenant_egress_allowlist(body.as_bytes(), after.map(id).as_ref())
+        .map(|page| page.objects().len())
+}
+
+/// The tenant view's page: `egress_allowlist` then `next`, each element an
+/// entry's four members without `revision` (an instance entry, or one that
+/// names a tenant, refused), with the instance page's rule (its IDs
+/// strictly increasing, each above `--after`; `next` `null` or the last
+/// element's ID).
+// Mutants: the instance entry's shape taken (a `revision` taken, or
+// required); an extra member taken; the members' order not checked; the
+// paging rule dropped.
+#[test]
+fn a_tenant_egress_allowlist_page_is_the_view_without_revisions() {
+    let view = |id: &str| {
+        format!(
+            r#"{{"id":"{id}","purpose":"token_review","exact_destination":"https://k.example/r","status":"disabled"}}"#
+        )
+    };
+    let page = |objects: &[String], next: &str| {
+        format!(
+            r#"{{"egress_allowlist":[{}],"next":{next}}}"#,
+            objects.join(",")
+        )
+    };
+    let two = [view("egr_1"), view("egr_2")];
+    let read = Page::tenant_egress_allowlist(page(&two, r#""egr_2""#).as_bytes(), None).unwrap();
+    assert_eq!(read.name(), "egress_allowlist");
+    assert_eq!(read.objects().len(), 2);
+    assert_eq!(read.next().map(PathValue::as_str), Some("egr_2"));
+    assert_eq!(read.objects()[0].members().len(), 4);
+    for (body, after, length) in [
+        (page(&two, "null"), None, 2),
+        (page(&two[1..], "null"), Some("egr_1"), 1),
+        (page(&[], "null"), None, 0),
+    ] {
+        assert_eq!(read_view(&body, after), Ok(length), "{body} {after:?}");
+    }
+    let good = view("egr_1");
+    for (body, after) in [
+        // The instance's entry, with its revision.
+        (page(&[entry("egr_1", "https://a.example/")], "null"), None),
+        // Another member, or the members out of order.
+        (
+            page(&[good.replacen('}', r#","tenant_id":"ten_a"}"#, 1)], "null"),
+            None,
+        ),
+        (
+            page(
+                &[good
+                    .replacen(r#""purpose":"token_review","#, "", 1)
+                    .replacen('}', r#","purpose":"token_review"}"#, 1)],
+                "null",
+            ),
+            None,
+        ),
+        (page(&[good.replacen("disabled", "off", 1)], "null"), None),
+        // The paging rule.
+        (page(&two, r#""egr_1""#), None),
+        (page(&two, "null"), Some("egr_2")),
+        (page(&[view("egr_2"), view("egr_1")], "null"), None),
+    ] {
+        assert_eq!(read_view(&body, after), Err(SHAPE), "{body} {after:?}");
+    }
+    // The instance page's reader refuses the view's elements.
+    assert_eq!(read_entries(&page(&two, "null"), None), Err(SHAPE));
+}
+
 /// The earliest stored time and one before it, the latest and one after
 /// it (`service/migrations/0007_registry_shape.sql` l.99-107).
 const EARLIEST: &str = "-210866803200000000";

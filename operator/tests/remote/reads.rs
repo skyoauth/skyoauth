@@ -183,6 +183,14 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::egress_allowlist_entry(&id("egr_1")),
             "/admin/v1/egress-allowlist/egr_1",
         ),
+        (
+            Request::tenant_egress_allowlist_list(&tenant, None),
+            "/admin/v1/tenants/ten_a/egress-allowlist",
+        ),
+        (
+            Request::tenant_egress_allowlist_list(&tenant, Some(&id("egr_9"))),
+            "/admin/v1/tenants/ten_a/egress-allowlist?after=egr_9",
+        ),
         (Request::operators_list(None), "/admin/v1/operators"),
         (
             Request::operators_list(Some(&id("adm_9"))),
@@ -432,6 +440,7 @@ fn a_body_over_its_cap_is_refused() {
         Request::keyset_version(&tenant, &id("kset_1"), &id("kver_1")),
         Request::egress_allowlist_list(None),
         Request::egress_allowlist_entry(&id("egr_1")),
+        Request::tenant_egress_allowlist_list(&tenant, None),
         Request::operators_list(None),
         Request::operator(&id("adm_1")),
         Request::credentials_list(&id("adm_1"), None),
@@ -803,6 +812,30 @@ fn the_services_egress_bodies_are_read() {
     // Past its first entry, the page repeats the cursor's.
     assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_1"))).is_err());
     assert!(Page::egress_allowlist(body.as_bytes(), Some(&id("egr_0"))).is_ok());
+    // The instance page is not the tenant view's.
+    assert!(Page::tenant_egress_allowlist(body.as_bytes(), None).is_err());
+
+    // The tenant view: the same entries without their revisions.
+    let body = shared_body("tenant_egress_page");
+    let run = read(
+        &Request::tenant_egress_allowlist_list(&id("ten_a"), None),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let page = Page::tenant_egress_allowlist(received.as_bytes(), None).unwrap();
+    assert_eq!(page.name(), "egress_allowlist");
+    assert_eq!(page.objects().len(), 2);
+    assert_eq!(page.next().map(PathValue::as_str), Some("egr_2"));
+    assert_eq!(
+        page.objects()[0]
+            .members()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "purpose", "exact_destination", "status"]
+    );
+    assert_eq!(*member(&page.objects()[1], "status"), text("enabled"));
+    assert!(Page::egress_allowlist(body.as_bytes(), None).is_err());
 }
 
 /// The shared body `name`, received as the answer to `request`.

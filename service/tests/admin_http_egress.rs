@@ -2,7 +2,8 @@
 //! database, driven with `tower::ServiceExt::oneshot` through the tests'
 //! fake acceptor (`admin_http::test_support::with_admin_peer`): the page of
 //! entries (`next` included) and the read of one (404 for an entry that
-//! does not exist); the create, applied at once (201, the gate off or
+//! does not exist); the tenant view of the entries, a tenant `trust_admin`'s
+//! or `auditor`'s; the create, applied at once (201, the gate off or
 //! `single_actor_mode`) or pending under the gate (202) and then approved
 //! by another instance `security_admin` (200); the enable, applied (200)
 //! or pending (202) and approved; the disable, never gated (200); a stale
@@ -554,6 +555,147 @@ async fn the_list_pages_and_the_single_read_answers_the_entry() {
     }
     let answer = get(&router, KEY_SEC1, &entry_uri("egr%00disc")).await;
     assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// The tenant view of `tenant`'s path.
+fn view_uri(tenant: &str) -> String {
+    format!("/admin/v1/tenants/{tenant}/egress-allowlist")
+}
+
+/// The entry `id` as the tenant view lists it: the instance view's members
+/// without `revision`.
+fn view(id: &str, purpose: &str, destination: &str, status: &str) -> Value {
+    json!({
+        "id": id, "purpose": purpose, "exact_destination": destination, "status": status,
+    })
+}
+
+/// The tenant view (`GET /admin/v1/tenants/{tenant}/egress-allowlist`):
+/// every instance entry, disabled ones included, by ID, each with exactly
+/// `id`, `purpose`, `exact_destination` and `status` (the instance list's
+/// element without its `revision`), paged as the instance list (`next` the
+/// last ID of a full page), the same on any path its reader may read; for
+/// the tenant's `trust_admin` or `auditor` only, a binding on a disabled
+/// tenant counting: an instance `security_admin` or `auditor`, a tenant's
+/// `client_admin`, a `trust_admin` of another tenant (on that tenant's
+/// path or on a tenant that does not exist) and a disabled binding are 403,
+/// a credential that authenticates no one 401; a bad query or a NUL in the
+/// path is 400. No read writes anything.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_tenant_view_lists_every_entry_to_the_tenants_trust_admin_and_auditor() {
+    let (db, pool) = seeded().await;
+    sqlx::query(
+        "INSERT INTO tenant (id, name, secret_namespace, status) \
+         VALUES ('ten_b', 'Tenant B', 'ns_b', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let on = "enabled";
+    // `ten_a`'s auditor and client_admin, `ten_b`'s trust_admin.
+    let tenant_auditor = "spki-sha256:tenant-auditor";
+    let client_admin = "spki-sha256:client-admin";
+    let other_trust = "spki-sha256:other-trust";
+    for (admin, key, role, tenant) in [
+        ("adm_taud", tenant_auditor, "auditor", "ten_a"),
+        ("adm_client", client_admin, "client_admin", "ten_a"),
+        ("adm_trust_b", other_trust, "trust_admin", "ten_b"),
+    ] {
+        insert_operator(&pool, (admin, key, on), (role, Some(tenant))).await;
+    }
+    let router = router(&pool);
+    let before = snapshot(&pool).await;
+
+    let views = [
+        view("egr_disc", "oidc_discovery", DISCOVERY, "enabled"),
+        view("egr_off", "jwks", OFF_JWKS, "disabled"),
+        view("egr_tr", "token_review", REVIEW, "enabled"),
+    ];
+    let all = json!({"egress_allowlist": views.clone(), "next": null});
+    let ten_a = view_uri("ten_a");
+    for key in [KEY_TRUST, tenant_auditor] {
+        let answer = get(&router, key, &ten_a).await;
+        assert_status(&answer, StatusCode::OK);
+        assert_eq!(answer.body, all);
+    }
+    let answer = get(&router, other_trust, &view_uri("ten_b")).await;
+    assert_status(&answer, StatusCode::OK);
+    assert_eq!(answer.body, all);
+    // Each element is the instance list's without its revision.
+    let instance = get(&router, KEY_SEC1, ENTRIES).await;
+    let mut stripped = instance.body["egress_allowlist"].clone();
+    for element in stripped.as_array_mut().unwrap() {
+        element.as_object_mut().unwrap().remove("revision");
+    }
+    assert_eq!(stripped, all["egress_allowlist"]);
+
+    // Paged as the instance list: the full page names its last ID.
+    for (query, ids, next) in [
+        ("limit=2", vec!["egr_disc", "egr_off"], json!("egr_off")),
+        ("limit=2&after=egr_off", vec!["egr_tr"], Value::Null),
+        ("limit=3&after=egr_tr", vec![], Value::Null),
+        ("limit=1&after=egr_disc", vec!["egr_off"], json!("egr_off")),
+    ] {
+        let answer = get(&router, tenant_auditor, &format!("{ten_a}?{query}")).await;
+        assert_status(&answer, StatusCode::OK);
+        assert_eq!(members(&answer.body), names(&["egress_allowlist", "next"]));
+        let listed: Vec<&str> = answer.body["egress_allowlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|element| element["id"].as_str().unwrap())
+            .collect();
+        assert_eq!((listed, &answer.body["next"]), (ids, &next), "{query}");
+    }
+
+    // A disabled tenant's roles still read it.
+    sqlx::query(
+        "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for key in [KEY_TRUST, tenant_auditor] {
+        let answer = get(&router, key, &ten_a).await;
+        assert_status(&answer, StatusCode::OK);
+        assert_eq!(answer.body, all);
+    }
+
+    for (key, uri) in [
+        (KEY_SEC1, ten_a.clone()),
+        (KEY_AUD, ten_a.clone()),
+        (client_admin, ten_a.clone()),
+        (other_trust, ten_a.clone()),
+        (KEY_TRUST, view_uri("ten_b")),
+        (KEY_TRUST, view_uri("ten_none")),
+    ] {
+        let answer = get(&router, key, &uri).await;
+        assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+    }
+    for key in [None, Some(KEY_UNKNOWN), Some(KEY_OFF)] {
+        let answer = send(&router, key, Method::GET, &ten_a, "").await;
+        assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    for query in ["limit=x", "limit=-1", "after=a%00b", "x=1"] {
+        let answer = get(&router, KEY_TRUST, &format!("{ten_a}?{query}")).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let answer = get(&router, KEY_TRUST, &view_uri("ten%00a")).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+
+    // A disabled binding does not count.
+    sqlx::query(
+        "UPDATE admin_role_binding SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'rb_adm_trust'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let answer = get(&router, KEY_TRUST, &ten_a).await;
+    assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }

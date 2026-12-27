@@ -3271,7 +3271,9 @@ proposal's picks are listed there under "D6b as implemented".
 - Runners serialize on a session-level `pg_advisory_lock`. It needs a direct
   connection: through a transaction-pooling proxy such as PgBouncer in
   transaction mode the lock and the migration can land on different server
-  sessions. The lock wait has no timeout; adding one is a follow-up.
+  sessions. The migration session and the grants transaction set
+  `lock_timeout` to 60 seconds, so no lock wait of a `migrate` run is
+  unbounded.
 
 ## Follow-ups
 

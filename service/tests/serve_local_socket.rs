@@ -45,6 +45,7 @@ use common::TestDb;
 use ed25519_dalek::{Signer as _, SigningKey};
 use runtime_server::{
     RuntimeDb, Server, all_output, login_url, server_command, spawn_until_listening,
+    without_sink_alert,
 };
 use serde_json::{Value, json};
 use skyoauth_service::persistence::PgPool;
@@ -325,7 +326,7 @@ async fn the_server_serves_its_socket_as_the_runtime_role() {
     assert_eq!(status["recovery_key_epoch"], 2, "{status}");
 
     let text = stop(server, &lines);
-    assert!(!text.contains(" WARN "), "{text}");
+    assert!(!without_sink_alert(&text).contains(" WARN "), "{text}");
     assert!(!text.contains(&runtime.password), "{text}");
     runtime.drop().await;
 }
@@ -355,6 +356,72 @@ async fn bootstrap_stays_closed_across_a_restart() {
     assert_eq!(status["recovery_key_epoch"], 1, "{status}");
     assert_eq!(status["recovery_state_revision"], 1, "{status}");
     stop(server, &lines);
+    runtime.drop().await;
+}
+
+/// A committed bootstrap and a committed restore each raise one
+/// warning-level alert (T13.5), with no key and no signature; a refused
+/// request raises none.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_bootstrap_and_a_restore_each_raise_one_alert() {
+    let runtime = RuntimeDb::create().await;
+    let dir = TempDir::new();
+    let path = dir.socket();
+    // The alerts follow `listening`, after which `spawn_until_listening`
+    // stops reading, so this server writes its log to a file.
+    let log = path.with_extension("log");
+    let mut logging = command(&runtime.url, &path);
+    logging.stdout(fs::File::create(&log).unwrap());
+    let mut server = Server::spawn(logging);
+    let started = Instant::now();
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .any(|line| line.contains("listening") && !line.contains("admin listener"))
+    {
+        assert!(server.try_wait().unwrap().is_none(), "the server exited");
+        assert!(started.elapsed() < EXIT_DEADLINE, "no listening line");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let instance = policy_instance(&runtime.pool).await;
+    let reply = call(&path, &bootstrap_request(&instance, 1));
+    assert_eq!(reply["recovery_key_epoch"], 1, "{reply}");
+    let refused = call(&path, &bootstrap_request(&instance, 3));
+    assert_eq!(refused, json!({ "error": "conflict" }));
+    let new_key = hex(&public_key(&NEW_SEED));
+    let issued = call(
+        &path,
+        &json!({
+            "op": "issue_challenge",
+            "credential_spki": spki(2),
+            "trust_anchor_ref": ANCHOR,
+            "new_recovery_public_key": new_key,
+        }),
+    );
+    let challenge = unhex(issued["challenge"].as_str().unwrap());
+    let signature = hex(&SigningKey::from_bytes(&SEED).sign(&challenge).to_bytes());
+    let restored = call(
+        &path,
+        &json!({
+            "op": "restore",
+            "operation_id": issued["operation_id"],
+            "signature": signature,
+        }),
+    );
+    assert_eq!(restored["recovery_key_epoch"], 2, "{restored}");
+    sigterm(server.id());
+    let output = server.wait_with_output_within(Duration::from_secs(30));
+    assert_eq!(output.status.code(), Some(0));
+    let logs = fs::read_to_string(&log).unwrap();
+    for alert in ["recovery.bootstrap_completed", "recovery.operator_restored"] {
+        let found: Vec<&str> = logs.lines().filter(|line| line.contains(alert)).collect();
+        assert_eq!(found.len(), 1, "{alert}: {logs}");
+        assert!(found[0].contains(" WARN "), "{logs}");
+    }
+    for secret in [signature, new_key, hex(&public_key(&SEED))] {
+        assert!(!logs.contains(&secret), "{logs}");
+    }
     runtime.drop().await;
 }
 

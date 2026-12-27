@@ -22,7 +22,17 @@
 //!   writes three new files to the existing directory `DIR`: `challenge`
 //!   (the `issue_challenge` reply line, as the deployment-local transport
 //!   writes it), `instance` (`{"instance_id":…,"recovery_key_epoch":1}`)
-//!   and `clock` (`{"issued_at":MICROS}`).
+//!   and `clock` (`{"issued_at":MICROS}`). The database also holds the
+//!   tenant `ten_a64` with a `single_use` trust source and one consumed
+//!   proof of it (replay key digest of 32 bytes `a6`), so that the dump
+//!   carries a consumption.
+//! - `consume --database DB --digest HEX --at MICROS`: consumes the proof
+//!   of that source with that replay key digest at `MICROS`; prints
+//!   `consumed`, or `replay`.
+//! - `bootstrap --database DB --instance-id ID --at MICROS`: attempts a
+//!   bootstrap of another operator (other IDs, the replacement's SPKI);
+//!   prints `bootstrapped`, or exits 1 with `refused: <the error's Debug
+//!   text>`.
 //! - `restore --database DB --response FILE --at MICROS`: runs
 //!   `restore_operator` on the response artifact `FILE` at `MICROS`, in a
 //!   `READ COMMITTED` transaction committed on success; prints the
@@ -68,9 +78,12 @@ use skyoauth_scenarios::pg::{IT_DATABASE_URL_VAR, drop_database, login_url};
 use skyoauth_service::persistence::{
     self, DatabaseConfig, PgPool,
     registry::{
-        ChallengeIssue, DEFAULT_CHALLENGE_TTL, InstanceBootstrap, OPERATOR_RESTORATION,
-        RecoveryKeyAlgorithm, RestoreError, RestoreRequest, SignedRecoveryResponse,
-        bootstrap_instance, issue_recovery_challenge, restore_operator,
+        AssertionProfile, BootstrapError, ChallengeIssue, Consumption, DEFAULT_CHALLENGE_TTL,
+        EgressPurpose, InstanceBootstrap, JsonObject, NewConsumedAssertion,
+        NewEgressAllowlistEntry, NewTenant, NewTrustSource, OPERATOR_RESTORATION,
+        RecoveryKeyAlgorithm, ReplayMode, RestoreError, RestoreRequest, SignedRecoveryResponse,
+        Status, TrustSourceKind, bootstrap_instance, consume_assertion, issue_recovery_challenge,
+        restore_operator, test_support,
     },
 };
 use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions};
@@ -87,6 +100,15 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 
 /// The trust anchor of both credentials.
 const TRUST_ANCHOR: &str = "deployment/operator-ca";
+
+/// The tenant and `single_use` source of the consumed proof the dump
+/// carries.
+const TENANT: &str = "ten_a64";
+const SOURCE: &str = "src_a64";
+
+/// That proof's replay key digest, and how long its row is kept.
+const CONSUMED_DIGEST: [u8; 32] = [0xa6; 32];
+const RETENTION: Duration = Duration::from_secs(600);
 
 /// The `pg` harness's advisory lock key (`tests/src/pg.rs`), which also
 /// serializes the copies of a template here.
@@ -140,6 +162,8 @@ async fn run(arguments: &[String]) -> Outcome {
     match command.as_str() {
         "emit" => emit(&admin, &flags).await,
         "restore" => restore(&admin, &flags).await,
+        "consume" => consume(&admin, &flags).await,
+        "bootstrap" => bootstrap(&admin, &flags).await,
         "clone" => clone(&admin, &flags).await,
         "fresh" => fresh(&admin, &flags).await,
         "drop" => drop_all(&admin, &flags, false).await,
@@ -361,6 +385,8 @@ async fn issue(
     .map_err(|err| Failure::Error(format!("bootstrap: {err:?}")))?;
     tx.commit().await?;
 
+    consumed_proof(&pool, issued_at).await?;
+
     let plan = match json!({
         "instance_id": instance_id,
         "recovery_key_epoch": 1,
@@ -413,6 +439,131 @@ async fn issue(
         micros(issued_at),
         micros(issued.expires_at)
     ))
+}
+
+/// The tenant, its `single_use` source and one consumed proof of it.
+async fn consumed_proof(pool: &PgPool, at: SystemTime) -> Result<(), Failure> {
+    test_support::create_tenant(
+        pool,
+        &NewTenant {
+            id: TENANT.into(),
+            name: "Example".into(),
+            secret_namespace: format!("ns_{TENANT}"),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .map_err(|err| Failure::Error(format!("tenant: {err:?}")))?;
+    let issuer = "https://token.actions.githubusercontent.com";
+    let discovery = format!("{issuer}/.well-known/openid-configuration");
+    // The database takes a source only for an allowed destination.
+    test_support::create_egress_allowlist_entry(
+        pool,
+        &NewEgressAllowlistEntry {
+            id: "egr_a64".into(),
+            purpose: EgressPurpose::OidcDiscovery,
+            exact_destination: discovery.clone(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .map_err(|err| Failure::Error(format!("egress entry: {err:?}")))?;
+    test_support::create_trust_source(
+        pool,
+        &NewTrustSource {
+            id: SOURCE.into(),
+            tenant_id: TENANT.into(),
+            name: "github".into(),
+            kind: TrustSourceKind::OidcDiscovery,
+            exact_issuer: issuer.into(),
+            discovery_url: Some(discovery),
+            jwks_keyset_id: None,
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://skyoauth.example".into()],
+            algorithms: Some(vec!["RS256".into()]),
+            proof_bounds: JsonObject::new(),
+            assertion_profile: AssertionProfile::OnDemandJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::SingleUse,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .map_err(|err| Failure::Error(format!("trust source: {err:?}")))?;
+    match consume_assertion(pool, &proof(CONSUMED_DIGEST.to_vec(), at)).await {
+        Ok(Consumption::Consumed) => Ok(()),
+        other => Err(Failure::Error(format!("consume: {other:?}"))),
+    }
+}
+
+fn proof(digest: Vec<u8>, at: SystemTime) -> NewConsumedAssertion {
+    NewConsumedAssertion {
+        tenant_id: TENANT.into(),
+        trust_source_id: SOURCE.into(),
+        replay_key_digest: digest,
+        digest_key_version: "v1".into(),
+        consumed_at: at,
+        retain_until: at + RETENTION,
+    }
+}
+
+async fn consume(admin: &str, flags: &Flags) -> Outcome {
+    let database = flags.database("database")?;
+    let digest = from_hex(flags.get("digest")?)
+        .ok_or_else(|| Failure::Error("--digest is not hex".into()))?;
+    let at = flags.time("at")?;
+    let pool = persistence::connect(&config(admin, database)?).await?;
+    let consumed = consume_assertion(&pool, &proof(digest, at)).await;
+    pool.close().await;
+    match consumed {
+        Ok(Consumption::Consumed) => Ok("consumed\n".into()),
+        Ok(Consumption::Replay) => Ok("replay\n".into()),
+        Err(err) => Err(Failure::Error(format!("consume: {err:?}"))),
+    }
+}
+
+async fn bootstrap(admin: &str, flags: &Flags) -> Outcome {
+    let database = flags.database("database")?;
+    let instance_id = flags.get("instance-id")?;
+    let at = flags.time("at")?;
+    let pool = persistence::connect(&config(admin, database)?).await?;
+    let mut tx = pool.begin().await?;
+    let outcome = bootstrap_instance(
+        &mut tx,
+        &InstanceBootstrap {
+            instance_id,
+            admin_id: "adm_a64_second",
+            credential_id: "crd_a64_second",
+            credential_public_key_der: &spki("rfc8032_test1"),
+            trust_anchor_ref: TRUST_ANCHOR,
+            binding_id: "rb_a64_second",
+            recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
+            recovery_public_key: &public_key("other"),
+            audit_event_id: "aud_a64_second_bootstrap",
+            now: at,
+        },
+    )
+    .await;
+    let result = match outcome {
+        Ok(_) => {
+            tx.commit().await?;
+            Ok("bootstrapped\n".into())
+        }
+        Err(err) => {
+            tx.rollback().await?;
+            Err(match err {
+                BootstrapError::AlreadyClosed => Failure::Refused(format!("{err:?}")),
+                other => Failure::Error(format!("bootstrap: {other:?}")),
+            })
+        }
+    };
+    pool.close().await;
+    result
 }
 
 async fn restore(admin: &str, flags: &Flags) -> Outcome {

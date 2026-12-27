@@ -1,7 +1,7 @@
 //! The audit sink in the server (slice D6c of
 //! `docs/proposals/audit-sink-forwarder.md`): after the start checks the
-//! server reads `SKYOAUTH_AUDIT_SINK_*`. No variable: one INFO line and
-//! nothing else. A partial or invalid configuration never stops the
+//! server reads `SKYOAUTH_AUDIT_SINK_*`. No variable: one warning-level
+//! alert and nothing else. A partial or invalid configuration never stops the
 //! server: it serves, alerts with `audit_sink.config_invalid` naming the
 //! variable, and forwards nothing. A configured sink: a background task,
 //! spawned before the listener serves, validates the sink (a failure
@@ -819,8 +819,8 @@ async fn a_partial_or_invalid_sink_configuration_alerts_naming_the_variable_and_
     runtime.drop().await;
 }
 
-/// Without a sink variable, the server logs one line about the sink and
-/// serves as before.
+/// Without a sink variable, the server raises one warning-level alert about
+/// the sink and serves as before.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn without_a_sink_the_server_logs_one_line_and_serves() {
@@ -838,12 +838,14 @@ async fn without_a_sink_the_server_logs_one_line_and_serves() {
         .collect();
     assert_eq!(sink_lines.len(), 1, "{logs}");
     assert!(
-        sink_lines[0].contains(" INFO ")
+        sink_lines[0].contains(" WARN ")
+            && sink_lines[0].contains("audit_sink.not_configured")
             && sink_lines[0]
                 .contains("no audit sink is configured (SKYOAUTH_AUDIT_SINK_ENDPOINT is not set)"),
         "{logs}"
     );
-    assert!(!logs.contains("WARN") && !logs.contains("ERROR"), "{logs}");
+    assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+    assert!(!logs.contains("ERROR"), "{logs}");
     runtime.drop().await;
 }
 

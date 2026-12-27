@@ -76,7 +76,9 @@
 //! read and the instance's open operations.
 //!
 //! The egress allowlist reads (S9b PR 4a: `remote egress-allowlist list`
-//! and `get`) are two more reads, printed the same way. Its writes (S9b PR
+//! and `get`) are two more reads, printed the same way; `list --tenant`
+//! (T11.2) reads the tenant's view of the entries instead, on the tenant's
+//! path, printed the same way. Its writes (S9b PR
 //! 4b: `create`, `enable` and `disable`) are [`run_egress_write`]
 //! ([`write_egress`], each body the client's own), printed as a keyset
 //! version write's; its exit 5 names the allowlist read and the instance's
@@ -283,7 +285,14 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             version,
         } => Request::keyset_version(tenant, keyset, version),
         Read::Policy => Request::instance_security_policy(),
-        Read::EgressEntries { after } => Request::egress_allowlist_list(after.as_ref()),
+        Read::EgressEntries {
+            tenant: None,
+            after,
+        } => Request::egress_allowlist_list(after.as_ref()),
+        Read::EgressEntries {
+            tenant: Some(tenant),
+            after,
+        } => Request::tenant_egress_allowlist_list(tenant, after.as_ref()),
         Read::EgressEntry { entry } => Request::egress_allowlist_entry(entry),
         Read::Operators { after } => Request::operators_list(after.as_ref()),
         Read::Operator { operator } => Request::operator(operator),
@@ -365,8 +374,19 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
                 conn.json,
             ),
             Read::Policy => object(&Object::policy(body, &conn.instance_id)?, conn.json),
-            Read::EgressEntries { after } => page(
+            Read::EgressEntries {
+                tenant: None,
+                after,
+            } => page(
                 &Page::egress_allowlist(body, after.as_ref())?,
+                conn.json,
+                size,
+            ),
+            Read::EgressEntries {
+                tenant: Some(_),
+                after,
+            } => page(
+                &Page::tenant_egress_allowlist(body, after.as_ref())?,
                 conn.json,
                 size,
             ),

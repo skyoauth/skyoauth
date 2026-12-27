@@ -260,7 +260,7 @@ skyoauth-operator remote instance-security-policy get CONN
 skyoauth-operator remote instance-security-policy update CONN
     --widening-second-approver true|false --expected-revision N
     [--acknowledge-widening]
-skyoauth-operator remote egress-allowlist list CONN [--after ID]
+skyoauth-operator remote egress-allowlist list CONN [--tenant ID] [--after ID]
 skyoauth-operator remote egress-allowlist get CONN --entry ID
 skyoauth-operator remote egress-allowlist create CONN --purpose P
     --exact-destination URL --status S [--acknowledge-widening]
@@ -392,7 +392,11 @@ built](#s9b-pr-4a-the-egress-allowlist-reads-as-built)) and written by
 `--status`), `enable` and `disable` (`--entry`, `--expected-revision`)
 since S9b PR 4b ([S9b PR 4b, the egress allowlist writes, as
 built](#s9b-pr-4b-the-egress-allowlist-writes-as-built)): each body is
-the client's own, built from the flags, as the policy update's is.
+the client's own, built from the flags, as the policy update's is. The
+tenant view of the same entries, a tenant `trust_admin`'s or
+`auditor`'s, is read by `remote egress-allowlist list --tenant ID` since
+T11.2 ([T11.2, the tenant view of the egress allowlist, as
+built](#t112-the-tenant-view-of-the-egress-allowlist-as-built)).
 `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -478,7 +482,10 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   a disable), for an instance `security_admin`. The reads are `remote
   egress-allowlist list` and `get` since S9b PR 4a; the writes are
   `remote egress-allowlist create`, `enable` and `disable` since S9b PR
-  4b.
+  4b. The tenant view (`TENANT_EGRESS_READ_ROUTES`): `GET
+  /admin/v1/tenants/{tenant}/egress-allowlist` (the page of every entry
+  without its `revision`), for the tenant's `trust_admin` or `auditor`,
+  is `remote egress-allowlist list --tenant ID` since T11.2.
 - **Instance identity** (OQ-API-16; tasks §13, "Instance identity
   read"): `GET /admin/v1/instance-identity`, exactly
   `{"instance_id":"<UUIDv7>"}`, for every authenticated operator (any
@@ -497,9 +504,10 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   ([workload admin routes](workload-admin-routes.md)). The keysets' own
   routes (`/admin/v1/tenants/{tenant}/keysets` and its `{keyset}`,
   identity-registry IR-052) are served, and `remote keysets list`, `get`,
-  `create` and `update` send them. The tenant-scope read of the egress
-  allowlist is not on the router yet. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
-  and its `{entry}`) are served.
+  `create` and `update` send them. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
+  and its `{entry}`) are served, and since T11.2 so is the tenant view
+  of the entries (`/admin/v1/tenants/{tenant}/egress-allowlist`), which
+  `remote egress-allowlist list --tenant` sends.
 
 ## Design
 
@@ -2775,9 +2783,11 @@ enable or a disable) are a later PR (4b) and have no command: `create`,
 Where the note was silent, PR 4a decided **(pick)**:
 
 - **The family and its flags**: `egress-allowlist`, no `--tenant` (an
-  entry is the instance's); the get's `--entry`, required, a path value
-  as every ID flag ([HTTP](#http)), so its path segment needs no
-  encoding; the list's
+  entry is the instance's; since T11.2 the list takes `--tenant` for the
+  tenant view, [T11.2, the tenant view of the egress allowlist, as
+  built](#t112-the-tenant-view-of-the-egress-allowlist-as-built)); the
+  get's `--entry`, required, a path value as every ID flag
+  ([HTTP](#http)), so its path segment needs no encoding; the list's
   `--after`, as every list's. A list sends no `limit`, as every list
   (lead ruling, 2026-12-18), so there is no `--limit` (exit 2, `has no
   flag --limit`), and the server's default page (100) is read.
@@ -2992,6 +3002,45 @@ silent, PR 4b decided **(pick)**:
   (`egress_allowlist_create`, `egress_allowlist_patch`), the purpose in
   `remote/config.rs` (`EgressPurpose`), the approve's check in
   `remote/decide.rs`; the commands share `remote status`'s binary file.
+
+### T11.2, the tenant view of the egress allowlist, as built
+
+Built: `remote egress-allowlist list CONN --tenant ID [--after ID]`, the
+read of the tenant view of the instance's egress allowlist, `GET
+/admin/v1/tenants/{tenant}/egress-allowlist` (public-api §7.1;
+`service/src/admin_http/egress.rs`, `list_tenant`), for the tenant's
+`trust_admin` or `auditor`. Where the note was silent, this PR decided
+**(pick)**:
+
+- **The command**: the list's `--tenant`, optional, as `remote operations
+  list`'s: without it the instance's page (PR 4a, unchanged), with it
+  the tenant view. A path value as every ID flag. The get takes no
+  `--tenant` (exit 2, `has no flag --tenant`): the contract has no
+  tenant read of one entry. No new family: the entries are the same
+  instance-global rows, and the family's reads stay together.
+- **The entry's shape**: exactly four members, the instance entry's
+  without `revision`, in its order: `id`, `purpose`,
+  `exact_destination` and `status`, each checked as in PR 4a
+  (`EGRESS_VIEW` in `remote/reads.rs`). Nothing is pinned to `--tenant`:
+  an entry names no tenant. An element with a `revision`, or any other
+  member, is exit 6, and so is the view's page read without `--tenant`
+  (each route's page is read with its own shape only).
+- **The page**: `{"egress_allowlist":[...],"next":...}`, the instance
+  page's member name and rule (`advances`; the service sets `next` when
+  the page is full), under the same 1 MiB cap; a list sends no `limit`.
+- **Output and exits**: as every read's (PR 4a's): the same lines without
+  `revision`; 1 for the server's catalogue (403 for a caller without the
+  tenant's `trust_admin` or `auditor` role, an instance `security_admin`
+  included), 3 and 6 as every read's; never 5.
+- **The shared body**: `tenant_egress_page` (the two entries of
+  `egress_page` as the view pages them, `next` the second's ID) in
+  `operator/tests/fixtures/admin_bodies.v1.json`, compared byte for byte
+  in `the_shared_bodies_are_the_serializers_output` (built by the
+  test-only `egress::tests::view_page`) and read by the operator's tests.
+- **Where the code is**: the shape and the page in `remote/reads.rs`
+  (`EGRESS_VIEW`, `Page::tenant_egress_allowlist`), the route in
+  `remote/route.rs` (`tenant_egress_allowlist_list`); the command shares
+  `remote status`'s binary file.
 
 ### S9b PR 5a, the operator, credential and role binding reads, as built
 

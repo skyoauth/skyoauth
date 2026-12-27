@@ -1,0 +1,106 @@
+name: Gate verdict
+
+# The milestone gate's verdict on one commit of main (layout §3 "Gates",
+# tests/conformance/README.md "Gate PRs"). Started by hand, on main only, so
+# this file and the scripts it runs come from main, not from a PR. It runs
+# nothing of the judged commit: gate-collect.sh reads the artifacts of its
+# trusted runs and the reporter reads a worktree of it. The run is not a
+# check of the gate PR: whoever merges that PR confirms a green run of this
+# workflow, on main, for the PR's merge-base.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Judged commit: the gate PR's merge-base, 40 hex digits"
+        required: true
+        type: string
+      milestone:
+        description: Milestone to judge
+        required: true
+        type: choice
+        options: [M1a, M1b, M2, M3, M4, M5]
+      gate_pr_head:
+        description: "Gate PR head, 40 hex digits (optional: also runs --gate-pr on it)"
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  gate-verdict:
+    name: Gate verdict
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      COMMIT: ${{ inputs.commit }}
+      MILESTONE: ${{ inputs.milestone }}
+      GATE_PR_HEAD: ${{ inputs.gate_pr_head }}
+    steps:
+      - name: Check the ref and the inputs
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::run this workflow on main, not $GITHUB_REF"; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be 40 lowercase hex digits"; exit 1; }
+          [[ -z "$GATE_PR_HEAD" || "$GATE_PR_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::gate_pr_head must be empty or 40 lowercase hex digits"; exit 1; }
+
+      # Full history and every branch: the worktrees, the merge-base and the
+      # waivers of origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Install reporter dependencies
+        working-directory: scripts/ci
+        run: npm ci --ignore-scripts
+
+      - name: The commit is on main
+        run: |
+          git merge-base --is-ancestor "$COMMIT" origin/main \
+            || { echo "::error::$COMMIT is not a commit of main"; exit 1; }
+
+      - name: The gate PR adds this milestone on this commit
+        if: env.GATE_PR_HEAD != ''
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/gate-pr" "$GATE_PR_HEAD"
+          out=$(node scripts/ci/check-conformance-registry.mjs --root "$RUNNER_TEMP/gate-pr" --gate-pr)
+          printf '%s\n' "$out"
+          grep -qx "merge_base=$COMMIT" <<<"$out" \
+            || { echo "::error::the gate PR's merge-base is not $COMMIT"; exit 1; }
+          grep -E '^reporter_milestones=' <<<"$out" | cut -d= -f2 | tr ' ' '\n' | grep -qx "$MILESTONE" \
+            || { echo "::error::the gate PR does not add $MILESTONE"; exit 1; }
+
+      # Exit 1: not passed. Exit 2: nothing was judged (the log says why).
+      # The summary also goes to the log, with workflow commands off.
+      - name: Collect the trusted runs and judge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          status=0
+          bash scripts/ci/gate-collect.sh "$COMMIT" "$RUNNER_TEMP/gate" "$MILESTONE" || status=$?
+          if [ -f "$RUNNER_TEMP/gate/summary.md" ]; then
+            cat "$RUNNER_TEMP/gate/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            token=$(openssl rand -hex 16)
+            echo "::stop-commands::$token"
+            cat "$RUNNER_TEMP/gate/summary.md"
+            echo "::$token::"
+          fi
+          echo "Gate $MILESTONE on $COMMIT: exit $status (0 passed, 1 not passed, 2 not judged)"
+          exit "$status"
+
+      - name: Upload the verdict
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gate-verdict-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gate/conformance.json
+            ${{ runner.temp }}/gate/summary.md
+          if-no-files-found: ignore

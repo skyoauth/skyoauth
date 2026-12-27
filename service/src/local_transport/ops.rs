@@ -316,6 +316,13 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
     .await;
     settle(link, &outcome);
     let outcome = outcome?;
+    // Break-glass (T13.5, design section 7.2, "audit/alert"): after the
+    // commit, with no key, signature or reference.
+    tracing::warn!(
+        alert = "recovery.bootstrap_completed",
+        recovery_key_epoch = outcome.recovery_key_epoch,
+        "the deployment-local channel bootstrapped the instance"
+    );
     Ok(Reply::Bootstrapped {
         instance_id: outcome.instance_id,
         admin_id: outcome.admin_id,
@@ -556,6 +563,12 @@ async fn restore(shared: &Shared, wire: ResponseWire, deadline: Instant) -> Resu
     .await;
     settle(link, &restored);
     let (restored, revoked) = restored?;
+    tracing::warn!(
+        alert = "recovery.operator_restored",
+        operation_id = wire.operation_id.as_str(),
+        recovery_key_epoch = restored.recovery_key_epoch,
+        "a signed recovery restored the operator and rotated the recovery key"
+    );
     Ok(Reply::Restored {
         admin_id: restored.admin_id,
         credential_id: restored.credential_id,

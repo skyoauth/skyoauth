@@ -53,12 +53,14 @@
 //! - **No provider transition.** M1b's recovery-signed switch and rollback
 //!   (OQ-ADR012-4) are not operations here; nor is any WIF, audience or
 //!   token operation (T13.5).
-//! - **No logging and no alert.** A refused peer, a `server_error`, and a
-//!   successful bootstrap or restore are neither logged nor alerted on here
-//!   (TM-15, design section 7.2); only a failed `accept` is logged. The
-//!   audit chain records what the registry writes; a `status` writes
-//!   nothing and is not audited (lead ruling Q7, 2026-11-27: revisited
-//!   when the transport gets logging).
+//! - **No other logging.** A committed bootstrap and a committed restore
+//!   each raise one warning-level alert (`recovery.bootstrap_completed`,
+//!   `recovery.operator_restored`; T13.5, design section 7.2), with no key,
+//!   signature or reference, and a failed `accept` is logged; a refused peer
+//!   and a `server_error` are not (TM-15). A commit whose answer is lost
+//!   raises no alert here; the audit chain records what the registry writes.
+//!   A `status` writes nothing and is not audited (lead ruling Q7,
+//!   2026-11-27).
 //!
 //! # Use
 //!
