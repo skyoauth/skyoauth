@@ -578,7 +578,8 @@ the binding slice) and its offline `verify-challenge`, `sign` and
 `verify-response`, and no admin commands yet.
 Since then (2026-12-19): the admin listener serves the admin router
 (S7b-4b, #399), and the operator binary has its `remote` commands over
-mutual TLS to it (S9a and S9b; S9c, the signer seam, is not built); the
+mutual TLS to it (S9a and S9b; S9c, the signer seam, is built since,
+2026-12-27, with no adapter); the
 table's "S7b" entries and its "S9" (the remote client) are met, and the
 journeys that can be driven through those commands are in §1, "Over
 the wire". The table below says which built journeys run the binary; what
@@ -588,14 +589,14 @@ each maps to runs today in the scenarios at library level, as follows (a stage m
 | Journey | Library level today | Served or on the wire | Unblocked by |
 | --- | --- | --- | --- |
 | M1a-1 | the chain check only (`registry::verify_audit_chain`); everything else is on the wire | built (`demo::m1a_1`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener, from the bootstrap to the grant, each object read back | none for the journey as built; an audit read would replace the library check of the chain |
-| M1a-2 | write side: A29 (implemented), A43 (M1a, exact registered audience, implemented; issuance and backend are M2), A49 (partial), the `a49_wire` reads; the journey is on the wire | built (`demo::m1a_2`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener | none for the journey as built; the exchange side is M2 |
+| M1a-2 | write side: A29 (implemented), A43 (M1a, exact registered audience, implemented; issuance and backend are M2), A49 (M1a, IDs, implemented; export and reapply are M2), the `a49_wire` reads; the journey is on the wire | built (`demo::m1a_2`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener | none for the journey as built; the exchange side is M2 |
 | M1a-3 | A25 and A50 (implemented); the S3b grant writes; built at library level (`demo::m1a_3`) | none | S4 routes for the grant writes, S7b (S6 is folded into it); the M2 exchange for selection on the wire |
-| M1a-4 | A48, A04, A05 (partial tests); the chain check and the check that an uncommitted approve is invisible | built (`demo::m1a_4`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener, the gated requests with their approve, cancel and reject included | none for the journey as built |
+| M1a-4 | A48, A04, A05 (their M1a stages, implemented); the chain check and the check that an uncommitted approve is invisible | built (`demo::m1a_4`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener, the gated requests with their approve, cancel and reject included | none for the journey as built |
 | M1a-5 | A32 (implemented), the operator signer, the local transport codec and library | built (`demo::m1a_5`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener, the workstation's commands offline | none for the journey as built |
 | M1a-6 (partial) | A22 (and `a22_wire`), A32 and A48 negatives (the typed errors); the journey is on the wire | built (`demo::m1a_6`): the built `skyoauth-operator` against the deployment-local socket and the served admin listener, a test client for the token and claim requests | none for the journey as built |
 | M1a-7 (partial) | audit events written at library level (A29, A32); no audit read exists | the D6 forwarder (D6a to D6d) sends events to a configured sink, shown by no journey; the router (served since S7b-4) has no audit read | the journey script; a served audit read for showing the event over the wire |
 | M1a-8 | A24 (implemented) | none | none beyond the journey script |
-| M1a-9 | A54 `single_use` rejection (partial) | none | none beyond the journey script (renewal is M2) |
+| M1a-9 | A54 `single_use` rejection (M1a stage, implemented) | none | none beyond the journey script (renewal is M2) |
 | M1a-10 | the root-only local transport tests (#178) | none | the root-step CI PR that extends the root run |
 
 | Milestone | Today | Unblocked by |
