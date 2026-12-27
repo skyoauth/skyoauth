@@ -278,6 +278,7 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `recovery_state`                   | yes    | `recovery_public_key`, `recovery_key_epoch`                                                                                         | no     | bootstrap (`bootstrap.rs:271`), restore (`recovery.rs:619`)                                                                        |
 | `administrative_operation`         | yes    | `consumed_at`, `revoked_at`, `revocation_operation_id`, `outcome`                                                                   | no     | `registry::operation` (`operation.rs:301`, `:362`, `:366`), recovery (`recovery.rs:570`, `:580`, `:626`)                           |
 | `consumed_assertion`               | yes    | **none**                                                                                                                            | no     | `registry::assertion` only (`assertion.rs:147`, `:223`), no conflict target, so `INSERT` alone (README :1034-1039); no `SELECT`    |
+| `issuer_key_version`               | no     | none                                                                                                                                | no     | none yet (added by `0013`; the `/admin/v1/issuer-keys` routes bring their grants)                                                  |
 
 **Must not hold.** `UPDATE`, `DELETE` or `TRUNCATE` on `audit_event`;
 `INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head` and on
@@ -664,7 +665,7 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   and `admin_role_binding.role`, among other tables).
   `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
   in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
-  columns for all 29 tables, written out in the test, and compares each
+  columns for all 30 tables, written out in the test, and compares each
   entry with them; widening an entry now takes a second edit. The two
   gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the

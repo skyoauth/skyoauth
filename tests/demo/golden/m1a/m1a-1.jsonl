@@ -3,7 +3,7 @@
 {"step":2,"type":"note","text":"operator: the built workstation CLI. Its commands are shown shortened, without --json and\ntheir connection flags: --socket and --service-uid on the socket; --endpoint,\n--server-name, --instance-id, --ca, --cert and --key on the admin listener (mutual TLS,\ncommitted TEST-ONLY certificates). The read-backs also leave out the flags naming their\nobject, and a note above a command gives what else it leaves out\nID stands for an ID printed above\nNo audit read is served or listed yet (it blocks M1a-7): the chain is verified by a\nlibrary call"}
 {"step":3,"type":"caption","text":"An empty database: no instance, no operator, no tenant, an empty audit chain"}
 {"step":4,"type":"command","text":"registry::get_recovery_state(), registry::verify_audit_chain()"}
-{"step":5,"type":"output","text":"recovery state: none (bootstrap open)\n29 tables; rows only in the 4 the migrations fill: _sqlx_migrations, audit_chain_head, audit_sink_cursor, schema_info\naudit chain intact, last sequence 0: no event yet"}
+{"step":5,"type":"output","text":"recovery state: none (bootstrap open)\n30 tables; rows only in the 4 the migrations fill: _sqlx_migrations, audit_chain_head, audit_sink_cursor, schema_info\naudit chain intact, last sequence 0: no event yet"}
 {"step":6,"type":"caption","text":"The service starts: it writes its instance security policy, then serves"}
 {"step":7,"type":"command","text":"registry::mirror::sync(deployment), the call the server makes at start"}
 {"step":8,"type":"output","text":"instance_id: a new UUIDv7, random, so shown as ID below\nwidening_second_approver: off: a widening write, acknowledged, applies at once"}
