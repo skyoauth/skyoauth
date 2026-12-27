@@ -8,7 +8,7 @@
 //! T24.3, T52.1; ADR-005 item 8; design §5.4; identity-registry IR-152).
 //!
 //! **A05 partial: the upload rejection and the write-time egress rejection
-//! of the M1a stage ("upload, token-header and egress-allowlist
+//! of the M1a stage ("upload and egress-allowlist
 //! rejection") only, on `scenarios-pg/x86_64`; the stage stays `planned`,
 //! with no stamp.** Its hermetic legs have partial tests of the upload
 //! rejection only, `security::a05_hermetic` of the `hermetic` target, which
@@ -166,9 +166,9 @@
 //!
 //! # Not tested here, and what stays open
 //!
-//! None of these has a library path at M1a; each needs code that does not
-//! exist (no fetcher, no token verifier, no JWS header parsing), and none
-//! has a completion criterion yet:
+//! The token-header and fetch rejections are A05's M2 stage's (the owner
+//! moved the verifier and fetcher to M2, 2026-12-27): no fetcher, token
+//! verifier or JWS header parsing exists.
 //!
 //! - **Token headers.** A token whose header carries `jku`, `x5u` or an
 //!   embedded `jwk` is not trusted (T11.5, T11.7, T24.3); the verifier
@@ -189,7 +189,8 @@
 //!   through the validator, Stage A and the stored read-back only. The
 //!   floor, the write, the provenance and the egress rejection need a
 //!   database and are tested on the `pg` target only.
-//! - **A05's M2 stage** ("generic issuer keysets"): disallowed issuer or
+//! - **A05's M2 stage** ("generic issuer keysets,
+//!   token-header and fetch rejection"): disallowed issuer or
 //!   algorithm, conflicting `kid`, cross-tenant keyset.
 //! - **Endpoints.** The admin write routes of the keyset versions, the
 //!   trust sources and the egress allowlist exist (`admin_http`); the gated

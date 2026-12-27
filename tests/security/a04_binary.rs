@@ -12,7 +12,8 @@
 //! `docs/proposals/second-approver-gated-writes.md` section 7).
 //!
 //! **A04 partial: no claim.** These tests are registered on A04's planned
-//! M1a stage ("keyset lifecycle"), so they are no evidence for it: the
+//! M1a stage ("keyset lifecycle (keys
+//! outside their window are M2's)"), so they are no evidence for it: the
 //! reporter lists their results as not counted. The verifier's window
 //! decision at token time (each key valid in its window, both in the
 //! overlap, each refused outside its window and a disabled version's key

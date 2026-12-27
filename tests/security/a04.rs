@@ -4,7 +4,8 @@
 //! §5.4; tasks §3 "Verifier union").
 //!
 //! **A04 partial: the registry-level keyset lifecycle only; A04 M1a stays
-//! planned (scope "keyset lifecycle").** These tests are registered on
+//! planned (scope "keyset lifecycle (keys outside
+//! their window are M2's)").** These tests are registered on
 //! A04's planned M1a stage, so they are no evidence for it: the reporter
 //! lists their results as not counted, and they are no claim. They run
 //! through the typed registry API (`skyoauth_service::persistence::registry`:
@@ -310,8 +311,8 @@
 //!   key valid in its window, the old and the new key both valid in the
 //!   overlap, each key refused outside its window and a disabled version's
 //!   key refused, against an injected clock (T11.3 "explicit overlap",
-//!   T24.2 "explicit validity windows"). Its place in M1a is inferred and
-//!   provisional: T24.2 is an M2 task. `skyoauth_service::jwk::live_keys`
+//!   T24.2 "explicit validity windows"). It is A04's M2 stage's (lead
+//!   ruling on the owner's move of the verifier to M2, 2026-12-27). `skyoauth_service::jwk::live_keys`
 //!   and `KeysetVersion::is_live` are the unwired building blocks.
 //! - **Covered, partial, not claimed:** the live kid conflict, a unique,
 //!   nonconflicting kid across overlapping versions where a version becomes
@@ -348,7 +349,7 @@
 //!
 //! Not A04 M1a's, with their owners: the exchange through the overlap, an
 //! issued token from a key of the old and of the new version with the same
-//! grant and binding, is A04's M2 stage, "exchange through the overlap"
+//! grant and binding, is A04's M2 stage, "exchange through the overlap, and keys outside their window"
 //! (T24.2 with the exchange of T21.x); the survival of keyset IDs across a
 //! migration is A15's (M5; T51.2, T51.6), and contract C05 is covered by
 //! A15 and A04 (layout Q11); upload rejection (private members, `jku`,
