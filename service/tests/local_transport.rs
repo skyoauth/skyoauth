@@ -5463,7 +5463,7 @@ const POLICY_INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
 /// The deployment-local transport's wire fixture, read at run time.
 fn wire_fixture() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tests/conformance/fixtures/_wire/local_transport.v1.json");
+        .join("../tests/conformance/fixtures/_wire/local_transport.v2.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }

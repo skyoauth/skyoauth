@@ -1,6 +1,6 @@
 //! The deployment-local transport's wire codec (`skyoauth_operator::local`)
 //! against the shared fixture
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json`, which the
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json`, which the
 //! `pg` target of `skyoauth-scenarios` checks against the service
 //! (`tests/harness/local_transport_wire.rs`): the golden request lines, the
 //! golden replies and refusals, the golden exchange's consistency, every
@@ -23,13 +23,18 @@ use skyoauth_operator::{
         StatusRequest, UnknownOutcome, parse_reply,
     },
     recovery::{
-        DEFAULT_CHALLENGE_TTL, Expectations, RecoveryPublicKey, check_challenge, parse_challenge,
+        DEFAULT_CHALLENGE_TTL, ExpectationsV2, RecoveryKey, RecoveryKeyAlgorithm,
+        RecoveryPublicKey, check_challenge_v2, parse_challenge_v2, recovery_key_identity,
     },
 };
 
 use crate::support::{fixtures_dir, list, text, unhex};
 
-pub const WIRE_FIXTURE: &str = "local_transport.v1.json";
+pub const WIRE_FIXTURE: &str = "local_transport.v2.json";
+
+/// The version 1 file, kept beside [`WIRE_FIXTURE`]; the `pg` target alone
+/// reads it.
+const WIRE_FIXTURE_V1: &str = "local_transport.v1.json";
 
 /// Every unknown outcome the codec gives, with its class in the fixture.
 const UNKNOWN_CLASSES: [(UnknownOutcome, &str); 6] = [
@@ -318,7 +323,7 @@ fn case<'a>(cases: &'a [Value], name: &str) -> &'a Value {
 #[test]
 fn local_wire_fixture_envelope_matches_the_crate() {
     let fixture = wire_fixture();
-    assert_eq!(fixture["fixture_version"], 1);
+    assert_eq!(fixture["fixture_version"], 2);
     assert_eq!(fixture["kind"], "local_transport_wire");
     assert_eq!(fixture["status"], "proposed");
     assert!(text(&fixture, "description").contains("Inferred"));
@@ -618,7 +623,12 @@ fn the_golden_exchange_holds_together() {
                 instance_id: Some(bootstrap.instance_id.clone()),
                 recovery_key_epoch: Some(bootstrapped.recovery_key_epoch),
                 recovery_state_revision: Some(issued.expected_revision),
+                recovery_key_algorithm: Some("ed25519".to_owned()),
                 recovery_public_key: Some(bootstrap.recovery_public_key.as_bytes().to_vec()),
+                recovery_key_identity: Some(recovery_key_identity(
+                    RecoveryKeyAlgorithm::Ed25519,
+                    bootstrap.recovery_public_key.as_bytes()
+                )),
                 enrolled_state: Some(EnrolledState::Enabled),
                 enrolled_admin_id: Some(bootstrapped.admin_id.clone()),
                 enrolled_credential_id: Some(bootstrapped.credential_id.clone()),
@@ -629,21 +639,22 @@ fn the_golden_exchange_holds_together() {
             }
     );
     assert_eq!(bootstrapped.instance_id, bootstrap.instance_id);
-    let challenge = parse_challenge(&issued.challenge).unwrap();
+    let challenge = parse_challenge_v2(&issued.challenge).unwrap();
     assert_eq!(challenge.operation_id(), issued.operation_id);
     assert_eq!(challenge.expires_at_micros(), issued.expires_at);
     assert_eq!(challenge.expected_revision(), issued.expected_revision);
     assert_eq!(issued.expires_at, now + ttl);
     let identity = public_identity_of_spki(&issue.credential_spki).unwrap();
-    let verified = check_challenge(
+    let new_key = RecoveryKey::Ed25519(issue.new_recovery_public_key);
+    let verified = check_challenge_v2(
         &challenge,
-        &Expectations {
+        &ExpectationsV2 {
             instance_id: &bootstrap.instance_id,
             now_micros: now,
             recovery_key_epoch: Some(bootstrapped.recovery_key_epoch),
             replacement_public_identity: Some(&identity),
             trust_anchor_ref: Some(&issue.trust_anchor_ref),
-            new_recovery_public_key: Some(&issue.new_recovery_public_key),
+            new_recovery_public_key: Some(&new_key),
         },
     )
     .unwrap();
@@ -707,7 +718,12 @@ fn the_golden_exchange_holds_together() {
         instance_id: Some(bootstrap.instance_id.clone()),
         recovery_key_epoch: Some(restored.recovery_key_epoch),
         recovery_state_revision: Some(restored.recovery_state_revision),
+        recovery_key_algorithm: Some("ed25519".to_owned()),
         recovery_public_key: Some(issue.new_recovery_public_key.as_bytes().to_vec()),
+        recovery_key_identity: Some(recovery_key_identity(
+            RecoveryKeyAlgorithm::Ed25519,
+            issue.new_recovery_public_key.as_bytes(),
+        )),
         operation_state: Some(OperationState::Restored),
         expires_at: Some(issued.expires_at),
         restored_at: Some(now),
@@ -1598,6 +1614,7 @@ fn every_wire_fixture_file_and_case_is_covered() {
         files,
         [
             "errors.v1.json",
+            WIRE_FIXTURE_V1,
             WIRE_FIXTURE,
             crate::support::SOCKET_PATH_FIXTURE
         ]
