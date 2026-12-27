@@ -481,6 +481,7 @@ mod operator;
 mod predicate;
 mod recovery;
 mod recovery_pair;
+mod recovery_v2;
 mod selection;
 mod tenant;
 // Off in a normal build: for tests only, the bare registry trust writers
@@ -635,6 +636,12 @@ pub use recovery_pair::{
     PAIR_SIGNATURE_LENGTH, PAIR_SUITE, PairKeyError, PairPublicKey, PairVerifyError,
     RECOVERY_IDENTITY_LENGTH, RECOVERY_IDENTITY_PREFIX, RecoveryKeyAlgorithm,
     recovery_key_identity, verify_pair_signature,
+};
+pub use recovery_v2::{
+    CHALLENGE_PREFIX_V2, ChallengeV2Error, MAX_CHALLENGE_V2_BYTES, PLAN_NEW_RECOVERY_KEY_ALGORITHM,
+    PLAN_RECOVERY_KEY_ALGORITHM, PLAN_RECOVERY_PUBLIC_KEY, RecoveryChallengeV2, RecoveryKey,
+    RestorationPlanV2, encode_challenge_v2, parse_challenge_v2, parse_plan_v2,
+    verify_recovery_response_v2,
 };
 pub use selection::{Selection, SelectionError, select_grant};
 pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
