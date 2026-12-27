@@ -1,11 +1,12 @@
 //! [`PairSigner`], the hybrid recovery pair built from its two secrets
 //! (docs/proposals/recovery-hybrid-key.md, sections 1 and 4).
 //!
-//! Like [`SoftwareSigner`](super::SoftwareSigner), it signs only a
-//! [`SigningRequest`], which [`sign_challenge`](super::sign_challenge)
-//! alone makes, so no caller has it sign other bytes. No command uses it
-//! yet: the challenge format v2 and the signing of it are later work
-//! (PR 1b and PR 2 of the proposal).
+//! It signs only a [`SigningRequestV2`], which
+//! [`sign_challenge_v2`](super::sign_challenge_v2) alone makes, so no
+//! caller has it sign other bytes; and by its type never a
+//! [`SigningRequest`](super::SigningRequest), so never a challenge of the
+//! format v1, whose `M` names no algorithm and no signing key. No command
+//! uses it yet: signing with the pair is PR 2 of the proposal.
 
 use std::fmt;
 
@@ -22,7 +23,7 @@ use zeroize::Zeroize as _;
 use super::{
     MLDSA87_PUBLIC_KEY_LENGTH, MLDSA87_SEED_LENGTH, MLDSA87_SIGNATURE_LENGTH, P384_POINT_LENGTH,
     P384_SCALAR_LENGTH, P384_SIGNATURE_LENGTH, PAIR_SIGNATURE_LENGTH, PairKeyError, PairPublicKey,
-    SignerError, SigningRequest,
+    SignerError, SigningRequestV2,
     pair::{encode_public_key, encode_signature},
 };
 
@@ -71,7 +72,7 @@ impl std::error::Error for PairSeedError {
 /// signer has no `Clone`, `Copy`, `Display`, `Default`, `Deref` or `AsRef`,
 /// no serialization and no method that returns a secret or a key pair,
 /// and its `Debug` prints `PairSigner(..)`. It signs only a
-/// [`SigningRequest`].
+/// [`SigningRequestV2`]: a challenge of the format v2.
 ///
 /// - [`PairSigner::from_seeds`] borrows the caller's two arrays mutably
 ///   and wipes them in place, with `zeroize`'s writes, as soon as the key
@@ -178,18 +179,21 @@ impl PairSigner {
         &self.public_key
     }
 
-    /// The pair signature (section 4) of [`SigningRequest::message`]:
-    /// ML-DSA-87, pure with an empty context, and ECDSA P-384 with
-    /// SHA-384 in its fixed `r || s` form, both over the message itself,
-    /// both randomized, in the encoding [`verify_pair_signature`](super::verify_pair_signature)
-    /// reads.
+    /// The pair signature (section 4) of [`SigningRequestV2::message`], a
+    /// challenge `M` of the format v2: ML-DSA-87, pure with an empty
+    /// context, and ECDSA P-384 with SHA-384 in its fixed `r || s` form,
+    /// both over the message itself, both randomized, in the encoding
+    /// [`verify_pair_signature`](super::verify_pair_signature) reads.
+    ///
+    /// It takes no [`SigningRequest`](super::SigningRequest): a challenge of
+    /// the format v1 is not signable by the pair.
     ///
     /// # Errors
     ///
     /// [`SignerError::Failed`] when the provider does not sign.
     pub fn sign(
         &self,
-        request: &SigningRequest<'_>,
+        request: &SigningRequestV2<'_>,
     ) -> Result<[u8; PAIR_SIGNATURE_LENGTH], SignerError> {
         let message = request.message();
         let mut mldsa = [0_u8; MLDSA87_SIGNATURE_LENGTH];

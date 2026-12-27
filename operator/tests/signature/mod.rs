@@ -45,6 +45,8 @@ fn class(result: Result<(), VerifyError>) -> &'static str {
         Ok(()) => "valid",
         Err(VerifyError::Length) => "length",
         Err(VerifyError::NotVerified) => "not_verified",
+        // Only `verify_response_v2` gives it.
+        Err(VerifyError::OtherKey) => "other_key",
     }
 }
 

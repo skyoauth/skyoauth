@@ -1495,8 +1495,8 @@ fn from_micros(microseconds: i64) -> Option<SystemTime> {
     }
 }
 
-/// Whether `value` is 1 to 2048 bytes.
-fn bounded(value: &str) -> bool {
+/// Whether `value` is 1 to 2048 bytes. Shared with `super::recovery_v2`.
+pub(super) fn bounded(value: &str) -> bool {
     (1..=MAX_EXACT_STRING).contains(&value.len())
 }
 
@@ -1525,7 +1525,9 @@ pub(crate) fn recovery_key(bytes: &[u8]) -> Result<VerifyingKey, &'static str> {
 /// `key` (step 3 of a restore): [`NotRestorableReason::WeakKey`] for a key
 /// [`recovery_key`] refuses, then [`NotRestorableReason::BadSignature`]
 /// for a signature that is not 64 bytes or that `verify_strict` refuses.
-fn verify_signature(
+/// Shared with `super::recovery_v2`, which verifies an Ed25519 signature
+/// of the format v2 with it.
+pub(super) fn verify_signature(
     key: &[u8],
     message: &[u8],
     signature: &[u8],
@@ -1611,8 +1613,9 @@ fn plan_text<'a>(plan: &'a JsonObject, name: &str) -> Option<&'a str> {
     plan.get(name).and_then(Value::as_str)
 }
 
-/// The value of one lowercase hexadecimal digit.
-fn hex_digit(digit: u8) -> Option<u8> {
+/// The value of one lowercase hexadecimal digit. Shared with
+/// `super::recovery_v2`.
+pub(super) fn hex_digit(digit: u8) -> Option<u8> {
     match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'a'..=b'f' => Some(digit - b'a' + 10),

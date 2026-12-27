@@ -1,8 +1,9 @@
 //! `PairSigner`: built from its two secrets, which it wipes, the keys the
 //! provider would generate, its refusals, and its signatures, checked by
-//! `verify_pair_signature`. A `SigningRequest` is made only by
-//! `sign_challenge`, so a signature is taken from a wrapping Ed25519
-//! signer that passes the request it is given on to the pair.
+//! `verify_pair_signature`. A `SigningRequestV2` is made only by
+//! `sign_challenge_v2`, so a signature is taken from a wrapping Ed25519
+//! signer that passes the request it is given on to the pair. The pair
+//! takes no `SigningRequest`, the format v1's, by its type.
 
 use std::{cell::RefCell, marker::PhantomData};
 
@@ -14,9 +15,10 @@ use aws_lc_rs::{
 use super::*;
 use crate::{
     recovery::{
-        Expectations, PAIR_PUBLIC_KEY_LENGTH, PairVerifyError, RecoveryPublicKey, RecoverySigner,
-        RestorationPlan, SoftwareSigner, challenge_message, check_challenge, parse_challenge,
-        sign_challenge, verify_pair_signature,
+        CHALLENGE_PREFIX_V2, ExpectationsV2, PAIR_PUBLIC_KEY_LENGTH, PairVerifyError, RecoveryKey,
+        RecoveryPublicKey, RecoverySigner, RecoverySignerV2, RestorationPlanV2, SigningRequest,
+        SoftwareSigner, challenge_message_v2, check_challenge_v2, parse_challenge_v2,
+        sign_challenge_v2, verify_pair_signature,
     },
     text::decode_hex,
 };
@@ -45,8 +47,10 @@ fn scalar_of(text: &str) -> [u8; 48] {
     decode_hex(text).unwrap().try_into().unwrap()
 }
 
-/// An Ed25519 signer that, asked to sign, also has the pair sign the same
-/// request, and keeps the pair's signature and the message.
+/// An Ed25519 signer that, asked to sign a challenge of the format v2,
+/// also has the pair sign the same request, and keeps the pair's signature
+/// and the message. Asked to sign one of the format v1, it signs with
+/// Ed25519 alone: the pair cannot take that request.
 struct Wrapping<'a> {
     ed25519: SoftwareSigner,
     pair: &'a PairSigner,
@@ -59,20 +63,24 @@ impl RecoverySigner for Wrapping<'_> {
     }
 
     fn sign(&self, request: &SigningRequest<'_>) -> Result<[u8; 64], SignerError> {
-        let signature = self.pair.sign(request)?;
-        *self.signed.borrow_mut() = Some((request.message().to_vec(), signature));
         self.ed25519.sign(request)
     }
 }
 
-/// `M` of a challenge, and the pair's signature of it, through
-/// `sign_challenge`.
+impl RecoverySignerV2 for Wrapping<'_> {
+    fn sign_v2(&self, request: &SigningRequestV2<'_>) -> Result<[u8; 64], SignerError> {
+        let signature = self.pair.sign(request)?;
+        *self.signed.borrow_mut() = Some((request.message().to_vec(), signature));
+        self.ed25519.sign_v2(request)
+    }
+}
+
+/// `M` of a challenge of the format v2 that moves an Ed25519 key to the
+/// pair, and the pair's signature of it, through `sign_challenge_v2`.
 fn pair_sign(pair: &PairSigner) -> (Vec<u8>, [u8; PAIR_SIGNATURE_LENGTH]) {
     let ed25519 = SoftwareSigner::from_seed(&mut [7; 32]).unwrap();
-    let new_key = SoftwareSigner::from_seed(&mut [8; 32])
-        .unwrap()
-        .public_key();
-    let plan = RestorationPlan {
+    let new_key = RecoveryKey::Pair(pair.public_key().clone());
+    let plan = RestorationPlanV2 {
         instance_id: "instance".into(),
         recovery_key_epoch: 3,
         admin_id: "adm_1".into(),
@@ -80,11 +88,13 @@ fn pair_sign(pair: &PairSigner) -> (Vec<u8>, [u8; PAIR_SIGNATURE_LENGTH]) {
         binding_id: "rb_1".into(),
         public_identity: "spki-sha256:identity".into(),
         trust_anchor_ref: "anchor".into(),
-        new_recovery_public_key: new_key,
+        recovery_public_key: RecoveryKey::Ed25519(ed25519.public_key()),
+        new_recovery_public_key: new_key.clone(),
     };
-    let message = challenge_message("op_1", 4, 1_790_000_300_000_000, &plan);
-    let challenge = parse_challenge(&message).unwrap();
-    let expectations = Expectations {
+    let message = challenge_message_v2("op_1", 4, 1_790_000_300_000_000, &plan);
+    assert!(message.starts_with(CHALLENGE_PREFIX_V2));
+    let challenge = parse_challenge_v2(&message).unwrap();
+    let expectations = ExpectationsV2 {
         instance_id: "instance",
         now_micros: 1_790_000_000_000_000,
         recovery_key_epoch: Some(3),
@@ -92,16 +102,42 @@ fn pair_sign(pair: &PairSigner) -> (Vec<u8>, [u8; PAIR_SIGNATURE_LENGTH]) {
         trust_anchor_ref: Some("anchor"),
         new_recovery_public_key: Some(&new_key),
     };
-    let verified = check_challenge(&challenge, &expectations).unwrap();
+    let verified = check_challenge_v2(&challenge, &expectations).unwrap();
     let wrapping = Wrapping {
         ed25519,
         pair,
         signed: RefCell::new(None),
     };
-    sign_challenge(&verified, &wrapping).unwrap();
+    sign_challenge_v2(&verified, &wrapping).unwrap();
     let (signed, signature) = wrapping.signed.into_inner().unwrap();
     assert_eq!(signed, message);
     (signed, signature)
+}
+
+/// The pair signs a `SigningRequestV2` and nothing else: its `sign` has
+/// exactly this type (this test does not compile otherwise), and Rust has
+/// no overloading, so a `SigningRequest` of the format v1 is not signable
+/// by the pair. Neither request converts into the other.
+#[test]
+fn the_pair_signs_only_requests_of_the_format_v2() {
+    type PairSign =
+        fn(&PairSigner, &SigningRequestV2<'_>) -> Result<[u8; PAIR_SIGNATURE_LENGTH], SignerError>;
+    use as_ref_v2::Fallback as _;
+    use deref_v2::Fallback as _;
+    use from_v1::Fallback as _;
+    use into_v2::Fallback as _;
+    let sign: PairSign = PairSigner::sign;
+    let _ = sign;
+    assert!(!from_v1::Probe::<SigningRequestV2<'static>>(PhantomData).has());
+    assert!(!into_v2::Probe::<SigningRequest<'static>>(PhantomData).has());
+    assert!(!deref_v2::Probe::<SigningRequest<'static>>(PhantomData).has());
+    assert!(!as_ref_v2::Probe::<SigningRequest<'static>>(PhantomData).has());
+    // The probes see a conversion where there is one: every type from and
+    // into itself, and a box's to what it holds.
+    assert!(into_v2::Probe::<SigningRequestV2<'static>>(PhantomData).has());
+    assert!(from_v1::Probe::<SigningRequest<'static>>(PhantomData).has());
+    assert!(deref_v2::Probe::<Box<SigningRequestV2<'static>>>(PhantomData).has());
+    assert!(as_ref_v2::Probe::<Box<SigningRequestV2<'static>>>(PhantomData).has());
 }
 
 #[test]
@@ -251,6 +287,13 @@ probe!(default, Default);
 probe!(deref, std::ops::Deref);
 probe!(as_bytes, AsRef<[u8]>);
 probe!(partial_eq, PartialEq);
+probe!(from_v1, From<SigningRequest<'static>>);
+probe!(into_v2, Into<SigningRequestV2<'static>>);
+probe!(
+    deref_v2,
+    std::ops::Deref<Target = SigningRequestV2<'static>>
+);
+probe!(as_ref_v2, AsRef<SigningRequestV2<'static>>);
 
 #[test]
 fn the_signer_has_no_trait_that_copies_compares_or_shows_it() {
