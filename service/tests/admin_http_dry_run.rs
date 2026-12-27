@@ -2,22 +2,27 @@
 //! real database, driven with `tower::ServiceExt::oneshot` through the
 //! tests' fake acceptor (`admin_http::test_support::with_admin_peer`).
 //!
-//! Each of the 43 writes of `ADMIN_DRY_RUN_ROUTES` runs twice: first its dry
-//! run, which must answer an applied preview and leave every row of every
-//! table as it was, then the write itself. Every row and column the write
-//! changed must be in the preview: a row of an object in its `changes`
-//! (values included, a generated ID as `null`), a member of a set (the
-//! rows of a grant's bindings and audiences, a service's audiences and a
-//! checker's tenants) in its object's `changes`, a request member in
-//! `not_shown`, or an audit row, whose actions and outcomes give `events`
-//! and `mode`; [`IGNORED`] lists the few columns no object shows. A route
-//! of the table that the run does not exercise fails it.
+//! Each of the 43 writes of `ADMIN_DRY_RUN_ROUTES` runs, some more than
+//! once (enables, disable-only updates, a trust source's full replace, the
+//! revocation of a disabled credential, the toggle both ways): first its
+//! dry run, which must answer an applied preview and leave every row of
+//! every table as it was, then the write itself. Every row and column the
+//! write changed must be in the preview: a row of an object in its
+//! `changes` (values included, a generated ID as `null`), a member of a set
+//! (the rows of a grant's bindings and audiences, a service's audiences and
+//! a checker's tenants) in its object's `changes`, the one column a
+//! request member named in `not_shown` is kept in ([`NOT_SHOWN`]), or an
+//! audit row, whose actions and outcomes give `events` and `mode`;
+//! [`IGNORED`] lists the few columns no object shows. The preview's
+//! `acknowledgement_required` is checked on the write itself. A route of
+//! the table that the run does not exercise fails it.
 //!
 //! The other tests: the refusals of a dry run are the write's (a stale
 //! revision, a disabled tenant, a role not held, an unknown credential, a
 //! malformed body, a member a body does not take), the acknowledgement is
-//! not required of a dry run, and a gated write with the gate on answers
-//! the pending preview and changes nothing.
+//! not required of a dry run, a `before` read that is not of the row the
+//! write changed is the retryable 503, and gated writes with the gate on
+//! answer the pending preview and change nothing.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are
@@ -127,15 +132,28 @@ const IGNORED: [(&str, &str); 3] = [
     ("service_grant", "actor_principal_kind"),
 ];
 
+/// The request members a write takes that no object shows, as `not_shown`
+/// names them, each with the one column it is kept in that no object
+/// shows, `(member, table, column)`. The column may differ from the preview
+/// only when the write's `not_shown` names its member: a name in
+/// `not_shown` excuses no other column.
+const NOT_SHOWN: [(&str, &str, &str); 2] = [
+    // The key set itself; the version shows its fingerprint.
+    ("public_jwks", "trust_keyset_version", "public_jwks"),
+    // An operator credential's key: the credential shows its fingerprint
+    // (`public_identity`), not the algorithm the key gives the row. A
+    // checker's key is kept as its identity and algorithm, both shown.
+    ("public_key_der", "admin_credential", "key_algorithm"),
+];
+
 /// The columns the database stamps with the time of the writing
 /// transaction (`now()`), `(table, column)`: the dry run shows the time of
 /// its own, earlier transaction, so the preview's value is a time no later
 /// than the write's.
-const STAMPED: [(&str, &str); 4] = [
+const STAMPED: [(&str, &str); 3] = [
     ("tenant", "created_at"),
     ("principal", "created_at"),
     ("admin_identity", "created_at"),
-    ("admin_credential", "revoked_at"),
 ];
 
 /// The server's clock: one hour after `T0`.
@@ -313,10 +331,11 @@ async fn seeded() -> (TestDb, PgPool) {
     (db, pool)
 }
 
-/// A response: its status and its JSON body.
+/// A response: its status, its `Retry-After` and its JSON body.
 #[derive(Debug)]
 struct Answer {
     status: StatusCode,
+    retry_after: Option<String>,
     body: Value,
 }
 
@@ -339,9 +358,14 @@ async fn send(
     }
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .map(|value| value.to_str().unwrap().to_owned());
     let bytes = to_bytes(response.into_body(), 8 << 20).await.unwrap();
     Answer {
         status,
+        retry_after,
         body: serde_json::from_slice(&bytes).unwrap(),
     }
 }
@@ -503,8 +527,13 @@ impl Preview<'_> {
             })
     }
 
+    /// Whether no object need show `column` of `table`: an [`IGNORED`]
+    /// column, or the [`NOT_SHOWN`] column of a member this preview names.
     fn ignored(&self, table: &str, column: &str) -> bool {
-        IGNORED.contains(&(table, column)) || self.not_shown.contains(column)
+        IGNORED.contains(&(table, column))
+            || NOT_SHOWN.iter().any(|(member, kept, kept_column)| {
+                (*kept, *kept_column) == (table, column) && self.not_shown.contains(*member)
+            })
     }
 
     /// [`Preview::shows`], or for a [`STAMPED`] column of `table`, whether
@@ -533,9 +562,16 @@ fn row_id(row: &Map<String, Value>) -> &Value {
     row.get("id").or_else(|| row.get("instance_id")).unwrap()
 }
 
-/// Checks the preview `preview` of a write against the rows the write
-/// changed (`before` to `after`) and the object it answered (`object`).
-fn check(what: &str, preview: &Value, object: &Value, before: &Snapshot, after: &Snapshot) {
+/// Checks the preview `preview` of a write of `body` against the rows the
+/// write changed (`before` to `after`) and the object it answered
+/// (`object`).
+fn check(
+    what: &str,
+    body: &Value,
+    preview: &Value,
+    object: &Value,
+    (before, after): (&Snapshot, &Snapshot),
+) {
     let members: BTreeSet<&str> = preview
         .as_object()
         .unwrap()
@@ -579,6 +615,15 @@ fn check(what: &str, preview: &Value, object: &Value, before: &Snapshot, after: 
         );
     }
     assert!(!preview_of.changes.is_empty(), "{what}: no change");
+    // `not_shown` names exactly the members of NOT_SHOWN the body gives a
+    // value.
+    let taken: BTreeSet<String> = NOT_SHOWN
+        .iter()
+        .map(|(member, ..)| *member)
+        .filter(|member| !body[*member].is_null())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(preview_of.not_shown, taken, "{what}");
     let rows = diff(before, after);
 
     // The audit rows the write appended: `events` and `mode`.
@@ -598,11 +643,6 @@ fn check(what: &str, preview: &Value, object: &Value, before: &Snapshot, after: 
         .find(|outcome| ["success_single_actor", "success_widening"].contains(outcome))
         .unwrap_or("success");
     assert_eq!(preview["mode"], mode, "{what}");
-    assert_eq!(
-        preview["acknowledgement_required"],
-        mode != "success",
-        "{what}"
-    );
 
     // Every other row the write changed, in the preview; `seen` holds, by
     // change, the members a row accounts for.
@@ -748,7 +788,10 @@ struct Writes {
 impl Writes {
     /// The write of `route` (a write route) at `path` with `body`: its dry
     /// run, which must answer 200 and change no row, then the write itself,
-    /// whose rows the preview must account for ([`check`]). Returns the
+    /// whose rows the preview must account for ([`check`]). The preview's
+    /// `acknowledgement_required` is checked on the write: when true, the
+    /// write without `acknowledge_widening` is refused (422) and writes
+    /// nothing; when false, the write is sent without it. Returns the
     /// object the write answered.
     async fn write(&mut self, method: Method, route: &str, path: &str, body: Value) -> Value {
         self.exercised.insert((method.to_string(), dry(route)));
@@ -760,6 +803,27 @@ impl Writes {
             snapshot(&self.pool).await == before,
             "{what}: the dry run changed a row"
         );
+        let mut unacknowledged = body.clone();
+        unacknowledged
+            .as_object_mut()
+            .unwrap()
+            .remove("acknowledge_widening");
+        let body = if preview.body["acknowledgement_required"] == true {
+            let refused = send(&self.router, Some(KEY_ROOT), &method, path, &unacknowledged).await;
+            assert_eq!(
+                (refused.status, &refused.body),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &json!({"error": "widening_not_acknowledged"})
+                ),
+                "{what}"
+            );
+            assert!(snapshot(&self.pool).await == before, "{what}");
+            body
+        } else {
+            assert_eq!(preview.body["acknowledgement_required"], false, "{what}");
+            unacknowledged
+        };
         let written = send(&self.router, Some(KEY_ROOT), &method, path, &body).await;
         assert!(
             [StatusCode::OK, StatusCode::CREATED].contains(&written.status),
@@ -771,10 +835,10 @@ impl Writes {
         let after = snapshot(&self.pool).await;
         check(
             &what,
+            &body,
             &preview.body,
             &written.body["object"],
-            &before,
-            &after,
+            (&before, &after),
         );
         self.modes
             .insert(preview.body["mode"].as_str().unwrap().to_owned());
@@ -856,15 +920,45 @@ async fn each_dry_run_previews_its_writes_rows() {
             }),
         )
         .await;
+    let version_path = fill(
+        routes::KEYSET_VERSION,
+        &["ten_a", &keyset_id, &id(&version)],
+    );
+    let version = writes
+        .write(
+            patch.clone(),
+            routes::KEYSET_VERSION,
+            &version_path,
+            json!({"status": "disabled", "expected_revision": revision(&version)}),
+        )
+        .await;
+    // The enable, widening.
     writes
         .write(
             patch.clone(),
             routes::KEYSET_VERSION,
-            &fill(
-                routes::KEYSET_VERSION,
-                &["ten_a", &keyset_id, &id(&version)],
-            ),
-            json!({"status": "disabled", "expected_revision": revision(&version)}),
+            &version_path,
+            json!({"status": "enabled", "expected_revision": revision(&version),
+                   "acknowledge_widening": true}),
+        )
+        .await;
+    // The keyset's disable-only update, then its re-enable, widening.
+    let keyset = writes
+        .write(
+            patch.clone(),
+            routes::KEYSET,
+            &fill(routes::KEYSET, &["ten_a", &keyset_id]),
+            json!({"name": "keyset-h2", "status": "disabled",
+                   "expected_revision": revision(&keyset)}),
+        )
+        .await;
+    writes
+        .write(
+            patch.clone(),
+            routes::KEYSET,
+            &fill(routes::KEYSET, &["ten_a", &keyset_id]),
+            json!({"name": "keyset-h2", "status": "enabled",
+                   "expected_revision": revision(&keyset), "acknowledge_widening": true}),
         )
         .await;
 
@@ -887,12 +981,32 @@ async fn each_dry_run_previews_its_writes_rows() {
             }),
         )
         .await;
+    let source_path = fill(routes::TRUST_SOURCE, &["ten_a", &id(&source)]);
+    let source = writes
+        .write(
+            patch.clone(),
+            routes::TRUST_SOURCE,
+            &source_path,
+            json!({"status": "disabled", "expected_revision": revision(&source)}),
+        )
+        .await;
+    // The full replace: enabled again, renamed, a wider audience set.
     writes
         .write(
             patch.clone(),
             routes::TRUST_SOURCE,
-            &fill(routes::TRUST_SOURCE, &["ten_a", &id(&source)]),
-            json!({"status": "disabled", "expected_revision": revision(&source)}),
+            &source_path,
+            json!({
+                "name": "src-new-2", "exact_issuer": "https://issuer.example",
+                "discovery_url": null, "token_review_endpoint": null,
+                "ca_bundle_ref": null, "ca_fingerprint": null,
+                "reviewer_credential_ref": null, "review_timeout_ms": null,
+                "audiences": ["https://identity.example.com", "https://other.example.com"],
+                "algorithms": ["ES256"], "proof_bounds": {"max_ttl_s": 600, "skew": 1.5},
+                "assertion_profile": "reusable_jwt", "stale_revocation_acknowledged": null,
+                "replay_mode": "reusable", "status": "enabled",
+                "expected_revision": revision(&source), "acknowledge_widening": true,
+            }),
         )
         .await;
 
@@ -923,6 +1037,29 @@ async fn each_dry_run_previews_its_writes_rows() {
             json!({"status": "disabled"}),
         )
         .await;
+    // A disabled credential that is not revoked is revoked all the same:
+    // the write's compare-and-set is on `revoked_at`, not on the status.
+    let credential = writes
+        .write(
+            post.clone(),
+            routes::OPERATOR_CREDENTIALS,
+            &fill(routes::OPERATOR_CREDENTIALS, &[&admin]),
+            key(5),
+        )
+        .await;
+    sqlx::query("UPDATE admin_credential SET status = 'disabled' WHERE id = $1")
+        .bind(id(&credential))
+        .execute(&pool)
+        .await
+        .unwrap();
+    writes
+        .write(
+            patch.clone(),
+            routes::OPERATOR_CREDENTIAL,
+            &fill(routes::OPERATOR_CREDENTIAL, &[&admin, &id(&credential)]),
+            json!({"status": "disabled"}),
+        )
+        .await;
     let role = writes
         .write(
             post.clone(),
@@ -932,12 +1069,23 @@ async fn each_dry_run_previews_its_writes_rows() {
                    "acknowledge_widening": true}),
         )
         .await;
+    let role_path = fill(routes::OPERATOR_ROLE, &[&id(&role)]);
+    let role = writes
+        .write(
+            patch.clone(),
+            routes::OPERATOR_ROLE,
+            &role_path,
+            json!({"status": "disabled", "expected_revision": revision(&role),
+                   "acknowledge_widening": true}),
+        )
+        .await;
+    // The enable, widening.
     writes
         .write(
             patch.clone(),
             routes::OPERATOR_ROLE,
-            &fill(routes::OPERATOR_ROLE, &[&id(&role)]),
-            json!({"status": "disabled", "expected_revision": revision(&role),
+            &role_path,
+            json!({"status": "enabled", "expected_revision": revision(&role),
                    "acknowledge_widening": true}),
         )
         .await;
@@ -960,12 +1108,23 @@ async fn each_dry_run_previews_its_writes_rows() {
                    "status": "enabled", "acknowledge_widening": true}),
         )
         .await;
+    let entry_path = fill(routes::EGRESS_ENTRY, &[&id(&entry)]);
+    let entry = writes
+        .write(
+            patch.clone(),
+            routes::EGRESS_ENTRY,
+            &entry_path,
+            json!({"status": "disabled", "expected_revision": revision(&entry),
+                   "acknowledge_widening": true}),
+        )
+        .await;
+    // The enable, widening.
     writes
         .write(
             patch.clone(),
             routes::EGRESS_ENTRY,
-            &fill(routes::EGRESS_ENTRY, &[&id(&entry)]),
-            json!({"status": "disabled", "expected_revision": revision(&entry),
+            &entry_path,
+            json!({"status": "enabled", "expected_revision": revision(&entry),
                    "acknowledge_widening": true}),
         )
         .await;
@@ -1238,6 +1397,25 @@ async fn each_dry_run_previews_its_writes_rows() {
             json!({"status": "disabled", "expected_revision": revision(&binding)}),
         )
         .await;
+    // Enabled again by a full replace, widening, and disabled again.
+    let binding = writes
+        .write(
+            patch.clone(),
+            routes::BINDING,
+            &binding_path,
+            json!({"name": "bn-new-2", "profile": "generic_production",
+                   "claim_match_policy": {"sub": "new-2"}, "status": "enabled",
+                   "expected_revision": revision(&binding), "acknowledge_widening": true}),
+        )
+        .await;
+    let binding = writes
+        .write(
+            patch.clone(),
+            routes::BINDING,
+            &binding_path,
+            json!({"status": "disabled", "expected_revision": revision(&binding)}),
+        )
+        .await;
     writes
         .write(
             delete.clone(),
@@ -1259,6 +1437,16 @@ async fn each_dry_run_previews_its_writes_rows() {
             routes::INSTANCE_SECURITY_POLICY,
             routes::INSTANCE_SECURITY_POLICY,
             json!({"widening_second_approver": true, "expected_revision": 1}),
+        )
+        .await;
+    // And off again, which needs the acknowledgement.
+    writes
+        .write(
+            patch.clone(),
+            routes::INSTANCE_SECURITY_POLICY,
+            routes::INSTANCE_SECURITY_POLICY,
+            json!({"widening_second_approver": false, "expected_revision": 2,
+                   "acknowledge_widening": true}),
         )
         .await;
 
@@ -1362,38 +1550,142 @@ async fn a_dry_run_refuses_as_its_write() {
     db.drop([pool]).await;
 }
 
-/// With the gate on, a widening write goes pending: its dry run answers
-/// the operation it would store (200), changes nothing, and agrees with
-/// the write's own 202 on the operation's tenant, kind, expected revision
-/// and plan members.
+/// Waits until a connection to the database of `pool` waits on a lock: the
+/// one `run` sends its request over. Panics if `run` ends first, or after
+/// ten seconds.
+async fn wait_on_lock<T>(pool: &PgPool, run: &tokio::task::JoinHandle<T>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            !run.is_finished() && std::time::Instant::now() < deadline,
+            "the dry run never waited on the row lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A dry run whose `before` read is not of the row its write changed
+/// answers the retryable 503 `auth_unavailable` and keeps nothing. Another
+/// transaction holds an uncommitted update of the keyset `ks_a` (revision 1
+/// to 2) and the policy row `FOR UPDATE`. The dry run of a keyset rename
+/// expecting revision 2 reads `before` at revision 1, then its write waits
+/// on the policy row (a keyset update takes it `FOR SHARE` before the
+/// keyset row); once the other commits, the write applies at revision 2,
+/// so the preview would show a `before` the write did not change. With the
+/// row settled, the same dry run answers its preview.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_gated_dry_run_answers_the_pending_preview() {
+async fn a_dry_run_whose_before_is_stale_answers_503() {
     let (db, pool) = seeded().await;
-    sqlx::query(
-        "UPDATE instance_security_policy \
-         SET widening_second_approver = true, revision = revision + 1",
+    let router = router(&pool);
+    let blocker_pool = db.pool().await;
+    let mut blocker = blocker_pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "UPDATE trust_keyset SET name = 'ks_a2', revision = revision + 1 WHERE id = 'ks_a'; \
+         SELECT 1 FROM instance_security_policy FOR UPDATE",
     )
-    .execute(&pool)
+    .execute(&mut *blocker)
     .await
     .unwrap();
-    let router = router(&pool);
-    let bindings = fill(admin_http::BINDINGS, &["ten_a"]);
-    let body = json!({"name": "bn-x", "trust_source_id": "tsrc_a",
-                      "profile": "generic_production", "claim_match_policy": {"sub": "x"},
-                      "workload_principal_id": "wld_a", "status": "enabled",
-                      "acknowledge_widening": true});
-    let before = snapshot(&pool).await;
-    let preview = send(
-        &router,
-        Some(KEY_ROOT),
-        &Method::POST,
-        &dry(&bindings),
-        &body,
-    )
-    .await;
+    let path = dry(&fill(admin_http::KEYSET, &["ten_a", "ks_a"]));
+    let body = json!({"name": "renamed", "status": "enabled", "expected_revision": 2});
+    let run = tokio::spawn({
+        let (router, path, body) = (router.clone(), path.clone(), body.clone());
+        async move { send(&router, Some(KEY_ROOT), &Method::PATCH, &path, &body).await }
+    });
+    // The dry run's write waits on the policy row's lock.
+    wait_on_lock(&pool, &run).await;
+    blocker.commit().await.unwrap();
+    let settled = snapshot(&pool).await;
+    let refused = run.await.unwrap();
+    assert_eq!(
+        (
+            refused.status,
+            refused.retry_after.as_deref(),
+            &refused.body
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1"),
+            &json!({"error": "auth_unavailable"})
+        )
+    );
+    assert!(snapshot(&pool).await == settled);
+    let keyset: (String, i64) =
+        sqlx::query_as("SELECT name, revision FROM trust_keyset WHERE id = 'ks_a'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(keyset, ("ks_a2".to_owned(), 2));
+
+    let preview = send(&router, Some(KEY_ROOT), &Method::PATCH, &path, &body).await;
     assert_eq!(preview.status, StatusCode::OK, "{preview:?}");
-    assert!(snapshot(&pool).await == before);
+    assert_eq!(
+        preview.body["changes"][0]["before"],
+        json!({"name": "ks_a2", "revision": 2})
+    );
+
+    // An object whose create commits between the two: `before` finds no
+    // row, and the write then applies to it. That is no 404.
+    let mut blocker = blocker_pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO trust_keyset (id, tenant_id, name, status) VALUES \
+           ('ks_new', 'ten_a', 'ks_new', 'enabled'); \
+         SELECT 1 FROM instance_security_policy FOR UPDATE",
+    )
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    let path = dry(&fill(admin_http::KEYSET, &["ten_a", "ks_new"]));
+    let body = json!({"name": "renamed_new", "status": "enabled", "expected_revision": 1});
+    let run = tokio::spawn({
+        let (router, path, body) = (router.clone(), path.clone(), body.clone());
+        async move { send(&router, Some(KEY_ROOT), &Method::PATCH, &path, &body).await }
+    });
+    wait_on_lock(&pool, &run).await;
+    blocker.commit().await.unwrap();
+    let refused = run.await.unwrap();
+    assert_eq!(
+        (refused.status, refused.retry_after.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+        "{refused:?}"
+    );
+    let preview = send(&router, Some(KEY_ROOT), &Method::PATCH, &path, &body).await;
+    assert_eq!(preview.status, StatusCode::OK, "{preview:?}");
+
+    blocker_pool.close().await;
+    db.drop([pool]).await;
+}
+
+/// The pending write of `method path` with `body`: its dry run answers the
+/// operation it would store (200), changes nothing, and says whether the
+/// write needs `acknowledge_widening`; the write itself, then, refuses
+/// without the acknowledgement exactly when the preview says it needs it
+/// (422, nothing written), and goes pending (202) with an operation whose
+/// tenant, kind, expected revision and plan members the preview's are.
+/// Returns the preview's `acknowledgement_required`.
+async fn pending(
+    pool: &PgPool,
+    router: &Router,
+    method: &Method,
+    path: &str,
+    body: &Value,
+) -> bool {
+    let what = format!("{method} {path}");
+    let before = snapshot(pool).await;
+    let preview = send(router, Some(KEY_ROOT), method, &dry(path), body).await;
+    assert_eq!(preview.status, StatusCode::OK, "{what}: {preview:?}");
+    assert!(snapshot(pool).await == before, "{what}");
     let members: BTreeSet<&str> = preview
         .body
         .as_object()
@@ -1409,19 +1701,136 @@ async fn a_gated_dry_run_answers_the_pending_preview() {
             "acknowledgement_required",
             "operation",
             "generated"
-        ])
+        ]),
+        "{what}"
     );
-    assert_eq!(preview.body["dry_run"], true);
-    let pending = send(&router, Some(KEY_ROOT), &Method::POST, &bindings, &body).await;
-    assert_eq!(pending.status, StatusCode::ACCEPTED, "{pending:?}");
+    assert_eq!(preview.body["dry_run"], true, "{what}");
+    assert_eq!(preview.body["mode"], "pending", "{what}");
+    let required = preview.body["acknowledgement_required"].as_bool().unwrap();
+    let mut unacknowledged = body.clone();
+    unacknowledged
+        .as_object_mut()
+        .unwrap()
+        .remove("acknowledge_widening");
+    let body = if required {
+        let refused = send(router, Some(KEY_ROOT), method, path, &unacknowledged).await;
+        assert_eq!(
+            (refused.status, &refused.body),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({"error": "widening_not_acknowledged"})
+            ),
+            "{what}"
+        );
+        assert!(snapshot(pool).await == before, "{what}");
+        body
+    } else {
+        &unacknowledged
+    };
+    let pending = send(router, Some(KEY_ROOT), method, path, body).await;
+    assert_eq!(pending.status, StatusCode::ACCEPTED, "{what}: {pending:?}");
     let (previewed, stored) = (&preview.body["operation"], &pending.body["operation"]);
     for member in ["tenant_id", "kind", "expected_revision"] {
-        assert_eq!(previewed[member], stored[member], "{member}");
+        assert_eq!(previewed[member], stored[member], "{what}: {member}");
     }
     let plan = |operation: &Value| -> BTreeSet<String> {
         let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
         plan.as_object().unwrap().keys().cloned().collect()
     };
-    assert_eq!(plan(previewed), plan(stored));
+    assert_eq!(plan(previewed), plan(stored), "{what}");
+    required
+}
+
+/// With the gate on, a widening write goes pending, and its dry run answers
+/// the operation it would store ([`pending`]): a binding, a grant, a
+/// keyset, a keyset version, a trust source, an operator enrollment and an
+/// egress entry, each needing the acknowledgement; and the policy toggle,
+/// which needs it only to set `false` (its `true` is pending with the gate
+/// off, single actor mode off).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_gated_dry_run_answers_the_pending_preview() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let policy = admin_http::INSTANCE_SECURITY_POLICY;
+    let on = json!({"widening_second_approver": true, "expected_revision": 1});
+    assert!(!pending(&pool, &router, &Method::PATCH, policy, &on).await);
+    sqlx::query(
+        "UPDATE instance_security_policy \
+         SET widening_second_approver = true, revision = revision + 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let off = json!({"widening_second_approver": false, "expected_revision": 2,
+                     "acknowledge_widening": true});
+    assert!(pending(&pool, &router, &Method::PATCH, policy, &off).await);
+
+    let tenant = |route: &str| fill(route, &["ten_a"]);
+    let writes = [
+        (
+            tenant(admin_http::BINDINGS),
+            json!({"name": "bn-x", "trust_source_id": "tsrc_a",
+                   "profile": "generic_production", "claim_match_policy": {"sub": "x"},
+                   "workload_principal_id": "wld_a", "status": "enabled",
+                   "acknowledge_widening": true}),
+        ),
+        (
+            tenant(admin_http::GRANTS),
+            json!({
+                "name": "deploy", "actor_principal_id": "wld_a", "target_service_id": null,
+                "mode": "direct", "scopes": ["read"], "default_scopes": null,
+                "resource_constraints": {}, "max_ttl": 60, "valid_until": null,
+                "status": "enabled", "activation_state": "not_required",
+                "allowed_binding_ids": ["bnd_a1"], "resource_server_ids": ["rs_1"],
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            tenant(admin_http::KEYSETS),
+            json!({"name": "keyset-x", "status": "enabled", "acknowledge_widening": true}),
+        ),
+        (
+            fill(admin_http::KEYSET_VERSIONS, &["ten_a", "ks_a"]),
+            json!({
+                "public_jwks": {"keys": [{"kty": "EC", "kid": "k1", "crv": "P-256",
+                                          "x": A_X, "y": A_Y}]},
+                "effective_at": i64::try_from(T0).unwrap(), "expires_at": null,
+                "status": "enabled",
+                "provenance": {"supplied_by": "operator", "via": ["upload"]},
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            tenant(admin_http::TRUST_SOURCES),
+            json!({
+                "name": "src-x", "kind": "uploaded_jwks",
+                "exact_issuer": "https://issuer.example", "discovery_url": null,
+                "jwks_keyset_id": "ks_a", "token_review_endpoint": null,
+                "ca_bundle_ref": null, "ca_fingerprint": null,
+                "reviewer_credential_ref": null, "review_timeout_ms": null,
+                "audiences": ["https://identity.example.com"], "algorithms": ["ES256"],
+                "proof_bounds": {"max_ttl_s": 600, "skew": 1.5},
+                "assertion_profile": "reusable_jwt", "stale_revocation_acknowledged": null,
+                "replay_mode": "reusable", "status": "enabled", "acknowledge_widening": true,
+            }),
+        ),
+        (
+            admin_http::OPERATORS.to_owned(),
+            json!({"public_key_der": base64url(&spki(9)), "trust_anchor_ref": ANCHOR,
+                   "acknowledge_widening": true}),
+        ),
+        (
+            admin_http::EGRESS_ALLOWLIST.to_owned(),
+            json!({"purpose": "jwks", "exact_destination": "https://idp.example/jwks",
+                   "status": "enabled", "acknowledge_widening": true}),
+        ),
+    ];
+    for (path, body) in writes {
+        assert!(
+            pending(&pool, &router, &Method::POST, &path, &body).await,
+            "{path}"
+        );
+    }
     db.drop([pool]).await;
 }

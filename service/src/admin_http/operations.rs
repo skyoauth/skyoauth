@@ -150,9 +150,15 @@ struct PreviewedOperation {
 impl OperationBody {
     /// The preview of this operation, which a dry run read before it was
     /// rolled back: each string of the plan that is one of `ids`, the IDs the
-    /// run generated, becomes `null`. A plan that cannot be read back or
-    /// written again is a server error.
-    pub(super) fn preview(self, ids: &[String]) -> Result<PendingPreview, RegistryError> {
+    /// run generated, becomes `null`. `acknowledgement_required` is the
+    /// handler's: whether the write is refused without
+    /// `acknowledge_widening`. A plan that cannot be read back or written
+    /// again is a server error.
+    pub(super) fn preview(
+        self,
+        ids: &[String],
+        acknowledgement_required: bool,
+    ) -> Result<PendingPreview, RegistryError> {
         let unreadable = || {
             RegistryError::Other(sqlx::Error::Decode(
                 "the previewed operation's plan has no canonical text".into(),
@@ -167,7 +173,7 @@ impl OperationBody {
         Ok(PendingPreview {
             dry_run: true,
             mode: "pending",
-            acknowledgement_required: true,
+            acknowledgement_required,
             operation: PreviewedOperation {
                 tenant_id: self.tenant_id,
                 kind: self.kind,
@@ -701,7 +707,7 @@ mod tests {
         )
         .into();
         let ids = ["bnd_new".to_owned(), "evt_1".to_owned()];
-        let preview = serde_json::to_value(operation.preview(&ids).unwrap()).unwrap();
+        let preview = serde_json::to_value(operation.preview(&ids, true).unwrap()).unwrap();
         assert_eq!(
             preview,
             serde_json::json!({
@@ -721,6 +727,12 @@ mod tests {
                 "generated": ["binding_id", "list.1", "object.id"],
             })
         );
+        // The handler says whether the write needs the acknowledgement (a
+        // policy toggle to `true` does not).
+        let mut operation = page_operation(0, 0);
+        operation.plan = r#"{"widening_second_approver":true}"#.into();
+        let preview = operation.preview(&ids, false).unwrap();
+        assert!(!preview.acknowledgement_required);
     }
 
     /// The size bound of a pending operation measures the operation as this

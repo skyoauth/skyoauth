@@ -204,7 +204,10 @@ pub(super) async fn create<R: Runner>(
             server,
             checker: checker.id().to_owned(),
         }]
-    });
+    })
+    // The key itself is in no read: the checker shows its identity and
+    // algorithm.
+    .not_shown(&["public_key_der"]);
     let new = body.into_create(server_id);
     R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
@@ -236,8 +239,15 @@ pub(super) async fn update<R: Runner>(
     let AdminWrite { peer, body, .. } = write;
     let Path((server_id, checker_id)) = parameter(path)?;
     no_nul([server_id.as_str(), checker_id.as_str()])?;
+    // A rotation's key itself is in no read, as at the create.
+    let not_shown: &'static [&'static str] = if body.public_key_der.is_some() {
+        &["public_key_der"]
+    } else {
+        &[]
+    };
     let (changes, expected_revision) = body.into_changes();
-    let preview = Preview::update(checker(&server_id, &checker_id), expected_revision);
+    let preview =
+        Preview::update(checker(&server_id, &checker_id), expected_revision).not_shown(not_shown);
     R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             parent(

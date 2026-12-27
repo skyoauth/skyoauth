@@ -235,22 +235,29 @@ say where they differ; the contract is public-api API-164.
   before the write, first in the write's transaction and with no extra
   lock, then the write runs, then the object is read again. The basis is
   checked instead: when the write applies, the `before` read must be of
-  the revision the request expected (an operator's or credential's
-  disable, which take none: of an enabled one), or the answer is 503
-  `auth_unavailable` with `Retry-After`. A refusal of the `before` read
+  the row the write changed, by the write's own check: of the revision
+  the request expected (an operator's disable, which takes none: of an
+  enabled one; a credential's revocation: of one whose `revoked_at` is
+  unset), or the answer is 503
+  `auth_unavailable` with `Retry-After`, as it is when that read found no
+  object and the write then did. A refusal of the `before` read
   never replaces the write's own. The events and `mode` come from the
   audit events the run appended. It shows nothing the caller could not
   read with a `GET`; a registry test runs each dry run route and its write
   and checks that every row the write changes is shown, named in
   `not_shown` or an audit row.
-- **A renderer beyond its revision.** A tenant's object shows the
-  policy's `single_actor_mode` and `widening_second_approver`, read from
-  the policy row, which the tenant's revision does not cover. No tenant
-  write changes them, so a tenant update's diff leaves them out, whatever
-  a policy write committed between its two reads. The other `GET`
-  renderers take members only from their object's row and its sets (their
-  other joins are existence checks); the operator and credential objects
-  have no revision.
+- **Members beyond the revision.** A tenant's object shows the policy's
+  `single_actor_mode` and `widening_second_approver`, read from the
+  policy row, which the tenant's revision does not cover. The policy's own
+  `single_actor_mode`, `audit_sink_config_digest` and
+  `audit_sink_validated_at` are written without a revision bump, by
+  `start`'s mirror of the deployment configuration and by the sink
+  forwarder's validation record. No dry-run write changes any of these, so
+  the diff carries each from `before` into `after` and never shows it as
+  changed, whatever another writer committed between the two reads. The
+  other `GET` renderers take members only from their object's row and its
+  sets (their other joins are existence checks); the operator and
+  credential objects have no revision.
 - **Effects a rollback does not undo.** No write changes state in the
   process or wakes another task (the sink forwarder reads committed rows).
   Two effects remain: IDs are drawn from the generator, and a write that
