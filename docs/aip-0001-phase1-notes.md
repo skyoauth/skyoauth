@@ -375,6 +375,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-27 12:20: #559 #561 #560 merged (fd36fc2 = M1a gate merge-base; TEST runs verdict then opens gate PR). Cutover on side branch claude/recovery-cutover (no PR); TEST edits protected files for lead sign-off.
 - 12-27 14:11: **GATE M1a PASSED AND DECLARED** (#562 → b60fb1c; verdict run 52112262358 on fd36fc2, 19/19). Now: T13.11 PR 2 (claude/recovery-cutover + -tests, lead-signed tests at cca9e10; fixes in progress; A32 row/a32_pair + re-stamp M1a next), then PR; M1b/M2 planning.
 - 12-27 14:30: M2 plan in docs/aip-0001-phase2-notes.md; owner items U1-U10 in OWNER_ITEMS.md. Start T2 (Verus gate fixes) when TEST is free; no M2 code before T13.11 PR 2 merges and owner answers.
+- 12-27 16:15: #563 merged (77f3eaf): T13.11 PR 2 (hybrid recovery key cutover). Remaining of T13.11: PR 3 (keygen/A64 rows) per the proposal; follow-up: demo second rotation (needs clock advance in installation.rs). Next: TEST Verus gate fixes; CODING idle until owner answers U1-U10 (M2), except T13.11 PR 3 / T13.3 diff-dry-run.
 
 ## Environment facts
 
