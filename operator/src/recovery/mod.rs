@@ -83,11 +83,50 @@
 //!   `recovery-sha384:` and 96 lowercase hexadecimal digits, for either
 //!   algorithm;
 //! - [`PairSigner`]: the pair built from its two secrets, the ML-DSA-87
-//!   seed and the P-384 scalar, which signs a [`SigningRequest`] with
-//!   both halves;
+//!   seed and the P-384 scalar, which signs a [`SigningRequestV2`] with
+//!   both halves, and by its type nothing else: never a [`SigningRequest`],
+//!   so never a challenge of the format v1;
 //! - [`parse_key_file`] and [`parse_public_key_file`]: the text of the key
 //!   file and of the public key file of section 1, bytes to keys. Reading
 //!   the files (their checks and bounds) is the binary's.
+//!
+//! # The challenge format v2
+//!
+//! The challenge format of the hybrid recovery key
+//! (docs/proposals/recovery-hybrid-key.md, section 4; the format note,
+//! section 4), for Ed25519 keys and the pair alike, beside the format v1
+//! above, which is unchanged. No command uses it yet (PR 1b of that
+//! proposal):
+//!
+//! ```text
+//! C = canonical JSON of the same seven members as in the format v1,
+//!     "kind": "operator_restoration" among them, with a plan of eleven:
+//!     the eight of the format v1, plus
+//!       "recovery_key_algorithm"      the signing key's: "ed25519" or
+//!                                     "mldsa87+p384"
+//!       "recovery_public_key"         the signing key, lowercase hex of its
+//!                                     encoding (64 or 5390 digits)
+//!       "new_recovery_key_algorithm"  the new key's, likewise
+//!     and "new_recovery_public_key" the new key's encoding in lowercase
+//!     hex, 64 or 5390 digits by its algorithm
+//! M = "skyoauth.recovery_challenge.v2\n" || C
+//! ```
+//!
+//! `C` is written and read as in the format v1 (byte-wise order at both
+//! levels, no whitespace, the same escapes), by [`canonical_json_v2`],
+//! [`challenge_message_v2`] and [`parse_challenge_v2`] over a
+//! [`RestorationPlanV2`], whose two keys are [`RecoveryKey`]s of either
+//! algorithm. [`check_challenge_v2`] checks a [`ChallengeV2`] against the
+//! operator's [`ExpectationsV2`], as [`check_challenge`] does.
+//!
+//! [`sign_challenge_v2`] signs a [`VerifiedChallengeV2`] with Ed25519,
+//! through a [`RecoverySignerV2`] whose key must be the plan's
+//! `recovery_public_key`, as a [`SigningRequestV2`]: a request type of its
+//! own, which only [`sign_challenge_v2`] makes, so neither format's request
+//! can be signed as the other's. [`verify_response_v2`] checks a signature
+//! over a v2 `M` with the plan's own recovery key, Ed25519 or the pair.
+//! The prefix of `M` separates the two formats: each parser refuses the
+//! other's `M`.
 //!
 //! No I/O or clock is used: the time is the caller's. The one random
 //! source is the [`PairSigner`]'s: both halves sign with hedged
@@ -97,6 +136,7 @@
 
 pub(crate) mod canonical;
 mod challenge;
+mod challenge_v2;
 mod key;
 mod key_file;
 mod pair;
@@ -105,10 +145,14 @@ mod sign;
 
 use std::time::Duration;
 
-pub use canonical::{canonical_json, challenge_message};
+pub use canonical::{canonical_json, canonical_json_v2, challenge_message, challenge_message_v2};
 pub use challenge::{
     Challenge, ChallengeError, Expectations, Refusal, RestorationPlan, VerifiedChallenge,
     check_challenge, parse_challenge,
+};
+pub use challenge_v2::{
+    ChallengeV2, ExpectationsV2, RecoveryKey, RestorationPlanV2, VerifiedChallengeV2,
+    check_challenge_v2, parse_challenge_v2,
 };
 pub use key::{KeyError, RecoveryPublicKey};
 pub use key_file::{KeyTextError, PublicKeyTextError, parse_key_file, parse_public_key_file};
@@ -118,8 +162,9 @@ pub use pair::{
 };
 pub use pair_sign::{PairSeedError, PairSigner};
 pub use sign::{
-    RecoverySigner, SignError, SignedResponse, SignerError, SigningRequest, SoftwareSigner,
-    VerifyError, sign_challenge, verify_response,
+    RecoverySigner, RecoverySignerV2, SignError, SignedResponse, SignerError, SigningRequest,
+    SigningRequestV2, SoftwareSigner, VerifyError, sign_challenge, sign_challenge_v2,
+    verify_response, verify_response_v2,
 };
 
 /// The length of a recovery public key, in bytes (the service's
@@ -133,6 +178,10 @@ pub const SIGNATURE_LENGTH: usize = 64;
 /// The domain-separation prefix of `M`, with its newline (the service's
 /// `CHALLENGE_PREFIX`).
 pub const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v1\n";
+
+/// The domain-separation prefix of `M` in the challenge format v2, with
+/// its newline (the service's `CHALLENGE_PREFIX_V2`).
+pub const CHALLENGE_PREFIX_V2: &[u8] = b"skyoauth.recovery_challenge.v2\n";
 
 /// The one challenge kind, `C`'s `kind` (the service's
 /// `OPERATOR_RESTORATION`).
@@ -184,8 +233,21 @@ pub const PLAN_PUBLIC_IDENTITY: &str = "public_identity";
 pub const PLAN_TRUST_ANCHOR_REF: &str = "trust_anchor_ref";
 
 /// The plan member that holds the new recovery public key, 64 lowercase
-/// hexadecimal digits.
+/// hexadecimal digits (in the format v2, the lowercase hexadecimal digits
+/// of the encoding of [`PLAN_NEW_RECOVERY_KEY_ALGORITHM`]: 64 or 5390).
 pub const PLAN_NEW_RECOVERY_PUBLIC_KEY: &str = "new_recovery_public_key";
+
+/// Format v2: the plan member that names the algorithm of the recovery key
+/// that must sign, [`ED25519_ALGORITHM`] or [`PAIR_ALGORITHM`].
+pub const PLAN_RECOVERY_KEY_ALGORITHM: &str = "recovery_key_algorithm";
+
+/// Format v2: the plan member that holds the recovery key that must sign,
+/// the lowercase hexadecimal digits of its encoding (64 or 5390).
+pub const PLAN_RECOVERY_PUBLIC_KEY: &str = "recovery_public_key";
+
+/// Format v2: the plan member that names the algorithm of the new recovery
+/// public key, [`ED25519_ALGORITHM`] or [`PAIR_ALGORITHM`].
+pub const PLAN_NEW_RECOVERY_KEY_ALGORITHM: &str = "new_recovery_key_algorithm";
 
 /// The name of the Ed25519 recovery key's algorithm, in the identity's
 /// preimage (docs/proposals/recovery-hybrid-key.md, section 3).
