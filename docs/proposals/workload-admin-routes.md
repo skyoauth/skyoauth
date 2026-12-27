@@ -3,7 +3,7 @@
 Status: proposal, drafted 2026-12-19 for the lead's review, revised the
 same day after it: the lead's rulings on OQ-WR-1 to OQ-WR-9 and OQ-WR-12
 are recorded under [Open questions](#open-questions), and OQ-WR-10 and
-OQ-WR-11 are put to the user. No code,
+OQ-WR-11 were put to the user (decided 2026-12-27, below). No code,
 contract, migration or test change in this PR; no task box is ticked by
 it. It plans the served routes of the workload provisioning objects
 (tenants, workload and service principals, service identities, principal
@@ -41,7 +41,9 @@ for the shape of a new gated kind, and
   ruling names stays for the lead's review of the slice that builds it.
 - **Put to the user, through the lead:** OQ-WR-10 (the residual of the
   user's D3; the lead's position confirms D3) and OQ-WR-11 (the pending
-  exit code, still a lead interim).
+  exit code, still a lead interim). **Decided** (the owner, 2026-12-27,
+  relayed by the lead): no second approver for the open group; exit 0 for
+  a pending write, for now.
 
 ## Scope
 
@@ -1146,6 +1148,7 @@ ruling where there is one.
   user's). **Put to the user** (through the lead, 2026-12-19): the
   lead's position is (a), which confirms D3 as the user already decided
   it (2026-11-27; tasks:1092); the S10a PRs record the residual.
+  **Decided** (the owner, 2026-12-27): (a), no second approver.
 - **OQ-WR-11. The exit code of a pending write.** Still the lead's
   interim, 0 with `result: pending, not applied` (remote client, open
   question 4); the grant and binding families add pending writes.
@@ -1154,6 +1157,7 @@ ruling where there is one.
   tied to S9b's own question of the pending exit code
   ([remote client](operator-cli-remote.md#open-questions), open question
   4): one answer for every family.
+  **Decided** (the owner, 2026-12-27): exit 0, for now.
 - **OQ-WR-12. A short disable for the workload objects.** API-157 allows
   one short `PATCH`, the trust source's
   `{"status":"disabled","expected_revision":n}` (incident response, lead
