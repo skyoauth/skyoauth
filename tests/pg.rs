@@ -638,6 +638,8 @@ mod security {
     ))]
     #[path = "a64_remote.rs"]
     mod a64_remote;
+    #[path = "a64_remote_approve.rs"]
+    mod a64_remote_approve;
     #[path = "a65.rs"]
     mod a65;
     // The A65 issue on the local socket, and the built server's start and

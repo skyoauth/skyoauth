@@ -2000,7 +2000,8 @@ legs = [
   "operator/ubuntu",
   "recovery-offline/ubuntu",
 ]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "b3e0522aca652873969b47d99da664009295bcb2139ed7baf80bd1b334d74e0a"
 tests = [
   "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_pos_a_challenge_signed_within_its_ttl_is_accepted",
   "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_neg_a_challenge_is_refused_from_its_expiry",
@@ -2008,11 +2009,14 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a64_remote::a64_pos_a_scoped_remote_write_applies_on_the_served_binary_audited_for_the_operators_key",
   "nextest:skyoauth-scenarios/pg/security::a64_remote::a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a64_remote::a64_neg_no_private_key_bytes_reach_the_served_database_log_or_output",
+  "nextest:skyoauth-scenarios/pg/security::a64_remote_approve::a64_pos_an_approve_sent_by_the_operator_applies_on_the_served_binary",
   "nextest:skyoauth-operator/operator/cli::a64::a64_pos_a_software_key_file_signs_a_challenge_offline",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_seed_file_others_can_read_or_a_link_is_refused_before_signing",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_challenge_for_another_instance_is_refused_offline",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_local_requests_carry_no_private_key_material",
   "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_remote_enrollment_carries_only_the_public_key",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_an_unsupported_key_source_is_refused_with_no_fallback_to_the_key_file",
+  "nextest:skyoauth-operator/operator/signature::a64_neg_a_signer_that_fails_is_refused_with_no_fallback",
   "nextest:skyoauth-operator/recovery_offline/applied::a64_pos_the_offline_response_restores_at_the_carried_clock",
   "nextest:skyoauth-operator/recovery_offline/real_time::a64_pos_one_recovery_in_real_time_on_the_served_binary",
   "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_a_replayed_offline_response_is_refused",

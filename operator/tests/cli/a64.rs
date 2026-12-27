@@ -1,8 +1,7 @@
 //! A64 on the `operator` job's leg (ubuntu; macOS and Windows deferred):
 //! the workstation's software key file and the bytes the operator sends.
-//! **A64 partial; A64 M1a stays `planned`, with no stamp**: these tests are
-//! registered on its planned M1a stage, so they count for nothing in the
-//! report; the chain's own tests are the `recovery_offline` target's.
+//! **Evidence for A64's M1a stage**, which is `implemented`; the chain's own
+//! tests are the `recovery_offline` target's.
 //!
 //! Expected (A64: "offline recovery", "key export into the pod",
 //! "wrong-instance challenge"; layout §5 Q6: "per-OS transport and
@@ -47,8 +46,9 @@ use super::{
     Run, TempDir,
     online::unix::Fake,
     remote::{
-        INSTANCE as REMOTE_INSTANCE, remote, remote_command,
+        INSTANCE as REMOTE_INSTANCE, parsed, remote, remote_command,
         unix::{Files, shared, tls_fixture},
+        unread, usage,
     },
     run_up_to,
 };
@@ -191,6 +191,18 @@ impl Offline {
         ];
         run_up_to(None, &arguments, 4)
     }
+}
+
+#[test]
+fn a64_neg_an_unsupported_key_source_is_refused_with_no_fallback_to_the_key_file() {
+    let source = |value| remote(&unread("tenants", "list", &["--key-source", value]), &[]);
+    // `--key` is given and is not read in the unsupported source's place.
+    assert_eq!(
+        source("pkcs11"),
+        usage("pkcs11 is not supported in M1a on Linux")
+    );
+    // The control: the only source there is goes on to read its files.
+    assert_eq!(source("file"), parsed("tenants", "list"));
 }
 
 #[test]
