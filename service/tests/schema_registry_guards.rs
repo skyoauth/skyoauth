@@ -99,7 +99,8 @@ const NO_DELETE: [&str; 15] = [
 ];
 
 /// The list tables: a row is deleted to shrink its owner's set.
-const LIST_TABLES: [&str; 4] = [
+const LIST_TABLES: [&str; 5] = [
+    "oauth_client_resource_server",
     "resource_server_checker_tenant",
     "service_identity_resource_server",
     "service_grant_binding",
@@ -347,7 +348,6 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
             [
                 "application_origin",
                 "oauth_client",
-                "oauth_client_resource_server",
                 "human_access_policy",
                 "human_provider",
                 "tenant_login_state",

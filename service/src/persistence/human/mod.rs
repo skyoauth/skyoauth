@@ -71,7 +71,7 @@ pub use config::{
 pub use model::{
     ApplicationOrigin, HumanAccessPolicy, HumanAuthentication, HumanProvider, NewApplicationOrigin,
     NewHumanAccessPolicy, NewHumanAuthentication, NewHumanProvider, NewOAuthClient, OAuthClient,
-    OriginSecurity, PolicyConsumer, TenantLoginState,
+    OriginSecurity, OriginSecurityTarget, PolicyConsumer, TenantLoginState,
 };
 // The writers (`pub(crate)` in `config` and `authentication`) are not
 // re-exported until a handler calls them; tests reach them through

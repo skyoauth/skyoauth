@@ -13,7 +13,8 @@
 -- guard refuses one whose assignment is not enabled (IR-080). Nothing
 -- cascades (design section 7: WIF, audience, client, origin and operator
 -- records never cascade-delete through a HumanProvider), every table keeps
--- its rows (no DELETE, no TRUNCATE), and each counter only increases.
+-- its rows (no DELETE, no TRUNCATE) but the audience list, which keeps
+-- DELETE as the other list tables do, and each counter only increases.
 
 -- Rejects an UPDATE that lowers any column named in the trigger arguments,
 -- a bigint counter that must never go back: a provider's auth_epoch and
@@ -53,6 +54,9 @@ $$;
 -- every UPDATE is a security change: the first enablement, an incident
 -- disable or a re-enable. security_revision is the origin's
 -- compare-and-set counter; the model gives the origin no other revision.
+-- Once an origin has left not_enrolled it never returns there: otherwise a
+-- disabled origin could be enabled again as if for the first time, without
+-- a named re-enable target (T14.5; tasks section 3).
 -- It resolves no table, so it pins only pg_catalog and pg_temp.
 CREATE FUNCTION skyoauth_check_origin_security() RETURNS trigger
     LANGUAGE plpgsql
@@ -74,6 +78,10 @@ BEGIN
         RAISE EXCEPTION 'an update of % must advance security_revision % by 1, not to %',
             TG_TABLE_NAME, OLD.security_revision, NEW.security_revision
             USING ERRCODE = 'SK001';
+    ELSIF NEW.security_reason = 'not_enrolled'
+        AND OLD.security_reason IS DISTINCT FROM 'not_enrolled' THEN
+        RAISE EXCEPTION 'a row of % never returns to not_enrolled', TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
     END IF;
     RETURN NEW;
 END;
@@ -94,14 +102,17 @@ CREATE TABLE application_origin (
         CONSTRAINT application_origin_tenant_id_octet_length_check
         CHECK (octet_length(tenant_id) <= 255)
         CONSTRAINT application_origin_tenant_id_fkey REFERENCES tenant (id),
-    -- Globally unique (tasks section 3 "Ownership"). Scheme https, then an
-    -- authority with no path, query, fragment or user information
-    -- (design section 4: "one canonical HTTPS origin"). The canonical form
-    -- (lower-case host, default port omitted) is the writing service's.
+    -- Globally unique (tasks section 3 "Ownership"). Scheme https, then a
+    -- host and an optional port, nothing else (design section 4: "one
+    -- canonical HTTPS origin"). The host is a lower-case ASCII name
+    -- (an internationalized one in its punycode form) or a bracketed IPv6
+    -- literal. The rest of the canonical form (the default port omitted, a
+    -- well-formed name or address) is the writing service's.
     canonical_origin   text COLLATE "C" NOT NULL
         CONSTRAINT application_origin_canonical_origin_key UNIQUE
         CONSTRAINT application_origin_canonical_origin_https_check
-        CHECK (canonical_origin ~ '^https://[^/?#@[:space:][:cntrl:]]+$')
+        CHECK (canonical_origin
+            ~ '^https://([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]{1,5})?$')
         CONSTRAINT application_origin_canonical_origin_octet_length_check
         CHECK (octet_length(canonical_origin) <= 2048),
     security_status    text COLLATE "C" NOT NULL
@@ -429,7 +440,10 @@ CREATE INDEX human_authentication_tenant_id_provider_id_idx
 -- UPDATE holds the row lock of the provider while the trigger runs, so a
 -- transition that takes a FOR SHARE lock on the provider it activates
 -- (and checks that it is enabled) serializes with it: that is the T13.9
--- writer's obligation. The function reads a table, so it is created as
+-- writer's obligation. Both transactions must run at READ COMMITTED (the
+-- default): there the guard's query sees a transition that committed while
+-- the UPDATE waited for the row lock, whereas a REPEATABLE READ or
+-- SERIALIZABLE snapshot taken earlier would not. The function reads a table, so it is created as
 -- the 0010 guard is, the table named with the migration's schema and
 -- search_path pinned to pg_catalog, pg_temp; it is SECURITY INVOKER.
 DO $migration$
@@ -592,11 +606,9 @@ CREATE TRIGGER oauth_client_no_truncate
     FOR EACH STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate();
 ALTER TABLE oauth_client ENABLE ALWAYS TRIGGER oauth_client_no_truncate;
 
-CREATE TRIGGER oauth_client_resource_server_no_delete
-    BEFORE DELETE ON oauth_client_resource_server
-    FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_delete();
-ALTER TABLE oauth_client_resource_server
-    ENABLE ALWAYS TRIGGER oauth_client_resource_server_no_delete;
+-- No DELETE guard on the audience list: a list table's rows are its
+-- members, removed by its writer (none yet, so the runtime role holds no
+-- DELETE).
 CREATE TRIGGER oauth_client_resource_server_no_truncate
     BEFORE TRUNCATE ON oauth_client_resource_server
     FOR EACH STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate();

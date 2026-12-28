@@ -136,6 +136,11 @@ async fn an_origin_is_one_https_origin_that_starts_not_enrolled() {
         "https://app.example#f",
         "https://user@app.example",
         "https://app example",
+        "https://:443",
+        "https://app.example:",
+        "https://App.example",
+        "https://app.example\\evil",
+        "https://[]",
     ] {
         refused(
             &pool,
@@ -228,6 +233,18 @@ async fn an_origin_is_one_https_origin_that_starts_not_enrolled() {
          security_reason = 'incident', security_revision = 3 WHERE id = 'org_a'",
     )
     .await;
+    // Never back to not_enrolled, from incident or from enabled.
+    let again = "UPDATE application_origin SET security_status = 'disabled', \
+                 security_reason = 'not_enrolled', security_revision = security_revision + 1 \
+                 WHERE id = 'org_a'";
+    guarded(&pool, again).await;
+    run(
+        &pool,
+        "UPDATE application_origin SET security_status = 'enabled', security_reason = NULL, \
+         security_revision = 4 WHERE id = 'org_a'",
+    )
+    .await;
+    guarded(&pool, again).await;
 
     // The host, the tenant, the ID and the creation time are fixed.
     for set in [
@@ -239,7 +256,7 @@ async fn an_origin_is_one_https_origin_that_starts_not_enrolled() {
         guarded(
             &pool,
             &format!(
-                "UPDATE application_origin SET {set}, security_revision = 4 WHERE id = 'org_a'"
+                "UPDATE application_origin SET {set}, security_revision = 5 WHERE id = 'org_a'"
             ),
         )
         .await;
@@ -795,7 +812,6 @@ async fn no_row_is_ever_deleted() {
     for table in [
         "application_origin",
         "oauth_client",
-        "oauth_client_resource_server",
         "human_access_policy",
         "human_provider",
         "tenant_login_state",

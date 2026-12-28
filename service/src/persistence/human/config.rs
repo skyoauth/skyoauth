@@ -6,6 +6,7 @@ use sqlx::{PgExecutor, types::Json};
 use super::{
     ApplicationOrigin, HumanAccessPolicy, HumanProvider, NewApplicationOrigin,
     NewHumanAccessPolicy, NewHumanProvider, NewOAuthClient, OAuthClient, OriginSecurity,
+    OriginSecurityTarget,
 };
 use crate::persistence::registry::{
     RegistryError, Status, micros, tenant_compare_and_set, updated,
@@ -141,8 +142,9 @@ pub(crate) async fn update_application_origin_security<'e>(
     tenant_id: &str,
     id: &str,
     expected_security_revision: i64,
-    security: OriginSecurity,
+    target: OriginSecurityTarget,
 ) -> Result<ApplicationOrigin, RegistryError> {
+    let security = OriginSecurity::from(target);
     let row = sqlx::query(concat!(
         "WITH updated AS (UPDATE application_origin \
          SET security_status = $4, security_reason = $5, \

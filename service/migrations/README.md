@@ -3278,17 +3278,24 @@ secret.
   `security_revision` (`application_origin_security_revision`, on the new
   function `skyoauth_check_origin_security()`): a new origin starts
   disabled with reason `not_enrolled` at 1, and every `UPDATE` advances it
-  by exactly one (design section 4.2).
+  by exactly one (design section 4.2). An origin that left `not_enrolled`
+  never returns to it, so it cannot be enabled a second time without a
+  named re-enable target (T14.5).
 - **The active provider stays enabled** (`human_provider_active_enabled`,
   23514 with that name): an ordinary write cannot disable the provider
   `tenant_login_state` points at (design section 7.3; ADR-021 item 2). The
   guard takes no lock on the login state; the T13.9 writer must take a
   `FOR SHARE` lock on the provider it activates and check that it is
-  enabled, which serializes it with a concurrent disable.
+  enabled, which serializes it with a concurrent disable. Both
+  transactions must run at `READ COMMITTED`, the default: a `REPEATABLE
+  READ` or `SERIALIZABLE` snapshot could miss the committed transition.
 - **Never removed** (`_no_delete`, `_no_truncate`): soft status,
-  revocation or the pointer instead.
-- **Checks:** `canonical_origin` is `https://` and an authority with no
-  path, query, fragment or user information, at most 2048 bytes;
+  revocation or the pointer instead. The audience list
+  `oauth_client_resource_server` has no `DELETE` guard, as the other list
+  tables have none; the runtime role holds no `DELETE` on it.
+- **Checks:** `canonical_origin` is `https://`, a host (a lower-case ASCII
+  name or a bracketed IPv6 literal) and an optional port, at most 2048
+  bytes;
   `security_reason` is `not_enrolled` or `incident` exactly while the
   origin is disabled; a policy has exactly one consumer; `max_ttl` is 1 to
   300 seconds, and at most 30 for an origin's policy (token-profiles
@@ -4789,8 +4796,10 @@ constraint mapping. It holds create, get and a status update for origins
 create, get and an idempotent revoke for authentications; and a read of
 the login state, with no writer (T13.9). `get_live_human_authentication`
 is the read for a live decision: in one statement, by the database's
-clock, it returns the row only if it is not revoked, not expired, and its
-epochs are the provider's current `auth_epoch` and the tenant's current
-`auth_generation`. The writers are crate-private; integration tests reach
+clock, it returns the row only if it is not revoked, not expired, its
+provider is the tenant's active one, and its epochs are that provider's
+current `auth_epoch` and the tenant's current `auth_generation`; the create
+applies the same provider and epoch conditions (`StaleRevision`). The
+writers are crate-private; integration tests reach
 them through the `#[doc(hidden)]` `human::test_support` behind the
 `test-support` feature.

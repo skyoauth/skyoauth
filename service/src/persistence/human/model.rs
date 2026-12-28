@@ -28,6 +28,26 @@ pub enum OriginSecurity {
     Incident,
 }
 
+/// The security states an existing origin can be set to. There is no
+/// `not_enrolled` target: only a new origin is in that state, and `0014`
+/// refuses a return to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OriginSecurityTarget {
+    /// [`OriginSecurity::Enabled`].
+    Enabled,
+    /// [`OriginSecurity::Incident`].
+    Incident,
+}
+
+impl From<OriginSecurityTarget> for OriginSecurity {
+    fn from(target: OriginSecurityTarget) -> Self {
+        match target {
+            OriginSecurityTarget::Enabled => Self::Enabled,
+            OriginSecurityTarget::Incident => Self::Incident,
+        }
+    }
+}
+
 impl OriginSecurity {
     /// The stored `security_status`.
     pub fn status(self) -> Status {

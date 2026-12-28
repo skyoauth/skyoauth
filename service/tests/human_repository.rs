@@ -21,8 +21,8 @@ use skyoauth_service::persistence::{
     self, PgPool,
     human::{
         self, HumanAuthentication, NewApplicationOrigin, NewHumanAccessPolicy,
-        NewHumanAuthentication, NewHumanProvider, NewOAuthClient, OriginSecurity, PolicyConsumer,
-        test_support,
+        NewHumanAuthentication, NewHumanProvider, NewOAuthClient, OriginSecurity,
+        OriginSecurityTarget, PolicyConsumer, test_support,
     },
     registry::{InvariantKind, JsonObject, RegistryError, Status},
 };
@@ -242,7 +242,7 @@ async fn an_origin_is_enrolled_disabled_and_changes_by_security_revision() {
         "ten_a",
         "org_a",
         1,
-        OriginSecurity::Enabled,
+        OriginSecurityTarget::Enabled,
     )
     .await
     .unwrap();
@@ -256,7 +256,7 @@ async fn an_origin_is_enrolled_disabled_and_changes_by_security_revision() {
             "ten_a",
             "org_a",
             1,
-            OriginSecurity::Incident,
+            OriginSecurityTarget::Incident,
         )
         .await,
         Err(RegistryError::StaleRevision)
@@ -267,7 +267,7 @@ async fn an_origin_is_enrolled_disabled_and_changes_by_security_revision() {
             "ten_b",
             "org_a",
             2,
-            OriginSecurity::Incident,
+            OriginSecurityTarget::Incident,
         )
         .await,
         Err(RegistryError::NotFound)
@@ -277,7 +277,7 @@ async fn an_origin_is_enrolled_disabled_and_changes_by_security_revision() {
         "ten_a",
         "org_a",
         2,
-        OriginSecurity::Incident,
+        OriginSecurityTarget::Incident,
     )
     .await
     .unwrap();
@@ -686,11 +686,37 @@ async fn only_a_live_authentication_is_read_for_a_decision() {
     )
     .await;
     assert_eq!(live("ha_3").await, None);
+    // The old epoch can no longer be recorded.
+    assert!(matches!(
+        test_support::create_human_authentication(&pool, &authentication("ha_old")).await,
+        Err(RegistryError::StaleRevision)
+    ));
     let mut epoch_2 = authentication("ha_4");
     epoch_2.provider_auth_epoch = 2;
     test_support::create_human_authentication(&pool, &epoch_2)
         .await
         .unwrap();
+    assert!(live("ha_4").await.is_some());
+    // Another provider becomes active, no counter advancing: the row's
+    // provider is inactive at the current generation, and not live.
+    test_support::create_human_provider(&pool, &provider("hp_a2", "ten_a"))
+        .await
+        .unwrap();
+    let pointer = |id: &str| {
+        format!(
+            "UPDATE tenant_login_state SET active_provider_id = '{id}', \
+             revision = revision + 1 WHERE tenant_id = 'ten_a'"
+        )
+    };
+    run(&pool, &pointer("hp_a2")).await;
+    assert_eq!(live("ha_4").await, None);
+    let mut inactive = authentication("ha_inactive");
+    inactive.provider_auth_epoch = 2;
+    assert!(matches!(
+        test_support::create_human_authentication(&pool, &inactive).await,
+        Err(RegistryError::StaleRevision)
+    ));
+    run(&pool, &pointer("hp_a")).await;
     assert!(live("ha_4").await.is_some());
     run(
         &pool,
@@ -747,20 +773,19 @@ async fn an_authentication_needs_a_human_and_a_provider_of_its_tenant() {
             .unwrap_err();
         assert!(invariant(kind, constraint)(&err), "{err:?}");
     }
-    // Without a login state there is no live authentication.
+    // Without a login state there is no active provider to record.
     let mut b = authentication("ha_b");
     b.tenant_id = "ten_b".into();
     b.principal_id = "hum_b".into();
     b.provider_id = "hp_b".into();
-    test_support::create_human_authentication(&pool, &b)
-        .await
-        .unwrap();
-    assert_eq!(
-        human::get_live_human_authentication(&pool, "ten_b", "ha_b")
-            .await
-            .unwrap(),
-        None
-    );
+    assert!(matches!(
+        test_support::create_human_authentication(&pool, &b).await,
+        Err(RegistryError::StaleRevision)
+    ));
+    assert!(matches!(
+        human::get_human_authentication(&pool, "ten_b", "ha_b").await,
+        Err(RegistryError::NotFound)
+    ));
     db.drop([pool]).await;
 }
 
@@ -786,7 +811,7 @@ async fn the_writers_run_as_the_runtime_role() {
         "ten_a",
         "org_a",
         1,
-        OriginSecurity::Enabled,
+        OriginSecurityTarget::Enabled,
     )
     .await
     .unwrap();

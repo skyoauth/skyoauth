@@ -14,7 +14,7 @@ use sqlx::PgExecutor;
 use super::{
     ApplicationOrigin, HumanAccessPolicy, HumanAuthentication, HumanProvider, NewApplicationOrigin,
     NewHumanAccessPolicy, NewHumanAuthentication, NewHumanProvider, NewOAuthClient, OAuthClient,
-    OriginSecurity, authentication, config,
+    OriginSecurityTarget, authentication, config,
 };
 use crate::persistence::registry::{RegistryError, Status};
 
@@ -35,14 +35,14 @@ pub async fn update_application_origin_security<'e>(
     tenant_id: &str,
     id: &str,
     expected_security_revision: i64,
-    security: OriginSecurity,
+    target: OriginSecurityTarget,
 ) -> Result<ApplicationOrigin, RegistryError> {
     config::update_application_origin_security(
         executor,
         tenant_id,
         id,
         expected_security_revision,
-        security,
+        target,
     )
     .await
 }

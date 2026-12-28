@@ -42,12 +42,16 @@ pub async fn get_tenant_login_state<'e>(
 /// the tenant and the provider a provider of the tenant (foreign keys
 /// `human_authentication_principal_id_fkey` and
 /// `human_authentication_provider_id_fkey`); `expires_at` must be after
-/// `auth_time` (`human_authentication_validity_check`). The epochs are
-/// stored as given: the callback reads them, and rechecks them, in its own
-/// transaction, and [`get_live_human_authentication`] refuses a row whose
-/// epochs are no longer current. A time outside the range the registry
-/// writes is [`RegistryError::Other`] before any statement runs. No
-/// authorization and no audit event.
+/// `auth_time` (`human_authentication_validity_check`).
+///
+/// The row is inserted only if its provider is the tenant's active provider
+/// and its epochs are current: the provider's `auth_epoch` and the tenant's
+/// `auth_generation`. Otherwise it is [`RegistryError::StaleRevision`] and
+/// nothing is written; a tenant with no login state has no active provider.
+/// The statement takes no lock, so a transition committing alongside it can
+/// still leave a stale row, which [`get_live_human_authentication`] refuses.
+/// A time outside the range the registry writes is [`RegistryError::Other`]
+/// before any statement runs. No authorization and no audit event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")
@@ -58,12 +62,17 @@ pub(crate) async fn create_human_authentication<'e>(
 ) -> Result<HumanAuthentication, RegistryError> {
     let auth_time = since_epoch(new.auth_time)?;
     let expires_at = since_epoch(new.expires_at)?;
-    Ok(sqlx::query_as(concat!(
+    // A provider missing from the tenant passes the `NOT EXISTS`, so the
+    // foreign key names the refusal.
+    sqlx::query_as(concat!(
         "INSERT INTO human_authentication \
          (id, tenant_id, principal_id, provider_id, provider_auth_epoch, tenant_auth_generation, \
          auth_time, verified_auth_context, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, timestamptz 'epoch' + $7, $8, \
-         timestamptz 'epoch' + $9) RETURNING ",
+         SELECT $1, $2, $3, $4, $5, $6, timestamptz 'epoch' + $7, $8, timestamptz 'epoch' + $9 \
+         WHERE NOT EXISTS (SELECT FROM human_provider p WHERE p.tenant_id = $2 AND p.id = $4 \
+         AND NOT (p.auth_epoch = $5 AND EXISTS (SELECT FROM tenant_login_state s \
+         WHERE s.tenant_id = p.tenant_id AND s.active_provider_id = p.id \
+         AND s.auth_generation = $6))) RETURNING ",
         authentication_columns!()
     ))
     .bind(&new.id)
@@ -75,8 +84,9 @@ pub(crate) async fn create_human_authentication<'e>(
     .bind(auth_time)
     .bind(Json(&new.verified_auth_context))
     .bind(expires_at)
-    .fetch_one(executor)
-    .await?)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::StaleRevision)
 }
 
 /// Reads a human authentication of `tenant_id` by ID as stored, revoked,
@@ -101,9 +111,10 @@ pub async fn get_human_authentication<'e>(
 
 /// Reads a human authentication of `tenant_id` by ID only if it is live,
 /// by the database's clock (`statement_timestamp()`) and in one statement:
-/// not revoked, `expires_at` after now, its `provider_auth_epoch` the
-/// provider's current `auth_epoch` and its `tenant_auth_generation` the
-/// tenant's current `auth_generation` (tasks section 3 "One-time state";
+/// not revoked, `expires_at` after now, its provider the tenant's active
+/// provider, its `provider_auth_epoch` that provider's current `auth_epoch`
+/// and its `tenant_auth_generation` the tenant's current `auth_generation`
+/// (tasks section 3 "One-time state";
 /// ADR-003 items 14 and 15). Every provider plan commit advances both
 /// counters and the compromise transition the generation (lifetimes
 /// section 4), so a switch, a rollback, a disable-only commit or a
@@ -114,8 +125,8 @@ pub async fn get_human_authentication<'e>(
 ///
 /// It reads without a lock, so it sees the state as of its statement: a
 /// transition that commits after it is seen by the next read. Other live
-/// checks (the principal's and the provider's status, the session or the
-/// refresh family) are the caller's.
+/// checks (the tenant's, the principal's and the provider's status, the
+/// session or the refresh family) are the caller's.
 pub async fn get_live_human_authentication<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -130,6 +141,7 @@ pub async fn get_live_human_authentication<'e>(
          JOIN tenant_login_state s ON s.tenant_id = p.tenant_id \
          WHERE p.tenant_id = human_authentication.tenant_id \
          AND p.id = human_authentication.provider_id \
+         AND s.active_provider_id = p.id \
          AND p.auth_epoch = human_authentication.provider_auth_epoch \
          AND s.auth_generation = human_authentication.tenant_auth_generation)"
     ))
