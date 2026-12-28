@@ -491,7 +491,7 @@ fn assert_pending(what: &str, preview: &Value, write: &Value) {
 }
 
 /// A dry route as [`Outcomes`] names it: `route` is a write's.
-fn dry_route(method: Method, route: &str) -> (String, &'static str) {
+pub(super) fn dry_route(method: Method, route: &str) -> (String, &'static str) {
     let dry = route.replacen("/admin/v1/", "/admin/v1/dry-run/", 1);
     let (_, dry) = ADMIN_DRY_RUN_ROUTES
         .iter()
