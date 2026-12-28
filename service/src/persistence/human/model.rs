@@ -608,6 +608,7 @@ pub struct OidcTransaction {
     pub validated_return_path: Option<String>,
     /// Only for [`FlowKind::Native`].
     pub native_request_id: Option<String>,
+    pub created_at: SystemTime,
     pub expires_at: SystemTime,
     pub consumed_at: Option<SystemTime>,
 }
@@ -631,6 +632,7 @@ impl FromRow<'_, PgRow> for OidcTransaction {
             pkce_context_key_ref: row.try_get("pkce_context_key_ref")?,
             validated_return_path: row.try_get("validated_return_path")?,
             native_request_id: row.try_get("native_request_id")?,
+            created_at: required_timestamp(row, ORIGIN, "created_at")?,
             expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
             consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
         })
@@ -639,8 +641,9 @@ impl FromRow<'_, PgRow> for OidcTransaction {
 
 /// The input of the crate-private writer `create_oidc_transaction`. The
 /// three hashes must share one key version, the row's. The transaction
-/// expires `lifetime` after now by the database's clock; it is consumed
-/// only while its binding, whose 15-minute ceiling `0015` checks, is live.
+/// expires `lifetime` after now by the database's clock, at most 15 minutes
+/// (`oidc_transaction_lifetime_check`); it is consumed only while its
+/// binding is live too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewOidcTransaction {
     pub state_hash: KeyedDigest,

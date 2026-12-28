@@ -33,6 +33,8 @@ macro_rules! transaction_columns {
              tenant_auth_generation, expected_issuer, expected_callback_uri, \
              application_origin_id, nonce_hash, protected_pkce_context, pkce_context_key_ref, \
              validated_return_path, native_request_id, ",
+            micros!("created_at"),
+            ", ",
             micros!("expires_at"),
             ", ",
             micros!("consumed_at")
@@ -166,16 +168,17 @@ pub(crate) async fn consume_browser_flow_binding<'e>(
     .await?)
 }
 
-/// Records an OIDC transaction expiring `lifetime` after now by the
-/// database's clock. Its binding must be a binding of the same tenant,
-/// flow kind and key version (`oidc_transaction_browser_flow_fkey`); its
-/// provider a provider of the tenant (`oidc_transaction_provider_id_fkey`);
-/// its origin an application origin of the tenant, set exactly for an app
-/// flow; and a native request only for a native flow. The three hashes must
-/// share one key version, or it is [`RegistryError::Other`] before any
-/// statement runs. Whether the binding is live and the epochs current is
-/// checked when the transaction is consumed, not here. A state hash
-/// already stored under the same key version is
+/// Records an OIDC transaction, created now by the database's clock and
+/// expiring `lifetime` later, which must be positive and at most 15 minutes
+/// (`oidc_transaction_lifetime_check`). Its binding must be a binding of the
+/// same tenant, flow kind and key version
+/// (`oidc_transaction_browser_flow_fkey`); its provider a provider of the
+/// tenant (`oidc_transaction_provider_id_fkey`); its origin an application
+/// origin of the tenant, set exactly for an app flow; and a native request
+/// only for a native flow. The three hashes must share one key version, or
+/// it is [`RegistryError::Other`] before any statement runs. Whether the
+/// binding is live and the epochs current is checked when the transaction is
+/// consumed, not here. A state hash already stored under the same key version is
 /// [`RegistryError::AlreadyExists`]. No authorization and no audit event.
 #[cfg_attr(
     not(feature = "test-support"),
@@ -198,9 +201,9 @@ pub(crate) async fn create_oidc_transaction<'e>(
          (state_hash, hash_key_version, tenant_id, flow_kind, browser_flow_hash, provider_id, \
          provider_auth_epoch, tenant_auth_generation, expected_issuer, expected_callback_uri, \
          application_origin_id, nonce_hash, protected_pkce_context, pkce_context_key_ref, \
-         validated_return_path, native_request_id, expires_at) \
+         validated_return_path, native_request_id, created_at, expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-         statement_timestamp() + $17) RETURNING ",
+         statement_timestamp(), statement_timestamp() + $17) RETURNING ",
         transaction_columns!()
     ))
     .bind(&new.state_hash.bytes)
@@ -262,10 +265,8 @@ pub async fn get_oidc_transaction<'e>(
 /// Of two racing calls for one transaction one gets it and the other
 /// `None`. Two transactions of one binding racing each other consume at
 /// most one binding: the call that loses the binding returns `None`, its
-/// transaction consumed all the same (fail closed). The transaction's
-/// expiry is not bounded by the schema; a binding's is, at 15 minutes, and
-/// a transaction is consumed only while its binding is live. No
-/// authorization and no audit event.
+/// transaction consumed all the same (fail closed). No authorization and no
+/// audit event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")

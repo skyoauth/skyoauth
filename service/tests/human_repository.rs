@@ -1308,6 +1308,15 @@ async fn the_flow_writers_refuse_what_the_schema_refuses() {
             .unwrap_err();
         assert!(expected(&err), "{err:?}");
     }
+    let mut long = transaction(10, 1, FlowKind::App);
+    long.lifetime = Duration::from_secs(15 * 60 + 1);
+    let err = test_support::create_oidc_transaction(&pool, &long)
+        .await
+        .unwrap_err();
+    assert!(
+        invariant(InvariantKind::Check, "oidc_transaction_lifetime_check")(&err),
+        "{err:?}"
+    );
 
     // A native transaction on its native binding, with no origin.
     let native = transaction(20, 2, FlowKind::Native);

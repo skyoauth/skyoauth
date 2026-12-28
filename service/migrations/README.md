@@ -3334,7 +3334,7 @@ the target of the session's authentication reference.
 | Table | Columns |
 | --- | --- |
 | `browser_flow_binding` | `id_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind` (`app` or `native`), `canonical_origin`, `application_origin_id`, `created_at`, `expires_at`, `consumed_at` |
-| `oidc_transaction` | `state_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind`, `browser_flow_hash`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `expected_issuer`, `expected_callback_uri`, `application_origin_id`, `nonce_hash`, `protected_pkce_context`, `pkce_context_key_ref`, `validated_return_path`, `native_request_id`, `expires_at`, `consumed_at` |
+| `oidc_transaction` | `state_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind`, `browser_flow_hash`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `expected_issuer`, `expected_callback_uri`, `application_origin_id`, `nonce_hash`, `protected_pkce_context`, `pkce_context_key_ref`, `validated_return_path`, `native_request_id`, `created_at`, `expires_at`, `consumed_at` |
 | `session` | `internal_ref` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `application_origin_id`, `principal_id`, `human_authentication_id`, `provider_id`, `upstream_sub`, `upstream_sid`, `created_at`, `last_seen_at`, `idle_timeout_seconds`, `idle_expires_at`, `absolute_expires_at`, `revoked_at`, `csrf_verifier` |
 
 - **No secret is stored** (tasks section 3 "One-time state"; ADR-003 item
@@ -3363,11 +3363,12 @@ the target of the session's authentication reference.
   origin) and always for a session; `native_request_id` only for a native
   transaction (inferred). Nothing cascades.
 - **Lifetimes** (lifetimes sections 3 and 4; OQ-LT-1, OQ-LT-2): every row
-  carries its own `expires_at` or deadlines. A binding lives at most 15
-  minutes after `created_at` (`browser_flow_binding_lifetime_check`; the
-  10-minute default is the configuration's). A transaction has no
-  `created_at` (tasks section 3), so its ceiling is not checked here: it is
-  consumed only together with its live binding. A session's absolute
+  carries its own `expires_at` or deadlines. A binding and a transaction
+  each live at most 15 minutes after their `created_at`
+  (`browser_flow_binding_lifetime_check`,
+  `oidc_transaction_lifetime_check`; the 10-minute default is the
+  configuration's). The transaction's `created_at` is beyond tasks section
+  3's list (inferred). A session's absolute
   deadline is at most 168 hours (7 days, in hours so no daylight-saving
   change moves it) after `created_at` and never moves; its idle timeout is
   1 to 86400 seconds; its idle deadline is at most the timeout after

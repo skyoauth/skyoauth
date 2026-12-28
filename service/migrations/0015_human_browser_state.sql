@@ -127,10 +127,9 @@ CREATE TABLE browser_flow_binding (
 -- binding (browser_flow_hash, under the row's hash_key_version), its flow
 -- kind, origin, tenant, provider and epochs, the exact issuer and callback
 -- and the validated return path. A state alone is not browser
--- authentication: it is consumed only together with its binding. The row
--- has no created_at (tasks section 3), so its 15-minute ceiling is not
--- checked here; it is used only while its binding, whose ceiling is
--- checked, is live.
+-- authentication: it is consumed only together with its binding. tasks
+-- section 3 lists no created_at; the row has one (inferred) so that its
+-- own 15-minute ceiling is checked here, beside its binding's.
 CREATE TABLE oidc_transaction (
     state_hash              bytea NOT NULL
         CONSTRAINT oidc_transaction_state_hash_octet_length_check
@@ -198,6 +197,10 @@ CREATE TABLE oidc_transaction (
     native_request_id       text COLLATE "C" CHECK (native_request_id <> '')
         CONSTRAINT oidc_transaction_native_request_id_octet_length_check
         CHECK (octet_length(native_request_id) <= 255),
+    created_at              timestamptz NOT NULL DEFAULT now()
+        CONSTRAINT oidc_transaction_created_at_range_check
+        CHECK (created_at >= timestamptz '4714-11-24 00:00:00+00 BC'
+            AND created_at <= timestamptz '294247-01-10 04:00:54.775806+00'),
     expires_at              timestamptz NOT NULL
         CONSTRAINT oidc_transaction_expires_at_range_check
         CHECK (expires_at >= timestamptz '4714-11-24 00:00:00+00 BC'
@@ -220,7 +223,10 @@ CREATE TABLE oidc_transaction (
     CONSTRAINT oidc_transaction_origin_kind_check
         CHECK ((application_origin_id IS NOT NULL) = (flow_kind = 'app')),
     CONSTRAINT oidc_transaction_native_request_kind_check
-        CHECK (native_request_id IS NULL OR flow_kind = 'native')
+        CHECK (native_request_id IS NULL OR flow_kind = 'native'),
+    -- As the binding's: default 10 minutes, ceiling 15 (OQ-LT-1).
+    CONSTRAINT oidc_transaction_lifetime_check
+        CHECK (expires_at > created_at AND expires_at <= created_at + interval '15 minutes')
 );
 
 -- A session reference names the authentication together with its
@@ -362,7 +368,8 @@ CREATE TRIGGER oidc_transaction_immutable
         'state_hash', 'hash_key_version', 'tenant_id', 'flow_kind', 'browser_flow_hash',
         'provider_id', 'provider_auth_epoch', 'tenant_auth_generation', 'expected_issuer',
         'expected_callback_uri', 'application_origin_id', 'nonce_hash', 'protected_pkce_context',
-        'pkce_context_key_ref', 'validated_return_path', 'native_request_id', 'expires_at');
+        'pkce_context_key_ref', 'validated_return_path', 'native_request_id', 'created_at',
+        'expires_at');
 ALTER TABLE oidc_transaction ENABLE ALWAYS TRIGGER oidc_transaction_immutable;
 
 CREATE TRIGGER session_immutable

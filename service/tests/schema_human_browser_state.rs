@@ -56,11 +56,11 @@ const SEED: &str = r#"
         (state_hash, hash_key_version, tenant_id, flow_kind, browser_flow_hash, provider_id,
          provider_auth_epoch, tenant_auth_generation, expected_issuer, expected_callback_uri,
          application_origin_id, nonce_hash, protected_pkce_context, pkce_context_key_ref,
-         validated_return_path, native_request_id, expires_at) VALUES
+         validated_return_path, native_request_id, created_at, expires_at) VALUES
         (decode(repeat('10', 32), 'hex'), 'k1', 'ten_a', 'app', decode(repeat('01', 32), 'hex'),
          'hp_a', 1, 1, 'https://idp.example', 'https://app.a.example/oauth/callback', 'org_a',
          decode(repeat('11', 32), 'hex'), decode(repeat('07', 48), 'hex'), 'pkce-1', '/home',
-         NULL, '2027-01-01T00:10:00Z');
+         NULL, '2027-01-01T00:00:00Z', '2027-01-01T00:10:00Z');
     INSERT INTO session
         (internal_ref, id_hash, hash_key_version, tenant_id, application_origin_id,
          principal_id, human_authentication_id, provider_id, upstream_sub, upstream_sid,
@@ -154,6 +154,7 @@ fn transaction(column: &str, value: &str) -> String {
         ("pkce_context_key_ref", "'pkce-1'".into()),
         ("validated_return_path", "'/home'".into()),
         ("native_request_id", "NULL".into()),
+        ("created_at", "'2027-01-01T00:00:00Z'".into()),
         ("expires_at", "'2027-01-01T00:10:00Z'".into()),
     ];
     let slot = columns
@@ -423,6 +424,16 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
             "''".into(),
             "oidc_transaction_validated_return_path_check",
         ),
+        (
+            "expires_at",
+            "'2027-01-01T00:15:00.000001Z'".into(),
+            "oidc_transaction_lifetime_check",
+        ),
+        (
+            "expires_at",
+            "'2027-01-01T00:00:00Z'".into(),
+            "oidc_transaction_lifetime_check",
+        ),
     ] {
         refused(&pool, &transaction(column, &value), "23514", constraint).await;
     }
@@ -433,18 +444,21 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
         "oidc_transaction_pkey",
     )
     .await;
-    run(&pool, &transaction("validated_return_path", "NULL")).await;
+    // Exactly the 15-minute ceiling is accepted.
+    run(&pool, &transaction("expires_at", "'2027-01-01T00:15:00Z'")).await;
     // A native transaction on the native binding, with its request.
     run(
         &pool,
         "INSERT INTO oidc_transaction (state_hash, hash_key_version, tenant_id, flow_kind, \
          browser_flow_hash, provider_id, provider_auth_epoch, tenant_auth_generation, \
          expected_issuer, expected_callback_uri, application_origin_id, nonce_hash, \
-         protected_pkce_context, pkce_context_key_ref, native_request_id, expires_at) VALUES \
+         protected_pkce_context, pkce_context_key_ref, native_request_id, created_at, \
+         expires_at) VALUES \
          (decode(repeat('14', 32), 'hex'), 'k1', 'ten_a', 'native', \
          decode(repeat('02', 32), 'hex'), 'hp_a', 1, 1, 'https://idp.example', \
          'https://issuer.example/oauth/callback', NULL, decode(repeat('15', 32), 'hex'), \
-         decode(repeat('07', 48), 'hex'), 'pkce-1', 'nar_1', '2027-01-01T00:10:00Z')",
+         decode(repeat('07', 48), 'hex'), 'pkce-1', 'nar_1', '2027-01-01T00:00:00Z', \
+         '2027-01-01T00:10:00Z')",
     )
     .await;
     db.drop([pool]).await;
@@ -485,6 +499,7 @@ async fn the_flow_state_is_fixed_but_for_one_consumption() {
         "pkce_context_key_ref = 'pkce-2'",
         "validated_return_path = '/other'",
         "native_request_id = 'nar_1'",
+        "created_at = created_at - interval '1 minute'",
         "expires_at = expires_at + interval '1 minute'",
     ] {
         guarded(
