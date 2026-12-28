@@ -70,11 +70,11 @@ use super::{
     a65::{NEW_RECOVERY_SEED, NO_ED25519, RECOVERY_SEED, challenge_algorithm, hex, p256_spki},
     a65_server_start::{Installation, stop},
     ledger::{assert_unchanged, ledger},
-    tls_fixture::CLIENT_CA_REF,
-    wire_fixture::spki_der,
+    tls_fixture::{CLIENT_CA_REF, DEFAULT_BUNDLES, exchanges, same_answer_modulo_date},
+    wire_fixture::{assert_wire_error, spki_der, wire_error},
 };
 use crate::harness::{
-    admin_tls::spki,
+    admin_tls::{Presentation, Request, client_config, spki},
     local_client_round_trip::{operator_bin, run_checked},
 };
 
@@ -89,6 +89,10 @@ const ED25519_ADDED: &str = "client_rsa_ca_ed25519";
 /// P-256 keys, the controls: the enrollment's, and the credential add's.
 const P256_ENROLLED: &str = "client_rsa_ca_p256";
 const P256_ADDED: &str = "client_p384_ca_p256";
+
+/// Trust anchors with a second CA of Ed25519 leaves, under the one
+/// reference: `client_ca` has a single one.
+const BOTH_CAS: &[(&str, &[&str])] = &[(CLIENT_CA_REF, &["client_ca", "client_ca_rsa"])];
 
 /// The tenant and keyset of the keyset version uploads.
 const TENANT: &str = "ten_a65";
@@ -116,13 +120,18 @@ struct Served {
 
 /// See the module docs: the stage.
 async fn served() -> Served {
-    served_with(Some(ED25519_REFUSED), NO_ED25519).await
+    served_with(Some(ED25519_REFUSED), NO_ED25519, DEFAULT_BUNDLES).await
 }
 
 /// [`served`] with the server started with `algorithms`, which the row
-/// mirrors as `mirrored`.
-async fn served_with(algorithms: Option<&str>, mirrored: &str) -> Served {
-    let installation = Installation::new().await;
+/// mirrors as `mirrored`, trusting `bundles`.
+async fn served_with(
+    algorithms: Option<&str>,
+    mirrored: &str,
+    bundles: &'static [(&'static str, &'static [&'static str])],
+) -> Served {
+    let mut installation = Installation::new().await;
+    installation.bundles = bundles;
     let (server, address) = installation.serve(algorithms, None).await;
     let (instance_id, stored, revision) = installation.policy().await.unwrap();
     assert_eq!((stored.as_str(), revision), (mirrored, 1));
@@ -585,55 +594,51 @@ async fn a65_neg_the_served_socket_issue_of_a_refused_replacement_key_is_refused
 }
 
 /// Slice 4: a server restarted with `p256` `blocked` refuses the
-/// bootstrapped operator, whose credential is on a P-256 key, at its reads
-/// and writes, writing nothing, with the very output the CLI prints once
-/// that operator is disabled too. An operator on an Ed25519 key, enrolled
-/// before, is served, and is the one that disables it.
+/// bootstrapped operator, whose credential is on a P-256 key and stays
+/// enabled, at its reads and writes, writing nothing, with the answer a
+/// disabled operator on an unblocked key gets: the same status, body bytes
+/// and headers but `date`, and the same output of the CLI. Two operators on
+/// Ed25519 keys, enrolled before, are served; one then disables the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a65_neg_a_blocked_credential_is_refused_over_the_listener_as_a_disabled_one_is() {
-    let served = served_with(None, DEFAULT_CANONICAL).await;
-    let key = file(
-        &served.installation,
-        "second.der",
-        spki(&served.installation.tls, ED25519_ENROLLED).as_ref(),
-    );
-    let enrolled = applied_write(
-        &served,
-        &["operators", "enroll"],
-        &[
-            "--public-key",
-            &key,
-            "--trust-anchor-ref",
-            CLIENT_CA_REF,
-            "--acknowledge-widening",
-        ],
-    );
-    let second_id = text(&enrolled["operator"], "id").to_owned();
-    applied_write(
-        &served,
-        &["operator-roles", "create"],
-        &[
-            "--operator",
-            &second_id,
-            "--role",
-            "security_admin",
-            "--acknowledge-widening",
-        ],
-    );
-    let list: &[&str] = &["operators", "list"];
-    let create: &[&str] = &["tenants", "create"];
-    let tenant: &[&str] = &["--name", "blocked", "--status", "disabled"];
-    let control = served.first.run(list, &[]);
-    assert_eq!(
-        (control.code, control.stderr.as_str()),
-        (0, ""),
-        "{control:?}"
-    );
+    let served = served_with(None, DEFAULT_CANONICAL, BOTH_CAS).await;
+    let security_admin = |leaf: &str| {
+        let key = file(
+            &served.installation,
+            &format!("{leaf}.der"),
+            spki(&served.installation.tls, leaf).as_ref(),
+        );
+        let enrolled = applied_write(
+            &served,
+            &["operators", "enroll"],
+            &[
+                "--public-key",
+                &key,
+                "--trust-anchor-ref",
+                CLIENT_CA_REF,
+                "--acknowledge-widening",
+            ],
+        );
+        let id = text(&enrolled["operator"], "id").to_owned();
+        applied_write(
+            &served,
+            &["operator-roles", "create"],
+            &[
+                "--operator",
+                &id,
+                "--role",
+                "security_admin",
+                "--acknowledge-widening",
+            ],
+        );
+        id
+    };
+    security_admin(ED25519_ENROLLED);
+    let disabled_id = security_admin(ED25519_ADDED);
 
     let Served {
         installation,
         server,
-        admin,
         ..
     } = served;
     stop(server);
@@ -641,9 +646,24 @@ async fn a65_neg_a_blocked_credential_is_refused_over_the_listener_as_a_disabled
     let (instance_id, ..) = installation.policy().await.unwrap();
     let workstation = |leaf| Workstation::at(&installation.tls, &address, &instance_id, leaf);
     let (first, second) = (workstation(FIRST), workstation(ED25519_ENROLLED));
+    let disabled = workstation(ED25519_ADDED);
+    let list: &[&str] = &["operators", "list"];
+    let create: &[&str] = &["tenants", "create"];
+    let tenant: &[&str] = &["--name", "refused", "--status", "disabled"];
+    // The controls: both Ed25519 operators are served, the one before it
+    // is disabled.
+    for workstation in [&second, &disabled] {
+        let read = workstation.run(list, &[]);
+        assert_eq!((read.code, read.stderr.as_str()), (0, ""), "{read:?}");
+    }
+    applied(&second.run(
+        &["operators", "disable"],
+        &["--operator", &disabled_id, "--json"],
+    ));
 
     let before = ledger(&installation.pool).await;
-    let blocked = [first.run(list, &[]), first.run(create, tenant)];
+    let runs = |who: &Workstation| [who.run(list, &[]), who.run(create, tenant)];
+    let blocked = runs(&first);
     for run in &blocked {
         assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
         assert!(
@@ -652,17 +672,44 @@ async fn a65_neg_a_blocked_credential_is_refused_over_the_listener_as_a_disabled
             "{run:?}"
         );
     }
+    assert_eq!(blocked, runs(&disabled));
+    let answers = async |leaf| {
+        let requests = vec![
+            Request::get("/admin/v1/operators"),
+            Request::post(
+                "/admin/v1/tenants",
+                br#"{"name":"refused","status":"disabled"}"#.to_vec(),
+            )
+            .header("Content-Type", "application/json"),
+        ];
+        let config = client_config(&installation.tls, Some(&Presentation::leaf(leaf)));
+        exchanges(address.parse().unwrap(), config, requests)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let (blocked, disabled) = (answers(FIRST).await, answers(ED25519_ADDED).await);
+    assert_eq!((blocked.len(), disabled.len()), (2, 2));
+    for (blocked, disabled) in blocked.iter().zip(&disabled) {
+        assert_wire_error(blocked, &wire_error("unauthenticated"), "blocked");
+        same_answer_modulo_date(blocked, disabled)
+            .unwrap_or_else(|diff| panic!("not the disabled operator's answer:\n{diff}"));
+    }
     assert_unchanged(
-        "a blocked operator",
+        "a blocked and a disabled operator",
         &before,
         &ledger(&installation.pool).await,
     );
-    let read = second.run(list, &[]);
-    assert_eq!((read.code, read.stderr.as_str()), (0, ""), "{read:?}");
-
-    applied(&second.run(&["operators", "disable"], &["--operator", &admin, "--json"]));
-    let disabled = [first.run(list, &[]), first.run(create, tenant)];
-    assert_eq!(blocked, disabled);
+    // The blocked operator is still enabled: its key alone refuses it.
+    let status: String = sqlx::query_scalar(
+        "SELECT a.status FROM admin_identity a JOIN admin_credential c ON c.admin_id = a.id \
+         WHERE c.key_algorithm = 'p256'",
+    )
+    .fetch_one(&installation.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "enabled");
     stop(server);
     installation.finish().await;
 }

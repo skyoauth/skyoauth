@@ -163,6 +163,9 @@ pub(super) struct Installation {
     pub(super) tls: Fixture,
     pub(super) files: PrivateDir,
     pub(super) socket: PathBuf,
+    /// The trust anchors of its starts ([`DEFAULT_BUNDLES`] unless a test
+    /// sets others).
+    pub(super) bundles: &'static [(&'static str, &'static [&'static str])],
 }
 
 impl Installation {
@@ -179,6 +182,7 @@ impl Installation {
             pool,
             url,
             tls: Fixture::load(),
+            bundles: DEFAULT_BUNDLES,
             files,
             socket,
         };
@@ -194,7 +198,7 @@ impl Installation {
         algorithms: Option<&str>,
         acknowledge: Option<&str>,
     ) -> HashMap<&'static str, OsString> {
-        let mut variables = listener_variables(&self.tls, &self.files, DEFAULT_BUNDLES);
+        let mut variables = listener_variables(&self.tls, &self.files, self.bundles);
         variables.extend([
             ("SKYOAUTH_DATABASE_URL", OsString::from(&self.url)),
             ("SKYOAUTH_ADDR", OsString::from("127.0.0.1:0")),
