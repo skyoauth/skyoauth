@@ -386,6 +386,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 00:36: #569 merged (afb8d20). CODING: PR3 (operator --dry-run) running full checks; then slice 4. TEST: real-service CLI --dry-run tests after PR3.
 - 12-28 02:03: #570 merged (2c72c88): T13.3 dry-run done (TEST binary tests PR pending). CODING on slice 4 'blocked'.
 - 12-28 03:35: slice 4 on claude/algorithm-policy-blocked (5f5a47e, no PR). Lead: last-security_admin guard must ignore blocked-key-only admins (close in slice). TEST writing the protected A65 edits on a side branch for sign-off. #571 fix (e62ceea) signed, awaiting CI.
+- 12-28 03:45: #571 merged (c7d293f): T13.3 complete incl. tests. TEST's slice-4 updates signed (edd5bf5); CODING merges them + admin guard, then opens slice-4 PR.
 
 ## Environment facts
 
