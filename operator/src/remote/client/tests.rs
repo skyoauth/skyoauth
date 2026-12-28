@@ -996,6 +996,139 @@ fn a_failed_send_reports_a_partial_2xx() {
     }
 }
 
+/// A dry run of `request` over `socket`, whose server sends `answer`: its
+/// result and what the socket took.
+fn dry_run_over(
+    mut socket: Answering,
+    request: &Request,
+    answer: &[u8],
+) -> (Result<(u16, Body), RemoteError>, Vec<u8>) {
+    let (connection, mut server) = pair();
+    socket.answer = records(&mut server, answer);
+    let mut session = Session {
+        connection,
+        socket,
+        deadline: waits(),
+        host: "localhost:8443".to_owned(),
+    };
+    let result = session.dry_run(request, &mut |_| {});
+    (result, session.socket.written)
+}
+
+// Mutants: a dry run handed to the TLS writer at once, as a read is (its
+// first 64 KiB taken, the rest refused: never sent, but reported sent);
+// one not sent reported as sent, or the other way round; a dry run not
+// sent reported as a write.
+#[test]
+fn a_dry_run_goes_in_turns_and_says_whether_it_was_sent() {
+    let size = 100 * 1024;
+    let request = write_request(vec![b'x'; size]).dry_run();
+    let answer = http_response("200 OK", CANCELLED, true);
+    let (result, written) = dry_run_over(
+        Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new()),
+        &request,
+        &answer,
+    );
+    let (status, body) = result.unwrap();
+    assert_eq!((status, body.as_bytes()), (200, CANCELLED.as_bytes()));
+    assert!(written.len() > size);
+    for (accept, kind, outcome) in [
+        (
+            0,
+            io::ErrorKind::BrokenPipe,
+            RemoteError::RequestNotSent(NotSent::Io(io::ErrorKind::BrokenPipe)),
+        ),
+        (
+            0,
+            io::ErrorKind::WouldBlock,
+            RemoteError::RequestNotSent(NotSent::Stalled),
+        ),
+        (
+            1,
+            io::ErrorKind::BrokenPipe,
+            RemoteError::RequestFailed(ReadFailure::Io(io::ErrorKind::BrokenPipe)),
+        ),
+        (
+            70 * 1024,
+            io::ErrorKind::TimedOut,
+            RemoteError::RequestFailed(ReadFailure::IdleWait),
+        ),
+    ] {
+        let (result, written) =
+            dry_run_over(Answering::new(accept, kind, Vec::new()), &request, b"");
+        let error = result.unwrap_err();
+        assert_eq!(error, outcome, "{accept} {kind:?}");
+        assert_eq!(written.len(), accept);
+        assert!(!error.is_unknown() && !error.is_refusal());
+        let sent = if accept == 0 { "not sent" } else { "sent, but" };
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("the request was {sent}")),
+            "{error}"
+        );
+    }
+}
+
+// Mutants: a 201 or 202 cut off (sent whole, or answered before it was)
+// reported as a lost dry run's answer (exit 6), not a write's (exit 5); a
+// cut-off 200, a 204 or a status cut before its three digits taken for a
+// write's.
+#[test]
+fn a_dry_runs_cut_off_answer_is_a_writes_by_its_status() {
+    let request = write_request(vec![b'x'; 100 * 1024]).dry_run();
+    let created = http_response("201 Created", CANCELLED, true);
+    let queued = http_response("202 Accepted", CANCELLED, true);
+    let previewed = http_response("200 OK", CANCELLED, true);
+    let empty = b"HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n";
+    for (accept, failure) in [
+        (usize::MAX, ReadFailure::IdleWait),
+        (20 * 1024, ReadFailure::Io(io::ErrorKind::ConnectionReset)),
+    ] {
+        for (answer, writes) in [
+            (&created[..30], true),
+            (&created[..12], true),
+            (&queued[..30], true),
+            (&queued[..12], true),
+            (&created[..11], false),
+            (&previewed[..30], false),
+            (&previewed[..12], false),
+            (&empty[..], false),
+            (&empty[..20], false),
+            (&b"HTTP/1.1 2011"[..], false),
+        ] {
+            let shown = String::from_utf8_lossy(answer).into_owned();
+            let (result, _) = dry_run_over(
+                Answering::new(accept, io::ErrorKind::ConnectionReset, Vec::new()),
+                &request,
+                answer,
+            );
+            let error = result.unwrap_err();
+            if writes {
+                assert_eq!(
+                    error,
+                    RemoteError::WriteFailed(ReadFailure::NotDryRun),
+                    "{accept} {shown:?}"
+                );
+            } else if answer == &empty[..] && accept == usize::MAX {
+                // Whole, and refused as no admin route answers.
+                assert_eq!(
+                    error,
+                    RemoteError::RequestFailed(ReadFailure::Malformed(Malformed::Status)),
+                    "{shown:?}"
+                );
+            } else {
+                assert_eq!(
+                    error,
+                    RemoteError::RequestFailed(failure),
+                    "{accept} {shown:?}"
+                );
+            }
+        }
+    }
+}
+
 // Mutants: the write sent with less time left than the idle wait, or
 // after the server sent something since the last response.
 #[test]

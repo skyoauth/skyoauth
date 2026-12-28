@@ -1784,8 +1784,10 @@ operation it would store (tenant_id, kind, expected_revision, expires_at,
 plan); with --json, one object of the answer and \"result\":\"dry_run\".
 Exit 0 either way; 1 refused, as the write would be (auth_unavailable:
 the object changed while the dry run ran; run it again); 6 any other
-failure, an answer lost included, since nothing was changed; 5 only for
-an answer that is not a dry run's, which may be the write's own.
+failure, a 200 lost or cut off and a 204 included, since nothing was
+changed; 5 only for an answer that is not a dry run's, which may be the
+write's own: another 2xx (a 201 or 202), whole or cut off, or a 200 whose
+body is not a dry run's.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -3192,6 +3194,45 @@ impl Command {
             | Self::RemoteGrantWrite(_)
             | Self::RemoteKeysetParentWrite(_) => None,
         }
+    }
+
+    /// Whether the command is a remote write's dry run (`--dry-run`),
+    /// which changes nothing: no output of it may say that it committed or
+    /// queued anything.
+    pub const fn is_dry_run(&self) -> bool {
+        let conn = match self {
+            Self::RemoteSourceWrite(flags) => &flags.conn,
+            Self::RemoteKeysetWrite(flags) => &flags.conn,
+            Self::RemotePolicyWrite(flags) => &flags.conn,
+            Self::RemoteEgressWrite(flags) => &flags.conn,
+            Self::RemoteRoleWrite(flags) => &flags.conn,
+            Self::RemoteOperatorWrite(flags) => &flags.conn,
+            Self::RemoteEnrollWrite(flags) => &flags.conn,
+            Self::RemoteServerWrite(flags) => &flags.conn,
+            Self::RemoteAssignmentWrite(flags) => &flags.conn,
+            Self::RemoteActionWrite(flags) => &flags.conn,
+            Self::RemoteCheckerWrite(flags) => &flags.conn,
+            Self::RemoteTenantWrite(flags) => &flags.conn,
+            Self::RemotePrincipalWrite(flags) => &flags.conn,
+            Self::RemoteServiceWrite(flags) => &flags.conn,
+            Self::RemoteBindingWrite(flags) => &flags.conn,
+            Self::RemoteGrantWrite(flags) => &flags.conn,
+            Self::RemoteKeysetParentWrite(flags) => &flags.conn,
+            Self::Help
+            | Self::VerifyChallenge(_)
+            | Self::Sign(_)
+            | Self::Keygen(_)
+            | Self::VerifyResponse(_)
+            | Self::Bootstrap(_)
+            | Self::IssueChallenge(_)
+            | Self::Preview(_)
+            | Self::Restore(_)
+            | Self::Status(_)
+            | Self::RemoteStatus(_)
+            | Self::RemoteRead(_)
+            | Self::RemoteDecide(_) => return false,
+        };
+        conn.dry_run
     }
 }
 
