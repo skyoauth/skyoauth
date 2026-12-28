@@ -2040,6 +2040,90 @@ async fn flagged_events(pool: &PgPool) -> Vec<Event> {
         .collect()
 }
 
+/// Slice 4 on the operator kinds: `blocked` refuses an enrollment's and a
+/// rotation's request exactly as `refused` does (400 `invalid_request`,
+/// nothing written, no ID taken). At the approve, the requester's own
+/// credential is read against the policy after the requester and approver
+/// rows are locked (the lead's ruling (d)): with its key blocked, the
+/// operation is refused as one whose requester was disabled,
+/// `RequesterNotAuthorized` (409 `conflict`), before the plan's key is
+/// checked, nothing written, still pending, with a WARN
+/// `signature_algorithm.blocked` on the surface `approval_requester`; under
+/// `refused` the plan's key is refused (`not_approvable`), and once allowed
+/// the operation applies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_algorithm_gates_the_operator_kinds() {
+    let (db, pool) = seeded().await;
+    let (logs, guard) = Captured::start();
+    let ed25519 = "ed25519";
+    let surface = "admin_credential.create";
+
+    // Refused at the request, as `refused` is.
+    set_ed25519(&pool, AlgorithmState::Blocked).await;
+    let before = snapshot(&pool).await;
+    let refusing = SequentialIds::with_seed(71);
+    for write in [Write::Enroll(11), Write::AddCredential(12)] {
+        let result = submit(&pool, &refusing, KEY_SEC, write).await;
+        let err = result.as_ref().map(|_| ()).unwrap_err();
+        assert_eq!(
+            (
+                from_admin_write(err).status().as_u16(),
+                from_admin_write(err).code().as_str()
+            ),
+            (400, "invalid_request")
+        );
+        refused(result, "AlgorithmRefused");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    no_id_taken(&refusing, 71);
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("refused", surface, None, ed25519),
+            warn("refused", surface, None, ed25519),
+        ]
+    );
+
+    // Requested while allowed, by `adm_sec`, whose credential is `ed25519`
+    // too; approved after the block: the requester's key is read first.
+    set_ed25519(&pool, AlgorithmState::Allowed).await;
+    let ids = SequentialIds::new();
+    let enroll = pending(&pool, &ids, Write::Enroll(13)).await;
+    let add = pending(&pool, &ids, Write::AddCredential(14)).await;
+    assert_eq!(logs.take(&[]), []);
+    set_ed25519(&pool, AlgorithmState::Blocked).await;
+    let before = snapshot(&pool).await;
+    for pending in [&enroll, &add] {
+        let err = approve_flagged(&pool, pending).await.unwrap_err();
+        assert_eq!(format!("{err:?}"), "RequesterNotAuthorized");
+        assert_eq!(wire(&from_approval(&err)), (409, "conflict"));
+        assert_pending(&pool, &pending.id).await;
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(
+        logs.take(&[KEY_SEC]),
+        [
+            warn("blocked", "approval_requester", None, ed25519),
+            warn("blocked", "approval_requester", None, ed25519),
+        ]
+    );
+    // Refused rather than blocked: the requester passes, and the plan's key
+    // is refused (409 `not_approvable`), as under `refused` alone.
+    set_ed25519(&pool, AlgorithmState::Refused).await;
+    let before = snapshot(&pool).await;
+    let err = approve_flagged(&pool, &enroll).await.unwrap_err();
+    assert_eq!(format!("{err:?}"), "Operator(AlgorithmRefused)");
+    assert_eq!(snapshot(&pool).await, before);
+    logs.take(&[]);
+    // Allowed again: the same operation applies.
+    set_ed25519(&pool, AlgorithmState::Allowed).await;
+    approve_flagged(&pool, &enroll).await.unwrap();
+    assert_eq!(logs.take(&[]), []);
+    drop(guard);
+    db.drop([pool]).await;
+}
+
 /// The signature algorithm policy on the operator kinds
 /// (`docs/proposals/signature-algorithm-policy.md`, slice 2, on S5c's
 /// flow). A refused key algorithm refuses an enrollment's and a

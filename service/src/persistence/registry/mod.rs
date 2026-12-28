@@ -599,7 +599,8 @@ pub use operation::{
     OpenOperations, get_administrative_operation, list_open_administrative_operations,
 };
 pub(crate) use operation::{
-    consume_administrative_operation, insert_administrative_operation,
+    consume_administrative_operation, credential_key_policy,
+    get_available_signature_algorithm_policy, insert_administrative_operation,
     revoke_administrative_operation, set_widening_second_approver,
     share_available_signature_algorithm_policy,
 };
@@ -611,6 +612,7 @@ pub use operator::{
     authorize_operator, authorize_operator_locked, get_admin_credential, get_admin_identity,
     get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
+    security_admin_lockout,
 };
 // Crate-private: the instance-identity read of `crate::admin_http` is its
 // one caller (public-api OQ-API-16); no test crate needs it.
@@ -625,7 +627,7 @@ use operator::insert_admin_credential;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
-    update_admin_role_binding,
+    update_admin_role_binding, usable_security_admin_exists,
 };
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 #[cfg(feature = "test-support")]

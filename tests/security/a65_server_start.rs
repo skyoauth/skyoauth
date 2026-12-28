@@ -70,7 +70,7 @@ pub(super) const SYSTEM: &str = r#"{"id":"system","type":"system"}"#;
 
 /// Malformed settings: an unknown state, and text that is no
 /// comma-separated list.
-const MALFORMED: [&str; 2] = ["p256=blocked", "p256 = refused"];
+const MALFORMED: [&str; 2] = ["p256=block", "p256 = refused"];
 /// Settings that leave nothing usable: `ed25519` and `p256` both refused,
 /// and every key refused.
 const NOTHING_USABLE: [&str; 2] = [
@@ -163,6 +163,9 @@ pub(super) struct Installation {
     pub(super) tls: Fixture,
     pub(super) files: PrivateDir,
     pub(super) socket: PathBuf,
+    /// The trust anchors of its starts ([`DEFAULT_BUNDLES`] unless a test
+    /// sets others).
+    pub(super) bundles: &'static [(&'static str, &'static [&'static str])],
 }
 
 impl Installation {
@@ -179,6 +182,7 @@ impl Installation {
             pool,
             url,
             tls: Fixture::load(),
+            bundles: DEFAULT_BUNDLES,
             files,
             socket,
         };
@@ -194,7 +198,7 @@ impl Installation {
         algorithms: Option<&str>,
         acknowledge: Option<&str>,
     ) -> HashMap<&'static str, OsString> {
-        let mut variables = listener_variables(&self.tls, &self.files, DEFAULT_BUNDLES);
+        let mut variables = listener_variables(&self.tls, &self.files, self.bundles);
         variables.extend([
             ("SKYOAUTH_DATABASE_URL", OsString::from(&self.url)),
             ("SKYOAUTH_ADDR", OsString::from("127.0.0.1:0")),

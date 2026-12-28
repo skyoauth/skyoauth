@@ -49,7 +49,10 @@ use crate::admin::workload::{
     check_unreferenced, grant_changes, lock_added_assignment, lock_added_binding, lock_binding,
     lock_grant,
 };
-use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED};
+use crate::algorithm_enforcement::{
+    APPROVAL_REQUESTER_SURFACE, CredentialKey, KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED,
+    warn_blocked,
+};
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
@@ -57,8 +60,8 @@ use crate::persistence::registry::{
     NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope, RegistryError, Status,
     TrustKeysetChanges, append_audit_event, authorize_approval_locked, authorize_operator,
     authorize_operator_locked, consume_administrative_operation, create_trust_keyset,
-    floor_to_microsecond, insert_administrative_operation, lock_administrative_operation,
-    revoke_administrative_operation, update_trust_keyset,
+    credential_key_policy, floor_to_microsecond, insert_administrative_operation,
+    lock_administrative_operation, revoke_administrative_operation, update_trust_keyset,
 };
 use crate::trust::{
     KeysetWriteError, NewKeysetVersion,
@@ -730,6 +733,20 @@ async fn approve_steps(
             return Err(ApprovalError::RequesterNotAuthorized);
         }
     };
+    // Step 3, the requester's key (signature algorithm policy, slice 4): a
+    // requester whose credential is on a blocked key is refused as one
+    // whose credential is disabled. A policy that cannot be read is no
+    // policy: refused once step 4's checks have run, so a mismatched echo
+    // is still `EchoMismatch` whatever the policy row holds.
+    let requester_policy_unavailable =
+        match credential_key_policy(&mut **transaction, &requester.credential_id).await? {
+            CredentialKey::Usable => false,
+            CredentialKey::Blocked(key) => {
+                warn_blocked(APPROVAL_REQUESTER_SURFACE, &requester.credential_id, key);
+                return Err(ApprovalError::RequesterNotAuthorized);
+            }
+            CredentialKey::Unavailable => true,
+        };
     // Step 3, a binding enable only: the binding it updates FOR NO KEY
     // UPDATE, before the operation row, in the `0005` order of the tables
     // (`admin_role_binding` before `administrative_operation`). The ID is
@@ -767,6 +784,10 @@ async fn approve_steps(
         && prepared.keys.as_ref().map(ValidatedKeyset::public_json) != Some(&plan.public_jwks)
     {
         return Err(ApprovalError::PlanIntegrity);
+    }
+    // Step 3's unreadable policy, after the operation's checks.
+    if requester_policy_unavailable {
+        return Err(ApprovalError::PolicyUnavailable);
     }
     // Step 5: the kind's post-authorization step, through the registry
     // write.

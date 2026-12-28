@@ -17,7 +17,6 @@ use std::time::Duration;
 use common::TestDb;
 use skyoauth_service::algorithm_policy::{
     ALGORITHM_STATES, AlgorithmPolicy, AlgorithmState, DEFAULT_CANONICAL, POLICY_KEYS, PolicyKey,
-    RESERVED_STATE,
 };
 use skyoauth_service::persistence::{self, PgPool};
 use sqlx::{
@@ -822,9 +821,9 @@ async fn instance_security_policy_is_one_row_with_safe_defaults() {
     db.drop([pool]).await;
 }
 
-/// The policy column's states (slice 4's vocabulary, the owner,
-/// 2026-12-12): its `CHECK` admits each key in each of the service's
-/// states and in the reserved `blocked`, and no other state text; a row
+/// The policy column's states (slice 4, the owner, 2026-12-12): its
+/// `CHECK` admits each key in each of the service's four states,
+/// `blocked` included, and no other state text; a row
 /// inserted without it holds every key `allowed`, the state of a key added
 /// later.
 #[tokio::test]
@@ -850,11 +849,13 @@ async fn the_signature_algorithm_policy_check_admits_blocked_and_no_other_state(
             .bind(text)
             .execute(&pool)
     };
-    // `blocked` first, so no update rewrites the stored text unchanged (an
-    // unchanged mirror write is an operator write without its revision).
+    // In reverse, `blocked` first and `allowed` last, so no update rewrites
+    // the stored text unchanged (an unchanged mirror write is an operator
+    // write without its revision).
     let states = ALGORITHM_STATES.map(AlgorithmState::name);
+    assert_eq!(states, ["allowed", "flagged", "refused", "blocked"]);
     for key in POLICY_KEYS {
-        for state in [RESERVED_STATE].into_iter().chain(states) {
+        for state in states.into_iter().rev() {
             let updated = update(text(key, state)).await.unwrap();
             assert_eq!(updated.rows_affected(), 1, "{key}={state}");
         }
@@ -880,12 +881,18 @@ async fn the_signature_algorithm_policy_check_admits_blocked_and_no_other_state(
     let every_blocked = POLICY_KEYS
         .into_iter()
         .fold(DEFAULT_CANONICAL.to_owned(), |row, key| {
-            row.replace(
-                &format!("{key}=allowed"),
-                &format!("{key}={RESERVED_STATE}"),
-            )
+            row.replace(&format!("{key}=allowed"), &format!("{key}=blocked"))
         });
-    update(every_blocked).await.unwrap();
+    update(every_blocked.clone()).await.unwrap();
+    // The service reads the stored text back as the policy it names.
+    assert_eq!(
+        AlgorithmPolicy::parse_canonical(&every_blocked),
+        Ok(POLICY_KEYS
+            .into_iter()
+            .fold(AlgorithmPolicy::default(), |policy, key| {
+                policy.with(key, AlgorithmState::Blocked)
+            }))
+    );
     db.drop([pool]).await;
 }
 

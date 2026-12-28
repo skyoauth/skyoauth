@@ -24,6 +24,9 @@
 //! - a request whose head or body is still arriving at SIGTERM, which holds
 //!   no pool connection, is answered once it is complete, and the exit is
 //!   0: `main` joins the admin listener's task before the pool closes;
+//! - a key blocked in the policy row (signature algorithm policy slice 4)
+//!   refuses the next request of a connection already open, 401, and the
+//!   connection stays open;
 //! - the logs hold no certificate, key, file content, file name or client
 //!   identity.
 //!
@@ -622,6 +625,29 @@ impl AdminClient {
         }
     }
 
+    /// One `GET target` on a connection kept open: the answer's head and
+    /// its body, by its `content-length`.
+    async fn exchange(&mut self, target: &str) -> String {
+        self.send(target).await;
+        let mut read = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            if let Some(end) = read.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&read[..end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                if read.len() >= end + 4 + length {
+                    return String::from_utf8_lossy(&read[..end + 4 + length]).into_owned();
+                }
+            }
+            let n = self.0.read(&mut buffer).await.unwrap();
+            assert_ne!(n, 0, "the server closed the connection");
+            read.extend_from_slice(&buffer[..n]);
+        }
+    }
+
     /// One `GET target` on a connection the server closes after it.
     async fn get(&mut self, target: &str) -> String {
         let request =
@@ -945,6 +971,76 @@ async fn the_in_flight_cap_follows_the_pool() {
     );
     files.assert_absent_from(&server.logs());
     lock.close().await.unwrap();
+    runtime.drop().await;
+}
+
+/// Signature algorithm policy slice 4 on one connection that stays open: an
+/// instance `security_admin` on `client_ed25519`'s key (anchor `ops-a`)
+/// reads the instance identity, 200; then `ed25519` is blocked in the
+/// policy row (the mirror's column, as a start of another replica would
+/// write it); the next request on the same connection is 401
+/// `unauthenticated`, with a WARN `signature_algorithm.blocked` naming the
+/// credential, and the connection stays open: a third request is 401 too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_block_refuses_the_next_request_on_an_open_connection() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let files = AdminFiles::new(&fixture);
+    let (mut server, admin) = probe_server(&runtime, &files, &[]);
+    let leaf =
+        CertificateDer::from_pem_slice(fixture.certificate("client_ed25519").as_bytes()).unwrap();
+    let parsed = ParsedCertificate::try_from(&leaf).unwrap();
+    let identity = canonical_public_identity(parsed.subject_public_key_info().as_ref()).unwrap();
+    sqlx::query(
+        "WITH i AS (INSERT INTO admin_identity (id, status) VALUES ('adm_ed', 'enabled')), \
+         c AS (INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+           VALUES ('crd_ed', 'adm_ed', $1, 'ed25519', 'ops-a', 'enabled')) \
+         INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+           VALUES ('rb_ed', 'adm_ed', 'security_admin', NULL, 'enabled')",
+    )
+    .bind(&identity)
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+
+    let mut client = AdminClient::connect(admin).await;
+    let before = client.exchange(INSTANCE_IDENTITY).await;
+    assert!(before.starts_with("HTTP/1.1 200"), "{before}");
+    run(
+        &runtime.pool,
+        "UPDATE instance_security_policy SET signature_algorithm_policy = \
+         'ed25519=blocked,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed'",
+    )
+    .await;
+    for _ in 0..2 {
+        let after = client.exchange(INSTANCE_IDENTITY).await;
+        assert_eq!(
+            status_and_body(&after),
+            (
+                "HTTP/1.1 401 Unauthorized",
+                "{\"error\":\"unauthenticated\"}"
+            ),
+            "{after}"
+        );
+    }
+    server.wait_for_line(
+        |line| {
+            line.contains("alert=\"signature_algorithm.blocked\"")
+                && line.contains("surface=\"admin_request\"")
+                && line.contains("crd_ed")
+        },
+        Duration::from_secs(30),
+    );
+    drop(client);
+    server.sigterm();
+    assert_eq!(
+        server.exit_within(EXIT_DEADLINE),
+        Some(0),
+        "{}",
+        server.logs()
+    );
     runtime.drop().await;
 }
 

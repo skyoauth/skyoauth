@@ -680,8 +680,9 @@ const COUNT_PAGE: i64 = 100;
 
 /// The transaction of [`count_keyset_versions_by_policy_key`]: read only,
 /// and `READ COMMITTED` whatever the connection's default, so each page
-/// reads its own snapshot.
-const COUNT_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY";
+/// reads its own snapshot. The start's other reads that feed a log line
+/// only begin with it too.
+pub(super) const COUNT_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY";
 
 /// The bound of [`COUNT_PAGE_ROWS`]' SQL sizing of a stored set, as a
 /// literal of the statement: [`parse_stored`]'s own limit on its input,

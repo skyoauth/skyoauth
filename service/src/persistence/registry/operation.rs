@@ -159,6 +159,7 @@ use sqlx::{
     FromRow, PgConnection, PgExecutor, Postgres, Row, Transaction, postgres::PgRow, types::Json,
 };
 
+use crate::algorithm_enforcement::{CredentialKey, credential_key};
 use crate::algorithm_policy::AlgorithmPolicy;
 
 use super::{
@@ -687,11 +688,10 @@ pub async fn lock_instance_security_policy_shared(
 /// variable). A write that already holds the row `FOR SHARE` reads it in a
 /// second statement under that lock, so the value is the one of its first
 /// read. [`RegistryError::NotFound`] before bootstrap (D18); a stored text
-/// that is not canonical (only with its `CHECK` dropped) or holds the
-/// reserved `blocked` state, which no text parses yet, is a decode error,
-/// never read as the default. The administrative writes read it with
-/// `share_available_signature_algorithm_policy` instead, which answers
-/// both cases as no policy.
+/// that is not canonical (only with its `CHECK` dropped) is a decode
+/// error, never read as the default. The administrative writes read it
+/// with `share_available_signature_algorithm_policy` instead, which
+/// answers both cases as no policy.
 pub async fn share_signature_algorithm_policy(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<AlgorithmPolicy, RegistryError> {
@@ -702,8 +702,7 @@ pub async fn share_signature_algorithm_policy(
 /// which treat a value they cannot read as no policy at all (that
 /// proposal's section 2, "Fail closed on a bad value"): `None` without the
 /// row (D18) and when its stored text is not canonical (only with its
-/// `CHECK` dropped) or holds the reserved `blocked` state, never read as
-/// the default. The caller refuses with
+/// `CHECK` dropped), never read as the default. The caller refuses with
 /// `PolicyUnavailable` where it needs the policy.
 pub(crate) async fn share_available_signature_algorithm_policy(
     transaction: &mut Transaction<'_, Postgres>,
@@ -712,6 +711,50 @@ pub(crate) async fn share_available_signature_algorithm_policy(
         .fetch_optional(&mut **transaction)
         .await?;
     Ok(text.and_then(|text| AlgorithmPolicy::parse_canonical(&text).ok()))
+}
+
+/// [`share_available_signature_algorithm_policy`] without a lock, as of the
+/// statement: the narrowing operator writes' read of the `blocked` keys
+/// (slice 4), taken before their write, where a `FOR SHARE` would be held
+/// across the target's update against a toggle approve's later
+/// `FOR NO KEY UPDATE` of the row. `None` without the row or with a text
+/// that is not canonical.
+pub(crate) async fn get_available_signature_algorithm_policy(
+    executor: impl PgExecutor<'_>,
+) -> Result<Option<AlgorithmPolicy>, RegistryError> {
+    let text: Option<String> = sqlx::query_scalar(READ_ALGORITHM_POLICY)
+        .fetch_optional(executor)
+        .await?;
+    Ok(text.and_then(|text| AlgorithmPolicy::parse_canonical(&text).ok()))
+}
+
+/// The stored `key_algorithm` of the operator credential `credential_id`
+/// with the policy row's stored `signature_algorithm_policy` (`NULL`
+/// without the row), in one snapshot and without a lock on the policy row.
+const CREDENTIAL_KEY_POLICY: &str = "SELECT c.key_algorithm, p.signature_algorithm_policy \
+     FROM admin_credential c LEFT JOIN instance_security_policy p ON true \
+     WHERE c.id = $1";
+
+/// Whether the key of the operator credential `credential_id` is `blocked`
+/// in the row's signature algorithm policy
+/// (`docs/proposals/signature-algorithm-policy.md`, slice 4): the approve's
+/// check of a pending operation's requester. The policy row is read without
+/// a lock ([`CREDENTIAL_KEY_POLICY`]), as of the statement: a `FOR SHARE`
+/// here, before the operation row, would break the `0005` lock order, and
+/// the toggle's approve later locks the row `FOR NO KEY UPDATE`, which a
+/// shared lock taken first would have to upgrade. A credential's
+/// `key_algorithm` is immutable. [`RegistryError::NotFound`] without the
+/// credential.
+pub(crate) async fn credential_key_policy(
+    executor: impl PgExecutor<'_>,
+    credential_id: &str,
+) -> Result<CredentialKey, RegistryError> {
+    let (key_algorithm, policy): (String, Option<String>) = sqlx::query_as(CREDENTIAL_KEY_POLICY)
+        .bind(credential_id)
+        .fetch_optional(executor)
+        .await?
+        .ok_or(RegistryError::NotFound)?;
+    Ok(credential_key(&key_algorithm, policy.as_deref()))
 }
 
 /// [`share_signature_algorithm_policy`] without a lock: the preview of a

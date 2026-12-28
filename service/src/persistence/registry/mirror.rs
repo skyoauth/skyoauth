@@ -57,8 +57,9 @@
 //!
 //! The user's ruling of 2026-12-04 (U3) on
 //! `docs/proposals/signature-algorithm-policy.md`, section 3: a start whose
-//! configured policy moves a key out of `refused` against the locked row
-//! ([`AlgorithmPolicy::widened_keys`]) is refused,
+//! configured policy moves a key out of `refused` to `flagged` or
+//! `allowed`, or out of `blocked` to any other state, against the locked
+//! row ([`AlgorithmPolicy::widened_keys`]) is refused,
 //! [`MirrorError::WideningNotAcknowledged`], before any write, unless the
 //! configured acknowledgement
 //! (`SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`) is, byte for
@@ -397,11 +398,8 @@ pub enum MirrorError {
     /// No audit event ID could be generated.
     Id(IdError),
     /// The row's `signature_algorithm_policy` is not a canonical text (its
-    /// `CHECK` dropped by hand, say), or holds the `blocked` state the
-    /// `CHECK` admits ahead of its enforcement
-    /// ([`RESERVED_STATE`](crate::algorithm_policy::RESERVED_STATE)): the
-    /// row is read as no policy, never as every key `allowed`, and the
-    /// start refuses.
+    /// `CHECK` dropped by hand, say): the row is read as no policy, never
+    /// as every key `allowed`, and the start refuses.
     UnreadableAlgorithmPolicy,
     /// The configured signature algorithm policy widens `keys` against the
     /// row and the configured acknowledgement is not exactly
@@ -431,8 +429,9 @@ impl fmt::Display for MirrorError {
                 let keys: Vec<&str> = keys.iter().map(|key| key.name()).collect();
                 write!(
                     f,
-                    "{SIGNATURE_ALGORITHMS_VAR} widens {} against the row, where refused, and \
-                     {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} does not acknowledge this change; \
+                    "{SIGNATURE_ALGORITHMS_VAR} widens {} against the row, where refused or \
+                     blocked, and {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} does not acknowledge \
+                     this change; \
                      to apply it once, set {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} to exactly \
                      {acknowledgement}",
                     keys.join(",")
@@ -960,8 +959,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256,rsa2048 against the row, where \
-             refused, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not \
-             acknowledge this change; to apply it once, set \
+             refused or blocked, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does \
+             not acknowledge this change; to apply it once, set \
              SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly initial;a;b"
         );
         assert_eq!(
