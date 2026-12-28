@@ -1479,7 +1479,7 @@ pub(crate) async fn usable_security_admin_exists(
 /// Whether the instance is locked out of its admin API by the blocked keys
 /// `blocked`: bootstrap is closed and no active instance `security_admin`
 /// has a credential whose key algorithm is not in `blocked`, counted as
-/// [`lock_active_security_admin`] counts (so not when bootstrap is still
+/// `lock_active_security_admin` counts (so not when bootstrap is still
 /// open, which needs no `security_admin`). The start's check after the
 /// policy mirror commits (signature-algorithm-policy, slice 4); it feeds a
 /// log line only.
