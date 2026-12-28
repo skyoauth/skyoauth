@@ -425,14 +425,18 @@
 //! `0007` range is [`RegistryError::Other`] before any statement runs, as
 //! everywhere in the registry.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::{
+    Connection as _, FromRow, PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow,
+};
 
 use super::KeyAlgorithm;
 use super::{
     AdminRole, Page, RegistryError, Status, list_page, micros,
+    mirror::{CloseUnlessKept, SET_TIMEOUTS},
     model::{Origin, required_timestamp, since_epoch, text, timestamp},
+    trust::COUNT_BEGIN,
     updated,
 };
 use crate::identity::{IdentityError, canonical_public_identity_with_algorithm};
@@ -888,6 +892,16 @@ const IS_ACTIVE_SECURITY_ADMIN: &str = concat!(
 /// `security_admin` has a credential whose key algorithm is not among `$1`.
 const USABLE_SECURITY_ADMIN_EXISTS: &str = concat!(
     "SELECT EXISTS (SELECT ",
+    active_security_admin!(),
+    " AND NOT (c.key_algorithm = ANY ($1::text[])))"
+);
+
+/// [`security_admin_lockout`]: whether bootstrap is closed and no active
+/// instance `security_admin` has a credential whose key algorithm is not
+/// among `$1`. One statement, so one snapshot.
+const SECURITY_ADMIN_LOCKOUT: &str = concat!(
+    "SELECT EXISTS (SELECT FROM recovery_state WHERE bootstrap_closed) \
+     AND NOT EXISTS (SELECT ",
     active_security_admin!(),
     " AND NOT (c.key_algorithm = ANY ($1::text[])))"
 );
@@ -1462,6 +1476,43 @@ pub(crate) async fn usable_security_admin_exists(
         .await?)
 }
 
+/// Whether the instance is locked out of its admin API by the blocked keys
+/// `blocked`: bootstrap is closed and no active instance `security_admin`
+/// has a credential whose key algorithm is not in `blocked`, counted as
+/// [`lock_active_security_admin`] counts (so not when bootstrap is still
+/// open, which needs no `security_admin`). The start's check after the
+/// policy mirror commits (signature-algorithm-policy, slice 4); it feeds a
+/// log line only.
+///
+/// Bounded, cancel-safe and read only as
+/// [`count_keyset_versions_by_policy_key`](super::count_keyset_versions_by_policy_key):
+/// one connection of `pool`, a `READ ONLY` transaction with `lock_timeout`
+/// and `statement_timeout` at `bound`, a connection dropped mid-statement
+/// closed rather than returned. Takes no lock and writes nothing.
+///
+/// # Errors
+///
+/// [`RegistryError`] of the read, a timeout among them.
+pub async fn security_admin_lockout(
+    pool: &PgPool,
+    bound: Duration,
+    blocked: &[&'static str],
+) -> Result<bool, RegistryError> {
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
+    let locked_out: bool = sqlx::query_scalar(SECURITY_ADMIN_LOCKOUT)
+        .bind(blocked)
+        .fetch_one(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    guard.keep();
+    Ok(locked_out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1762,6 +1813,15 @@ mod tests {
             words(USABLE_SECURITY_ADMIN_EXISTS),
             words(&format!(
                 "SELECT EXISTS (SELECT {} AND NOT (c.key_algorithm = ANY ($1::text[])))",
+                active_security_admin!()
+            ))
+        );
+        // The start's lockout: bootstrap closed and none of them usable.
+        assert_eq!(
+            words(SECURITY_ADMIN_LOCKOUT),
+            words(&format!(
+                "SELECT EXISTS (SELECT FROM recovery_state WHERE bootstrap_closed) \
+                 AND NOT EXISTS (SELECT {} AND NOT (c.key_algorithm = ANY ($1::text[])))",
                 active_security_admin!()
             ))
         );

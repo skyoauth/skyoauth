@@ -28,10 +28,14 @@ pub(super) struct InstanceIdentity {
 /// binding on a disabled tenant not counting (401 for a credential that
 /// authenticates no one, 403 for a usable one without such a binding), then
 /// the row. It writes nothing and takes no query (one is ignored, as on the
-/// policy's read). It has no 404: a missing row, or a stored `instance_id`
-/// that is not a lowercase hyphenated UUIDv7 (the database checks only its
-/// length), is 500 `server_error`, a data-integrity state that no retry
-/// clears; neither is reachable through the service, whose start and
+/// policy's read). It has no 404: a stored `instance_id` that is not a
+/// lowercase hyphenated UUIDv7 (the database checks only its length) is
+/// 500 `server_error`, a data-integrity state that no retry clears. A
+/// missing row never reaches this read with a real peer: the anchored
+/// check reads the policy row first and fails closed, 503
+/// `auth_unavailable` with `Retry-After: 1` (the lead's ruling,
+/// 2026-12-28); past it (the test-only unchecked peer) it is 500 too.
+/// Neither state is reachable through the service, whose start and
 /// bootstrap write a UUIDv7 before any operator exists.
 pub(super) async fn read(
     peer: AdminPeer,

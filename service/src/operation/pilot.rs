@@ -77,7 +77,11 @@
 //!
 //! The pilot runs the service's statements in the service's order: the
 //! approver (no lock), the header and the plan (no lock), both operators'
-//! rows `FOR SHARE`, the operation row `FOR NO KEY UPDATE`, the tenant row
+//! rows `FOR SHARE`, the requester's credential key with the signature
+//! algorithm policy row (no lock; a blocked key is `RequesterNotAuthorized`
+//! there, a policy that cannot be read `PolicyUnavailable` once the
+//! operation row is checked, as the service's), the operation row
+//! `FOR NO KEY UPDATE`, the tenant row
 //! `FOR SHARE`, the assignments `FOR SHARE`, the actor and the target's
 //! existence (no lock), the target's principal, the bindings and the
 //! resource servers `FOR SHARE`, the insert, then the appends and the
@@ -167,12 +171,14 @@ use crate::admin::workload::apply_grant_create;
 #[cfg(doc)]
 use crate::admin::workload::grant_changes;
 use crate::admin::workload::pilot_shared as workload_shared;
+use crate::algorithm_enforcement::{APPROVAL_REQUESTER_SURFACE, CredentialKey, warn_blocked};
 use crate::persistence::registry::{
     ActivationState, AdministrativeOperation, ApprovalAuthority, AuditActor, GrantMode,
     InvariantKind, JsonObject, NewAdministrativeOperation, NewAuditEvent, NewServiceGrant,
     PrincipalKind, RegistryError, ServiceGrant, Status, authorize_approval_locked,
-    authorize_operator, floor_to_microsecond, get_principal, lock_administrative_operation,
-    lock_principal_bindings_shared, lock_principal_shared, read_resource_servers,
+    authorize_operator, credential_key_policy, floor_to_microsecond, get_principal,
+    lock_administrative_operation, lock_principal_bindings_shared, lock_principal_shared,
+    read_resource_servers,
 };
 use crate::persistence::registry::{
     append_audit_event, consume_administrative_operation, insert_administrative_operation,
@@ -659,6 +665,18 @@ pub(super) async fn stage(
             return Err(ApprovalError::RequesterNotAuthorized.into());
         }
     };
+    // Step 3, the requester's key, as the service's: a blocked one is
+    // refused as a disabled credential is; a policy that cannot be read is
+    // refused after the operation's checks.
+    let requester_policy_unavailable =
+        match credential_key_policy(&mut **transaction, &requester.credential_id).await? {
+            CredentialKey::Usable => false,
+            CredentialKey::Blocked(key) => {
+                warn_blocked(APPROVAL_REQUESTER_SURFACE, &requester.credential_id, key);
+                return Err(ApprovalError::RequesterNotAuthorized.into());
+            }
+            CredentialKey::Unavailable => true,
+        };
     // Step 4: the operation row FOR NO KEY UPDATE, then the core's first
     // decision.
     let locked = lock_administrative_operation(transaction, id)
@@ -687,6 +705,10 @@ pub(super) async fn stage(
         return Err(ApprovalError::PlanIntegrity.into());
     }
     let expected = Expected::of(&locked.immutable_plan).ok_or(ApprovalError::PlanIntegrity)?;
+    // Step 3's unreadable policy, after the operation's checks.
+    if requester_policy_unavailable {
+        return Err(ApprovalError::PolicyUnavailable.into());
+    }
     // Step 5, one read for each of the core's steps.
     let disabled: Option<bool> = sqlx::query_scalar(workload_shared::TENANT_DISABLED)
         .bind(&tenant)
@@ -2135,7 +2157,7 @@ mod tests {
             String,
             &str,
             &str,
-        ); 18] = [
+        ); 20] = [
             (
                 "disabled tenant",
                 &direct_op,
@@ -2319,6 +2341,32 @@ mod tests {
                     .into(),
                 "RequesterNotAuthorized",
                 "Service(RequesterNotAuthorized)",
+            ),
+            (
+                // Slice 4: the requester's `ed25519` key blocked (the mirror's
+                // column alone, so the row keeps its revision).
+                "requester's key blocked",
+                &direct_op,
+                &direct_prepared,
+                "UPDATE instance_security_policy SET signature_algorithm_policy = \
+                 'ed25519=blocked,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,\
+                 rsa2048=allowed'"
+                    .into(),
+                "RequesterNotAuthorized",
+                "Service(RequesterNotAuthorized)",
+            ),
+            (
+                // A stored text that is not canonical, past the column's
+                // `CHECK` (no write of the service stores one).
+                "policy unreadable",
+                &direct_op,
+                &direct_prepared,
+                "ALTER TABLE instance_security_policy \
+                 DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check; \
+                 UPDATE instance_security_policy SET signature_algorithm_policy = 'p256=refused'"
+                    .into(),
+                "PolicyUnavailable",
+                "Service(PolicyUnavailable)",
             ),
         ];
         for (name, pending, prepared, setup, service, own) in &cases {

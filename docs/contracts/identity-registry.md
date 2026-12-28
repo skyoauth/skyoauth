@@ -282,9 +282,13 @@ T00.8–T00.17 and Gate M0):
   (an operator on a blocked key cannot sign in; the lead's ruling,
   2026-12-28). The write reads the policy without a lock before its write
   (a policy that cannot be read, or no policy row, refuses it with
-  `PolicyUnavailable`, 503 `auth_unavailable`); when no `security_admin`
-  is usable already, every one on a blocked key, the write cannot remove
-  the last one and is not refused. The check locks the operator it
+  `PolicyUnavailable`, 503 `auth_unavailable`). Online the requester is
+  itself a usable `security_admin` (the admin API refuses a blocked one,
+  401), so the rule always applies there. Only a write that finds no
+  usable `security_admin` before it, which an online request meets only
+  when a start blocks the requester's key between its sign-in and the
+  write's read of the policy, cannot remove the last one and is not
+  refused by this rule. The check locks the operator it
   finds `FOR SHARE` until the write's transaction ends, so two concurrent
   writes cannot each remove the other's requester (one of them then waits
   and is refused, or is aborted as a deadlock and retried). Break-glass

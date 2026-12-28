@@ -513,7 +513,7 @@ key's derived policy key after the parse (section 5).
 | Enabled keyset versions with such keys | stay enabled and verify; listed as flagged; re-enable after a disable is refused, at the request and at approval (fixes F2) | the verifier drops those keys from `live_keys` at once; a version left with none verifies nothing (T11.7, not built) |
 | Pending keyset creates and enables | refused at approval by the re-read under the approve's lock, 409 `not_approvable`; D25's preparation-time intersection alone is not enough (F5) | same |
 | Pending trust source creates and updates | refused at approval when the plan adds a refused name, 409 `not_approvable` (F5) | same |
-| Operator credentials, checkers | keep authenticating; flagged at each handshake (S7b sees the SPKI); a re-enable is refused | operator credentials (built): every admin request is refused, 401 `unauthenticated`, on a new connection and on an established one (section 5, "`blocked` on established connections"); the handshake itself completes, since the TLS alert is deferred defence-in-depth, not built. An operator whose credentials are all on blocked keys is locked out until a restore enrols an allowed replacement. Checkers (not built): their authentication waits for T11.7; until then a checker on a blocked key is not refused, and the start WARN counts it |
+| Operator credentials, checkers | keep authenticating; flagged at each handshake (S7b sees the SPKI); a re-enable is refused | operator credentials (built): every admin request is refused, 401 `unauthenticated`, on a new connection and on an established one (section 5, "`blocked` on established connections"); the handshake itself completes, since the TLS alert is deferred defence-in-depth, not built. An operator whose credentials are all on blocked keys is locked out until a restore enrols an allowed replacement, or an acknowledged start moves the key out of `blocked` (the credentials on it then sign in again); a start after bootstrap that leaves no `security_admin` who can sign in logs a WARN `signature_algorithm.security_admin_lockout` naming both ways out. Checkers (not built): their authentication waits for T11.7; until then a checker on a blocked key is not refused, and the start WARN counts it |
 | Pending operations whose requester's credential is on that key | approved as before | refused at the approve as a disabled requester's is (the lead's ruling (d)): 409 `conflict`, nothing written, the operation stays pending, and a WARN `signature_algorithm.blocked` names the requester's credential (built) |
 | Outstanding recovery challenges | rechecked at restore; one without a recorded algorithm is refused (section 5) | same |
 | Recovery key | exempt | exempt |
@@ -1206,11 +1206,26 @@ unreadable or missing row being `PolicyUnavailable` (503
 `auth_unavailable`), and whether a usable one exists; after the write
 the locked check runs with the blocked keys left out, and refuses with
 `LastSecurityAdmin` (409 `conflict`) only if a usable one existed
-before, so a write when none is usable, as a start may leave it, is not
-refused. The start WARN counts
+before. Online the requester is itself a usable one (`check_anchor`
+refuses a blocked key), so that pass is met only by a request whose own
+key a start blocks between its sign-in and the write's read of the
+policy. The start WARN counts
 run when a key is flagged or blocked, and each blocked key gets one WARN
 `signature_algorithm.blocked` (surface `start`) with its enabled keyset
-versions, operator credentials and checkers. Not built: the handshake
+versions, operator credentials and checkers. A count that fails or runs
+out of time is one WARN per state that holds a key, under that state's
+alert (so a policy with a flagged and a blocked key tells both), and so
+is the line of unreadable keyset versions; each blocked key's WARN comes
+even when both counts failed, without the numbers, while the flagged
+keys' lines then do not. After them, when a key is
+blocked, bootstrap is closed and no `security_admin` is usable as the
+last-admin check counts (`registry::security_admin_lockout`, one bounded
+read-only statement after the mirror's commit), the start logs one WARN
+`signature_algorithm.security_admin_lockout` naming the lockout and both
+ways out: a restore with an allowed replacement key, or a start that
+moves the key out of `blocked` with the acknowledgement it prints. A
+check that fails or runs out of time is a WARN of the same alert, never
+a refusal (the lead's review, 2026-12-28). Not built: the handshake
 TLS alert (deferred defence-in-depth, the lead's ruling), and the
 checker refusal and keyset filters (T11.7, T11.2), so checkers and
 keyset versions on a blocked key keep their existing use.

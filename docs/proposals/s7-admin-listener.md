@@ -1001,20 +1001,23 @@ The acceptor's flow, in order:
   `refused` means refuse **new** use only (U2), and an enrolled
   credential on a `refused` key "keeps authenticating; flagged at each
   handshake" ([policy note](signature-algorithm-policy.md), section 4,
-  "Existing objects"). Only `blocked` ends a new handshake with a TLS
-  alert (same note, section 5; [crypto-agility](crypto-agility.md),
-  section 2), and `blocked` is slice 4: release scope, enforcement
-  pending; the parse refuses the state today (`RESERVED_STATE`).
+  "Existing objects"). Only `blocked` refuses an enrolled credential
+  (same note, section 5; [crypto-agility](crypto-agility.md), section
+  2). `blocked` is slice 4, built for operator credentials: the anchored
+  credential check refuses every admin request of a credential on a
+  `blocked` key, 401 `unauthenticated`, on a new connection and on an
+  established one, and the handshake itself completes. The TLS alert at
+  the handshake that this note first planned is deferred
+  defence-in-depth, not built (the lead's ruling, slice 4).
   **Ruled (lead, 2026-12-12, Q8):** U2 stands: an enrolled credential on
-  a `refused` key keeps authenticating, and only `blocked` ends a
-  handshake (slice 4, not built); the leaf's key is refused by
+  a `refused` key keeps authenticating; the leaf's key is refused by
   `canonical_public_identity` (above). So S7b's wrapper refuses nothing
-  on the policy's account now: it takes the process's policy as read at
+  on the policy's account: it takes the process's policy as read at
   start (W1: a change applies at a restart) and leaves one place, keyed
   by the leaf's policy key (`KeyAlgorithm::policy_key()` of the algorithm
   `canonical_public_identity_with_algorithm` returned, `ed25519` or
-  `p256`, without the database), where slice 4 adds its `blocked`
-  refusal (pick: the shape of that hook). The `flagged` WARN "once per
+  `p256`, without the database), where the deferred `blocked` alert
+  would go (pick: the shape of that hook); it stays unused. The `flagged` WARN "once per
   credential per process" (the policy note's pick) needs the
   credential's ID, which a database-free handshake does not have.
   **Ruled (lead, 2026-12-12, Q15):** it is logged at the request's

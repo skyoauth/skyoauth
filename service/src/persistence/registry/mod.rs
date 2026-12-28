@@ -612,6 +612,7 @@ pub use operator::{
     authorize_operator, authorize_operator_locked, get_admin_credential, get_admin_identity,
     get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
+    security_admin_lockout,
 };
 // Crate-private: the instance-identity read of `crate::admin_http` is its
 // one caller (public-api OQ-API-16); no test crate needs it.

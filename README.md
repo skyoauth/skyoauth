@@ -387,19 +387,36 @@ The policy row mirrors them, and a change takes effect at the next start:
   blocked. Checkers and keyset versions on a blocked key are not refused
   yet: their verification is not built. Each start logs one WARN
   `signature_algorithm.blocked` per blocked key, with the number of
-  enabled keyset versions, operator credentials and checkers on it.
+  enabled keyset versions, operator credentials and checkers on it; a
+  count that fails or runs out of time is a WARN under that alert too,
+  and the per-key WARN then comes without its numbers.
+- Before a start that blocks a key, upgrade every replica to a build that
+  enforces `blocked`: an older build checks only a credential's anchor,
+  so a credential on the blocked key still signs in on a replica that
+  runs it. Then confirm that an instance `security_admin` can sign in
+  with a credential on a key that stays usable. Do not rely on the
+  start's counts for this: they are logged only after the mirror has
+  committed the block, and they count enabled operator credentials
+  whatever their role.
 - Blocking the key of every `security_admin` credential is allowed and
-  locks every `security_admin` out: check the start WARN's counts first.
-  The way out is a recovery restore with a replacement key on an allowed
-  algorithm (the recovery key itself is outside the policy). The restore
-  revokes every operator credential and enrolls the replacement as an
-  instance `security_admin`.
+  locks every `security_admin` out. After bootstrap, a start that leaves
+  no `security_admin` with an enabled credential on a key that is not
+  blocked logs a WARN `signature_algorithm.security_admin_lockout` that
+  names the lockout and both ways out (a check that fails or runs out of
+  time is a WARN too, never a refusal). One way out is a recovery restore
+  with a replacement key on an allowed algorithm (the recovery key itself
+  is outside the policy); the restore revokes every operator credential
+  and enrolls the replacement as an instance `security_admin`. The other
+  is a start whose `SKYOAUTH_SIGNATURE_ALGORITHMS` moves the key out of
+  `blocked`, with the acknowledgement that start prints (below); the
+  credentials on it then sign in again.
 - Online, an operator disable, credential revocation or role binding
   disable (and its dry run) that would leave no `security_admin` with an
   enabled credential on a key that is not blocked is refused (409
-  `conflict`), so only a start can cause that lockout. When every
-  `security_admin` is already on a blocked key, such a write is not
-  refused.
+  `conflict`), so only a start can cause that lockout. The requester is
+  itself such a `security_admin` (one on a blocked key gets 401), so the
+  refusal applies to every online request, except one whose own key a
+  start blocks while the request runs.
 - A `flagged` key is accepted. An applied write that takes one into use,
   other than bootstrap, also appends a `<entity>.use_flagged_algorithm`
   audit event, and each start logs one WARN `signature_algorithm.flagged`

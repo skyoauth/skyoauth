@@ -404,7 +404,13 @@ async fn serve() -> Result<(), String> {
             .is_empty()
     {
         // Each count is bounded on its own, so one that runs out of time
-        // leaves the other its full bound.
+        // leaves the others their full bound.
+        let blocked: Vec<&'static str> = algorithms
+            .policy
+            .keys_in(AlgorithmState::Blocked)
+            .into_iter()
+            .map(PolicyKey::name)
+            .collect();
         let counted = tokio::select! {
             counted = async {
                 let versions = tokio::time::timeout(
@@ -419,13 +425,29 @@ async fn serve() -> Result<(), String> {
                 )
                 .await
                 .ok();
-                (versions, identities)
+                // After the mirror's commit: the row's blocked keys are these.
+                let lockout = if blocked.is_empty() {
+                    None
+                } else {
+                    Some(
+                        tokio::time::timeout(
+                            bound.saturating_mul(2),
+                            registry::security_admin_lockout(&pool, bound, &blocked),
+                        )
+                        .await
+                        .ok(),
+                    )
+                };
+                (versions, identities, lockout)
             } => Some(counted),
             () = &mut shutdown => None,
         };
         match counted {
-            Some((versions, identities)) => {
+            Some((versions, identities, lockout)) => {
                 log_flagged_counts(&algorithms.policy, versions, identities);
+                if let Some(lockout) = lockout {
+                    log_security_admin_lockout(&algorithms.policy, lockout);
+                }
             }
             None => {
                 tracing::info!(
@@ -804,10 +826,12 @@ fn log_unmatched_acknowledgement(err: &MirrorError, algorithms: &ConfiguredAlgor
 /// One WARN per flagged key with the number of enabled keyset versions,
 /// operator credentials and checkers on it, one WARN
 /// `signature_algorithm.blocked` per blocked key with the same counts, and
-/// one more for stored keysets that could not be read. `None` is a count
-/// that ran out of time. A count that failed is a WARN of its own, before
-/// the per-key lines, which then leave its numbers out; when both failed
-/// there are none.
+/// one more per state for stored keysets that could not be read. `None` is
+/// a count that ran out of time. A count that failed is a WARN of its own
+/// per state, under that state's alert, before the per-key lines, which
+/// then leave its numbers out. When both failed, each blocked key's WARN
+/// still comes, without numbers (what a block refuses does not depend on
+/// them), and the flagged keys' do not.
 fn log_flagged_counts(
     policy: &AlgorithmPolicy,
     versions: Option<Result<PolicyKeyCounts, RegistryError>>,
@@ -815,12 +839,9 @@ fn log_flagged_counts(
 ) {
     let flagged = policy.keys_in(AlgorithmState::Flagged);
     let blocked = policy.keys_in(AlgorithmState::Blocked);
-    let counted = CountedKeys::of(!flagged.is_empty(), !blocked.is_empty());
-    let versions = counted_or_warn(versions, "keyset versions", counted);
-    let identities = counted_or_warn(identities, "operator credentials and checkers", counted);
-    if versions.is_none() && identities.is_none() {
-        return;
-    }
+    let states = counted_states(policy);
+    let versions = counted_or_warn(versions, "keyset versions", &states);
+    let identities = counted_or_warn(identities, "operator credentials and checkers", &states);
     for key in blocked {
         tracing::warn!(
             alert = "signature_algorithm.blocked",
@@ -832,10 +853,14 @@ fn log_flagged_counts(
                 .map(|counts| counts.admin_credentials_on(key)),
             checkers = identities.as_ref().map(|counts| counts.checkers_on(key)),
             "{SIGNATURE_ALGORITHMS_VAR} blocks {key}: a new use is refused, and every admin \
-             request of an operator credential on it is refused (401); restore with an allowed \
-             key if no security_admin is left; checkers and keyset versions on it are not \
-             refused for their existing use (their verification is not built)"
+             request of an operator credential on it is refused (401), and a WARN \
+             {LOCKOUT_ALERT} follows if no security_admin is left; checkers and keyset \
+             versions on it are not refused for their existing use (their verification is not \
+             built)"
         );
+    }
+    if versions.is_none() && identities.is_none() {
+        return;
     }
     for key in flagged {
         tracing::warn!(
@@ -854,75 +879,137 @@ fn log_flagged_counts(
     if let Some(counts) = &versions
         && counts.unreadable > 0
     {
-        tracing::warn!(
-            alert = "signature_algorithm.flagged",
-            surface = "start",
-            unreadable_keyset_versions = counts.unreadable,
-            "some enabled keyset versions could not be read to count their keys"
-        );
-    }
-}
-
-/// Which keys the start counts objects on: the alert and the words of a
-/// count's WARN when it fails.
-#[derive(Debug, Clone, Copy)]
-enum CountedKeys {
-    /// Flagged keys, and maybe blocked ones too.
-    Flagged { blocked: bool },
-    /// Blocked keys only.
-    Blocked,
-}
-
-impl CountedKeys {
-    fn of(flagged: bool, blocked: bool) -> Self {
-        if flagged {
-            Self::Flagged { blocked }
-        } else {
-            Self::Blocked
-        }
-    }
-
-    /// The alert of a failed count: the flagged keys' when any is flagged.
-    fn alert(self) -> &'static str {
-        match self {
-            Self::Flagged { .. } => "signature_algorithm.flagged",
-            Self::Blocked => "signature_algorithm.blocked",
-        }
-    }
-
-    fn words(self) -> &'static str {
-        match self {
-            Self::Flagged { blocked: false } => "flagged keys",
-            Self::Flagged { blocked: true } => "flagged and blocked keys",
-            Self::Blocked => "blocked keys",
+        for state in &states {
+            tracing::warn!(
+                alert = state.alert,
+                surface = "start",
+                unreadable_keyset_versions = counts.unreadable,
+                "some enabled keyset versions could not be read to count their keys"
+            );
         }
     }
 }
 
-/// The counts of one of the start's counts of objects on flagged or blocked
-/// keys, or `None` after its WARN: `what` (the objects counted) could not
-/// be counted, or were not counted in time (`counted` is `None`).
-fn counted_or_warn<T>(
-    counted: Option<Result<T, RegistryError>>,
-    what: &str,
-    keys: CountedKeys,
-) -> Option<T> {
-    let words = keys.words();
-    match counted {
-        Some(Ok(counts)) => Some(counts),
+/// The alert of the start's lockout WARN.
+const LOCKOUT_ALERT: &str = "signature_algorithm.security_admin_lockout";
+
+/// The WARN `signature_algorithm.security_admin_lockout` of a start with a
+/// blocked key, after the mirror committed it: when bootstrap is closed and
+/// no instance `security_admin` is left who can sign in (an active one with
+/// an enabled credential on a key that is not blocked, as the narrowing
+/// writes' last-admin guard counts), it names the lockout and both ways
+/// out. `lockout` is [`registry::security_admin_lockout`]'s answer, `None`
+/// when it ran out of time. A check that failed or ran out of time is a
+/// WARN of the same alert, never a refusal; no line when a usable
+/// `security_admin` is left or bootstrap is still open.
+fn log_security_admin_lockout(
+    policy: &AlgorithmPolicy,
+    lockout: Option<Result<bool, RegistryError>>,
+) {
+    match lockout {
+        Some(Ok(false)) => {}
+        Some(Ok(true)) => {
+            let blocked = policy
+                .keys_in(AlgorithmState::Blocked)
+                .into_iter()
+                .map(PolicyKey::name)
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::warn!(
+                alert = LOCKOUT_ALERT,
+                surface = "start",
+                blocked_keys = %blocked,
+                "{SIGNATURE_ALGORITHMS_VAR} blocks the key of every security_admin credential: \
+                 no security_admin can sign in to the admin API. The ways out are a recovery \
+                 restore with a replacement key on an allowed algorithm, or a start whose \
+                 {SIGNATURE_ALGORITHMS_VAR} moves the key out of blocked, with the \
+                 {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} that start prints"
+            );
+        }
         Some(Err(err)) => {
             tracing::warn!(
-                alert = keys.alert(),
-                "the {what} on {words} could not be counted: {err}"
+                alert = LOCKOUT_ALERT,
+                surface = "start",
+                "whether a security_admin can still sign in under the blocked keys could not be \
+                 checked: {err}"
             );
-            None
         }
         None => {
             tracing::warn!(
-                alert = keys.alert(),
-                "the {what} on {words} were not counted within twice {}",
+                alert = LOCKOUT_ALERT,
+                surface = "start",
+                "whether a security_admin can still sign in under the blocked keys was not \
+                 checked within twice {}",
                 persistence::ACQUIRE_TIMEOUT_VAR
             );
+        }
+    }
+}
+
+/// A state the start counts objects on: the alert of its lines and the
+/// words of a count's WARN when it fails.
+#[derive(Debug, Clone, Copy)]
+struct CountedState {
+    alert: &'static str,
+    words: &'static str,
+}
+
+/// The flagged keys' lines.
+const FLAGGED_COUNT: CountedState = CountedState {
+    alert: "signature_algorithm.flagged",
+    words: "flagged keys",
+};
+
+/// The blocked keys' lines.
+const BLOCKED_COUNT: CountedState = CountedState {
+    alert: "signature_algorithm.blocked",
+    words: "blocked keys",
+};
+
+/// The states of `policy` that hold a key, flagged first: each count's
+/// failure and the unreadable keysets are one WARN per state, under its own
+/// alert, so a policy with both a flagged and a blocked key tells both.
+fn counted_states(policy: &AlgorithmPolicy) -> Vec<CountedState> {
+    [
+        (AlgorithmState::Flagged, FLAGGED_COUNT),
+        (AlgorithmState::Blocked, BLOCKED_COUNT),
+    ]
+    .into_iter()
+    .filter(|(state, _)| !policy.keys_in(*state).is_empty())
+    .map(|(_, counted)| counted)
+    .collect()
+}
+
+/// The counts of one of the start's counts of objects on flagged or blocked
+/// keys, or `None` after its WARN, one per state of `states`: `what` (the
+/// objects counted) could not be counted, or were not counted in time
+/// (`counted` is `None`).
+fn counted_or_warn<T>(
+    counted: Option<Result<T, RegistryError>>,
+    what: &str,
+    states: &[CountedState],
+) -> Option<T> {
+    match counted {
+        Some(Ok(counts)) => Some(counts),
+        Some(Err(err)) => {
+            for state in states {
+                tracing::warn!(
+                    alert = state.alert,
+                    "the {what} on {} could not be counted: {err}",
+                    state.words
+                );
+            }
+            None
+        }
+        None => {
+            for state in states {
+                tracing::warn!(
+                    alert = state.alert,
+                    "the {what} on {} were not counted within twice {}",
+                    state.words,
+                    persistence::ACQUIRE_TIMEOUT_VAR
+                );
+            }
             None
         }
     }

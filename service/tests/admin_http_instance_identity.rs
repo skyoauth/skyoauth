@@ -10,8 +10,10 @@
 //! check comes first; a query is ignored; only `GET` is served;
 //! the read is bounded by the state's lock timeout (503 with
 //! `Retry-After: 1`), writes nothing and needs no write privilege; a
-//! missing row or a stored `instance_id` that is not a lowercase UUIDv7 is
-//! 500, never a 404.
+//! stored `instance_id` that is not a lowercase UUIDv7 is 500, never a
+//! 404; a missing row is 503 `auth_unavailable` with `Retry-After: 1` for
+//! a real peer, whose anchored check fails closed first (500 only past
+//! that check, for the test-only unchecked peer).
 //!
 //! The operators, tenants and policy row are seeded with plain SQL, as the
 //! owner.
@@ -696,11 +698,14 @@ async fn a_held_table_lock_is_503_with_retry_after() {
     db.drop([pool]).await;
 }
 
-/// No policy row (raw SQL only: the start writes it before any bootstrap,
-/// and bootstrap enrolls the first operator), and a stored `instance_id`
-/// that is not a lowercase hyphenated UUIDv7 (the database checks only its
-/// length), are 500 `server_error`, never a 404, after the 401 and the
-/// 403; nothing is written.
+/// The read's own answers, with the test-only unchecked peer, which skips
+/// the anchored check: no policy row (raw SQL only: the start writes it
+/// before any bootstrap, and bootstrap enrolls the first operator), and a
+/// stored `instance_id` that is not a lowercase hyphenated UUIDv7 (the
+/// database checks only its length), are 500 `server_error`, never a 404,
+/// after the 401 and the 403; nothing is written. A real peer never meets
+/// the first: the anchored check answers 503 for no row first
+/// ([`with_a_real_peer_no_row_is_503_and_a_stored_id_not_a_uuid_v7_is_500`]).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn no_row_or_a_stored_id_not_a_uuid_v7_is_500() {
@@ -730,6 +735,52 @@ async fn no_row_or_a_stored_id_not_a_uuid_v7_is_500() {
         assert_eq!(snapshot(&pool).await, before, "{stored:?}");
         db.drop([pool]).await;
     }
+}
+
+/// With a real peer (the anchored check, which every admin request of the
+/// listener runs, reads the credential with the policy row): no policy row
+/// is 503 `auth_unavailable` with `Retry-After: 1` for every stored
+/// credential, whatever its status or bindings, since the check fails
+/// closed before it reads them (the lead's ruling, 2026-12-28; API-157),
+/// and 401 only for a key no credential holds; a stored `instance_id` that
+/// is not a lowercase UUIDv7 is 500 `server_error` after the 401 and the
+/// 403, as for the unchecked peer. Nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn with_a_real_peer_no_row_is_503_and_a_stored_id_not_a_uuid_v7_is_500() {
+    let (db, pool) = seeded(None).await;
+    let served = router(&pool);
+    let before = snapshot(&pool).await;
+    for key in [KEY_SEC, KEY_TRUST, KEY_OFF, KEY_REVOKED, KEY_IDENTITY_OFF]
+        .into_iter()
+        .chain(FORBIDDEN)
+    {
+        let answer = get_anchored(&served, key, &[ANCHOR], IDENTITY).await;
+        assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
+        assert_eq!(answer.retry_after.as_deref(), Some("1"), "{key}");
+    }
+    let answer = get_anchored(&served, KEY_UNKNOWN, &[ANCHOR], IDENTITY).await;
+    assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+
+    let (db, pool) = seeded(Some("default")).await;
+    let served = router(&pool);
+    let before = snapshot(&pool).await;
+    for key in [KEY_SEC, KEY_TRUST] {
+        let answer = get_anchored(&served, key, &[ANCHOR], IDENTITY).await;
+        assert_error(&answer, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    }
+    for key in UNAUTHENTICATED {
+        let answer = get_anchored(&served, key, &[ANCHOR], IDENTITY).await;
+        assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    for key in FORBIDDEN {
+        let answer = get_anchored(&served, key, &[ANCHOR], IDENTITY).await;
+        assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
 }
 
 /// The read writes nothing and needs no write privilege: with every

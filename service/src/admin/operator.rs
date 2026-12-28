@@ -135,10 +135,14 @@
 //! blocked key already, as a policy blocked at start can leave it), the
 //! write cannot remove the last one and the check passes, so an unrelated
 //! write, or one that narrows an operator already unusable, is not
-//! refused. The policy row is not locked: only the startup mirror writes
+//! refused. Online the requester is itself a usable one (the anchored
+//! check refuses a blocked key), so only a library caller, or a request
+//! whose own key a start blocks between its sign-in and this read, meets
+//! that pass. The policy row is not locked: only the startup mirror writes
 //! its algorithm policy, and a mirror that blocks a key between this read
 //! and the commit leaves the state a mirror alone may leave (blocking the
-//! only `security_admin`'s key is allowed; the restore is the way out). The
+//! only `security_admin`'s key is allowed; a restore with an allowed key,
+//! or a start that moves the key out of `blocked`, is the way out). The
 //! check runs after the write, in its
 //! savepoint, and locks the operator it finds `FOR SHARE` until the
 //! transaction ends, so two concurrent writes cannot each remove what the
