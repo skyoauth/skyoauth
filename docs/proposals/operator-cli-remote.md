@@ -3575,27 +3575,40 @@ beside its send.
   sent exactly when given, as the write sends it, and never required: the
   service runs a dry run as acknowledged and answers
   `acknowledgement_required`, so a body that takes no acknowledgement
-  still refuses the flag (exit 2). The send is a read's: one connection,
-  the instance read first, no quiet probe and no deadline check of the
-  write class (a dry run changes nothing, so a retry is safe); the waits
+  still refuses the flag (exit 2). One connection, the instance read
+  first, then the dry run, handed to the TLS writer in turns as a write
+  is (`Session::dry_run`; `rustls` takes 64 KiB of plaintext at a time,
+  and a keyset version's body is up to 128 KiB), a complete early answer
+  (a 400 or 503 before the whole body was read) deciding as a write's
+  does; but no quiet probe and no deadline check of the write class (a
+  dry run changes nothing, so a retry is safe), and a request that was
+  not sent says so (`the request was not sent: ...`, exit 6). The waits
   are still the write class's.
 - **The answer.** Only a 200 whose body is a JSON object beginning with
-  `"dry_run":true` is a dry run's. Any other 2xx (the write's 201, 200
-  or 202 envelope), or a 200 that is not such an object, is exit 5: the
-  server may have taken the request as the write itself, so the output
-  says to read what it changes before writing again. A dry run's body is
+  `"dry_run":true` is a dry run's. Any other 2xx but a 204 (the write's
+  201 or 202, whole, or cut off once its three digits came), or a 200
+  that is not such an object (the write's 200 envelope, say), is exit 5:
+  the server may have taken the request as the write itself, so the
+  output says to read what it changes before writing again. A 204 is
+  refused as malformed, as every admin response is (no admin route
+  answers 204): exit 6. A dry run's body is
   then parsed strictly (`dry_run::Expected`), else exit 6: the members of
   the applied or the pending preview exactly and in order; `mode` of the
   vocabulary (`success`, `success_widening`, `success_single_actor`,
   `pending`); `events` non-empty, each an audit action; `not_shown` the
-  write's own list; `generated` sorted, each path at a `null`; each
+  write's own list; `generated` sorted, each path at a `null`, none in a
+  `before` (read before the write generated anything), a create's
+  generated ID named both as `changes.I.id` and `changes.I.after.id`
+  (the service nulls every string of a generated ID); each
   change exactly `kind`, `id`, `before` and `after` (in any order: the
   service sorts them), of the kinds and the count the write changes, its
   `id` the path's object (the policy's, the instance ID), a create's
   `before` and a delete's `after` `null`, an update's two sides the same
   non-empty member names; a pending preview's `operation` exactly
   `tenant_id`, `kind`, `expected_revision`, `expires_at` and `plan`, of
-  the write's kind, tenant and revision, its plan an object; and
+  the write's kind, tenant and revision, its plan an object (the policy
+  toggle's exactly its two members, `widening_second_approver` the value
+  written: `toggle_plan`, as the write's own 202 is checked); and
   `acknowledgement_required` the toggle's for the policy update, else
   `mode` other than `success`. A pending preview is allowed only where
   the write can be left pending (never a disable, a short disable, a
@@ -3613,15 +3626,27 @@ beside its send.
 - **The errors.** A refusal is exit 1, as the write's (without the
   write's reconcile hints, since nothing was attempted); a 503
   `auth_unavailable` adds that nothing was changed and that the dry run
-  may be run again. Every other failure, an answer lost or cut off
-  included, is exit 6 (nothing was changed), never the write's "outcome
-  unknown": the only exit 5 is the answer that is not a dry run's.
+  may be run again. Every other failure, a 200 lost or cut off included,
+  is exit 6 (nothing was changed), never the write's "outcome unknown":
+  the only exit 5 is the answer that is not a dry run's.
+- **One way to the server.** Every write runner of the binary reaches the
+  server through one function, `sent` (`cmd_remote_status.rs`), given both
+  the dry run and the write: it alone reads `--dry-run`. A dry run's output
+  that cannot be written is exit 3 without the write's "committed" or
+  "queued" line (`Command::is_dry_run`), whether or not standard error can
+  be written: nothing was changed.
 - **Tests.** The library's unit tests (`remote/dry_run/tests.rs`: the
-  path, each shape, a write's answer refused) and the binary's
+  path, each shape, a write's answer refused, a create's generated ID
+  named twice and none in a `before`, the toggle's plan the value written;
+  `remote/client/tests.rs`: a dry run over 64 KiB sent in turns, sent or
+  not, a cut-off 201 or 202 a write's) and the binary's
   (`operator/tests/cli/remote_dry_run.rs`: every write takes the switch,
   every other command refuses it, the two tables are exactly the help's
-  commands; against the canned TLS server, the request, the previews,
-  the exits). A run against the real service is not in this package: the
+  54 write commands and the others; against the canned TLS server, every
+  one of the 54 sends its request to its dry-run path, one preview per
+  family of runner taken, the requests, the previews, the exits, a
+  keyset version body of 65,537 and 131,072 bytes received whole, an
+  output that cannot be written). A run against the real service is not in this package: the
   binary tests of a served instance live in the root `tests/security`
   harness.
 

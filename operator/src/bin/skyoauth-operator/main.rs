@@ -950,7 +950,13 @@ fn write_locked<L: Write>(mut lock: L, bytes: &[u8]) -> io::Result<()> {
 fn main() -> ExitCode {
     let (outcome, committed) = match args::parse(std::env::args_os().skip(1)) {
         Ok(command) => {
-            let (committed, queued) = (committed(&command), queued(&command));
+            // A dry run changes nothing: an output it cannot write is exit
+            // 3, its line never the write's.
+            let (committed, queued) = if command.is_dry_run() {
+                (None, None)
+            } else {
+                (committed(&command), queued(&command))
+            };
             let outcome = run(command);
             let committed = match queued {
                 Some(queued) if is_pending(&outcome.output) => Some(queued),

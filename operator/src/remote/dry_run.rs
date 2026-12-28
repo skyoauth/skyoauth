@@ -22,15 +22,19 @@
 //!   objects of the same members, at least one, its `id` the object of the
 //!   write's path (the policy's: `--instance-id`); a delete's `after`
 //!   `null` and its `before` the object of the write's path. An `id` is
-//!   `null` exactly when `generated` names it. The objects themselves are
-//!   shown as the service renders them, checked as JSON objects only.
+//!   `null` exactly when `generated` names it, a create's then named
+//!   twice, as `changes.I.id` and `changes.I.after.id` (the service nulls
+//!   every string of an ID the run generated); no path in a `before`,
+//!   read before the write, is. The objects themselves are shown as the
+//!   service renders them, checked as JSON objects only.
 //! - Pending: exactly `dry_run` (`true`), `mode` (`pending`),
 //!   `acknowledgement_required` (`true` but for the policy toggle),
 //!   `operation` (exactly `tenant_id`, `kind`, `expected_revision`,
 //!   `expires_at` and `plan`: the tenant of the write's path or `null` for
 //!   an instance kind, the write's operation kind, the revision it would
 //!   expect, 0 for a create, a positive time, and the plan's canonical JSON
-//!   text, an object) and `generated` (the plan's dotted paths whose ID the
+//!   text, an object, the policy toggle's exactly its two members of the
+//!   value written) and `generated` (the plan's dotted paths whose ID the
 //!   run generated, each `null`). Only a write that can go pending may be
 //!   answered so.
 //!
@@ -42,15 +46,18 @@
 //! closed set in any order (the service writes them as its JSON map
 //! orders them).
 //!
-//! A 2xx other than 200, or a 200 whose body is not an object of the
-//! service's compact JSON beginning with `"dry_run":true`, is not a dry
-//! run's answer: it may be a write's, so it is exit 5
-//! ([`ReadFailure::NotDryRun`]) and never shown as a preview. A 200 that
-//! begins so but fails any other check is exit 6
+//! A 2xx other than 200 and 204 (a write's 201 or 202), whole or cut off
+//! once its three digits came ([`Session::dry_run`]), or a 200 whose body
+//! is not an object of the service's compact JSON beginning with
+//! `"dry_run":true`, is not a dry run's answer: it may be a write's, so it
+//! is exit 5 ([`ReadFailure::NotDryRun`]) and never shown as a preview. A
+//! 200 that begins so but fails any other check is exit 6
 //! ([`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]): the
-//! service answered a dry run. Every other failure is a read's: a refusal
-//! exit 1, anything else exit 6, a lost answer included, since nothing was
-//! changed. No error holds a byte of the answer or of the command line.
+//! service answered a dry run. A 204 is refused as malformed, as every
+//! admin response is (no admin route answers 204): exit 6. Every other
+//! failure is a read's: a refusal exit 1, anything else exit 6, a lost
+//! answer included (a 200 cut off), since nothing was changed. No error
+//! holds a byte of the answer or of the command line.
 
 use std::fmt;
 
@@ -158,7 +165,13 @@ pub(crate) struct Pending<'a> {
     kind: &'static str,
     tenant: Option<&'a PathValue>,
     expected_revision: i64,
+    /// What the plan's text must also be, if the write knows more of it
+    /// than that it is an object (the policy toggle's value).
+    plan: Option<PlanCheck<'a>>,
 }
+
+/// A check of a pending operation's plan, its canonical JSON text.
+type PlanCheck<'a> = Box<dyn Fn(&str) -> bool + 'a>;
 
 /// What a write's dry run must answer (the module docs).
 pub(crate) struct Expected<'a> {
@@ -203,7 +216,17 @@ impl<'a> Expected<'a> {
             kind,
             tenant,
             expected_revision,
+            plan: None,
         });
+        self
+    }
+
+    /// The same write, whose pending operation's plan (its text) must also
+    /// pass `plan` (after [`Self::or_pending`]).
+    pub(crate) fn pending_plan(mut self, plan: impl Fn(&str) -> bool + 'a) -> Self {
+        if let Some(pending) = &mut self.pending {
+            pending.plan = Some(Box::new(plan));
+        }
         self
     }
 
@@ -289,7 +312,11 @@ impl<'a> Expected<'a> {
     }
 
     /// Whether `changes` are the write's, `generated` naming exactly the
-    /// `null` IDs among them and nothing that is not `null`.
+    /// `null` IDs among them and nothing that is not `null`: a created
+    /// object's generated ID both as the change's `id` and as its `after`'s
+    /// (the service nulls every string of a generated ID it finds, in order),
+    /// and nothing in a `before`, which was read before the write
+    /// generated anything.
     fn has_changes(&self, value: &Value, generated: &[&str], instance_id: &InstanceId) -> bool {
         let Value::Array(changes) = value else {
             return false;
@@ -299,7 +326,7 @@ impl<'a> Expected<'a> {
         }
         let in_changes = |path: &str| {
             path.strip_prefix("changes.")
-                .is_some_and(|rest| null_at(value, Some(rest)))
+                .is_some_and(|rest| null_at(value, Some(rest)) && !in_before(rest))
         };
         if !generated.iter().all(|path| in_changes(path)) {
             return false;
@@ -309,8 +336,14 @@ impl<'a> Expected<'a> {
             .zip(&self.changes)
             .enumerate()
             .all(|(index, (change, expected))| {
-                let named = generated.contains(&format!("changes.{index}.id").as_str());
-                is_change(change, expected, named, instance_id)
+                let named =
+                    |path: &str| generated.contains(&format!("changes.{index}.{path}").as_str());
+                let id = named("id");
+                let both = match expected {
+                    Change::Create(_) => named("after.id") == id,
+                    Change::Update(..) | Change::Delete(..) => true,
+                };
+                both && is_change(change, expected, id, instance_id)
             })
     }
 }
@@ -333,18 +366,18 @@ impl Pending<'_> {
         };
         let expires_at = matches!(get("expires_at"), Some(Value::Number(time))
             if is_integer(time) && !time.starts_with('-') && time != "0");
-        let plan = match get("plan") {
-            Some(Value::String(plan)) => json::parse(plan.as_bytes()),
-            _ => None,
+        let Some(Value::String(text)) = get("plan") else {
+            return false;
         };
         tenant
             && get("kind").and_then(Value::as_str) == Some(self.kind)
             && get("expected_revision") == Some(&Value::Number(self.expected_revision.to_string()))
             && expires_at
-            && plan.is_some_and(|plan| {
+            && json::parse(text.as_bytes()).is_some_and(|plan| {
                 matches!(plan, Value::Object(_))
                     && generated.iter().all(|path| null_at(&plan, Some(path)))
             })
+            && self.plan.as_ref().is_none_or(|check| check(text))
     }
 }
 
@@ -404,6 +437,15 @@ fn is_difference(before: &Value, after: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `rest`, a dotted path within `changes` (after `changes.`), is in
+/// a change's `before`: `I.before`, or below it.
+fn in_before(rest: &str) -> bool {
+    rest.split_once('.').is_some_and(|(_, path)| {
+        path.strip_prefix("before")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
+    })
 }
 
 /// `value`'s strings, if it is an array of strings only.

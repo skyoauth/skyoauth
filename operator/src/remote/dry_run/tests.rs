@@ -315,8 +315,93 @@ fn an_applied_preview_of_another_shape_is_refused() {
             "generated not strings",
             with(CREATED, r#""changes.0.id"]"#, r#""changes.0.id",1]"#),
         ),
+        (
+            "a created ID named generated as the change's id alone",
+            with(CREATED, r#""changes.0.after.id","#, ""),
+        ),
     ] {
         assert_eq!(check(&create, 200, &body).unwrap_err(), SHAPE, "{case}");
+    }
+}
+
+// Mutants: a create's generated ID taken when named once (as the change's
+// `id` or as its `after`'s alone); a generated path in a `before`, which
+// the service reads before the write generates anything, taken.
+#[test]
+fn a_generated_id_is_named_where_the_service_names_it() {
+    let create = Expected::create("tenant");
+    assert!(check(&create, 200, CREATED).is_ok());
+    for body in [
+        with(CREATED, r#""changes.0.after.id","#, ""),
+        with(CREATED, r#","changes.0.id""#, ""),
+    ] {
+        assert_eq!(check(&create, 200, &body).unwrap_err(), SHAPE, "{body}");
+    }
+    let tenant = value("ten_1");
+    let update = Expected::update("tenant", &tenant);
+    let nulled = with(
+        UPDATED,
+        r#""before":{"name":"A""#,
+        r#""before":{"name":null"#,
+    );
+    assert!(check(&update, 200, &nulled).is_ok());
+    for path in ["changes.0.before.name", "changes.0.before"] {
+        let body = with(
+            &nulled,
+            r#""generated":[]"#,
+            &format!(r#""generated":["{path}"]"#),
+        );
+        assert_eq!(check(&update, 200, &body).unwrap_err(), SHAPE, "{path}");
+    }
+    // A member of `after` whose name begins `before` is not in a `before`.
+    let after = with(
+        UPDATED,
+        r#""after":{"name":"B""#,
+        r#""after":{"beforehand":null,"name":"B""#,
+    );
+    let after = with(
+        &after,
+        r#""before":{"name":"A""#,
+        r#""before":{"beforehand":"x","name":"A""#,
+    );
+    let named = with(
+        &after,
+        r#""generated":[]"#,
+        r#""generated":["changes.0.after.beforehand"]"#,
+    );
+    assert!(check(&update, 200, &named).is_ok());
+}
+
+// Mutants: the policy toggle's pending plan unchecked, or checked against
+// the other value; a plan of another shape taken.
+#[test]
+fn a_toggles_pending_plan_is_the_value_written() {
+    use crate::remote::policy_write::toggle_plan;
+    let pending = r#"{"dry_run":true,"mode":"pending","acknowledgement_required":true,"operation":{"tenant_id":null,"kind":"instance_security_policy_update","expected_revision":3,"expires_at":1767225600000000,"plan":"{\"requester_credential_id\":\"cred_1\",\"widening_second_approver\":false}"},"generated":[]}"#;
+    let off = Expected::applied(vec![Change::Update(
+        "instance_security_policy",
+        Id::Instance,
+    )])
+    .or_pending("instance_security_policy_update", None, 3)
+    .pending_plan(|plan| toggle_plan(plan) == Some(false))
+    .acknowledgement(true);
+    assert!(check(&off, 200, pending).is_ok());
+    for (from, to) in [
+        (
+            r#"\"widening_second_approver\":false"#,
+            r#"\"widening_second_approver\":true"#,
+        ),
+        (r#"\"cred_1\""#, r#"\"\""#),
+        (
+            r#",\"widening_second_approver\":false"#,
+            r#",\"widening_second_approver\":false,\"x\":1"#,
+        ),
+    ] {
+        assert_eq!(
+            check(&off, 200, &with(pending, from, to)).unwrap_err(),
+            SHAPE,
+            "{to}"
+        );
     }
 }
 

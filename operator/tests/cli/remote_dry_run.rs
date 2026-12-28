@@ -12,7 +12,10 @@
 //! widening dry run without `--acknowledge-widening`, each refusal exit 1,
 //! an answer that is not a dry run's exit 5, and a lost or malformed
 //! answer exit 6: a dry run changes nothing, so no lost answer is reported
-//! as a write that may have applied. Every run is checked as
+//! as a write that may have applied. Every write of the tables sends its
+//! request to its dry-run path, and one preview of each family of runner
+//! is taken; a body over 64 KiB is sent whole; an output that cannot be
+//! written is exit 3, without the write's line. Every run is checked as
 //! `super::remote::remote` checks one: the endpoint and a path never
 //! printed.
 
@@ -664,8 +667,9 @@ fn the_help_shows_the_dry_run() {
         "after result: dry run, not applied: nothing was changed",
         "with --json, one object of the answer and \"result\":\"dry_run\".",
         "Exit 0 either way; 1 refused, as the write would be",
-        "6 any other\nfailure, an answer lost included, since nothing was changed; 5 only for\nan \
-         answer that is not a dry run's, which may be the write's own.",
+        "6 any other\nfailure, a 200 lost or cut off and a 204 included, since nothing was\n\
+         changed; 5 only for an answer that is not a dry run's, which may be the\nwrite's own: \
+         another 2xx (a 201 or 202), whole or cut off, or a 200 whose\nbody is not a dry run's.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -677,7 +681,7 @@ mod unix {
 
     use serde_json::Value;
 
-    use super::{DRY_RUN, command_line};
+    use super::{DRY_RUN, NONE, command_line};
     use crate::{
         cli::{
             Run,
@@ -1045,6 +1049,19 @@ mod unix {
             "PATCH /admin/v1/dry-run/instance-security-policy HTTP/1.1\r\n",
             r#"{"widening_second_approver":false,"expected_revision":1}"#,
         );
+        // The toggle's plan the other value's: exit 6.
+        let reversed = TOGGLED.replace(
+            r#"\"widening_second_approver\":false"#,
+            r#"\"widening_second_approver\":true"#,
+        );
+        assert_ne!(reversed, TOGGLED);
+        let (printed, _) = run(
+            &["instance-security-policy", "update"],
+            &flags,
+            None,
+            response("200 OK", &reversed),
+        );
+        assert_eq!(printed.code, 6, "{printed:?}");
         // A preview of another kind or revision than the write's is not
         // taken: exit 6.
         for (from, to) in [
@@ -1060,6 +1077,238 @@ mod unix {
             );
             assert_eq!(printed.code, 6, "{to}: {printed:?}");
         }
+    }
+
+    /// The service's preview of a keyset version create.
+    const VERSION_CREATED: &str = r#"{"dry_run":true,"mode":"success_widening","acknowledgement_required":true,"events":["trust_keyset_version.create"],"changes":[{"after":{"id":null,"status":"enabled"},"before":null,"id":null,"kind":"trust_keyset_version"}],"not_shown":["public_jwks"],"generated":["changes.0.after.id","changes.0.id"]}"#;
+
+    // Mutants: a dry run handed to the TLS writer at once, as a read is,
+    // which takes at most 64 KiB of it (WriteZero, exit 6, never sent);
+    // a body cut or padded on the way.
+    #[test]
+    fn a_dry_run_of_a_body_over_64_kib_is_sent_whole() {
+        for size in [65_537, skyoauth_operator::remote::MAX_KEYSET_BODY_BYTES] {
+            let body = format!("{{\"a\":\"{}\"}}", "x".repeat(size - 8));
+            assert_eq!(body.len(), size);
+            let (printed, seen) = run(
+                &["keyset-versions", "create"],
+                &["--tenant", "ten_a", "--keyset", "tks_1", "--body", "BODY"],
+                Some(&body),
+                response("200 OK", VERSION_CREATED),
+            );
+            assert_eq!(printed.code, 0, "{size}: {printed:?}");
+            assert!(printed.stdout.starts_with(APPLIES), "{size}: {printed:?}");
+            let request = &seen.requests[1];
+            assert!(
+                request.starts_with(
+                    b"POST /admin/v1/dry-run/tenants/ten_a/keysets/tks_1/versions HTTP/1.1\r\n"
+                ),
+                "{size}"
+            );
+            assert!(
+                request.ends_with(format!("\r\n\r\n{body}").as_bytes()),
+                "{size}"
+            );
+        }
+    }
+
+    /// One write of each of the 17 families (each a runner of its own in
+    /// the binary): the kind of the object it changes and its ID, `None`
+    /// for the credential it creates.
+    const FAMILIES: [(&[&str], &str, Option<&str>); 17] = [
+        (
+            &["trust-sources", "disable"],
+            "trust_source",
+            Some("tsrc_1"),
+        ),
+        (&["keysets", "update"], "trust_keyset", Some("kset_2")),
+        (
+            &["keyset-versions", "disable"],
+            "trust_keyset_version",
+            Some("tkv_1"),
+        ),
+        (
+            &["instance-security-policy", "update"],
+            "instance_security_policy",
+            Some(INSTANCE),
+        ),
+        (
+            &["egress-allowlist", "disable"],
+            "egress_allowlist_entry",
+            Some("egr_1"),
+        ),
+        (
+            &["operator-roles", "disable"],
+            "admin_role_binding",
+            Some("arb_2"),
+        ),
+        (&["operators", "disable"], "admin_identity", Some("adm_1")),
+        (&["credentials", "add"], "admin_credential", None),
+        (
+            &["resource-servers", "disable"],
+            "resource_server",
+            Some("rsrv_1"),
+        ),
+        (
+            &["tenant-assignments", "disable"],
+            "audience_tenant_assignment",
+            Some("ata_1"),
+        ),
+        (&["actions", "update"], "resource_action", Some("act_1")),
+        (
+            &["checkers", "tenants", "add"],
+            "resource_server_checker",
+            Some("chk_1"),
+        ),
+        (&["tenants", "disable"], "tenant", Some("ten_1")),
+        (&["principals", "disable"], "principal", Some("svc_1")),
+        (&["services", "disable"], "service_identity", Some("svc_1")),
+        (&["bindings", "disable"], "principal_binding", Some("bnd_1")),
+        (&["grants", "disable"], "service_grant", Some("grnt_1")),
+    ];
+
+    /// The service's applied preview of a write that changes the object
+    /// `id` of `kind` (`None`: creates one, its ID generated, its key not
+    /// shown).
+    fn preview_of(kind: &str, id: Option<&str>) -> String {
+        match id {
+            Some(id) => format!(
+                r#"{{"dry_run":true,"mode":"success","acknowledgement_required":false,"events":["{kind}.update"],"changes":[{{"after":{{"revision":8}},"before":{{"revision":7}},"id":"{id}","kind":"{kind}"}}],"not_shown":[],"generated":[]}}"#
+            ),
+            None => format!(
+                r#"{{"dry_run":true,"mode":"success","acknowledgement_required":false,"events":["{kind}.create"],"changes":[{{"after":{{"id":null,"revision":1}},"before":null,"id":null,"kind":"{kind}"}}],"not_shown":["public_key_der"],"generated":["changes.0.after.id","changes.0.id"]}}"#
+            ),
+        }
+    }
+
+    /// An Ed25519 public key's DER (RFC 8032's first test key).
+    const ED25519: [u8; 44] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0xd7, 0x5a, 0x98,
+        0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1,
+        0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+    ];
+
+    /// The method a write sends (`<METHOD> /admin/v1/...`).
+    fn method(words: &[&str]) -> &'static str {
+        match words.last().copied() {
+            Some("create" | "enroll" | "add") => "POST",
+            Some("delete" | "remove") => "DELETE",
+            _ => "PATCH",
+        }
+    }
+
+    // Mutants: a runner's `--dry-run` taken but its write sent (the
+    // write's own path, a real write), or another write's dry run sent;
+    // a family's preview refused, or printed as anything but a preview.
+    #[test]
+    fn every_write_sends_its_dry_run_and_each_family_takes_its_preview() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let body = files.ca.with_file_name("body.json");
+        fs::write(&body, "{}").unwrap();
+        let key = files.ca.with_file_name("public-key.der");
+        fs::write(&key, ED25519).unwrap();
+        let mut previewed = 0;
+        for (words, flags) in super::writes() {
+            let family = FAMILIES.iter().find(|(named, ..)| *named == words);
+            let answer = match family {
+                Some((_, kind, id)) => response("200 OK", &preview_of(kind, *id)),
+                None => error("409 Conflict", "stale_revision"),
+            };
+            let server = Server::start(Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+            ));
+            let host = server.endpoint();
+            let mut more: Vec<OsString> = Vec::new();
+            let mut last = "";
+            for flag in flags {
+                more.push(match (last, *flag) {
+                    ("--body", NONE) => body.clone().into(),
+                    ("--public-key", NONE) => key.clone().into(),
+                    _ => (*flag).into(),
+                });
+                last = flag;
+            }
+            more.push(DRY_RUN.into());
+            let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+            let arguments = command_line(words, &host, [&paths[0], &paths[1], &paths[2]], &more);
+            let printed = remote(&arguments, &[host]);
+            let seen = server.seen();
+            assert_eq!(seen.requests.len(), 2, "{words:?}: {printed:?}");
+            let request = String::from_utf8_lossy(&seen.requests[1]).into_owned();
+            let start = format!("{} /admin/v1/dry-run/", method(words));
+            assert!(request.starts_with(&start), "{words:?}: {request}");
+            if family.is_some() {
+                assert_eq!(printed.code, 0, "{words:?}: {printed:?}");
+                assert!(
+                    printed.stdout.starts_with(APPLIES),
+                    "{words:?}: {printed:?}"
+                );
+                previewed += 1;
+            } else {
+                assert_eq!(printed.code, 1, "{words:?}: {printed:?}");
+            }
+        }
+        assert_eq!(previewed, FAMILIES.len());
+    }
+
+    // Mutants: a dry run whose output cannot be written given the write's
+    // line (the tenant create "applied ... do not run it again"), or exit
+    // 5 when standard error cannot be written either (as a write that
+    // committed is); either not exit 3.
+    #[test]
+    fn a_dry_run_whose_output_is_read_only_is_exit_3() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let read_only = files.ca.with_file_name("read-only.txt");
+        fs::write(&read_only, b"").unwrap();
+        for stderr_read_only in [false, true] {
+            let server = Server::start(Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", CREATED)]),
+            ));
+            let host = server.endpoint();
+            let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+            let mut flags = CREATE.to_vec();
+            flags.push(DRY_RUN);
+            let arguments = command_line(
+                &["tenants", "create"],
+                &host,
+                [&paths[0], &paths[1], &paths[2]],
+                &flags,
+            );
+            let stderr = if stderr_read_only {
+                std::process::Stdio::from(fs::File::open(&read_only).unwrap())
+            } else {
+                std::process::Stdio::piped()
+            };
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+                .args(&arguments)
+                .stdin(std::process::Stdio::null())
+                .stdout(fs::File::open(&read_only).unwrap())
+                .stderr(stderr)
+                .output()
+                .unwrap();
+            assert_eq!(server.seen().requests.len(), 2);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "{stderr_read_only}: {stderr}"
+            );
+            if stderr_read_only {
+                assert!(stderr.is_empty(), "{stderr}");
+            } else {
+                assert!(
+                    stderr.starts_with("skyoauth-operator: the output cannot be written ("),
+                    "{stderr}"
+                );
+                assert!(stderr.ends_with(")\n"), "{stderr}");
+                assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            }
+        }
+        assert!(fs::read(&read_only).unwrap().is_empty());
     }
 
     /// The line after a dry run's 503 `auth_unavailable`.
@@ -1118,7 +1367,14 @@ mod unix {
     #[test]
     fn an_answer_that_is_not_a_dry_runs_is_exit_5() {
         let applied = r#"{"result":"applied","object":{"id":"ten_1"}}"#;
+        // A write's status, its answer cut off.
+        let mut created = response("201 Created", applied);
+        created.truncate(created.len() - 5);
+        let mut queued = response("202 Accepted", applied);
+        queued.truncate(20);
         for answer in [
+            created,
+            queued,
             response("201 Created", CREATED),
             response("201 Created", applied),
             response("200 OK", applied),

@@ -197,7 +197,9 @@
 //!
 //! `--dry-run` (T13.3, public-api API-164), on every remote write above but
 //! a decision: the same checks and the same request, sent to the write's
-//! dry run after the instance read ([`dry_run_outcome`]). The service runs
+//! dry run after the instance read ([`dry_run_outcome`]). Every write
+//! runner reaches the server through one function, [`sent`], which alone
+//! reads `--dry-run` and sends either the dry run or the write. The service runs
 //! the write and rolls it back, so nothing is changed, and its answer is
 //! printed with `result: dry run, not applied: ...` first, then its
 //! members, in its order (`changes` one line per member of each change,
@@ -207,7 +209,10 @@
 //! lost answer included (nothing was changed), but an answer that is not a
 //! dry run's, which may be the write's own: exit 5 ([`DRY_RUN_UNKNOWN`]).
 
-use std::io::{self, Write as _};
+use std::{
+    io::{self, Write as _},
+    ops::ControlFlow,
+};
 
 use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
@@ -605,11 +610,16 @@ pub fn run_source_write(flags: &RemoteSourceWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_source(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_source(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(source)) => Outcome {
             output: shown(&source, conn.json, "applied"),
             result: Ok(()),
@@ -982,11 +992,16 @@ pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_keyset(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_keyset(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(version)) => Outcome {
             output: shown(&version, conn.json, "applied"),
             result: Ok(()),
@@ -1315,11 +1330,16 @@ pub fn run_policy_write(flags: &RemotePolicyWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(RemotePolicyWrite::NAME, previewed, conn.json);
-    }
-    match write_policy(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        RemotePolicyWrite::NAME,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_policy(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(policy)) => Outcome {
             output: shown(&policy, conn.json, "applied"),
             result: Ok(()),
@@ -1461,11 +1481,16 @@ pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_egress(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_egress(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(entry)) => Outcome {
             output: shown(&entry, conn.json, "applied"),
             result: Ok(()),
@@ -1724,11 +1749,16 @@ pub fn run_role_write(flags: &RemoteRoleWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(flags.write.name(), previewed, conn.json);
-    }
-    match write_role(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        flags.write.name(),
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_role(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(binding)) => Outcome {
             output: shown(&binding, conn.json, "applied"),
             result: Ok(()),
@@ -1959,11 +1989,16 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(flags.write.name(), previewed, conn.json);
-    }
-    match write_operator(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        flags.write.name(),
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_operator(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(row)) => Outcome {
             output: shown(&row, conn.json, "applied"),
             result: Ok(()),
@@ -2151,11 +2186,16 @@ pub fn run_enroll_write(flags: &RemoteEnrollWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(flags.name(), previewed, conn.json);
-    }
-    match write_enroll(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        flags.name(),
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_enroll(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(object)) => Outcome {
             output: shown(&object, conn.json, "applied"),
             result: Ok(()),
@@ -2346,11 +2386,16 @@ pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_resource_server(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_resource_server(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(server)) => Outcome {
             output: shown(&server, conn.json, "applied"),
             result: Ok(()),
@@ -2570,11 +2615,16 @@ pub fn run_assignment_write(flags: &RemoteAssignmentWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_tenant_assignment(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_tenant_assignment(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(assignment)) => Outcome {
             output: shown(&assignment, conn.json, "applied"),
             result: Ok(()),
@@ -2765,11 +2815,16 @@ pub fn run_action_write(flags: &RemoteActionWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_action(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_action(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(action)) => Outcome {
             output: shown(&action, conn.json, "applied"),
             result: Ok(()),
@@ -2970,11 +3025,16 @@ pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(flags.write.name(), previewed, conn.json);
-    }
-    match write_checker(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        flags.write.name(),
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_checker(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(checker)) => Outcome {
             output: shown(&checker, conn.json, "applied"),
             result: Ok(()),
@@ -3277,11 +3337,16 @@ pub fn run_tenant_write(flags: &RemoteTenantWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_tenant(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_tenant(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(tenant)) => Outcome {
             output: shown(&tenant, conn.json, "applied"),
             result: Ok(()),
@@ -3505,11 +3570,16 @@ pub fn run_principal_write(flags: &RemotePrincipalWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_principal(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_principal(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(principal)) => Outcome {
             output: shown(&principal, conn.json, "applied"),
             result: Ok(()),
@@ -3767,11 +3837,16 @@ pub fn run_service_write(flags: &RemoteServiceWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_service(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_service(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(service)) => Outcome {
             output: shown(&service, conn.json, "applied"),
             result: Ok(()),
@@ -4124,11 +4199,16 @@ pub fn run_binding_write(flags: &RemoteBindingWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_binding(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_binding(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(binding)) => Outcome {
             output: shown(&binding, conn.json, "applied"),
             result: Ok(()),
@@ -4611,11 +4691,16 @@ pub fn run_grant_write(flags: &RemoteGrantWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_grant(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_grant(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(grant)) => Outcome {
             output: shown(&grant, conn.json, "applied"),
             result: Ok(()),
@@ -5285,11 +5370,16 @@ pub fn run_keyset_parent_write(flags: &RemoteKeysetParentWrite) -> Outcome {
         instance_id: &conn.instance_id,
         waits: waits(conn),
     };
-    if conn.dry_run {
-        let previewed = write.dry_run(&remote, &mut |step| progress(conn, step));
-        return dry_run_outcome(name, previewed, conn.json);
-    }
-    match write_keyset_parent(&remote, &write, &mut |step| progress(conn, step)) {
+    let written = match sent(
+        name,
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_keyset_parent(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
         Ok(Written::Applied(keyset)) => Outcome {
             output: shown(&keyset, conn.json, "applied"),
             result: Ok(()),
@@ -5692,6 +5782,24 @@ const DRY_RUN_UNKNOWN: &str = "Reconcile first: the server answered this dry run
                                or list reads (and, for a write that can be left pending, the \
                                open operations with remote operations list) before running \
                                any write again.";
+
+/// The one way every remote write runner reaches the server, so that none
+/// can send its write when `--dry-run` was given: with it, `preview` (the
+/// write's dry run), its outcome ([`dry_run_outcome`]) for the runner to
+/// return as it is; else `send` (the write), its result for the runner to
+/// print. Each is told the steps as they start (`--verbose`).
+fn sent(
+    name: &str,
+    conn: &Conn,
+    preview: impl FnOnce(&mut dyn FnMut(Step)) -> Result<Preview, RemoteError>,
+    send: impl FnOnce(&mut dyn FnMut(Step)) -> Result<Written, RemoteError>,
+) -> ControlFlow<Outcome, Result<Written, RemoteError>> {
+    let mut steps = |step| progress(conn, step);
+    if conn.dry_run {
+        return ControlFlow::Break(dry_run_outcome(name, preview(&mut steps), conn.json));
+    }
+    ControlFlow::Continue(send(&mut steps))
+}
 
 /// A remote write's `--dry-run` outcome, the write named `name`: the
 /// preview ([`previewed`]), exit 0; or [`dry_run_failed`].

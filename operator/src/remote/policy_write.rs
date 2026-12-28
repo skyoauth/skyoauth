@@ -108,15 +108,18 @@ impl PolicyWrite {
 
     /// What the write's dry run must answer: the policy updated (named by
     /// its `instance_id`, the `--instance-id`), or the operation the toggle
-    /// would leave pending; whatever the mode, the acknowledgement required
+    /// would leave pending, its plan the toggle's of the value written
+    /// ([`toggle_plan`]); whatever the mode, the acknowledgement required
     /// exactly when the toggle turns `widening_second_approver` off.
     fn expected(&self) -> Expected<'_> {
+        let widening = self.widening_second_approver;
         Expected::applied(vec![Change::Update(
             "instance_security_policy",
             Id::Instance,
         )])
         .or_pending(POLICY_UPDATE_KIND, None, self.expected_revision.get())
-        .acknowledgement(!self.widening_second_approver)
+        .pending_plan(move |plan| toggle_plan(plan) == Some(widening))
+        .acknowledgement(!widening)
     }
 
     /// The write's dry run at `remote` (public-api API-164): its request
