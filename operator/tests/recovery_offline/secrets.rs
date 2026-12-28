@@ -72,15 +72,30 @@ fn public_key_file_hex(bytes: &[u8]) -> String {
     text.lines().nth(1).expect("a public key line").to_owned()
 }
 
+// The secrets the scan leaves out, through `seeds_in` itself: exactly the
+// seeds of `c` and `d`, so the list cannot grow unseen, and a run of equal
+// bytes, as a signature's padding is, is no finding.
 #[test]
-fn a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed() {
-    // Exactly these are left out of the scan, so the list cannot grow
-    // unseen.
-    let unscanned: Vec<String> = (test_secrets().into_iter())
-        .filter(|(_, secret)| is_one_repeated_byte(secret))
-        .map(|(name, _)| name)
+fn the_scan_leaves_out_only_the_one_byte_seeds_of_c_and_d() {
+    let secrets = test_secrets();
+    let planted: Vec<u8> = (secrets.iter())
+        .flat_map(|(_, secret)| secret.clone())
+        .collect();
+    let found = seeds_in(&planted);
+    let unscanned: Vec<&str> = (secrets.iter())
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !found.contains(&format!("{name} as raw")))
         .collect();
     assert_eq!(unscanned, ["c ML-DSA-87 seed", "d ML-DSA-87 seed"]);
+    // What failed CI: 64 `0` characters of a hexadecimal signature. Also
+    // the raw and the all-ones runs.
+    for run in [[b'0'; 64], [0; 64], [b'f'; 64], [0xff; 64]] {
+        assert_eq!(seeds_in(&run), Vec::<String>::new(), "{run:?}");
+    }
+}
+
+#[test]
+fn a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed() {
     let dump = std::fs::read(artifact("emit", "database.sql")).unwrap();
     // The registry's rows: the recovery key of epoch 1, a `bytea` in
     // hexadecimal, and the challenge's plan with its new recovery key.
