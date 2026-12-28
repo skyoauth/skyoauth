@@ -169,6 +169,32 @@ pub struct TestDb {
 }
 
 impl TestDb {
+    /// A fresh database with no migration applied, UTF8 as the template's,
+    /// for a test that migrates it itself. [`TestDb::template`] is
+    /// `template0`.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDb::create`].
+    pub async fn create_unmigrated() -> Self {
+        let (admin_url, name) = new_database();
+        let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+        execute(
+            &mut admin,
+            format!("CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'"),
+        )
+        .await;
+        let _ = admin.close().await;
+        Self {
+            config: config_for(&admin_url, &name, 4),
+            admin_url,
+            name,
+            template: "template0".into(),
+            roles: Vec::new(),
+            dropped: false,
+        }
+    }
+
     /// Creates a database with every migration applied.
     ///
     /// # Panics
@@ -176,26 +202,7 @@ impl TestDb {
     /// When `SKYOAUTH_IT_DATABASE_URL` is unset or empty, or the server
     /// refuses the template build or the copy.
     pub async fn create() -> Self {
-        let admin_url = std::env::var(IT_DATABASE_URL_VAR)
-            .ok()
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| {
-                panic!(
-                    "{IT_DATABASE_URL_VAR} must be set to run the `pg` scenario tests \
-                     (a postgres:// URL for a role with CREATEDB, and CREATEROLE for the tests that create roles)"
-                )
-            });
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        // Digits and underscores only, so it needs no quoting below.
-        let name = format!(
-            "skyoauth_scn_{}_{}_{nanos}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
+        let (admin_url, name) = new_database();
         let mut admin = PgConnection::connect(&admin_url).await.unwrap();
         let role: String = sqlx::query_scalar("SELECT current_user::text")
             .fetch_one(&mut admin)
@@ -423,6 +430,31 @@ impl Drop for TestDb {
         });
         let _ = cleanup.join();
     }
+}
+
+/// The admin URL and the name of a new database of one test.
+fn new_database() -> (String, String) {
+    let admin_url = std::env::var(IT_DATABASE_URL_VAR)
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "{IT_DATABASE_URL_VAR} must be set to run the `pg` scenario tests \
+                 (a postgres:// URL for a role with CREATEDB, and CREATEROLE for the tests that create roles)"
+            )
+        });
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    // Digits and underscores only, so it needs no quoting below.
+    let name = format!(
+        "skyoauth_scn_{}_{}_{nanos}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    (admin_url, name)
 }
 
 /// The template's name for `role`: `skyoauth_scn_tpl_<migrations>_<role>`,
