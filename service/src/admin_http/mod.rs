@@ -534,11 +534,14 @@
 //! nothing, and takes no query: one is ignored, as on the policy's read.
 //!
 //! It has no 404 (one row per instance, and the path names no object): a
-//! missing row, or a stored `instance_id` that is not a lowercase
-//! hyphenated UUIDv7 (the database checks only its length), is 500
-//! `server_error`, a data-integrity state that no retry clears (inferred,
-//! then ratified by the lead: public-api OQ-API-16; the policy's read keeps the toggle's retryable 503 for a missing row,
-//! the toggle's own variant). Neither is reachable through the service:
+//! stored `instance_id` that is not a lowercase hyphenated UUIDv7 (the
+//! database checks only its length) is 500 `server_error`, a
+//! data-integrity state that no retry clears (inferred, then ratified by
+//! the lead: public-api OQ-API-16). A missing row is 503
+//! `auth_unavailable` for a peer whose anchor matches, since the anchored
+//! check reads the row first (see "Errors"); only past the test-only
+//! unchecked peer does the read itself answer it, 500. Neither is
+//! reachable through the service:
 //! the start writes the row with a generated UUIDv7, and bootstrap, which
 //! enrolls the first operator, refuses any other `instance_id`.
 //!
@@ -742,8 +745,9 @@
 //! stored row, never the caller's (Q2): `"status":"disabled"` with the
 //! other fourteen members equal to the stored row's is disable-only,
 //! applied at once (200, its event's outcome `success`) without the
-//! acknowledgement, whatever the gate, and also while the signature
-//! algorithm policy is unreadable; any other update is widening, as a
+//! acknowledgement, whatever the gate, and needing no usable signature
+//! algorithm policy of its own (over the listener the anchored check comes
+//! first and is 503 for an unreadable one); any other update is widening, as a
 //! create (422, then 200 applied or 202 with a `trust_source_update`
 //! operation at the stored revision). A moved revision is 409
 //! `stale_revision` (at the approve of a pending update, 409
@@ -2093,7 +2097,9 @@
 //! trust source create reads its tenant before that policy, so in a
 //! disabled tenant it is 409 `tenant_disabled` instead; a widening update
 //! and every approve read the policy before the tenant, so the 503 comes
-//! first there (see "Trust sources"). A tenant's answer reads the policy's
+//! first there (see "Trust sources"). That order is the handlers': for a
+//! peer whose anchor matches, the anchored check reads the policy before
+//! any of them and is this 503 first. A tenant's answer reads the policy's
 //! two mirrors after its library call or its row, so a missing row is that
 //! 503 there too (see "Tenants").
 //!

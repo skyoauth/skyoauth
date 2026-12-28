@@ -52,7 +52,10 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{
+        AdminState, admin_router,
+        test_support::{with_admin_peer, with_admin_peer_anchored},
+    },
     ids::test_support::SequentialIds,
     operation::Clock,
     persistence::{
@@ -1754,6 +1757,18 @@ async fn a_create_in_a_disabled_tenant_is_409_before_an_unreadable_algorithm_pol
             // A widening update: the policy first.
             unavailable(&patch(&router, key, &uri, &rename).await);
         }
+        // Over an anchored peer the caller check reads the policy before
+        // the handler: the same create is 503.
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(SOURCES_A)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(oidc("new").to_string()))
+            .unwrap();
+        let request = with_admin_peer_anchored(request, KEY_TRUST, &["deployment/operator-ca"]);
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
         // The approve: the policy first.
         for (id, echo) in [(&create_op, &create_echo), (&update_op, &update_echo)] {
             unavailable(&post(&router, KEY_SEC, &approve_uri(id), echo).await);
