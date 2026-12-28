@@ -53,6 +53,7 @@ use super::{
     config::{PathValue, TrustAnchorRef},
     credential::PublicKey,
     decide::{Remote, base64url},
+    dry_run::{self, Change, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     pem,
@@ -161,6 +162,39 @@ impl EnrollWrite {
             None => Request::operator_enroll(self.body.clone()),
             Some(operator) => Request::credential_add(operator, self.body.clone()),
         }
+    }
+
+    /// What the write's dry run must answer: the operator and its
+    /// credential created, or the credential added, the key itself in no
+    /// object; or the operation the write would leave pending.
+    fn expected(&self) -> Expected<'_> {
+        let expected = match &self.operator {
+            None => Expected::applied(vec![
+                Change::Create("admin_identity"),
+                Change::Create("admin_credential"),
+            ])
+            .or_pending(ENROLL_KIND, None, 0),
+            Some(_) => {
+                Expected::create("admin_credential").or_pending(CREDENTIAL_ADD_KIND, None, 0)
+            }
+        };
+        expected.not_shown(&["public_key_der"])
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

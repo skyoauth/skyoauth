@@ -36,7 +36,8 @@
 //! [`remote_binding_writes`] (S10b-8); the service grant reads in
 //! [`remote_grants`] (S10b-9) and writes in [`remote_grant_writes`]
 //! (S10b-10); the trust keyset reads and writes in [`remote_keysets`] and
-//! [`remote_keyset_parent_writes`] (IR-052).
+//! [`remote_keyset_parent_writes`] (IR-052); `--dry-run` of every remote
+//! write in [`remote_dry_run`] (T13.3).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -63,6 +64,7 @@ mod remote_bindings;
 mod remote_checker_writes;
 mod remote_checkers;
 mod remote_decisions;
+mod remote_dry_run;
 mod remote_egress;
 mod remote_egress_writes;
 mod remote_enroll_writes;

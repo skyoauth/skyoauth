@@ -63,6 +63,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{EgressPurpose, ExpectedRevision, PathValue},
     decide::Remote,
+    dry_run::{self, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::{MAX_ID_BYTES, Object, is_destination, is_stored_id},
@@ -236,6 +237,43 @@ impl EgressWrite {
                 *acknowledge_widening,
             ),
         }
+    }
+
+    /// What the write's dry run must answer: the entry created or the
+    /// `--entry` updated, or the operation a create or an enable (a disable
+    /// is never gated) would leave pending.
+    fn expected(&self) -> Expected<'_> {
+        const KIND: &str = "egress_allowlist_entry";
+        match &self.target {
+            Target::Create { .. } => Expected::create(KIND).or_pending(EGRESS_CREATE_KIND, None, 0),
+            Target::Status {
+                entry,
+                enabled: true,
+                expected_revision,
+                ..
+            } => Expected::update(KIND, entry).or_pending(
+                EGRESS_ENABLE_KIND,
+                None,
+                expected_revision.get(),
+            ),
+            Target::Status { entry, .. } => Expected::update(KIND, entry),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

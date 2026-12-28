@@ -102,8 +102,23 @@ pub const MAX_PAGE_BODY_BYTES: usize = 1024 * 1024;
 /// which can read back longer than the 64 KiB body that wrote it).
 pub const MAX_WRITE_BODY_BYTES: usize = 1024 * 1024;
 
+/// The largest 2xx body of a dry run (public-api API-164): 2 MiB and 64
+/// KiB. A dry run answers up to two renderings of what its write changes,
+/// each one as long as the write's own answer
+/// ([`MAX_WRITE_BODY_BYTES`]): the `before` and the `after` of an update's
+/// changed members, or the two objects of a create that makes two (an
+/// operator enroll, a service create); the rest of the answer (its mode,
+/// events, member names and paths) is a few hundred bytes. A pending
+/// write's preview is an operation without its ID and digest, under an
+/// operation read's 1 MiB.
+pub const MAX_DRY_RUN_BODY_BYTES: usize = 2 * MAX_WRITE_BODY_BYTES + 64 * 1024;
+
 /// The prefix of every admin path.
 const ADMIN_PREFIX: &str = "/admin/v1";
+
+/// The prefix of every dry run's path, in place of [`ADMIN_PREFIX`]
+/// (public-api API-164).
+const DRY_RUN_PREFIX: &str = "/admin/v1/dry-run";
 
 /// A request's method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +214,27 @@ impl Request {
             target: INSTANCE_IDENTITY_PATH.to_owned(),
             body: Vec::new(),
             success_cap: MAX_INSTANCE_IDENTITY_BODY_BYTES,
+        }
+    }
+
+    /// The dry run of this write (public-api API-164): the same method and
+    /// body, its target's `/admin/v1` prefix replaced by
+    /// `/admin/v1/dry-run`, and its 2xx body at most
+    /// [`MAX_DRY_RUN_BODY_BYTES`]. Every target begins with the prefix
+    /// ([`target`]), so nothing else of it changes. A read has no dry run,
+    /// and is returned as it is: only a write's request is given here.
+    pub(crate) fn dry_run(self) -> Self {
+        if self.method == Method::Get {
+            return self;
+        }
+        let path = self
+            .target
+            .strip_prefix(ADMIN_PREFIX)
+            .unwrap_or(&self.target);
+        Self {
+            target: format!("{DRY_RUN_PREFIX}{path}"),
+            success_cap: MAX_DRY_RUN_BODY_BYTES,
+            ..self
         }
     }
 

@@ -113,6 +113,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
+    dry_run::{self, Change, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::{
@@ -552,6 +553,69 @@ impl GrantWrite {
                 }
             },
         }
+    }
+
+    /// What the write's dry run must answer: the grant created, the
+    /// `--grant` updated (a list write updates its list) or deleted, or the
+    /// operation a gated write would leave pending: a create (but a dormant
+    /// impersonation grant's), an update (but the short disable), a delete
+    /// or an addition. A disable and a removal are never gated.
+    fn expected(&self) -> Expected<'_> {
+        const KIND: &str = "service_grant";
+        let tenant = Some(&self.tenant);
+        match &self.target {
+            Target::Create { .. } if self.is_dormant_create() => Expected::create(KIND),
+            Target::Create { .. } => {
+                Expected::create(KIND).or_pending(GRANT_CREATE_KIND, tenant, 0)
+            }
+            Target::Update {
+                grant,
+                expected_revision,
+                ..
+            } if !self.is_short_disable() => Expected::update(KIND, grant).or_pending(
+                GRANT_UPDATE_KIND,
+                tenant,
+                expected_revision.get(),
+            ),
+            Target::Update { grant, .. }
+            | Target::Disable { grant, .. }
+            | Target::Remove { grant, .. } => Expected::update(KIND, grant),
+            Target::Delete {
+                grant,
+                expected_revision,
+                ..
+            } => Expected::applied(vec![Change::Delete(KIND, grant)]).or_pending(
+                GRANT_DELETE_KIND,
+                tenant,
+                expected_revision.get(),
+            ),
+            Target::Add {
+                grant,
+                list,
+                expected_revision,
+                ..
+            } => Expected::update(KIND, grant).or_pending(
+                list.add_kind(),
+                tenant,
+                expected_revision.get(),
+            ),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

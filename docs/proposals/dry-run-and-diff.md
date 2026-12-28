@@ -271,8 +271,9 @@ say where they differ; the contract is public-api API-164.
   write's authority; nothing limits its rate today.
 - **Built:** the runner, the routes (`ADMIN_DRY_RUN_ROUTES`, 43, the
   handler chosen by type, so no runtime flag), the preview of a pending
-  operation and the applied answer (public-api API-164). **Not built:**
-  the operator client's `--dry-run`.
+  operation and the applied answer (public-api API-164), and the operator
+  client's `--dry-run`, a switch of every remote write but the decisions
+  ([the remote client's note](operator-cli-remote.md#t133-the-writes-dry-run-as-built)).
 
 ## Open items
 

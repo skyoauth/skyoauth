@@ -352,6 +352,14 @@ pub enum ReadFailure {
     /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
     /// S10b-5, S10b-6, S10b-7, S10b-8, S10b-10).
     UnacceptedBody,
+    /// The answer to a dry run (public-api API-164) is not a dry run's: a
+    /// 2xx other than 200 and 204 (a write's 201 or 202), whole or cut off
+    /// once its three digits came, or a 200 whose body is
+    /// not an object of the service's compact JSON whose first member is
+    /// `"dry_run":true` (a write's own answer, say). The service answers
+    /// every dry run 200 with such a body, so this one may be a write's
+    /// and the write may have been applied ([`super::Preview`]).
+    NotDryRun,
 }
 
 /// Why a remote read did not answer.
@@ -373,6 +381,9 @@ pub enum RemoteError {
     RequestTotalWait,
     /// The command's own request, after the instance read, failed: exit 6.
     RequestFailed(ReadFailure),
+    /// A dry run's request, after the instance read, was not sent (no
+    /// `write_tls` of it returned more than zero): exit 6.
+    RequestNotSent(NotSent),
     /// The server answered a catalogue error, its code: exit 1.
     Refused(&'static str),
     /// The server's `instance_id` is not `--instance-id`: exit 1.
@@ -466,6 +477,7 @@ impl fmt::Display for RemoteError {
                 f.write_str("the request was sent, but ")?;
                 failure.describe(f, "of the route's shape")
             }
+            Self::RequestNotSent(not_sent) => write!(f, "the request was not sent: {not_sent}"),
             Self::Refused(code) => write!(f, "refused by the server: {code}"),
             Self::InstanceMismatch => f.write_str(
                 "the server's instance_id is not --instance-id: this endpoint is not the expected \
@@ -581,6 +593,11 @@ impl ReadFailure {
                 "it was answered with a 2xx (success) status although its body lacks a member \
                  the service requires, or holds one in a form it refuses or one it does not \
                  take, which the service never accepts",
+            ),
+            Self::NotDryRun => f.write_str(
+                "its answer is not a dry run's (a 2xx other than 200, or a 200 whose body does \
+                 not begin with \"dry_run\":true): the server may have taken it as the write \
+                 itself and applied it",
             ),
         }
     }
@@ -902,6 +919,94 @@ impl<S: Transport> Session<S> {
         Ok(body)
     }
 
+    /// Sends the dry run `request` ([`Request::dry_run`], public-api
+    /// API-164), the connection's last: its 2xx status and body, whose
+    /// status and shape the caller checks ([`super::Preview`]). Its body
+    /// may be as large as the write's (a keyset version's 128 KiB), so it
+    /// is handed to the TLS writer in turns as a write is ([`send_write`]),
+    /// and, as for a write, a complete answer the server sent before it
+    /// read the whole request (an early 400 or 503) decides. A dry run
+    /// changes nothing, so its failures are a read's: no probe before it
+    /// and no check of the time left, a catalogue error a refusal (exit 1,
+    /// a 503 `auth_unavailable` included, which a dry run answers when the
+    /// object it read changed under it), a request not sent
+    /// [`RemoteError::RequestNotSent`], one sent and then failed
+    /// [`RemoteError::RequestFailed`] or [`RemoteError::RequestTotalWait`]
+    /// (exit 6). But a 2xx status other than 200 and 204 received before
+    /// the response failed (a 201 or 202 cut off) is a write's, never a dry
+    /// run's: [`RemoteError::WriteFailed`] with [`ReadFailure::NotDryRun`]
+    /// (exit 5), as the whole response would be.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`] of the request: a catalogue error (exit 1), a write's
+    /// status (exit 5), else exit 6.
+    pub(crate) fn dry_run(
+        &mut self,
+        request: &Request,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<(u16, Body), RemoteError> {
+        let phase = Phase::Request;
+        progress(Step::Request);
+        let bytes = request.bytes(&self.host, true);
+        let cap = request.success_cap();
+        let mut received = Vec::new();
+        let failed = |error, received: &[u8]| {
+            if is_writes_status(received) {
+                RemoteError::WriteFailed(ReadFailure::NotDryRun)
+            } else {
+                error
+            }
+        };
+        let response = match send_write(
+            &mut self.connection,
+            &mut self.socket,
+            &self.deadline,
+            &bytes,
+        ) {
+            Ok(()) => match receive(
+                phase,
+                &mut self.connection,
+                &mut self.socket,
+                &self.deadline,
+                &mut received,
+                cap,
+            ) {
+                Ok(response) => response,
+                Err(error) => return Err(failed(error, &received)),
+            },
+            Err(SendFailure::Unsent(blocked)) => {
+                return Err(RemoteError::RequestNotSent(unsent(blocked)));
+            }
+            Err(SendFailure::Sent(blocked)) => {
+                let answer = matches!(blocked, Blocked::Io(_) | Blocked::Idle)
+                    .then(|| {
+                        receive(
+                            phase,
+                            &mut self.connection,
+                            &mut self.socket,
+                            &self.deadline,
+                            &mut received,
+                            cap,
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                match answer {
+                    Some(response) => response,
+                    None => return Err(failed(phase.blocked(blocked), &received)),
+                }
+            }
+        };
+        progress(Step::Response(response.status));
+        if !(200..300).contains(&response.status) {
+            return Err(refusal(phase, response.status, response.body));
+        }
+        let answer = (response.status, Body(response.body.to_vec()));
+        self.close();
+        Ok(answer)
+    }
+
     /// Sends the write `request`, the connection's last, after a response
     /// on it that left it open: its 2xx status and body, whose pair and
     /// shape the caller checks (any other is exit 5).
@@ -983,15 +1088,7 @@ impl<S: Transport> Session<S> {
                 Err(error) => return Err((error, http::seen_status(&received))),
             },
             Err(SendFailure::Unsent(blocked)) => {
-                return Err((
-                    RemoteError::WriteNotSent(match blocked {
-                        Blocked::Total => NotSent::TimeLeft,
-                        Blocked::Idle => NotSent::Stalled,
-                        Blocked::Io(kind) => NotSent::Io(kind),
-                        Blocked::Eof | Blocked::Tls(_) => NotSent::Io(io::ErrorKind::Other),
-                    }),
-                    Seen::Other,
-                ));
+                return Err((RemoteError::WriteNotSent(unsent(blocked)), Seen::Other));
             }
             Err(SendFailure::Sent(blocked)) => {
                 let answer = matches!(blocked, Blocked::Io(_) | Blocked::Idle)
@@ -1306,6 +1403,27 @@ fn send_write<S: Transport>(
         }
     }
     Ok(())
+}
+
+/// Why a request [`send_write`] could not send was not sent.
+fn unsent(blocked: Blocked) -> NotSent {
+    match blocked {
+        Blocked::Total => NotSent::TimeLeft,
+        Blocked::Idle => NotSent::Stalled,
+        Blocked::Io(kind) => NotSent::Io(kind),
+        Blocked::Eof | Blocked::Tls(_) => NotSent::Io(io::ErrorKind::Other),
+    }
+}
+
+/// Whether `received`, a dry run's response read in part or whole before
+/// it failed, shows the three digits of a 2xx status other than 200 (the
+/// dry run's) and 204 (which no admin route answers, refused as
+/// malformed): a write's 201 or 202, say ([`http::seen_status`]).
+fn is_writes_status(received: &[u8]) -> bool {
+    http::seen_status(received) != Seen::Other
+        && received
+            .get(9..12)
+            .is_some_and(|digits| digits != b"200" && digits != b"204")
 }
 
 /// Whether the server has sent nothing since the last response was read:

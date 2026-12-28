@@ -70,6 +70,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
+    dry_run::{self, Change, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::Object,
@@ -308,6 +309,37 @@ impl ServiceWrite {
                 added: false,
             } => Request::service_audience_remove(tenant, service, server, *expected_revision),
         }
+    }
+
+    /// What the write's dry run must answer: the service principal and the
+    /// service identity created, or the `--service` updated (an audience
+    /// write updates its set); never pending.
+    fn expected(&self) -> Expected<'_> {
+        match &self.target {
+            Target::Create { .. } => Expected::applied(vec![
+                Change::Create("principal"),
+                Change::Create("service_identity"),
+            ]),
+            Target::Update { service, .. }
+            | Target::Disable { service, .. }
+            | Target::Audience { service, .. } => Expected::update("service_identity", service),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module
