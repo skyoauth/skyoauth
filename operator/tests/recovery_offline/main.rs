@@ -55,11 +55,10 @@
 //! - `real_time`: the one same-job run in real time: the built service on
 //!   its deployment-local socket and the operator binary's online and
 //!   offline commands with the system clock, no `--now`;
-//! - `secrets`: no private seed of the TEST-ONLY recovery keys, raw, in
-//!   hexadecimal or in base64, in the dumped database, the artifacts or
-//!   the served binary's log, nor any seed or P-384 scalar of the TEST-ONLY
-//!   pairs, with a control that the scan finds a planted one in each
-//!   encoding.
+//! - `secrets`: no private key of the TEST-ONLY recovery keys and pairs
+//!   in the dumped database, the artifacts or the served binary's log (the
+//!   module's own documentation says which secrets and encodings are
+//!   scanned for, and which are not).
 //!
 //! The operator package keeps no dependency on the service: the helper and
 //! the served binary run as processes. Unix only, like the chain's leg.
