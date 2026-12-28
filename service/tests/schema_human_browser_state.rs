@@ -43,15 +43,15 @@ const SEED: &str = r#"
     INSERT INTO human_authentication
         (id, tenant_id, principal_id, provider_id, provider_auth_epoch, tenant_auth_generation,
          auth_time, verified_auth_context, expires_at) VALUES
-        ('ha_a', 'ten_a', 'hum_a', 'hp_a', 1, 1, '2027-01-01T00:00:00Z', '{}',
-         '2027-01-01T01:00:00Z');
+        ('ha_a', 'ten_a', 'hum_a', 'hp_a', 1, 1, '2026-01-01T00:00:00Z', '{}',
+         '2026-01-01T01:00:00Z');
     INSERT INTO browser_flow_binding
         (id_hash, hash_key_version, tenant_id, flow_kind, canonical_origin,
          application_origin_id, created_at, expires_at) VALUES
         (decode(repeat('01', 32), 'hex'), 'k1', 'ten_a', 'app', 'https://app.a.example',
-         'org_a', '2027-01-01T00:00:00Z', '2027-01-01T00:10:00Z'),
+         'org_a', '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z'),
         (decode(repeat('02', 32), 'hex'), 'k1', 'ten_a', 'native', 'https://issuer.example',
-         NULL, '2027-01-01T00:00:00Z', '2027-01-01T00:10:00Z');
+         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z');
     INSERT INTO oidc_transaction
         (state_hash, hash_key_version, tenant_id, flow_kind, browser_flow_hash, provider_id,
          provider_auth_epoch, tenant_auth_generation, expected_issuer, expected_callback_uri,
@@ -60,15 +60,15 @@ const SEED: &str = r#"
         (decode(repeat('10', 32), 'hex'), 'k1', 'ten_a', 'app', decode(repeat('01', 32), 'hex'),
          'hp_a', 1, 1, 'https://idp.example', 'https://app.a.example/oauth/callback', 'org_a',
          decode(repeat('11', 32), 'hex'), decode(repeat('07', 48), 'hex'), 'pkce-1', '/home',
-         NULL, '2027-01-01T00:00:00Z', '2027-01-01T00:10:00Z');
+         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z');
     INSERT INTO session
         (internal_ref, id_hash, hash_key_version, tenant_id, application_origin_id,
          principal_id, human_authentication_id, provider_id, upstream_sub, upstream_sid,
          created_at, last_seen_at, idle_timeout_seconds, idle_expires_at, absolute_expires_at,
          csrf_verifier) VALUES
         ('ses_a', decode(repeat('03', 32), 'hex'), 'k1', 'ten_a', 'org_a', 'hum_a', 'ha_a',
-         'hp_a', 'sub-a', 'sid-a', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z', 3600,
-         '2027-01-01T01:00:00Z', '2027-01-02T00:00:00Z', decode(repeat('09', 32), 'hex'));
+         'hp_a', 'sub-a', 'sid-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 3600,
+         '2026-01-01T01:00:00Z', '2026-01-02T00:00:00Z', decode(repeat('09', 32), 'hex'));
 "#;
 
 async fn setup() -> (TestDb, PgPool) {
@@ -120,14 +120,14 @@ fn bytes(byte: &str, n: usize) -> String {
     format!("decode(repeat('{byte}', {n}), 'hex')")
 }
 
-/// An `INSERT` of a binding of `ten_a` created at 2027-01-01T00:00:00Z: the
+/// An `INSERT` of a binding of `ten_a` created at 2026-01-01T00:00:00Z: the
 /// hash, the key version, the kind, the canonical origin, the origin and
 /// the expiry, each as SQL.
 fn binding(hash: &str, version: &str, kind: &str, origin: &str, id: &str, expires: &str) -> String {
     format!(
         "INSERT INTO browser_flow_binding (id_hash, hash_key_version, tenant_id, flow_kind, \
          canonical_origin, application_origin_id, created_at, expires_at) VALUES \
-         ({hash}, {version}, 'ten_a', {kind}, {origin}, {id}, '2027-01-01T00:00:00Z', {expires})"
+         ({hash}, {version}, 'ten_a', {kind}, {origin}, {id}, '2026-01-01T00:00:00Z', {expires})"
     )
 }
 
@@ -154,8 +154,8 @@ fn transaction(column: &str, value: &str) -> String {
         ("pkce_context_key_ref", "'pkce-1'".into()),
         ("validated_return_path", "'/home'".into()),
         ("native_request_id", "NULL".into()),
-        ("created_at", "'2027-01-01T00:00:00Z'".into()),
-        ("expires_at", "'2027-01-01T00:10:00Z'".into()),
+        ("created_at", "'2026-01-01T00:00:00Z'".into()),
+        ("expires_at", "'2026-01-01T00:10:00Z'".into()),
     ];
     let slot = columns
         .iter_mut()
@@ -185,11 +185,11 @@ fn session(changes: &[(&str, &str)]) -> String {
         ("provider_id", "'hp_a'".into()),
         ("upstream_sub", "'sub-a'".into()),
         ("upstream_sid", "NULL".into()),
-        ("created_at", "'2027-01-01T00:00:00Z'".into()),
-        ("last_seen_at", "'2027-01-01T00:00:00Z'".into()),
+        ("created_at", "'2026-01-01T00:00:00Z'".into()),
+        ("last_seen_at", "'2026-01-01T00:00:00Z'".into()),
         ("idle_timeout_seconds", "3600".into()),
-        ("idle_expires_at", "'2027-01-01T01:00:00Z'".into()),
-        ("absolute_expires_at", "'2027-01-02T00:00:00Z'".into()),
+        ("idle_expires_at", "'2026-01-01T01:00:00Z'".into()),
+        ("absolute_expires_at", "'2026-01-02T00:00:00Z'".into()),
         ("csrf_verifier", bytes("09", 32)),
     ];
     for (column, value) in changes {
@@ -214,7 +214,7 @@ async fn a_binding_is_a_bounded_hash_of_one_kind_and_lifetime() {
     let (db, pool) = setup().await;
     let h = bytes("05", 32);
     let app = ("'app'", "'https://app.a.example'", "'org_a'");
-    let ten = "'2027-01-01T00:10:00Z'";
+    let ten = "'2026-01-01T00:10:00Z'";
     for (hash, version, constraint) in [
         (
             bytes("05", 31),
@@ -281,9 +281,9 @@ async fn a_binding_is_a_bounded_hash_of_one_kind_and_lifetime() {
     }
     // A lifetime of at most 15 minutes, and positive.
     for expires in [
-        "'2027-01-01T00:15:00.000001Z'",
-        "'2027-01-01T00:00:00Z'",
-        "'2026-12-31T23:59:59Z'",
+        "'2026-01-01T00:15:00.000001Z'",
+        "'2026-01-01T00:00:00Z'",
+        "'2025-12-31T23:59:59Z'",
     ] {
         refused(
             &pool,
@@ -317,7 +317,7 @@ async fn a_binding_is_a_bounded_hash_of_one_kind_and_lifetime() {
     .await;
     run(
         &pool,
-        &binding(&h, "'k1'", app.0, app.1, app.2, "'2027-01-01T00:15:00Z'"),
+        &binding(&h, "'k1'", app.0, app.1, app.2, "'2026-01-01T00:15:00Z'"),
     )
     .await;
     db.drop([pool]).await;
@@ -426,12 +426,12 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
         ),
         (
             "expires_at",
-            "'2027-01-01T00:15:00.000001Z'".into(),
+            "'2026-01-01T00:15:00.000001Z'".into(),
             "oidc_transaction_lifetime_check",
         ),
         (
             "expires_at",
-            "'2027-01-01T00:00:00Z'".into(),
+            "'2026-01-01T00:00:00Z'".into(),
             "oidc_transaction_lifetime_check",
         ),
     ] {
@@ -445,7 +445,7 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
     )
     .await;
     // Exactly the 15-minute ceiling is accepted.
-    run(&pool, &transaction("expires_at", "'2027-01-01T00:15:00Z'")).await;
+    run(&pool, &transaction("expires_at", "'2026-01-01T00:15:00Z'")).await;
     // A native transaction on the native binding, with its request.
     run(
         &pool,
@@ -457,8 +457,8 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
          (decode(repeat('14', 32), 'hex'), 'k1', 'ten_a', 'native', \
          decode(repeat('02', 32), 'hex'), 'hp_a', 1, 1, 'https://idp.example', \
          'https://issuer.example/oauth/callback', NULL, decode(repeat('15', 32), 'hex'), \
-         decode(repeat('07', 48), 'hex'), 'pkce-1', 'nar_1', '2027-01-01T00:00:00Z', \
-         '2027-01-01T00:10:00Z')",
+         decode(repeat('07', 48), 'hex'), 'pkce-1', 'nar_1', '2026-01-01T00:00:00Z', \
+         '2026-01-01T00:10:00Z')",
     )
     .await;
     db.drop([pool]).await;
@@ -514,16 +514,16 @@ async fn the_flow_state_is_fixed_but_for_one_consumption() {
     ] {
         run(
             &pool,
-            &format!("UPDATE {table} SET consumed_at = '2027-01-01T00:05:00Z' WHERE {key}"),
+            &format!("UPDATE {table} SET consumed_at = '2026-01-01T00:05:00Z' WHERE {key}"),
         )
         .await;
-        for set in ["consumed_at = NULL", "consumed_at = '2027-01-01T00:06:00Z'"] {
+        for set in ["consumed_at = NULL", "consumed_at = '2026-01-01T00:06:00Z'"] {
             guarded(&pool, &format!("UPDATE {table} SET {set} WHERE {key}")).await;
         }
         // Setting it again to the same time changes nothing and is accepted.
         run(
             &pool,
-            &format!("UPDATE {table} SET consumed_at = '2027-01-01T00:05:00Z' WHERE {key}"),
+            &format!("UPDATE {table} SET consumed_at = '2026-01-01T00:05:00Z' WHERE {key}"),
         )
         .await;
     }
@@ -557,45 +557,45 @@ async fn a_session_is_bounded_and_belongs_to_its_authentication() {
     .await;
     let check: [(&[(&str, &str)], &str); 11] = [
         (
-            &[("absolute_expires_at", "'2027-01-08T00:00:00.000001Z'")],
+            &[("absolute_expires_at", "'2026-01-08T00:00:00.000001Z'")],
             "session_absolute_lifetime_check",
         ),
         (
             &[
-                ("absolute_expires_at", "'2027-01-01T00:00:00Z'"),
-                ("idle_expires_at", "'2027-01-01T00:00:00Z'"),
+                ("absolute_expires_at", "'2026-01-01T00:00:00Z'"),
+                ("idle_expires_at", "'2026-01-01T00:00:00Z'"),
             ],
             "session_absolute_lifetime_check",
         ),
         (
             &[
-                ("last_seen_at", "'2026-12-31T23:59:59Z'"),
-                ("idle_expires_at", "'2027-01-01T00:59:59Z'"),
+                ("last_seen_at", "'2025-12-31T23:59:59Z'"),
+                ("idle_expires_at", "'2026-01-01T00:59:59Z'"),
             ],
             "session_last_seen_check",
         ),
         (
-            &[("idle_expires_at", "'2027-01-01T01:00:00.000001Z'")],
+            &[("idle_expires_at", "'2026-01-01T01:00:00.000001Z'")],
             "session_idle_deadline_check",
         ),
         (
             &[
-                ("absolute_expires_at", "'2027-01-01T00:30:00Z'"),
-                ("idle_expires_at", "'2027-01-01T00:30:00.000001Z'"),
+                ("absolute_expires_at", "'2026-01-01T00:30:00Z'"),
+                ("idle_expires_at", "'2026-01-01T00:30:00.000001Z'"),
             ],
             "session_idle_deadline_check",
         ),
         (
             &[
                 ("idle_timeout_seconds", "0"),
-                ("idle_expires_at", "'2027-01-01T00:00:00Z'"),
+                ("idle_expires_at", "'2026-01-01T00:00:00Z'"),
             ],
             "session_idle_timeout_seconds_check",
         ),
         (
             &[
                 ("idle_timeout_seconds", "86401"),
-                ("idle_expires_at", "'2027-01-01T00:00:00Z'"),
+                ("idle_expires_at", "'2026-01-01T00:00:00Z'"),
             ],
             "session_idle_timeout_seconds_check",
         ),
@@ -630,7 +630,7 @@ async fn a_session_is_bounded_and_belongs_to_its_authentication() {
     // At the 7-day ceiling, with the idle deadline earlier.
     run(
         &pool,
-        &session(&[("absolute_expires_at", "'2027-01-08T00:00:00Z'")]),
+        &session(&[("absolute_expires_at", "'2026-01-08T00:00:00Z'")]),
     )
     .await;
     db.drop([pool]).await;
@@ -664,10 +664,10 @@ async fn a_session_is_fixed_but_for_its_touch_and_one_revocation() {
     }
     run(
         &pool,
-        "UPDATE session SET revoked_at = '2027-01-01T00:30:00Z' WHERE internal_ref = 'ses_a'",
+        "UPDATE session SET revoked_at = '2026-01-01T00:30:00Z' WHERE internal_ref = 'ses_a'",
     )
     .await;
-    for set in ["revoked_at = NULL", "revoked_at = '2027-01-01T00:40:00Z'"] {
+    for set in ["revoked_at = NULL", "revoked_at = '2026-01-01T00:40:00Z'"] {
         guarded(
             &pool,
             &format!("UPDATE session SET {set} WHERE internal_ref = 'ses_a'"),
@@ -676,7 +676,7 @@ async fn a_session_is_fixed_but_for_its_touch_and_one_revocation() {
     }
     run(
         &pool,
-        "UPDATE session SET revoked_at = '2027-01-01T00:30:00Z' WHERE internal_ref = 'ses_a'",
+        "UPDATE session SET revoked_at = '2026-01-01T00:30:00Z' WHERE internal_ref = 'ses_a'",
     )
     .await;
     db.drop([pool]).await;
@@ -771,6 +771,28 @@ async fn only_a_live_session_is_touched_and_never_past_its_deadlines() {
         &format!("UPDATE session {touch} WHERE internal_ref = 'live'"),
     )
     .await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn no_browser_state_is_dated_in_the_future() {
+    let (db, pool) = setup().await;
+    let soon = "now() + interval '1 minute'";
+    let later = "now() + interval '2 minutes'";
+    guarded(
+        &pool,
+        &format!(
+            "INSERT INTO browser_flow_binding (id_hash, hash_key_version, tenant_id, flow_kind, \
+             canonical_origin, application_origin_id, created_at, expires_at) VALUES \
+             (decode(repeat('05', 32), 'hex'), 'k1', 'ten_a', 'app', 'https://app.a.example', \
+             'org_a', {soon}, {later})"
+        ),
+    )
+    .await;
+    guarded(&pool, &transaction("created_at", soon)).await;
+    guarded(&pool, &session(&[("created_at", soon)])).await;
+    guarded(&pool, &session(&[("last_seen_at", soon)])).await;
     db.drop([pool]).await;
 }
 

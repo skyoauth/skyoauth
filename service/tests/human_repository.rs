@@ -995,6 +995,38 @@ async fn a_transaction_is_consumed_once_with_its_binding() {
             None
         );
     }
+    // Another origin of the tenant than the binding's, on the transaction.
+    test_support::create_application_origin(
+        &pool,
+        &origin("org_a2", "ten_a", "https://a2.example"),
+    )
+    .await
+    .unwrap();
+    let mut elsewhere = transaction(12, 1, FlowKind::App);
+    elsewhere.application_origin_id = Some("org_a2".into());
+    test_support::create_oidc_transaction(&pool, &elsewhere)
+        .await
+        .unwrap();
+    let (other, other_state) = (Some("org_a2"), &elsewhere.state_hash);
+    assert_eq!(
+        human::get_live_oidc_transaction(&pool, "ten_a", FlowKind::App, other, other_state, flow)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        test_support::consume_oidc_transaction(
+            &pool,
+            "ten_a",
+            FlowKind::App,
+            other,
+            other_state,
+            flow
+        )
+        .await
+        .unwrap(),
+        None
+    );
     // Two racing consumes: exactly one wins.
     let (first, second) = tokio::join!(
         test_support::consume_oidc_transaction(&pool, "ten_a", FlowKind::App, app, state, flow),
@@ -1127,7 +1159,7 @@ async fn a_transaction_needs_a_live_binding_and_current_epochs() {
     test_support::create_browser_flow_binding(&pool, &binding(5, FlowKind::App))
         .await
         .unwrap();
-    for state in [50, 51, 52] {
+    for state in [50, 51] {
         test_support::create_oidc_transaction(&pool, &transaction(state, 5, FlowKind::App))
             .await
             .unwrap();
@@ -1149,6 +1181,23 @@ async fn a_transaction_needs_a_live_binding_and_current_epochs() {
         }
     };
     assert!(live(50).await);
+    // Another active provider, the epoch and generation unchanged.
+    let mut other = provider("hp_a2", "ten_a");
+    other.issuer = "https://idp2.example".into();
+    test_support::create_human_provider(&pool, &other)
+        .await
+        .unwrap();
+    let switch = |to: &str| {
+        format!(
+            "UPDATE tenant_login_state SET active_provider_id = '{to}', revision = revision + 1 \
+             WHERE tenant_id = 'ten_a'"
+        )
+    };
+    run(&pool, &switch("hp_a2")).await;
+    assert!(!live(51).await);
+    assert_eq!(consume(51, 5).await, None);
+    run(&pool, &switch("hp_a")).await;
+    assert!(live(51).await);
     run(
         &pool,
         "UPDATE human_provider SET auth_epoch = 2, revision = revision + 1 WHERE id = 'hp_a'",
@@ -1548,6 +1597,54 @@ async fn only_a_live_session_is_read_and_touched() {
             .unwrap(),
         None
     );
+
+    // Past its idle deadline, within its absolute one.
+    run(
+        &pool,
+        "INSERT INTO session (internal_ref, id_hash, hash_key_version, tenant_id, \
+         application_origin_id, principal_id, human_authentication_id, provider_id, \
+         upstream_sub, created_at, last_seen_at, idle_timeout_seconds, idle_expires_at, \
+         absolute_expires_at, csrf_verifier) VALUES ('ses_idle', decode(repeat('07', 32), 'hex'), \
+         'k1', 'ten_a', 'org_a', 'hum_a', 'ha_1', 'hp_a', 'sub-a', now() - interval '2 hours', \
+         now() - interval '2 hours', 3600, now() - interval '1 hour', \
+         now() + interval '1 hour', decode(repeat('09', 32), 'hex'))",
+    )
+    .await;
+    assert_eq!(live(7).await, None);
+    assert_eq!(
+        test_support::touch_session(&pool, "ten_a", "ses_idle")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Another active provider, the epoch and generation unchanged: neither
+    // created, live nor touched.
+    let mut other = provider("hp_a2", "ten_a");
+    other.issuer = "https://idp2.example".into();
+    test_support::create_human_provider(&pool, &other)
+        .await
+        .unwrap();
+    let switch = |to: &str| {
+        format!(
+            "UPDATE tenant_login_state SET active_provider_id = '{to}', revision = revision + 1 \
+             WHERE tenant_id = 'ten_a'"
+        )
+    };
+    run(&pool, &switch("hp_a2")).await;
+    assert_eq!(live(1).await, None);
+    assert_eq!(
+        test_support::touch_session(&pool, "ten_a", "ses_1")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        test_support::create_session(&pool, &session("ses_6", 6)).await,
+        Err(RegistryError::StaleRevision)
+    ));
+    run(&pool, &switch("hp_a")).await;
+    assert!(live(1).await.is_some());
 
     // Revoked: once, and neither live nor touched again.
     let revoked = test_support::revoke_session(&pool, "ten_a", "ses_1")

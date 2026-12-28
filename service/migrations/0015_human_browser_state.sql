@@ -55,6 +55,31 @@ BEGIN
 END;
 $$;
 
+-- Refuses an inserted row dated after the statement's time: its created_at
+-- and, of a session, its last_seen_at. The lifetime ceilings count from
+-- created_at and the idle deadline from last_seen_at, so a future one would
+-- move them past what a row made now may have (inferred). The repositories
+-- write the statement's time. It resolves no table, so it pins only
+-- pg_catalog and pg_temp.
+CREATE FUNCTION skyoauth_reject_future_row() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+    AS $$
+BEGIN
+    IF NEW.created_at > statement_timestamp() THEN
+        RAISE EXCEPTION 'created_at of % is not in the future', TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
+    END IF;
+    IF TG_TABLE_NAME = 'session' THEN
+        IF NEW.last_seen_at > statement_timestamp() THEN
+            RAISE EXCEPTION 'last_seen_at of % is not in the future', TG_TABLE_NAME
+                USING ERRCODE = 'SK001';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 -- BrowserFlowBinding (tasks section 3; design section 5.1 step 2; ADR-003
 -- items 4 to 8): the keyed hash of a server-generated browser-flow secret,
 -- the app-origin __Host-skyoauth_login cookie (flow_kind app) or the
@@ -402,6 +427,22 @@ CREATE TRIGGER session_touch
     BEFORE UPDATE ON session
     FOR EACH ROW EXECUTE FUNCTION skyoauth_check_session_touch();
 ALTER TABLE session ENABLE ALWAYS TRIGGER session_touch;
+
+-- No row is dated in the future (function above).
+CREATE TRIGGER browser_flow_binding_not_future
+    BEFORE INSERT ON browser_flow_binding
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_future_row();
+ALTER TABLE browser_flow_binding ENABLE ALWAYS TRIGGER browser_flow_binding_not_future;
+
+CREATE TRIGGER oidc_transaction_not_future
+    BEFORE INSERT ON oidc_transaction
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_future_row();
+ALTER TABLE oidc_transaction ENABLE ALWAYS TRIGGER oidc_transaction_not_future;
+
+CREATE TRIGGER session_not_future
+    BEFORE INSERT ON session
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_future_row();
+ALTER TABLE session ENABLE ALWAYS TRIGGER session_not_future;
 
 -- Rows are kept: consumption, expiry and revocation instead, never DELETE
 -- or TRUNCATE (the 0006 guards) until the pruning job.

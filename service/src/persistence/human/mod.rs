@@ -58,8 +58,9 @@
 //! statement. [`get_human_authentication`] returns the row as stored.
 //! Likewise [`get_live_session`], which also requires the session's
 //! authentication live, and [`get_live_oidc_transaction`] against
-//! [`get_session`] and [`get_oidc_transaction`]. A one-time consume and a
-//! touch are each one conditional `UPDATE` with the same conditions.
+//! [`get_session`] and [`get_oidc_transaction`]. A one-time consume is one
+//! conditional `UPDATE` with the conditions of its live read, and so is a
+//! touch, but for the origin, which it does not take.
 //!
 //! # Timestamps
 //!

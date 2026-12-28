@@ -3388,9 +3388,17 @@ the target of the session's authentication reference.
   the statement's time. With the checks above, a delayed or coalesced write
   can neither revive an expired session nor extend it (T10.10, T31.2;
   design section 5.1).
+- **Not dated in the future** (`_not_future`, on the new function
+  `skyoauth_reject_future_row()`, which pins `pg_catalog, pg_temp`): an
+  `INSERT` with a `created_at`, or a session's `last_seen_at`, after
+  `statement_timestamp()` is refused (`SK001`), so no lifetime ceiling is
+  counted from a later time (inferred).
 - **One-time consume** is the repositories': a single conditional
   `UPDATE` (unconsumed, unexpired by `statement_timestamp()`, and the
-  binding conditions), so of two racing consumes one wins. A transaction is
+  binding conditions), so of two racing consumes one wins. That holds under
+  `READ COMMITTED`, PostgreSQL's default; at `REPEATABLE READ` or
+  `SERIALIZABLE` the loser may instead fail with `40001` (`Retry`), which is
+  a deny too. A transaction is
   consumed only with its binding hash, kind, origin and tenant, while its
   binding is live and its provider is the tenant's active one at its
   `auth_epoch` and `auth_generation`; both rows are consumed in the same
@@ -3411,11 +3419,12 @@ the target of the session's authentication reference.
   binding's (checked when it is consumed, not stored); the form of
   `validated_return_path`; the table of `native_request_id` and whether a
   native transaction requires one (OAuthAuthorizationRequest, later work);
-  whether an origin must be enabled to create or read a session (OQ-API-1;
-  the live read does not check it, so a logout keeps working); which
-  selector a verified logout uses and whether one without a `sid` ends every
-  session of the subject (OQ-ADR003-2); the PKCE-context key
+  which selector a verified logout uses and whether one without a `sid` ends
+  every session of the subject (OQ-ADR003-2); the PKCE-context key
   (OQ-ADR003-3).
+- **Decided, and checked by the writing service, not here:** a session is
+  created only for a security-enabled origin (OQ-API-1, API-134). The live
+  read does not check the origin's state, so a logout keeps working.
 
 ## Limits
 
@@ -4927,7 +4936,8 @@ database's clock.
   unrevoked, before both deadlines and its authentication live, in one
   statement. `touch_session` moves `last_seen_at` to now and the idle
   deadline to the timeout after it, capped at the absolute deadline, only
-  for a live session. `revoke_session` is idempotent; and
+  for an unrevoked, unexpired session with a live authentication (it does
+  not take the origin). `revoke_session` is idempotent; and
   `revoke_sessions_by_upstream_subject` (tenant, provider, `sub`, optional
   `sid`) revokes the matching unrevoked sessions and returns them.
 

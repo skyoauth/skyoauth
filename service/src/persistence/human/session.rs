@@ -27,6 +27,20 @@ macro_rules! session_columns {
     };
 }
 
+// The session's authentication is live, by the conditions of
+// `get_live_human_authentication`; correlated to the `session` row.
+macro_rules! live_authentication {
+    () => {
+        "EXISTS (SELECT FROM human_authentication a \
+         JOIN human_provider p ON p.tenant_id = a.tenant_id AND p.id = a.provider_id \
+         JOIN tenant_login_state s ON s.tenant_id = a.tenant_id AND s.active_provider_id = p.id \
+         WHERE a.tenant_id = session.tenant_id AND a.id = session.human_authentication_id \
+         AND a.revoked_at IS NULL AND a.expires_at > statement_timestamp() \
+         AND p.auth_epoch = a.provider_auth_epoch \
+         AND s.auth_generation = a.tenant_auth_generation)"
+    };
+}
+
 /// Records a session, created and last seen now by the database's clock.
 /// Its absolute deadline is `absolute_lifetime` after now (at most 7 days,
 /// `session_absolute_lifetime_check`) and its idle deadline
@@ -45,9 +59,9 @@ macro_rules! session_columns {
 /// alongside it can still leave a session of a dead authentication, which
 /// [`get_live_session`] refuses. An internal reference or a hash already
 /// stored is [`RegistryError::AlreadyExists`]; a lifetime too long for an
-/// interval is [`RegistryError::Other`] before any statement runs. Whether
-/// the origin is enabled is the caller's. No authorization and no audit
-/// event.
+/// interval is [`RegistryError::Other`] before any statement runs. A session
+/// is created only for a security-enabled origin (OQ-API-1, API-134), which
+/// is the caller's to check. No authorization and no audit event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")
@@ -147,14 +161,8 @@ pub async fn get_live_session<'e>(
         " FROM session WHERE tenant_id = $1 AND application_origin_id = $2 \
          AND id_hash = $3 AND hash_key_version = $4 \
          AND revoked_at IS NULL AND idle_expires_at > statement_timestamp() \
-         AND absolute_expires_at > statement_timestamp() \
-         AND EXISTS (SELECT FROM human_authentication a \
-         JOIN human_provider p ON p.tenant_id = a.tenant_id AND p.id = a.provider_id \
-         JOIN tenant_login_state s ON s.tenant_id = a.tenant_id AND s.active_provider_id = p.id \
-         WHERE a.tenant_id = session.tenant_id AND a.id = session.human_authentication_id \
-         AND a.revoked_at IS NULL AND a.expires_at > statement_timestamp() \
-         AND p.auth_epoch = a.provider_auth_epoch \
-         AND s.auth_generation = a.tenant_auth_generation)"
+         AND absolute_expires_at > statement_timestamp() AND ",
+        live_authentication!()
     ))
     .bind(tenant_id)
     .bind(application_origin_id)
@@ -168,11 +176,13 @@ pub async fn get_live_session<'e>(
 /// database's clock that sets `last_seen_at` to now (never back) and the
 /// idle deadline to the idle timeout after it, capped at the absolute
 /// deadline, which never moves (design section 5.1; T31.2). Only a session
-/// that is not revoked and before both deadlines is touched; `None` for any
-/// other, missing or of another tenant. `0015` refuses a touch of a session
-/// that is not live (`session_touch`), so a delayed write cannot revive
-/// one. Whether its authentication is still live is [`get_live_session`]'s.
-/// No authorization and no audit event.
+/// that is not revoked, before both deadlines and with a live
+/// authentication, by the conditions of [`get_live_session`], is touched;
+/// `None` for any other, missing or of another tenant. It does not check the
+/// origin, so a `Some` is not a live decision: [`get_live_session`] is.
+/// `0015` refuses a touch of a revoked or expired session (`session_touch`),
+/// so a delayed write cannot revive one. No authorization and no audit
+/// event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")
@@ -189,7 +199,9 @@ pub(crate) async fn touch_session<'e>(
          + idle_timeout_seconds * interval '1 second', absolute_expires_at) \
          WHERE tenant_id = $1 AND internal_ref = $2 AND revoked_at IS NULL \
          AND idle_expires_at > statement_timestamp() \
-         AND absolute_expires_at > statement_timestamp() RETURNING ",
+         AND absolute_expires_at > statement_timestamp() AND ",
+        live_authentication!(),
+        " RETURNING ",
         session_columns!()
     ))
     .bind(tenant_id)

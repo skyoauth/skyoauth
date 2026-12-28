@@ -138,8 +138,11 @@ pub async fn get_browser_flow_binding<'e>(
 /// conditional `UPDATE` by the database's clock: the binding must match,
 /// be unconsumed and unexpired. `None` for a binding that is missing, of
 /// another tenant, kind or origin, consumed or expired; of two racing calls
-/// one gets the binding and the other `None`. No authorization and no audit
-/// event.
+/// one gets the binding and the other `None`. That holds under `READ
+/// COMMITTED`, PostgreSQL's default; in a caller transaction at `REPEATABLE
+/// READ` or `SERIALIZABLE` the loser may instead fail with `40001`,
+/// [`RegistryError::Retry`], which is a deny too until the whole transaction
+/// is retried. No authorization and no audit event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")
@@ -265,8 +268,11 @@ pub async fn get_oidc_transaction<'e>(
 /// Of two racing calls for one transaction one gets it and the other
 /// `None`. Two transactions of one binding racing each other consume at
 /// most one binding: the call that loses the binding returns `None`, its
-/// transaction consumed all the same (fail closed). No authorization and no
-/// audit event.
+/// transaction consumed all the same (fail closed). These hold under `READ
+/// COMMITTED`, PostgreSQL's default; in a caller transaction at `REPEATABLE
+/// READ` or `SERIALIZABLE` the loser may instead fail with `40001`,
+/// [`RegistryError::Retry`], which is a deny too until the whole transaction
+/// is retried. No authorization and no audit event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")
