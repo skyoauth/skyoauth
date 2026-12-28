@@ -387,6 +387,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 02:03: #570 merged (2c72c88): T13.3 dry-run done (TEST binary tests PR pending). CODING on slice 4 'blocked'.
 - 12-28 03:35: slice 4 on claude/algorithm-policy-blocked (5f5a47e, no PR). Lead: last-security_admin guard must ignore blocked-key-only admins (close in slice). TEST writing the protected A65 edits on a side branch for sign-off. #571 fix (e62ceea) signed, awaiting CI.
 - 12-28 03:45: #571 merged (c7d293f): T13.3 complete incl. tests. TEST's slice-4 updates signed (edd5bf5); CODING merges them + admin guard, then opens slice-4 PR.
+- 12-28 06:05: #572 (slice 4) reviewed and fixed (head 2905535), blocked only by a recovery_offline secret-scan flake (pair c all-zero seed matches signature padding). TEST fixes in own PR; then CODING merges main into #572.
 
 ## Environment facts
 
