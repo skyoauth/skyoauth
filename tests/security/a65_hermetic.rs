@@ -2,10 +2,11 @@
 //! policy (`docs/proposals/signature-algorithm-policy.md`) that need no
 //! database, run on x86_64 and on aarch64 by the `scenarios-hermetic` job.
 //! Expected: the setting `SKYOAUTH_SIGNATURE_ALGORITHMS` names each of the
-//! six keys in one of three states, every key `allowed` when it is unset
+//! six keys in one of four states, every key `allowed` when it is unset
 //! or empty; a malformed or nothing-usable setting refuses the start before
 //! any connection, naming the variable and never the value; only a move out
-//! of `refused` is a widening, whose acknowledgement is
+//! of `refused` to `flagged` or `allowed`, or out of `blocked` to any
+//! state, is a widening, whose acknowledgement is
 //! `<event>;<from>;<to>`; a stored text that is not canonical is no policy;
 //! an RSA key is `rsa2048` at exactly 2048 bits and `rsa` above, by its
 //! modulus, on upload and stored; a refused key gets the typed error of
@@ -69,8 +70,8 @@ use super::rsa_fixture::rsa;
 /// section 3, "The row": so `rsa` before `rsa2048`).
 const KEYS: [&str; 6] = ["ed25519", "p256", "p384", "p521", "rsa", "rsa2048"];
 
-/// The three states the service parses (U2); `blocked` is reserved.
-const STATES: [&str; 3] = ["allowed", "flagged", "refused"];
+/// The four states the service parses (U2; `blocked`, slice 4).
+const STATES: [&str; 4] = ["allowed", "flagged", "refused", "blocked"];
 
 /// The canonical text of `states`, one per key of [`KEYS`].
 fn canonical(states: [&str; 6]) -> String {
@@ -160,7 +161,7 @@ fn refused_setting(value: OsString) -> ConfigError {
 // The setting
 
 /// Unset and empty are every key `allowed`, the column's `DEFAULT` text;
-/// each of the six keys alone in each of the three states is read as that
+/// each of the six keys alone in each of the four states is read as that
 /// state with every other key `allowed`; a setting naming every key, in any
 /// order, is the policy whose canonical text lists them byte-wise.
 #[test]
@@ -206,7 +207,7 @@ fn a65_pos_each_key_takes_each_state_and_unset_or_empty_is_every_key_allowed() {
     );
 }
 
-/// An unknown key or state (`blocked`, reserved, included), a repeated
+/// An unknown key or state (`block`, a near miss, included), a repeated
 /// key, an empty entry, a key with no state or two, white space, another
 /// case, another separator and a value that is not UTF-8 are each refused
 /// by the start's read, before any connection, with an error that names
@@ -227,7 +228,7 @@ fn a65_neg_a_malformed_setting_is_refused_naming_only_the_variable() {
         ("rsa4096=refused", UnknownKey),
         ("ed448=flagged", UnknownKey),
         ("p256=flagged,x25519=refused", UnknownKey),
-        ("p256=blocked", UnknownState),
+        ("p256=block", UnknownState),
         ("p256=warn", UnknownState),
         ("rsa=deny", UnknownState),
         ("p256=flagged,p256=flagged", RepeatedKey),
@@ -291,6 +292,12 @@ fn a65_neg_a_malformed_setting_is_refused_naming_only_the_variable() {
 fn a65_neg_refusing_ed25519_and_p256_or_every_key_leaves_nothing_usable() {
     for (value, reason) in [
         ("ed25519=refused,p256=refused", NothingUsable::Identities),
+        ("ed25519=blocked,p256=blocked", NothingUsable::Identities),
+        ("ed25519=refused,p256=blocked", NothingUsable::Identities),
+        (
+            "ed25519=blocked,p256=blocked,p384=blocked,p521=blocked,rsa=blocked,rsa2048=blocked",
+            NothingUsable::Everything,
+        ),
         ("p256=refused,ed25519=refused", NothingUsable::Identities),
         (
             "ed25519=refused,p256=refused,p384=flagged,p521=allowed,rsa=flagged",
@@ -370,6 +377,18 @@ fn a65_neg_a_move_out_of_refused_flagged_included_widens_exactly_that_key() {
             );
         }
     }
+    // Out of `blocked`, `refused` included; into it is no widening.
+    for name in KEYS {
+        let from = setting(&format!("{name}=blocked"));
+        for to in ["allowed", "flagged", "refused"] {
+            let configured = setting(&format!("{name}={to}"));
+            assert_eq!(
+                configured.widened_keys(&from),
+                [key(name)],
+                "{name}: blocked to {to}"
+            );
+        }
+    }
     let from = setting("rsa=refused,p256=refused,p384=flagged");
     let to = setting("p384=refused,rsa=flagged,ed25519=flagged");
     assert_eq!(
@@ -387,7 +406,8 @@ fn a65_pos_flagged_to_allowed_and_every_narrowing_widen_nothing() {
     for name in KEYS {
         for from in STATES {
             for to in STATES {
-                if from == "refused" && to != "refused" {
+                let leaves_refused = from == "refused" && matches!(to, "allowed" | "flagged");
+                if leaves_refused || (from == "blocked" && to != "blocked") {
                     continue;
                 }
                 let configured = setting(&format!("{name}={to}"));
@@ -462,15 +482,15 @@ fn a65_pos_the_acknowledgement_is_the_event_or_initial_then_both_canonical_texts
 
 /// A stored text the reader cannot take as the canonical one is no policy
 /// (fail closed), never every key `allowed`: a setting-style partial text,
-/// a key out of order, missing or repeated, the reserved `blocked`, another
+/// a key out of order, missing or repeated, an unknown state, another
 /// case, white space, an empty entry and the empty text. The control: the
-/// canonical text of each of the 729 policies is read back as that policy.
+/// canonical text of each of the 4096 policies is read back as that policy.
 #[test]
 fn a65_neg_a_stored_text_that_is_not_canonical_reads_as_no_policy() {
     let mut count = 0;
-    for index in 0..3_usize.pow(6) {
+    for index in 0..4_usize.pow(6) {
         let states: [&str; 6] =
-            std::array::from_fn(|k| STATES[index / 3_usize.pow(5 - k as u32) % 3]);
+            std::array::from_fn(|k| STATES[index / 4_usize.pow(5 - k as u32) % 4]);
         let text = canonical(states);
         let policy =
             AlgorithmPolicy::parse_canonical(&text).unwrap_or_else(|err| panic!("{text}: {err}"));
@@ -479,7 +499,7 @@ fn a65_neg_a_stored_text_that_is_not_canonical_reads_as_no_policy() {
         }
         count += 1;
     }
-    assert_eq!(count, 729);
+    assert_eq!(count, 4096);
     let default = canonical(["allowed"; 6]);
     let mut not_canonical = vec![
         String::new(),
@@ -494,7 +514,7 @@ fn a65_neg_a_stored_text_that_is_not_canonical_reads_as_no_policy() {
         format!(",{default}"),
         format!(" {default}"),
         format!("{default}\n"),
-        default.replace("p256=allowed", "p256=blocked"),
+        default.replace("p256=allowed", "p256=block"),
         default.replace("p256=allowed", "P256=allowed"),
         default.replace("p256=allowed", "p256=Allowed"),
         default.replace(',', ", "),
