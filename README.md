@@ -394,6 +394,12 @@ The policy row mirrors them, and a change takes effect at the next start:
   algorithm (the recovery key itself is outside the policy). The restore
   revokes every operator credential and enrolls the replacement as an
   instance `security_admin`.
+- Online, an operator disable, credential revocation or role binding
+  disable (and its dry run) that would leave no `security_admin` with an
+  enabled credential on a key that is not blocked is refused (409
+  `conflict`), so only a start can cause that lockout. When every
+  `security_admin` is already on a blocked key, such a write is not
+  refused.
 - A `flagged` key is accepted. An applied write that takes one into use,
   other than bootstrap, also appends a `<entity>.use_flagged_algorithm`
   audit event, and each start logs one WARN `signature_algorithm.flagged`

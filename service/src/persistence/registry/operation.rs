@@ -713,6 +713,21 @@ pub(crate) async fn share_available_signature_algorithm_policy(
     Ok(text.and_then(|text| AlgorithmPolicy::parse_canonical(&text).ok()))
 }
 
+/// [`share_available_signature_algorithm_policy`] without a lock, as of the
+/// statement: the narrowing operator writes' read of the `blocked` keys
+/// (slice 4), taken before their write, where a `FOR SHARE` would be held
+/// across the target's update against a toggle approve's later
+/// `FOR NO KEY UPDATE` of the row. `None` without the row or with a text
+/// that is not canonical.
+pub(crate) async fn get_available_signature_algorithm_policy(
+    executor: impl PgExecutor<'_>,
+) -> Result<Option<AlgorithmPolicy>, RegistryError> {
+    let text: Option<String> = sqlx::query_scalar(READ_ALGORITHM_POLICY)
+        .fetch_optional(executor)
+        .await?;
+    Ok(text.and_then(|text| AlgorithmPolicy::parse_canonical(&text).ok()))
+}
+
 /// The stored `key_algorithm` of the operator credential `credential_id`
 /// with the policy row's stored `signature_algorithm_policy` (`NULL`
 /// without the row), in one snapshot and without a lock on the policy row.

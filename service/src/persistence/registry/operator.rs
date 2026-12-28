@@ -245,7 +245,11 @@
 //! [`lock_active_security_admin`] answers whether any operator can still
 //! pass an instance `security_admin` request of [`authorize_operator`]: an
 //! enabled identity with an enabled, unrevoked credential and an enabled
-//! `security_admin` binding with no tenant. The narrowing writes of
+//! `security_admin` binding with no tenant, and, since slice 4 of the
+//! signature algorithm policy (the lead's ruling, 2026-12-28), a
+//! credential whose key algorithm the policy does not mark `blocked` (the
+//! caller passes the blocked keys; [`usable_security_admin_exists`] is the
+//! same count without a lock). The narrowing writes of
 //! [`crate::admin::operator`] ask it after their write, in their savepoint,
 //! and refuse a write that leaves none (the user, 2026-12-04). On a hit it
 //! locks that operator's identity, credential and binding `FOR SHARE`, in
@@ -860,19 +864,32 @@ macro_rules! active_security_admin {
 }
 
 /// [`lock_active_security_admin`]'s look: one active instance
-/// `security_admin`, the credential `$1` first, then by ID byte-wise.
+/// `security_admin` whose credential's key algorithm is not among `$2`
+/// (the policy's blocked keys), the credential `$1` first, then by ID
+/// byte-wise.
 const FIND_ACTIVE_SECURITY_ADMIN: &str = concat!(
     "SELECT i.id AS admin_id, c.id AS credential_id, b.id AS binding_id, b.role ",
     active_security_admin!(),
+    " AND NOT (c.key_algorithm = ANY ($2::text[]))",
     " ORDER BY c.id = $1 DESC, i.id COLLATE \"C\", c.id COLLATE \"C\", b.id COLLATE \"C\" LIMIT 1"
 );
 
 /// [`lock_active_security_admin`]'s repeat on the three rows it locked:
-/// `$1` the identity, `$2` the credential, `$3` the binding.
+/// `$1` the identity, `$2` the credential, `$3` the binding, `$4` the
+/// blocked keys.
 const IS_ACTIVE_SECURITY_ADMIN: &str = concat!(
     "SELECT EXISTS (SELECT ",
     active_security_admin!(),
+    " AND NOT (c.key_algorithm = ANY ($4::text[]))",
     " AND i.id = $1 AND c.id = $2 AND b.id = $3)"
+);
+
+/// [`usable_security_admin_exists`]: whether any active instance
+/// `security_admin` has a credential whose key algorithm is not among `$1`.
+const USABLE_SECURITY_ADMIN_EXISTS: &str = concat!(
+    "SELECT EXISTS (SELECT ",
+    active_security_admin!(),
+    " AND NOT (c.key_algorithm = ANY ($1::text[])))"
 );
 
 /// [`disable_enabled_admin_identity`]: a status compare-and-set, `$1` the
@@ -1387,15 +1404,21 @@ pub async fn authorize_operator_locked(
 /// and checks them again; if they changed meanwhile, looks again, with what
 /// that change committed (see the module documentation, "Active instance
 /// `security_admin`"). The credential `preferred_credential_id` (the
-/// requester's) is looked at first. `false` when none is left; the locks of
-/// a hit hold until the transaction ends.
+/// requester's) is looked at first. A credential whose key algorithm is in
+/// `blocked` (the names of the signature algorithm policy's `blocked`
+/// keys, which are the stored `key_algorithm` values) does not count: its
+/// operator cannot sign in (`docs/proposals/signature-algorithm-policy.md`,
+/// slice 4). `false` when none is left; the locks of a hit hold until the
+/// transaction ends.
 pub(crate) async fn lock_active_security_admin(
     transaction: &mut Transaction<'_, Postgres>,
     preferred_credential_id: &str,
+    blocked: &[&'static str],
 ) -> Result<bool, RegistryError> {
     loop {
         let found: Option<AuthorizedOperator> = sqlx::query_as(FIND_ACTIVE_SECURITY_ADMIN)
             .bind(preferred_credential_id)
+            .bind(blocked)
             .fetch_optional(&mut **transaction)
             .await?;
         let Some(found) = found else {
@@ -1415,12 +1438,28 @@ pub(crate) async fn lock_active_security_admin(
             .bind(&found.admin_id)
             .bind(&found.credential_id)
             .bind(&found.binding_id)
+            .bind(blocked)
             .fetch_one(&mut **transaction)
             .await?;
         if active {
             return Ok(true);
         }
     }
+}
+
+/// Whether an active instance `security_admin` whose credential's key
+/// algorithm is not in `blocked` exists, as [`lock_active_security_admin`]
+/// would count it, without a lock: a point in time, which the narrowing
+/// writes read before their write to tell whether they could remove the
+/// last one.
+pub(crate) async fn usable_security_admin_exists(
+    executor: impl PgExecutor<'_>,
+    blocked: &[&'static str],
+) -> Result<bool, RegistryError> {
+    Ok(sqlx::query_scalar(USABLE_SECURITY_ADMIN_EXISTS)
+        .bind(blocked)
+        .fetch_one(executor)
+        .await?)
 }
 
 #[cfg(test)]
@@ -1702,17 +1741,27 @@ mod tests {
         let select = "SELECT i.id AS admin_id, c.id AS credential_id, b.id AS binding_id, b.role ";
         let active = format!("{select}{}", active_security_admin!());
         assert_eq!(words(&active), words(&expected));
+        // Usable: the active ones whose credential's key is not blocked.
         assert_eq!(
             words(FIND_ACTIVE_SECURITY_ADMIN),
             words(&format!(
-                "{active} ORDER BY c.id = $1 DESC, i.id COLLATE \"C\", c.id COLLATE \"C\", \
+                "{active} AND NOT (c.key_algorithm = ANY ($2::text[])) \
+                 ORDER BY c.id = $1 DESC, i.id COLLATE \"C\", c.id COLLATE \"C\", \
                  b.id COLLATE \"C\" LIMIT 1"
             ))
         );
         assert_eq!(
             words(IS_ACTIVE_SECURITY_ADMIN),
             words(&format!(
-                "SELECT EXISTS (SELECT {} AND i.id = $1 AND c.id = $2 AND b.id = $3)",
+                "SELECT EXISTS (SELECT {} AND NOT (c.key_algorithm = ANY ($4::text[])) \
+                 AND i.id = $1 AND c.id = $2 AND b.id = $3)",
+                active_security_admin!()
+            ))
+        );
+        assert_eq!(
+            words(USABLE_SECURITY_ADMIN_EXISTS),
+            words(&format!(
+                "SELECT EXISTS (SELECT {} AND NOT (c.key_algorithm = ANY ($1::text[])))",
                 active_security_admin!()
             ))
         );

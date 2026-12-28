@@ -142,6 +142,22 @@ async fn migrated() -> (TestDb, PgPool) {
     (db, pool)
 }
 
+/// [`migrated`] with the policy row as bootstrap writes it (every key
+/// `allowed`, the gate on): a narrowing write reads its signature algorithm
+/// policy.
+async fn migrated_with_policy() -> (TestDb, PgPool) {
+    let (db, pool) = migrated().await;
+    sqlx::query(
+        "INSERT INTO instance_security_policy \
+           (instance_id, widening_second_approver, single_actor_mode) VALUES ($1, true, false)",
+    )
+    .bind(INSTANCE_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+    (db, pool)
+}
+
 /// The operator `admin`, enabled, with the credential `crd_<admin>` of
 /// `key` and the binding `rb_<admin>_<index>` per entry of `bindings`, each
 /// `enabled` or not.
@@ -1058,7 +1074,9 @@ async fn the_gate_covers_the_widening_writes_only() {
 
 /// Before bootstrap there is no policy row: a gated write by an instance
 /// `security_admin` is `PolicyUnavailable`, writing nothing and taking no
-/// ID; a narrowing write takes no policy row.
+/// ID; so is each narrowing write, whose last-admin check reads the
+/// signature algorithm policy's `blocked` keys (slice 4), before its
+/// target is read.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_gated_operator_write_needs_the_policy_row() {
@@ -1073,6 +1091,28 @@ async fn a_gated_operator_write_needs_the_policy_row() {
     for write in GATED {
         refused(run(&pool, &ids, write, KEY_SEC).await, "PolicyUnavailable");
     }
+    let sec = request(KEY_SEC, &ids);
+    refused(
+        committed(&pool, async |tx| {
+            admin::disable_operator(tx, &sec, "adm_target").await
+        })
+        .await,
+        "PolicyUnavailable",
+    );
+    refused(
+        committed(&pool, async |tx| {
+            admin::revoke_operator_credential(tx, &sec, "crd_adm_target").await
+        })
+        .await,
+        "PolicyUnavailable",
+    );
+    refused(
+        committed(&pool, async |tx| {
+            admin::disable_role_binding(tx, &sec, "rb_adm_target_0", 1).await
+        })
+        .await,
+        "PolicyUnavailable",
+    );
     assert_eq!(snapshot(&pool).await, before);
     no_id_taken(&ids, 25);
     db.drop([pool]).await;
@@ -1396,7 +1436,7 @@ async fn until_lock_waits(probe: &PgPool, count: i64) {
 async fn a_self_narrowing_write_waits_for_the_one_whose_check_counts_it() {
     let mut wrong = Vec::new();
     for (kind, name) in SELF_NARROWING.into_iter().enumerate() {
-        let (db, pool) = migrated().await;
+        let (db, pool) = migrated_with_policy().await;
         let probe = db.pool().await;
         operator(&pool, "adm_a", "key_a", &[(SEC, None)], true).await;
         operator(&pool, "adm_b", "key_b", &[(SEC, None)], true).await;
@@ -1454,7 +1494,7 @@ async fn a_self_narrowing_write_waits_for_the_one_whose_check_counts_it() {
 async fn a_last_admin_check_looks_again_when_its_find_changed() {
     let mut wrong = Vec::new();
     for (kind, name) in SELF_NARROWING.into_iter().enumerate() {
-        let (db, pool) = migrated().await;
+        let (db, pool) = migrated_with_policy().await;
         let probe = db.pool().await;
         for (admin, key) in [
             ("adm_1x", "key_1x"),
@@ -2406,6 +2446,212 @@ async fn gates_an_operator_key(refusing_state: AlgorithmState) {
         )]
     );
     drop(guard);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An instance `security_admin` `admin` whose one credential
+/// `crd_<admin>`, of the public identity `key`, is on `p256`, with the
+/// binding `rb_<admin>_0` (plain SQL: the test credentials of
+/// `registry::test_support` are `ed25519`).
+async fn p256_security_admin(pool: &PgPool, admin: &str, key: &str) {
+    registry::test_support::create_admin_identity(
+        pool,
+        &NewAdminIdentity {
+            id: admin.into(),
+            status: Status::Enabled,
+            created_at: at(0),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+         VALUES ($1, $2, $3, 'p256', 'deployment/operator-ca', 'enabled')",
+    )
+    .bind(format!("crd_{admin}"))
+    .bind(admin)
+    .bind(key)
+    .execute(pool)
+    .await
+    .unwrap();
+    binding(pool, &format!("rb_{admin}_0"), admin, (SEC, None), true).await;
+}
+
+/// The policy with `ed25519` in `state` and every other key `allowed`.
+fn ed25519_in(state: AlgorithmState) -> AlgorithmPolicy {
+    AlgorithmPolicy::default().with(PolicyKey::Ed25519, state)
+}
+
+/// The self-narrowing write `kind` of [`SELF_NARROWING`] by `request`, the
+/// operator `admin`'s.
+async fn narrow_self(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    admin: &str,
+    kind: usize,
+) -> Result<(), AdminWriteError> {
+    match kind {
+        0 => admin::disable_operator(transaction, request, admin)
+            .await
+            .map(drop),
+        1 => admin::revoke_operator_credential(transaction, request, &format!("crd_{admin}"))
+            .await
+            .map(drop),
+        2 => admin::disable_role_binding(transaction, request, &format!("rb_{admin}_0"), 1)
+            .await
+            .map(drop),
+        _ => unreachable!("kind {kind}"),
+    }
+}
+
+/// The lead's ruling of 2026-12-28 on slice 4: the last-admin check counts
+/// only a `security_admin` whose credential's key is not `blocked`, since
+/// an operator on a blocked key cannot sign in. With `ed25519` blocked, the
+/// bootstrap operator `adm_first` (`ed25519`) does not count, so the
+/// `p256` `security_admin` `adm_p` can neither disable itself, revoke its
+/// credential nor disable its binding: `LastSecurityAdmin` each, nothing
+/// written and no ID taken. Under `refused`, which refuses new use only,
+/// `adm_first` counts and each of the three applies (rolled back). Every
+/// narrowing write of `adm_first`, already unusable, applies.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_narrowing_write_counts_no_security_admin_on_a_blocked_key() {
+    let (db, pool) = bootstrapped().await;
+    p256_security_admin(&pool, "adm_p", "key_p").await;
+    set_algorithms(&pool, ed25519_in(AlgorithmState::Refused)).await;
+    let ids = SequentialIds::with_seed(61);
+    let p = request("key_p", &ids);
+    for (kind, name) in SELF_NARROWING.into_iter().enumerate() {
+        let mut transaction = pool.begin().await.unwrap();
+        narrow_self(&mut transaction, &p, "adm_p", kind)
+            .await
+            .unwrap_or_else(|err| panic!("{name} under refused: {err:?}"));
+        transaction.rollback().await.unwrap();
+    }
+
+    set_algorithms(&pool, ed25519_in(AlgorithmState::Blocked)).await;
+    let ids = SequentialIds::with_seed(62);
+    let p = request("key_p", &ids);
+    let before = snapshot(&pool).await;
+    for kind in 0..SELF_NARROWING.len() {
+        refused(
+            committed(&pool, async |tx| narrow_self(tx, &p, "adm_p", kind).await).await,
+            "LastSecurityAdmin",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    no_id_taken(&ids, 62);
+
+    // `adm_first` is no one to keep: narrowing it applies.
+    committed(&pool, async |tx| {
+        admin::disable_role_binding(tx, &p, "rb_first", 1).await
+    })
+    .await
+    .unwrap();
+    committed(&pool, async |tx| {
+        admin::revoke_operator_credential(tx, &p, "crd_first").await
+    })
+    .await
+    .unwrap();
+    committed(&pool, async |tx| {
+        admin::disable_operator(tx, &p, "adm_first").await
+    })
+    .await
+    .unwrap();
+    assert_eq!(active_security_admins(&pool).await, 1);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The same ruling: when no `security_admin` is usable already (every one
+/// on a blocked key, as a policy blocked at start may leave it), a
+/// narrowing write removes no usable one, so the check passes: an unrelated
+/// write (an instance `auditor`'s disable) and the last active, unusable
+/// `security_admin`'s own binding disable both apply. Through the library
+/// only: the admin API refuses a requester on a blocked key with 401.
+/// Before the ruling the second was `LastSecurityAdmin`.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_narrowing_write_with_no_usable_security_admin_left_is_not_refused() {
+    let (db, pool) = bootstrapped().await;
+    inactive_operators(&pool).await;
+    set_algorithms(&pool, ed25519_in(AlgorithmState::Blocked)).await;
+    assert_eq!(active_security_admins(&pool).await, 1);
+    let ids = SequentialIds::with_seed(63);
+    let first = request(KEY_FIRST, &ids);
+    committed(&pool, async |tx| {
+        admin::disable_operator(tx, &first, "adm_aud_i").await
+    })
+    .await
+    .unwrap();
+    committed(&pool, async |tx| {
+        admin::disable_role_binding(tx, &first, "rb_first", 1).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(active_security_admins(&pool).await, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The check locks the usable `security_admin` it counts on, not one on a
+/// blocked key: with `ed25519` blocked and two `p256` `security_admin`s,
+/// `adm_pa`'s disable of its own binding, open, holds `adm_pb`'s rows (not
+/// `adm_first`'s, first by ID but blocked) `FOR SHARE`, so a write to
+/// `adm_pb`'s binding waits (here: a probe's lock timeout) while
+/// `adm_first`'s is free; once `adm_pa` commits, `adm_pb`'s disable of its
+/// own binding is `LastSecurityAdmin`, and one usable `security_admin` is
+/// left.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_last_admin_check_locks_a_security_admin_whose_key_is_not_blocked() {
+    let (db, pool) = bootstrapped().await;
+    p256_security_admin(&pool, "adm_pa", "key_pa").await;
+    p256_security_admin(&pool, "adm_pb", "key_pb").await;
+    set_algorithms(&pool, ed25519_in(AlgorithmState::Blocked)).await;
+    let ids = SequentialIds::with_seed(64);
+    let mut tx1 = pool.begin().await.unwrap();
+    admin::disable_role_binding(&mut tx1, &request("key_pa", &ids), "rb_adm_pa_0", 1)
+        .await
+        .unwrap();
+    // Probes of the rows the open check holds: `adm_pb`'s binding is
+    // locked (a `FOR UPDATE` times out), `adm_first`'s is not.
+    for (binding, locked) in [("rb_adm_pb_0", true), ("rb_first", false)] {
+        let mut probe = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '200ms'")
+            .execute(&mut *probe)
+            .await
+            .unwrap();
+        let result = sqlx::query("SELECT FROM admin_role_binding WHERE id = $1 FOR UPDATE")
+            .bind(binding)
+            .execute(&mut *probe)
+            .await;
+        match (locked, result) {
+            (true, Err(err)) => assert!(format!("{err:?}").contains("55P03"), "{err:?}"),
+            (false, Ok(_)) => {}
+            (_, other) => panic!("{binding}: {other:?}"),
+        }
+        probe.rollback().await.unwrap();
+    }
+    let pb = request("key_pb", &ids);
+    tx1.commit().await.unwrap();
+    refused(
+        committed(&pool, async |tx| {
+            admin::disable_role_binding(tx, &pb, "rb_adm_pb_0", 1).await
+        })
+        .await,
+        "LastSecurityAdmin",
+    );
+    let usable: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_role_binding \
+         WHERE role = 'security_admin' AND status = 'enabled' AND admin_id LIKE 'adm_p%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(usable, 1);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

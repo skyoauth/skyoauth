@@ -1193,7 +1193,21 @@ requester's credential is read against the row: a `blocked` key is
 order and the toggle's later `FOR NO KEY UPDATE`. A policy that cannot
 be read there is `ApprovalError::PolicyUnavailable` (503
 `auth_unavailable`), returned after the operation row's checks, so a
-mismatched echo stays `EchoMismatch` as A65 pins. The start WARN counts
+mismatched echo stays `EchoMismatch` as A65 pins. The last-admin check
+of the narrowing operator writes (identity disable, credential
+revocation, role binding disable, and their dry runs; none is gated, so
+no approve repeats it) counts only a `security_admin` whose credential's
+key is not `blocked` (the lead's ruling, 2026-12-28): the write reads the
+policy row without a lock before its write (the startup mirror is its
+only writer of the column, and a block it commits meanwhile leaves what a
+mirror alone may leave; a lock there would be held across the target's
+update against a toggle approve's later `FOR NO KEY UPDATE`), an
+unreadable or missing row being `PolicyUnavailable` (503
+`auth_unavailable`), and whether a usable one exists; after the write
+the locked check runs with the blocked keys left out, and refuses with
+`LastSecurityAdmin` (409 `conflict`) only if a usable one existed
+before, so a write when none is usable, as a start may leave it, is not
+refused. The start WARN counts
 run when a key is flagged or blocked, and each blocked key gets one WARN
 `signature_algorithm.blocked` (surface `start`) with its enabled keyset
 versions, operator credentials and checkers. Not built: the handshake

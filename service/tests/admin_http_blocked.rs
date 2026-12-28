@@ -16,7 +16,9 @@
 //! whose requester's credential is on a key blocked since the request is
 //! refused as one whose requester's credential was disabled (409
 //! `conflict`, nothing written, still pending), and applies once the key is
-//! no longer blocked. The write and dry run routes are in
+//! no longer blocked. The last-admin check of the narrowing operator
+//! writes and their dry runs counts no `security_admin` on a blocked key
+//! (the lead's ruling, 2026-12-28). The write and dry run routes are in
 //! `admin_http_writes.rs`
 //! (`a_blocked_credential_is_401_on_every_write_and_dry_run_route`).
 //!
@@ -613,5 +615,98 @@ async fn an_operation_whose_requester_is_blocked_since_is_not_approved() {
         String::from_utf8_lossy(&applied.body)
     );
     assert_eq!(applied.json()["object"]["widening_second_approver"], false);
+    db.drop([pool]).await;
+}
+
+/// The operator rows, as text: what a narrowing write changes.
+async fn operator_rows(pool: &PgPool) -> Vec<String> {
+    let mut rows = Vec::new();
+    for statement in [
+        "SELECT id || ':' || status FROM admin_identity ORDER BY id",
+        "SELECT id || ':' || status || ':' || (revoked_at IS NULL) \
+         FROM admin_credential ORDER BY id",
+        "SELECT id || ':' || status || ':' || revision FROM admin_role_binding ORDER BY id",
+    ] {
+        let texts: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
+        rows.extend(texts);
+    }
+    rows
+}
+
+/// The lead's ruling of 2026-12-28: the last-admin check counts only a
+/// `security_admin` whose credential's key is not `blocked`. With
+/// `ed25519` blocked, `adm_sec_p256` is the one usable `security_admin`
+/// (`adm_sec_ed` is on `ed25519`, `adm_off_p256`'s credential is
+/// disabled): its own identity disable, credential revocation and binding
+/// disable, each as a write and as a dry run, are 409 `conflict`, nothing
+/// written. Under `refused` the dry runs apply (rolled back): `adm_sec_ed`
+/// counts. Narrowing `adm_sec_ed`, already unusable, applies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_narrowing_write_keeps_a_security_admin_whose_key_is_not_blocked() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let own = [
+        (
+            "/admin/v1/operators/adm_sec_p256",
+            r#"{"status":"disabled"}"#,
+        ),
+        (
+            "/admin/v1/operators/adm_sec_p256/credentials/crd_adm_sec_p256",
+            r#"{"status":"disabled"}"#,
+        ),
+        (
+            "/admin/v1/operator-roles/rb_adm_sec_p256",
+            r#"{"status":"disabled","expected_revision":1}"#,
+        ),
+    ];
+    let dry = |uri: &str| uri.replacen("/admin/v1/", "/admin/v1/dry-run/", 1);
+    let patch = |uri: String, body: &'static str| {
+        let router = router.clone();
+        async move {
+            send(
+                &router,
+                KEY_SEC_P256,
+                Some(&[ANCHOR]),
+                Method::PATCH,
+                &uri,
+                body,
+            )
+            .await
+        }
+    };
+
+    set_algorithms(&pool, &policy("refused", "allowed")).await;
+    for (uri, body) in own {
+        let answer = patch(dry(uri), body).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+
+    set_algorithms(&pool, &policy("blocked", "allowed")).await;
+    let before = (snapshot(&pool).await, operator_rows(&pool).await);
+    for (uri, body) in own {
+        for uri in [dry(uri), uri.to_owned()] {
+            let answer = patch(uri.clone(), body).await;
+            assert_error(&answer, StatusCode::CONFLICT, "conflict");
+        }
+    }
+    assert_eq!((snapshot(&pool).await, operator_rows(&pool).await), before);
+
+    let answer = patch(
+        "/admin/v1/operators/adm_sec_ed".to_owned(),
+        r#"{"status":"disabled"}"#,
+    )
+    .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
     db.drop([pool]).await;
 }

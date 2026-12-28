@@ -124,7 +124,22 @@
 //! accepts for an instance `security_admin` request: an enabled identity,
 //! one of its credentials enabled and unrevoked, and its enabled
 //! `security_admin` binding with no tenant (the crate-private
-//! `registry::lock_active_security_admin`). The check runs after the write, in its
+//! `registry::lock_active_security_admin`), and only a credential whose key
+//! algorithm the signature algorithm policy does not mark `blocked`, since
+//! an operator on a blocked key cannot sign in (slice 4; the lead's ruling,
+//! 2026-12-28): a write that would leave only operators on blocked keys is
+//! refused too. Before the write, the write reads the policy row without a
+//! lock (a policy that cannot be read, or no row, is
+//! [`AdminWriteError::PolicyUnavailable`] before the write) and whether a
+//! usable `security_admin` exists. When none does (every one is on a
+//! blocked key already, as a policy blocked at start can leave it), the
+//! write cannot remove the last one and the check passes, so an unrelated
+//! write, or one that narrows an operator already unusable, is not
+//! refused. The policy row is not locked: only the startup mirror writes
+//! its algorithm policy, and a mirror that blocks a key between this read
+//! and the commit leaves the state a mirror alone may leave (blocking the
+//! only `security_admin`'s key is allowed; the restore is the way out). The
+//! check runs after the write, in its
 //! savepoint, and locks the operator it finds `FOR SHARE` until the
 //! transaction ends, so two concurrent writes cannot each remove what the
 //! other counted on (see the registry's "Active instance `security_admin`";
@@ -250,7 +265,9 @@
 //! rows `FOR SHARE` (the `0005` order); for a gated write the policy row
 //! `FOR SHARE` (an enrollment or a rotation reads its signature algorithm
 //! policy from the row it holds); for a tenant binding create or enable the
-//! tenant row `FOR SHARE`; the write, whose creates and binding update take the
+//! tenant row `FOR SHARE`; for a narrowing write the policy row's
+//! algorithm policy and the usable `security_admin` count, both without a
+//! lock; the write, whose creates and binding update take the
 //! `recovery_state` row `FOR SHARE` (the registry's "Writes and a
 //! restoration") and whose updates lock their row; for a narrowing write
 //! the active `security_admin` it finds, `FOR SHARE`; then the audit head,
@@ -297,6 +314,7 @@ use super::{
     widening_mode,
 };
 use crate::algorithm_enforcement::{ADMIN_CREDENTIAL_FLAGGED, warn_flagged};
+use crate::algorithm_policy::{AlgorithmState, PolicyKey};
 use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan};
@@ -518,14 +536,58 @@ fn warn_flagged_pending(credential_id: &str, (algorithm, flagged): KeyPolicy) {
     }
 }
 
-/// After a narrowing write: an active instance `security_admin` is left,
-/// locked until the transaction ends, the requester's credential looked at
-/// first; otherwise [`AdminWriteError::LastSecurityAdmin`].
+/// What a narrowing write reads before its write for the last-admin check
+/// ([`last_admin_check`], then [`require_security_admin_left`]).
+struct LastAdminCheck {
+    /// The names of the signature algorithm policy's `blocked` keys.
+    blocked: Vec<&'static str>,
+    /// Whether a usable instance `security_admin` existed before the write.
+    usable_before: bool,
+}
+
+/// Before a narrowing write: the signature algorithm policy's `blocked`
+/// keys, read without a lock (a policy that cannot be read is
+/// [`AdminWriteError::PolicyUnavailable`], no policy at all), and whether a
+/// usable instance `security_admin` exists, one whose credential's key is
+/// not blocked (see the module docs, "The last instance
+/// `security_admin`").
+async fn last_admin_check(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<LastAdminCheck, AdminWriteError> {
+    let policy = registry::get_available_signature_algorithm_policy(&mut **transaction)
+        .await?
+        .ok_or(AdminWriteError::PolicyUnavailable)?;
+    let blocked: Vec<&'static str> = policy
+        .keys_in(AlgorithmState::Blocked)
+        .into_iter()
+        .map(PolicyKey::name)
+        .collect();
+    let usable_before =
+        registry::usable_security_admin_exists(&mut **transaction, &blocked).await?;
+    Ok(LastAdminCheck {
+        blocked,
+        usable_before,
+    })
+}
+
+/// After a narrowing write: if a usable instance `security_admin` existed
+/// before it, one is left, locked until the transaction ends, the
+/// requester's credential looked at first; otherwise
+/// [`AdminWriteError::LastSecurityAdmin`]. A write when none was usable
+/// before removes no usable one and passes.
 async fn require_security_admin_left(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
+    check: &LastAdminCheck,
 ) -> Result<(), AdminWriteError> {
-    if registry::lock_active_security_admin(transaction, &requester.credential_id).await? {
+    if !check.usable_before
+        || registry::lock_active_security_admin(
+            transaction,
+            &requester.credential_id,
+            &check.blocked,
+        )
+        .await?
+    {
         Ok(())
     } else {
         Err(AdminWriteError::LastSecurityAdmin)
@@ -846,8 +908,9 @@ pub async fn disable_operator(
 ) -> Result<Audited<AdminIdentity>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let check = last_admin_check(transaction).await?;
         let row = registry::disable_enabled_admin_identity(&mut **transaction, admin_id).await?;
-        require_security_admin_left(transaction, &requester).await?;
+        require_security_admin_left(transaction, &requester, &check).await?;
         let event = operator_event(&requester, IDENTITY_DISABLE, &row.id, None, None);
         let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
@@ -870,13 +933,14 @@ pub async fn revoke_operator_credential(
 ) -> Result<Audited<AdminCredential>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let check = last_admin_check(transaction).await?;
         let row = registry::revoke_unrevoked_admin_credential(
             &mut **transaction,
             credential_id,
             request.now,
         )
         .await?;
-        require_security_admin_left(transaction, &requester).await?;
+        require_security_admin_left(transaction, &requester, &check).await?;
         let event = operator_event(&requester, CREDENTIAL_DISABLE, &row.id, None, None);
         let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
@@ -1014,6 +1078,7 @@ pub async fn disable_role_binding(
 ) -> Result<Audited<AdminRoleBinding>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let check = last_admin_check(transaction).await?;
         let changes = AdminRoleBindingChanges {
             status: Status::Disabled,
         };
@@ -1024,7 +1089,7 @@ pub async fn disable_role_binding(
             &changes,
         )
         .await?;
-        require_security_admin_left(transaction, &requester).await?;
+        require_security_admin_left(transaction, &requester, &check).await?;
         let event = operator_event(
             &requester,
             BINDING_DISABLE,

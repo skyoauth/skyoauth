@@ -277,7 +277,14 @@ T00.8–T00.17 and Gate M0):
   and write nothing (the user, 2026-12-04). Active is what the lookup
   above accepts for an instance `security_admin` request: an enabled
   identity with an enabled, unrevoked credential and an enabled
-  `security_admin` binding with no tenant. The check locks the operator it
+  `security_admin` binding with no tenant, and a credential whose
+  `key_algorithm` the signature algorithm policy does not mark `blocked`
+  (an operator on a blocked key cannot sign in; the lead's ruling,
+  2026-12-28). The write reads the policy without a lock before its write
+  (a policy that cannot be read, or no policy row, refuses it with
+  `PolicyUnavailable`, 503 `auth_unavailable`); when no `security_admin`
+  is usable already, every one on a blocked key, the write cannot remove
+  the last one and is not refused. The check locks the operator it
   finds `FOR SHARE` until the write's transaction ends, so two concurrent
   writes cannot each remove the other's requester (one of them then waits
   and is refused, or is aborted as a deadlock and retried). Break-glass
