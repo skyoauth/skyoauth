@@ -1968,7 +1968,8 @@ fn read_action(body: &str, server: &str, action: &str) -> Result<Object, RemoteE
 // duration or a lease out of its column's range taken (either bound off by
 // one, or the other's range checked), in another form than an integer
 // taken (a fraction, an exponent, a string), or a `null` lease taken; a
-// `null` duration refused; an `action_name` the column refuses taken; any
+// `null` duration refused; a duration taken on an action that is not
+// stream-capable; an `action_name` the column refuses taken; any
 // other member `null` taken; the `id` or the `resource_server_id` not
 // compared with the one asked for.
 #[test]
@@ -2005,7 +2006,7 @@ fn an_action_is_exactly_its_shape() {
         with(&good, r#"["region"]"#, r#"["region","a b","é"]"#),
         with(&good, r#"["region"]"#, "[]"),
         with(&good, "true", "false"),
-        with(&good, capable, r#""stream_capable":false"#),
+        with(&durations("null"), capable, r#""stream_capable":false"#),
         durations("null"),
         durations("1"),
         durations("3600"),
@@ -2017,6 +2018,8 @@ fn an_action_is_exactly_its_shape() {
         assert!(read_action(&body, "rsrv_1", "act_1").is_ok(), "{body}");
     }
     for body in [
+        // A duration on an action that admits no stream.
+        with(&good, capable, r#""stream_capable":false"#),
         with(&good, capable, r#""stream_capable":null"#),
         with(&good, capable, r#""stream_capable":1"#),
         with(&good, capable, r#""stream_capable":"true""#),

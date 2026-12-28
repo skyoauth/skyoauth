@@ -83,7 +83,8 @@
 //!   `accepted_profiles` (as its `allowed_profiles`),
 //!   `required_resource_dimensions` (an array of non-empty strings),
 //!   `live_check_required` and `stream_capable` (`true` or `false`),
-//!   `max_stream_duration_seconds` (an integer of 1 to 3600, or `null`),
+//!   `max_stream_duration_seconds` (an integer of 1 to 3600, or `null`, and
+//!   `null` unless `stream_capable` is `true`),
 //!   `max_session_lease_seconds` (an integer of 1 to 15), `status` and
 //!   `revision` (an integer of at least 1). No other member is ever `null`.
 //! - A checker identity (S10b-4): `id` and `resource_server_id` (the
@@ -482,6 +483,15 @@ const ACTION: [(&str, Kind); 12] = [
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revision", Kind::Positive),
 ];
+
+/// Whether an action's members, each already of its kind ([`ACTION`]), are a
+/// row the table stores: a duration only on a stream-capable action
+/// (`resource_action_stream_duration_capable_check`).
+fn is_stored_action(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| json::member_in(members, name);
+    member("stream_capable") == Some(&Value::Bool(true))
+        || member("max_stream_duration_seconds") == Some(&Value::Null)
+}
 
 /// The checker identity object's members (`service/src/admin_http/objects.rs`,
 /// `CheckerObject`; `service/migrations/0003_resource_servers.sql`
@@ -1351,7 +1361,7 @@ impl Object {
         action: &PathValue,
     ) -> Result<Self, RemoteError> {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
-        one(body, &ACTION, &pinned, action, |_| true)
+        one(body, &ACTION, &pinned, action, is_stored_action)
     }
 
     /// The checker identity `checker` of the resource server `server`, from
@@ -1579,7 +1589,8 @@ impl Object {
     /// [`super::action_write`]); checked borrowed.
     pub(crate) fn is_action(value: &Value, server: &PathValue) -> bool {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
-        matches!(value, Value::Object(members) if fits(members, &ACTION, &pinned))
+        matches!(value, Value::Object(members)
+            if fits(members, &ACTION, &pinned) && is_stored_action(members))
     }
 
     /// Whether `value` is a checker identity object of the resource server
@@ -1856,7 +1867,7 @@ impl Page {
         after: Option<&PathValue>,
     ) -> Result<Self, RemoteError> {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
-        advancing(body, ACTIONS, &ACTION, &pinned, after, |_| true)
+        advancing(body, ACTIONS, &ACTION, &pinned, after, is_stored_action)
     }
 
     /// A page of the checker identities of the resource server `server`

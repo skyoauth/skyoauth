@@ -577,6 +577,9 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   | `resource_action_resource_server_id_octet_length_check`           | `resource_server_id` at most 255 bytes      |
   | `resource_action_action_name_no_space_check`                      | `action_name` has no whitespace or controls |
   | `resource_action_action_name_octet_length_check`                  | `action_name` at most 2048 bytes            |
+  | `resource_action_max_stream_duration_seconds_check`               | `max_stream_duration_seconds` 1 to 3600     |
+  | `resource_action_max_session_lease_seconds_check`                 | `max_session_lease_seconds` 1 to 15         |
+  | `resource_action_stream_duration_capable_check`                   | a duration only when `stream_capable`       |
 
   The other checks on the five tables keep the names PostgreSQL generates
   (the list domains carry their own checks, which are not table
@@ -648,7 +651,6 @@ The database does not enforce these rules; the service must:
   references stay a service rule until their tables exist;
 - let only instance `security_admin` write these tables (API-147); who may
   assign an audience is authorization, not schema;
-- reject out-of-range or contradictory action rules (IR-103);
 - disable instead of deleting (`0006` rejects a `DELETE` of the four
   revisioned tables; checker tenant rows stay deletable), check the expected
   revision of every write and write the audit event in the same
