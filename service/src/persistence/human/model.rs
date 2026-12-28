@@ -1,13 +1,20 @@
-//! Typed rows of the `0014` human-login tables and the inputs of their
-//! writes.
+//! Typed rows of the `0014` human-login tables and the `0015` browser-state
+//! tables, and the inputs of their writes.
 
-use std::time::SystemTime;
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
 
 use serde_json::Value;
-use sqlx::{FromRow, Row, postgres::PgRow};
+use sqlx::{
+    FromRow, Row,
+    postgres::{PgRow, types::PgInterval},
+};
 
 use crate::persistence::registry::{
-    JsonObject, Origin, Status, json, required_timestamp, text, timestamp,
+    InvariantKind, JsonObject, Origin, RegistryError, Status, json, required_timestamp, text,
+    timestamp,
 };
 
 /// The security state of an application origin: its `security_status` and
@@ -425,4 +432,312 @@ pub struct NewHumanAuthentication {
     pub auth_time: SystemTime,
     pub verified_auth_context: JsonObject,
     pub expires_at: SystemTime,
+}
+
+/// A keyed hash the service computed over a browser secret (a flow cookie,
+/// a state, a nonce or a session ticket) and the version of the key it
+/// used (OQ-ADR003-1). `0015` stores these, never the secret (ADR-003
+/// item 2); a lookup matches the version and the bytes. Its [`Debug`]
+/// shows the version and the length, never the bytes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct KeyedDigest {
+    /// The key version, 1 to 255 bytes.
+    pub version: String,
+    /// The hash, 32 to 64 bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for KeyedDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyedDigest")
+            .field("version", &self.version)
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Bytes `0015` stores and never reads: a protected PKCE context or a
+/// CSRF verifier. Its [`Debug`] shows the length only.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct OpaqueBytes(pub Vec<u8>);
+
+impl fmt::Debug for OpaqueBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaqueBytes")
+            .field("len", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The kind of a browser flow (ADR-003 item 6): an app login on a
+/// registered application origin or a native login on the issuer origin.
+/// The two are never interchangeable: a transaction belongs to a binding
+/// of its own kind. Stored as `app` and `native` (inferred names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlowKind {
+    /// `app`: the `__Host-skyoauth_login` cookie of an application origin.
+    App,
+    /// `native`: the `__Host-skyoauth_native` cookie of the issuer origin.
+    Native,
+}
+
+impl FlowKind {
+    /// The stored `flow_kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Native => "native",
+        }
+    }
+
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        match row.try_get::<&str, _>("flow_kind")? {
+            "app" => Ok(Self::App),
+            "native" => Ok(Self::Native),
+            _ => Err(sqlx::Error::ColumnDecode {
+                index: "flow_kind".into(),
+                source: "not a flow kind".into(),
+            }),
+        }
+    }
+}
+
+/// A lifetime as the interval a writer adds to the database's clock,
+/// truncated to the microsecond; one too long for an interval is an encode
+/// error, [`RegistryError::Other`], before any statement runs.
+pub(super) fn lifetime_interval(lifetime: Duration) -> Result<PgInterval, sqlx::Error> {
+    i64::try_from(lifetime.as_micros())
+        .map(|microseconds| PgInterval {
+            months: 0,
+            days: 0,
+            microseconds,
+        })
+        .map_err(|_| sqlx::Error::Encode("lifetime out of range".into()))
+}
+
+/// The refusal of a write whose referenced row is missing from the tenant,
+/// named as the foreign key `constraint` would name it.
+pub(super) fn missing_reference(constraint: &'static str) -> RegistryError {
+    RegistryError::Invariant {
+        kind: InvariantKind::ForeignKey,
+        constraint: Some(constraint),
+    }
+}
+
+fn keyed_digest(row: &PgRow, column: &str) -> Result<KeyedDigest, sqlx::Error> {
+    Ok(KeyedDigest {
+        version: row.try_get("hash_key_version")?,
+        bytes: row.try_get(column)?,
+    })
+}
+
+/// A browser-flow binding (tasks section 3, `BrowserFlowBinding`): the
+/// keyed hash of a flow cookie, consumed once. Fixed at insert but
+/// [`Self::consumed_at`], which is set once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserFlowBinding {
+    /// The keyed hash of the cookie value; with its version, the key.
+    pub id_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub flow_kind: FlowKind,
+    /// The origin the cookie was set on.
+    pub canonical_origin: String,
+    /// Set exactly for [`FlowKind::App`].
+    pub application_origin_id: Option<String>,
+    pub created_at: SystemTime,
+    /// At most 15 minutes after [`Self::created_at`].
+    pub expires_at: SystemTime,
+    pub consumed_at: Option<SystemTime>,
+}
+
+impl FromRow<'_, PgRow> for BrowserFlowBinding {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::with_id_column("browser_flow_binding", "row_ref");
+        Ok(Self {
+            id_hash: keyed_digest(row, "id_hash")?,
+            tenant_id: row.try_get("tenant_id")?,
+            flow_kind: FlowKind::from_row(row)?,
+            canonical_origin: row.try_get("canonical_origin")?,
+            application_origin_id: row.try_get("application_origin_id")?,
+            created_at: required_timestamp(row, ORIGIN, "created_at")?,
+            expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
+            consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
+        })
+    }
+}
+
+/// The input of the crate-private writer `create_browser_flow_binding`.
+/// The binding is created now by the database's clock and expires
+/// `lifetime` later: the configured 10 minutes by default, at most 15
+/// (`browser_flow_binding_lifetime_check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBrowserFlowBinding {
+    pub id_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub flow_kind: FlowKind,
+    pub canonical_origin: String,
+    /// `Some` exactly for [`FlowKind::App`].
+    pub application_origin_id: Option<String>,
+    pub lifetime: Duration,
+}
+
+/// An OIDC transaction (tasks section 3, `OIDCTransaction`): one upstream
+/// login, bound to its browser-flow binding. Fixed at insert but
+/// [`Self::consumed_at`], which is set once. Its three hashes share the
+/// row's key version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcTransaction {
+    /// The keyed hash of the `state`; with its version, the key.
+    pub state_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub flow_kind: FlowKind,
+    /// The [`BrowserFlowBinding::id_hash`] of its binding.
+    pub browser_flow_hash: KeyedDigest,
+    pub provider_id: String,
+    pub provider_auth_epoch: i64,
+    pub tenant_auth_generation: i64,
+    pub expected_issuer: String,
+    pub expected_callback_uri: String,
+    /// Set exactly for [`FlowKind::App`].
+    pub application_origin_id: Option<String>,
+    pub nonce_hash: KeyedDigest,
+    /// Protected by the service with the key [`Self::pkce_context_key_ref`]
+    /// names (OQ-ADR003-3).
+    pub protected_pkce_context: OpaqueBytes,
+    pub pkce_context_key_ref: String,
+    pub validated_return_path: Option<String>,
+    /// Only for [`FlowKind::Native`].
+    pub native_request_id: Option<String>,
+    pub created_at: SystemTime,
+    pub expires_at: SystemTime,
+    pub consumed_at: Option<SystemTime>,
+}
+
+impl FromRow<'_, PgRow> for OidcTransaction {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::with_id_column("oidc_transaction", "row_ref");
+        Ok(Self {
+            state_hash: keyed_digest(row, "state_hash")?,
+            tenant_id: row.try_get("tenant_id")?,
+            flow_kind: FlowKind::from_row(row)?,
+            browser_flow_hash: keyed_digest(row, "browser_flow_hash")?,
+            provider_id: row.try_get("provider_id")?,
+            provider_auth_epoch: row.try_get("provider_auth_epoch")?,
+            tenant_auth_generation: row.try_get("tenant_auth_generation")?,
+            expected_issuer: row.try_get("expected_issuer")?,
+            expected_callback_uri: row.try_get("expected_callback_uri")?,
+            application_origin_id: row.try_get("application_origin_id")?,
+            nonce_hash: keyed_digest(row, "nonce_hash")?,
+            protected_pkce_context: OpaqueBytes(row.try_get("protected_pkce_context")?),
+            pkce_context_key_ref: row.try_get("pkce_context_key_ref")?,
+            validated_return_path: row.try_get("validated_return_path")?,
+            native_request_id: row.try_get("native_request_id")?,
+            created_at: required_timestamp(row, ORIGIN, "created_at")?,
+            expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
+            consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
+        })
+    }
+}
+
+/// The input of the crate-private writer `create_oidc_transaction`. The
+/// three hashes must share one key version, the row's. The transaction
+/// expires `lifetime` after now by the database's clock, at most 15 minutes
+/// (`oidc_transaction_lifetime_check`); it is consumed only while its
+/// binding is live too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOidcTransaction {
+    pub state_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub flow_kind: FlowKind,
+    pub browser_flow_hash: KeyedDigest,
+    pub provider_id: String,
+    pub provider_auth_epoch: i64,
+    pub tenant_auth_generation: i64,
+    pub expected_issuer: String,
+    pub expected_callback_uri: String,
+    pub application_origin_id: Option<String>,
+    pub nonce_hash: KeyedDigest,
+    pub protected_pkce_context: OpaqueBytes,
+    pub pkce_context_key_ref: String,
+    pub validated_return_path: Option<String>,
+    pub native_request_id: Option<String>,
+    pub lifetime: Duration,
+}
+
+/// A browser session (tasks section 3, `Session`) on its application
+/// origin. Fixed at insert but the touch ([`Self::last_seen_at`],
+/// [`Self::idle_expires_at`]) and [`Self::revoked_at`], which is set once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The opaque reference a backend sees, never the cookie hash.
+    pub internal_ref: String,
+    /// The keyed hash of the session ticket.
+    pub id_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub application_origin_id: String,
+    /// The authentication's principal.
+    pub principal_id: String,
+    pub human_authentication_id: String,
+    /// The authentication's provider.
+    pub provider_id: String,
+    pub upstream_sub: String,
+    pub upstream_sid: Option<String>,
+    pub created_at: SystemTime,
+    pub last_seen_at: SystemTime,
+    /// Seconds, 1 to 86 400.
+    pub idle_timeout_seconds: i32,
+    /// At most [`Self::idle_timeout_seconds`] after [`Self::last_seen_at`]
+    /// and never after [`Self::absolute_expires_at`].
+    pub idle_expires_at: SystemTime,
+    /// At most 7 days after [`Self::created_at`]; never extended.
+    pub absolute_expires_at: SystemTime,
+    pub revoked_at: Option<SystemTime>,
+    /// Compared by the service, in constant time.
+    pub csrf_verifier: OpaqueBytes,
+}
+
+impl FromRow<'_, PgRow> for Session {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::with_id_column("session", "internal_ref");
+        Ok(Self {
+            internal_ref: row.try_get("internal_ref")?,
+            id_hash: keyed_digest(row, "id_hash")?,
+            tenant_id: row.try_get("tenant_id")?,
+            application_origin_id: row.try_get("application_origin_id")?,
+            principal_id: row.try_get("principal_id")?,
+            human_authentication_id: row.try_get("human_authentication_id")?,
+            provider_id: row.try_get("provider_id")?,
+            upstream_sub: row.try_get("upstream_sub")?,
+            upstream_sid: row.try_get("upstream_sid")?,
+            created_at: required_timestamp(row, ORIGIN, "created_at")?,
+            last_seen_at: required_timestamp(row, ORIGIN, "last_seen_at")?,
+            idle_timeout_seconds: row.try_get("idle_timeout_seconds")?,
+            idle_expires_at: required_timestamp(row, ORIGIN, "idle_expires_at")?,
+            absolute_expires_at: required_timestamp(row, ORIGIN, "absolute_expires_at")?,
+            revoked_at: timestamp(row, ORIGIN, "revoked_at")?,
+            csrf_verifier: OpaqueBytes(row.try_get("csrf_verifier")?),
+        })
+    }
+}
+
+/// The input of the crate-private writer `create_session`. The session is
+/// created and last seen now by the database's clock; it ends
+/// `absolute_lifetime` later (default 24 hours, at most 7 days,
+/// `session_absolute_lifetime_check`) and, while idle,
+/// `idle_timeout_seconds` after its last touch (default 8 hours, at most
+/// 24), whichever comes first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    pub internal_ref: String,
+    pub id_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub application_origin_id: String,
+    pub principal_id: String,
+    pub human_authentication_id: String,
+    pub provider_id: String,
+    pub upstream_sub: String,
+    pub upstream_sid: Option<String>,
+    pub idle_timeout_seconds: i32,
+    pub absolute_lifetime: Duration,
+    pub csrf_verifier: OpaqueBytes,
 }

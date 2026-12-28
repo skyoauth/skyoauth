@@ -79,7 +79,10 @@ DECLARE
   "human_access_policy":              {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "human_provider":                   {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "tenant_login_state":               {"select": true,  "insert": false, "delete": false, "update": []},
-  "human_authentication":             {"select": true,  "insert": true,  "delete": false, "update": ["revoked_at"]}
+  "human_authentication":             {"select": true,  "insert": true,  "delete": false, "update": ["revoked_at"]},
+  "browser_flow_binding":             {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at"]},
+  "oidc_transaction":                 {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at"]},
+  "session":                          {"select": true,  "insert": true,  "delete": false, "update": ["last_seen_at", "idle_expires_at", "revoked_at"]}
 }
 $expected$;
     entry_table text;

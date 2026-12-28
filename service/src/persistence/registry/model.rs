@@ -403,6 +403,15 @@ impl Origin {
             id_column: "id",
         }
     }
+
+    /// A row whose text ID the query selects as `id_column` rather than
+    /// `id` (the `0015` tables of [`crate::persistence::human`]).
+    pub(in crate::persistence) const fn with_id_column(
+        table: &'static str,
+        id_column: &'static str,
+    ) -> Self {
+        Self { table, id_column }
+    }
 }
 
 /// Reads the timestamp `column`, which the query selected with

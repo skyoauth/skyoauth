@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 38] = [
+    const CLASSIFIED: [&str; 41] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -292,6 +292,7 @@ mod tests {
         "audit_chain_head",
         "audit_event",
         "audit_sink_cursor",
+        "browser_flow_binding",
         "consumed_assertion",
         "egress_allowlist_entry",
         "human_access_policy",
@@ -301,6 +302,7 @@ mod tests {
         "issuer_key_version",
         "oauth_client",
         "oauth_client_resource_server",
+        "oidc_transaction",
         "principal",
         "principal_binding",
         "recovery_key_history",
@@ -315,6 +317,7 @@ mod tests {
         "service_grant_resource_server",
         "service_identity",
         "service_identity_resource_server",
+        "session",
         "tenant",
         "tenant_login_state",
         "trust_keyset",
@@ -432,7 +435,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 38] = [
+        let pinned: [(&str, &[&str]); 41] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -476,6 +479,8 @@ mod tests {
                     "updated_at",
                 ],
             ),
+            // The one-time consumptions of `persistence::human` (0015).
+            ("browser_flow_binding", &["consumed_at"]),
             ("consumed_assertion", &[]),
             ("egress_allowlist_entry", &["status", "revision"]),
             // The status writes and the revocation of `persistence::human`.
@@ -496,6 +501,7 @@ mod tests {
             ("issuer_key_version", &[]),
             ("oauth_client", &["status", "revision"]),
             ("oauth_client_resource_server", &[]),
+            ("oidc_transaction", &["consumed_at"]),
             ("principal", &["name", "status", "revision"]),
             (
                 "principal_binding",
@@ -581,6 +587,12 @@ mod tests {
                 ],
             ),
             ("service_identity_resource_server", &[]),
+            // The touch and the revocation of `persistence::human` (0015):
+            // never the absolute deadline.
+            (
+                "session",
+                &["last_seen_at", "idle_expires_at", "revoked_at"],
+            ),
             ("tenant", &["name", "status", "revision"]),
             // Read only until the provider transition (T13.9) lands.
             ("tenant_login_state", &[]),

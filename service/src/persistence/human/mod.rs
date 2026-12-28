@@ -1,7 +1,8 @@
 //! Typed reads and writes of the human-login anchors of migration `0014`
 //! (B1 PR 1; tasks section 3): application origins, OAuth clients and
 //! their audiences, human access policies, human providers, tenant login
-//! states and human authentications.
+//! states and human authentications; and of the browser state of migration
+//! `0015` (B1 PR 2): browser-flow bindings, OIDC transactions and sessions.
 //!
 //! The functions follow the registry's conventions
 //! ([`crate::persistence::registry`], "Rust registry surface" in
@@ -31,6 +32,16 @@
 //! pointer and the epochs, and credential-only rotation has its own
 //! revision-checked path (design section 7.3).
 //!
+//! For the browser state: create, a stored read and a one-time consume of
+//! a browser-flow binding and of an OIDC transaction, which is consumed
+//! only together with its binding; and create, a stored read, a live read,
+//! a touch and revocation (one session, or the sessions of a verified
+//! upstream logout's subject) of a session. No secret is passed or stored:
+//! a cookie, a state, a nonce or a session ticket is a [`KeyedDigest`] the
+//! caller computed, and a lookup matches its key version and bytes. The
+//! keyed-hash key, the PKCE-context key and the lifetimes' configuration
+//! are the service's, not here.
+//!
 //! # Visibility
 //!
 //! The reads are public. The writers apply a write with no authorization,
@@ -45,6 +56,11 @@
 //! [`get_live_human_authentication`] is the read for a live decision: it
 //! checks revocation, expiry and both epochs by the database's clock in one
 //! statement. [`get_human_authentication`] returns the row as stored.
+//! Likewise [`get_live_session`], which also requires the session's
+//! authentication live, and [`get_live_oidc_transaction`] against
+//! [`get_session`] and [`get_oidc_transaction`]. A one-time consume is one
+//! conditional `UPDATE` with the conditions of its live read, and so is a
+//! touch, but for the origin, which it does not take.
 //!
 //! # Timestamps
 //!
@@ -55,7 +71,9 @@
 
 mod authentication;
 mod config;
+mod flow;
 mod model;
+mod session;
 // Off in a normal build: for tests only, the writers of this module.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -68,11 +86,15 @@ pub use config::{
     get_application_origin, get_application_origin_by_canonical_origin, get_human_access_policy,
     get_human_provider, get_oauth_client, get_oauth_client_by_client_id,
 };
+pub use flow::{get_browser_flow_binding, get_live_oidc_transaction, get_oidc_transaction};
 pub use model::{
-    ApplicationOrigin, HumanAccessPolicy, HumanAuthentication, HumanProvider, NewApplicationOrigin,
-    NewHumanAccessPolicy, NewHumanAuthentication, NewHumanProvider, NewOAuthClient, OAuthClient,
-    OriginSecurity, OriginSecurityTarget, PolicyConsumer, TenantLoginState,
+    ApplicationOrigin, BrowserFlowBinding, FlowKind, HumanAccessPolicy, HumanAuthentication,
+    HumanProvider, KeyedDigest, NewApplicationOrigin, NewBrowserFlowBinding, NewHumanAccessPolicy,
+    NewHumanAuthentication, NewHumanProvider, NewOAuthClient, NewOidcTransaction, NewSession,
+    OAuthClient, OidcTransaction, OpaqueBytes, OriginSecurity, OriginSecurityTarget,
+    PolicyConsumer, Session, TenantLoginState,
 };
-// The writers (`pub(crate)` in `config` and `authentication`) are not
-// re-exported until a handler calls them; tests reach them through
-// `test_support`.
+pub use session::{get_live_session, get_session};
+// The writers (`pub(crate)` in `config`, `authentication`, `flow` and
+// `session`) are not re-exported until a handler calls them; tests reach
+// them through `test_support`.

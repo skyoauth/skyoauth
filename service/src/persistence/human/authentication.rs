@@ -1,9 +1,11 @@
 //! The login anchors of `0014`: a tenant's login state (read only) and its
 //! human authentications.
 
-use sqlx::{PgExecutor, types::Json};
+use sqlx::{FromRow, PgExecutor, Row, types::Json};
 
-use super::{HumanAuthentication, NewHumanAuthentication, TenantLoginState};
+use super::{
+    HumanAuthentication, NewHumanAuthentication, TenantLoginState, model::missing_reference,
+};
 use crate::persistence::registry::{RegistryError, micros, since_epoch};
 
 macro_rules! authentication_columns {
@@ -48,10 +50,13 @@ pub async fn get_tenant_login_state<'e>(
 /// and its epochs are current: the provider's `auth_epoch` and the tenant's
 /// `auth_generation`. Otherwise it is [`RegistryError::StaleRevision`] and
 /// nothing is written; a tenant with no login state has no active provider.
-/// The statement takes no lock, so a transition committing alongside it can
-/// still leave a stale row, which [`get_live_human_authentication`] refuses.
-/// A time outside the range the registry writes is [`RegistryError::Other`]
-/// before any statement runs. No authorization and no audit event.
+/// A provider missing from the tenant is [`RegistryError::Invariant`]
+/// naming `human_authentication_provider_id_fkey`, as the foreign key
+/// would. The statement takes no lock, so a transition committing alongside
+/// it can still leave a stale row, which [`get_live_human_authentication`]
+/// refuses. A time outside the range the registry writes is
+/// [`RegistryError::Other`] before any statement runs. No authorization and
+/// no audit event.
 #[cfg_attr(
     not(feature = "test-support"),
     expect(dead_code, reason = "no handler yet: tests only, through test_support")
@@ -62,18 +67,22 @@ pub(crate) async fn create_human_authentication<'e>(
 ) -> Result<HumanAuthentication, RegistryError> {
     let auth_time = since_epoch(new.auth_time)?;
     let expires_at = since_epoch(new.expires_at)?;
-    // A provider missing from the tenant passes the `NOT EXISTS`, so the
-    // foreign key names the refusal.
-    sqlx::query_as(concat!(
-        "INSERT INTO human_authentication \
+    // The row is selected from the current provider and login state, so a
+    // stale or missing one inserts nothing; `found` tells the two apart.
+    let row = sqlx::query(concat!(
+        "WITH provider AS (SELECT p.* FROM human_provider p \
+         WHERE p.tenant_id = $2 AND p.id = $4), \
+         created AS (INSERT INTO human_authentication \
          (id, tenant_id, principal_id, provider_id, provider_auth_epoch, tenant_auth_generation, \
          auth_time, verified_auth_context, expires_at) \
-         SELECT $1, $2, $3, $4, $5, $6, timestamptz 'epoch' + $7, $8, timestamptz 'epoch' + $9 \
-         WHERE NOT EXISTS (SELECT FROM human_provider p WHERE p.tenant_id = $2 AND p.id = $4 \
-         AND NOT (p.auth_epoch = $5 AND EXISTS (SELECT FROM tenant_login_state s \
-         WHERE s.tenant_id = p.tenant_id AND s.active_provider_id = p.id \
-         AND s.auth_generation = $6))) RETURNING ",
-        authentication_columns!()
+         SELECT $1, p.tenant_id, $3, p.id, p.auth_epoch, s.auth_generation, \
+         timestamptz 'epoch' + $7, $8, timestamptz 'epoch' + $9 \
+         FROM provider p \
+         JOIN tenant_login_state s ON s.tenant_id = p.tenant_id AND s.active_provider_id = p.id \
+         WHERE p.auth_epoch = $5 AND s.auth_generation = $6 RETURNING ",
+        authentication_columns!(),
+        ") SELECT created.*, EXISTS (SELECT FROM provider) AS found \
+         FROM (SELECT) AS one LEFT JOIN created ON true"
     ))
     .bind(&new.id)
     .bind(&new.tenant_id)
@@ -84,9 +93,15 @@ pub(crate) async fn create_human_authentication<'e>(
     .bind(auth_time)
     .bind(Json(&new.verified_auth_context))
     .bind(expires_at)
-    .fetch_optional(executor)
-    .await?
-    .ok_or(RegistryError::StaleRevision)
+    .fetch_one(executor)
+    .await?;
+    if row.try_get::<Option<&str>, _>("id")?.is_some() {
+        Ok(HumanAuthentication::from_row(&row)?)
+    } else if row.try_get("found")? {
+        Err(RegistryError::StaleRevision)
+    } else {
+        Err(missing_reference("human_authentication_provider_id_fkey"))
+    }
 }
 
 /// Reads a human authentication of `tenant_id` by ID as stored, revoked,
