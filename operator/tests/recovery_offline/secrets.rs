@@ -6,7 +6,11 @@
 //! lowercase or uppercase hexadecimal, or as base64 (standard and URL-safe,
 //! padded and not), alone or in its PKCS #8 DER; nor any ML-DSA-87 seed or
 //! P-384 scalar of the four TEST-ONLY pairs (`recovery_pair.test-key.json`),
-//! in the same encodings. The hybrid pair's chain (`pair/` of each
+//! in the same encodings, except a secret that is one byte repeated: the
+//! ML-DSA-87 seeds of the pairs `c` (all zeros) and `d` (all ones), edge
+//! cases the chain never signs with, which a run of equal bytes in other
+//! data (the zero padding of a signature) can match. Their P-384 scalars
+//! are scanned for. The hybrid pair's chain (`pair/` of each
 //! artifact, its dump included) is scanned the same way. The generated
 //! pair's secret is not scanned for: it never left the emit job, whose
 //! `keygen` wrote its key file to a private directory and removed it. The
@@ -36,12 +40,28 @@ fn pair_secrets(name: &str) -> [(String, Vec<u8>); 2] {
     ]
 }
 
-/// The secret encodings `bytes` holds: "<key> as <encoding>" each.
-pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
+/// Every secret of the test keys and pairs: (its name, its bytes).
+fn test_secrets() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<(String, Vec<u8>)> = (TEST_KEYS.iter())
         .flat_map(|name| seed_and_pkcs8(name, &from_hex(&test_key(name).0)))
         .collect();
     seeds.extend(PAIR_TEST_KEYS.iter().flat_map(|name| pair_secrets(name)));
+    seeds
+}
+
+/// Whether `secret` is one byte repeated: finding it says nothing, as other
+/// data holds such runs (the zero padding of a signature holds the pair
+/// `c`'s all-zero seed), so it is not scanned for.
+fn is_one_repeated_byte(secret: &[u8]) -> bool {
+    secret.windows(2).all(|pair| pair[0] == pair[1])
+}
+
+/// The secret encodings `bytes` holds: "<key> as <encoding>" each. A
+/// secret that is one byte repeated is not looked for
+/// ([`is_one_repeated_byte`]).
+pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
+    let mut seeds = test_secrets();
+    seeds.retain(|(_, secret)| !is_one_repeated_byte(secret));
     found(bytes, &seeds)
 }
 
@@ -50,6 +70,28 @@ pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
 fn public_key_file_hex(bytes: &[u8]) -> String {
     let text = std::str::from_utf8(bytes).unwrap();
     text.lines().nth(1).expect("a public key line").to_owned()
+}
+
+// The secrets the scan leaves out, through `seeds_in` itself: exactly the
+// seeds of `c` and `d`, so the list cannot grow unseen, and a run of equal
+// bytes, as a signature's padding is, is no finding.
+#[test]
+fn the_scan_leaves_out_only_the_one_byte_seeds_of_c_and_d() {
+    let secrets = test_secrets();
+    let planted: Vec<u8> = (secrets.iter())
+        .flat_map(|(_, secret)| secret.clone())
+        .collect();
+    let found = seeds_in(&planted);
+    let unscanned: Vec<&str> = (secrets.iter())
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !found.contains(&format!("{name} as raw")))
+        .collect();
+    assert_eq!(unscanned, ["c ML-DSA-87 seed", "d ML-DSA-87 seed"]);
+    // What failed CI: 64 `0` characters of a hexadecimal signature. Also
+    // the raw and the all-ones runs.
+    for run in [[b'0'; 64], [0; 64], [b'f'; 64], [0xff; 64]] {
+        assert_eq!(seeds_in(&run), Vec::<String>::new(), "{run:?}");
+    }
 }
 
 #[test]
