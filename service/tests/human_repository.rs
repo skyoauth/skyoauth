@@ -29,7 +29,7 @@ use skyoauth_service::persistence::{
     },
     registry::{InvariantKind, JsonObject, RegistryError, Status},
 };
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 /// Two tenants with a human principal and an enabled assignment of `rs_1`
 /// each; `ten_a` also has a disabled assignment of `rs_2`.
@@ -1711,6 +1711,160 @@ async fn only_a_live_session_is_read_and_touched() {
     )
     .await;
     assert_eq!(live(5).await, None);
+    db.drop([pool]).await;
+}
+
+/// Two detached connections of `pool` and their backend PIDs.
+async fn two_connections(pool: &PgPool) -> ((PgConnection, i32), (PgConnection, i32)) {
+    let mut first = pool.acquire().await.unwrap().detach();
+    let mut second = pool.acquire().await.unwrap().detach();
+    let pid = "SELECT pg_backend_pid()";
+    let first_pid = sqlx::query_scalar(pid).fetch_one(&mut first).await.unwrap();
+    let second_pid = sqlx::query_scalar(pid)
+        .fetch_one(&mut second)
+        .await
+        .unwrap();
+    ((first, first_pid), (second, second_pid))
+}
+
+/// Returns once backend `blocked` waits for a lock that `holder` holds.
+async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(holder)
+                .bind(blocked)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second writer never waited for the first");
+}
+
+/// Two transactions of one binding compete: the second waits for the first
+/// one's open transaction. If the first commits, the second gets `None` and
+/// its transaction is consumed all the same; if it rolls back, the second
+/// wins and the first state stays unconsumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn two_states_compete_for_one_binding() {
+    let (db, pool) = setup().await;
+    browser(&pool).await;
+    for (commit, flow, states) in [(true, 1, [10, 11]), (false, 2, [20, 21])] {
+        test_support::create_browser_flow_binding(&pool, &binding(flow, FlowKind::App))
+            .await
+            .unwrap();
+        for state in states {
+            test_support::create_oidc_transaction(&pool, &transaction(state, flow, FlowKind::App))
+                .await
+                .unwrap();
+        }
+        let ((mut first, first_pid), (mut second, second_pid)) = two_connections(&pool).await;
+        let mut tx = first.begin().await.unwrap();
+        let won = test_support::consume_oidc_transaction(
+            &mut *tx,
+            "ten_a",
+            FlowKind::App,
+            Some("org_a"),
+            &digest("k1", states[0]),
+            &digest("k1", flow),
+        )
+        .await
+        .unwrap();
+        assert!(won.is_some());
+        let waiting = tokio::spawn(async move {
+            let outcome = test_support::consume_oidc_transaction(
+                &mut second,
+                "ten_a",
+                FlowKind::App,
+                Some("org_a"),
+                &digest("k1", states[1]),
+                &digest("k1", flow),
+            )
+            .await;
+            (outcome, second)
+        });
+        wait_until_blocked(&pool, second_pid, first_pid).await;
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let (outcome, second) = waiting.await.unwrap();
+        assert_eq!(outcome.unwrap().is_some(), !commit);
+        let mut consumed = Vec::new();
+        for state in states {
+            let read = human::get_oidc_transaction(&pool, "ten_a", &digest("k1", state))
+                .await
+                .unwrap();
+            consumed.push(read.consumed_at.is_some());
+        }
+        assert_eq!(consumed, [commit, true]);
+        drop((first, second));
+    }
+    db.drop([pool]).await;
+}
+
+/// A touch that waits for the row lock across the idle deadline is judged
+/// when it gets the lock, not when it started: the repository's returns
+/// `None`, a raw `UPDATE` is refused, and nothing moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_touch_that_waits_past_the_idle_deadline_revives_nothing() {
+    let (db, pool) = setup().await;
+    browser(&pool).await;
+    for (raw, internal_ref, byte) in [(false, "ses_1", 1), (true, "ses_2", 2)] {
+        let mut new = session(internal_ref, byte);
+        new.idle_timeout_seconds = 3;
+        let created = test_support::create_session(&pool, &new).await.unwrap();
+        let ((mut first, first_pid), (mut second, second_pid)) = two_connections(&pool).await;
+        let mut tx = first.begin().await.unwrap();
+        sqlx::query("SELECT FROM session WHERE internal_ref = $1 FOR UPDATE")
+            .bind(internal_ref)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn(async move {
+            let outcome = if raw {
+                sqlx::query(
+                    "UPDATE session SET last_seen_at = statement_timestamp(), \
+                     idle_expires_at = statement_timestamp() + interval '3 seconds' \
+                     WHERE internal_ref = $1",
+                )
+                .bind(internal_ref)
+                .execute(&mut second)
+                .await
+                .map(|_| None)
+                .map_err(RegistryError::from)
+            } else {
+                test_support::touch_session(&mut second, "ten_a", internal_ref).await
+            };
+            (outcome, second)
+        });
+        wait_until_blocked(&pool, second_pid, first_pid).await;
+        // Past the idle deadline, by the database's clock.
+        run(&pool, "SELECT pg_sleep(3.5)").await;
+        tx.rollback().await.unwrap();
+        let (outcome, second) = waiting.await.unwrap();
+        if raw {
+            assert!(outcome.is_err(), "{outcome:?}");
+        } else {
+            assert_eq!(outcome.unwrap(), None);
+        }
+        assert_eq!(
+            human::get_session(&pool, "ten_a", internal_ref)
+                .await
+                .unwrap(),
+            created
+        );
+        drop((first, second));
+    }
     db.drop([pool]).await;
 }
 

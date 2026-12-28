@@ -173,7 +173,8 @@ pub async fn get_live_session<'e>(
 }
 
 /// Touches a live session of `tenant_id`: one conditional `UPDATE` by the
-/// database's clock that sets `last_seen_at` to now (never back) and the
+/// database's clock, which checks both deadlines at the time the row is
+/// locked and sets `last_seen_at` to now (never back) and the
 /// idle deadline to the idle timeout after it, capped at the absolute
 /// deadline, which never moves (design section 5.1; T31.2). Only a session
 /// that is not revoked, before both deadlines and with a live
@@ -192,14 +193,21 @@ pub(crate) async fn touch_session<'e>(
     tenant_id: &str,
     internal_ref: &str,
 ) -> Result<Option<Session>, RegistryError> {
+    // The deadlines are compared after the row is locked, with the time of
+    // that moment: a touch that waited for the lock must not use the time
+    // it started at.
     Ok(sqlx::query_as(concat!(
-        "UPDATE session \
+        "WITH locked AS MATERIALIZED (SELECT internal_ref AS locked_ref, \
+         idle_expires_at AS locked_idle, absolute_expires_at AS locked_absolute \
+         FROM session WHERE tenant_id = $1 AND internal_ref = $2 FOR UPDATE) \
+         UPDATE session \
          SET last_seen_at = greatest(last_seen_at, statement_timestamp()), \
          idle_expires_at = least(greatest(last_seen_at, statement_timestamp()) \
          + idle_timeout_seconds * interval '1 second', absolute_expires_at) \
-         WHERE tenant_id = $1 AND internal_ref = $2 AND revoked_at IS NULL \
-         AND idle_expires_at > statement_timestamp() \
-         AND absolute_expires_at > statement_timestamp() AND ",
+         FROM locked \
+         WHERE internal_ref = locked_ref AND revoked_at IS NULL \
+         AND locked_idle > clock_timestamp() \
+         AND locked_absolute > clock_timestamp() AND ",
         live_authentication!(),
         " RETURNING ",
         session_columns!()

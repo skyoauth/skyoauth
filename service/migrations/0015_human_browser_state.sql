@@ -25,12 +25,15 @@
 
 -- Rejects a touch of a session that is not live: an UPDATE that changes
 -- last_seen_at or idle_expires_at of a revoked session, or of one past
--- either deadline by the database's clock, and one that moves last_seen_at
--- back or past the statement's time. With the checks of the session table
--- (the idle deadline within last_seen_at plus the idle timeout and within
--- the absolute deadline, which is immutable), a delayed or coalesced
--- last-seen write can neither revive an expired session nor extend it
--- beyond what a touch now would give (T10.10, T31.2; design section 5.1).
+-- either deadline, and one that moves last_seen_at back or past the
+-- statement's time. The deadlines are compared with clock_timestamp(): the
+-- row is locked when this runs, and an UPDATE that waited for the lock
+-- must not be judged by the time its statement started. With the checks of
+-- the session table (the idle deadline within last_seen_at plus the idle
+-- timeout and within the absolute deadline, which is immutable), a delayed
+-- or coalesced last-seen write can neither revive an expired session nor
+-- extend it beyond what a touch now would give (T10.10, T31.2; design
+-- section 5.1).
 -- It resolves no table, so it pins only pg_catalog and pg_temp.
 CREATE FUNCTION skyoauth_check_session_touch() RETURNS trigger
     LANGUAGE plpgsql
@@ -40,8 +43,8 @@ BEGIN
     IF NEW.last_seen_at IS DISTINCT FROM OLD.last_seen_at
         OR NEW.idle_expires_at IS DISTINCT FROM OLD.idle_expires_at THEN
         IF OLD.revoked_at IS NOT NULL
-            OR OLD.idle_expires_at <= statement_timestamp()
-            OR OLD.absolute_expires_at <= statement_timestamp() THEN
+            OR OLD.idle_expires_at <= clock_timestamp()
+            OR OLD.absolute_expires_at <= clock_timestamp() THEN
             RAISE EXCEPTION 'a revoked or expired row of % is not touched', TG_TABLE_NAME
                 USING ERRCODE = 'SK001';
         END IF;

@@ -3383,7 +3383,8 @@ the target of the session's authentication reference.
 - **Touch** (`session_touch`, on the new function
   `skyoauth_check_session_touch()`, which pins `pg_catalog, pg_temp`): an
   `UPDATE` that changes `last_seen_at` or `idle_expires_at` of a revoked
-  session or of one past either deadline by `statement_timestamp()` is
+  session or of one past either deadline by `clock_timestamp()`, read once
+  the row is locked, so a write that waited is judged when it runs, is
   refused (`SK001`), and so is one that moves `last_seen_at` back or past
   the statement's time. With the checks above, a delayed or coalesced write
   can neither revive an expired session nor extend it (T10.10, T31.2;
