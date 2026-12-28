@@ -1952,11 +1952,11 @@ mod tests {
         } else if route == crate::admin_http::TENANT_ASSIGNMENTS {
             r#"{"tenant_id":"ten_a","allowed_profiles":["wif"],"allowed_scopes":["read"],"constraint_versions":[],"status":"enabled"}"#
         } else if route == crate::admin_http::RESOURCE_ACTIONS {
-            r#"{"action_name":"a","required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"status":"enabled"}"#
+            r#"{"action_name":"a","required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"stream_capable":false,"max_stream_duration_seconds":null,"max_session_lease_seconds":15,"status":"enabled"}"#
         } else if route == crate::admin_http::RESOURCE_ACTION {
             // An action has no short form: its update replaces every
             // mutable column.
-            r#"{"required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"status":"disabled","expected_revision":1}"#
+            r#"{"required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"stream_capable":false,"max_stream_duration_seconds":null,"max_session_lease_seconds":15,"status":"disabled","expected_revision":1}"#
         } else if route == crate::admin_http::CHECKER_IDENTITIES {
             r#"{"public_key_der":"MCowBQYDK2VwAyEA","status":"enabled"}"#
         } else if route == crate::admin_http::CHECKER_IDENTITY {

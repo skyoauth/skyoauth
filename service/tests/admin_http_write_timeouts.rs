@@ -1421,7 +1421,9 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             json!({
                 "action_name": "write", "required_scopes": ["read"],
                 "accepted_profiles": ["wif"], "required_resource_dimensions": [],
-                "live_check_required": false, "status": "enabled",
+                "live_check_required": false, "stream_capable": false,
+                "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+                "status": "enabled",
             }),
         ),
         (
@@ -1432,7 +1434,8 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             json!({
                 "required_scopes": ["read"], "accepted_profiles": ["wif"],
                 "required_resource_dimensions": [], "live_check_required": false,
-                "status": "disabled", "expected_revision": 1,
+                "stream_capable": false, "max_stream_duration_seconds": null,
+                "max_session_lease_seconds": 15, "status": "disabled", "expected_revision": 1,
             }),
         ),
         (

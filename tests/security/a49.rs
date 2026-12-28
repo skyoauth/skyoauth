@@ -523,6 +523,9 @@ async fn a49_pos_every_created_object_takes_its_id_from_the_generator() {
             accepted_profiles: vec![Profile::Wif],
             required_resource_dimensions: vec!["project".into()],
             live_check_required: false,
+            stream_capable: false,
+            max_stream_duration_seconds: None,
+            max_session_lease_seconds: 15,
             status: Status::Enabled,
         };
         admin::create_resource_action(tx, &sec, &new).await

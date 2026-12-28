@@ -1332,7 +1332,13 @@ follow-up. All other items are not resolved by this contract.
 - **OQ-IR-8 — Action criticality and `stream_class`.** Lease ceilings depend on
   whether an action is "critical", "mutating" or "noncritical read-only", but
   the `ResourceAction` model has no explicit field for that classification,
-  and the values of `stream_class` are not defined.
+  and the values of `stream_class` are not defined. Open. Until it is
+  answered (lead decision, 2026-12-28), `max_session_lease_seconds` is 1 to 15
+  for every action, so the opt-in of IR-101 above 15 is not available, and
+  `ResourceAction` stores no `stream_class`. Reading recorded with it:
+  `max_stream_duration_seconds` is null or 1 to 3600, the one-hour context
+  deadline of design §6.1.1, and is null on an action that is not
+  `stream_capable` (IR-103).
 - **OQ-IR-9 — Audience string syntax.** Decided (owner decision,
   2026-12-27): printable ASCII without the space, compared byte for byte
   (IR-070). No URI form is required.

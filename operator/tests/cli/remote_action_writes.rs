@@ -215,13 +215,20 @@ fn the_help_shows_the_action_writes() {
         update.as_str(),
         "remote actions create and update write an action of --resource-server\n(required; a \
          create's action_name is a member of its body, not a flag)",
-        "There is no disable: the service has no\nshort disable of an action",
-        "file holds all five members: status \"disabled\", and the other four at\ntheir current \
-         values, as remote actions get --json shows them.",
+        "a full replace of\nrequired_scopes, accepted_profiles, required_resource_dimensions,\n\
+         live_check_required, stream_capable, max_stream_duration_seconds,\n\
+         max_session_lease_seconds and status).",
+        "There is no disable: the service\nhas no short disable of an action",
+        "file holds all eight members: status \"disabled\", and the other\nseven at their \
+         current values, as remote actions get --json shows them.",
+        "have the action_name and every member sent (each\nlist in its order) at revision 1, an \
+         updated one the --action of the\n--resource-server at the revision after \
+         --expected-revision with every\nmember sent, else exit 5;",
         "status alone, or a value its database refuses: an action_name with a\nspace or a \
          control character or over 2048 bytes, a scope outside the\nscope syntax, an empty \
-         dimension) is sent all the same, and a 2xx to it\nis exit 5, as is any other unknown \
-         outcome of it (check the file before\nwriting again).",
+         dimension, a duration or lease outside its range,\na duration on an action that is not \
+         stream_capable) is sent all the same,\nand a 2xx to it is exit 5, as is any other \
+         unknown outcome of it (check\nthe file before writing again).",
         "(remote actions list --json, every page, as for a\nresource server)",
         "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
          applied;",
@@ -278,11 +285,11 @@ mod unix {
 
     /// A create's file of the shared action: its `action_name`, lists
     /// (duplicates and order as the service stores them),
-    /// `live_check_required` and status.
-    const CREATE: &str = r#"{"action_name":"invoices.read\"é","required_scopes":["write:all","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"status":"enabled"}"#;
+    /// `live_check_required`, stream settings and status.
+    const CREATE: &str = r#"{"action_name":"invoices.read\"é","required_scopes":["write:all","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"stream_capable":true,"max_stream_duration_seconds":3600,"max_session_lease_seconds":7,"status":"enabled"}"#;
 
-    /// An update's file: the shared action's five mutable members.
-    const UPDATE: &str = r#"{"required_scopes":["write:all","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"status":"enabled"}"#;
+    /// An update's file: the shared action's eight mutable members.
+    const UPDATE: &str = r#"{"required_scopes":["write:all","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"stream_capable":true,"max_stream_duration_seconds":3600,"max_session_lease_seconds":7,"status":"enabled"}"#;
 
     /// The path of the shared action.
     const ONE: &str = "/admin/v1/resource-servers/rsrv_1/actions/act_1";
@@ -411,6 +418,9 @@ mod unix {
         accepted_profiles: [\"human_cli\",\"wif\",\"human_cli\"]\n\
         required_resource_dimensions: [\"tenant\",\"region\",\"tenant\"]\n\
         live_check_required: true\n\
+        stream_capable: true\n\
+        max_stream_duration_seconds: 3600\n\
+        max_session_lease_seconds: 7\n\
         status: \"enabled\"\n\
         revision: 1\n\
         result: applied\n";
@@ -637,9 +647,11 @@ mod unix {
                                     review its current state and write afresh at its actual \
                                     revision; past it, compare its required_scopes, \
                                     accepted_profiles, required_resource_dimensions, \
-                                    live_check_required and status with the body sent, each as a \
-                                    JSON value: all five equal, it holds what was sent (this \
-                                    write or another committed it): do not run it again; any \
+                                    live_check_required, stream_capable, \
+                                    max_stream_duration_seconds, max_session_lease_seconds and \
+                                    status with the body sent, each as a JSON value: all eight \
+                                    equal, it holds what was sent (this write or another \
+                                    committed it): do not run it again; any \
                                     differing, another write intervened: review before writing. \
                                     An update is never gated: no pending operation is from it, \
                                     and a repeat of an applied update is refused \
@@ -648,7 +660,7 @@ mod unix {
     // Mutants: an unknown outcome without the read that reconciles it, or
     // with another write's (a tenant assignment's among them); a create's
     // reconcile not by its action_name within the resource server; an
-    // update's reconcile comparing fewer than the five members it
+    // update's reconcile comparing fewer than the eight members it
     // replaces, or naming a read without --json, or without the case of a
     // stored revision below --expected-revision (the write refused, its
     // answer lost: written afresh, never simply run again); an update that
@@ -715,7 +727,29 @@ mod unix {
             r#""live_check_required":false"#,
         );
         assert_ne!(unchecked, object);
+        // Each stream setting another than sent, within its range.
+        let unstreamed = object.replace(r#""stream_capable":true"#, r#""stream_capable":false"#);
+        assert_ne!(unstreamed, object);
+        let unbounded = object.replace(
+            r#""max_stream_duration_seconds":3600"#,
+            r#""max_stream_duration_seconds":null"#,
+        );
+        assert_ne!(unbounded, object);
+        let leased = object.replace(
+            r#""max_session_lease_seconds":7"#,
+            r#""max_session_lease_seconds":15"#,
+        );
+        assert_ne!(leased, object);
         for (command, answer) in [
+            ("create", response("201 Created", &applied(&unstreamed))),
+            ("create", response("201 Created", &applied(&unbounded))),
+            ("create", response("201 Created", &applied(&leased))),
+            (
+                "update",
+                response("200 OK", &applied(&at_2_of(&unstreamed))),
+            ),
+            ("update", response("200 OK", &applied(&at_2_of(&unbounded)))),
+            ("update", response("200 OK", &applied(&at_2_of(&leased)))),
             ("create", response("200 OK", &applied(&object))),
             (
                 "create",
@@ -777,8 +811,10 @@ mod unix {
                               queued before any retry.";
 
     // Mutants: a create or full update whose body the service refuses (a
-    // member missing, `action_name` on an update, the status alone, a
-    // value the database refuses) not sent as given, or its refusal (400,
+    // member missing, the stream settings among them, `action_name` on an
+    // update, the status alone, a value the database refuses, a stream
+    // setting's range or its `stream_capable` rule among them) not sent as
+    // given, or its refusal (400,
     // or a 404 or 409 answered first) not exit 1; a 2xx (success) to it
     // printed as applied, or given another write's reconcile.
     #[test]
@@ -789,6 +825,18 @@ mod unix {
         let with_name = UPDATE.replacen('{', r#"{"action_name":"invoices.read","#, 1);
         let spaced_name = CREATE.replace(r#""invoices.read\"é""#, r#""invoices read""#);
         let spaced_scope = UPDATE.replace(r#"["write:all","read","read"]"#, r#"["a b"]"#);
+        // The stream settings the table refuses: a lease or a duration out
+        // of range, a duration without `stream_capable`; and the settings
+        // left out, as before them.
+        let lease = r#""max_session_lease_seconds":7"#;
+        let long_lease = CREATE.replace(lease, r#""max_session_lease_seconds":16"#);
+        let no_lease = UPDATE.replace(lease, r#""max_session_lease_seconds":0"#);
+        let long_stream = CREATE.replace(":3600,", ":3601,");
+        let unstreamed = UPDATE.replace(r#""stream_capable":true"#, r#""stream_capable":false"#);
+        let without_stream = UPDATE.replace(
+            r#""stream_capable":true,"max_stream_duration_seconds":3600,"max_session_lease_seconds":7,"#,
+            "",
+        );
         for (command, body, answer) in [
             ("create", without_scopes.as_str(), created()),
             ("update", status_alone, updated()),
@@ -796,7 +844,14 @@ mod unix {
             ("create", spaced_name.as_str(), created()),
             ("update", spaced_scope.as_str(), updated()),
             ("update", status_alone, response("202 Accepted", "{}")),
+            ("create", long_lease.as_str(), created()),
+            ("update", no_lease.as_str(), updated()),
+            ("create", long_stream.as_str(), created()),
+            ("update", unstreamed.as_str(), updated()),
+            ("update", without_stream.as_str(), updated()),
         ] {
+            assert_ne!(body, CREATE);
+            assert_ne!(body, UPDATE);
             let (printed, seen) = run_at(command, &[], body, INSTANCE, answer);
             assert_eq!(
                 printed,

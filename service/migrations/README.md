@@ -440,7 +440,8 @@ function: every table reuses `skyoauth_reject_immutable_change(…)` from
 no revision, also `skyoauth_check_revision()`; all their triggers are
 `ENABLE ALWAYS`. `status` is `enabled` or `disabled` (inferred; the sources
 speak of disabling and re-enabling, and of an "active" assignment, read as
-`enabled`). Every column is `NOT NULL`.
+`enabled`). Every column is `NOT NULL` but
+`resource_action.max_stream_duration_seconds`.
 
 - **Keys.** `resource_server.audience` is globally unique and exact
   (IR-070) and compared byte-wise. `(resource_server_id, action_name)` is
@@ -577,6 +578,9 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   | `resource_action_resource_server_id_octet_length_check`           | `resource_server_id` at most 255 bytes      |
   | `resource_action_action_name_no_space_check`                      | `action_name` has no whitespace or controls |
   | `resource_action_action_name_octet_length_check`                  | `action_name` at most 2048 bytes            |
+  | `resource_action_max_stream_duration_seconds_check`               | `max_stream_duration_seconds` 1 to 3600     |
+  | `resource_action_max_session_lease_seconds_check`                 | `max_session_lease_seconds` 1 to 15         |
+  | `resource_action_stream_duration_capable_check`                   | a duration only when `stream_capable`       |
 
   The other checks on the five tables keep the names PostgreSQL generates
   (the list domains carry their own checks, which are not table
@@ -615,10 +619,13 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   `required_resource_dimensions`) requires nothing; an empty ceiling
   (`scopes`, `allowed_profiles`, `allowed_scopes`, `accepted_profiles`)
   allows nothing, so it fails closed.
-- **M1a fields only.** `resource_action` has no stream fields
-  (`stream_capable`, `max_stream_duration_seconds`, `stream_class`,
-  `max_session_lease_seconds`); T14.4 adds them in M1b.
-  `live_check_required` has no default (inferred): the service states it.
+- **Stream settings** (T14.4; amended in place under the pre-beta
+  exception). `stream_capable` (default false), `max_stream_duration_seconds`
+  (null, or 1 to 3600, and null unless `stream_capable`) and
+  `max_session_lease_seconds` (default 15, 1 to 15). The upper lease bound is
+  below IR-101's 300 and there is no `stream_class` column, both until
+  identity-registry OQ-IR-8 is answered. `live_check_required` has no default
+  (inferred): the service states it.
 
 The database does not enforce these rules; the service must:
 
@@ -645,7 +652,6 @@ The database does not enforce these rules; the service must:
   references stay a service rule until their tables exist;
 - let only instance `security_admin` write these tables (API-147); who may
   assign an audience is authorization, not schema;
-- reject out-of-range or contradictory action rules (IR-103);
 - disable instead of deleting (`0006` rejects a `DELETE` of the four
   revisioned tables; checker tenant rows stay deletable), check the expected
   revision of every write and write the audit event in the same
@@ -3475,9 +3481,8 @@ Not done in `0002`:
 
 Not done in `0003`:
 
-- The M1b stream fields of `resource_action`, with the lease range of
-  IR-101 (default 15, at most 300) and `stream_class` once OQ-IR-8 defines
-  its values (T14.4; kept out of `0003` by lead decision, 2026-11-20).
+- `resource_action.stream_class` and the lease ceilings above 15 (up to 300,
+  IR-101), once OQ-IR-8 is answered (T14.4).
 - Rejecting duplicate list elements, if a source makes these lists sets.
 - Whether IR-021 (names unique within entity type and tenant) applies to
   instance-owned names such as `resource_server.name`.

@@ -194,7 +194,8 @@ pub(super) fn instance_write(
             rs(route),
             json!({
                 "action_name": name, "required_scopes": ["read"], "accepted_profiles": ["wif"],
-                "required_resource_dimensions": [], "live_check_required": false,
+                "required_resource_dimensions": [], "live_check_required": false, "stream_capable": false,
+            "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
                 "status": "enabled",
             }),
         ),
@@ -202,7 +203,8 @@ pub(super) fn instance_write(
             rs(route).replace("{action}", &id("act_inst")),
             json!({
                 "required_scopes": ["read"], "accepted_profiles": ["wif"],
-                "required_resource_dimensions": [], "live_check_required": false,
+                "required_resource_dimensions": [], "live_check_required": false, "stream_capable": false,
+            "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
                 "status": "disabled", "expected_revision": 1,
             }),
         ),
@@ -346,6 +348,9 @@ async fn instance_stage() -> Fixture {
             accepted_profiles: vec![Profile::Wif],
             required_resource_dimensions: Vec::new(),
             live_check_required: false,
+            stream_capable: false,
+            max_stream_duration_seconds: None,
+            max_session_lease_seconds: 15,
             status: Status::Enabled,
         },
     )

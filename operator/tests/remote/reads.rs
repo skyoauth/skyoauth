@@ -1050,10 +1050,10 @@ fn the_services_tenant_assignment_bodies_are_read() {
 
 // Mutants: an action's shape drifting from the service's (a member given
 // another name, reordered, missing or one more; a duplicate in a list, a
-// profile the service writes, or `live_check_required` as a boolean,
-// refused); its `action_name` not read as received (its escape, its
-// non-ASCII character); its `resource_server_id` or its `id` not compared
-// with the one asked for.
+// profile the service writes, `live_check_required` or `stream_capable` as a
+// boolean, or a stream duration or session lease in its range, refused); its
+// `action_name` not read as received (its escape, its non-ASCII character);
+// its `resource_server_id` or its `id` not compared with the one asked for.
 #[test]
 fn the_services_action_bodies_are_read() {
     let server = id("rsrv_1");
@@ -1070,6 +1070,9 @@ fn the_services_action_bodies_are_read() {
             "accepted_profiles",
             "required_resource_dimensions",
             "live_check_required",
+            "stream_capable",
+            "max_stream_duration_seconds",
+            "max_session_lease_seconds",
             "status",
             "revision"
         ]
@@ -1087,6 +1090,15 @@ fn the_services_action_bodies_are_read() {
         Value::Array(vec![text("tenant"), text("region"), text("tenant")])
     );
     assert_eq!(*member(&object, "live_check_required"), Value::Bool(true));
+    assert_eq!(*member(&object, "stream_capable"), Value::Bool(true));
+    assert_eq!(
+        *member(&object, "max_stream_duration_seconds"),
+        Value::Number("3600".to_owned())
+    );
+    assert_eq!(
+        *member(&object, "max_session_lease_seconds"),
+        Value::Number("7".to_owned())
+    );
     assert_eq!(*member(&object, "status"), text("enabled"));
     assert_eq!(*member(&object, "revision"), Value::Number("1".to_owned()));
     assert!(Object::action(body.as_bytes(), &id("rsrv_2"), &action).is_err());

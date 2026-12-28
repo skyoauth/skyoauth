@@ -583,8 +583,8 @@ impl AssignmentObject {
 
 /// A resource action (identity-registry section 7.4): every column of its
 /// row, `accepted_profiles` and `status` by their stored names. Its lists
-/// hold strings only (their domains, `0003`), so every stored row renders
-/// and no member is ever `null`.
+/// hold strings only (their domains, `0003`), so every stored row renders;
+/// the only member that may be `null` is `max_stream_duration_seconds`.
 #[derive(Debug, Serialize)]
 pub(super) struct ActionObject {
     id: String,
@@ -594,6 +594,9 @@ pub(super) struct ActionObject {
     accepted_profiles: Vec<&'static str>,
     required_resource_dimensions: Vec<String>,
     live_check_required: bool,
+    stream_capable: bool,
+    max_stream_duration_seconds: Option<i32>,
+    max_session_lease_seconds: i32,
     status: &'static str,
     revision: i64,
 }
@@ -610,6 +613,9 @@ impl From<ResourceAction> for ActionObject {
                 .collect(),
             required_resource_dimensions: action.required_resource_dimensions,
             live_check_required: action.live_check_required,
+            stream_capable: action.stream_capable,
+            max_stream_duration_seconds: action.max_stream_duration_seconds,
+            max_session_lease_seconds: action.max_session_lease_seconds,
             status: action.status.as_str(),
             revision: action.revision,
         }

@@ -749,10 +749,11 @@ resource server's), status and revision, and get takes its ID as
 --assignment (an ID as --after is); remote actions reads the actions of
 --resource-server (required), each one's id, resource_server_id,
 action_name, required_scopes, accepted_profiles,
-required_resource_dimensions, live_check_required, status and revision,
-and get takes its ID as --action (an ID as --after is); remote checkers
-reads the checker identities of --resource-server (required), each one's
-id, resource_server_id, public_mtls_identity, key_algorithm,
+required_resource_dimensions, live_check_required, stream_capable,
+max_stream_duration_seconds, max_session_lease_seconds, status and
+revision, and get takes its ID as --action (an ID as --after is); remote
+checkers reads the checker identities of --resource-server (required),
+each one's id, resource_server_id, public_mtls_identity, key_algorithm,
 allowed_tenant_ids, status and revision (never its key), and get takes
 its ID as --checker (an ID as --after is); remote tenants reads the
 instance's tenants, each one's id, name, secret_namespace, status,
@@ -830,8 +831,10 @@ tenant_id not empty, its allowed_profiles and allowed_scopes as a resource
 server's allowed_profiles and scopes; an action's action_name as an
 entry's exact_destination, its required_scopes and accepted_profiles as a
 resource server's scopes and allowed_profiles, its
-required_resource_dimensions each not empty, its live_check_required true
-or false, no member null; a checker's public_mtls_identity as a
+required_resource_dimensions each not empty, its live_check_required and
+stream_capable true or false, its max_stream_duration_seconds 1 to 3600 or
+null, its max_session_lease_seconds 1 to 15, no other member null; a
+checker's public_mtls_identity as a
 credential's public_identity, its key_algorithm ed25519 or p256, its
 allowed_tenant_ids each 1 to 255 bytes without a NUL, in strictly
 increasing byte order, no member null; a tenant's name not empty, its
@@ -1357,24 +1360,24 @@ over one connection, as tenant assignment writes do. create sends the
 --body file (POST to the resource server's actions), and update sends it
 to --action with \"expected_revision\":N appended (PATCH, a full replace of
 required_scopes, accepted_profiles, required_resource_dimensions,
-live_check_required and status). There is no disable: the service has no
-short disable of an action, so an action is disabled by an update whose
-file holds all five members: status \"disabled\", and the other four at
-their current values, as remote actions get --json shows them. --body,
---expected-revision, the gate (none), the waits and the answer are as for
-a resource server write: a created action must be of the
---resource-server and have the action_name, status,
-live_check_required, required_scopes, accepted_profiles and
-required_resource_dimensions sent (each list in its order) at revision 1,
-an updated one the --action of the --resource-server at the revision
-after --expected-revision with the status, live_check_required and lists
-sent, else exit 5; a file the server refuses (a member left out, in
+live_check_required, stream_capable, max_stream_duration_seconds,
+max_session_lease_seconds and status). There is no disable: the service
+has no short disable of an action, so an action is disabled by an update
+whose file holds all eight members: status \"disabled\", and the other
+seven at their current values, as remote actions get --json shows them.
+--body, --expected-revision, the gate (none), the waits and the answer are
+as for a resource server write: a created action must be of the
+--resource-server and have the action_name and every member sent (each
+list in its order) at revision 1, an updated one the --action of the
+--resource-server at the revision after --expected-revision with every
+member sent, else exit 5; a file the server refuses (a member left out, in
 another form or one it does not take, action_name on an update, the
 status alone, or a value its database refuses: an action_name with a
 space or a control character or over 2048 bytes, a scope outside the
-scope syntax, an empty dimension) is sent all the same, and a 2xx to it
-is exit 5, as is any other unknown outcome of it (check the file before
-writing again). The
+scope syntax, an empty dimension, a duration or lease outside its range,
+a duration on an action that is not stream_capable) is sent all the same,
+and a 2xx to it is exit 5, as is any other unknown outcome of it (check
+the file before writing again). The
 exit codes are those of the role binding writes (not_found: no such
 resource server or action of it; stale_revision: read it again with
 remote actions get; conflict: an action of that action_name exists on the

@@ -1940,7 +1940,7 @@ fn a_tenant_assignments_page_is_of_its_server_and_advances() {
 /// (`service/src/admin_http/objects.rs`).
 fn action(id: &str) -> String {
     format!(
-        r#"{{"id":"{id}","resource_server_id":"rsrv_1","action_name":"orders.read","required_scopes":["read"],"accepted_profiles":["human_session","wif"],"required_resource_dimensions":["region"],"live_check_required":true,"status":"disabled","revision":3}}"#
+        r#"{{"id":"{id}","resource_server_id":"rsrv_1","action_name":"orders.read","required_scopes":["read"],"accepted_profiles":["human_session","wif"],"required_resource_dimensions":["region"],"live_check_required":true,"stream_capable":true,"max_stream_duration_seconds":600,"max_session_lease_seconds":15,"status":"disabled","revision":3}}"#
     )
 }
 
@@ -1949,22 +1949,29 @@ fn read_action(body: &str, server: &str, action: &str) -> Result<Object, RemoteE
     Object::action(body.as_bytes(), &id(server), &id(action))
 }
 
-/// An action is exactly its nine members, in the service's order: `id` and
+/// An action is exactly its twelve members, in the service's order: `id` and
 /// `resource_server_id` each 1 to 255 bytes, `action_name` an egress
 /// destination's column checks (not empty, at most 2048 bytes, no
 /// whitespace or control character), `required_scopes` the scope tokens the
 /// column takes, `accepted_profiles` the stored profile names,
 /// `required_resource_dimensions` non-empty strings without a NUL (which no
-/// `jsonb` string holds), `live_check_required`
-/// a boolean, `status` `enabled` or `disabled`, `revision` an integer of at
-/// least 1, no member `null`; a get's `id` the `--action` and its
-/// `resource_server_id` the `--resource-server`.
+/// `jsonb` string holds), `live_check_required` and `stream_capable`
+/// booleans, `max_stream_duration_seconds` an integer of 1 to 3600 or
+/// `null`, `max_session_lease_seconds` an integer of 1 to 15, `status`
+/// `enabled` or `disabled`, `revision` an integer of at least 1, no other
+/// member `null`; a get's `id` the `--action` and its `resource_server_id`
+/// the `--resource-server`.
 // Mutants: a member's name, place or type not checked, or the count (a
 // tenant assignment's members taken); a scope, a profile or a dimension
 // the column refuses taken (a dimension with a NUL among them);
-// `live_check_required` other than a boolean taken; an `action_name` the
-// column refuses taken; any member `null` taken; the `id` or the
-// `resource_server_id` not compared with the one asked for.
+// `live_check_required` or `stream_capable` other than a boolean taken; a
+// duration or a lease out of its column's range taken (either bound off by
+// one, or the other's range checked), in another form than an integer
+// taken (a fraction, an exponent, a string), or a `null` lease taken; a
+// `null` duration refused; a duration taken on an action that is not
+// stream-capable; an `action_name` the column refuses taken; any
+// other member `null` taken; the `id` or the `resource_server_id` not
+// compared with the one asked for.
 #[test]
 fn an_action_is_exactly_its_shape() {
     let good = action("act_1");
@@ -1979,11 +1986,19 @@ fn an_action_is_exactly_its_shape() {
             "accepted_profiles",
             "required_resource_dimensions",
             "live_check_required",
+            "stream_capable",
+            "max_stream_duration_seconds",
+            "max_session_lease_seconds",
             "status",
             "revision",
         ]
     );
     let longest = "a".repeat(2048);
+    let capable = r#""stream_capable":true"#;
+    let duration = r#""max_stream_duration_seconds":600"#;
+    let lease = r#""max_session_lease_seconds":15"#;
+    let durations = |value: &str| with(&good, duration, &duration.replace("600", value));
+    let leases = |value: &str| with(&good, lease, &lease.replace("15", value));
     for body in [
         with(&good, r#"["human_session","wif"]"#, r#"["wif","wif"]"#),
         with(&good, r#"["read"]"#, r#"["!#[]~","read","read"]"#),
@@ -1991,6 +2006,11 @@ fn an_action_is_exactly_its_shape() {
         with(&good, r#"["region"]"#, r#"["region","a b","é"]"#),
         with(&good, r#"["region"]"#, "[]"),
         with(&good, "true", "false"),
+        with(&durations("null"), capable, r#""stream_capable":false"#),
+        durations("null"),
+        durations("1"),
+        durations("3600"),
+        leases("1"),
         with(&good, r#""disabled""#, r#""enabled""#),
         with(&good, "orders.read", &longest),
         with(&good, "orders.read", "orders/é"),
@@ -1998,6 +2018,35 @@ fn an_action_is_exactly_its_shape() {
         assert!(read_action(&body, "rsrv_1", "act_1").is_ok(), "{body}");
     }
     for body in [
+        // A duration on an action that admits no stream.
+        with(&good, capable, r#""stream_capable":false"#),
+        with(&good, capable, r#""stream_capable":null"#),
+        with(&good, capable, r#""stream_capable":1"#),
+        with(&good, capable, r#""stream_capable":"true""#),
+        durations("0"),
+        durations("3601"),
+        durations("-1"),
+        durations("600.0"),
+        durations("6e2"),
+        durations(r#""600""#),
+        durations("4294967896"),
+        durations("true"),
+        leases("0"),
+        leases("16"),
+        leases("3600"),
+        leases("-15"),
+        leases("null"),
+        leases("15.0"),
+        leases(r#""15""#),
+        leases("4294967311"),
+        with(&good, &format!(",{lease}"), ""),
+        with(&good, &format!(",{duration}"), ""),
+        with(&good, &format!(",{capable}"), ""),
+        with(
+            &good,
+            &format!("{duration},{lease}"),
+            &format!("{lease},{duration}"),
+        ),
         with(&good, r#""wif""#, r#""human""#),
         with(&good, r#""read""#, r#""a b""#),
         with(&good, r#""read""#, r#""""#),

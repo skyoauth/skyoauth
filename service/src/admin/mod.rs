@@ -804,8 +804,8 @@
 //!   role bindings"); the operations themselves are S5c ([`operator`],
 //!   "Pending operations").
 //! - The scope, profile and constraint vocabulary of a resource server, an
-//!   assignment or an action, and the T14.4 range rules of an action
-//!   (IR-101); leaving a disabled assignment's tenant out of a checker's
+//!   assignment or an action, and a lease ceiling above 15 seconds (IR-101,
+//!   waiting on OQ-IR-8); leaving a disabled assignment's tenant out of a checker's
 //!   effective set (OQ-ADR018-1).
 //! - The affected source IDs in an egress entry write's event: decided, not
 //!   implemented. IR-152 and OQ-IR-12 (decided, 2026-11-20) say "the audit

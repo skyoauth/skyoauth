@@ -10,7 +10,8 @@
 //! in-process TLS server, the request's exact path (under the resource
 //! server, `after` alone as its query, never a `limit`), the shared
 //! fixture's action printed (`--json` too, the lists' duplicates and order
-//! kept, `live_check_required` a boolean), the page's `next` and advance
+//! kept, `live_check_required` a boolean, the stream settings as stored),
+//! the page's `next` and advance
 //! rules, the get's IDs and the `resource_server_id` pinned to
 //! `--resource-server`, the column rules of a member, the catalogue's
 //! refusals (exit 1) and a body of another shape (exit 6). Every run is
@@ -196,7 +197,11 @@ fn the_help_shows_the_action_reads() {
         "a tenant assignment, an action or a checker of the --resource-server (its\n\
          resource_server_id);",
         "an action's action_name as an\nentry's exact_destination",
-        "its live_check_required true\nor false",
+        "required_resource_dimensions, live_check_required, stream_capable,\n\
+         max_stream_duration_seconds, max_session_lease_seconds, status and\nrevision,",
+        "its live_check_required and\nstream_capable true or false, its \
+         max_stream_duration_seconds 1 to 3600 or\nnull, its max_session_lease_seconds 1 to 15, \
+         no other member null;",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -240,7 +245,7 @@ mod unix {
     /// An action `id` named `name` (JSON text) of `rsrv_1`.
     fn action(id: &str, name: &str) -> String {
         format!(
-            r#"{{"id":"{id}","resource_server_id":"rsrv_1","action_name":{name},"required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"status":"enabled","revision":1}}"#
+            r#"{{"id":"{id}","resource_server_id":"rsrv_1","action_name":{name},"required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"stream_capable":false,"max_stream_duration_seconds":null,"max_session_lease_seconds":15,"status":"enabled","revision":1}}"#
         )
     }
 
@@ -257,6 +262,9 @@ mod unix {
         accepted_profiles: [\"human_cli\",\"wif\",\"human_cli\"]\n\
         required_resource_dimensions: [\"tenant\",\"region\",\"tenant\"]\n\
         live_check_required: true\n\
+        stream_capable: true\n\
+        max_stream_duration_seconds: 3600\n\
+        max_session_lease_seconds: 7\n\
         status: \"enabled\"\n\
         revision: 1\n";
 
@@ -301,7 +309,9 @@ mod unix {
         );
         assert!(
             run.stdout.ends_with(
-                "actions[1].live_check_required: false\nactions[1].status: \"enabled\"\n\
+                "actions[1].live_check_required: false\nactions[1].stream_capable: false\n\
+                 actions[1].max_stream_duration_seconds: null\n\
+                 actions[1].max_session_lease_seconds: 15\nactions[1].status: \"enabled\"\n\
                  actions[1].revision: 1\nnext: \"act_2\"\nresult: ok\n"
             ),
             "{run:?}"
@@ -351,7 +361,9 @@ mod unix {
     // Mutants: a member's check dropped or loosened (its name, its order,
     // the count, an empty or spaced `action_name`, a profile or a status
     // outside their names, a scope with a space, an empty dimension or one
-    // with a NUL, `live_check_required` not a boolean, a revision of 0, an empty ID);
+    // with a NUL, `live_check_required` or `stream_capable` not a boolean,
+    // a duration or a lease out of its range, a `null` or missing lease, a
+    // revision of 0, an empty ID);
     // an action of another resource server taken; a get's `id` not
     // compared with `--action`; a page's IDs not increasing, at or below
     // `--after`, or its `next` not its last ID (an empty page's included);
@@ -393,6 +405,33 @@ mod unix {
                 r#""live_check_required":false"#,
                 r#""live_check_required":0"#,
             ),
+            swap(r#""stream_capable":false"#, r#""stream_capable":null"#),
+            // A duration on an action that admits no stream.
+            swap(
+                r#""max_stream_duration_seconds":null"#,
+                r#""max_stream_duration_seconds":1"#,
+            ),
+            swap(
+                r#""max_stream_duration_seconds":null"#,
+                r#""max_stream_duration_seconds":0"#,
+            ),
+            swap(
+                r#""max_stream_duration_seconds":null"#,
+                r#""max_stream_duration_seconds":3601"#,
+            ),
+            swap(
+                r#""max_session_lease_seconds":15"#,
+                r#""max_session_lease_seconds":16"#,
+            ),
+            swap(
+                r#""max_session_lease_seconds":15"#,
+                r#""max_session_lease_seconds":0"#,
+            ),
+            swap(
+                r#""max_session_lease_seconds":15"#,
+                r#""max_session_lease_seconds":null"#,
+            ),
+            swap(r#","max_session_lease_seconds":15"#, ""),
             swap(r#""enabled""#, r#""pending""#),
             swap(r#""revision":1"#, r#""revision":0"#),
             swap(r#""id":"act_1""#, r#""id":"""#),

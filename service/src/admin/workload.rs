@@ -364,6 +364,9 @@ pub struct ActionCreate {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
 }
 
@@ -3976,6 +3979,9 @@ pub async fn create_resource_action(
             accepted_profiles: new.accepted_profiles.clone(),
             required_resource_dimensions: new.required_resource_dimensions.clone(),
             live_check_required: new.live_check_required,
+            stream_capable: new.stream_capable,
+            max_stream_duration_seconds: new.max_stream_duration_seconds,
+            max_session_lease_seconds: new.max_session_lease_seconds,
             status: new.status,
         };
         let row = registry::create_resource_action(&mut **transaction, &new).await?;
@@ -4054,6 +4060,9 @@ pub async fn disable_resource_action(
             accepted_profiles: before.accepted_profiles.clone(),
             required_resource_dimensions: before.required_resource_dimensions.clone(),
             live_check_required: before.live_check_required,
+            stream_capable: before.stream_capable,
+            max_stream_duration_seconds: before.max_stream_duration_seconds,
+            max_session_lease_seconds: before.max_session_lease_seconds,
             status: Status::Disabled,
         };
         let target = (id, expected_revision, &before);

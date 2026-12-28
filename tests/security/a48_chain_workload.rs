@@ -458,7 +458,8 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
     // The audience's action and checker, the `security_admin`'s too.
     let action_body = json!({
         "action_name": "deploy.run", "required_scopes": ["read"], "accepted_profiles": ["wif"],
-        "required_resource_dimensions": [], "live_check_required": false, "status": "enabled",
+        "required_resource_dimensions": [], "live_check_required": false, "stream_capable": false,
+    "max_stream_duration_seconds": null, "max_session_lease_seconds": 15, "status": "enabled",
     });
     let action_file = steps.chain.body_file("action.json", &action_body);
     let action_flags = [
