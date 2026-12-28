@@ -343,6 +343,16 @@ mod security {
             target_arch = "riscv64"
         )
     ))]
+    #[path = "a22_binary_dry_run.rs"]
+    mod a22_binary_dry_run;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
     #[path = "a22_binary_egress.rs"]
     mod a22_binary_egress;
     #[cfg(all(

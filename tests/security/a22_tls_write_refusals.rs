@@ -63,7 +63,8 @@
 //!
 //! [`stage`], its [`Stage`] and [`Case`] are also the A05 write route
 //! tests' (`security::a05_wire`), and with [`cases`] and the leaves the A22
-//! dry-run tests' (`security::a22_dry_run`).
+//! dry-run tests' (`security::a22_dry_run`, and through the built binary
+//! `security::a22_binary_dry_run`).
 //!
 //! **A22 M1a.** Registered on A22's M1a stage (scope `operator`), which is
 //! `implemented`: these tests are part of its evidence.
@@ -121,7 +122,7 @@ use crate::harness::admin_tls::{
 // The fixture
 
 /// The instance ID [`stage`] bootstraps.
-const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f3";
+pub(super) const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f3";
 
 /// `adm_first`, the bootstrapped instance `security_admin`.
 pub(super) const SEC: &str = "client_ed25519";
@@ -556,7 +557,7 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
 }
 
 impl Stage {
-    fn address(&self) -> std::net::SocketAddr {
+    pub(super) fn address(&self) -> std::net::SocketAddr {
         self.listener.as_ref().expect("a listener").address()
     }
 
@@ -655,7 +656,7 @@ impl Case {
     /// checker's tenant route names a `{tenant}` too, but on the instance's,
     /// and the tenant's own `PATCH` (`/admin/v1/tenants/{tenant}`) is an
     /// instance `security_admin`'s.
-    fn is_tenant(&self) -> bool {
+    pub(super) fn is_tenant(&self) -> bool {
         self.route.starts_with("/admin/v1/tenants/{tenant}/")
     }
 }
