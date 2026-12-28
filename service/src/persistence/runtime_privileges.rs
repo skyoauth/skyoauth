@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 41] = [
+    const CLASSIFIED: [&str; 45] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -293,6 +293,8 @@ mod tests {
         "audit_event",
         "audit_sink_cursor",
         "browser_flow_binding",
+        "cli_refresh_credential",
+        "cli_refresh_family",
         "consumed_assertion",
         "egress_allowlist_entry",
         "human_access_policy",
@@ -300,6 +302,8 @@ mod tests {
         "human_provider",
         "instance_security_policy",
         "issuer_key_version",
+        "oauth_authorization_code",
+        "oauth_authorization_request",
         "oauth_client",
         "oauth_client_resource_server",
         "oidc_transaction",
@@ -435,7 +439,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 41] = [
+        let pinned: [(&str, &[&str]); 45] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -481,6 +485,33 @@ mod tests {
             ),
             // The one-time consumptions of `persistence::human` (0015).
             ("browser_flow_binding", &["consumed_at"]),
+            // The rotation, retry receipt and envelope purge of
+            // `persistence::human` (0016).
+            (
+                "cli_refresh_credential",
+                &[
+                    "consumed_at",
+                    "retry_request_id_hash",
+                    "retry_payload_hash",
+                    "retry_until",
+                    "retry_successor_generation",
+                    "retry_policy_revision",
+                    "encrypted_retry_response",
+                    "retry_encryption_key_ref",
+                ],
+            ),
+            // The generation, the narrowed limits and the revocation of
+            // `persistence::human` (0016).
+            (
+                "cli_refresh_family",
+                &[
+                    "absolute_expires_at",
+                    "idle_timeout_seconds",
+                    "idle_expires_at",
+                    "current_generation",
+                    "revoked_at",
+                ],
+            ),
             ("consumed_assertion", &[]),
             ("egress_allowlist_entry", &["status", "revision"]),
             // The status writes and the revocation of `persistence::human`.
@@ -499,6 +530,21 @@ mod tests {
                 ],
             ),
             ("issuer_key_version", &[]),
+            // The one-time code consumption of `persistence::human` (0016).
+            ("oauth_authorization_code", &["consumed_at"]),
+            // The binding, approval and consumption of `persistence::human`
+            // (0016).
+            (
+                "oauth_authorization_request",
+                &[
+                    "browser_flow_hash",
+                    "principal_id",
+                    "human_authentication_id",
+                    "confirmation_status",
+                    "approved_at",
+                    "consumed_at",
+                ],
+            ),
             ("oauth_client", &["status", "revision"]),
             ("oauth_client_resource_server", &[]),
             ("oidc_transaction", &["consumed_at"]),

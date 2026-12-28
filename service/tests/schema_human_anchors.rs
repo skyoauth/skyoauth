@@ -821,12 +821,9 @@ async fn no_row_is_ever_deleted() {
     }
     // A table no foreign key references reaches its TRUNCATE guard;
     // PostgreSQL refuses to truncate a referenced one before any trigger
-    // (`human_authentication` is referenced by `0015`'s `session`).
-    for table in [
-        "oauth_client_resource_server",
-        "human_access_policy",
-        "tenant_login_state",
-    ] {
+    // (`human_authentication` is referenced by `0015`'s `session`, and
+    // `human_access_policy` by `0016`'s codes and refresh families).
+    for table in ["oauth_client_resource_server", "tenant_login_state"] {
         guarded(&pool, &format!("TRUNCATE {table}")).await;
     }
     db.drop([pool]).await;

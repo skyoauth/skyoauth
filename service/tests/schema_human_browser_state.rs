@@ -446,7 +446,9 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
     .await;
     // Exactly the 15-minute ceiling is accepted.
     run(&pool, &transaction("expires_at", "'2026-01-01T00:15:00Z'")).await;
-    // A native transaction on the native binding, with its request.
+    // A native transaction on the native binding. Its request, which `0016`
+    // makes a foreign key, is left out: whether one is required is open,
+    // and schema_human_native_state.rs inserts one with a request.
     run(
         &pool,
         "INSERT INTO oidc_transaction (state_hash, hash_key_version, tenant_id, flow_kind, \
@@ -457,7 +459,7 @@ async fn a_transaction_belongs_to_a_binding_of_its_tenant_and_kind() {
          (decode(repeat('14', 32), 'hex'), 'k1', 'ten_a', 'native', \
          decode(repeat('02', 32), 'hex'), 'hp_a', 1, 1, 'https://idp.example', \
          'https://issuer.example/oauth/callback', NULL, decode(repeat('15', 32), 'hex'), \
-         decode(repeat('07', 48), 'hex'), 'pkce-1', 'nar_1', '2026-01-01T00:00:00Z', \
+         decode(repeat('07', 48), 'hex'), 'pkce-1', NULL, '2026-01-01T00:00:00Z', \
          '2026-01-01T00:10:00Z')",
     )
     .await;

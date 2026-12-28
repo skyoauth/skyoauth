@@ -122,7 +122,14 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # (`create_browser_flow_binding`, `consume_browser_flow_binding`,
 # `create_oidc_transaction`, `consume_oidc_transaction`, `create_session`,
 # `touch_session`, `revoke_session`,
-# `revoke_sessions_by_upstream_subject`), and
+# `revoke_sessions_by_upstream_subject`) and the native-state writers of
+# `0016` (`create_authorization_request`,
+# `authenticate_authorization_request`, `approve_authorization_request`,
+# `deny_authorization_request`, `consume_authorization_request`,
+# `consume_authorization_code`, `create_cli_refresh_family`,
+# `rotate_cli_refresh_credential`, `revoke_cli_refresh_family`,
+# `narrow_cli_refresh_families`,
+# `purge_expired_refresh_retry_envelopes`), and
 # `ids::test_support`, the deterministic ID generator `SequentialIds`. It
 # also compiles `persistence::registry::mirror::sync`, which mirrors the
 # default signature algorithm policy (the server calls

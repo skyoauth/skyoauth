@@ -3418,14 +3418,138 @@ the target of the session's authentication reference.
 - **Left to the writing service (open):** that an app binding's
   `canonical_origin` is its origin's; that the transaction's origin is its
   binding's (checked when it is consumed, not stored); the form of
-  `validated_return_path`; the table of `native_request_id` and whether a
-  native transaction requires one (OAuthAuthorizationRequest, later work);
-  which selector a verified logout uses and whether one without a `sid` ends
+  `validated_return_path`; whether a native transaction requires a
+  `native_request_id` (`0016` adds its table and foreign key); which selector a verified logout uses and whether one without a `sid` ends
   every session of the subject (OQ-ADR003-2); the PKCE-context key
   (OQ-ADR003-3).
 - **Decided, and checked by the writing service, not here:** a session is
   created only for a security-enabled origin (OQ-API-1, API-134). The live
   read does not check the origin's state, so a logout keeps working.
+
+## What 0016 adds
+
+The native login and refresh state of tasks section 3 (B1 PR 3):
+`oauth_authorization_request`, `oauth_authorization_code`,
+`cli_refresh_family` and `cli_refresh_credential`, with their repositories
+(`persistence::human`), and `oidc_transaction_native_request_id_fkey`, the
+foreign key `0015` left open from `oidc_transaction.native_request_id` to
+the request. No route, handler or command writes them yet. Two new unique
+keys are reference targets: `human_authentication_principal_key`
+(`tenant_id, id, principal_id`, the family's authentication) and
+`human_access_policy_id_client_audience_key`
+(`tenant_id, id, oauth_client_id, resource_server_id`, the code's policy).
+
+| Table | Columns |
+| --- | --- |
+| `oauth_authorization_request` | `id` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `flow_kind` (always `native`), `oauth_client_id`, `browser_flow_hash`, `principal_id`, `human_authentication_id`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `redirect_uri`, `pkce_challenge`, `pkce_method` (`S256`), `resource_server_id`, `scopes`, `protected_client_state`, `client_state_key_ref`, `request_digest`, `csrf_verifier`, `confirmation_status`, `created_at`, `approved_at`, `expires_at`, `consumed_at` |
+| `oauth_authorization_code` | `code_hash`, `hash_key_version` (together the primary key), `tenant_id`, `request_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `redirect_uri`, `pkce_challenge`, `pkce_method`, `resource_server_id`, `scopes`, `human_access_policy_id`, `issued_at`, `expires_at`, `consumed_at` |
+| `cli_refresh_family` | `id` (primary key), `tenant_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `resource_server_id`, `approved_scopes`, `created_at`, `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `revoked_at` |
+| `cli_refresh_credential` | `id` (primary key), `token_hash`, `hash_key_version` (unique together), `tenant_id`, `family_id`, `generation`, `parent_id`, `scopes`, `issued_at`, `expires_at`, `consumed_at`, `retry_request_id_hash`, `retry_payload_hash`, `retry_until`, `retry_successor_generation`, `retry_policy_revision`, `encrypted_retry_response`, `retry_encryption_key_ref` |
+
+- **No secret is stored** (tasks section 3 "One-time state"; ADR-003 item
+  2; T10.3). The request handle, the code, the refresh token, the retry
+  request ID and the retry payload are keyed hashes as in `0015` (32 to 64
+  bytes, one `hash_key_version` per row, OQ-ADR003-1), which the caller
+  computes. The client state is opaque protected bytes (1 to 1024) with
+  `client_state_key_ref`; the retry response envelope is opaque encrypted
+  bytes (1 to 16384, inferred) with `retry_encryption_key_ref`. The schema
+  neither encrypts nor reads either, and nothing here holds key material.
+- **Same tenant** (IR-031): every reference is a composite foreign key with
+  the tenant; nothing cascades. A request's binding is
+  `(tenant_id, browser_flow_hash, hash_key_version, flow_kind)` onto a
+  native binding under the row's key version, one request per binding
+  (`_browser_flow_key`); its authentication, once set, is
+  `(tenant_id, human_authentication_id, principal_id, provider_id)`, so the
+  human's provider is the request's. A code's request reference carries
+  the client, audience, principal and authentication
+  (`oauth_authorization_code_request_fkey`, onto
+  `oauth_authorization_request_code_key`), one code per request (inferred),
+  and its policy is the client's for that audience
+  (`oauth_authorization_code_policy_fkey`). A family names its
+  authentication with its principal and the client's policy for the
+  audience (`cli_refresh_family_policy_fkey`, inferred: the snapshot's
+  source), one family per authentication, client and audience. A
+  credential's parent is a credential of the same family, generation 1
+  exactly has none, and `(family_id, generation)` is unique.
+- **Lifetimes** (lifetimes contract; ADR-004): a request lives at most 15
+  minutes after `created_at` (10 by default, the configuration's), a code
+  at most 5 minutes after `issued_at` (60 seconds by default). A family's
+  absolute deadline is at most 168 hours after `created_at` (12 hours by
+  default), its idle timeout 1 to 86400 seconds (1 hour by default), and its
+  idle deadline never passes the absolute one. A credential lives at most
+  168 hours after `issued_at`; the repository makes it expire at the
+  family's idle deadline (inferred). A retry window ends at most 30 seconds
+  after the consumption, non-sliding. The request's `created_at` is beyond
+  tasks section 3's list (inferred), so its ceiling is checked here.
+- **Transitions** (`oauth_authorization_request_transition`, on
+  `skyoauth_check_authorization_request()`): `pending` to `authenticated`,
+  `pending` or `authenticated` to `denied`, `authenticated` to `approved`;
+  the binding is rotated only in the update that stores the
+  authentication (T40.12); a consumed request never changes; an expired
+  one is not authenticated or approved, by `clock_timestamp()`. Each
+  status holds what it records (`_status_check`): an approval only with
+  its consumption. The status names and the internal `id` (as
+  `session.internal_ref`) are inferred.
+- **Refresh** (`cli_refresh_family_transition`, on
+  `skyoauth_check_refresh_family()`): the generation moves up by exactly
+  one; a rotation or an advance of the idle deadline only for a live
+  family, to at most the idle timeout after `clock_timestamp()`; the
+  absolute deadline and the idle timeout are never raised (LT-005, LT-010,
+  LT-011); a revoked family never changes again. The receipt
+  (`cli_refresh_credential_receipt`, on `skyoauth_check_refresh_receipt()`)
+  is written only in the update that consumes the credential, whole or not
+  at all, for the next generation; the envelope is then only cleared.
+- **Fixed at insert** (`_immutable`): every column but a request's callback
+  columns, status, `approved_at` and `consumed_at`; a code's
+  `consumed_at`; a family's deadlines, idle timeout, generation and
+  `revoked_at`; a credential's `consumed_at`, receipt and envelope. **Set
+  once** (`_set_once`, `_consumed_once`, `_revoked_once`).
+- **Not dated in the future** (`_not_future`): `skyoauth_reject_future_row()`
+  of `0015` for a `created_at`, and the new
+  `skyoauth_reject_future_issue()` for an `issued_at`, by
+  `clock_timestamp()` because a rotation issues at the time it read after
+  waiting for its lock (inferred).
+- **Enabled assignment** (`_assignment_active`, the `0010` guard): when a
+  request, a code or a family is written (inferred: the three audience
+  references).
+- **One-time writes** are the repositories'. The callback and the rotation
+  lock their rows and judge every deadline by `clock_timestamp()` read
+  after the lock; the approval, the denial, the supersession and the code
+  redemption are single conditional `UPDATE`s by `statement_timestamp()`,
+  as every one-time consume. Of two racing writes one wins, under `READ
+  COMMITTED`, PostgreSQL's default; at `REPEATABLE READ` or `SERIALIZABLE`
+  the loser may instead fail with `40001` (`Retry`), a deny too. A rotation
+  consumes the presented credential, advances the family and inserts the
+  one successor in one statement.
+- **Indexes:** the referencing side of each foreign key no key leads (the
+  `0007` rule).
+- **Never removed** (`_no_delete`, `_no_truncate`); pruning is a later job.
+- **Runtime grants:** `SELECT` and `INSERT` on the four tables; `UPDATE`
+  only of the request's `browser_flow_hash`, `principal_id`,
+  `human_authentication_id`, `confirmation_status`, `approved_at` and
+  `consumed_at`; the code's `consumed_at`; the family's
+  `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`,
+  `current_generation` and `revoked_at`; the credential's `consumed_at`,
+  receipt and envelope columns; no `DELETE`.
+- **Inferred, beyond the sources:** the internal `id` of the request and
+  the credential; the request's `created_at` and `flow_kind`; the status
+  names; a loopback redirect with an explicit port and a path; one key
+  version per row; one code per request; the family's reference to the
+  policy; a credential expiring at the family's idle deadline; the
+  envelope bound of 16384 bytes; narrowing the idle deadline to at most the
+  new timeout after now (the family records no last-rotation time); a purge
+  that clears the envelope and its key reference and keeps the receipt;
+  the assignment guard on the three tables; `clock_timestamp()` for
+  `issued_at`.
+- **Open, not enforced here:** whether a native transaction requires a
+  request (the column stays nullable); the client-state key (OQ-ADR003-3);
+  the retry envelope's key and lifecycle (OQ-ADR004-1); which events
+  advance the idle deadline (OQ-LT-3; the repository advances it only at
+  rotation); the instance limits of OQ-LT-7; that the family's snapshot is
+  taken at the code exchange and within the policy's limits; that the
+  request's audience, scopes and redirect are the client's.
+- **Fail closed:** an approval whose binding a new native start consumes
+  while it runs consumes the request but issues no code.
 
 ## Limits
 
@@ -4948,3 +5072,62 @@ crate-private, reached by tests through `human::test_support`.
 matching provider and login state, and tells a provider missing from the
 tenant (`Invariant` naming `human_authentication_provider_id_fkey`) from a
 stale one (`StaleRevision`) in the same statement.
+
+### The `0016` native-state tables
+
+The same module holds the `0016` tables, with the same `KeyedDigest` and
+`OpaqueBytes`, and lifetimes from the database's clock. "Live" below means
+the conditions of `get_live_human_authentication` (not revoked, not
+expired, the provider the tenant's active one, both epochs current).
+
+- **Requests:** `create_authorization_request` (pending, no human; its two
+  hashes share one key version, or `Other` before any statement);
+  `get_authorization_request` (as stored); `get_live_authorization_request`
+  (tenant, handle hash, binding hash: authenticated, unconsumed, unexpired,
+  its binding unconsumed and unexpired, its provider active at its epochs,
+  its authentication not revoked or expired).
+  `authenticate_authorization_request` stores the human and rotates the
+  binding at the callback: it locks the request, reads `clock_timestamp()`,
+  and requires a pending, unexpired request, a live authentication of the
+  principal and the request's provider and epochs, and a native
+  replacement binding of the same key version, unconsumed, unexpired and
+  expiring no later than the request; the old binding is consumed.
+  `approve_authorization_request` (live, with the request digest and a
+  policy for the client and audience) approves and consumes the request,
+  consumes its binding and issues the one code, copying the request's
+  fields. `deny_authorization_request` denies an unconsumed request, even
+  an expired one; `consume_authorization_request` supersedes the request
+  on a binding, keeping its status. Each consumes the binding if it was
+  not.
+- **Codes:** `get_authorization_code` (as stored) and
+  `consume_authorization_code` (tenant, client, code hash, exact redirect
+  and challenge; unconsumed, unexpired, its authentication live).
+- **Refresh:** `create_cli_refresh_family` inserts the family and its first
+  credential only for a live authentication (`StaleRevision`; a missing or
+  mismatched one is `Invariant` naming
+  `cli_refresh_family_authentication_fkey`). `get_cli_refresh_family` and
+  `get_cli_refresh_credential` read as stored; `get_live_cli_refresh_family`
+  (tenant, authentication, client, audience) requires it unrevoked, before
+  its idle deadline and its authentication live.
+  `rotate_cli_refresh_credential` locks the credential and its family,
+  reads `clock_timestamp()`, and requires the credential unconsumed,
+  current and unexpired, the family unrevoked, before its idle deadline and
+  of the presenting client, the scopes within the approved ones and the
+  authentication live; then, in one statement, it consumes the credential
+  (with the retry receipt and envelope when the attempt opted in), moves
+  the family to the next generation and its idle deadline to the timeout
+  after now, capped at the absolute deadline, and inserts the successor.
+  A consumed credential presented again gets `None`; the caller decides on
+  replay. `get_live_refresh_retry` returns the consumed credential of an
+  exact retry only within its window, with its envelope, while the
+  successor is current, the family live and the policy at the issued
+  revision. `revoke_cli_refresh_family` is idempotent;
+  `narrow_cli_refresh_families` lowers the limits of a client's unrevoked
+  families for an audience and never raises any;
+  `purge_expired_refresh_retry_envelopes` clears the envelopes whose window
+  passed and returns how many.
+
+These writers are crate-private too, reached by tests through
+`human::test_support`. The two consumes of `0015` judge by
+`statement_timestamp()`, as one-time consumes; their doc comments now say
+so.

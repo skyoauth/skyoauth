@@ -135,8 +135,10 @@ pub async fn get_browser_flow_binding<'e>(
 /// transaction: the one a new flow in the same cookie slot replaces
 /// (design section 5.1 step 5), named by the cookie the handler was sent,
 /// its flow kind and its origin (`None` for a native flow). One
-/// conditional `UPDATE` by the database's clock: the binding must match,
-/// be unconsumed and unexpired. `None` for a binding that is missing, of
+/// conditional `UPDATE` by the statement's time (`statement_timestamp()`),
+/// as every one-time consume: the binding must match, be unconsumed and
+/// unexpired. A new native start also consumes the request of the replaced
+/// binding (the crate-private `consume_authorization_request`). `None` for a binding that is missing, of
 /// another tenant, kind or origin, consumed or expired; of two racing calls
 /// one gets the binding and the other `None`. That holds under `READ
 /// COMMITTED`, PostgreSQL's default; in a caller transaction at `REPEATABLE
@@ -178,7 +180,9 @@ pub(crate) async fn consume_browser_flow_binding<'e>(
 /// (`oidc_transaction_browser_flow_fkey`); its provider a provider of the
 /// tenant (`oidc_transaction_provider_id_fkey`); its origin an application
 /// origin of the tenant, set exactly for an app flow; and a native request
-/// only for a native flow. The three hashes must share one key version, or
+/// only for a native flow, a native request of the tenant
+/// (`oidc_transaction_native_request_id_fkey`, `0016`); whether a native
+/// flow requires one is open. The three hashes must share one key version, or
 /// it is [`RegistryError::Other`] before any statement runs. Whether the
 /// binding is live and the epochs current is checked when the transaction is
 /// consumed, not here. A state hash already stored under the same key version is
@@ -254,8 +258,9 @@ pub async fn get_oidc_transaction<'e>(
 
 /// Consumes an OIDC transaction and its browser-flow binding together, at
 /// the callback (design section 5.1 step 4; ADR-003 item 8): a state alone
-/// is never enough. In one statement by the database's clock, the
-/// transaction must be of `tenant_id`, `flow_kind` and
+/// is never enough. In one statement by the statement's time
+/// (`statement_timestamp()`), as every one-time consume, the transaction
+/// must be of `tenant_id`, `flow_kind` and
 /// `application_origin_id` (`None` for a native flow), match `state_hash`
 /// and name the binding `browser_flow_hash`, from the browser's flow
 /// cookie, under the same key version; be unconsumed and unexpired; its

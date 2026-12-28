@@ -29,11 +29,12 @@ const GUARD: &str = "SK001";
 /// `recovery_state` and `recovery_key_history`, which bootstrap and the
 /// restore write, and `administrative_operation`,
 /// which the recovery challenges write), of the seven human-login tables of
-/// `0014` and the three browser-state tables of `0015`, which
-/// [`crate::persistence::human`] writes and reads, and of the
-/// three list domains, as migrations `0002` to `0005`, `0007`,
-/// `0008`, `0009`, `0014` and `0015` name them, the constraint names that the `0010`
-/// assignment guards raise ([`ASSIGNMENT_ACTIVE`], and on the `0014` tables
+/// `0014`, the three browser-state tables of `0015` and the four
+/// native-state tables of `0016`, which [`crate::persistence::human`]
+/// writes and reads, and of the three list domains, as migrations `0002`
+/// to `0005`, `0007`, `0008`, `0009` and `0014` to `0016` name them, the
+/// constraint names that the `0010` assignment guards raise
+/// ([`ASSIGNMENT_ACTIVE`], and on the `0014` and `0016` tables
 /// [`HUMAN_ASSIGNMENT_ACTIVE`]), the name the `0014` active-provider guard
 /// raises (`human_provider_active_enabled`), the two names the
 /// `0011` egress guard trigger raises ([`EGRESS_ENTRY_ENABLED`]), and the
@@ -195,6 +196,65 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "browser_flow_binding_tenant_flow_key",
     "browser_flow_binding_tenant_id_fkey",
     "browser_flow_binding_tenant_id_octet_length_check",
+    // The CLI refresh credentials and families of `0016`, written by
+    // `crate::persistence::human`.
+    "cli_refresh_credential_consumed_at_range_check",
+    "cli_refresh_credential_expires_at_range_check",
+    "cli_refresh_credential_family_generation_key",
+    "cli_refresh_credential_family_id_fkey",
+    "cli_refresh_credential_family_id_octet_length_check",
+    "cli_refresh_credential_family_key",
+    "cli_refresh_credential_generation_check",
+    "cli_refresh_credential_hash_key_version_check",
+    "cli_refresh_credential_hash_key_version_octet_length_check",
+    "cli_refresh_credential_id_check",
+    "cli_refresh_credential_id_octet_length_check",
+    "cli_refresh_credential_issued_at_range_check",
+    "cli_refresh_credential_lifetime_check",
+    "cli_refresh_credential_parent_check",
+    "cli_refresh_credential_parent_id_fkey",
+    "cli_refresh_credential_parent_id_octet_length_check",
+    "cli_refresh_credential_parent_key",
+    "cli_refresh_credential_pkey",
+    "cli_refresh_credential_retry_encryption_key_ref_check",
+    "cli_refresh_credential_retry_envelope_check",
+    "cli_refresh_credential_retry_id_hash_octet_length_check",
+    "cli_refresh_credential_retry_key_ref_no_space_check",
+    "cli_refresh_credential_retry_key_ref_octet_length_check",
+    "cli_refresh_credential_retry_payload_hash_octet_length_check",
+    "cli_refresh_credential_retry_policy_revision_check",
+    "cli_refresh_credential_retry_receipt_check",
+    "cli_refresh_credential_retry_response_octet_length_check",
+    "cli_refresh_credential_retry_successor_check",
+    "cli_refresh_credential_retry_until_range_check",
+    "cli_refresh_credential_retry_window_check",
+    "cli_refresh_credential_tenant_id_fkey",
+    "cli_refresh_credential_tenant_id_octet_length_check",
+    "cli_refresh_credential_token_hash_key",
+    "cli_refresh_credential_token_hash_octet_length_check",
+    "cli_refresh_family_absolute_expires_at_range_check",
+    "cli_refresh_family_absolute_lifetime_check",
+    // As `human_access_policy_assignment_active` below.
+    "cli_refresh_family_assignment_active",
+    "cli_refresh_family_authentication_client_audience_key",
+    "cli_refresh_family_authentication_fkey",
+    "cli_refresh_family_authentication_id_octet_length_check",
+    "cli_refresh_family_client_id_octet_length_check",
+    "cli_refresh_family_created_at_range_check",
+    "cli_refresh_family_current_generation_check",
+    "cli_refresh_family_id_check",
+    "cli_refresh_family_id_octet_length_check",
+    "cli_refresh_family_idle_deadline_check",
+    "cli_refresh_family_idle_expires_at_range_check",
+    "cli_refresh_family_idle_timeout_seconds_check",
+    "cli_refresh_family_pkey",
+    "cli_refresh_family_policy_fkey",
+    "cli_refresh_family_principal_id_octet_length_check",
+    "cli_refresh_family_revoked_at_range_check",
+    "cli_refresh_family_server_id_octet_length_check",
+    "cli_refresh_family_tenant_id_fkey",
+    "cli_refresh_family_tenant_id_id_key",
+    "cli_refresh_family_tenant_id_octet_length_check",
     "consumed_assertion_consumed_at_range_check",
     "consumed_assertion_digest_key_version_check",
     "consumed_assertion_digest_key_version_octet_length_check",
@@ -227,6 +287,8 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "human_access_policy_client_id_octet_length_check",
     "human_access_policy_consumer_check",
     "human_access_policy_id_check",
+    // Added by `0016`: the target of a refresh family's policy reference.
+    "human_access_policy_id_client_audience_key",
     "human_access_policy_id_octet_length_check",
     "human_access_policy_max_ttl_check",
     "human_access_policy_origin_audience_key",
@@ -252,6 +314,9 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "human_authentication_pkey",
     "human_authentication_principal_id_fkey",
     "human_authentication_principal_id_octet_length_check",
+    // Added by `0016`: the target of a refresh family's authentication
+    // reference.
+    "human_authentication_principal_key",
     "human_authentication_principal_kind_check",
     // Added by `0015`: the target of a session's authentication reference.
     "human_authentication_principal_provider_key",
@@ -310,6 +375,84 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "instance_security_policy_pkey",
     "instance_security_policy_revision_check",
     "instance_security_policy_signature_algorithm_policy_check",
+    // The native authorization requests and codes of `0016`, written by
+    // `crate::persistence::human`.
+    // As `human_access_policy_assignment_active` above.
+    "oauth_authorization_code_assignment_active",
+    "oauth_authorization_code_auth_id_octet_length_check",
+    "oauth_authorization_code_client_id_octet_length_check",
+    "oauth_authorization_code_code_hash_octet_length_check",
+    "oauth_authorization_code_consumed_at_range_check",
+    "oauth_authorization_code_expires_at_range_check",
+    "oauth_authorization_code_hash_key_version_check",
+    "oauth_authorization_code_hash_key_version_octet_length_check",
+    "oauth_authorization_code_issued_at_range_check",
+    "oauth_authorization_code_lifetime_check",
+    "oauth_authorization_code_pkce_challenge_check",
+    "oauth_authorization_code_pkce_method_check",
+    "oauth_authorization_code_pkey",
+    "oauth_authorization_code_policy_fkey",
+    "oauth_authorization_code_policy_id_octet_length_check",
+    "oauth_authorization_code_principal_id_octet_length_check",
+    "oauth_authorization_code_redirect_uri_check",
+    "oauth_authorization_code_redirect_uri_loopback_check",
+    "oauth_authorization_code_redirect_uri_no_space_check",
+    "oauth_authorization_code_redirect_uri_octet_length_check",
+    "oauth_authorization_code_request_fkey",
+    "oauth_authorization_code_request_id_octet_length_check",
+    "oauth_authorization_code_request_key",
+    "oauth_authorization_code_server_id_octet_length_check",
+    "oauth_authorization_code_tenant_id_fkey",
+    "oauth_authorization_code_tenant_id_octet_length_check",
+    "oauth_authorization_request_approval_check",
+    "oauth_authorization_request_approved_at_range_check",
+    // As `human_access_policy_assignment_active` above.
+    "oauth_authorization_request_assignment_active",
+    "oauth_authorization_request_assignment_fkey",
+    "oauth_authorization_request_auth_id_octet_length_check",
+    "oauth_authorization_request_authentication_fkey",
+    "oauth_authorization_request_browser_flow_fkey",
+    "oauth_authorization_request_browser_flow_key",
+    "oauth_authorization_request_client_id_fkey",
+    "oauth_authorization_request_client_id_octet_length_check",
+    "oauth_authorization_request_client_state_key_ref_check",
+    "oauth_authorization_request_client_state_octet_length_check",
+    "oauth_authorization_request_code_key",
+    "oauth_authorization_request_confirmation_status_check",
+    "oauth_authorization_request_consumed_at_range_check",
+    "oauth_authorization_request_created_at_range_check",
+    "oauth_authorization_request_csrf_verifier_octet_length_check",
+    "oauth_authorization_request_expires_at_range_check",
+    "oauth_authorization_request_flow_hash_octet_length_check",
+    "oauth_authorization_request_flow_kind_check",
+    "oauth_authorization_request_hash_key_version_check",
+    "oauth_authorization_request_hash_key_version_octet_length_check",
+    "oauth_authorization_request_id_check",
+    "oauth_authorization_request_id_hash_key",
+    "oauth_authorization_request_id_hash_octet_length_check",
+    "oauth_authorization_request_id_octet_length_check",
+    "oauth_authorization_request_lifetime_check",
+    "oauth_authorization_request_pkce_challenge_check",
+    "oauth_authorization_request_pkce_method_check",
+    "oauth_authorization_request_pkey",
+    "oauth_authorization_request_principal_check",
+    "oauth_authorization_request_principal_id_octet_length_check",
+    "oauth_authorization_request_provider_auth_epoch_check",
+    "oauth_authorization_request_provider_id_fkey",
+    "oauth_authorization_request_provider_id_octet_length_check",
+    "oauth_authorization_request_redirect_uri_check",
+    "oauth_authorization_request_redirect_uri_loopback_check",
+    "oauth_authorization_request_redirect_uri_no_space_check",
+    "oauth_authorization_request_redirect_uri_octet_length_check",
+    "oauth_authorization_request_request_digest_octet_length_check",
+    "oauth_authorization_request_server_id_octet_length_check",
+    "oauth_authorization_request_state_key_ref_no_space_check",
+    "oauth_authorization_request_state_key_ref_octet_length_check",
+    "oauth_authorization_request_status_check",
+    "oauth_authorization_request_tenant_auth_generation_check",
+    "oauth_authorization_request_tenant_id_fkey",
+    "oauth_authorization_request_tenant_id_id_key",
+    "oauth_authorization_request_tenant_id_octet_length_check",
     // The `0014` OAuth clients and their audiences.
     "oauth_client_client_id_check",
     "oauth_client_client_id_key",
@@ -356,6 +499,8 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "oidc_transaction_hash_key_version_octet_length_check",
     "oidc_transaction_lifetime_check",
     "oidc_transaction_native_request_id_check",
+    // Added by `0016`: the native transaction's request.
+    "oidc_transaction_native_request_id_fkey",
     "oidc_transaction_native_request_id_octet_length_check",
     "oidc_transaction_native_request_kind_check",
     "oidc_transaction_nonce_hash_octet_length_check",
@@ -698,11 +843,16 @@ pub const ASSIGNMENT_ACTIVE: [&str; 2] = [
 /// The constraint names that the `0010` guard function raises through the
 /// two triggers `0014` adds, when the audience tenant assignment of a new
 /// OAuth client audience row or human access policy is not enabled
-/// (IR-080). Kept apart from [`ASSIGNMENT_ACTIVE`], whose two names a
+/// (IR-080), and through the three triggers `0016` adds, when that of a new
+/// native authorization request, authorization code or CLI refresh family
+/// is not. Kept apart from [`ASSIGNMENT_ACTIVE`], whose two names a
 /// security test pins; both are in [`KNOWN_CONSTRAINTS`] and map to
 /// [`InvariantKind::AssignmentActive`] too.
-pub const HUMAN_ASSIGNMENT_ACTIVE: [&str; 2] = [
+pub const HUMAN_ASSIGNMENT_ACTIVE: [&str; 5] = [
+    "cli_refresh_family_assignment_active",
     "human_access_policy_assignment_active",
+    "oauth_authorization_code_assignment_active",
+    "oauth_authorization_request_assignment_active",
     "oauth_client_resource_server_assignment_active",
 ];
 
@@ -885,10 +1035,11 @@ pub enum InvariantKind {
     /// `23502`: a required column is `NULL`.
     NotNull,
     /// `23514` from a `0010` guard trigger ([`ASSIGNMENT_ACTIVE`], and
-    /// [`HUMAN_ASSIGNMENT_ACTIVE`] for the two `0014` adds): the audience
-    /// tenant assignment that a new audience row of a service identity, a
-    /// grant or an OAuth client, or a new human access policy, references
-    /// exists but is not enabled (IR-080; provisional lead pick,
+    /// [`HUMAN_ASSIGNMENT_ACTIVE`] for the two `0014` and the three `0016`
+    /// adds): the audience tenant assignment that a new audience row of a
+    /// service identity, a grant or an OAuth client, a new human access
+    /// policy, or a new native authorization request, authorization code or
+    /// CLI refresh family, references exists but is not enabled (IR-080; provisional lead pick,
     /// 2026-11-22). A missing assignment is [`Self::ForeignKey`] instead.
     AssignmentActive,
     /// `23514` from the `0011` egress guard trigger of `trust_source`

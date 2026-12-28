@@ -111,7 +111,7 @@ const fn case(
 /// The `timestamptz` columns added after `0007`, which carry the same
 /// named range check from the migration that adds them. They are not in
 /// [`RANGE_CASES`], whose rows the `0006` upgrade precondition counts.
-const LATER_RANGE_COLUMNS: [(&str, &str); 20] = [
+const LATER_RANGE_COLUMNS: [(&str, &str); 35] = [
     ("audit_sink_cursor", "lease_expires_at"),
     ("audit_sink_cursor", "updated_at"),
     ("issuer_key_version", "published_at"),
@@ -134,6 +134,22 @@ const LATER_RANGE_COLUMNS: [(&str, &str); 20] = [
     ("session", "idle_expires_at"),
     ("session", "absolute_expires_at"),
     ("session", "revoked_at"),
+    // The native state of 0016.
+    ("oauth_authorization_request", "created_at"),
+    ("oauth_authorization_request", "approved_at"),
+    ("oauth_authorization_request", "expires_at"),
+    ("oauth_authorization_request", "consumed_at"),
+    ("oauth_authorization_code", "issued_at"),
+    ("oauth_authorization_code", "expires_at"),
+    ("oauth_authorization_code", "consumed_at"),
+    ("cli_refresh_family", "created_at"),
+    ("cli_refresh_family", "absolute_expires_at"),
+    ("cli_refresh_family", "idle_expires_at"),
+    ("cli_refresh_family", "revoked_at"),
+    ("cli_refresh_credential", "issued_at"),
+    ("cli_refresh_credential", "expires_at"),
+    ("cli_refresh_credential", "consumed_at"),
+    ("cli_refresh_credential", "retry_until"),
 ];
 
 /// Every `timestamptz` column of `0001` to `0005`.

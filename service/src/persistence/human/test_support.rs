@@ -1,22 +1,27 @@
 //! The human-login writers that a normal build keeps crate-private, for
 //! tests only.
 //!
-//! Each writes a `0014` or `0015` row with no authorization, no audit event and no
-//! rule beyond the database's checks, so it is crate-private (`pub(crate)`)
+//! Each writes a `0014`, `0015` or `0016` row with no authorization, no
+//! audit event and no rule beyond the database's checks, so it is
+//! crate-private (`pub(crate)`)
 //! and nothing in the crate calls it yet: the M3 handlers and the admin
 //! writes that authorize and audit them are later work. Tests, which are
 //! crates of their own, reach each through the wrapper of the same name
 //! here, compiled only with the `test-support` feature, which only test
 //! targets turn on.
 
+use std::time::Duration;
+
 use sqlx::PgExecutor;
 
 use super::{
-    ApplicationOrigin, BrowserFlowBinding, FlowKind, HumanAccessPolicy, HumanAuthentication,
-    HumanProvider, KeyedDigest, NewApplicationOrigin, NewBrowserFlowBinding, NewHumanAccessPolicy,
-    NewHumanAuthentication, NewHumanProvider, NewOAuthClient, NewOidcTransaction, NewSession,
-    OAuthClient, OidcTransaction, OriginSecurityTarget, Session, authentication, config, flow,
-    session,
+    ApplicationOrigin, BrowserFlowBinding, CliRefreshCredential, CliRefreshFamily,
+    CliRefreshRotation, FlowKind, HumanAccessPolicy, HumanAuthentication, HumanProvider,
+    KeyedDigest, NewApplicationOrigin, NewBrowserFlowBinding, NewCliRefreshFamily,
+    NewHumanAccessPolicy, NewHumanAuthentication, NewHumanProvider, NewOAuthAuthorizationCode,
+    NewOAuthAuthorizationRequest, NewOAuthClient, NewOidcTransaction, NewSession,
+    OAuthAuthorizationCode, OAuthAuthorizationRequest, OAuthClient, OidcTransaction, OpaqueBytes,
+    OriginSecurityTarget, Session, authentication, config, flow, native, refresh, session,
 };
 use crate::persistence::registry::{RegistryError, Status};
 
@@ -236,4 +241,155 @@ pub async fn revoke_sessions_by_upstream_subject<'e>(
         upstream_sid,
     )
     .await
+}
+
+/// The crate-private `create_authorization_request`, unauthorized and
+/// unaudited. Tests only.
+pub async fn create_authorization_request<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewOAuthAuthorizationRequest,
+) -> Result<OAuthAuthorizationRequest, RegistryError> {
+    native::create_authorization_request(executor, new).await
+}
+
+/// The crate-private `authenticate_authorization_request`, unauthorized
+/// and unaudited. Tests only.
+pub async fn authenticate_authorization_request<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    principal_id: &str,
+    human_authentication_id: &str,
+    browser_flow_hash: &KeyedDigest,
+) -> Result<Option<OAuthAuthorizationRequest>, RegistryError> {
+    native::authenticate_authorization_request(
+        executor,
+        tenant_id,
+        id,
+        principal_id,
+        human_authentication_id,
+        browser_flow_hash,
+    )
+    .await
+}
+
+/// The crate-private `approve_authorization_request`, unauthorized and
+/// unaudited. Tests only.
+pub async fn approve_authorization_request<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id_hash: &KeyedDigest,
+    browser_flow_hash: &KeyedDigest,
+    request_digest: &OpaqueBytes,
+    code: &NewOAuthAuthorizationCode,
+) -> Result<Option<OAuthAuthorizationCode>, RegistryError> {
+    native::approve_authorization_request(
+        executor,
+        tenant_id,
+        id_hash,
+        browser_flow_hash,
+        request_digest,
+        code,
+    )
+    .await
+}
+
+/// The crate-private `deny_authorization_request`, unauthorized and
+/// unaudited. Tests only.
+pub async fn deny_authorization_request<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id_hash: &KeyedDigest,
+    browser_flow_hash: &KeyedDigest,
+) -> Result<Option<OAuthAuthorizationRequest>, RegistryError> {
+    native::deny_authorization_request(executor, tenant_id, id_hash, browser_flow_hash).await
+}
+
+/// The crate-private `consume_authorization_request`, unauthorized and
+/// unaudited. Tests only.
+pub async fn consume_authorization_request<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    browser_flow_hash: &KeyedDigest,
+) -> Result<Option<OAuthAuthorizationRequest>, RegistryError> {
+    native::consume_authorization_request(executor, tenant_id, browser_flow_hash).await
+}
+
+/// The crate-private `consume_authorization_code`, unauthorized and
+/// unaudited. Tests only.
+pub async fn consume_authorization_code<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    oauth_client_id: &str,
+    code_hash: &KeyedDigest,
+    redirect_uri: &str,
+    pkce_challenge: &str,
+) -> Result<Option<OAuthAuthorizationCode>, RegistryError> {
+    native::consume_authorization_code(
+        executor,
+        tenant_id,
+        oauth_client_id,
+        code_hash,
+        redirect_uri,
+        pkce_challenge,
+    )
+    .await
+}
+
+/// The crate-private `create_cli_refresh_family`, unauthorized and
+/// unaudited. Tests only.
+pub async fn create_cli_refresh_family<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewCliRefreshFamily,
+) -> Result<CliRefreshFamily, RegistryError> {
+    refresh::create_cli_refresh_family(executor, new).await
+}
+
+/// The crate-private `rotate_cli_refresh_credential`, unauthorized and
+/// unaudited. Tests only.
+pub async fn rotate_cli_refresh_credential<'e>(
+    executor: impl PgExecutor<'e>,
+    rotation: &CliRefreshRotation,
+) -> Result<Option<CliRefreshCredential>, RegistryError> {
+    refresh::rotate_cli_refresh_credential(executor, rotation).await
+}
+
+/// The crate-private `revoke_cli_refresh_family`, unauthorized and
+/// unaudited. Tests only.
+pub async fn revoke_cli_refresh_family<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<CliRefreshFamily, RegistryError> {
+    refresh::revoke_cli_refresh_family(executor, tenant_id, id).await
+}
+
+/// The crate-private `narrow_cli_refresh_families`, unauthorized and
+/// unaudited. Tests only.
+pub async fn narrow_cli_refresh_families<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    oauth_client_id: &str,
+    resource_server_id: &str,
+    absolute_limit: Duration,
+    idle_timeout_seconds: i32,
+) -> Result<Vec<CliRefreshFamily>, RegistryError> {
+    refresh::narrow_cli_refresh_families(
+        executor,
+        tenant_id,
+        oauth_client_id,
+        resource_server_id,
+        absolute_limit,
+        idle_timeout_seconds,
+    )
+    .await
+}
+
+/// The crate-private `purge_expired_refresh_retry_envelopes`, unauthorized
+/// and unaudited. Tests only.
+pub async fn purge_expired_refresh_retry_envelopes<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+) -> Result<u64, RegistryError> {
+    refresh::purge_expired_refresh_retry_envelopes(executor, tenant_id).await
 }
