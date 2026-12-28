@@ -156,6 +156,8 @@ struct Served {
     socket_pool: PgPool,
     served_pool: PgPool,
     instance_id: String,
+    /// The socket's transport's clock.
+    clock: Arc<TestClock>,
 }
 
 pub(super) struct Installation {
@@ -221,7 +223,8 @@ impl Installation {
         assert!(outcome.created, "{outcome:?}");
         self.asserted = 1;
         let (_, socket_pool) = self.db.runtime_pool(2).await;
-        let socket = Server::start_with_seed(&socket_pool, &TestClock::new(), SOCKET_SEED).await;
+        let clock = TestClock::new();
+        let socket = Server::start_with_seed(&socket_pool, &clock, SOCKET_SEED).await;
         let (_, served_pool) = self.db.runtime_pool(SERVED_CONNECTIONS).await;
         let listener = ServedListener::start_with_ids(
             &served_pool,
@@ -235,12 +238,18 @@ impl Installation {
             socket_pool,
             served_pool,
             instance_id: outcome.instance_id.clone(),
+            clock,
         });
         outcome.instance_id
     }
 
     fn served(&self) -> &Served {
         self.served.as_ref().expect("a started installation")
+    }
+
+    /// Moves the socket's transport's clock forward by `by`.
+    pub(super) fn advance(&self, by: Duration) {
+        self.served().clock.advance(by);
     }
 
     /// The recovery state, if one is stored.
