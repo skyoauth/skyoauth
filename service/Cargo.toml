@@ -118,7 +118,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # `update_oauth_client_status`, `create_human_access_policy`,
 # `update_human_access_policy_status`, `create_human_provider`,
 # `update_human_provider_status`, `create_human_authentication`,
-# `revoke_human_authentication`), and
+# `revoke_human_authentication`) and the browser-state writers of `0015`
+# (`create_browser_flow_binding`, `consume_browser_flow_binding`,
+# `create_oidc_transaction`, `consume_oidc_transaction`, `create_session`,
+# `touch_session`, `revoke_session`,
+# `revoke_sessions_by_upstream_subject`), and
 # `ids::test_support`, the deterministic ID generator `SequentialIds`. It
 # also compiles `persistence::registry::mirror::sync`, which mirrors the
 # default signature algorithm policy (the server calls

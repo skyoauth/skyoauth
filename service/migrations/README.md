@@ -3322,6 +3322,100 @@ secret.
   write may change, and whether a disabled provider may be activated
   (T13.9); the browser `HumanAuthentication` lifetime (OQ-LT-2).
 
+## What 0015 adds
+
+The browser login and session state of tasks section 3 (B1 PR 2):
+`browser_flow_binding`, `oidc_transaction` and `session`, with their
+repositories (`persistence::human`). No route, handler or command writes
+them yet. A `UNIQUE (tenant_id, id, principal_id, provider_id)` on
+`human_authentication` (`human_authentication_principal_provider_key`) is
+the target of the session's authentication reference.
+
+| Table | Columns |
+| --- | --- |
+| `browser_flow_binding` | `id_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind` (`app` or `native`), `canonical_origin`, `application_origin_id`, `created_at`, `expires_at`, `consumed_at` |
+| `oidc_transaction` | `state_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind`, `browser_flow_hash`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `expected_issuer`, `expected_callback_uri`, `application_origin_id`, `nonce_hash`, `protected_pkce_context`, `pkce_context_key_ref`, `validated_return_path`, `native_request_id`, `expires_at`, `consumed_at` |
+| `session` | `internal_ref` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `application_origin_id`, `principal_id`, `human_authentication_id`, `provider_id`, `upstream_sub`, `upstream_sid`, `created_at`, `last_seen_at`, `idle_timeout_seconds`, `idle_expires_at`, `absolute_expires_at`, `revoked_at`, `csrf_verifier` |
+
+- **No secret is stored** (tasks section 3 "One-time state"; ADR-003 item
+  2; T10.3). The flow cookie, the state, the nonce and the session ticket
+  are keyed hashes, `bytea` of 32 to 64 bytes as `consumed_assertion`'s
+  digest, under the versioned key of OQ-ADR003-1; `hash_key_version`
+  (1 to 255 bytes, as `consumed_assertion.digest_key_version`) records the
+  key's version, one per row for all its hashes (inferred). A lookup matches
+  the version and the bytes. The PKCE context is opaque protected bytes (1
+  to 1024, inferred) with `pkce_context_key_ref`, the reference of the key
+  that protects them, which stays open (OQ-ADR003-3); the schema neither
+  encrypts nor reads them. The CSRF verifier is opaque bytes (32 to 64,
+  inferred). The keyed hashing, the keys and the protection are the
+  service's: nothing here computes them.
+- **Same tenant, same kind** (IR-031): every reference is a composite
+  foreign key with the tenant. A transaction's binding is
+  `(tenant_id, browser_flow_hash, hash_key_version, flow_kind)`
+  (`oidc_transaction_browser_flow_fkey`, onto
+  `browser_flow_binding_tenant_flow_key`), so an app transaction never
+  belongs to a native binding or the reverse (ADR-003 item 6), and both use
+  one key version. A session's authentication is
+  `(tenant_id, human_authentication_id, principal_id, provider_id)`
+  (`session_human_authentication_id_fkey`), so its principal and provider
+  are its authentication's. `application_origin_id` is set exactly for an
+  app flow (`_origin_kind_check`, inferred: a native flow runs on the issuer
+  origin) and always for a session; `native_request_id` only for a native
+  transaction (inferred). Nothing cascades.
+- **Lifetimes** (lifetimes sections 3 and 4; OQ-LT-1, OQ-LT-2): every row
+  carries its own `expires_at` or deadlines. A binding lives at most 15
+  minutes after `created_at` (`browser_flow_binding_lifetime_check`; the
+  10-minute default is the configuration's). A transaction has no
+  `created_at` (tasks section 3), so its ceiling is not checked here: it is
+  consumed only together with its live binding. A session's absolute
+  deadline is at most 168 hours (7 days, in hours so no daylight-saving
+  change moves it) after `created_at` and never moves; its idle timeout is
+  1 to 86400 seconds; its idle deadline is at most the timeout after
+  `last_seen_at` and never after the absolute deadline
+  (`session_idle_deadline_check`); `last_seen_at` is not before
+  `created_at`.
+- **Fixed at insert** (`_immutable`): every column of a binding and of a
+  transaction but `consumed_at`; every column of a session but
+  `last_seen_at`, `idle_expires_at` and `revoked_at`. **Set once**
+  (`_consumed_once`, `session_revoked_once`): `consumed_at` and
+  `revoked_at` are never cleared or moved.
+- **Touch** (`session_touch`, on the new function
+  `skyoauth_check_session_touch()`, which pins `pg_catalog, pg_temp`): an
+  `UPDATE` that changes `last_seen_at` or `idle_expires_at` of a revoked
+  session or of one past either deadline by `statement_timestamp()` is
+  refused (`SK001`), and so is one that moves `last_seen_at` back or past
+  the statement's time. With the checks above, a delayed or coalesced write
+  can neither revive an expired session nor extend it (T10.10, T31.2;
+  design section 5.1).
+- **One-time consume** is the repositories': a single conditional
+  `UPDATE` (unconsumed, unexpired by `statement_timestamp()`, and the
+  binding conditions), so of two racing consumes one wins. A transaction is
+  consumed only with its binding hash, kind, origin and tenant, while its
+  binding is live and its provider is the tenant's active one at its
+  `auth_epoch` and `auth_generation`; both rows are consumed in the same
+  statement. A new flow in the same cookie slot invalidates the old one by
+  consuming the binding of the cookie it was sent: the slot is the
+  browser's cookie, and the schema holds no slot.
+- **Indexes:** the referencing side of each foreign key no key leads (the
+  `0007` rule), and `session (tenant_id, provider_id, upstream_sub,
+  upstream_sid)` for a verified logout (T30.6).
+- **Never removed** (`_no_delete`, `_no_truncate`): consumption, expiry or
+  revocation instead. Pruning expired rows is a later job, which brings its
+  own delete rule and grant.
+- **Runtime grants:** `SELECT` and `INSERT` on the three tables; `UPDATE`
+  only of `consumed_at` (binding, transaction) and of `last_seen_at`,
+  `idle_expires_at` and `revoked_at` (session); no `DELETE`.
+- **Left to the writing service (open):** that an app binding's
+  `canonical_origin` is its origin's; that the transaction's origin is its
+  binding's (checked when it is consumed, not stored); the form of
+  `validated_return_path`; the table of `native_request_id` and whether a
+  native transaction requires one (OAuthAuthorizationRequest, later work);
+  whether an origin must be enabled to create or read a session (OQ-API-1;
+  the live read does not check it, so a logout keeps working); which
+  selector a verified logout uses and whether one without a `sid` ends every
+  session of the subject (OQ-ADR003-2); the PKCE-context key
+  (OQ-ADR003-3).
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a
@@ -4803,3 +4897,42 @@ applies the same provider and epoch conditions (`StaleRevision`). The
 writers are crate-private; integration tests reach
 them through the `#[doc(hidden)]` `human::test_support` behind the
 `test-support` feature.
+
+### The `0015` browser-state tables
+
+The same module holds the `0015` tables. A hash is a `KeyedDigest`
+(`version` and `bytes`), which the caller computes; its `Debug` shows the
+version and the length, never the bytes, and `OpaqueBytes` (the PKCE
+context, the CSRF verifier) shows only its length. Lifetimes are a
+`Duration` added to `statement_timestamp()`, so every time comes from the
+database's clock.
+
+- **Flows:** `create_browser_flow_binding`, `get_browser_flow_binding`
+  (as stored) and `consume_browser_flow_binding` (one conditional `UPDATE`,
+  for a new flow replacing the cookie's old one);
+  `create_oidc_transaction` (its three hashes share one key version, or
+  `Other` before any statement), `get_oidc_transaction` (as stored),
+  `get_live_oidc_transaction` and `consume_oidc_transaction`. The consume
+  takes the tenant, flow kind, origin, state hash and flow hash; one
+  statement checks the transaction, its live binding and its provider's
+  current epochs, then sets `consumed_at` on both rows. `None` for any
+  failed condition.
+- **Sessions:** `create_session` inserts only if the authentication of the
+  tenant, principal and provider is live, by the conditions of
+  `get_live_human_authentication` (`StaleRevision` otherwise; a missing or
+  mismatched one is `Invariant` naming
+  `session_human_authentication_id_fkey`). `get_session` reads as stored;
+  `get_live_session` (tenant, origin, ticket hash) requires the session
+  unrevoked, before both deadlines and its authentication live, in one
+  statement. `touch_session` moves `last_seen_at` to now and the idle
+  deadline to the timeout after it, capped at the absolute deadline, only
+  for a live session. `revoke_session` is idempotent; and
+  `revoke_sessions_by_upstream_subject` (tenant, provider, `sub`, optional
+  `sid`) revokes the matching unrevoked sessions and returns them.
+
+The writers (`create_*`, `consume_*`, `touch_session`, `revoke_*`) are
+crate-private, reached by tests through `human::test_support`.
+`create_human_authentication` now inserts by a positive join of the
+matching provider and login state, and tells a provider missing from the
+tenant (`Invariant` naming `human_authentication_provider_id_fkey`) from a
+stale one (`StaleRevision`) in the same statement.

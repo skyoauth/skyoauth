@@ -352,6 +352,11 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "human_provider",
                 "tenant_login_state",
                 "human_authentication",
+                // The browser state of 0015: consumption, expiry or
+                // revocation (schema_human_browser_state.rs).
+                "browser_flow_binding",
+                "oidc_transaction",
+                "session",
             ]
             .iter()
             .map(|t| trigger(t, "no_delete", "skyoauth_reject_delete", DELETE)),
